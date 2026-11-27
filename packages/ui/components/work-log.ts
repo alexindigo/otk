@@ -342,13 +342,12 @@ function deriveWorkRuns(
   const timing = workTiming(runs, live, now);
   const virtualRuns = new Map(runs.map((run) => [workRunKey(run.key), run]));
   const rowFacts = new Map<string, WorkRowFacts>();
-  const preparedTools = new Map<string, PreparedWorkTool>();
+  const preparedTools = new Map<string, PreparedWorkTool | undefined>();
   const toolOf = (part: Part) => {
-    if (part.kind !== "tool" || !prepareTool) return;
-    const old = preparedTools.get(part.id);
-    if (old) return old;
+    if (!prepareTool) return;
+    if (preparedTools.has(part.id)) return preparedTools.get(part.id);
     const next = prepareTool(part);
-    if (next) preparedTools.set(part.id, next);
+    preparedTools.set(part.id, next);
     return next;
   };
   let copyable: boolean | undefined;
