@@ -77,10 +77,18 @@
   grid-column: full;
   grid-row: body;
   padding-block-start: var(--space-1);
-  display: flex;
-  flex: 1;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-template-rows: [notice] auto [list] minmax(0, 1fr);
   min-height: 0;
+}
+.otk-project-session-content > * {
+  grid-column: full;
+  grid-row: list;
+}
+.otk-project-session-empty {
+  grid-column: content;
+  grid-row: notice;
 }
 .otk-session-loading-slot {
   grid-row: status;

@@ -89,6 +89,26 @@ Deno.test("UI convention: only disclosure groups reserve a tree continuation gap
   );
 });
 
+Deno.test("UI convention: Sessions empty text borrows the panel content track", async () => {
+  const css = await Deno.readTextFile(
+    "packages/ui/components/ProjectSessions.css",
+  );
+  const style = new Map(
+    rules(css).map(({ selector, declarations }) => [
+      selector,
+      declarations,
+    ]),
+  );
+  assertEquals(
+    style.get(".otk-project-session-content")?.get("grid-template-columns"),
+    "subgrid",
+  );
+  assertEquals(
+    style.get(".otk-project-session-empty")?.get("grid-column"),
+    "content",
+  );
+});
+
 function stopGlyphErrors(files: ReadonlyMap<string, string>): string[] {
   return [...files].flatMap(([path, text]) => {
     if (
