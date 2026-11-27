@@ -58,20 +58,29 @@ export class WorkPanel {
     });
   }
 
-  step(scope: string, delta: -1 | 1, turns: readonly string[]): void {
-    const { previous, next } = this.shown(scope, turns);
+  step(
+    scope: string,
+    delta: -1 | 1,
+    turns: readonly string[],
+    shown = this.shown(scope, turns),
+  ): void {
+    const { previous, next } = shown;
     const turn = delta === -1 ? previous : next;
     if (turn !== undefined) this.show(scope, { turn }, turns);
   }
 
+  #retire(scopes: readonly string[]): void {
+    if (!scopes.length) return;
+    this.#store.update((draft) => {
+      for (const scope of scopes) delete draft.choices[scope];
+    });
+  }
+
   retire(scope: string): void {
-    if (!Object.hasOwn(this.#store.state.choices, scope)) return;
-    this.#store.update((draft) => delete draft.choices[scope]);
+    if (Object.hasOwn(this.#store.state.choices, scope)) this.#retire([scope]);
   }
 
   clear(): void {
-    this.#store.update((draft) => {
-      draft.choices = {};
-    });
+    this.#retire(Object.keys(this.#store.state.choices));
   }
 }

@@ -99,6 +99,7 @@ export default function WorkRunList(props: {
       prefs={props.prefs}
       directory={props.directory}
       permissions={props.permissions}
+      preparedTool={(part) => props.work.toolOf(part)}
       onOpenChild={props.onOpenChild}
       sourceID={(part) => props.work.sourceOf(part.id) ?? props.reply.firstID}
     />

@@ -11,6 +11,10 @@ import type {
   ToolRegistry,
 } from "../../registries/renderers.ts";
 import ToolLine from "../ToolLine.tsx";
+import type { ToolCall } from "@otk/protocol";
+
+const admitsTool = (details: boolean, call: ToolCall, failed: boolean) =>
+  details || call.status !== "completed" || failed;
 export function registerToolPart(
   parts: PartRegistry,
   tools: ToolRegistry,
@@ -18,11 +22,16 @@ export function registerToolPart(
   parts.registerTyped(
     "tool",
     (props) => {
-      const call = () => permissionTool(props.part.call, props.permissions);
+      const call = () =>
+        props.preparedTool?.call ??
+          permissionTool(props.part.call, props.permissions);
       return (
         <Show
-          when={props.prefs.toolDetails || call().status !== "completed" ||
-            !!toolFailure(call())}
+          when={admitsTool(
+            props.prefs.toolDetails,
+            call(),
+            !!toolFailure(call()),
+          )}
         >
           <ToolLine
             call={call()}
@@ -31,7 +40,8 @@ export function registerToolPart(
             onOpenChild={props.onOpenChild}
             genericOutput={props.prefs.genericToolOutput}
             directory={props.directory}
-            waiting={toolWaitingForPermission(call(), props.permissions)}
+            waiting={props.preparedTool?.waiting ??
+              toolWaitingForPermission(call(), props.permissions)}
           />
         </Show>
       );
@@ -39,7 +49,7 @@ export function registerToolPart(
     ({ call }, prefs, context) => {
       const failureReason = toolFailure(call);
       const required = !!failureReason;
-      const work = prefs.toolDetails || call.status !== "completed" || required
+      const work = admitsTool(prefs.toolDetails, call, required)
         ? call.time
         : undefined;
       return {

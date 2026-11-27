@@ -751,8 +751,6 @@ export default function Shell(
     ready: () =>
       toggles.state.ready && !settings() && !branchHistory.state.opened &&
       session.state.view !== "deleted",
-    lastMessageID: (turn) =>
-      session.transcript?.state.repliesByID[turn]?.lastID,
     layout,
     saveLayout,
     panelPresentation: presentation.mode,

@@ -10,9 +10,7 @@ import {
 } from "solid-js";
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 import {
-  type CodeBlockSource,
   createTranscriptInteraction,
-  type DisclosureIdentity,
   type NativeSourceOwner,
   recordKindKey,
   type TranscriptInteraction,
@@ -21,6 +19,14 @@ import {
 } from "@otk/client";
 import type { DisclosureCategory } from "@otk/protocol";
 import { copyText } from "../clipboard.ts";
+import {
+  contentActionKey,
+  type ContentIdentity,
+  contentIdentityKey,
+  type ContentTarget,
+  type RecordPlacement,
+} from "./content-target.ts";
+export type { ContentIdentity, ContentTarget } from "./content-target.ts";
 import {
   DisclosureFocusHome,
   DisclosuresProvider,
@@ -44,42 +50,16 @@ export function replySourceIncomplete(
       !records.projection.materialized(reply.firstID));
 }
 
-/** Shared target data is extensible without importing a message or tool view. */
-export interface ContentIdentity {
-  /** Stable presentation lifetime, separate from native action boundaries. */
-  ownerID?: string;
-  sidecarId?: string;
-  sessionID?: string;
-  label?: string;
-  messageID?: string;
-  partID?: string;
-  callID?: string;
-  directory?: string;
-}
-export interface ContentTarget extends ContentIdentity {
-  code?: CodeBlockSource;
-  runText?: string;
-  lastID?: string;
-  completed?: boolean;
-  queued?: boolean;
-  text?: string;
-  source?(): string | Promise<string>;
-  command?: string;
-  path?: string;
-  paths?: string;
-  output?: string;
-}
 interface ContentOwner {
   expanded?(): boolean;
   toggle?(): void;
   usage?(): void | Promise<void>;
 }
 interface ContentActions {
-  bind(identity: ContentIdentity, owner: ContentOwner): () => void;
+  bind(identity: ContentTarget, owner: ContentOwner): () => void;
 }
 const Identity = createContext<ContentIdentity>({});
 const Actions = createContext<ContentActions | null>(null);
-type RecordPlacement = NonNullable<DisclosureIdentity["placement"]>;
 const Interaction = createContext<
   {
     owner: TranscriptInteraction;
@@ -163,7 +143,7 @@ export function transcriptDisclosureIdentity() {
     const owner = options?.owner;
     const id = options?.category && owner
       ? recordKindKey(owner, options.category)
-      : owner ?? key(content);
+      : owner ?? contentIdentityKey(content);
     const generation = owner ?? content.partID ?? content.ownerID ??
       content.messageID ?? id;
     return interaction?.owner.identify(
@@ -174,14 +154,10 @@ export function transcriptDisclosureIdentity() {
   };
 }
 
-const key = (identity: ContentIdentity) =>
-  JSON.stringify([
-    identity.sidecarId,
-    identity.sessionID,
-    identity.ownerID ?? identity.messageID,
-    identity.partID,
-    identity.callID,
-  ]);
+export function useRecordPlacement(): RecordPlacement {
+  return useContext(Interaction)?.placement ?? "transcript";
+}
+
 export function ContentIdentityProvider(
   props: { value: ContentIdentity; children: Element },
 ): Element {
@@ -196,7 +172,8 @@ export function contentOwner(
   owner: ContentOwner,
 ): void {
   const actions = useContext(Actions);
-  onSettled(() => actions?.bind(identity(), owner));
+  const placement = useRecordPlacement();
+  onSettled(() => actions?.bind({ ...identity(), placement }, owner));
 }
 /** Shared by the shell's conversation and Work pane, or owned by a standalone view. */
 export function TranscriptActions(props: { children: Element }): Element {
@@ -204,9 +181,9 @@ export function TranscriptActions(props: { children: Element }): Element {
   const ports = useCommandPorts();
   const owners = new Map<string, ContentOwner>();
   const [revision, setRevision] = createSignal(0);
-  const owner = (target?: ContentIdentity) => {
+  const owner = (target?: ContentTarget) => {
     revision();
-    return target && owners.get(key(target));
+    return target && owners.get(contentActionKey(target));
   };
   for (
     const [kind, title] of [
@@ -278,7 +255,7 @@ export function TranscriptActions(props: { children: Element }): Element {
     <Actions
       value={{
         bind: (identity, value) => {
-          const id = key(identity);
+          const id = contentActionKey(identity);
           if (owners.has(id)) {
             throw new Error(
               "Duplicate transcript action owner",

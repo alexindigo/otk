@@ -21,6 +21,7 @@ import type {
   WorkTime,
 } from "../registries/renderers.ts";
 export interface PreparedWorkTool {
+  call: import("@otk/protocol").ToolCall;
   preview: ToolPresentation;
   waiting: boolean;
 }
@@ -88,6 +89,9 @@ export interface WorkRuns {
   virtualKeys: string[];
   runAt(key: string): WorkRun | undefined;
   sourceOf(id: string): string | undefined;
+  failureOf(id: string): PublicFailure | undefined;
+  toolOf(part: Part): PreparedWorkTool | undefined;
+  copyable(): boolean;
   recordedActivity(part: Part): Activity | undefined;
   runOf(partID: string): string | undefined;
 }
@@ -205,6 +209,15 @@ function deriveWorkRuns(
   }
   const recorded = new Map<string, Activity | undefined>();
   const partFacts = new Map<string, PartPresentation>();
+  const panelFacts = new Map<string, PartPresentation>();
+  const presentPanel = (part: Part) => {
+    if (!panelPresentation) return partFacts.get(part.id)!;
+    const old = panelFacts.get(part.id);
+    if (old) return old;
+    const next = panelPresentation(part);
+    panelFacts.set(part.id, next);
+    return next;
+  };
   for (const part of parts) {
     const value = presentation(part);
     byID.set(part.id, part);
@@ -217,7 +230,7 @@ function deriveWorkRuns(
         part.id,
         workRecordedActivity(
           kind,
-          panelPresentation ? panelPresentation(part).activity : value.activity,
+          presentPanel(part).activity,
         ),
       );
       continue;
@@ -329,6 +342,16 @@ function deriveWorkRuns(
   const timing = workTiming(runs, live, now);
   const virtualRuns = new Map(runs.map((run) => [workRunKey(run.key), run]));
   const rowFacts = new Map<string, WorkRowFacts>();
+  const preparedTools = new Map<string, PreparedWorkTool>();
+  const toolOf = (part: Part) => {
+    if (part.kind !== "tool" || !prepareTool) return;
+    const old = preparedTools.get(part.id);
+    if (old) return old;
+    const next = prepareTool(part);
+    if (next) preparedTools.set(part.id, next);
+    return next;
+  };
+  let copyable: boolean | undefined;
   const readRow = (id: string): WorkRowFacts | undefined => {
     const cached = rowFacts.get(id);
     if (cached) return cached;
@@ -336,7 +359,7 @@ function deriveWorkRuns(
     if (!run) return;
     const records = run.partIDs.map((id) => byID.get(id)!);
     const tools = records.flatMap((part) => {
-      const value = prepareTool?.(part);
+      const value = toolOf(part);
       return value ? [value] : [];
     });
     const tool = tools.length === 1 ? tools[0].preview : undefined;
@@ -345,9 +368,7 @@ function deriveWorkRuns(
       ? command ??
         tools.map(({ preview }) => preview.target).filter(Boolean).join(", ")
       : metaList(records.flatMap((part) => {
-        const activity =
-          (panelPresentation ? panelPresentation(part) : partFacts.get(part.id))
-            ?.activity;
+        const activity = presentPanel(part).activity;
         return [activity?.state?.label, activity?.detail].filter(Boolean);
       }));
     const value: WorkRowFacts = {
@@ -388,6 +409,16 @@ function deriveWorkRuns(
       ...(bookkeeping.length ? ["bookkeeping"] : []),
     ],
     sourceOf: (id) => sourceByID.get(id),
+    toolOf,
+    failureOf(id) {
+      const part = byID.get(id);
+      return part && presentPanel(part).failure;
+    },
+    copyable: () =>
+      copyable ??= parts.some((part) => {
+        const value = presentPanel(part);
+        return value.copyable ?? !!value.text;
+      }),
     recordedActivity: (part) => recorded.get(part.id),
     runOf: (id) => runByPart.get(id),
   };
