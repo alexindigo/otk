@@ -462,37 +462,37 @@ competing reply. Helpers inherit policy; only the parent session can enable it.
 Deleting a session removes its saved policy.
 
 Transcript prose, code, diffs and the rounded composer share a centred 46rem
-lane. User messages are right-aligned bubbles without role labels. Expandable
-work-log folds hold compact tool rows and thinking lines; file targets are
-project-relative and a single edit's diff sits directly below its row. One
-metadata line per reply shows reported agent/model/timing and charged turn
-model-call count, tokens and cost. One timing owner computes recorded busy time
-minus waits. Work-log headers show their own segment's working time, or plain
-Work log when its clocks are unproven; reply footers retain the turn total, or
-Time unknown with its recorded explanation. Hover or focus usage for an ordered
-model-call table with tool labels, full prompt Context, New input,
-output/reasoning/cache tokens, reported cost and call time. Context is New input
-plus Cache read and Cache write; its Total sums every call's prompt. The Total
-row retains model-priced category costs without counting Context twice in
-charged tokens. Long-run detail keeps a compact overview visible above
-internally scrolling calls, with pinned column headers and Total. Context bars
-compare each prompt to the turn's peak; narrow windows scroll columns while
-retaining call identity. Hover/focus detail replaces the native usage tooltip.
-Every cost uses two decimals, with positive amounts below one cent shown as
-`<$0.01` and `$0.00` reserved for actual zero. Exact amounts remain accessible
-without a native tooltip. Display's Show cost toggle hides cost figures while
-keeping tokens. Tool summaries expand to the existing renderers; file changes
-start collapsed with their path and reported change counts in the header.
-Display's Expand file changes by default toggle restores expanded defaults;
-helper cards start expanded. Typed tool cards show bash output,
-read/search/fetch/skill operations, file diffs and diagnostics, todos, read-only
-questions and subagent progress. Click a task to open its child. Child sessions
-start with the composer collapsed; choose **Join the conversation** to send to
-the child. Code highlighting runs in a shared Shiki worker with on-demand
-grammars; cooling releases each session's source while other live content can
-retain the worker. The Display menu persists preferences in the serving
-sidecar's `otk.db` and updates other connected tabs. Reverted turns appear in
-the joined composer strip.
+lane. User messages are right-aligned bubbles without role labels. The reply's
+Work strip opens its Work log in the right panel (a sheet on narrow screens).
+The log shows tool rows and thinking lines; file targets are project-relative
+and a single edit's diff sits directly below its row. One metadata line per
+reply shows reported agent/model/timing and charged turn model-call count,
+tokens and cost. One timing owner computes recorded busy time minus waits. The
+strip's elapsed time is for the running action, not the turn. The Work turn
+header and reply footer use the turn total, or Time unknown with its recorded
+explanation. Hover or focus usage for an ordered model-call table with tool
+labels, full prompt Context, New input, output/reasoning/cache tokens, reported
+cost and call time. Context is New input plus Cache read and Cache write; its
+Total sums every call's prompt. The Total row retains model-priced category
+costs without counting Context twice in charged tokens. Long-run detail keeps a
+compact overview visible above internally scrolling calls, with pinned column
+headers and Total. Context bars compare each prompt to the turn's peak; narrow
+windows scroll columns while retaining call identity. Hover/focus detail
+replaces the native usage tooltip. Every cost uses two decimals, with positive
+amounts below one cent shown as `<$0.01` and `$0.00` reserved for actual zero.
+Exact amounts remain accessible without a native tooltip. Display's Show cost
+toggle hides cost figures while keeping tokens. Tool summaries expand to the
+existing renderers; file changes start collapsed with their path and reported
+change counts in the header. Display's Expand file changes by default toggle
+restores expanded defaults; helper cards start expanded. Typed tool cards show
+bash output, read/search/fetch/skill operations, file diffs and diagnostics,
+todos, read-only questions and subagent progress. Click a task to open its
+child. Child sessions start with the composer collapsed; choose **Join the
+conversation** to send to the child. Code highlighting runs in a shared Shiki
+worker with on-demand grammars; cooling releases each session's source while
+other live content can retain the worker. The Display menu persists preferences
+in the serving sidecar's `otk.db` and updates other connected tabs. Reverted
+turns appear in the joined composer strip.
 
 Pasted or dropped images appear once as thumbnail attachment chips, separate
 from prompt text. Image-only prompts can be sent directly. Sent images render as
