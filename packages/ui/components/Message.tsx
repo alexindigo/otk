@@ -6,6 +6,7 @@ import "./Message.css" with { type: "text" };
 import {
   errorFeedback,
   failedSendPresentation,
+  messageOutcomeAt,
   messageTimeValue,
   replyErrorFeedback,
   runnableText,
@@ -13,7 +14,12 @@ import {
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import { createMemo, For, onSettled, Show } from "solid-js";
-import { type MessagePresentation, messagePresentation } from "@otk/client";
+import {
+  type MessagePresentation,
+  messagePresentation,
+  replyAgents,
+  type ReplyAgentSource,
+} from "@otk/client";
 import WorkStrip from "./WorkStrip.tsx";
 import EntityPill from "./EntityPill.tsx";
 import ChromeMeta, { MetaItem } from "./ChromeMeta.tsx";
@@ -24,11 +30,7 @@ import ResponseProgress from "./ResponseProgress.tsx";
 import TurnUsage from "./TurnUsage.tsx";
 import type { TurnUsage as Usage } from "@otk/client";
 import type { UsageSummary } from "@otk/protocol";
-import {
-  createMessageLayout,
-  messageLayoutRole,
-  type ReplyAgentSource,
-} from "./message-layout.ts";
+import { createMessageLayout, messageLayoutRole } from "./message-layout.ts";
 import type { WorkRuns } from "./work-log.ts";
 import MessageFooter, { type FooterCompletion } from "./MessageFooter.tsx";
 import { contextTarget } from "./context-target.ts";
@@ -147,23 +149,25 @@ export default function Message(
           : undefined)
       : undefined;
   };
+  const segments = () =>
+    props.segments ??
+      [{
+        messageID: props.message.id,
+        parts: props.message.parts,
+        ...(props.message.role === "assistant"
+          ? {
+            agent: props.message.agent,
+            turnID: props.message.replyTo ?? props.message.id,
+            model: props.message.model,
+            time: props.message.time,
+          }
+          : {}),
+      }];
   const framing = createMemo(() =>
     layout.update(
       props.ownerID ?? props.message.id,
       messageLayoutRole(props.message),
-      props.segments ??
-        [{
-          messageID: props.message.id,
-          parts: props.message.parts,
-          ...(props.message.role === "assistant"
-            ? {
-              agent: props.message.agent,
-              turnID: props.message.replyTo ?? props.message.id,
-              model: props.message.model,
-              time: props.message.time,
-            }
-            : {}),
-        }],
+      segments(),
       JSON.stringify(props.prefs),
       (part) => parts.presentation(part, props.prefs),
     )
@@ -177,7 +181,7 @@ export default function Message(
       (id === props.message.id && props.message.role !== "user"
         ? props.message.outcomeTime
         : undefined);
-    return time?.state === "known" && time.at !== outcomeClock()?.at
+    return time?.state === "known" && time.at !== outcomeAt()
       ? time.at
       : undefined;
   };
@@ -196,7 +200,6 @@ export default function Message(
     await footerControl?.reveal("footer", { align: "nearest", intent: "user" });
   };
   let usageControl: { open(): void } | undefined;
-  const replySources = () => framing().replyAgents;
   const replySource = (source: () => ReplyAgentSource) => (
     <ReplyStart
       source={{
@@ -250,20 +253,23 @@ export default function Message(
   const assistant = () =>
     props.metadata === null ? undefined : props.metadata ??
       (props.message.role === "assistant" ? props.message : undefined);
-  const presentation = () =>
+  const presentation = createMemo(() =>
     props.presentation ??
       messagePresentation(
         props.message,
         props.summary,
         "live",
         props.activeRecord,
-      );
+        { segments: segments() },
+      )
+  );
+  const replySources = createMemo(() =>
+    presentation().agents ??
+      (props.message.role === "assistant" ? replyAgents(segments()) : [])
+  );
   const streaming = () => presentation().streaming;
   const progress = () => presentation().progress;
-  const outcomeClock = createMemo(() => {
-    const time = presentation().time?.outcome;
-    return time?.state === "known" ? time : undefined;
-  });
+  const outcomeAt = () => messageOutcomeAt(presentation().time);
   const error = () =>
     replyErrorFeedback(
       props.message,
@@ -471,7 +477,7 @@ export default function Message(
                         </Show>
                       }
                       ref={sourceRegion(() => props.lastID ?? props.message.id)}
-                      at={outcomeClock()?.at}
+                      at={outcomeAt()}
                       actions={!props.readOnly
                         ? { kind: "reply", target: target() }
                         : undefined}
@@ -498,7 +504,7 @@ export default function Message(
                             required={!!props.openUsage}
                           >
                             <TurnUsage
-                              summary={usage().summary}
+                              usage={usage()}
                               detail={() => props.usage}
                               error={props.usageError}
                               open={props.openUsage}

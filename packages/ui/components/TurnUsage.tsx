@@ -2,19 +2,15 @@
 import "./TurnUsage.css" with { type: "text" };
 import { createSignal, onCleanup, Show } from "solid-js";
 import {
-  countLabel,
-  metaList,
-  reportedTokens,
+  type MessagePresentation,
   type TurnUsage as Usage,
-  usageCost,
-  usageTokens,
+  turnUsageLabel,
 } from "@otk/client";
-import { type Derived, derivedValue, type UsageSummary } from "@otk/protocol";
 import Popover, { type PopoverControl } from "./surface/Popover.tsx";
 import UsageDetail from "./UsageDetail.tsx";
 /** Cheap index summary; only opening acquires the injected detail lifetime. */
 export default function TurnUsage(props: {
-  summary?: Derived<UsageSummary>;
+  usage: NonNullable<MessagePresentation["usage"]>;
   showCost: boolean;
   detail(): Usage | undefined;
   error?(): import("@otk/client").FailureValue | undefined;
@@ -29,34 +25,10 @@ export default function TurnUsage(props: {
     release = undefined;
   };
   onCleanup(close);
-  const summary = () => {
-    const value = derivedValue(props.summary);
-    if (!value) {
-      return props.summary?.state === "unavailable"
-        ? "Usage unavailable"
-        : "Digesting...";
-    }
-    const tokens = reportedTokens(value.tokens);
-    return metaList([
-      countLabel(value.calls, "model call"),
-      tokens === undefined
-        ? "Tokens unavailable"
-        : countLabel(tokens, "token", undefined, usageTokens(tokens)),
-      props.showCost &&
-      (value.cost === null ? "Cost unavailable" : usageCost(value.cost)),
-    ]);
-  };
-  const label = () =>
-    `Turn usage: ${summary()}${
-      props.showCost && derivedValue(props.summary)?.cost != null
-        ? `; exact cost ${
-          usageCost(derivedValue(props.summary)!.cost!, "exact")
-        }`
-        : ""
-    }`;
+  const labels = () => turnUsageLabel(props.usage, props.showCost);
   const summaryLabel = () => (
     <>
-      <span class="otk-turn-usage-full">{summary()}</span>
+      <span class="otk-turn-usage-full">{labels().summary}</span>
       <span
         class="otk-turn-usage-compact"
         data-label="Usage"
@@ -68,7 +40,11 @@ export default function TurnUsage(props: {
     <Show
       when={!!props.open}
       fallback={
-        <span class="otk-control-label" role="group" aria-label={label()}>
+        <span
+          class="otk-control-label"
+          role="group"
+          aria-label={labels().label}
+        >
           {summaryLabel()}
         </span>
       }
@@ -81,7 +57,7 @@ export default function TurnUsage(props: {
             class="otk-turn-usage"
             triggerClass="otk-turn-usage-trigger"
             label="Turn usage"
-            triggerLabel={label()}
+            triggerLabel={labels().label}
             title="Turn usage"
             size="wide"
             preview

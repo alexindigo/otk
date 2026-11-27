@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { AssistantMessage, Message, Part } from "@otk/protocol";
+import type { Message, Part } from "@otk/protocol";
 import type { TranscriptReply } from "@otk/client";
 import type { PartPresentation } from "../registries/renderers.ts";
-
-export interface ReplyAgentSource {
-  messageID: string;
-  turnID?: string;
-  agent: string;
-  model?: AssistantMessage["model"];
-}
 
 interface PartGroup {
   id: string;
@@ -89,7 +82,6 @@ export interface MessageLayout {
   userBubble: boolean;
   prompt: boolean;
   copyable: boolean;
-  replyAgents: ReplyAgentSource[];
 }
 interface Descriptor {
   part: Part;
@@ -105,7 +97,6 @@ export function createMessageLayout() {
     userBubble: false,
     prompt: false,
     copyable: false,
-    replyAgents: [],
   };
   let preference: string | undefined, previousRole = "", copyable = 0;
   let order: string[] = [];
@@ -114,10 +105,6 @@ export function createMessageLayout() {
     {
       parts: Part[];
       rows: Descriptor[];
-      agent?: string;
-      model?: ReplyAgentSource["model"];
-      time?: AssistantMessage["time"];
-      turnID?: string;
     }
   >();
   const parts = new Map<string, Descriptor>();
@@ -139,28 +126,8 @@ export function createMessageLayout() {
       let structural = role !== previousRole || order.length !== input.length ||
         input.some((segment, i) => segment.messageID !== order[i]);
       const replacements: { before: Descriptor; after: Descriptor }[] = [];
-      const changedSources = new Set<string>();
       for (const segment of input) {
         const old = segments.get(segment.messageID);
-        if (
-          old?.agent !== segment.agent || old?.time !== segment.time ||
-          old?.model !== segment.model || old?.turnID !== segment.turnID
-        ) {
-          changedSources.add(segment.messageID);
-          if (
-            !!(old?.agent !== undefined && old.time) !==
-              !!(segment.agent !== undefined && segment.time)
-          ) structural = true;
-          if (old) {
-            segments.set(segment.messageID, {
-              ...old,
-              agent: segment.agent,
-              model: segment.model,
-              time: segment.time,
-              turnID: segment.turnID,
-            });
-          }
-        }
         if (!changedPreferences && old?.parts === segment.parts) continue;
         const rows = segment.parts.map((part) => {
           const before = parts.get(part.id);
@@ -191,33 +158,10 @@ export function createMessageLayout() {
         segments.set(segment.messageID, {
           parts: segment.parts,
           rows,
-          agent: segment.agent,
-          model: segment.model,
-          time: segment.time,
-          turnID: segment.turnID,
         });
       }
       preference = version;
       previousRole = role;
-      // Calls are source identities, not footer fact identities. Preserve the
-      // first occurrence of each agent, including tool-only model calls.
-      const replyAgents = structural || changedSources.size
-        ? (() => {
-          const agents = new Map<string, ReplyAgentSource>();
-          if (role === "assistant") {
-            for (const { agent, messageID, turnID, model, time } of input) {
-              if (agent === undefined || !time || agents.has(agent)) continue;
-              agents.set(agent, {
-                agent,
-                messageID,
-                turnID,
-                model,
-              });
-            }
-          }
-          return [...agents.values()];
-        })()
-        : state.replyAgents;
       if (structural) {
         const rows = input.flatMap((segment) =>
           segments.get(segment.messageID)!.rows
@@ -286,7 +230,6 @@ export function createMessageLayout() {
           userBubble,
           prompt: role === "user" && userBubble,
           copyable: copyable > 0,
-          replyAgents,
         };
         return state;
       }
@@ -314,10 +257,10 @@ export function createMessageLayout() {
         writable(slot.frame, slot.group).parts[slot.index] = after.part;
       }
       if (
-        frames !== state.frames || replyAgents !== state.replyAgents ||
+        frames !== state.frames ||
         state.copyable !== (copyable > 0)
       ) {
-        state = { ...state, frames, replyAgents, copyable: copyable > 0 };
+        state = { ...state, frames, copyable: copyable > 0 };
       }
       return state;
     },

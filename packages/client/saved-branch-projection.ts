@@ -7,7 +7,6 @@ import {
 import {
   type MessagePresentation,
   messagePresentation,
-  savedCost,
 } from "./message-presentation.ts";
 
 /** All saved-view presentation is admitted here, never through live inference. */
@@ -24,17 +23,15 @@ export function savedBranchProjection(
     null,
   );
   for (const id of projection.replyIDs) {
-    const message = projection.repliesByID[id].message;
+    const { message, segments } = projection.repliesByID[id];
     const turnID = message.role === "assistant"
       ? message.replyTo ?? message.id
       : message.id;
     const summary = branch?.turns[turnID]?.summary;
-    const presentation = messagePresentation(message, summary, "saved");
-    const cost = showCost ? savedCost(summary) : undefined;
-    if (cost !== undefined) {
-      presentation.facts.push(cost);
-    }
-    presentations[id] = presentation;
+    presentations[id] = messagePresentation(message, summary, "saved", false, {
+      segments,
+      showCost,
+    });
   }
   return { ...projection, presentations };
 }

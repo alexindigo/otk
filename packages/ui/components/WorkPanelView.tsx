@@ -2,6 +2,7 @@
 import {
   type ActionControl,
   collectionState,
+  messageOutcomeAt,
   messagePresentation,
   messageTimeValue,
   sessionResult,
@@ -111,10 +112,6 @@ export default function WorkPanelView(): Element {
     const selected = session();
     return selected && shell.entry(selected.sidecarId, selected.sessionID);
   };
-  const clock = () => {
-    const outcome = display()?.time?.outcome;
-    return outcome?.state === "known" ? outcome.at : undefined;
-  };
   const display = createMemo(() => {
     const message = reply()?.message;
     return message &&
@@ -212,7 +209,7 @@ export default function WorkPanelView(): Element {
               title={read()!.title}
               work={work()!}
               time={messageTimeValue(display()?.time)}
-              at={clock()}
+              at={messageOutcomeAt(display()?.time)}
               previous={step(-1, "Previous reply")}
               next={step(1, "Next reply")}
               reply={commands.control("work.reply", undefined, {
