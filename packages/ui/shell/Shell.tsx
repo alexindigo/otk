@@ -138,7 +138,7 @@ export default function Shell(
     build?: string;
   },
 ): import("solid-js").Element {
-  const { parts, panels } = useUiRegistries();
+  const { parts, panels, tools } = useUiRegistries();
   const confirmCommand = (message: string): Promise<boolean> =>
     confirmAction(commands, message);
   const {
@@ -163,6 +163,7 @@ export default function Shell(
   } = createShellState({
     api: props.api,
     parts,
+    tools,
     policy: props.policy,
     build: props.build,
     confirm: confirmCommand,

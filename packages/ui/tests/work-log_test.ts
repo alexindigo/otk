@@ -345,10 +345,14 @@ Deno.test("work model shares each reply revision and updates live weights withou
     message,
     revision: 1,
   };
-  let now = 1000, preference = true, calls = 0;
+  let now = 1000, preference = true, calls = 0, scans = 0;
   const model = createWorkModel({
     reply: (key) => key === reply.key ? reply : undefined,
-    replyKeys: () => ["missing", reply.key],
+    replyKeys: () => {
+      scans++;
+      return ["missing", reply.key];
+    },
+    replyRevision: () => reply.revision,
     presentation: () => {
       calls++;
       return { work: preference ? { start: 0 } : undefined };
@@ -359,9 +363,18 @@ Deno.test("work model shares each reply revision and updates live weights withou
   assertEquals(model.turns(), [reply.key]);
   const first = model.runs(reply.key)!;
   assertEquals(first.segments[0].weightMs, 1000);
+  assertEquals(first.sourceOf("bash"), "b");
+  assertEquals(first.rowTime("bash")?.extent, {
+    x: 0,
+    width: 100,
+    thinking: undefined,
+  });
   now = 2000;
+  assertEquals(model.turns(), [reply.key]);
+  assertEquals(scans, 1);
   assertStrictEquals(model.runs(reply.key), first);
   assertEquals(first.segments[0].weightMs, 2000);
+  assertEquals(first.liveElapsed()?.text, "2s");
   assertEquals(calls, 1);
   reply.revision++;
   assertNotStrictEquals(model.runs(reply.key), first);

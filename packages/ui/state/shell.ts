@@ -29,6 +29,7 @@ import {
   type InputGuard,
   keyedReload,
   type ListInteraction,
+  permissionTool,
   type ProjectSelection,
   route,
   type Selection,
@@ -40,6 +41,7 @@ import {
   type SessionRename,
   type SessionRevert,
   type ShellNavigation,
+  toolWaitingForPermission,
   type TranscriptOwner,
   WorkPanel,
 } from "@otk/client";
@@ -50,7 +52,7 @@ import {
 } from "@otk/protocol";
 import { createToggles, type Toggles } from "../components/Toggles.ts";
 import { createWorkModel } from "../components/work-log.ts";
-import type { PartRegistry } from "../registries/renderers.ts";
+import type { PartRegistry, ToolRegistry } from "../registries/renderers.ts";
 import { solidState } from "./binding.ts";
 import { createIndex } from "./index.ts";
 import { createSession } from "./session.ts";
@@ -88,6 +90,7 @@ export function createShellState(
   o: {
     api: URL;
     parts: PartRegistry;
+    tools: ToolRegistry;
     build?: string;
     policy?: import("@otk/protocol").ClientRequestPolicy;
     confirm(message: string): Promise<boolean>;
@@ -183,6 +186,22 @@ export function createShellState(
     disclosures,
     (scope) => panel.retire(scope),
   );
+  const [workNow, setWorkNow] = createSignal<number>();
+  let workTimer: ReturnType<typeof setInterval> | undefined, workReaders = 0;
+  const stopWorkClock = () => {
+    clearInterval(workTimer);
+    workTimer = undefined;
+  };
+  const retainWorkClock = () => {
+    if (++workReaders === 1) {
+      setWorkNow(Date.now());
+      workTimer = setInterval(() => setWorkNow(Date.now()), 1000);
+    }
+    return () => {
+      if (--workReaders === 0) stopWorkClock();
+    };
+  };
+  onCleanup(stopWorkClock);
   const workModels = new WeakMap<
     TranscriptOwner,
     ReturnType<typeof createWorkModel>
@@ -199,21 +218,52 @@ export function createShellState(
         directory: entry(target.sidecarId, target.sessionID)?.directory,
         paths: session.directoryCatalog?.state.catalog?.paths,
       });
-      let revision = { prefs: prefs(), ...context() };
+      const permissions = () =>
+        sidecars.connection(target.sidecarId).attention.permissions(
+          target.sessionID,
+          (id) => entry(target.sidecarId, id),
+          true,
+        );
+      let revision = {
+        prefs: prefs(),
+        ...context(),
+        permissions: permissions(),
+      };
+      const samePermissions = (a: typeof revision.permissions, b: typeof a) =>
+        a.length === b.length && a.every((item, i) => item === b[i]);
       model = createWorkModel({
         reply: (key) => transcript.state.repliesByID[key],
         replyKeys: () => transcript.state.replyIDs,
+        replyRevision: () => transcript.state.revision,
         presentation: (part) => o.parts.presentation(part, prefs(), context()),
+        panelPresentation: (part) => o.parts.presentation(part, prefs()),
+        prepareTool: (part) => {
+          if (part.kind !== "tool") return;
+          const requests = revision.permissions;
+          const call = permissionTool(part.call, requests);
+          return {
+            preview: o.tools.presentation(call, {
+              directory: revision.directory,
+            }),
+            waiting: toolWaitingForPermission(call, requests),
+          };
+        },
         presentationRevision: () => {
-          const next = { prefs: prefs(), ...context() };
+          const next = {
+            prefs: prefs(),
+            ...context(),
+            permissions: permissions(),
+          };
           if (
             next.prefs !== revision.prefs ||
             next.directory !== revision.directory ||
-            next.paths !== revision.paths
+            next.paths !== revision.paths ||
+            !samePermissions(next.permissions, revision.permissions)
           ) revision = next;
           return revision;
         },
-        now: Date.now,
+        now: () => workNow() ?? Date.now(),
+        retainClock: retainWorkClock,
       });
       workModels.set(transcript, model);
     }
