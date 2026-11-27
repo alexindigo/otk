@@ -2,7 +2,6 @@
 import {
   type ActionControl,
   collectionState,
-  countLabel,
   messagePresentation,
   messageTimeValue,
   sessionKey,
@@ -72,10 +71,10 @@ function WorkTurnHeader(props: {
         <MetaRow whole>
           <MetaItem rank={1} required>
             <ChromeMeta>
-              {countLabel(props.work.actions, "action")}
-              <Show when={props.work.failed.length}>
+              {props.work.actionText}
+              <Show when={props.work.failedText}>
                 <span class="otk-work-failed">
-                  {`, ${props.work.failed.length} failed`}
+                  {props.work.failedText}
                 </span>
               </Show>
             </ChromeMeta>
