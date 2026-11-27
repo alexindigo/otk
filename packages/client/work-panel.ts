@@ -62,7 +62,7 @@ export class WorkPanel {
     scope: string,
     delta: -1 | 1,
     turns: readonly string[],
-    shown = this.shown(scope, turns),
+    shown: WorkShown = this.shown(scope, turns),
   ): void {
     const { previous, next } = shown;
     const turn = delta === -1 ? previous : next;

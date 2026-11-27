@@ -84,7 +84,9 @@ export function messageTimeValue(time: MessagePresentation["time"]): TimeValue {
   return workingTimeValue(time?.timing, time?.counting || !time?.timing);
 }
 
-export const messageOutcomeAt = (time: MessagePresentation["time"]) =>
+export const messageOutcomeAt = (
+  time: MessagePresentation["time"],
+): number | undefined =>
   time?.outcome?.state === "known" ? time.outcome.at : undefined;
 
 export interface ReplyAgentSource {
@@ -107,7 +109,7 @@ export function replyAgents(
 }
 
 /** Read the whole-turn digest once; modes only vary unavailable labels. */
-function footerUsage(summary?: Derived<UsageSummary>) {
+function footerUsage(summary?: Derived<UsageSummary>): FooterUsage {
   const value = derivedValue(summary);
   const tokens = value && reportedTokens(value.tokens);
   return {
@@ -128,7 +130,7 @@ function footerUsage(summary?: Derived<UsageSummary>) {
 export function turnUsageLabel(
   usage: NonNullable<MessagePresentation["usage"]>,
   showCost: boolean,
-) {
+): { summary: string; label: string } {
   const summary = usage.calls
     ? metaList([
       usage.calls,
@@ -144,6 +146,16 @@ export function turnUsageLabel(
   };
 }
 
+export interface FooterUsage {
+  summary?: Derived<UsageSummary>;
+  timing?: TurnTiming;
+  unavailable: string;
+  calls?: string;
+  tokens?: string;
+  cost?: string;
+  exactCost?: string;
+}
+
 export interface MessagePresentation {
   streaming: boolean;
   progress: boolean;
@@ -153,7 +165,7 @@ export interface MessagePresentation {
     counting?: boolean;
     outcome?: OutcomeTime;
   };
-  usage?: ReturnType<typeof footerUsage>;
+  usage?: FooterUsage;
   agents?: ReplyAgentSource[];
   facts: string[];
 }

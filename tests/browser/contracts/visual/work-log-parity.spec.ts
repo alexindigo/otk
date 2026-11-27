@@ -4,10 +4,12 @@ import { join } from "node:path";
 import type { Page, TestInfo } from "@playwright/test";
 import type {
   AssistantMessage,
+  Derived,
   Message,
   MessagePage,
   ProjectSummary,
   ServerFrame,
+  UsageSummary,
 } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -76,17 +78,51 @@ async function replay(
   frameMessage: (message: Message) => Message,
   revertAt?: number,
   projectDirectory?: string,
+  timedSession?: string,
 ) {
   await page.routeWebSocket("**/ws", (socket) => {
     const server = socket.connectToServer();
+    // Keep known duration paint while making host scheduling irrelevant.
+    const freezeTiming = (summary?: Derived<UsageSummary>) => {
+      if (summary?.state !== "known" || !summary.final) return;
+      const timing = summary.value.timing;
+      if (timing?.state !== "known") return;
+      const start = fixed.getTime() - 8_000;
+      summary.value.timing = {
+        state: "known",
+        start,
+        end: start + 1_200,
+        workingMs: 1_200,
+      };
+    };
     const pageItems = (page: MessagePage) => {
       page.items = page.items.map(frameMessage);
+      if (page.sessionID === timedSession) {
+        for (const turn of Object.values(page.turns)) {
+          freezeTiming(turn.summary);
+        }
+      }
       if (page.session.revert?.prompt && revertAt !== undefined) {
         page.session.revert.prompt.time = revertAt;
       }
     };
     server.onMessage((data) => {
       const frame = JSON.parse(data.toString()) as ServerFrame;
+      if (timedSession && frame.t === "index.snapshot") {
+        for (const entry of frame.entries) {
+          if (entry.id === timedSession) {
+            Object.values(entry.digest.turns).forEach(freezeTiming);
+          }
+        }
+      } else if (timedSession && frame.t === "index.patch") {
+        for (const op of frame.ops) {
+          if (op.op === "digest" && op.id === timedSession) {
+            Object.values(op.turns.upsert).forEach(freezeTiming);
+          } else if (op.op === "upsert" && op.entry.id === timedSession) {
+            Object.values(op.entry.digest.turns).forEach(freezeTiming);
+          }
+        }
+      }
       const nameProject = (value: ProjectSummary) => {
         if (value.directory === projectDirectory) {
           value.presentation = { id: "project", name: "Work review project" };
@@ -290,6 +326,7 @@ async function capture(
   page: Page,
   info: TestInfo,
   name: string,
+  ready?: () => Promise<void>,
 ) {
   const phase = process.env.OTK_WORK_PARITY_PHASE;
   const directory = process.env.OTK_WORK_PARITY_DIR;
@@ -330,6 +367,7 @@ async function capture(
           requestAnimationFrame(() => requestAnimationFrame(done))
         );
       });
+      await ready?.();
       const facts = await sample(page);
       expect(facts.length).toBeGreaterThan(1);
       if (!phase || !directory) continue;
@@ -482,7 +520,7 @@ test.describe("saved and reverted metadata", () => {
       await nameProject(state);
       const start = fixed.getTime() - 10_000;
       let original: string | undefined;
-      await replay(page, (message) => {
+      const replayMessage = (message: Message): Message => {
         if (message.role === "user") original ??= message.id;
         const at =
           (message.role === "user" ? message.id : message.replyTo) === original
@@ -509,13 +547,24 @@ test.describe("saved and reverted metadata", () => {
             created: message.role === "user" ? at : at + 4_000,
           },
         };
-      }, start);
+      };
+      await replay(page, replayMessage, start, undefined, session.id);
       await setup(state, page, session.id);
       const answer = "The saved earlier reply.";
       await state.queue([answer]);
       await prompt(page, "Keep this earlier conversation.");
       await settledNativeReply(state, session.id, answer);
       await expect(page.locator(".otk-messages")).toContainText(answer);
+      // Native settlement does not mean the browser has the turn digest.
+      // Let the archive acquire the same completed turn on both sides.
+      const usage = page.locator(".otk-messages .otk-turn-usage > button");
+      await expect(usage).toHaveAccessibleName(/^Turn usage: 1 model call/);
+      const duration = page.locator(".otk-messages .otk-turn-time");
+      await expect(duration).toHaveText("Worked for 1.2s");
+      // Indexing may restart after a theme change. Check the live status at
+      // each capture, not just once before entering the theme loop.
+      const indexed = () =>
+        expect(page.getByText(/^Indexing sessions:/)).toHaveCount(0);
       await page.locator(".otk-user-bubble").focus();
       await page.locator('[data-message-command="prompt.revert"]').click();
       await page.getByRole("button", { name: "Confirm revert", exact: true })
@@ -528,10 +577,12 @@ test.describe("saved and reverted metadata", () => {
       await revert.click();
       await expect(revert).toHaveAttribute("aria-expanded", "true");
       await expect(page.locator(".otk-revert-group")).toContainText(answer);
-      await capture(state, page, info, "reverted");
+      await capture(state, page, info, "reverted", indexed);
       await state.queue(["The replacement reply."]);
       await prompt(page, "Replacement prompt");
       await settledNativeReply(state, session.id, "The replacement reply.");
+      await expect(usage).toHaveAccessibleName(/^Turn usage: 1 model call/);
+      await expect(duration).toHaveText("Worked for 1.2s");
       await rightClick(page, ".otk-messages");
       await pick(page, "Saved conversation copies (1)");
       const saved = page.getByRole("region", {
@@ -539,8 +590,11 @@ test.describe("saved and reverted metadata", () => {
         exact: true,
       });
       await expect(saved).toContainText(answer);
+      await expect(saved.locator(".otk-turn-time")).toHaveText(
+        "Worked for 1.2s",
+      );
       await expect(saved.locator(".otk-work-strip")).toHaveCount(0);
-      await capture(state, page, info, "saved");
+      await capture(state, page, info, "saved", indexed);
     },
   );
 });
