@@ -29,7 +29,7 @@ import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import { recordKindDisclosure, remaining } from "@otk/client";
 import TimeText from "./TimeText.tsx";
-import { activeProgressRecord } from "./work-log.ts";
+import { activeProgressRecord } from "@otk/client";
 import { PathProvider } from "./PathProvider.tsx";
 import Prompt from "./Prompt.tsx";
 import ComposerTakeovers from "./ComposerTakeovers.tsx";

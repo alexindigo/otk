@@ -43,7 +43,6 @@ export function registerToolPart(
         ? call.time
         : undefined;
       return {
-        timing: call.time,
         required,
         work,
         // Work grouping does not need to prepare tool headers until it reads run facts.
