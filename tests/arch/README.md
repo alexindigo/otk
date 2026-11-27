@@ -339,6 +339,15 @@ transcript/window consumers. Native and browser geometry cases separately prove
 bottom source plus footer visibility, one-pixel anchored prepends and measured
 Timeline focus.
 
+### Work presentation ownership (wl-6)
+
+The UI convention suite checks W1-W4 against production source and aliased
+reject fixtures. Only the shell constructs the Work choice store/model (W1);
+views bind projected timing, run and footer facts (W2). Work tool menu targets
+carry the resolved placement, and the retired transcript Work fold must not
+return (W3). Work uses CSS sizing tokens and the existing SVG artwork scale, not
+new fixed dimensions or text-width ports (W4).
+
 ## State ownership
 
 `state-lint.ts` is shared by the G0 architecture tier and the offline

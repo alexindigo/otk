@@ -6,6 +6,7 @@ import type {
   AssistantMessage,
   Message,
   MessagePage,
+  ProjectSummary,
   ServerFrame,
 } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
@@ -74,6 +75,7 @@ async function replay(
   page: Page,
   frameMessage: (message: Message) => Message,
   revertAt?: number,
+  projectDirectory?: string,
 ) {
   await page.routeWebSocket("**/ws", (socket) => {
     const server = socket.connectToServer();
@@ -85,6 +87,19 @@ async function replay(
     };
     server.onMessage((data) => {
       const frame = JSON.parse(data.toString()) as ServerFrame;
+      const nameProject = (value: ProjectSummary) => {
+        if (value.directory === projectDirectory) {
+          value.presentation = { id: "project", name: "Work review project" };
+        }
+      };
+      if (projectDirectory) {
+        const summaries = frame.t === "inbox.snapshot"
+          ? Object.values(frame.inbox.summaries ?? {})
+          : frame.t === "inbox.summaries"
+          ? frame.summaries
+          : [];
+        summaries.forEach(nameProject);
+      }
       if (frame.t === "content" && frame.event.op === "message.upsert") {
         frame.event.message = frameMessage(frame.event.message);
       } else if (
@@ -439,8 +454,14 @@ test.describe("many calls", () => {
     "visual.work-log-parity.many-calls",
     tags,
     async ({ isolatedState: state, page }, info) => {
-      await nameProject(state);
+      await replay(page, (message) => message, undefined, state.directory);
       await setup(state, page, "tstv1-core");
+      await expect(
+        page.getByRole("button", {
+          name: "Project: Work review project",
+          exact: true,
+        }),
+      ).toBeVisible();
       const footer = page.locator(".otk-message-footer").last();
       await expect(footer).toContainText("120 model calls");
       await expect(footer).toBeInViewport();
