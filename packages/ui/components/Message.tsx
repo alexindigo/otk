@@ -45,6 +45,7 @@ import {
   contentOwner,
   sourceRegion,
 } from "../features/transcript-context.tsx";
+import { replyCopyTarget, reportAction } from "../features/content-target.ts";
 export interface MessageControl {
   reveal(): void;
   revealFooter(): Promise<void>;
@@ -125,8 +126,13 @@ export default function Message(
   const { parts } = useUiRegistries();
   const layout = createMessageLayout();
   const sourceID = (part: Part) => layout.source(part.id) ?? props.message.id;
+  const partFailure = (part: Part) => {
+    if (props.work) return props.work.runs.failureOf(part.id);
+    framing();
+    return layout.failure(part.id);
+  };
   const recordTime = (part: Part) => {
-    const record = parts.presentation(part, props.prefs).failure?.facts?.record;
+    const record = partFailure(part)?.facts?.record;
     if (record) {
       return props.sourceTime?.(record.messageID) ??
         (props.message.role === "context" &&
@@ -165,9 +171,8 @@ export default function Message(
   const frames = () => framing().frames;
   const failedSend = () => failedSendPresentation(props.send?.feedback);
   const failureTime = (part: Part) => {
-    const id =
-      parts.presentation(part, props.prefs).failure?.facts?.record?.messageID ??
-        sourceID(part);
+    const id = partFailure(part)?.facts?.record?.messageID ??
+      sourceID(part);
     const time = props.sourceOutcomeTime?.(id) ??
       (id === props.message.id && props.message.role !== "user"
         ? props.message.outcomeTime
@@ -227,16 +232,17 @@ export default function Message(
     })
   );
   const target = () => ({
-    ...identity(),
-    source: framing().copyable || props.copyIncomplete
-      ? () =>
+    ...replyCopyTarget(
+      identity(),
+      !!props.copyIncomplete || framing().copyable,
+      () =>
         props.copySource
           ? props.copySource(
             props.message.id,
             (part) => parts.presentation(part, props.prefs).text,
           )
-          : text()
-      : undefined,
+          : text(),
+    ),
     lastID: props.lastID ?? props.message.id,
     completed: isAssistantTerminal(props.message),
     queued: props.queued || !!props.send && props.send.phase !== "committed",
@@ -265,7 +271,7 @@ export default function Message(
         { parts: source },
       ) =>
         source.flatMap((part) => {
-          const failure = parts.presentation(part, props.prefs).failure;
+          const failure = partFailure(part);
           return failure ? [failure] : [];
         })
       ),
@@ -444,13 +450,10 @@ export default function Message(
                               <FeedbackStatus
                                 feedback={workFailureFeedback(run(), () => {
                                   const port = work();
-                                  void port.action(run().key).run().then(
-                                    (outcome) => {
-                                      if (outcome.kind !== "shown") {
-                                        port.onFeedback(outcome);
-                                      }
-                                    },
-                                  );
+                                  reportAction(
+                                    port.action(run().key),
+                                    port.onFeedback,
+                                  )();
                                 })}
                                 summaryOnly
                               />

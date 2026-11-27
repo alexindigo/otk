@@ -127,6 +127,7 @@ export function createMessageLayout() {
   >();
   return {
     source: (id: string) => parts.get(id)?.messageID,
+    failure: (id: string) => parts.get(id)?.value.failure,
     update(
       id: string,
       role: string,

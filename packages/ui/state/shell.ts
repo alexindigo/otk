@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { entityKey } from "@otk/protocol";
 import {
   type BranchHistory,
@@ -43,7 +43,9 @@ import {
   type ShellNavigation,
   toolWaitingForPermission,
   type TranscriptOwner,
+  type TranscriptReply,
   WorkPanel,
+  type WorkShown,
 } from "@otk/client";
 import {
   projectLayoutKey,
@@ -51,16 +53,30 @@ import {
   treeLayoutKey,
 } from "@otk/protocol";
 import { createToggles, type Toggles } from "../components/Toggles.ts";
-import { createWorkModel } from "../components/work-log.ts";
+import { createWorkModel, type WorkRuns } from "../components/work-log.ts";
 import type { PartRegistry, ToolRegistry } from "../registries/renderers.ts";
 import { solidState } from "./binding.ts";
 import { createIndex } from "./index.ts";
 import { createSession } from "./session.ts";
 import { createSidecars } from "./sidecars.ts";
 
+export interface WorkRead {
+  target: Selection;
+  scope: string;
+  turns: readonly string[];
+  shown: WorkShown;
+  visible: boolean;
+  reply?: TranscriptReply;
+  runs?: WorkRuns;
+  title: string;
+  mountKey?: object;
+}
+
 export interface ShellWork {
-  panel: WorkPanel;
-  model(session: Selection): ReturnType<typeof createWorkModel> | undefined;
+  read(): WorkRead | undefined;
+  runs(session: Selection, turn: string): WorkRuns | undefined;
+  show(target: Selection & { turn: string; run?: string }): void;
+  step(delta: -1 | 1): void;
   shows(session: Selection, turn: string): boolean;
 }
 
@@ -206,7 +222,7 @@ export function createShellState(
     TranscriptOwner,
     ReturnType<typeof createWorkModel>
   >();
-  const workModel: ShellWork["model"] = (target) => {
+  const workModel = (target: Selection) => {
     // Recheck the collection when the selected session binds its body.
     void session.state.content;
     const transcript = session.transcripts.get(target);
@@ -242,6 +258,7 @@ export function createShellState(
           const requests = revision.permissions;
           const call = permissionTool(part.call, requests);
           return {
+            call,
             preview: o.tools.presentation(call, {
               directory: revision.directory,
             }),
@@ -269,20 +286,88 @@ export function createShellState(
     }
     return model;
   };
+  const selection = createMemo(() => {
+    const target = session.state.selection;
+    if (!target) return;
+    const model = workModel(target);
+    const turns = model?.turns() ?? [];
+    const scope = sessionKey(target.sidecarId, target.sessionID);
+    const tail = turns.at(-1);
+    const shown = panel.shown(
+      scope,
+      turns,
+      tail ? model?.runs(tail)?.live?.key : undefined,
+    );
+    return { target, scope, turns, shown, model };
+  });
+  // Cooling does not retire selection; only a scope or turn change remounts.
+  const mount = createMemo((previous?: { scope: string; turn: string }) => {
+    const current = selection();
+    if (!current?.shown.turn) return;
+    const { scope, shown: { turn } } = current;
+    return previous?.scope === scope && previous.turn === turn
+      ? previous
+      : { scope, turn };
+  });
+  const read = createMemo((): WorkRead | undefined => {
+    const selected = selection();
+    if (!selected) return;
+    const { target, scope, turns, shown, model } = selected;
+    const { rightView, rightCollapsed } = layout();
+    const records = session.transcripts.get(target);
+    const reply = shown.turn
+      ? records?.state.repliesByID[shown.turn]
+      : undefined;
+    const message = reply?.message;
+    const prompt = message?.role === "assistant" && message.replyTo
+      ? records?.state.messagesByID[message.replyTo]
+      : undefined;
+    let title = "Reply";
+    if (rightView === "work" && !rightCollapsed) {
+      for (const part of prompt?.parts ?? []) {
+        const text = o.parts.presentation(part, toggles.state.prefs).text
+          ?.trim();
+        if (text) {
+          title = text.split(/\r?\n/, 1)[0];
+          break;
+        }
+      }
+    }
+    return {
+      target,
+      scope,
+      turns,
+      shown,
+      reply,
+      title,
+      visible: rightView === "work" && !rightCollapsed,
+      runs: shown.turn ? model?.runs(shown.turn) : undefined,
+      mountKey: mount(),
+    };
+  });
   const work: ShellWork = {
-    panel,
-    model: workModel,
-    shows(target, turn) {
-      const { rightView, rightCollapsed } = layout();
-      const selected = session.state.selection;
+    read,
+    runs: (target, turn) => workModel(target)?.runs(turn),
+    show(target) {
+      const current = selection();
       if (
-        rightView !== "work" || rightCollapsed ||
-        selected?.sidecarId !== target.sidecarId ||
-        selected.sessionID !== target.sessionID
-      ) return false;
-      const turns = workModel(target)?.turns() ?? [];
-      return panel.shown(sessionKey(target.sidecarId, target.sessionID), turns)
-        .turn === turn;
+        current &&
+        current.scope === sessionKey(target.sidecarId, target.sessionID)
+      ) {
+        panel.show(current.scope, target, current.turns);
+      }
+    },
+    step(delta) {
+      const current = selection();
+      if (current) {
+        panel.step(current.scope, delta, current.turns, current.shown);
+      }
+    },
+    shows(target, turn) {
+      const current = read();
+      return !!current?.visible &&
+        current.scope === sessionKey(target.sidecarId, target.sessionID) &&
+        current.shown.turn === turn;
     },
   };
   const drafts = createDrafts(solidState);

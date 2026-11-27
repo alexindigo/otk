@@ -48,6 +48,7 @@ import FeedbackStatus from "./FeedbackStatus.tsx";
 import { bindFeedback } from "../state/feedback.ts";
 import { useSessionPorts } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
+import { workOpenAction, workOpenTarget } from "../features/work.tsx";
 import type { ShellWork } from "../state/shell.ts";
 import SessionError from "./SessionError.tsx";
 import type { SessionErrorState } from "@otk/protocol";
@@ -520,37 +521,17 @@ export default function SessionView(props: {
     };
   };
   const { commands } = commandPorts;
-  const workTarget = (turn: string) =>
+  const workTarget = (turn: string, run?: string) =>
     props.sidecarId && props.info?.id
-      ? { sidecarId: props.sidecarId, sessionID: props.info.id, turn }
+      ? workOpenTarget(
+        { sidecarId: props.sidecarId, sessionID: props.info.id },
+        turn,
+        run,
+      )
       : undefined;
-  const workRuns = (turn: string) => {
+  const replyWork = (turn: string) => {
     const target = workTarget(turn);
-    return target && props.work?.model(target)?.runs(turn) || undefined;
-  };
-  const showWork = (turn: string, run?: string) => {
-    const target = workTarget(turn);
-    if (target) return commands.run("work.show", { ...target, run });
-  };
-  const workAction = (
-    target: NonNullable<ReturnType<typeof workTarget>>,
-    run?: string,
-  ) => {
-    const control = commands.control("work.show", { ...target, run }, {
-      target,
-      shown: () => props.work?.shows(target, target.turn) ?? false,
-      unshown: "The Work log did not open.",
-      recovery: "Try opening the Work log again.",
-    });
-    return {
-      ...control,
-      run: () => {
-        // Inspecting reply work is a reading intent. Keep this anchor instead
-        // of following new tail content behind the pane.
-        if (control.availability().available) following?.pause();
-        return control.run();
-      },
-    };
+    return target && props.work?.runs(target, turn);
   };
   const controls = new Map<string, MessageControl>();
   const reveal = ownedCommand(useCommandPorts(), {
@@ -585,17 +566,18 @@ export default function SessionView(props: {
       const reply = props.transcript?.projection.entry(message.id) ??
         projection().repliesByID[replyKey(message)];
       const key = reply?.key ?? replyKey(message);
-      const runs = workRuns(key);
+      const runs = target.replyOnly ? undefined : replyWork(key);
       const run = target.partID
         ? runs?.runOf(target.partID)
         : message.parts.map((part) => runs?.runOf(part.id)).find(Boolean);
-      if (run && reply && !target.replyOnly) {
+      if (run && reply) {
         await window?.reveal(key, {
           align: "nearest",
           intent: "user",
         });
         await controls.get(reply.message.id)?.revealFooter();
-        await showWork(key, run);
+        const open = workTarget(key, run);
+        if (open) await commands.run("work.show", open);
         return;
       }
       const ancestors = recordGroups().parents[key] ?? [];
@@ -1064,7 +1046,7 @@ export default function SessionView(props: {
                                                   turnID: turnID(),
                                                 });
                                                 const work = () => {
-                                                  const runs = workRuns(key);
+                                                  const runs = replyWork(key);
                                                   const target = workTarget(
                                                     key,
                                                   );
@@ -1076,7 +1058,17 @@ export default function SessionView(props: {
                                                         key,
                                                       ) ?? false,
                                                       action: (run?: string) =>
-                                                        workAction(target, run),
+                                                        workOpenAction(
+                                                          commands,
+                                                          props.work,
+                                                          workOpenTarget(
+                                                            target,
+                                                            key,
+                                                            run,
+                                                          ),
+                                                          () =>
+                                                            following?.pause(),
+                                                        ),
                                                       onFeedback: (
                                                         outcome: {
                                                           feedback:
