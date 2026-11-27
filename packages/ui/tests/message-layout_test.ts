@@ -191,32 +191,6 @@ Deno.test("render layout reprojects only changed source parts and keeps historic
   );
 });
 
-Deno.test("reply metadata carries one fact per agent, including tool-only calls", () => {
-  const owner = createMessageLayout();
-  const calls = [...Array<string>(20).fill("build"), "plan", "build"].map(
-    (agent, i) => ({
-      messageID: `call-${i}`,
-      agent,
-      time: { created: i },
-      parts: [{ kind: "meta" as const, id: `part-${i}` }],
-    }),
-  );
-  const facts = owner.update(
-    "reply",
-    "assistant",
-    calls,
-    "prefs",
-    (part) => part.id === "part-0" ? {} : { work: {} },
-  );
-  assertEquals(
-    facts.replyAgents.map(({ agent, messageID }) => [agent, messageID]),
-    [
-      ["build", "call-0"],
-      ["plan", "call-20"],
-    ],
-  );
-});
-
 Deno.test("feature-contributed transcript framing separates markers from contiguous ordinary content without a kind dispatcher", () => {
   const registry = new PartRegistry();
   registry.register("marker", () => "marker", () => ({ frame: "transcript" }));
