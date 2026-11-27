@@ -7,14 +7,16 @@ import {
   type Message,
   type Part,
 } from "@otk/protocol";
-import { createTranscriptProjection } from "@otk/client";
-import { PartRegistry } from "../registries/renderers.ts";
 import {
   activeProgressRecord,
+  createTranscriptProjection,
   hasActiveRecord,
+} from "@otk/client";
+import { PartRegistry } from "../registries/renderers.ts";
+import {
+  createMessageLayout,
   messageFrames,
-} from "../components/work-log.ts";
-import { createMessageLayout } from "../components/message-layout.ts";
+} from "../components/message-layout.ts";
 import {
   unknownPartFailure,
   unknownPartHasPreview,
@@ -299,7 +301,6 @@ Deno.test("reply copy carries only producer-declared content; row records join t
     (part) => parts.presentation(part, DEFAULT_PREFS),
   );
   assertEquals(context.frames.map((frame) => frame.transcript), [true]);
-  assertEquals(context.frames[0].groups[0].work, false);
   assertEquals(context.copyable, true);
 });
 Deno.test("only a plugin-reported running record is active work", () => {

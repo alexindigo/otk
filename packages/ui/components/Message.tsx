@@ -27,9 +27,9 @@ import type { UsageSummary } from "@otk/protocol";
 import {
   createMessageLayout,
   messageLayoutRole,
-  type ReplyStart as ReplyStartData,
-  type WorkRuns,
-} from "./work-log.ts";
+  type ReplyAgentSource,
+} from "./message-layout.ts";
+import type { WorkRuns } from "./work-log.ts";
 import MessageFooter, { type FooterCompletion } from "./MessageFooter.tsx";
 import { contextTarget } from "./context-target.ts";
 import type {
@@ -50,7 +50,10 @@ export interface MessageControl {
   revealFooter(): Promise<void>;
 }
 function ReplyStart(props: {
-  source: ReplyStartData;
+  source: ReplyAgentSource & {
+    timing?: import("@otk/protocol").TurnTiming;
+    outcomeTime?: import("@otk/protocol").OutcomeTime;
+  };
   sessionID: string;
 }) {
   const session = useOptionalSessionPorts();
@@ -189,7 +192,7 @@ export default function Message(
   };
   let usageControl: { open(): void } | undefined;
   const replySources = () => framing().replyAgents;
-  const replySource = (source: () => ReplyStartData) => (
+  const replySource = (source: () => ReplyAgentSource) => (
     <ReplyStart
       source={{
         ...source(),

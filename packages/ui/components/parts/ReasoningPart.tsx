@@ -13,7 +13,6 @@ export function registerReasoningPart(parts: PartRegistry): void {
     ),
     (part) => ({
       work: part.time,
-      timing: part.time,
       run: { lane: "thinking", label: "Thought" },
     }),
   );

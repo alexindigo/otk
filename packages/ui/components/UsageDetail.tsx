@@ -3,7 +3,7 @@ import "./TurnUsage.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { For, Show } from "solid-js";
 import { exactCount, type TurnUsage as Usage, usageTokens } from "@otk/client";
-import { timingExplanation, workingTimeValue } from "./work-log.ts";
+import { timingExplanation, workingTimeValue } from "@otk/client";
 import TimeValue from "./TimeValue.tsx";
 import UsageCost from "./UsageCost.tsx";
 import { errorFeedback, type FailureValue } from "@otk/client";
