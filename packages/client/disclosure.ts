@@ -179,6 +179,7 @@ export function createDisclosures({
     kind: DisclosureKind,
     identity: DisclosureIdentity,
     cause: unknown,
+    retry: () => Promise<void>,
   ): void;
 }): Disclosures {
   const clock = factory({ revision: 0 });
@@ -269,7 +270,15 @@ export function createDisclosures({
             if (current() && value.revision === revision) {
               value.error = error;
               value.failureOrder = ++failures;
-              onSaveFailure?.(kind, value.identity, error);
+              onSaveFailure?.(
+                kind,
+                value.identity,
+                error,
+                () =>
+                  current() && value.revision === revision
+                    ? set(open)
+                    : Promise.resolve(),
+              );
             }
           } finally {
             if (current() && value.revision === revision) {

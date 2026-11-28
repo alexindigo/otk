@@ -155,8 +155,8 @@ export function createShellState(
     `otk.disclosure.program:${JSON.stringify([scope, id])}`;
   const disclosures = createDisclosures({
     factory: solidState,
-    onSaveFailure: (kind, { scope, id }, cause) =>
-      o.reportOperation(operationFailure(cause, {
+    onSaveFailure: (kind, { scope, id }, cause, retry) => {
+      const retire = o.reportOperation(operationFailure(cause, {
         facts: {
           actionLabel: "Saving tree layout",
           target: kind === "projectBranch"
@@ -168,7 +168,15 @@ export function createShellState(
             : undefined,
         },
         taskID: kind === SESSION_TREE_DISCLOSURES.task ? id : undefined,
-      })),
+        recover: {
+          label: "Retry",
+          run: () => {
+            retire?.();
+            return retry();
+          },
+        },
+      }));
+    },
     durable: {
       [SESSION_TREE_DISCLOSURES.session]: treeStore("session"),
       [SESSION_TREE_DISCLOSURES.task]: treeStore("task"),

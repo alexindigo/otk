@@ -2,6 +2,29 @@
 import type { Locator, Page } from "@playwright/test";
 import { expect } from "../fixtures/evidence.ts";
 
+export async function controlledRegion(trigger: Locator): Promise<Locator> {
+  await expect(trigger).toHaveAttribute("aria-controls", /\S+/);
+  const id = (await trigger.getAttribute("aria-controls"))!;
+  const region = trigger.page().locator(`[id=${JSON.stringify(id)}]`);
+  await expect(region).toHaveCount(1);
+  return region;
+}
+
+export async function disclosureArrows(
+  trigger: Locator,
+  initiallyOpen: boolean,
+) {
+  await expect(trigger).toHaveAttribute("aria-expanded", String(initiallyOpen));
+  await trigger.focus();
+  await trigger.press(initiallyOpen ? "Alt+ArrowLeft" : "Alt+ArrowRight");
+  await expect(trigger).toHaveAttribute("aria-expanded", String(initiallyOpen));
+  for (const expanded of [!initiallyOpen, initiallyOpen]) {
+    await trigger.press(expanded ? "ArrowRight" : "ArrowLeft");
+    await expect(trigger).toHaveAttribute("aria-expanded", String(expanded));
+    await expect(trigger).toBeFocused();
+  }
+}
+
 /** The label rows share one pointer, keyboard, region and focus contract. */
 export async function labelDisclosure(
   trigger: Locator,
@@ -9,9 +32,7 @@ export async function labelDisclosure(
   sharedRegion = false,
 ): Promise<Locator> {
   await expect(trigger).toHaveAttribute("aria-expanded", String(initiallyOpen));
-  await expect(trigger).toHaveAttribute("aria-controls", /\S+/);
-  const id = (await trigger.getAttribute("aria-controls"))!;
-  const region = trigger.page().locator(`[id=${JSON.stringify(id)}]`);
+  const region = await controlledRegion(trigger);
   await expect(region).toHaveAttribute("role", "group");
   if (initiallyOpen) await trigger.press("ArrowLeft");
   if (!sharedRegion) await expect(region).toHaveAttribute("hidden", "");

@@ -67,12 +67,10 @@ export function actionControls(path: string, text: string): number[] {
 // The initial inventory is frozen at adoption; counts may only shrink.
 const PENDING: Record<string, number> = {
   "packages/ui/components/ChoiceFrame.tsx": 2,
-  "packages/ui/components/ChromeMeta.tsx": 1,
   "packages/ui/components/CommandMenu.tsx": 1,
   "packages/ui/components/ComposerNotice.tsx": 1,
   "packages/ui/components/ConnectionBadge.tsx": 1,
   "packages/ui/components/DeletedSession.tsx": 3,
-  "packages/ui/components/DisclosureToggle.tsx": 1,
   "packages/ui/components/EdgeTriangle.tsx": 1,
   "packages/ui/components/FailureContent.tsx": 2,
   "packages/ui/components/FeedbackStatus.tsx": 1,

@@ -114,7 +114,8 @@
   gap: var(--chrome-gap);
 }
 .otk-project-inbox[data-collapsed=true] .otk-inbox-scroll {
-  padding: 0 var(--space-1);
+  /* Compact rows reserve their own inline padding in their side tracks. */
+  padding: 0;
 }
 .otk-project-inbox[data-collapsed=true] .otk-inbox-footer {
   padding: var(--space-2) var(--space-1);
