@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Page } from "@playwright/test";
+import type { Page, WebSocketRoute } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import type { Frame } from "../../fixtures/wire.ts";
@@ -89,6 +89,9 @@ for (const mode of ["docked", "expanded"] as const) {
       });
       if (expanded) await expand.click();
       await chrome(page, 1, expanded);
+      await expect(
+        terminal.getByRole("button", { name: "New terminal in container" }),
+      ).toHaveCount(0);
       await terminal.getByRole("button", { name: "New terminal", exact: true })
         .click();
       await chrome(page, 2, expanded);
@@ -127,6 +130,91 @@ for (const mode of ["docked", "expanded"] as const) {
     }
   });
 }
+
+test(
+  "terminal.dock-chrome.container-target",
+  { tag: "@terminal" },
+  async ({ state, page }, info) => {
+    let browser: WebSocketRoute | undefined;
+    let createKey: string | undefined;
+    let containerID: string | undefined;
+    const unavailable = {
+      available: false,
+      reason: "The session's container is not running.",
+    };
+    await page.routeWebSocket("**/api/ws", (socket) => {
+      browser = socket;
+      const server = socket.connectToServer();
+      socket.onMessage((message) => {
+        const frame = JSON.parse(message.toString());
+        if (
+          frame.t === "request" && frame.method === "terminal.create" &&
+          frame.params.target === "container"
+        ) {
+          createKey = frame.ref.key;
+          delete frame.params.target;
+          server.send(JSON.stringify(frame));
+        } else server.send(message);
+      });
+      server.onMessage((message) => {
+        const frame = JSON.parse(message.toString());
+        if (frame.t === "welcome") {
+          (frame.sidecar.harness.capabilities ??= []).push("containerTerminal");
+        } else if (frame.t === "harness") {
+          frame.containerTerminal = unavailable;
+        } else if (frame.t === "request.result" && frame.outcome.ok) {
+          const value = frame.outcome.result;
+          if (createKey && frame.ref.key === createKey) {
+            containerID = value.id;
+            value.target = "container";
+          } else if (Array.isArray(value)) {
+            for (const entry of value) {
+              if (entry?.id === containerID) entry.target = "container";
+            }
+          }
+        }
+        socket.send(JSON.stringify(frame));
+      });
+    });
+    const id = await open(state, page, "Container terminal");
+    try {
+      const terminal = frame(page);
+      const control = terminal.getByRole("button", {
+        name: "New terminal in container",
+        exact: true,
+      });
+      await expect(control).toBeVisible();
+      await expect(control).toBeDisabled();
+      browser!.send(
+        JSON.stringify({
+          t: "harness",
+          state: "connected",
+          containerTerminal: { available: true },
+        }),
+      );
+      await expect(control).toBeEnabled();
+      await control.click();
+      await expect(tabs(page)).toHaveCount(2);
+      expect(containerID).toBeTruthy();
+      await expect(tabs(page).nth(1).locator("svg")).toBeVisible();
+      for (
+        const [theme, name] of [["otk-dark", "dark"], ["otk-light", "linen"]]
+      ) {
+        await state.product("prefs.set", { key: "theme", value: theme });
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-otk-theme",
+          theme,
+        );
+        await page.screenshot({
+          path: info.outputPath(`container-terminal-${name}.png`),
+          fullPage: true,
+        });
+      }
+    } finally {
+      await cleanup(state, id);
+    }
+  },
+);
 
 test("terminal.dock-chrome.zero-hide-and-reopen", {
   tag: "@terminal",

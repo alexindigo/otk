@@ -12,6 +12,7 @@ import {
 } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "@otk/harness-opencode-v2-server";
 import { SHIPPED_TEMPLATE } from "@otk/harness-opencode-docker";
+import { TerminalSocket } from "@otk/client";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "@std/path";
 import { stringify } from "@std/toml";
@@ -24,6 +25,7 @@ import {
 import { waitFor } from "../support/opencode.ts";
 import { resources, withResources } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
+import type { TerminalInfo } from "@otk/protocol";
 
 async function assertOwner(path: string, uid: number) {
   const stat = await Deno.lstat(path);
@@ -224,6 +226,7 @@ Deno.test("Other starts the container on restart with live shared config and pri
     left = await connect(a.app.url);
     assertEquals(await cacheState(), cacheBefore);
     await transcript(left, original.id, "dock-test output A");
+    const inside = await verifyTerminal(a.app.url, left, original.id, project);
 
     const aID = await a.list();
     assert(aID);
@@ -241,6 +244,13 @@ Deno.test("Other starts the container on restart with live shared config and pri
       60_000,
     );
     assert((await a.list()) && (await a.list()) !== aID);
+    await waitFor(
+      () =>
+        left.rpc<TerminalInfo[]>("terminal.list", { sessionID: original.id }),
+      (items) =>
+        items.find((item) => item.id === inside.id)?.status === "exited",
+      15_000,
+    );
     await prompt(
       left,
       original.id,
@@ -273,6 +283,65 @@ Deno.test("Other starts the container on restart with live shared config and pri
     );
   }));
 
+async function verifyTerminal(
+  url: string,
+  client: WsClient,
+  sessionID: string,
+  project: string,
+) {
+  const transport = new TerminalSocket({
+    base: new URL(url + "/api/"),
+    options: {
+      socket: (target) =>
+        Reflect.construct(WebSocket, [target, { headers: { Origin: url } }]),
+    },
+  });
+  resources().defer("stop Docker terminal transport", () => transport.stop());
+  async function shell(container: boolean) {
+    const info = await client.rpc<TerminalInfo>("terminal.create", {
+      sessionID,
+      cols: 80,
+      rows: 24,
+      ...(container ? { target: "container" } : {}),
+    });
+    if (container) assertEquals(info.target, "container");
+    else assert(info.target !== "container");
+    let connected = false;
+    let output = "";
+    const attachment = transport.attach(sessionID, info.id, {
+      reset() {
+        output = "";
+      },
+      resize() {},
+      write(bytes) {
+        output += new TextDecoder().decode(bytes);
+      },
+      meta(value) {
+        connected = value.connected ?? connected;
+      },
+    });
+    await waitFor(() => connected, Boolean, 10_000);
+    const predicate = container ? "test -f" : "test ! -f";
+    attachment.input(
+      new TextEncoder().encode(`${predicate} /run/.containerenv && pwd\r`),
+    );
+    await waitFor(
+      () => output,
+      (text) =>
+        text.replace(
+          // deno-lint-ignore no-control-regex -- Remove terminal mode changes before matching a complete output line.
+          /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/g,
+          "",
+        ).replaceAll("\r", "").split("\n").includes(project),
+      12_000,
+    );
+    attachment.close();
+    return info;
+  }
+  await shell(false);
+  return await shell(true);
+}
+
 async function verifyWrapper(name: string, policy: string, original: string) {
   const state = async () => {
     try {
@@ -284,23 +353,18 @@ async function verifyWrapper(name: string, policy: string, original: string) {
       throw error;
     }
   };
-  const entrypoint = await dockerPodman(
-    "inspect",
-    "--format",
-    "{{json .Path}}",
-    name,
-  );
-  const processes = async () =>
-    (await dockerPodman("top", name, "pid", "args")).split("\n").flatMap(
-      (line) => {
-        const [pid, path, command] = line.trim().split(/\s+/);
-        return JSON.stringify(path) === entrypoint && command === "serve"
-          ? [Number(pid)]
-          : [];
-      },
-    );
-  const [foreground] = await processes();
-  assert(foreground > 0);
+  const processes = async () => {
+    const top = await dockerPodman("top", name, "pid", "args");
+    return top.split("\n").flatMap((line) => {
+      const [pid, path, command, ...args] = line.trim().split(/\s+/);
+      if (!path?.endsWith("/opencode") && path !== "opencode") return [];
+      return command === "serve" ? [{ pid: Number(pid), args }] : [];
+    });
+  };
+  const initial = await processes();
+  assertEquals(initial.length, 1, "Expected one foreground opencode serve");
+  const [{ pid: foreground, args }] = initial;
+  assert(foreground > 0 && args.includes("--port"));
   try {
     for (
       const fixture of [
@@ -321,18 +385,15 @@ async function verifyWrapper(name: string, policy: string, original: string) {
         await dockerPodman("exec", name, "opencode", "api", "get", "/api/info"),
       );
       assertEquals(info.pid, foreground);
-      const cmdline = await dockerPodman("top", name, "args");
-      const match = cmdline.match(/opencode serve .*--port (\d+)/);
-      assert(match);
       const tui = await new Deno.Command("python3", {
         args: [
           new URL("./wrapper-tui.py", import.meta.url).pathname,
           name,
-          match[1],
+          args[args.indexOf("--port") + 1],
         ],
       }).output();
       assert(tui.success, new TextDecoder().decode(tui.stderr));
-      assertEquals(await processes(), [foreground]);
+      assertEquals(await processes(), initial);
       assertEquals(await state(), before);
     }
   } finally {

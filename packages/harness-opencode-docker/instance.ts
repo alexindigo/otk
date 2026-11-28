@@ -147,6 +147,28 @@ export class DockerInstance {
     ];
   }
 
+  get running(): boolean {
+    return this.#port !== undefined;
+  }
+
+  terminalArgv(
+    directory: string,
+    term: string,
+  ): readonly [string, ...string[]] {
+    return [
+      "podman",
+      "exec",
+      "-it",
+      "-w",
+      directory,
+      "-e",
+      `TERM=${term}`,
+      this.#name,
+      "bash",
+      "-l",
+    ];
+  }
+
   async start(signal: AbortSignal): Promise<void> {
     this.#ports.status?.("starting");
     try {

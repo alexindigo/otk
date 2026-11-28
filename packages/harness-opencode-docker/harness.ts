@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness, HarnessSink } from "@otk/harness";
+import { CapabilityRegistry } from "@otk/harness";
 import { OperationFailure } from "@otk/protocol";
 import type { DockerConfig } from "./config.ts";
 import { OPENCODE_VERSION } from "./templates.ts";
@@ -15,7 +16,14 @@ export function createDockerHarness(
   },
 ): Harness {
   const { config, statePath, makeInner } = options;
-  const instance = new DockerInstance(config, options);
+  let capabilitySink: HarnessSink | undefined;
+  const instance = new DockerInstance(config, {
+    ...options,
+    status: (status) => {
+      options.status?.(status);
+      capabilitySink?.capabilitiesChanged?.();
+    },
+  });
   const { serviceFile, db } = dockerPaths(config);
   // Capabilities and storage are needed by application composition before
   // start. The stock adapter's constructor performs no discovery or I/O.
@@ -39,6 +47,7 @@ export function createDockerHarness(
       throw new Error("Docker harness has already started or stopped");
     }
     boot = new AbortController();
+    capabilitySink = sink;
     const signal = boot.signal;
     startup = (async () => {
       try {
@@ -69,7 +78,7 @@ export function createDockerHarness(
       await release();
     })();
   const prompt = inner.capabilities.prompt;
-  const capabilities = prompt
+  const inherited = prompt
     ? Object.freeze({
       ...inner.capabilities,
       prompt: {
@@ -103,9 +112,19 @@ export function createDockerHarness(
       },
     })
     : inner.capabilities;
+  const registry = new CapabilityRegistry();
+  const reason = "The session's container is not running.";
+  registry.register("containerTerminal", {
+    status: () =>
+      instance.running ? { available: true } : { available: false, reason },
+    launch: (directory, term) =>
+      instance.running
+        ? { argv: instance.terminalArgv(directory, term) }
+        : { reason },
+  });
   return {
     storage: inner.storage?.bind(inner),
-    capabilities,
+    capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),
     core: {
       ...inner.core,
       kind: "opencode-in-docker",

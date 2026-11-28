@@ -418,9 +418,30 @@ for (const network of ["host", "pasta"] as const) {
         },
         log: (_level, message) => logs.push(message),
       });
-      assertEquals(harness.capabilities, stock.capabilities);
+      const { containerTerminal, ...delegated } = harness.capabilities;
+      assertEquals(delegated, stock.capabilities);
+      assertEquals(containerTerminal!.status().available, false);
       await harness.core.start(sink);
+      assertEquals(containerTerminal!.status(), { available: true });
+      assertEquals(
+        containerTerminal!.launch("/Some Project", "xterm-256color"),
+        {
+          argv: [
+            "podman",
+            "exec",
+            "-it",
+            "-w",
+            "/Some Project",
+            "-e",
+            "TERM=xterm-256color",
+            "otk-oc-work",
+            "bash",
+            "-l",
+          ],
+        },
+      );
       await harness.core.stop();
+      assertEquals(containerTerminal!.status().available, false);
       await harness.core.stop();
       assertEquals(trace, [
         "releases",

@@ -221,7 +221,19 @@ export class Connections {
   connection(state: HarnessState): void {
     this.harnessState = state;
     for (const source of this.sources) source.connection?.(state);
-    this.broadcast({ t: "harness", state });
+    this.publishHarness();
+  }
+  publishHarness(): void {
+    this.broadcast(this.#harnessFrame());
+  }
+  #harnessFrame(): Extract<ServerFrame, { t: "harness" }> {
+    const containerTerminal = this.backend.capabilities.containerTerminal
+      ?.status();
+    return {
+      t: "harness",
+      state: this.harnessState,
+      ...(containerTerminal ? { containerTerminal } : {}),
+    };
   }
   content(sessionID: string, event: ContentOp, clock?: ContentClock): void {
     // Attention routed to an ancestor depends on the child's metadata. Publish
@@ -501,7 +513,7 @@ export class Connections {
               },
             },
           });
-          this.#send(c, { t: "harness", state: this.harnessState });
+          this.#send(c, this.#harnessFrame());
           c.index.snapshot();
           this.#send(c, { t: "prefs", prefs: this.prefs.get() });
           await snapshots();

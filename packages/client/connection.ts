@@ -183,6 +183,21 @@ export class SidecarConnection {
   #welcomed = false;
   #subscriptions = new Set<string>();
   #capabilities = new Set<CapabilityName>();
+  #containerTerminal?: import("@otk/protocol").ContainerTerminalStatus;
+  #terminalStatusListeners = new Set<
+    (
+      status: import("@otk/protocol").ContainerTerminalStatus | undefined,
+    ) => void
+  >();
+  onContainerTerminal(
+    listener: (
+      status: import("@otk/protocol").ContainerTerminalStatus | undefined,
+    ) => void,
+  ): () => void {
+    this.#terminalStatusListeners.add(listener);
+    listener(this.#containerTerminal);
+    return () => this.#terminalStatusListeners.delete(listener);
+  }
   #messages?: MessagePolicy;
   #attachments?: import("@otk/protocol").AttachmentPolicy;
   #auth?: AuthStatus;
@@ -547,6 +562,14 @@ export class SidecarConnection {
         this.rpc.receive(frame);
         if (frame.t === "harness" && frame.state !== "connected") {
           this.attention.resetPermissionScopes();
+        }
+        if (frame.t === "harness") {
+          this.#containerTerminal = this.supports("containerTerminal")
+            ? frame.containerTerminal
+            : undefined;
+          for (const listener of this.#terminalStatusListeners) {
+            listener(this.#containerTerminal);
+          }
         }
         const accepted = this.sink.frame(frame);
         if (!current() || socket !== this.#socket) return;
