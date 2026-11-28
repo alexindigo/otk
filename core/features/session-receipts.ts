@@ -166,6 +166,9 @@ export const sentPromptReceipt = mappedReceipt<
       submission: {
         messageID: text(submission, "messageID")!,
         state: submission.state,
+        ...(submission.delivery === "queue" || submission.delivery === "steer"
+          ? { delivery: submission.delivery }
+          : {}),
       },
     };
   },

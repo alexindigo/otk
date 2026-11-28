@@ -68,7 +68,7 @@ for (const race of [false, true]) {
     assertEquals(order, ["dispatch", "inbox", "cancel", "inbox", "message"]);
   });
 }
-function fixture(variant = "default") {
+function fixture(variant = "default", staleBusy = false) {
   const calls: {
       path: string;
       body: Record<string, unknown> | undefined;
@@ -78,7 +78,10 @@ function fixture(variant = "default") {
   let fence = 0,
     agent = "build",
     model = { providerID: "fake", id: "scripted", variant },
-    fail = "";
+    fail = "",
+    busy = false,
+    queued = false,
+    race = false;
   const submissions: { sessionID: string; messageID: string }[] = [];
   const operation: OperationContext = {
     signal: new AbortController().signal,
@@ -110,6 +113,16 @@ function fixture(variant = "default") {
         return Promise.reject(new TypeError("transport lost"));
       }
       if (init?.method === "GET") {
+        if (path === "/api/session/active") {
+          return Promise.resolve(Response.json({
+            data: busy || race ? { ses_root: { type: "running" } } : {},
+          }));
+        }
+        if (path.endsWith("/inbox")) {
+          return Promise.resolve(
+            Response.json({ data: queued ? [{ id: "msg_queued" }] : [] }),
+          );
+        }
         if (/\/message$/.test(path)) {
           return Promise.resolve(Response.json({ data: [], cursor: {} }));
         }
@@ -126,6 +139,7 @@ function fixture(variant = "default") {
             data: {
               id: "ses_root",
               location: { directory: "/repo" },
+              time: staleBusy ? { busy: 2 } : { busy: 1, idle: 2 },
               agent,
               model,
             },
@@ -148,7 +162,9 @@ function fixture(variant = "default") {
       }
       return Promise.resolve(
         path.endsWith("/prompt")
-          ? Response.json({ data: {} })
+          ? Response.json({
+            data: race ? { id: body.id, delivery: body.delivery } : {},
+          })
           : new Response(null, { status: 204 }),
       );
     },
@@ -168,11 +184,70 @@ function fixture(variant = "default") {
     calls,
     receipts,
     operation,
+    busy: () => busy = true,
+    queued: () => queued = true,
+    race: () => race = true,
     fail: (path: string) => {
       fail = path;
     },
   };
 }
+Deno.test("V2 idle handoff reports native queue admission when another client starts first", async () => {
+  const f = fixture();
+  f.race();
+  const messageID = "msg_0123456789abcdefghij";
+  const result = await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    messageID,
+    mode: "normal",
+    delivery: "idle",
+    parts: [{ kind: "text", text: "Do not replay this send" }],
+  }, f.operation);
+  assertEquals(result, { messageID, state: "queued", delivery: "queue" });
+  assertEquals(
+    f.calls.filter(({ path }) => path.endsWith("/prompt")).length,
+    1,
+  );
+});
+Deno.test("V2 idle handoff rejects a selection change before any effect if another client wins", async () => {
+  for (const predecessor of ["busy", "queued"] as const) {
+    const f = fixture();
+    f[predecessor]();
+    const failure = await assertRejects(() =>
+      f.prompt.prompt({
+        sessionID: "opcv2-ses_root",
+        mode: "normal",
+        delivery: "idle",
+        agent: "plan",
+        parts: [{ kind: "text", text: "Do not change the active turn" }],
+      }, f.operation), OperationFailure);
+    assertEquals(failure.outcome, "rejected");
+    assertEquals(failure.code, "session.busy");
+    assertEquals(
+      f.calls.map(({ path }) => path.split("/").at(-1)),
+      predecessor === "busy"
+        ? ["ses_root", "inbox", "active"]
+        : ["ses_root", "inbox"],
+    );
+    assertEquals(f.receipts, []);
+  }
+});
+Deno.test("V2 idle handoff uses the live roster after an interrupted turn leaves a busy timestamp", async () => {
+  const f = fixture("default", true);
+  await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    mode: "normal",
+    delivery: "idle",
+    agent: "plan",
+    parts: [{ kind: "text", text: "Send after the previous turn stopped" }],
+  }, f.operation);
+  const effects = f.calls.filter(({ body }) => body);
+  assertEquals(effects.map(({ path }) => path.split("/").at(-1)), [
+    "agent",
+    "prompt",
+  ]);
+  assertEquals(effects[1].body?.delivery, undefined);
+});
 Deno.test("V2 prepares then separately fences changed agent/model/variant and sends exact prompt without selection fields", async () => {
   const f = fixture();
   const input = {

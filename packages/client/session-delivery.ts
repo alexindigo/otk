@@ -1,43 +1,110 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  type ContentClock,
+  type PromptDelivery,
+  type PromptInput,
+  type PublicFailure,
   randomID,
   type SubmissionReceipt,
+  type UserMessage,
   type WithdrawReceipt,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import type { TranscriptOwner } from "./transcript.ts";
 import type { Selection } from "./session.ts";
+import { RequestFailure } from "./failures.ts";
+import type { PendingSend } from "./pending-send.ts";
+import { refusedSend, type SendOutcome } from "./send-outcome.ts";
+import type { ClientIntent, Operation } from "./requests.ts";
+import type { DraftRecovery } from "./drafts.ts";
+import type { Feedback } from "./failures.ts";
 import {
-  errorFeedback,
-  failureValue,
   operationFailure,
   operationNotice,
   type OperationReportPort,
   presentFailure,
 } from "./failure-features.ts";
-import type { Feedback } from "./failures.ts";
-import { RequestFailure } from "./failures.ts";
-import type { PendingSend } from "./pending-send.ts";
-import { refusedSend, type SendOutcome } from "./send-outcome.ts";
-import type { ClientIntent } from "./requests.ts";
 
-/** This is an observation deadline, never a mutation timeout or permission to resend. */
 export const SEND_OBSERVATION_MS = 10_000;
+type Phase =
+  | "preparing"
+  | "queued"
+  | "dispatching"
+  | "confirmed"
+  | "started"
+  | "failed"
+  | "unconfirmed"
+  | "withdrawn";
+export interface SendPresentation {
+  readonly phase: Phase;
+  readonly label?: string;
+  readonly recall?: () => void;
+  readonly recalling?: boolean;
+}
+export type SendNotice = Feedback & { secondaryAction?: Feedback["action"] };
+type Notice = (id: string, feedback?: SendNotice) => void;
+export interface SendCustody {
+  admit?(messageID: string, check: () => void, intent?: ClientIntent): void;
+  outcome(value: SendOutcome): boolean | void;
+  recovery?(): DraftRecovery | undefined;
+}
+export interface SendDispatch {
+  (intent?: ClientIntent): void;
+  track(
+    operation: Operation<SubmissionReceipt | null>,
+  ): Promise<SubmissionReceipt | null>;
+}
+type Action = (dispatch: SendDispatch) => Promise<SubmissionReceipt | null>;
+const waitForIdle = Symbol("wait for native idle");
+export interface QueueAdmission {
+  readonly prompt: PromptInput;
+  /** Current facts, not the selected tab or any later editable input. */
+  ready(): "wait" | "runnable" | "steer" | "unknown";
+}
 export interface DeliveryReceipt {
   id: string;
   messageID?: string;
   phase: "submitted" | "accepted" | "queued" | "admitted" | "presented";
-  clock?: ContentClock;
+  clock?: import("@otk/protocol").ContentClock;
   feedback?: Feedback;
   entry?: boolean;
-  outcome?: SendOutcome;
-  settled?: boolean;
 }
-export interface SendCustody {
-  admit?(messageID: string, check: () => void, intent?: ClientIntent): void;
-  outcome(value: SendOutcome): boolean | void;
+export interface SavedSend {
+  id: string;
+  messageID?: string;
+  entry?: PendingSend;
+  prompt?: PromptInput;
+  forwarded: boolean;
+  attempted: boolean;
+  phase: Phase;
+  mode?: PromptDelivery;
+  intent?: ClientIntent;
+  failure?: PublicFailure;
 }
+interface Record extends SavedSend {
+  action?: Action;
+  queue?: QueueAdmission;
+  custody?: SendCustody;
+  taken?: boolean;
+  result?: SubmissionReceipt | null;
+  exchangeFinished?: boolean;
+  done: ReturnType<typeof Promise.withResolvers<SendOutcome>>;
+  exchange: ReturnType<typeof Promise.withResolvers<void>>;
+  timer?: unknown;
+  untrack?: () => void;
+  check?: Promise<void>;
+  withdrawal?: Promise<Withdrawal>;
+  busyWitness?: boolean;
+  nativeWait?: boolean;
+  recorded?: boolean;
+  stopUnconfirmed?: boolean;
+  retractFailure?: () => void;
+}
+type Withdrawal = {
+  messageID: string;
+  state: WithdrawReceipt["state"];
+  custody: boolean;
+  restored?: true;
+};
 export interface SessionDelivery {
   readonly state: {
     receipts: readonly DeliveryReceipt[];
@@ -47,857 +114,893 @@ export interface SessionDelivery {
   };
   subscribe(listener: () => void): () => void;
   send(
-    action: (
-      dispatch: (intent?: ClientIntent) => void,
-    ) => Promise<SubmissionReceipt | null>,
+    action: Action,
     entry?: PendingSend,
     messageID?: string,
     custody?: SendCustody,
+    queue?: QueueAdmission,
   ): Promise<SendOutcome>;
-  /** Reattach receipt observation only; never replay the submission preparation. */
+  presentation(messageID: string): SendPresentation | undefined;
+  ownsFailure(diagnosticID: string): boolean;
   resume(
     saved: PendingSend | { messageID: string },
     result?: Promise<SubmissionReceipt | null>,
     custody?: SendCustody,
   ): void;
-  /** The viewport reports real visible native sources through its existing port. */
+  restore(
+    saved: SavedSend,
+    result?: Promise<SubmissionReceipt | null>,
+    custody?: SendCustody,
+    action?: Action,
+    queue?: QueueAdmission,
+  ): Promise<SendOutcome>;
+  snapshot(): readonly SavedSend[];
   presented(ids: readonly string[]): void;
   reload(): Promise<void>;
-  withdraw(): Promise<
-    readonly {
-      messageID: string;
-      state: WithdrawReceipt["state"];
-      custody: boolean;
-      restored?: true;
-    }[]
-  >;
+  withdraw(): Promise<readonly Withdrawal[]>;
   stop(): void;
 }
-/** Source-free submission receipts borrow the canonical projection and read owner. */
+
 export function createSessionDelivery(input: {
   target: Selection;
-  reportOperation?: OperationReportPort;
   title(): string | undefined;
   transcript(): TranscriptOwner | undefined;
   withdraw?(messageID: string): Promise<WithdrawReceipt>;
   interruptLateStart?(): void;
-  /** The canonical native prompt once its applied model is known, never speculative input. */
-  committed?(message: import("@otk/protocol").UserMessage): void;
+  committed?(message: UserMessage): void;
+  notice?: Notice;
+  reportOperation?: OperationReportPort;
+  working?(): boolean;
+  observeReady?(listener: () => void): () => void;
   factory?: StateFactory;
   clock?: {
     set(run: () => void, ms: number): unknown;
     clear(timer: unknown): void;
   };
 }): SessionDelivery {
-  const store = createState({
-    receipts: [] as DeliveryReceipt[],
-    follow: 0,
-    last: undefined as DeliveryReceipt | undefined,
-  });
+  const records = new Map<string, Record>();
   const binding = (input.factory ?? createState)({ revision: 0 });
-  const commit = (change: (state: typeof store.state) => void) => {
-    store.update(change);
-    binding.update((s) => {
-      s.revision++;
-    });
+  const changed = () => binding.update((value) => value.revision++);
+  const clock = input.clock ?? {
+    set: (run: () => void, ms: number) => setTimeout(run, ms),
+    clear: (timer: unknown) =>
+      clearTimeout(timer as ReturnType<typeof setTimeout>),
   };
-  const clock = input.clock ??
-    {
-      set: (run: () => void, ms: number) => setTimeout(run, ms),
-      clear: (id: unknown) => clearTimeout(id as ReturnType<typeof setTimeout>),
-    };
-  const timers = new Map<string, unknown>(),
-    pins = new Map<string, () => void>();
-  const outcomes = new Map<
-    string,
-    ReturnType<typeof Promise.withResolvers<SendOutcome>>
-  >();
-  // Presentation receipts may disappear; execution and custody do not.
-  type Watch = {
-    messageID: string;
-    custody?: SendCustody;
-    dispatched: boolean;
-    stopping: boolean;
-    settled: ReturnType<typeof Promise.withResolvers<void>>;
-    result?: SubmissionReceipt | null;
-    entry?: PendingSend;
-    retired?: boolean;
-    rejected?: boolean;
-    committed?: boolean;
-    stopUnconfirmed?: boolean;
+  let follow = 0, stopped = false, scheduled = false;
+  let transcript: TranscriptOwner | undefined;
+  let releaseTranscript: (() => void) | undefined;
+  let releaseReady: (() => void) | undefined;
+
+  const current = (record: Record) =>
+    !stopped && records.get(record.id) === record;
+  const disconnectObservation = (record: Record) => {
+    if (record.timer !== undefined) clock.clear(record.timer);
+    record.timer = undefined;
+    record.untrack?.();
+    record.untrack = undefined;
   };
-  const watches = new Map<string, Watch>();
-  const observations = new Map<string, () => void>();
-  const observe = (id: string, outcome: SendOutcome) => {
-    if (
-      outcome.kind === "committed" || outcome.kind === "started" ||
-      outcome.kind === "withdrawn" || outcome.kind === "refused" ||
-      outcome.kind === "canceled" ||
-      outcome.kind === "failed" && outcome.certainty === "definite"
-    ) {
-      observations.get(id)?.();
-      observations.delete(id);
-    }
-    const watch = watches.get(id);
-    if (!watch) return;
-    if (
-      outcome.kind === "started" || outcome.kind === "withdrawn" ||
-      outcome.kind === "refused" || outcome.kind === "canceled" ||
-      outcome.kind === "failed" && outcome.certainty === "definite"
-    ) {
-      watches.delete(id);
-      watch.retired = true;
-      commit(() => {});
-    }
-    return watch.custody?.outcome(outcome);
+  const resolved = (record: Record) =>
+    ["confirmed", "started", "withdrawn"].includes(record.phase);
+  const terminal = (record: Record) =>
+    record.phase === "failed" || record.phase === "withdrawn";
+  const clearNotice = (record: Record) => {
+    if (!record.failure) return;
+    record.failure = undefined;
+    record.retractFailure?.();
+    record.retractFailure = undefined;
+    if (!input.reportOperation) input.notice?.(record.id);
   };
-  const finish = (id: string, outcome: SendOutcome) => {
-    const restored = observe(id, outcome);
-    const pending = outcomes.get(id);
-    if (
-      outcome.kind === "unconfirmed" ||
-      outcome.kind === "failed" && outcome.certainty === "uncertain"
-    ) {
-      const facts = {
-        actionLabel: "Sending message",
-        reason: outcome.reason,
-        target: { ...input.target, label: input.title() },
-        outcome: "unknown" as const,
-        recovery:
-          "Check the session's latest messages before sending it again.",
-      };
-      const retry = outcome.kind === "failed" ? outcome.retry : undefined;
-      const retire = input.reportOperation?.(
-        operationFailure(
-          new RequestFailure(
-            outcome.failure ?? {
-              code: "send.unconfirmed",
-              diagnosticID: id,
-              retry: "none",
-              facts,
-            },
-          ),
-          {
-            facts,
-            occurrence: outcome.kind === "failed" && outcome.failure
-              ? outcome.failure.diagnosticID
-              : id,
-            recover: retry && { label: "Retry", run: retry },
-          },
-        ),
-      );
-      if (retire) observations.set(id, retire);
-    }
-    if (!pending) return restored;
-    outcomes.delete(id);
-    pending.resolve(outcome);
-    update(id, (receipt) => receipt.outcome = outcome);
-    return restored;
-  };
-  // Native queue/admission can precede applied selection metadata. Presentation
-  // releases the visible receipt, not this identity-only bookkeeping obligation.
-  const applied = new Set<string>();
-  let transcript: TranscriptOwner | undefined,
-    release: (() => void) | undefined,
-    stopped = false;
-  let visible = new Set<string>();
-  const update = (id: string, change: (receipt: DeliveryReceipt) => void) =>
-    commit((s) => {
-      const receipt = s.receipts.find((r) => r.id === id);
-      if (receipt) change(receipt);
-    });
-  const clear = (id: string) => {
-    if (timers.has(id)) clock.clear(timers.get(id));
-    timers.delete(id);
-    pins.get(id)?.();
-    pins.delete(id);
-  };
-  const committedMessage = (id: string) => {
-    const message = transcript?.projection.state.messagesByID[id];
-    return message?.sessionID === input.target.sessionID &&
+  const nativePrompt = (record: Record) => {
+    const id = record.messageID;
+    const message = id
+      ? transcript?.projection.state.messagesByID[id]
+      : undefined;
+    return id && message?.role === "user" &&
+        message.sessionID === input.target.sessionID &&
         transcript?.projection.committed(id)
       ? message
       : undefined;
   };
+  const sendFailure = (
+    record: Record,
+    code: string,
+    reason: string,
+    unknown = false,
+  ): PublicFailure => ({
+    code,
+    diagnosticID: record.id,
+    retry: "none",
+    facts: {
+      actionLabel: "Sending prompt",
+      target: { ...input.target, label: input.title() },
+      ...(unknown
+        ? {
+          outcome: "unknown",
+          recovery: "Check this send before sending it again.",
+        }
+        : {}),
+      reason,
+    },
+  });
+  const feedback = (record: Record): SendNotice | undefined => {
+    if (!record.failure || resolved(record) || record.phase === "queued") {
+      return;
+    }
+    const shown = presentFailure(record.failure, { surface: "notification" });
+    const recovery = record.custody?.recovery?.();
+    const recover = (run: () => void) => () => {
+      run();
+      clearNotice(record);
+      changed();
+    };
+    const action = record.phase === "unconfirmed" && !record.stopUnconfirmed
+      ? { label: "Check send", run: () => check(record) }
+      : recovery
+      ? { label: "Recover draft", run: recovery.run }
+      : undefined;
+    return {
+      ...shown,
+      action,
+      secondaryAction: recovery &&
+        { label: "Discard draft", run: recover(recovery.discard) },
+    };
+  };
+  const notifyFailure = (id: string, value: SendNotice) => {
+    if (!input.reportOperation) return input.notice?.(id, value);
+    const options = {
+      occurrence: `send/${input.target.sessionID}/${id}`,
+      facts: { target: input.target },
+      recover: value.action,
+      discard: value.secondaryAction,
+    };
+    return input.reportOperation(
+      value.failure?.value.code === "send.not-submitted"
+        ? operationNotice("warning", "Prompt not sent", {
+          ...options,
+          cause: value,
+        })
+        : operationFailure(value, options),
+    );
+  };
+  const publishFailure = (record: Record) => {
+    const value = feedback(record);
+    if (value) {
+      record.retractFailure = notifyFailure(record.id, value) ||
+        record.retractFailure;
+    }
+  };
+
+  const check = (record: Record): Promise<void> => {
+    if (!current(record) || resolved(record) || terminal(record)) {
+      return Promise.resolve();
+    }
+    if (record.check) return record.check;
+    const work = Promise.resolve().then(async () => {
+      if (!current(record) || resolved(record)) return;
+      bind();
+      await (record.messageID
+        ? transcript?.reconcile([record.messageID])
+        : transcript?.refetch());
+    }).catch((cause) => {
+      console.debug("Send observation could not get the native record", cause);
+    }).finally(() => {
+      if (record.check === work) record.check = undefined;
+      inspect();
+    });
+    record.check = work;
+    return work;
+  };
+  const fail = (
+    record: Record,
+    value: Extract<
+      SendOutcome,
+      { kind: "failed" | "unconfirmed" | "refused" | "canceled" }
+    >,
+  ) => {
+    if (
+      !current(record) || resolved(record) ||
+      record.phase === "queued" && record.nativeWait &&
+        !(value.kind === "unconfirmed" && value.stop)
+    ) return;
+    disconnectObservation(record);
+    if (value.kind === "canceled") {
+      record.phase = "withdrawn";
+      if (record.messageID) transcript?.cancelSend?.(record.messageID);
+      clearNotice(record);
+      record.custody?.outcome(value);
+      record.done.resolve(value);
+      records.delete(record.id);
+      changed();
+      schedule();
+      return;
+    }
+    const uncertain = value.kind === "unconfirmed" ||
+      value.kind === "failed" && value.certainty === "uncertain";
+    record.phase = uncertain ? "unconfirmed" : "failed";
+    const fallback = sendFailure(
+      record,
+      uncertain ? "send.unconfirmed" : "send.refused",
+      value.reason,
+      uncertain,
+    );
+    record.failure = value.failure
+      ? {
+        ...value.failure,
+        facts: { ...fallback.facts, ...value.failure.facts },
+      }
+      : fallback;
+    record.custody?.outcome(value);
+    record.done.resolve(value);
+    publishFailure(record);
+    changed();
+    schedule();
+  };
+  const attempt = (record: Record) => {
+    if (
+      !current(record) || record.attempted || resolved(record) ||
+      record.nativeWait || terminal(record)
+    ) return;
+    record.attempted = true;
+    record.timer = clock.set(() => {
+      record.timer = undefined;
+      // A lost read response must not also hold the UI verdict forever. Keep
+      // the in-flight read attached; its late evidence still wins.
+      void check(record);
+      inspect();
+      if (
+        !current(record) || record.phase !== "dispatching" || record.withdrawal
+      ) return;
+      fail(record, {
+        kind: "unconfirmed",
+        reason:
+          "The message has not been observed in the native session within ten seconds.",
+      });
+    }, SEND_OBSERVATION_MS);
+  };
+  const admitQueue = (record: Record, mode?: PromptDelivery) => {
+    if (
+      !current(record) || resolved(record) || terminal(record) ||
+      !record.messageID
+    ) return;
+    const next = mode ?? record.mode;
+    if (
+      record.phase === "queued" && record.nativeWait && record.mode === next
+    ) return;
+    record.nativeWait = true;
+    record.mode = next;
+    record.phase = "queued";
+    disconnectObservation(record);
+    clearNotice(record);
+    record.done.resolve({ kind: "accepted", messageID: record.messageID });
+    changed();
+  };
+  const confirm = (record: Record, message: UserMessage) => {
+    if (message.inbox) {
+      admitQueue(record, message.inbox.delivery);
+      return;
+    }
+    if (record.phase !== "started" && record.phase !== "confirmed") {
+      const waiting = record.nativeWait;
+      record.phase = "confirmed";
+      disconnectObservation(record);
+      clearNotice(record);
+      record.custody?.outcome({ kind: "committed", messageID: message.id });
+      if (record.entry || record.exchangeFinished) {
+        record.done.resolve({ kind: "committed", messageID: message.id });
+      }
+      changed();
+      if (waiting) input.notice?.(`${record.id}/recall`);
+    }
+    if (!record.recorded && message.model && input.committed) {
+      record.recorded = true;
+      try {
+        input.committed(message);
+      } catch (cause) {
+        console.error("Prompt admission bookkeeping", cause);
+      }
+    }
+    if (
+      record.phase !== "started" && !record.withdrawal &&
+      transcript?.projection.startedExact(message.id)
+    ) {
+      record.phase = "started";
+      record.custody?.outcome({ kind: "started", messageID: message.id });
+      if (record.entry || record.exchangeFinished) {
+        record.done.resolve({ kind: "started", messageID: message.id });
+      }
+      if (record.stopUnconfirmed) input.interruptLateStart?.();
+      changed();
+    }
+  };
   const inspect = () => {
     if (stopped) return;
-    for (const [id, watch] of watches) {
-      const { messageID, entry, result } = watch;
-      const known = result?.state !== "unconfirmed" && !!(entry || result);
+    for (const record of records.values()) {
+      if (record.phase === "withdrawn") continue;
+      const message = nativePrompt(record);
+      if (message) confirm(record, message);
+      if (record.phase === "started" && input.working?.()) {
+        record.busyWitness = true;
+      }
       if (
-        !watch.stopping && committedMessage(messageID) &&
-        transcript?.projection.started(messageID)
+        record.phase === "started" &&
+        (record.entry || record.exchangeFinished) &&
+        (!record.queue || settledTurn(record)) &&
+        (!input.committed || record.recorded || !record.entry)
       ) {
-        if (watch.stopUnconfirmed && !known) continue;
-        // Start ends withdrawal eligibility and draft custody. It does not
-        // settle the captured submission while its RPC is still in flight.
-        observe(id, { kind: "started", messageID });
-        if (watch.stopUnconfirmed) input.interruptLateStart?.();
-      } else if (!watch.committed && committedMessage(messageID)) {
-        watch.committed = true;
-        observe(id, { kind: "committed", messageID });
+        records.delete(record.id);
+        changed();
       }
     }
-    for (const receipt of [...store.state.receipts]) {
-      if (!receipt.messageID || receipt.phase === "presented") continue;
-      const message = committedMessage(receipt.messageID);
-      if (!message) continue;
-      if (receipt.phase !== "admitted") {
-        update(receipt.id, (r) => {
-          r.phase = "admitted";
-          r.clock = transcript?.state.clock;
-          r.feedback = undefined;
-        });
-        if (input.committed && message.role === "user") applied.add(message.id);
-      }
-      if (receipt.settled) {
-        finish(receipt.id, { kind: "committed", messageID: message.id });
-      }
-      if (visible.has(receipt.messageID)) {
-        if (receipt.settled) clear(receipt.id);
-        commit((s) => {
-          s.last = { ...receipt, phase: "presented", feedback: undefined };
-          if (receipt.settled) {
-            s.receipts = s.receipts.filter((r) => r.id !== receipt.id);
-          }
-        });
-      }
-    }
-    for (const id of applied) {
-      const message = committedMessage(id);
-      if (
-        message?.role !== "user" || !message.model
-      ) continue;
-      applied.delete(id);
-      try {
-        input.committed?.(message);
-      } catch (cause) {
-        console.error("Prompt admission bookkeeping diagnostic", cause);
-      }
-    }
+    schedule();
   };
   const bind = () => {
     const next = input.transcript();
     if (next !== transcript) {
-      release?.();
+      releaseTranscript?.();
       transcript = next;
-      release = next?.subscribe(inspect);
+      for (const record of records.values()) {
+        if (
+          record.entry && record.phase !== "withdrawn" &&
+          !next?.projection.committed(record.entry.message.id)
+        ) {
+          next?.send?.(record.entry);
+        }
+      }
+      releaseTranscript = next?.subscribe(inspect);
     }
     inspect();
   };
-  const unavailable = (id: string) => {
-    const current = store.state.receipts.find((receipt) => receipt.id === id);
-    if (
-      !current?.settled && current?.messageID &&
-      committedMessage(current.messageID)
-    ) {
-      update(id, (receipt) => receipt.settled = true);
-      inspect();
-      return;
+  const settledTurn = (record: Record): boolean => {
+    if (input.working?.()) return false;
+    // A short gap after forwarding/assistant creation is not permission for
+    // V1 to write the next prompt through to the original runner.
+    return !!record.messageID &&
+      (record.busyWitness === true ||
+        transcript?.projection.finished(record.messageID) === true);
+  };
+  const blocks = (record: Record) =>
+    !terminal(record) && (record.phase !== "started" || !settledTurn(record));
+  const eligibility = (record: Record): ReturnType<QueueAdmission["ready"]> => {
+    const ready = record.queue?.ready() ?? "runnable";
+    if (ready === "wait" || ready === "unknown" && record.phase === "queued") {
+      return "wait";
     }
-    update(id, (receipt) => {
-      if (receipt.phase === "presented") return;
-      receipt.feedback = presentFailure({
-        code: "send.observation",
-        retry: "none",
-        diagnosticID: receipt.id,
-        facts: {
-          actionLabel: "Sending prompt",
-          target: { ...input.target, label: input.title() },
-          ...(receipt.phase === "admitted"
-            ? {}
-            : { outcome: "unknown" as const }),
-          reason: receipt.phase === "admitted"
-            ? "The sent message was admitted, but its presentation has not been observed."
-            : "The message has not been observed in opencode's transcript.",
-          recovery:
-            "Reload this session's latest messages. Do not send it again.",
-        },
-      }, { surface: "record", view: input.target });
+    for (const previous of records.values()) {
+      if (previous === record) break;
+      if (!blocks(previous)) continue;
+      // Only the explicitly requested steer may join a forwarded turn.
+      if (
+        ready === "steer" && previous.forwarded &&
+        previous.phase !== "unconfirmed"
+      ) continue;
+      return "wait";
+    }
+    return ready;
+  };
+  function schedule() {
+    if (
+      scheduled || stopped ||
+      ![...records.values()].some((record) => !!record.action)
+    ) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      for (const record of records.values()) {
+        if (!record.action || record.withdrawal) continue;
+        if (eligibility(record) === "wait") break;
+        launch(record);
+        break;
+      }
     });
-    const failure = store.state.receipts.find((receipt) => receipt.id === id)
-      ?.feedback?.failure?.value;
-    finish(id, {
-      kind: "failed",
-      certainty: "uncertain",
-      reason: failure?.facts?.reason ??
-        "The native message has not been observed.",
-      retry: () => void owner.reload(),
-      ...(failure ? { failure } : {}),
+  }
+
+  const take = (record: Record, intent?: ClientIntent) => {
+    if (record.taken || !record.messageID) return;
+    record.intent = intent ?? record.entry?.intent;
+    record.custody?.admit?.(
+      record.messageID,
+      () => void check(record),
+      record.intent,
+    );
+    record.taken = true;
+  };
+  const launch = (record: Record) => {
+    const action = record.action;
+    if (!action || !current(record)) return;
+    record.action = undefined;
+    let tracked = false;
+    const dispatch = Object.assign((intent?: ClientIntent) => {
+      if (!current(record) || record.withdrawal || terminal(record)) {
+        throw new Error("The send is no longer pending.");
+      }
+      if (record.forwarded) return;
+      const ready = record.queue?.ready();
+      if (
+        ready === "wait" || ready === "unknown" && record.phase === "queued"
+      ) {
+        throw waitForIdle;
+      }
+      take(record, intent);
+      record.forwarded = true;
+      record.phase = "dispatching";
+      changed();
+      // Standalone callers can use the callback directly as their effect fence.
+      if (!record.queue) attempt(record);
+    }, {
+      track(operation: Operation<SubmissionReceipt | null>) {
+        tracked = true;
+        const progress = () => {
+          if (operation.state.progress?.code === "prompt-attempted") {
+            attempt(record);
+          }
+        };
+        const unsubscribe = operation.subscribe(progress);
+        record.untrack = unsubscribe;
+        progress();
+        return operation.result;
+      },
     });
+    void (async () => {
+      try {
+        const result = await action(dispatch);
+        record.exchangeFinished = true;
+        record.result = result;
+        if (!current(record) || terminal(record)) return;
+        if (result && result.state !== "unconfirmed" && !record.entry) {
+          record.messageID = result.messageID;
+        }
+        if (record.withdrawal) return;
+        bind();
+        if (!current(record) || resolved(record)) {
+          if (record.messageID) {
+            record.done.resolve({
+              kind: "committed",
+              messageID: record.messageID,
+            });
+          }
+          return;
+        }
+        if (result?.state === "started" && record.messageID) {
+          const outcome = {
+            kind: "started",
+            messageID: record.messageID,
+          } as const;
+          disconnectObservation(record);
+          clearNotice(record);
+          record.phase = "started";
+          record.custody?.outcome(outcome);
+          record.done.resolve(outcome);
+          changed();
+        } else if (
+          result?.state === "queued" && result.messageID === record.messageID
+        ) {
+          admitQueue(record, result.delivery);
+          void check(record);
+        } else if (result?.state === "unconfirmed" || !record.messageID) {
+          fail(record, {
+            kind: "unconfirmed",
+            reason: result?.state === "unconfirmed"
+              ? result.reason
+              : "The operation finished without an identifiable native message.",
+          });
+        } else {
+          if (record.phase === "preparing") record.phase = "dispatching";
+          if (result?.state === "accepted" || !tracked) attempt(record);
+          if (record.entry || !transcript) {
+            record.done.resolve({
+              kind: "accepted",
+              messageID: record.messageID,
+            });
+          }
+          changed();
+          void check(record);
+        }
+      } catch (cause) {
+        if (cause === waitForIdle && current(record) && !record.withdrawal) {
+          take(record);
+          record.action = action;
+          record.phase = "queued";
+          record.done.resolve({
+            kind: "accepted",
+            messageID: record.messageID!,
+          });
+          changed();
+          return;
+        }
+        record.exchangeFinished = true;
+        if (resolved(record) && record.messageID) {
+          record.done.resolve({
+            kind: "committed",
+            messageID: record.messageID,
+          });
+          return;
+        }
+        if (
+          !current(record) || resolved(record) || terminal(record) ||
+          record.withdrawal
+        ) return;
+        if (!record.forwarded) {
+          transcript?.cancelSend?.(record.messageID!);
+          fail(record, refusedSend(cause));
+        } else {
+          const failure = cause instanceof RequestFailure
+            ? cause.failure
+            : undefined;
+          const definite = failure?.facts?.outcome === "rejected" ||
+            failure?.code === "native.rejected";
+          fail(record, {
+            kind: "failed",
+            certainty: definite ? "definite" : "uncertain",
+            reason: failure?.facts?.reason ??
+              (failure?.code === "session.busy"
+                ? "Another turn started first. Your message was not sent."
+                : definite
+                ? "The message was not sent."
+                : "The message could not be confirmed."),
+            failure,
+          });
+        }
+      } finally {
+        if (!record.action) record.exchange.resolve();
+        schedule();
+      }
+    })();
+  };
+
+  const withdrawOne = (
+    record: Record,
+    recall: boolean,
+  ): Promise<Withdrawal> => {
+    if (record.withdrawal) return record.withdrawal;
+    const id = record.messageID!;
+    const work = Promise.resolve().then(async (): Promise<Withdrawal> => {
+      let state: WithdrawReceipt["state"] = "absent";
+      if (!recall && record.forwarded) {
+        if (!record.nativeWait) await record.exchange.promise;
+        if (
+          record.phase === "started" ||
+          transcript?.projection.startedExact(id)
+        ) state = "started";
+        else if (
+          record.result?.state === "unconfirmed" ||
+          !record.entry && !record.result || !input.withdraw
+        ) state = "unconfirmed";
+        else {
+          try {
+            state = (await input.withdraw(record.messageID!)).state;
+          } catch {
+            state = "unconfirmed";
+          }
+          if (state === "absent") state = "unconfirmed";
+        }
+      }
+      let restored: boolean | void = undefined;
+      const messageID = record.messageID!;
+      if (!current(record)) return { messageID, state, custody: false };
+      if (state === "withdrawn" || state === "absent") {
+        record.action = undefined;
+        record.phase = "withdrawn";
+        disconnectObservation(record);
+        clearNotice(record);
+        input.notice?.(`${record.id}/recall`);
+        const outcome = {
+          kind: "withdrawn",
+          messageID,
+          native: state,
+          ...(recall ? { recall: true as const } : {}),
+        } as const;
+        restored = record.custody?.outcome(outcome);
+        record.done.resolve(outcome);
+        transcript?.cancelSend?.(messageID, record.forwarded);
+        records.delete(record.id);
+        if (!recall && record.custody) {
+          const recovery = record.custody.recovery?.();
+          if (restored || recovery) {
+            const finish = (run: () => void) => () => {
+              run();
+              input.notice?.(record.id);
+            };
+            input.notice?.(record.id, {
+              kind: "info",
+              text: restored
+                ? "Stopped before it started. Your message is back in the composer."
+                : "Stopped before it started. Draft kept separately.",
+              action: recovery &&
+                { label: "Recover draft", run: finish(recovery.run) },
+              secondaryAction: recovery &&
+                { label: "Discard draft", run: finish(recovery.discard) },
+            });
+          }
+        }
+      } else if (state === "started") {
+        // A cancel racing promotion cannot restore input or stop this reply.
+        record.phase = "started";
+        disconnectObservation(record);
+        clearNotice(record);
+        input.notice?.(`${record.id}/recall`);
+        const outcome = { kind: "started", messageID } as const;
+        record.custody?.outcome(outcome);
+        record.done.resolve(outcome);
+      } else {
+        record.stopUnconfirmed = true;
+        fail(record, {
+          kind: "unconfirmed",
+          stop: true,
+          reason: "Couldn't confirm the stop; your message is kept.",
+        });
+      }
+      record.withdrawal = undefined;
+      changed();
+      inspect();
+      return {
+        messageID,
+        state,
+        custody: !!record.custody,
+        ...(restored ? { restored: true } : {}),
+      };
+    });
+    record.withdrawal = work;
+    changed();
+    return work;
+  };
+  const receipt = (r: Record): DeliveryReceipt => ({
+    id: r.id,
+    messageID: r.messageID,
+    entry: !!r.entry,
+    phase: r.phase === "queued"
+      ? "queued"
+      : resolved(r)
+      ? "admitted"
+      : r.forwarded
+      ? "accepted"
+      : "submitted",
+    feedback: feedback(r),
+  });
+  const install = (
+    saved: SavedSend,
+    custody?: SendCustody,
+    action?: Action,
+    queue?: QueueAdmission,
+  ): Record => {
+    const record = {
+      ...saved,
+      custody,
+      action,
+      queue,
+      nativeWait: saved.forwarded && saved.phase === "queued",
+      done: Promise.withResolvers<SendOutcome>(),
+      exchange: Promise.withResolvers<void>(),
+    };
+    records.set(record.id, record);
+    releaseReady ??= input.observeReady?.(inspect);
+    if (record.entry) transcript?.send?.(record.entry);
+    changed();
+    return record;
   };
   const owner: SessionDelivery = {
     get state() {
       void binding.state.revision;
       return {
-        ...store.state,
-        unstarted: [...watches].map(([id, watch]) => ({
-          id,
-          messageID: watch.messageID,
-          stopping: watch.stopping,
-        })),
+        follow,
+        receipts: [...records.values()].filter((r) => !terminal(r)).map(
+          receipt,
+        ),
+        unstarted: [...records.values()].flatMap((record) =>
+          record.messageID && !terminal(record) && record.phase !== "started"
+            ? [{
+              id: record.id,
+              messageID: record.messageID,
+              stopping: !!record.withdrawal,
+            }]
+            : []
+        ),
       };
     },
-    subscribe: (listener) => store.subscribe(listener),
-    resume(saved, result, custody) {
-      bind();
-      const entry = "message" in saved ? saved : undefined;
-      const id = "message" in saved ? saved.message.id : saved.messageID;
-      if (!result && entry?.dispatched === false) {
-        const failure: import("@otk/protocol").PublicFailure = {
-          code: "send.not-submitted",
-          retry: "new-intent",
-          diagnosticID: entry.intent.key,
-          facts: {
-            actionLabel: "Sending prompt",
-            target: { ...input.target, label: input.title() },
-            reason: "The page reloaded before this message was sent.",
-            recovery:
-              "The message is retained here. Copy it to the composer to send it.",
-          },
-        };
-        input.reportOperation?.(operationNotice("warning", "Prompt not sent", {
-          cause: new RequestFailure(failure),
-          occurrence: entry.intent.key,
-        }));
-        transcript?.send?.({
-          ...entry,
-          phase: "failed",
-          feedback: presentFailure(failure, {
-            surface: "record",
-            view: input.target,
-          }),
-        });
-        return;
-      }
-      if (transcript?.projection.started(id) && committedMessage(id)) {
-        custody?.outcome({ kind: "started", messageID: id });
-        return;
-      }
-      const failure = entry?.feedback?.failure?.value;
-      void owner.send(
-        (dispatch) => {
-          dispatch();
-          return result ??
-            (failure
-              ? Promise.reject(new RequestFailure(failure))
-              : Promise.resolve(null));
-        },
-        entry,
-        id,
-        custody,
-      );
-      if (!entry) void owner.reload();
-    },
-    async send(action, entry, messageID, custody) {
-      let activated: string | undefined;
+    subscribe: binding.subscribe,
+    send(action, entry, messageID, custody, queue) {
+      if (stopped) return Promise.resolve(refusedSend(undefined));
+      const id = entry?.intent.key ?? randomID();
       try {
-        if (stopped) {
-          return {
-            kind: "refused",
-            reason: "The submission owner is no longer active.",
-          };
-        }
         bind();
-        const id = entry?.intent.key ?? randomID();
-        activated = id;
-        const ownedEntry = () => {
-          if (!entry) return;
-          const owned = transcript?.projection.entry(entry.message.id)?.send;
-          return owned?.intent.key === id &&
-              owned.intent.clientID === entry.intent.clientID
-            ? owned
-            : undefined;
-        };
-        const currentEntry = () => ownedEntry() ?? entry!;
-        let observeEntry: (() => void) | undefined;
-        if (entry) {
-          if (!custody && committedMessage(entry.message.id)) {
-            return { kind: "committed", messageID: entry.message.id };
-          }
-          const previous = outcomes.get(id)?.promise ??
-            store.state.receipts.find((receipt) => receipt.id === id)?.outcome;
-          if (previous) return await previous;
-        }
-        const outcome = Promise.withResolvers<SendOutcome>();
-        outcomes.set(id, outcome);
-        const identity = entry?.message.id ?? messageID;
-        const watch: Watch | undefined = identity
-          ? {
-            messageID: identity,
-            custody,
-            dispatched: false,
-            stopping: false,
-            settled: Promise.withResolvers<void>(),
-            entry,
-          }
-          : undefined;
-        if (watch) watches.set(id, watch);
-        commit((s) => {
-          s.receipts.push({
-            id,
-            phase: "submitted",
-            messageID: entry?.message.id ?? messageID,
-            entry: !!entry,
-          });
-          s.follow++;
-        });
-        if (entry) {
-          const publish = (value: PendingSend) => transcript?.send?.(value);
-          const observeAgain = () => {
-            publish({
-              ...currentEntry(),
-              phase: "pending",
-              feedback: undefined,
-            });
-            timers.set(
-              id,
-              clock.set(() => failObservation(), SEND_OBSERVATION_MS),
-            );
-            void owner.reload();
-          };
-          const failObservation = () => {
-            const receipt = store.state.receipts.find((r) => r.id === id);
-            if (committedMessage(entry.message.id)) {
-              update(id, (receipt) => receipt.settled = true);
-              inspect();
-              return;
-            }
-            if (
-              !receipt || receipt.phase === "admitted" ||
-              receipt.phase === "presented"
-            ) return;
-            const feedback = presentFailure({
-              code: "send.observation",
-              retry: "none",
-              diagnosticID: id,
-              facts: {
-                actionLabel: "Sending prompt",
-                outcome: "unknown",
-                target: { ...input.target, label: input.title() },
-                reason:
-                  "The message has not been observed in opencode's transcript within ten seconds.",
-                recovery:
-                  "Retry checks the existing send without sending it again.",
-              },
-            }, { surface: "record", view: input.target });
-            publish({
-              ...currentEntry(),
-              phase: "failed",
-              feedback: feedback &&
-                {
-                  ...feedback,
-                  action: {
-                    label: "Retry",
-                    description:
-                      "Pending send - check again without resending.",
-                    run: observeAgain,
-                  },
-                },
-              retry: observeAgain,
-            });
-            finish(id, {
-              kind: "failed",
-              certainty: "uncertain",
-              reason: feedback?.failure?.reason ??
-                "The native message has not been observed within ten seconds.",
-              retry: observeAgain,
-              ...(feedback?.failure ? { failure: feedback.failure.value } : {}),
-            });
-          };
-          publish({ ...entry, dispatched: entry.dispatched ?? false });
-          observeEntry = failObservation;
-        }
-        void (async () => {
-          let result: SubmissionReceipt | null | undefined;
-          let dispatched = false;
-          try {
-            result = await action((intent) => {
-              if (watch?.stopping) {
-                throw new Error("Send was stopped before dispatch.");
-              }
-              if (stopped) {
-                throw new Error("The submission owner is no longer active.");
-              }
-              if (dispatched) return;
-              const identity = entry?.message.id ?? messageID;
-              if (identity && custody) {
-                custody.admit?.(identity, () => void owner.reload(), intent);
-              }
-              dispatched = true;
-              if (watch) watch.dispatched = true;
-              if (entry) {
-                transcript?.send?.({ ...currentEntry(), dispatched: true });
-              }
-              timers.set(
-                id,
-                clock.set(
-                  ownedEntry() && observeEntry
-                    ? observeEntry
-                    : () => unavailable(id),
-                  SEND_OBSERVATION_MS,
-                ),
-              );
-            });
-          } catch (cause) {
-            if (watch?.stopping) {
-              if (
-                cause instanceof RequestFailure &&
-                cause.failure.facts?.outcome === "rejected"
-              ) watch.rejected = true;
-              return;
-            }
-            if (stopped) return;
-            clear(id);
-            const receipt = store.state.receipts.find((r) => r.id === id);
-            const correlated = receipt?.messageID ?? entry?.message.id;
-            if (correlated && committedMessage(correlated)) {
-              update(id, (receipt) => receipt.settled = true);
-              finish(id, { kind: "committed", messageID: correlated });
-              bind();
-              return;
-            }
-            const failure = cause instanceof RequestFailure
-              ? cause.failure
-              : undefined;
-            const certainty = failure?.facts?.outcome === "rejected"
-              ? "definite"
-              : "uncertain";
-            const { retry: submitAgain } = entry ?? {};
-            const retry = certainty === "uncertain"
-              ? () => void owner.reload()
-              : custody
-              ? undefined
-              : submitAgain;
-            if (entry) {
-              if (!dispatched) {
-                // The draft and preparation owner's feedback remain authoritative.
-                // No native Send exists to retain or retry in the transcript.
-                transcript?.cancelSend?.(entry.message.id);
-              } else {
-                const classified = errorFeedback(failureValue(cause, {
-                  actionLabel: "Sending prompt",
-                  target: { ...input.target, label: input.title() },
-                })) ?? presentFailure({
-                  code: "send.released",
-                  retry: "none",
-                  diagnosticID: id,
-                  facts: {
-                    actionLabel: "Sending prompt",
-                    target: { ...input.target, label: input.title() },
-                    outcome: "unknown",
-                    reason: "The send was released before completion.",
-                  },
-                });
-                // This transcript entry is the failure surface, not a composer pointer.
-                const feedback = classified.failure
-                  ? presentFailure(classified.failure.value, {
-                    surface: "record",
-                    view: input.target,
-                  })
-                  : classified;
-                // A definite rejection returns custody to the draft owner.
-                // Keep the failed send visible, but there is no native send to
-                // reconcile and only the recovered draft can submit again.
-                transcript?.send?.({
-                  ...currentEntry(),
-                  phase: "failed",
-                  feedback: feedback &&
-                    (!retry ? { ...feedback, action: undefined } : {
-                      ...feedback,
-                      action: {
-                        label: "Retry",
-                        description: certainty === "uncertain"
-                          ? "Uncertain send - check whether it was accepted."
-                          : "Failed send - try sending this message again.",
-                        run: retry,
-                      },
-                    }),
-                  retry,
-                });
-              }
-            }
-            commit((s) => {
-              s.receipts = s.receipts.filter((r) => r.id !== id);
-            });
-            finish(
-              id,
-              dispatched
-                ? {
-                  kind: "failed",
-                  certainty,
-                  reason: failure?.facts?.reason ??
-                    "The message could not be sent.",
-                  ...(retry ? { retry } : {}),
-                  ...(failure ? { failure } : {}),
-                }
-                : refusedSend(cause),
-            );
-            return;
-          } finally {
-            if (watch) {
-              if (
-                result !== undefined && result?.state !== "unconfirmed" &&
-                result?.messageID
-              ) watch.messageID = result.messageID;
-              if (result !== undefined) watch.result = result;
-              watch.settled.resolve();
-            }
-          }
-          if (stopped) return;
-          if (watch?.stopping || watch?.retired && !watch.dispatched) return;
-          if (result?.state === "started") {
-            finish(id, { kind: "started", messageID: result.messageID });
-          }
-          update(id, (receipt) => receipt.settled = true);
-          // A pending entry carries OTK's supplied identity, so receipt-less
-          // acceptance is observed by that ID within the entry's bounded
-          // observation. Only sends without an entry lack any correlation.
-          if (result?.state === "unconfirmed" || !result && !entry) {
-            bind();
-            const identity = entry?.message.id ?? messageID;
-            if (identity && committedMessage(identity)) {
-              return;
-            }
-            clear(id);
-            const reason = result?.reason ??
-              "The operation finished, but its message could not be confirmed.";
-            const feedback = presentFailure({
-              code: "send.unconfirmed",
-              diagnosticID: id,
-              retry: "none",
-              facts: {
-                actionLabel: "Sending message",
-                reason,
-                outcome: "unknown",
-                origin: "composer",
-                target: input.target,
-                recovery:
-                  "Check the session's latest messages before sending it again.",
-              },
-            }, { surface: "record", view: input.target });
-            if (entry) {
-              transcript?.send?.({
-                ...currentEntry(),
-                phase: "failed",
-                feedback,
-                retry: () => void owner.reload(),
-              });
-            }
-            const unconfirmed: SendOutcome = {
-              kind: "unconfirmed",
-              reason,
-              failure: feedback.failure?.value,
-            };
-            finish(id, unconfirmed);
-            commit((s) => {
-              s.last = s.receipts.find((r) => r.id === id);
-              s.receipts = s.receipts.filter((r) => r.id !== id);
-            });
-            return;
-          }
-          if (!entry && !timers.has(id)) {
-            timers.set(
-              id,
-              clock.set(() => unavailable(id), SEND_OBSERVATION_MS),
-            );
-          }
-          update(id, (r) => {
-            r.messageID = result?.messageID ?? entry?.message.id ?? messageID;
-            if (r.phase !== "admitted" && r.phase !== "presented") {
-              r.phase = result?.state === "queued" ? "queued" : "accepted";
-            }
-          });
-          bind();
-          if (
-            entry && ownedEntry() &&
-            (!result || result.messageID === entry.message.id)
-          ) {
-            // The pending transcript entry now owns this send (2.39): it
-            // commits in place or fails visibly with Retry. A commitment that
-            // bind() already observed has settled the outcome first.
-            finish(id, {
-              kind: "accepted",
-              messageID: result?.messageID ?? entry.message.id,
-            });
-          }
-          if (!store.state.receipts.some((r) => r.id === id)) return;
-          if (!transcript || (entry && outcomes.has(id))) {
-            clear(id);
-            unavailable(id);
-            return;
-          }
-          if (result) {
-            pins.set(id, transcript?.pin([result.messageID]) ?? (() => {}));
-          }
-          // Read-only recovery joins the existing authority. It never submits input.
-          if (
-            !result || !committedMessage(result.messageID)
-          ) {
-            void transcript?.reconcile(result ? [result.messageID] : []).then(
-              inspect,
-            ).catch((cause) => {
-              console.error(
-                "Send admission reconciliation diagnostic",
-                input.target,
-                cause,
-              );
-            });
-          }
-        })().catch((cause) => {
-          if (stopped) return;
-          clear(id);
-          finish(
-            id,
-            watches.has(id)
-              ? {
-                kind: "failed",
-                certainty: "uncertain",
-                reason: "The message could not be confirmed.",
-                retry: () => void owner.reload(),
-              }
-              : refusedSend(cause),
-          );
-        });
-        return await outcome.promise;
       } catch (cause) {
         const outcome = refusedSend(cause);
-        if (activated) {
-          outcomes.get(activated)?.resolve(outcome);
-          outcomes.delete(activated);
-          clear(activated);
-        }
-        return outcome;
+        if (outcome.kind === "canceled") return Promise.resolve(outcome);
+        notifyFailure(
+          id,
+          presentFailure(
+            outcome.failure ?? {
+              code: "send.refused",
+              diagnosticID: id,
+              retry: "none",
+              facts: { actionLabel: "Sending prompt", reason: outcome.reason },
+            },
+            { surface: "notification" },
+          ),
+        );
+        return Promise.resolve(outcome);
       }
-    },
-    async withdraw() {
-      const stops = [...watches].filter(([, watch]) => !watch.stopping);
-      for (const [, watch] of stops) watch.stopping = true;
-      commit(() => {});
-      return await Promise.all(stops.map(async ([id, watch]) => {
-        let state: WithdrawReceipt["state"] = "absent";
-        if (watch.dispatched) {
-          await watch.settled.promise;
-          try {
-            if (
-              watch.result?.state === "started" ||
-              transcript?.projection.committed(watch.messageID) &&
-                transcript.projection.started(watch.messageID)
-            ) state = "started";
-            else if (watch.rejected) state = "absent";
-            else if (
-              watch.result?.state === "unconfirmed" ||
-              (!watch.result && !watch.entry) || !input.withdraw
-            ) {
-              state = "unconfirmed";
-            } else {
-              state = (await input.withdraw(watch.messageID)).state;
-              if (state === "absent") state = "unconfirmed";
-            }
-            // A transcript reply received during the Stop cannot be withdrawn.
-            if (
-              transcript?.projection.committed(watch.messageID) &&
-              transcript.projection.started(watch.messageID)
-            ) state = "started";
-          } catch {
-            state = "unconfirmed";
-          }
-        }
-        const { messageID } = watch;
-        let restored: boolean | void = undefined;
-        if (state === "unconfirmed") {
-          watch.stopUnconfirmed = true;
-          watch.stopping = false;
-          finish(id, {
-            kind: "unconfirmed",
-            stop: true,
-            reason: "Couldn't confirm the stop; your message is kept.",
+      if (entry) {
+        const previous = records.get(id);
+        if (previous) return previous.done.promise;
+        if (transcript?.projection.committed(entry.message.id)) {
+          return Promise.resolve({
+            kind: "committed",
+            messageID: entry.message.id,
           });
-          commit(() => {});
-        } else {
-          clear(id);
-          const outcome: SendOutcome = state === "started"
-            ? { kind: "started", messageID }
-            : { kind: "withdrawn", messageID, native: state };
-          restored = finish(id, outcome);
-          if (state !== "started") {
-            if (watch.custody || !watch.dispatched) {
-              transcript?.cancelSend?.(messageID, watch.dispatched);
-            } else if (watch.entry) {
-              transcript?.send?.({
-                ...watch.entry,
-                phase: "failed",
-                retry: undefined,
-                feedback: {
-                  kind: "info",
-                  text:
-                    "Stopped before it started. The message is retained here. Copy it to the composer to send it.",
-                },
-              });
-            }
-            commit((s) => {
-              s.receipts = s.receipts.filter((receipt) => receipt.id !== id);
-            });
-          }
         }
-        return {
-          messageID,
-          state,
-          custody: !!watch.custody,
-          ...(restored ? { restored: true as const } : {}),
-        };
-      }));
+      }
+      follow++;
+      const record = install(
+        {
+          id,
+          messageID: entry?.message.id ?? messageID,
+          entry,
+          phase: "preparing",
+          forwarded: false,
+          attempted: false,
+          prompt: queue?.prompt,
+          mode: queue?.prompt.delivery === "steer" ? "steer" : undefined,
+        },
+        custody,
+        action,
+        queue,
+      );
+      if (queue && eligibility(record) === "wait" && record.messageID) {
+        try {
+          take(record);
+          record.phase = "queued";
+          record.done.resolve({
+            kind: "accepted",
+            messageID: record.messageID,
+          });
+          changed();
+          schedule();
+        } catch (cause) {
+          record.action = undefined;
+          transcript?.cancelSend?.(record.messageID);
+          fail(record, refusedSend(cause));
+        }
+      } else launch(record);
+      return record.done.promise;
     },
-    presented(ids) {
-      visible = new Set(ids);
+    presentation(messageID) {
+      void binding.state.revision;
+      const record = [...records.values()].find((r) =>
+        r.messageID === messageID
+      );
+      if (!record || record.phase === "withdrawn") return;
+      const recallable = record.phase === "queued" && !record.forwarded &&
+        !!record.custody;
+      return {
+        phase: record.phase,
+        label: record.phase === "queued"
+          ? !record.forwarded || record.mode !== "steer"
+            ? "Queued"
+            : record.queue?.prompt.delivery === "steer"
+            ? "Steering"
+            : "Sending"
+          : record.phase === "preparing" || record.phase === "dispatching"
+          ? "Sending"
+          : record.phase === "failed"
+          ? record.failure?.code === "session.busy"
+            ? "Not sent: session busy"
+            : "Not sent"
+          : undefined,
+        ...(recallable
+          ? {
+            recalling: !!record.withdrawal,
+            recall: () => {
+              if (
+                current(record) && record.phase === "queued" &&
+                !record.forwarded
+              ) void withdrawOne(record, true);
+            },
+          }
+          : {}),
+      };
+    },
+    ownsFailure(diagnosticID) {
+      void binding.state.revision;
+      return [...records.values()].some((record) =>
+        record.failure?.diagnosticID === diagnosticID
+      );
+    },
+    restore(saved, result, custody, action, queue) {
+      bind();
+      const existing = records.get(saved.id) ??
+        (saved.messageID
+          ? [...records.values()].find((record) =>
+            record.messageID === saved.messageID
+          )
+          : undefined);
+      if (existing) return existing.done.promise;
+      const record = install(saved, custody, action, queue);
+      record.taken = !!custody;
+      if (action && queue && !saved.forwarded) {
+        schedule();
+      } else if (!saved.forwarded) {
+        const reason = "The page reloaded before this message was sent.";
+        fail(record, {
+          kind: "refused",
+          reason,
+          failure: sendFailure(record, "send.not-submitted", reason),
+        });
+      } else {
+        if (result) {
+          record.action = () => result;
+          launch(record);
+        } else record.exchange.resolve();
+        if (saved.failure) publishFailure(record);
+        if (saved.attempted && saved.phase === "dispatching") {
+          record.attempted = false;
+          attempt(record);
+        }
+        void check(record);
+      }
+      return record.done.promise;
+    },
+    resume(saved, result, custody) {
+      const entry = "message" in saved ? saved : undefined;
+      owner.restore(
+        {
+          id: entry?.intent.key ?? randomID(),
+          entry,
+          messageID: "message" in saved ? saved.message.id : saved.messageID,
+          phase: "dispatching",
+          forwarded: entry?.dispatched !== false,
+          attempted: entry?.dispatched !== false,
+          intent: entry?.intent,
+        },
+        result,
+        custody,
+      );
+    },
+    snapshot: () =>
+      [...records.values()].flatMap((r) =>
+        r.phase === "started" || r.phase === "withdrawn" ? [] : [{
+          id: r.id,
+          messageID: r.messageID,
+          entry: r.entry,
+          prompt: r.prompt,
+          forwarded: r.forwarded,
+          attempted: r.attempted,
+          phase: r.phase,
+          mode: r.mode,
+          intent: r.intent,
+          failure: r.failure,
+        }]
+      ),
+    presented() {
       bind();
     },
     async reload() {
-      if (stopped) return;
-      commit((s) => {
-        s.follow++;
-      });
+      follow++;
+      changed();
       bind();
-      try {
-        await transcript?.refetch();
-      } catch (cause) {
-        console.error(
-          "Send admission reconciliation diagnostic",
-          input.target,
-          cause,
-        );
-      }
-      if (!stopped) inspect();
+      await transcript?.refetch();
+      inspect();
+    },
+    withdraw() {
+      bind();
+      return Promise.all(
+        [...records.values()].filter((r) =>
+          r.messageID && !terminal(r) && r.phase !== "started"
+        ).map((r) => withdrawOne(r, false)),
+      );
     },
     stop() {
       stopped = true;
-      release?.();
-      release = undefined;
-      visible.clear();
-      applied.clear();
-      for (const receipt of store.state.receipts) clear(receipt.id);
-      for (const id of [...outcomes.keys()]) {
-        const messageID = store.state.receipts.find((receipt) =>
-          receipt.id === id
-        )?.messageID;
-        finish(
-          id,
-          messageID && committedMessage(messageID)
-            ? { kind: "committed", messageID }
-            : {
-              kind: "unconfirmed",
-              reason:
-                "The submission owner stopped before native commitment could be confirmed.",
-            },
-        );
-      }
-      for (const id of watches.keys()) {
-        observe(id, {
+      releaseTranscript?.();
+      releaseReady?.();
+      for (const record of records.values()) {
+        disconnectObservation(record);
+        record.exchange.resolve();
+        record.done.resolve({
           kind: "unconfirmed",
           reason: "The submission owner stopped.",
         });
       }
-      watches.clear();
+      records.clear();
     },
   };
   return owner;

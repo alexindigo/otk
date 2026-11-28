@@ -75,6 +75,7 @@ for (const source of ["enter", "click"] as const) {
       expect(sends()).toHaveLength(0); // Reconnection does not replay a refusal.
 
       const { gate } = await state.queue(["Held provider reply"], "held");
+      await state.queue(["Second draft received"]);
       frames.hold((frame, request) =>
         frame.t === "request.result" && request?.method === "session.prompt"
       );
@@ -89,18 +90,18 @@ for (const source of ["enter", "click"] as const) {
           expect(stops()).toHaveLength(0);
         }
         await input.fill("Second draft while receipt is held");
-        await refusal("Previous message still sending");
+        await expect(button).toBeEnabled();
+        await activate();
+        await expect(
+          page.locator("[data-role=user]").filter({
+            hasText: "Second draft while receipt is held",
+          }).getByText("Queued", { exact: true }),
+        ).toBeVisible();
+        await expect(input).toHaveValue("");
       } finally {
         frames.release();
       }
-      await expect(button).toBeEnabled();
-      await expect(notice.filter({ hasText: "Previous message still sending" }))
-        .toHaveCount(0);
-      expect(sends()).toHaveLength(1);
       await state.release(gate);
-      await reply(state, page, parent.id, "Held provider reply");
-      await state.queue(["Second draft received"]);
-      await activate();
       await expect.poll(() => sends().length).toBe(2);
       await expect(input).toHaveValue("");
       await reply(state, page, parent.id, "Second draft received");
@@ -158,13 +159,19 @@ for (const source of ["enter", "click"] as const) {
     await expect(button).toHaveAccessibleName("Send");
     await expect(button).toBeEnabled();
     await activation();
-    await receipt(2);
+    await expect(
+      page.locator("[data-role=user]").filter({
+        hasText: "New message during native delegation",
+      }).getByText("Queued", { exact: true }),
+    ).toBeVisible();
     await expect(input).toHaveValue("");
     // Until release, these are actual held native runs, not elapsed-time hopes.
     await expect(status(parent.id)).toHaveAttribute("data-status", "busy");
     await expect(status(childID)).toHaveAttribute("data-status", "busy");
     await state.queue(["Parent answered"]);
+    await state.queue(["Queued parent follow-up answered"]);
     await state.release(helper.gate);
+    await receipt(2);
     await expect.poll(async () =>
       JSON.stringify(await messages(state, parent.id))
     )

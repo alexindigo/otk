@@ -19,6 +19,7 @@ import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import { Messages } from "./messages.ts";
 import { applySelection } from "./selection.ts";
+import { promptPost } from "@otk/protocol";
 import { submissionID } from "./submission-id.ts";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
 type Prepared = Pick<NativeInput, "text" | "files" | "agents">;
@@ -278,6 +279,20 @@ export class V2Prompt implements PromptCapability {
         this.policy,
         operation?.signal,
       );
+      // An interrupted V2 turn can retain its busy timestamp indefinitely.
+      // Only the live roster can fence a selection change or choose delivery.
+      const busy = async () =>
+        Object.hasOwn(
+          await client.read(
+            (api) => api.session.active({ signal: operation?.signal }),
+            operation?.signal,
+            "control",
+          ),
+          native,
+        );
+      // A drain is an immediate handoff when idle, not a second FIFO. A native
+      // run racing it may accept a same-selection prompt in its own inbox.
+      const effective = input.delivery === "idle" ? undefined : input.delivery;
       await applySelection(
         client,
         session,
@@ -301,24 +316,54 @@ export class V2Prompt implements PromptCapability {
               },
           });
         },
+        input.delivery === "idle" || input.delivery === "queue"
+          ? async () => {
+            const inbox = await this.reader.inbox(
+              input.sessionID,
+              operation?.signal ?? client.signal,
+            );
+            if (
+              inbox.state !== "available" || inbox.items.some((item) =>
+                item.type !== "synthetic"
+              ) || await busy()
+            ) {
+              throw new OperationFailure(
+                "rejected",
+                "session.busy",
+                new Error(
+                  "The session began other work before its selection could change.",
+                ),
+              );
+            }
+          }
+          : undefined,
       );
       const origin = operation?.key.origin;
       const id = input.messageID ?? submissionID();
       if (this.submitted && origin) {
         await this.submitted(input.sessionID, id, origin);
       }
-      await client.effect(
+      const delivery = input.delivery === "idle" && await busy()
+        ? "queue"
+        : effective;
+      const response = await client.effect(
         (api) =>
           api.session.prompt({
             sessionID: native,
             id,
             ...prepared,
+            ...(delivery ? { delivery } : {}),
           }),
-        operation,
+        promptPost(operation),
       );
       // The native prompt endpoint durably enqueues this identity. Delivery into
       // its conversation is a later event, not an RPC completion fact.
-      return { messageID: id, state: "queued" as const };
+      const admitted = response;
+      return {
+        messageID: admitted?.id ?? id,
+        state: "queued" as const,
+        ...(admitted?.delivery ? { delivery: admitted.delivery } : {}),
+      };
     }, operation);
     const tail = work.then(() => {}, () => {});
     this.#tails.set(native, tail);

@@ -26,31 +26,24 @@ stays visible as not sent; reload never repeats that preparation. Corrupt or
 unrestorable checkpoints leave startup usable but prevent overwriting the saved
 work or navigating through the owned Reload action.
 
-`createTranscriptProjection` owns local sends and native messages in the same
-entry collection. Normal Send captures its request identity and native message
-ID together before preparation, publishes the ordinary user message immediately,
-then commits that entry on native identity evidence, including evidence
-preceding acknowledgement. A local rank places input after acquired source
-without setting native `sourceOrder`. The first native message header replaces
-that rank with source chronology, keeping the same request-keyed row. Native
-part evidence can commit delivery but does not supply header chronology. Pending
-and failed entries survive reconnect and OTK process replacement in the open
-browser; no prompt payload is persisted in server request receipts. Cooling
-releases committed local bindings, while unresolved input stays owned by its
-entry. The ten-second observation bound starts at Send. Timeout Retry only
-reacquires existing source; definitive refusal offers an explicit send retry.
+`SessionDelivery` owns the captured prompt lifecycle and its single notice. The
+transcript owns row identity, source provenance and content, never the send
+verdict. Queue admission takes the captured draft once and publishes the same
+outgoing row used after commitment. V1 waits in the per-session owner; V2 can
+admit to the native inbox when no ordered effect or selection change blocks it.
+Exact native evidence ends observation independent of the viewport. Check send
+only reacquires that identity; a definite failure can restore the captured draft
+without creating a new send. Recall removes only that queued identity and asks
+Drafts to merge its text and attachments with current input. The tab checkpoint
+restores the lifecycle; only a known unforwarded queue entry can start later
+under the original identity.
 
-The delivery callback marks the native dispatch boundary. A refusal before that
-boundary retires only the unsubmitted local entry, retaining the draft and its
-preparation owner's feedback. Native identity evidence still wins over late
-refusal; dispatched failures retain their original entry and Retry action.
-
-`SessionActions` also owns source-free, session-bound submission receipts.
-Native acceptance carries a message identity; only the canonical transcript can
-admit it, and only the viewport can report its presentation. The ten-second
-observation deadline is not a mutation timeout: recovery reloads canonical
-messages and never resends input. Own sends switch the existing viewport to
-follow; canonical append revisions expose new messages even near the tail.
+The transcript uses a local rank without setting native `sourceOrder`. The first
+native message header replaces that rank with source chronology, keeping the
+same request-keyed row. Native part evidence can confirm delivery but does not
+supply header chronology. Cooling releases committed local bindings; unresolved
+input remains owned by delivery. The viewport reports presentation, not
+delivery.
 
 `entityFacts(identity, sources)` projects explicit session, turn and tool
 scopes. Reply facts use canonical `TurnTiming`, retain known/final/active

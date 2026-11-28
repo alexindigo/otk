@@ -8,7 +8,6 @@ import { createSignal } from "solid-js";
 import {
   createHarnessCommands,
   type DraftSendCapture,
-  requireCommittedSend,
   type SendOutcome,
 } from "@otk/client";
 import {
@@ -75,7 +74,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
           ctx.supports("commands"),
         execute: (command, args, origin, capture) =>
           submitPromptCommand(ctx, command, args, origin, capture).then(
-            requireCommittedSend,
+            () => {},
           ),
       });
       ctx.own(owner.dispose);

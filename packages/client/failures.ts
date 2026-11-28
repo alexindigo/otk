@@ -317,6 +317,7 @@ export class FailurePresenter {
       publishing: "Updating the conversation",
       "backend-unavailable": "Waiting for the server",
       "checking-outcome": "Checking whether this finished",
+      "prompt-attempted": "Working",
       "input-required": "Review the input to continue",
     };
     return { kind: "pending", text: text[progress.code] };

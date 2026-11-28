@@ -44,6 +44,7 @@ export interface Note {
   readonly detail?: unknown;
   /** Some deliveries remain until explicit dismissal, even while their target is viewed. */
   readonly dismissOnView?: boolean;
+  /** Informational notes carrying user actions must not expire. */
   readonly actions: readonly NoteAction[];
   readonly dismissAction?: NoteAction;
 }

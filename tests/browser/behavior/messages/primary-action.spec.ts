@@ -170,7 +170,9 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await capture("refusal-enter-cannot-stop");
     expect(prompts()).toHaveLength(1);
     await input.fill("Second message retained while sending");
-    await blocked("Previous message still sending", "previous-send");
+    await expect(send).toHaveAccessibleDescription(/Queues after current work/);
+    await expect(send).toBeEnabled();
+    await capture("queue-available");
     await input.fill("");
     frames.release();
     await expect(stop).toBeEnabled();
@@ -189,7 +191,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     const payload = frames.sent.find(({ frame }) =>
       frame.method === "session.prompt"
     )!.frame.params!;
-    expect(payload).not.toHaveProperty("delivery"); // Keep today's native delivery.
+    expect(payload).toHaveProperty("delivery", "idle");
 
     // Prevent reconnection while closing the actual product socket.
     await page.context().setOffline(true);

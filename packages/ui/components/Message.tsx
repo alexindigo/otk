@@ -4,7 +4,6 @@ import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
 import {
-  failedSendPresentation,
   messageOutcomeAt,
   messageTimeValue,
   replyErrorFeedback,
@@ -93,6 +92,7 @@ export default function Message(
     lastID?: string;
     pending?: boolean;
     send?: import("@otk/client").TranscriptReply["send"];
+    delivery?: import("@otk/client").SendPresentation;
     recovery?: "recovering" | "unavailable";
     onRetryRecovery?(): void;
     metadata?: import("@otk/protocol").AssistantMessage | null;
@@ -174,7 +174,6 @@ export default function Message(
     )
   );
   const frames = () => framing().frames;
-  const failedSend = () => failedSendPresentation(props.send?.feedback);
   const failureTime = (part: Part) => {
     const id = partFailure(part)?.facts?.record?.messageID ??
       sourceID(part);
@@ -249,8 +248,11 @@ export default function Message(
     ),
     lastID: props.lastID ?? props.message.id,
     completed: isAssistantTerminal(props.message),
-    queued: props.queued || !!props.send && props.send.phase !== "committed",
+    queued: !!sendLabel() || props.queued,
+    recall: props.delivery?.recalling ? undefined : props.delivery?.recall,
   });
+  const sendLabel = () =>
+    props.delivery?.label ?? (props.queued ? "Queued" : undefined);
   const assistant = () =>
     props.metadata === null ? undefined : props.metadata ??
       (props.message.role === "assistant" ? props.message : undefined);
@@ -319,9 +321,11 @@ export default function Message(
         }]}
         data-message={props.message.id}
         data-role={props.message.role}
-        data-send-state={props.send?.phase}
+        data-send-state={props.delivery?.phase === "failed" ||
+            props.delivery?.phase === "unconfirmed"
+          ? "failed"
+          : props.send?.phase}
         data-send-key={props.send?.intent.key}
-        data-failure-diagnostic={failedSend().diagnosticID}
         tabindex="-1"
       >
         <For each={frames()} keyed={(frame) => frame.id}>
@@ -390,26 +394,23 @@ export default function Message(
           <MessageFooter
             class="otk-user-meta"
             at={props.message.time.created}
-            actions={!props.readOnly &&
-                (!props.send || props.send.phase === "committed")
+            actions={!props.readOnly && (!sendLabel() || props.delivery?.recall)
               ? { kind: "prompt", target: target() }
               : undefined}
           >
-            <Show when={props.send?.phase === "pending"}>
-              <ChromeMeta class="otk-send-meta">
-                <ActivityIndicator small decorative />Sending
+            <Show when={sendLabel()}>
+              <ChromeMeta
+                class={sendLabel() === "Queued"
+                  ? "otk-send-meta otk-queued"
+                  : "otk-send-meta"}
+              >
+                <Show when={sendLabel() === "Sending"}>
+                  <ActivityIndicator small decorative />
+                </Show>
+                {sendLabel()}
               </ChromeMeta>
             </Show>
-            <Show
-              when={props.queued &&
-                (!props.send || props.send.phase === "committed")}
-            >
-              <ChromeMeta class="otk-queued">Queued</ChromeMeta>
-            </Show>
           </MessageFooter>
-          <Show when={props.send?.phase === "failed"}>
-            <ChromeMeta>Not sent</ChromeMeta>
-          </Show>
         </Show>
         <Show when={assistant()}>
           {(message) => {

@@ -234,6 +234,7 @@ type OperationReportOptions = {
   readonly taskID?: string;
   readonly severity?: "recovery" | "quiet";
   readonly recover?: { readonly label: string; run(): void | Promise<void> };
+  readonly discard?: { readonly label: string; run(): void | Promise<void> };
 };
 type OperationNoticeKind = "conflict" | "warning" | "info";
 /** A producer submits facts, not a delivery. Only the notification owner
@@ -324,7 +325,7 @@ export function operationFailureNote(
     };
   }
   const grouped = report.kind === "failure" && report.group &&
-    !report.recover &&
+    !report.recover && !report.discard &&
     !report.occurrence;
   const note = failureNote(report.cause, report.facts, !grouped);
   if (!note) return;
@@ -603,19 +604,6 @@ export function workFailureFeedback(
   };
 }
 
-/** A failed local send with a published request record keeps its identity,
- * not a second rendering of the record. Unlinked, local-only failures still
- * own their reason and recovery (for example, an unconfirmed send). */
-export function failedSendPresentation(feedback?: Feedback): {
-  diagnosticID?: string;
-  feedback?: Feedback;
-} {
-  return {
-    diagnosticID: feedback?.diagnosticID,
-    feedback: feedback?.failure?.value.facts?.record ? undefined : feedback,
-  };
-}
-
 /** Target-bound presentation outlives any mounted view and borrows request state. */
 export function isQuestionResponse(method: string): boolean {
   return method === "question.reply" || method === "question.reject";
@@ -626,6 +614,8 @@ export function requestFeedback(
   metadata: RequestMetadataRegistry,
   tracker: RequestTracker,
 ): Feedback | undefined {
+  if (state.presentation === "delivery") return;
+  if (state.presentation === "delivery-result" && state.error) return;
   const identified = (value: Feedback): Feedback => ({
     ...value,
     identity: state.ref.key,
@@ -689,6 +679,7 @@ export function createRequestFeedback(
         const description = metadata.get(state.method);
         return description?.kind === "mutation" &&
           description.presentation !== "feature-owned" &&
+          state.presentation !== "delivery" &&
           !isQuestionResponse(state.method);
       });
       const operation =

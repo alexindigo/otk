@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { randomID } from "@otk/protocol";
+import { isProgressCode, randomID } from "@otk/protocol";
 import type {
   ClientRequestPolicy,
   IntentIdentity,
@@ -132,15 +132,7 @@ function eventFrom(
     ["queued", "running", "waiting", "reconciling"].includes(
       event.progress.phase,
     ) &&
-    [
-      "queued",
-      "working",
-      "stopping",
-      "publishing",
-      "backend-unavailable",
-      "checking-outcome",
-      "input-required",
-    ].includes(event.progress.code)
+    isProgressCode(event.progress.code)
   ) return event;
   if (
     event.t === "request.result" && event.outcome &&
