@@ -866,7 +866,10 @@ export class OpencodeV2ServerAdapter implements Harness {
           },
         };
         const message = requestFailureRecord(id, failure);
-        await this.transcript.failure(message);
+        // Resolving the retained record's native anchor borrows the digest
+        // scheduler. Release the interactive turn just as for native I/O.
+        const retained = this.transcript.failure(message, operation?.signal);
+        await (operation?.wait ? operation.wait(retained) : retained);
         const part = message.parts[0];
         if (part.kind === "external") retainedFailure = part.failure;
         if (error.facts && part.kind === "external") {
