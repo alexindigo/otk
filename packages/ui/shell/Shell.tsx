@@ -309,6 +309,7 @@ export default function Shell(
     },
   );
   const notifications = applicationNotifications({
+    branches: branchHistory,
     commands,
     disclosures,
     prefs: () => toggles.state.prefs,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
+const encodeBase64 = (bytes: Uint8Array) => btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
+const decodeBase64 = (value: string) => Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
 import {
   LEGACY_BRANCH_PREFIX, legacyBranchKey, randomID, SAVED_BRANCH_CHUNK,
   SAVED_BRANCH_LIST_PAGE, type SavedBranchSummary, sha256,

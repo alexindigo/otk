@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomID } from "@otk/protocol";
+import { createSavedBranchRepository } from "./saved-branch-repository.ts";
 import { isRealPrompt, MESSAGE_PAGE_SIZE } from "@otk/protocol";
 import type {
   ContentSession,
@@ -35,6 +36,9 @@ import {
 } from "./branch-archive-codec.ts";
 
 export interface SavedBranch {
+  summary?: import("@otk/protocol").SavedBranchSummary;
+  materialized?: boolean;
+  capturedIDs?: readonly string[];
   id: string;
   boundary: string;
   created: number;
@@ -86,18 +90,19 @@ export interface BranchHistory {
     draft?: Draft,
   ): Promise<void>;
   beforeSend(target: Selection, captured?: Draft): Promise<BranchSendPermit>;
-  saveCopy(): Promise<void>;
+  saveCopy(target?: Selection): Promise<void>;
   retryCopy(): Promise<void>;
   keepWithoutCopy(): void;
-  sendAnyway(): Promise<void>;
+  sendAnyway(target?: Selection): Promise<void>;
+  heldChoices(): { target: Selection; id: string; feedback: FailureValue }[];
   cancelSend(target?: Selection): void;
   stageEnded(target: Selection): void;
   committed(target: Selection, boundaryID: string, at: number): void;
-  restored(target: Selection): void;
+  restored(target: Selection): void | Promise<void>;
   finished(target: Selection): readonly SavedBranch[];
   open(id?: string): void;
-  reuse(branchID: string, draft: Draft, label: string): void;
-  choose(saved: boolean): void;
+  reuse(branchID: string, draft: Draft, label: string): void | Promise<void>;
+  choose(saved: boolean): void | Promise<void>;
   delete(id: string): void;
   fail(cause: unknown): void;
   dismissError(diagnosticID: string): void;
@@ -127,7 +132,7 @@ export function savedBranchMatches(
 ): boolean {
   return branch.pending && branch.boundary === record.boundaryID &&
     record.messageIDs.every((id) =>
-      branch.messages.some((message) => message.id === id)
+      branch.capturedIDs?.includes(id) ?? branch.messages.some((message) => message.id === id)
     );
 }
 export function isReplaced(branch: SavedBranch): boolean {
@@ -211,6 +216,7 @@ function decode(raw: string): SavedBranch {
 /** Staging is reversible; one background capture gates every committing path.
  * Archive pages include native retained history hidden from the live view. */
 export function createBranchHistory(options: {
+  archive?(target: Selection): ReturnType<ReturnType<typeof createSavedBranchRepository>>;
   storage:
     | Pick<
       Storage,
@@ -252,6 +258,9 @@ export function createBranchHistory(options: {
     pending: false,
   });
   let selected: Selection | undefined;
+  let selectionLoad: AbortController | undefined;
+  let opening: AbortController | undefined;
+  const archiveRows = new Map<string, SavedBranch[]>();
   const captures = new Map<
     string,
     {
@@ -296,11 +305,11 @@ export function createBranchHistory(options: {
   const ownsSend = (pending: SendChoice) =>
     currentSend(pending.target) === pending;
   const publishSend = (t: Selection) => {
-    if (same(selected, t)) {
-      store.update((s) => {
+    store.update((s) => {
+      if (same(selected, t)) {
         s.permanence = currentSend(t)?.choice;
-      });
-    }
+      }
+    });
   };
   const retireSend = (pending: SendChoice): boolean => {
     if (!ownsSend(pending)) return false;
@@ -398,6 +407,7 @@ export function createBranchHistory(options: {
     return error;
   };
   const load = (t: Selection): SavedBranch[] => {
+    if (options.archive) return archiveRows.get(draftKey(t)) ?? [];
     if (!options.storage) return [];
     try {
       const result: SavedBranch[] = [], start = prefix(t);
@@ -419,6 +429,50 @@ export function createBranchHistory(options: {
         "Browser localStorage is unavailable. No stored data was changed.",
       );
     }
+  };
+  const fromSummary = (summary: import("@otk/protocol").SavedBranchSummary): SavedBranch => ({
+    ...summary, summary,
+    session: { id: summary.session, directory: "", title: "", projectID: "", archived: false, time: { created: summary.created, updated: summary.created } },
+    messages: [], turns: {}, prompts: [], drafts: [],
+  });
+  const loadedBranch = async (t: Selection, row: SavedBranch, signal?: AbortSignal): Promise<SavedBranch> => {
+    if (!row.summary || row.materialized) return row;
+    const records = await options.archive!(t).read(row.summary, signal);
+    const branch = { ...row, messages: [] as Message[], prompts: [] as SavedBranch["prompts"], drafts: [] as SavedBranch["drafts"], turns: {} as SavedBranch["turns"] };
+    for (const { type, value } of records) {
+      if (type === "legacy") Object.assign(branch, decode(value as string), row.summary);
+      if (type === "session") branch.session = value as ContentSession;
+      if (type === "message") branch.messages.push(value as Message);
+      if (type === "prompt") branch.prompts.push(value as SavedBranch["prompts"][number]);
+      if (type === "turn") {
+        const [id, turn] = value as [string, SavedBranch["turns"][string]];
+        branch.turns[id] = turn;
+      }
+      if (type === "draft") {
+        const saved = value as StoredDraft;
+        branch.drafts.push({ label: saved.label, value: saved.defaultVariant ? { ...saved.value, variant: undefined } : saved.value });
+      }
+    }
+    branch.materialized = true;
+    return branch;
+  };
+  const retainPublished = (t: Selection, branch: SavedBranch) => {
+    archiveRows.set(draftKey(t), [branch, ...load(t).filter((b) => b.id !== branch.id)]);
+    refresh(t);
+  };
+  const readIndex = async (t: Selection, signal?: AbortSignal) => {
+    const archive = options.archive?.(t);
+    if (!archive || !supportsHistory(t)) return;
+    const rows = await archive.list(t.sessionID, signal);
+    signal?.throwIfAborted();
+    const previous = new Map(load(t).map((b) => [b.id, b]));
+    archiveRows.set(draftKey(t), rows.map((summary) => {
+      const old = previous.get(summary.id);
+      return old?.summary?.records === summary.records
+        ? { ...old, summary, pending: summary.pending, committedAt: summary.committedAt, bytes: summary.bytes }
+        : fromSummary(summary);
+    }));
+    refresh(t);
   };
   const sendFailure = (target: Selection, cause: unknown) => {
     const facts = cause instanceof RequestFailure
@@ -455,13 +509,29 @@ export function createBranchHistory(options: {
       }
     });
   };
-  const save = (
+  const save = async (
     t: Selection,
     input: SavedBranch,
     after = false,
     fresh = false,
     operation?: "restore" | "commit",
   ) => {
+    if (options.archive) {
+      const archive = options.archive(t);
+      const old = load(t).find((item) => item.id === input.id);
+      if (fresh || !old) return false;
+      if (!await archive.summary(input.id)) return false;
+      for (const draft of input.drafts) {
+        if (!old.drafts.some((value) => sameDraft(value.value, draft.value))) {
+          if (!await archive.addDraft(input.id, storedDraft(draft.label, draft.value))) return false;
+        }
+      }
+      if (!input.pending && old.pending) await archive.settle(input.id);
+      const summary = await archive.summary(input.id);
+      if (!summary) return false;
+      retainPublished(t, { ...input, summary, bytes: summary.bytes, pending: summary.pending, committedAt: summary.committedAt });
+      return true;
+    }
     const key = prefix(t) + input.id, branch = structuredClone(input);
     // Include the serialized measurement field itself in the final exact count.
     let raw = encode(branch);
@@ -544,6 +614,23 @@ export function createBranchHistory(options: {
       });
     }
     try {
+      const archive = options.archive?.(t);
+      if (archive) {
+        if (restoring) return;
+        const variants: StoredDraft[] = [];
+        for (const [label, draft] of [[branchDraftLabels.beforeRevert, drafts.original], [branchDraftLabels.atRevert, before]] as const) {
+          if (variants.some((previous) => sameDraft(previous.value, draft))) continue;
+          const parts = await options.attachments(draft.chips.map((chip) => chip.part), t.sidecarId);
+          variants.push(storedDraft(label, { ...draft, chips: draft.chips.map((chip, i) => ({ ...chip, part: parts[i] })) }));
+        }
+        const summary = await archive.capture(t.sessionID, randomID(), boundary, Date.now(), variants, signal);
+        const view = fromSummary(summary);
+        view.capturedIDs = [...record.messageIDs];
+        view.drafts = variants.map(({ label, value }) => ({ label, value }));
+        retainPublished(t, view);
+        clearRecovery(t);
+        return;
+      }
       if (!options.storage) {
         throw fail(
           t,
@@ -569,7 +656,7 @@ export function createBranchHistory(options: {
       ) return;
       for (const previous of existing.filter((b) => b.pending)) {
         previous.pending = false;
-        save(t, previous);
+        await save(t, previous);
       }
       let initial: MessagePage | undefined;
       const messages: Message[] = [],
@@ -795,7 +882,7 @@ export function createBranchHistory(options: {
       }
       await refreshCapture?.();
       signal.throwIfAborted();
-      save(t, branch, false, true, restoring ? "restore" : undefined);
+      await save(t, branch, false, true, restoring ? "restore" : undefined);
       clearRecovery(t);
       if (
         restoring && drafts.restored?.edited && same(selected, t) &&
@@ -908,16 +995,19 @@ export function createBranchHistory(options: {
     });
     return promise;
   };
-  const reuse = (id: string, value: Draft, label: string) => {
+  const reuse = async (id: string, value: Draft, label: string) => {
     label = branchDraftLabel(label);
     const t = selected;
     if (!t) return;
-    const branch = load(t).find((b) => b.id === id);
-    if (!branch) return;
+    const row = load(t).find((b) => b.id === id);
+    if (!row) return;
+    const branch = structuredClone(await loadedBranch(t, row));
+    if (!same(selected, t)) return;
     const current = options.drafts.current(draftKey(t));
     retain(branch, branchDraftLabels.keptComposer, current);
     retain(branch, label, value);
-    if (!save(t, branch)) return; // Neither quota nor deletion can displace a draft.
+    if (!await save(t, branch)) return; // Neither quota nor deletion can displace a draft.
+    if (!same(selected, t)) return;
     if (occupied(current) && !sameDraft(current, value)) {
       store.update((s) => {
         s.choice = { branchID: id, label, draft: cloneDraft(value) };
@@ -928,6 +1018,7 @@ export function createBranchHistory(options: {
   };
   const owner: BranchHistory = {
     state: store.state,
+    heldChoices: () => [...sends.values()].flatMap(({ target, choice }) => choice.error && choice.error.diagnosticID ? [{ target, id: choice.error.diagnosticID, feedback: choice.error }] : []),
     preservationWarning: () => {
       const target = store.state.target;
       return target && !supportsHistory(target)
@@ -945,6 +1036,8 @@ export function createBranchHistory(options: {
     },
     select(target) {
       if (target && same(selected, target)) return;
+      selectionLoad?.abort();
+      opening?.abort();
       selected = target && { ...target };
       store.update((s) => {
         s.target = selected;
@@ -962,6 +1055,12 @@ export function createBranchHistory(options: {
         try {
           refresh(target);
         } catch { /* Already presented by fail. */ }
+        if (options.archive) {
+          const controller = selectionLoad = new AbortController();
+          void readIndex(target, controller.signal).catch((cause) => {
+            if (!controller.signal.aborted) owner.fail(cause);
+          });
+        }
       }
     },
     prepare,
@@ -981,7 +1080,9 @@ export function createBranchHistory(options: {
         }
         if (
           record && !permit.discard &&
-          !load(t).some((branch) => savedBranchMatches(branch, record))
+          !(await Promise.all(load(t).filter((branch) => savedBranchMatches(branch, record)).map(async (branch) =>
+            !options.archive || !!await options.archive(t).summary(branch.id)
+          ))).some(Boolean)
         ) {
           throw fail(
             t,
@@ -995,6 +1096,14 @@ export function createBranchHistory(options: {
       await captures.get(draftKey(t))?.promise;
       const session = await options.session(t);
       if (!session.revert) return;
+      if (options.archive && !load(t).some((b) => b.pending && (b.capturedIDs?.length || b.messages.length))) {
+        await readIndex(t);
+        for (const branch of load(t)) {
+          if (branch.pending && branch.boundary === session.revert.boundaryID) {
+            retainPublished(t, await loadedBranch(t, branch));
+          }
+        }
+      }
       let branch = load(t).find((b) => savedBranchMatches(b, session.revert!));
       // A reload can retire the in-memory capture, never the native staged tail.
       if (!branch) {
@@ -1014,9 +1123,10 @@ export function createBranchHistory(options: {
         t.sidecarId,
       );
       value.chips = value.chips.map((c, i) => ({ ...c, part: parts[i] }));
-      const current = load(t).find((b) => b.id === branch!.id);
+      const found = load(t).find((b) => b.id === branch!.id);
+      const current = found && structuredClone(found);
       if (current) retain(current, label, value);
-      if (!current || !save(t, current, false, false, "commit")) {
+      if (!current || !await save(t, current, false, false, "commit")) {
         throw fail(
           t,
           "The saved earlier conversation was deleted while preparing the replacement. The replacement was not sent.",
@@ -1067,8 +1177,8 @@ export function createBranchHistory(options: {
         return await wait.promise;
       }
     },
-    async saveCopy() {
-      const pending = currentSend();
+    async saveCopy(target) {
+      const pending = currentSend(target);
       if (!pending || pending.choice.saving) return;
       pending.choice = { ...pending.choice, saving: true };
       publishSend(pending.target);
@@ -1120,21 +1230,20 @@ export function createBranchHistory(options: {
         s.error = undefined;
       });
     },
-    async sendAnyway() {
-      const pending = currentSend();
+    async sendAnyway(target) {
+      const pending = currentSend(target);
       if (pending) await allowSend(pending, true);
     },
     cancelSend,
-    stageEnded(t) {
+    async stageEnded(t) {
       try {
         for (const branch of load(t)) {
           if (!branch.pending) continue;
-          branch.pending = false;
-          save(t, branch, true);
+          await save(t, { ...branch, pending: false }, true);
         }
       } catch { /* Storage failures are published by the archive owner. */ }
     },
-    committed(t, boundaryID, at) {
+    async committed(t, boundaryID, at) {
       if (sends.get(draftKey(t))?.record.boundaryID === boundaryID) {
         cancelSend(t);
       }
@@ -1144,14 +1253,12 @@ export function createBranchHistory(options: {
           !branch || isReplaced(branch) ||
           (branch.session.revertCommitted?.at ?? -Infinity) >= at
         ) return;
-        branch.pending = false;
-        branch.committedAt = at;
-        save(t, branch, true);
+        await save(t, { ...branch, pending: false, committedAt: at }, true);
       } catch {
         /* A native fact cannot roll back the user's admitted action. */
       }
     },
-    restored(t) {
+    async restored(t) {
       cancelSend(t);
       if (!supportsHistory(t)) return;
       const previous = captures.get(draftKey(t));
@@ -1169,7 +1276,8 @@ export function createBranchHistory(options: {
       // Bookkeeping after native dispatch must never make an admitted send look
       // unsent. The complete pre-action archive already remains durable.
       try {
-        const branch = load(t).find((b) => b.pending);
+        const found = load(t).find((b) => b.pending);
+        const branch = found && structuredClone(found);
         if (!branch) {
           const transaction = options.drafts.reverts.get(draftKey(t));
           const record = retained?.record;
@@ -1195,7 +1303,7 @@ export function createBranchHistory(options: {
           options.drafts.current(draftKey(t)),
         );
         branch.pending = false;
-        if (!save(t, branch, true)) return;
+        if (!await save(t, branch, true)) return;
         const transaction = options.drafts.reverts.get(draftKey(t));
         const original = branch.drafts[0]?.value;
         if (
@@ -1220,13 +1328,29 @@ export function createBranchHistory(options: {
       }
     },
     open(id) {
+      opening?.abort();
+      const target = selected;
+      if (id && target && options.archive) {
+        const row = load(target).find((branch) => branch.id === id);
+        if (!row) return;
+        const controller = opening = new AbortController();
+        void loadedBranch(target, row, controller.signal).then((branch) => {
+          if (controller.signal.aborted || !same(selected, target)) return;
+          retainPublished(target, branch);
+          store.update((s) => {
+            s.opened = id;
+            s.choice = undefined;
+          });
+        }).catch((cause) => { if (!controller.signal.aborted) owner.fail(cause); });
+        return;
+      }
       store.update((s) => {
         s.opened = id;
         s.choice = undefined;
         s.error = undefined;
       });
     },
-    reuse,
+    reuse(id, draft, label) { return reuse(id, draft, label).catch(owner.fail); },
     fail(cause) {
       const error = failureValue(cause, {
         actionLabel: "Using a saved earlier conversation",
@@ -1246,18 +1370,19 @@ export function createBranchHistory(options: {
         s.error = undefined;
       });
     },
-    choose(saved) {
+    async choose(saved) {
       const t = selected, choice = store.state.choice;
       if (!t || !choice) return;
       if (saved) {
-        const branch = load(t).find((b) => b.id === choice.branchID);
+        const found = load(t).find((b) => b.id === choice.branchID);
+        const branch = found && structuredClone(found);
         if (!branch) return;
         retain(
           branch,
           branchDraftLabels.keptComposer,
           options.drafts.current(draftKey(t)),
         );
-        if (!save(t, branch)) return;
+        if (!await save(t, branch) || !same(selected, t)) return;
         options.drafts.writer(draftKey(t))(cloneDraft(choice.draft));
       }
       store.update((s) => {
@@ -1266,6 +1391,14 @@ export function createBranchHistory(options: {
     },
     delete(id) {
       if (!selected) return;
+      const target = selected;
+      if (options.archive) {
+        void options.archive(target).remove(id).then(() => {
+          archiveRows.set(draftKey(target), load(target).filter((branch) => branch.id !== id));
+          refresh(target);
+        }).catch(owner.fail);
+        return;
+      }
       try {
         if (!options.storage) {
           throw new Error("Browser persistence is unavailable");
@@ -1323,19 +1456,21 @@ export function connectBranchHistory(options: {
   const { resources, transcripts } = options;
   const rpc = (target: Selection) =>
     resources.sidecars.connection(target.sidecarId).rpc;
-  return createBranchHistory({
-    storage: options.storage,
+  const repository = createSavedBranchRepository(options.storage);
+  const serverURL = (target: Selection) => new URL(
+    resources.server(target.sidecarId)?.baseUrl || options.api.href,
+    options.api,
+  ).href;
+  const owner = createBranchHistory({
+    storage: null,
+    archive: (target) => repository(serverURL(target), rpc(target)),
     drafts: options.drafts,
     attachments: options.attachments,
     factory: options.factory,
     reportOperation: options.reportOperation,
     supportsHistory: (target) =>
-      resources.declares(target.sidecarId, "history"),
-    server: (target) =>
-      new URL(
-        resources.server(target.sidecarId)?.baseUrl || options.api.href,
-        options.api,
-      ).href,
+      resources.declares(target.sidecarId, "savedBranches"),
+    server: serverURL,
     title: (target) =>
       resources.entry(target.sidecarId, target.sessionID)?.title,
     feedback: (target) => rpc(target).feedback(target.sessionID),
@@ -1366,4 +1501,21 @@ export function connectBranchHistory(options: {
         : undefined;
     },
   });
+  const imports = new Set<string>();
+  resources.observe({ frame(id, frame, accepted) {
+    if (frame.t !== "welcome" || !accepted || !resources.declares(id, "savedBranches")) return;
+    const target = { sidecarId: id, sessionID: "" };
+    const server = serverURL(target);
+    if (imports.has(server)) return;
+    imports.add(server);
+    void repository(server, rpc(target)).importLegacy(decode, owner.fail).finally(() => {
+      imports.delete(server);
+      const selected = owner.state.target;
+      if (selected?.sidecarId === id) {
+        owner.select(undefined);
+        owner.select(selected);
+      }
+    }).catch(owner.fail);
+  } });
+  return owner;
 }
