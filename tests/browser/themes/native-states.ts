@@ -149,8 +149,8 @@ export async function nativeStates({
     await page.keyboard.press("Escape");
     for (const theme of themes) {
       await paint(theme);
-      await expect(page.locator("[data-interrupt-confirmation][role=status]"))
-        .toHaveText("Esc again to interrupt");
+      await expect(page.locator("[data-interrupt-confirmation]"))
+        .toHaveAccessibleDescription(/Esc again to interrupt/);
       await shot(`native-interrupt-confirmation-${theme.id}`);
     }
     await page.keyboard.press("Escape");

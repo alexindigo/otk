@@ -49,6 +49,7 @@ export function createApprovals(
   rpc: InboxRpc,
   lookup: SessionLookup,
   factory: StateFactory = createState,
+  reportActivity?: (id: string, cause: unknown, more: boolean) => void,
 ): ApprovalModel {
   const revision = factory({ value: 0 });
   let value: ApprovalState = {
@@ -232,6 +233,7 @@ export function createApprovals(
                 error: failureValue(error),
               },
             });
+            reportActivity?.(id, error, !!before);
           }
         } finally {
           if (!stopped && epoch === generation && running === flight) {

@@ -11,7 +11,6 @@ import GlobalSurfaces from "../components/GlobalSurfaces.tsx";
 import ProgressStatus from "../components/ProgressStatus.tsx";
 import { clockTitle } from "../components/Clock.tsx";
 import "./Shell.css" with { type: "text" };
-import ChromeMeta from "../components/ChromeMeta.tsx";
 import ScrollRegion from "../components/ScrollRegion.tsx";
 import {
   createEffect,
@@ -122,7 +121,7 @@ import ContextMenu from "../components/ContextMenu.tsx";
 import type { SessionContextTarget } from "../features/session-context.ts";
 import DeletedSession from "../components/DeletedSession.tsx";
 import DiscoveredPage from "../components/DiscoveredPage.tsx";
-import { deletedFacts, sessionEvidence, sessionRunning } from "@otk/client";
+import { deletedFacts, sessionRunning } from "@otk/client";
 import { entityKey } from "@otk/protocol";
 import { contextTarget } from "../components/context-target.ts";
 import { insertChip } from "../components/prompt/model.ts";
@@ -157,7 +156,6 @@ export default function Shell(
     rename,
     projectRename,
     revert,
-    forkNotes,
     guard,
     navigation,
     listInteraction,
@@ -982,16 +980,6 @@ export default function Shell(
             <div class={["otk-stage", { "is-sheet": sheet() }]}>
               <main class="otk-main" ref={(el) => main = el} inert={sheet()}>
                 <div class="otk-main-content">
-                  <Show when={navigation.state.selectionNotice}>
-                    <div class="otk-selection-notice" role="status">
-                      <ChromeMeta
-                        title={navigation.state.selectionNotice}
-                        class="otk-control-label"
-                      >
-                        {navigation.state.selectionNotice}
-                      </ChromeMeta>
-                    </div>
-                  </Show>
                   <Show
                     when={settings()}
                     fallback={
@@ -1062,7 +1050,6 @@ export default function Shell(
                                     <DisplayMenu
                                       prefs={toggles.state.prefs}
                                       ready={toggles.state.ready}
-                                      error={toggles.state.error}
                                       onSet={(key, value) =>
                                         commands.run("prefs.set", {
                                           key,
@@ -1281,11 +1268,6 @@ export default function Shell(
                                         .entities,
                                       entityKey("session", target.sessionID),
                                     )}
-                                    retryState={sessionEvidence(
-                                      resources.inbox(target.sidecarId)
-                                        .entities,
-                                      entityKey("session", target.sessionID),
-                                    )?.retry}
                                     child={!!target.rootID ||
                                       !!info()?.parentID}
                                     onOpenChild={(id) =>
@@ -1329,16 +1311,12 @@ export default function Shell(
                                     paging={session.state.paging}
                                     exhausted={session.state.exhausted}
                                     error={session.state.error}
-                                    sessionError={session.state.content.error}
                                     diagnostics={session.state.content
                                       .errorState}
                                     draft={draft()}
                                     composerSuspended={composerSuspended(
                                       target,
                                     )}
-                                    forkNote={forkNotes.get(draftKey())}
-                                    onDismissForkNote={() =>
-                                      forkNotes.dismiss(draftKey())}
                                     connected={resources.linked(
                                       target.sidecarId,
                                     )}

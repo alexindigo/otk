@@ -29,7 +29,7 @@ function unchanged(before: number[][], after: number[][]) {
   for (let index = 0; index < before.length; index++) {
     for (let axis = 0; axis < 4; axis++) {
       expect(Math.abs(after[index][axis] - before[index][axis]))
-        .toBeLessThanOrEqual(1);
+        .toBeLessThanOrEqual(0.5);
     }
   }
 }
@@ -142,7 +142,10 @@ for (const theme of themes) {
       if (surface !== "standalone") {
         await page.evaluate('styleTest.feedback("pending")');
       } else await primary.click();
-      await expect(page.getByRole("status")).toBeVisible();
+      await expect(primary).toHaveAttribute("aria-busy", "true");
+      await expect(primary).toHaveAccessibleDescription(
+        /Sending|Working|Saving/i,
+      );
       unchanged(idle, await boxes(controls));
       await page.evaluate(
         surface === "rollback"

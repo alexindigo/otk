@@ -1313,7 +1313,7 @@ export async function collections456(input: Inputs) {
       await expect(failure).toHaveCount(0);
     }
   });
-  await test.step("5/public-joined-notice-and-fork", async () => {
+  await test.step("5/public-joined-notice-and-operation-toast", async () => {
     await page.goto(
       scenes + "/?scene=notices&server=" + encodeURIComponent(state.url),
     );
@@ -1361,7 +1361,6 @@ export async function collections456(input: Inputs) {
           "notice",
           "notice-pending",
           "notice-error",
-          "fork",
         ]
       ) {
         await page.locator(`[data-theme-notice=${mode}]`).click();
@@ -1426,6 +1425,14 @@ export async function collections456(input: Inputs) {
           await dismissFailure(failure);
           continue;
         }
+        if (mode === "notice-pending") {
+          await expect(page.locator(".otk-composer-notice-row")).toHaveCount(0);
+          await expect(page.locator(".otk-send-button"))
+            .toHaveAccessibleDescription(/Saving response/);
+          await expectRuleThree(page);
+          await shot(`joined-${mode}-${theme.id}-1280`);
+          continue;
+        }
         await expect(page.locator(".otk-composer-notice")).toHaveCount(1);
         await expect(page.locator(".otk-composer-notice-row")).toHaveCount(1);
         const g = await page.locator(".otk-composer-notice").evaluate((el) => {
@@ -1476,32 +1483,6 @@ export async function collections456(input: Inputs) {
         expect(g.contentInset, `${theme.id}/${mode} shared content inset`)
           .toBeLessThanOrEqual(1);
         await expectRuleThree(page);
-        if (mode === "notice-pending") {
-          await expect(page.locator(".otk-composer-notice [role=status]"))
-            .toHaveCount(1);
-        }
-        if (mode === "fork") {
-          await expect(page.locator(".otk-fork-note")).toContainText(
-            "Original conversation",
-          );
-          await expect(page.locator(".otk-fork-note")).toContainText(
-            "Files are shared with the original.",
-          );
-          expect(
-            await page.locator(".otk-fork-note").evaluate((note) => {
-              const button = note.querySelector("button")!;
-              const rect = (el: Element) => {
-                const r = el.getBoundingClientRect();
-                return [r.width, r.height];
-              };
-              return [
-                rect(button),
-                rect(note.querySelector(".otk-composer-notice-icon > svg")!),
-                rect(button.querySelector("svg")!),
-              ];
-            }),
-          ).toEqual([[28, 28], [16, 16], [16, 16]]);
-        }
         await shot(`joined-${mode}-${theme.id}-1280`);
       }
     }
@@ -1553,9 +1534,12 @@ export async function collections456(input: Inputs) {
               .toContainText("Backend default (not reported)");
           }
           if (name === "retry") {
-            await expect(page.locator(".otk-retry-banner strong")).toHaveText(
-              "Retrying \u00b7 attempt 2",
-            );
+            await expect(
+              page.locator(
+                ".otk-session-crumb[aria-current] .otk-status-light",
+              ),
+            )
+              .toHaveAccessibleName(/Retrying.*attempt 2/);
           }
           if (name === "disclosures") {
             const row = await rowFor("disclosure", "[data-tool=read]");

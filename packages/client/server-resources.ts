@@ -76,7 +76,10 @@ import type { NoteSession, NotificationLocation } from "./notifications.ts";
 import { sessionTitle } from "./session-title.ts";
 import { createProjectEditor, type ProjectEditor } from "./project-editor.ts";
 import { createProjectSettings } from "./project-settings.ts";
-import type { OperationReportPort } from "./failure-features.ts";
+import {
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 
 export interface FrameObserver {
   frame?(id: string, frame: ServerFrame, accepted: boolean): void;
@@ -240,6 +243,7 @@ export function createServerResources(o: {
   factory?: StateFactory;
   error?: (error: unknown) => void;
   diagnostic?: (error: unknown) => void;
+  reportOperation?: OperationReportPort;
   retirePermissionActivityDisclosures?(sidecarId: string): void;
   /** One release input for catalog warm-up. Until decision 30, acquisition is page-ready. */
   pageReady?: (
@@ -619,6 +623,18 @@ export function createServerResources(o: {
         sidecars.connection(id).rpc,
         (sessionID) => entry(id, sessionID),
         factory,
+        (sessionID, cause, more) =>
+          o.reportOperation?.(operationFailure(cause, {
+            facts: {
+              action: "permission.activity",
+              actionLabel: "Loading permission activity",
+              target: { sidecarId: id, sessionID },
+            },
+            recover: {
+              label: "Retry",
+              run: () => model!.loadActivity(sessionID, more),
+            },
+          })),
       );
       approvalModels.set(id, model);
     }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createSignal, For } from "solid-js";
+import { For } from "solid-js";
 import {
   createDrafts,
   errorFeedback,
@@ -21,7 +21,6 @@ import { consumerNotices } from "../../reuse/ui-consumer/notices.tsx";
 
 /** Independent public SessionView inputs, not an invented native revert failure. */
 export default function Notices(props: { prefs: Preferences }) {
-  const [mode, setMode] = createSignal("strip");
   const drafts = createDrafts(solidState),
     write = drafts.writer("theme-notice");
   const retained: Message[] = [{
@@ -106,7 +105,6 @@ export default function Notices(props: { prefs: Preferences }) {
     feedback,
   };
   const select = (value: string) => {
-    setMode(value);
     const failure = value === "error" || value === "notice-error"
       ? errorFeedback("The requested rollback is no longer available", {
         actionLabel: "Rolling back conversation",
@@ -152,7 +150,6 @@ export default function Notices(props: { prefs: Preferences }) {
             "notice",
             "notice-pending",
             "notice-error",
-            "fork",
           ]}
         >
           {(value) => (
@@ -198,10 +195,6 @@ export default function Notices(props: { prefs: Preferences }) {
             onOlder={() => Promise.resolve()}
             onRetry={() => Promise.resolve()}
             rollback={rollback}
-            forkNote={mode() === "fork"
-              ? { from: "Original conversation" }
-              : undefined}
-            onDismissForkNote={() => select("strip")}
           />
         </SessionProvider>
       </div>

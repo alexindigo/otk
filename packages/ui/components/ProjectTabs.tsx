@@ -37,6 +37,7 @@ import {
   type InboxTab,
   type MergedEntry,
   type ProjectSelection,
+  sessionEvidence,
   type SessionRename,
   sessionWorkStatus,
   summaryMeter,
@@ -669,6 +670,9 @@ export default function ProjectTabs(props: {
             sidecarId={props.project.sidecarId}
             title={title}
             tooltip={(id) => metaList([title(id), props.project.directory])}
+            retry={(id) =>
+              sessionEvidence(props.model.entities(), entityKey("session", id))
+                ?.retry}
             target={sessionTarget}
             openAction={openCrumb}
             rename={props.rename}
@@ -740,12 +744,14 @@ export default function ProjectTabs(props: {
       />
       <Show
         when={props.rename?.state.invalid &&
-          trail().crumbs.some((crumb) =>
-            props.rename?.matches({
-              sidecarId: props.project.sidecarId,
-              sessionID: crumb.id,
-            }, "chip")
-          )}
+          ((props.rename.state.editing?.origin === "tab" &&
+            props.rename.state.editing.sidecarId === props.project.sidecarId) ||
+            trail().crumbs.some((crumb) =>
+              props.rename?.matches({
+                sidecarId: props.project.sidecarId,
+                sessionID: crumb.id,
+              }, "chip")
+            ))}
       >
         <div class="otk-crumb-feedback">
           <TitleFeedback

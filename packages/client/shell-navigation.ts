@@ -4,6 +4,7 @@ import {
   type FailureValue,
   failureValue,
   operationFailure,
+  operationNotice,
 } from "./failure-features.ts";
 import type {
   ProjectLocation,
@@ -19,7 +20,6 @@ import {
 } from "@otk/protocol";
 import type { InputGuard } from "./input-guard.ts";
 import type { Drafts } from "./drafts.ts";
-import type { ForkNotes } from "./fork-notes.ts";
 import { sessionKey } from "./index.ts";
 import {
   createNavigation,
@@ -51,7 +51,6 @@ export interface ShellNavigationState {
   /** Metadata interest while the accepted URL's destination is resolving. */
   pendingSelection?: Selection;
   projectSelection?: ProjectSelectionPhase;
-  selectionNotice?: string;
   settings: boolean;
   error: FailureValue;
   history: NavigationHistory;
@@ -165,7 +164,6 @@ export function createShellNavigation(o: {
   actions: SessionActions;
   guard: InputGuard;
   drafts: Drafts;
-  forkNotes?: ForkNotes;
   session: Pick<ClientSession, "state" | "open" | "created">;
   presence(): { focused: boolean; visible: boolean };
   confirm(message: string): boolean | Promise<boolean>;
@@ -395,7 +393,6 @@ export function createShellNavigation(o: {
     apply(hash, entry, source) {
       const discovered = isDiscoveredPage(hash);
       store.update((draft) => {
-        delete draft.selectionNotice;
         draft.discoveredPage = discovered ? true : undefined;
         draft.projectSelection = projectSelectionTransition(
           draft.projectSelection,
@@ -651,6 +648,24 @@ export function createShellNavigation(o: {
         connection;
     const preferred = lastLocation(target)?.sessionID;
     const explicitAttention = projectIntent?.attention;
+    const missingRemembered = (sessionID?: string) => {
+      if (!preferred || explicitAttention || sessionID === preferred) return;
+      const title = sessionID &&
+        resources.entry(target.sidecarId, sessionID)?.title;
+      o.reportOperation?.(operationNotice(
+        "info",
+        "The remembered session is no longer available",
+        {
+          facts: {
+            reason: title
+              ? `Selected "${title}".`
+              : sessionID
+              ? "Opened another session in this project."
+              : "Choose a session.",
+          },
+        },
+      ));
+    };
     void resources.projectSession(
       target,
       preferred,
@@ -675,15 +690,9 @@ export function createShellNavigation(o: {
                 { sidecarId: target.sidecarId, sessionID: id },
                 mode,
                 explicitAttention,
-              ) &&
-              !explicitAttention && id !== preferred
+              )
             ) {
-              const title = resources.entry(target.sidecarId, id)?.title ?? id;
-              store.update((draft) => {
-                draft.selectionNotice = preferred
-                  ? `The remembered session is no longer available. Selected "${title}".`
-                  : `No remembered session for this project. Selected "${title}".`;
-              });
+              missingRemembered(id);
             }
           } else {
             store.update((draft) => {
@@ -693,11 +702,8 @@ export function createShellNavigation(o: {
                   { type: "resolved", current: true },
                 );
               }
-              if (preferred && !explicitAttention) {
-                draft.selectionNotice =
-                  "The remembered session is no longer available. Choose a session.";
-              }
             });
+            missingRemembered();
           }
         }
       },
@@ -995,7 +1001,9 @@ export function createShellNavigation(o: {
         resources.entry(target.sidecarId, target.sessionID)?.title ??
         target.sessionID;
       const created = await actions.fork(target, through);
-      o.forkNotes?.add(sessionKey(target.sidecarId, created.id), title);
+      o.reportOperation?.(operationNotice("info", `Forked from "${title}"`, {
+        facts: { reason: "Files are shared with the original." },
+      }));
       if (intent === revision) {
         navigate({ sidecarId: target.sidecarId, sessionID: created.id });
       }

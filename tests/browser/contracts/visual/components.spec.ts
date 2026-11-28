@@ -48,6 +48,7 @@ test(
         "refreshNotice()",
         "settleNotice()",
         "feedback('pending')",
+        "reconnectNotice()",
         "feedback('error')",
         "feedback('clear')",
       ]
@@ -57,9 +58,20 @@ test(
       expect(await strip.evaluate((el, old) => el === old, original)).toBe(
         true,
       );
-      await expect(page.locator(".otk-composer-notice")).toHaveCount(
-        operation === "feedback('pending')" ? 1 : 0,
+      await expect(page.locator(".otk-composer-notice")).toHaveCount(0);
+      const primary = page.locator(".otk-prompt [data-primary-action]");
+      await expect(primary).toHaveAttribute(
+        "aria-busy",
+        String(
+          operation === "feedback('pending')" ||
+            operation === "reconnectNotice()",
+        ),
       );
+      if (operation === "reconnectNotice()") {
+        await expect(primary).toHaveAccessibleDescription(
+          /Reconnecting\. Your pending action is kept\./,
+        );
+      }
       if (operation === "feedback('error')") {
         await expectOtkNotice(page, {
           title: "Sending prompt failed",

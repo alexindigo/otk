@@ -300,8 +300,9 @@ test.describe("long command", () => {
       await expect(page.locator("[data-role=user] .otk-text")).toContainText(
         "LONG-COMMAND multiline",
       );
-      await expect(page.locator(".otk-operation-feedback[role=status]"))
-        .toContainText("Running command");
+      await expect(composerSend(page)).toHaveAccessibleDescription(
+        /Running command/,
+      );
       await expect(composerSend(page)).toHaveAccessibleName("Stop");
       await expect(composerSend(page)).toBeEnabled();
       await prompt(page).fill("keep the next draft");

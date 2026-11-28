@@ -26,17 +26,18 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     const capture = async (state: string) => {
       const proof = process.env.OTK_COMPOSER_REFUSAL_SCREENSHOTS;
       if (proof && state.startsWith("refusal-")) {
-        const frame = page.locator(".otk-composer-refusal");
-        await expect(frame).toBeVisible();
         const primary = composerPrimary(page);
         await primary.focus();
         await expect(primary).toBeFocused();
         const box = (await primary.boundingBox())!;
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        const frame = page.getByRole("tooltip");
+        await expect(frame).toBeVisible();
         const spacing = await frame.evaluate((node) => {
           const surface = node.getBoundingClientRect();
-          const label = node.querySelector(".otk-control-label")!
-            .getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          const label = range.getBoundingClientRect();
           const css = getComputedStyle(node);
           return {
             gaps: [
@@ -85,7 +86,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       const draft = await input.inputValue();
       await input.press("Enter");
       await send.evaluate((button) => (button as HTMLButtonElement).click());
-      await expect(page.locator(".otk-composer-refusal")).toHaveText(reason);
+      await expect(page.locator(".otk-prompt-announcement")).toHaveText(reason);
       if (screenshot) await capture(`refusal-${screenshot}`);
       await expect(input).toHaveValue(draft);
       expect(
@@ -164,7 +165,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     // Preparation precedes the wire; extra RPCs are measured after the original.
     await expect.poll(() => prompts().length).toBe(1);
     await input.press("Enter");
-    await expect(page.locator(".otk-composer-refusal")).toHaveText(
+    await expect(page.locator(".otk-prompt-announcement")).toHaveText(
       "Type a message to send",
     );
     await capture("refusal-enter-cannot-stop");
@@ -192,6 +193,18 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       frame.method === "session.prompt"
     )!.frame.params!;
     expect(payload).toHaveProperty("delivery", "idle");
+    // Admission and the visible Stop control can precede native provider
+    // acquisition. Disconnect only after the provider owns the held reply.
+    await expect.poll(async () => {
+      const { requests } = await state.observe<{ requests: unknown[] }>({
+        fields: ["requests"],
+      });
+      return requests.some((request) => {
+        const body = JSON.stringify(request);
+        return body.includes("Start a running turn") &&
+          !body.includes("Generate a title for this conversation:");
+      });
+    }).toBe(true);
 
     // Prevent reconnection while closing the actual product socket.
     await page.context().setOffline(true);
