@@ -29,11 +29,13 @@ Deno.test("sidebar section counts must use the shared visit-clock metadata slot"
       "<ChromeMeta class={props.metaClass}>{props.count}</ChromeMeta>",
     ),
   );
-  const meta = slot.slice(
-    slot.indexOf("export function SectionHeaderMeta"),
-    slot.indexOf("export function SectionHeader("),
+  const header = slot.slice(slot.indexOf("export function SectionHeader("));
+  assert(header.includes("<BoundDisclosure"));
+  assert(header.includes("meta={() =>"));
+  assert(
+    header.includes(
+      "<ChromeMeta class={props.metaClass}>{props.count}</ChromeMeta>",
+    ),
   );
-  assert(!meta.includes("otk-section-header-rule"));
-  assert(slot.includes("<SectionHeaderMeta"));
-  assert(slot.includes("count={props.count}"));
+  assert(!header.includes("otk-section-header-rule"));
 });

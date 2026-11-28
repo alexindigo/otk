@@ -96,7 +96,7 @@ test.describe("sidebar", () => {
       const mark = node.querySelector(".otk-tree-selection-mark")!;
       const rail = node.querySelector(".otk-tree-junction")!;
       const box = node.querySelector(
-        ".otk-tree-trigger-slot .otk-tree-toggle",
+        ".otk-tree-trigger-slot .otk-tree-toggle svg",
       )!;
       const ruler = document.createElement("span");
       ruler.style.cssText = "position:absolute;inline-size:var(--space-1)";

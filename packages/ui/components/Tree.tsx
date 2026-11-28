@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./Tree.css" with { type: "text" };
+import "./StatusLight.css" with { type: "text" };
 import { nativeAttributes } from "./native-attributes.ts";
 import { laneStates, type TreeLaneStates } from "@otk/client";
 import {
   createContext,
   createMemo,
-  createUniqueId,
   type Element,
   For,
   Show,
   useContext,
 } from "solid-js";
 import ContentSlot from "./ContentSlot.tsx";
-import DisclosureToggle, { DisclosureLabel } from "./DisclosureToggle.tsx";
 import { TreeTriggerContext } from "./Disclosure.tsx";
 
 export { treeTriggerClass } from "./Disclosure.tsx";
@@ -27,14 +26,14 @@ type Trigger = {
 };
 
 type Frame = (
-  slots: { class: string; toggleID: string; children: Element },
+  slots: { class: string; children: Element },
 ) => Element;
 
 function TreeLanes(props: {
   states: TreeLaneStates;
   trigger: boolean;
+  branch?: "open" | "closed";
   gap?: boolean;
-  toggleID?: string;
   node?: () => Element;
   frame?: Frame;
   children?: Element;
@@ -85,7 +84,11 @@ function TreeLanes(props: {
               ? props.states.junction === "tee" ? "through" : "none"
               : props.states.junction
           }`,
-          { "has-trigger": props.trigger },
+          {
+            "has-trigger": props.trigger,
+            "has-branch": !!props.branch,
+            "is-branch-open": props.branch === "open",
+          },
         ]}
         data-lane-segment=""
         aria-hidden="true"
@@ -98,12 +101,18 @@ function TreeLanes(props: {
         <span class="otk-tree-lane-extension" data-lane-paint="" />
         <span class="otk-tree-through-paint" data-lane-paint="" />
       </span>
+      <Show when={props.branch === "open"}>
+        <span
+          class="otk-tree-branch-turn"
+          aria-hidden="true"
+          data-lane-paint=""
+        />
+      </Show>
       <ContentSlot
         content={() =>
           props.frame
             ? props.frame({
               class: "otk-tree-frame",
-              toggleID: props.toggleID!,
               children: slots(),
             })
             : <div class="otk-tree-frame">{slots()}</div>}
@@ -138,18 +147,12 @@ export function TreeItem(props: {
 /** One in-flow grid owns the junction, child axis and ancestor continuation.
  * Open state and all actions are borrowed from the caller's existing owner. */
 export function TreeNode(props: {
-  label?: string;
-  tooltip?: string;
   class?: string;
   ref?(element: HTMLElement): void;
-  open?: boolean;
-  hasChildren?: boolean;
-  showEmptyToggle?: boolean;
   bodyVisible?: boolean;
-  onOpen?(open: boolean, event: MouseEvent | KeyboardEvent): void;
-  /** The junction labels the header's sole button, rather than adding another. */
-  toggleHeader?: boolean;
   trigger?: Trigger;
+  /** Topology of the outgoing branch, not the fold's state port. */
+  branch?: "open" | "closed";
   outgoing?: boolean;
   compact?: boolean;
   selected?: boolean;
@@ -164,7 +167,7 @@ export function TreeNode(props: {
   /** Semantic artwork and optional surface. Tree owns their tracks. */
   node?(): Element;
   frame?: Frame;
-  header?(connected: boolean, toggleID: string): Element;
+  header?(connected: boolean): Element;
   trail?(): Element;
   detail?(): Element;
   feedback?(): Element;
@@ -176,8 +179,6 @@ export function TreeNode(props: {
   region?(): Element;
 }): Element {
   const topology = useContext(TreeLanesContext);
-  const headerID = createUniqueId();
-  const toggleID = headerID + "-toggle";
   const outgoing = () => props.outgoing ?? topology?.outgoing ?? false;
   const path = () =>
     props.path ??
@@ -185,7 +186,7 @@ export function TreeNode(props: {
   const connected = () => path().length > 0;
   const visible = () =>
     props.path === undefined && !!(props.body || props.region) &&
-    (props.bodyVisible ?? props.open ?? true);
+    (props.bodyVisible ?? true);
   const region = {
     get path() {
       return path();
@@ -199,42 +200,8 @@ export function TreeNode(props: {
     laneStates(path(), {
       connected: connected(),
       art: !!props.node || spanning(),
-      stem: props.path === undefined
-        ? visible()
-        : props.open !== false && !!props.hasChildren,
+      stem: props.path === undefined ? visible() : props.branch === "open",
     })
-  );
-  const hasToggle = () =>
-    !!props.onOpen &&
-    ((props.hasChildren ?? !!props.body) || !!props.showEmptyToggle);
-  const builtInTrigger = () => (
-    <Show when={hasToggle()}>
-      <span
-        class="otk-tree-slot otk-tree-trigger-slot"
-        data-no-reorder=""
-      >
-        <Show
-          when={props.toggleHeader}
-          fallback={
-            <DisclosureToggle
-              class="otk-tree-control"
-              variant="tree"
-              tooltip={props.tooltip}
-              label={props.label ??
-                (props.open ? "Collapse branch" : "Expand branch")}
-              open={props.open}
-              onOpen={(open, event) => props.onOpen?.(open, event)}
-            />
-          }
-        >
-          <DisclosureLabel
-            for={toggleID}
-            label={props.label}
-            open={props.open}
-          />
-        </Show>
-      </span>
-    </Show>
   );
   const selection = () => (
     <Show when={props.selected !== undefined}>
@@ -244,17 +211,21 @@ export function TreeNode(props: {
     </Show>
   );
   const trigger = () => (
-    <Show when={props.trigger} fallback={builtInTrigger()}>
+    <Show when={props.trigger}>
       {(trigger) => (
         <Show
           when={spanning()}
           fallback={
-            <span
-              class="otk-tree-slot otk-tree-trigger-slot"
-              data-no-reorder=""
-            >
-              <ContentSlot content={trigger().element} />
-            </span>
+            <Show when={trigger().hasBox?.() ?? true}>
+              <span
+                class="otk-tree-slot otk-tree-trigger-slot"
+                data-no-reorder=""
+              >
+                <TreeTriggerContext value="otk-tree-toggle">
+                  <ContentSlot content={trigger().element} />
+                </TreeTriggerContext>
+              </span>
+            </Show>
           }
         >
           <TreeTriggerContext value="otk-tree-trigger">
@@ -266,17 +237,14 @@ export function TreeNode(props: {
   );
   const label = () => (
     <Show when={!spanning()}>
-      <div class="otk-tree-slot otk-tree-label" id={headerID}>
+      <div class="otk-tree-slot otk-tree-label">
         <TreeLanesContext value={null}>
-          <ContentSlot content={() => props.header?.(connected(), toggleID)} />
+          <ContentSlot content={() => props.header?.(connected())} />
         </TreeLanesContext>
       </div>
     </Show>
   );
-  const heading = nativeAttributes(() => props.heading ?? {}, [
-    "class",
-    "onKeyDown",
-  ]);
+  const heading = nativeAttributes(() => props.heading ?? {}, ["class"]);
   return (
     <section
       ref={(element) => props.ref?.(element)}
@@ -286,7 +254,6 @@ export function TreeNode(props: {
         "is-last": !path().at(-1),
         "is-outgoing": outgoing(),
         "has-body": visible(),
-        "has-header-toggle": props.toggleHeader,
         "is-compact": props.compact,
         "has-selection-slot": props.selected !== undefined,
         "has-selection": props.selected,
@@ -313,26 +280,15 @@ export function TreeNode(props: {
           "has-feedback-gutter": props.feedbackGutter,
         }]}
         data-tree-depth={path().length}
-        onKeyDown={(event) => {
-          if (
-            (event.target as HTMLElement).id !== toggleID ||
-            event.key !== "ArrowLeft" && event.key !== "ArrowRight"
-          ) return;
-          event.preventDefault();
-          event.stopPropagation();
-          props.onOpen?.(event.key === "ArrowRight", event);
-        }}
       >
         {selection()}
         {trigger()}
         <TreeLanes
           states={lanes()}
-          trigger={props.trigger
-            ? (props.trigger.hasBox?.() ?? true)
-            : hasToggle()}
+          branch={props.branch}
+          trigger={props.trigger ? (props.trigger.hasBox?.() ?? true) : false}
           node={props.node}
           frame={props.frame}
-          toggleID={toggleID}
         >
           {label()}
           <Show when={props.trail}>

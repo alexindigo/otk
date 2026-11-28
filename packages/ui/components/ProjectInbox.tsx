@@ -89,6 +89,7 @@ import SidebarRail from "./SidebarRail.tsx";
 import { contextTarget } from "./context-target.ts";
 import { afterFocusLayout } from "../keyboard/focus.ts";
 import { TreeNode } from "./Tree.tsx";
+import { BoundDisclosure } from "./Disclosure.tsx";
 import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
 import SidebarTimer from "./SidebarTimer.tsx";
 import { connectionFeedback } from "./connection-light.ts";
@@ -170,7 +171,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       title: () =>
         inactiveOpen() ? "Hide inactive projects" : "Show inactive projects",
     },
-    enabled: () => !collapsed() && projectLists().inactiveCount > 0,
+    enabled: () => projectLists().inactiveCount > 0,
     run: () => inactiveDisclosure.set(!inactiveOpen()),
   });
   const hints = commandHints(ports);
@@ -877,7 +878,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         kind: "project";
         node: ProjectBranch<ProjectRow>;
         hasChildren: boolean;
-        detachedArchive: boolean;
         archived: boolean;
       }
     );
@@ -895,7 +895,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         depth,
         intent,
       });
-      if (intent.open() && !collapsed()) {
+      if (intent.open()) {
         for (const child of projectTree(archivedRows(repo))) {
           appendProject(child, depth + 1, undefined, true);
         }
@@ -911,12 +911,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         scope: node.project.sidecarId,
         id: node.project.directory,
       });
-      const nested = archive?.directory === repository(node.project);
+      const nested = node.project.directory === repository(node.project);
       const archiveCount = archive ? archivedRows(archive).length : 0;
       const presentation = projectBranchPresentation(
         node,
         intent.open(),
-        archiveCount,
+        nested ? archiveCount : 0,
       );
       rows.push({
         kind: "project",
@@ -925,14 +925,15 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         node,
         intent,
         archived,
-        hasChildren: presentation.hasChildren &&
-          (nested || node.children.length > 0),
-        detachedArchive: archiveCount > 0 && !nested,
+        hasChildren: presentation.hasChildren,
       });
       for (const child of presentation.children) {
         appendProject(child, depth + 1, undefined, archived);
       }
-      if (archive && presentation.archiveVisible) {
+      if (
+        archive &&
+        (presentation.archiveVisible || (!nested && archiveCount > 0))
+      ) {
         appendArchive(archive, nested ? depth + 1 : depth);
       }
     };
@@ -1084,7 +1085,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               props.servers.find((s) => s.id === sidecarId)?.label ?? sidecarId
             }`
             : undefined}
-          open={intent.open()}
+          binding={intent}
+          hasContent={section.value.nodes.length > 0}
           compact={collapsed()}
           controls={id}
           status={state()}
@@ -1120,7 +1122,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               />
             )
             : undefined}
-          onToggle={() => intent.set(!intent.open())}
         />
         <div id={id} hidden={!intent.open()}>
           <Show when={intent.open()}>
@@ -1134,9 +1135,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     return (
       <SectionLabel
         label={NEW_PROGRAM}
-        open
         compact={false}
-        controls=""
         status="none"
         editor={
           <TitleEditor
@@ -1147,7 +1146,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             cancelOnBlur
           />
         }
-        onToggle={() => Promise.resolve()}
       />
     );
   }
@@ -1159,10 +1157,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       intent: DisclosureState;
     },
   ) {
-    const expanded = () => section.intent.open();
-    const setExpanded = (value: boolean) => {
-      void section.intent.set(value);
-    };
     const projects = () => archivedRows(section.repo);
     const unknown = () => repository(section.repo) === UNKNOWN_REPOSITORY;
     const label = () =>
@@ -1189,12 +1183,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           ? "unseen count unavailable"
           : `${unseenCount()} unseen`
       }`;
-    const change = (value: boolean) => {
-      setExpanded(collapsed() || value);
-      if (collapsed()) {
-        void props.onLayout({ leftCollapsed: false }).catch(failLayout);
-      }
-    };
     return (
       <SectionHeader
         sidebar
@@ -1207,9 +1195,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         description={description()}
         count={projects().length}
         compact={collapsed()}
-        open={expanded() && !collapsed()}
-        onOpen={change}
-        attributes={{
+        kind="archive"
+        binding={section.intent}
+        data={{
           "data-rollup": status(),
           "data-unseen-count": unseenCount(),
         }}
@@ -1222,13 +1210,15 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     id: "discovered",
   });
   const discoveredOpen = discoveredDisclosure.open;
-  const toggleDiscovered = ownedAction(
+  ownedAction(
     "projects.discovered",
-    async (value: boolean) => {
-      await discoveredDisclosure.set(value);
+    (value: boolean) => discoveredDisclosure.set(value),
+    {
+      arguments: { type: "boolean" },
     },
-    { arguments: { type: "boolean" } },
   );
+  const discoveredRegion = createUniqueId();
+  const inactiveRegion = createUniqueId();
   function ProjectNode(
     row: {
       item: Extract<BranchRow, { kind: "project" }> & { path: boolean[] };
@@ -1286,190 +1276,206 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     const status = () => lamp(entities(), key());
     const lampLabel = () => stateLabel(status());
     return (
-      <TreeNode
-        path={row.item.path}
-        class={row.item.archived ? "otk-project-archive" : undefined}
-        heading={movable()
-          ? {
-            "data-project-root": reorderKey,
-            "data-defer-touch-menu": reorder.defersTouchMenu(reorderKey)
-              ? ""
-              : undefined,
-            ref: (element: HTMLDivElement) => {
-              headings.set(reorderKey, element);
-            },
-            ...(props.onMove && props.ready
-              ? reorder.handlers(row.section!, reorderKey)
-              : {}),
-          }
-          : undefined}
-        compact={collapsed()}
-        selected={selected()}
-        label={`Worktrees in ${project().displayName}`}
+      <BoundDisclosure
+        kind="projectBranch"
+        binding={row.item.intent}
+        flat
+        variant="compact"
+        hasContent={() => row.item.hasChildren}
+        label={`Worktrees in ${name()}`}
         tooltip={`Worktrees - ${
           row.item.intent.open() ? "hide" : "show"
         } this project's worktrees.`}
-        open={row.item.intent.open()}
-        hasChildren={row.item.hasChildren}
-        showEmptyToggle={row.item.detachedArchive}
-        onOpen={(open) => void row.item.intent.set(open)}
-        frame={({ class: surface, children }) => (
-          <SidebarFrame
-            frame={{
-              ref: (element) => {
-                root = element;
-                bindFocus(element);
-                contextTarget(target)(element);
-                if (movable()) {
-                  rowErrors.set(reorderKey, (cause) =>
-                    report(cause, {
-                      actionLabel: "Saving project order",
-                      target: project(),
-                    }));
-                }
-              },
-              class: `${surface} otk-project-row otk-sidebar-selection${
-                project().depth ? " is-subproject" : ""
-              }`,
-              selected: selected(),
-              attributes: {
-                "data-project": project().directory,
-                "data-server": project().sidecarId,
-                "data-project-sessions": project().sessionIDs,
-                "data-inactive": project().inactive ? "true" : "false",
-                "data-source": project().source,
-                "data-group": projectGroup(project()),
-                "data-rollup": status(),
-                "data-summary-authority": project().summary?.authority,
-                "data-project-parent": project().topology?.parentDirectory,
-                "data-project-repo": project().topology?.repoID,
-                "data-project-availability": project().availability,
-                "data-project-archived": project().archived ? "true" : "false",
-              },
-            }}
-          >
-            {children}
-          </SidebarFrame>
-        )}
-        node={() => (
-          <SidebarLampAction
-            label={status() === "none"
-              ? `Open project ${name()}`
-              : `${lampLabel()}: open session in ${name()}`}
-            tooltip={status() === "none"
-              ? `Project ${name()} - open its selected or default session.`
-              : `Project ${name()} - open a session with this status: ${lampLabel()}.`}
-            onClick={() =>
-              void (status() === "none"
-                ? open(project())
-                : openAttention(project()))}
-          >
-            <StatusLight
-              state={status()}
-              dependencies={project().dependencies}
-            />
-          </SidebarLampAction>
-        )}
-        header={() => (
-          <SidebarRow
-            tooltip={hints.tooltip(open.commandId)}
-            editing={editing()}
-            mainRef={(element) => {
-              openButton = element;
-              if (movable()) focusButtons.set(reorderKey, element);
-            }}
-            action={{
-              class: "otk-project-open",
-              "aria-label": `Open project ${name()}${
-                project().parentLabel ? ` in ${project().parentLabel}` : ""
-              }${duplicate() ? ` on ${project().label}` : ""}${
-                project().annotation ? `, ${project().annotation}` : ""
-              }`,
-              onClick: () => void open(project()),
-            }}
-            avatar={project().artwork === "avatar" &&
-                (project().summary?.presentation?.name ||
-                  project().summary?.presentation?.color)
-              ? { name: name(), color: project().summary?.presentation?.color }
+        layout={({ trigger, open: expanded, frame, titleKeys }) => (
+          <TreeNode
+            path={row.item.path}
+            class={row.item.archived ? "otk-project-archive" : undefined}
+            heading={movable()
+              ? {
+                "data-project-root": reorderKey,
+                "data-defer-touch-menu": reorder.defersTouchMenu(reorderKey)
+                  ? ""
+                  : undefined,
+                ref: (element: HTMLDivElement) => {
+                  headings.set(reorderKey, element);
+                },
+                ...(props.onMove && props.ready
+                  ? reorder.handlers(row.section!, reorderKey)
+                  : {}),
+              }
               : undefined}
-            title={{
-              text: name(),
-              pending: renaming()
-                ? props.projectRename!.state.pendingTitle
-                : undefined,
-              emphasis: !!project().unread,
-              qualifiers: [
-                ...(project().inactive && project().parentLabel
-                  ? [{
-                    text: project().parentLabel!,
-                    title: project().topology?.canonicalRoot,
-                  }]
-                  : []),
-                ...(duplicate()
-                  ? [{ text: project().label, title: project().label }]
-                  : []),
-              ],
-            }}
-            editor={editing()
-              ? (
-                <TitleEditor
-                  owner={props.projectRename!}
-                  label="Rename project"
-                  feedbackID={rowErrorID}
-                />
-              )
+            compact={collapsed()}
+            selected={selected()}
+            ref={frame}
+            branch={row.item.hasChildren
+              ? expanded() ? "open" : "closed"
               : undefined}
-            meta={
-              <Show
-                when={!collapsed() && !editing()}
+            trigger={{
+              variant: "cell",
+              element: trigger,
+              hasBox: () => row.item.hasChildren,
+            }}
+            frame={({ class: surface, children }) => (
+              <SidebarFrame
+                frame={{
+                  ref: (element) => {
+                    root = element;
+                    bindFocus(element);
+                    contextTarget(target)(element);
+                    if (movable()) {
+                      rowErrors.set(reorderKey, (cause) =>
+                        report(cause, {
+                          actionLabel: "Saving project order",
+                          target: project(),
+                        }));
+                    }
+                  },
+                  class: `${surface} otk-project-row otk-sidebar-selection${
+                    project().depth ? " is-subproject" : ""
+                  }`,
+                  selected: selected(),
+                  attributes: {
+                    "data-project": project().directory,
+                    "data-server": project().sidecarId,
+                    "data-project-sessions": project().sessionIDs,
+                    "data-inactive": project().inactive ? "true" : "false",
+                    "data-source": project().source,
+                    "data-group": projectGroup(project()),
+                    "data-rollup": status(),
+                    "data-summary-authority": project().summary?.authority,
+                    "data-project-parent": project().topology?.parentDirectory,
+                    "data-project-repo": project().topology?.repoID,
+                    "data-project-availability": project().availability,
+                    "data-project-archived": project().archived
+                      ? "true"
+                      : "false",
+                  },
+                }}
               >
-                <Show
-                  when={(project().source ?? "tracked") === "tracked" &&
-                    project().annotation}
-                >
-                  <MetaItem rank={1}>
-                    <ChromeMeta
-                      class="otk-project-availability"
-                      title="Availability"
+                {children}
+              </SidebarFrame>
+            )}
+            node={() => (
+              <SidebarLampAction
+                label={status() === "none"
+                  ? `Open project ${name()}`
+                  : `${lampLabel()}: open session in ${name()}`}
+                tooltip={status() === "none"
+                  ? `Project ${name()} - open its selected or default session.`
+                  : `Project ${name()} - open a session with this status: ${lampLabel()}.`}
+                onClick={() =>
+                  void (status() === "none"
+                    ? open(project())
+                    : openAttention(project()))}
+              >
+                <StatusLight
+                  state={status()}
+                  dependencies={project().dependencies}
+                />
+              </SidebarLampAction>
+            )}
+            header={() => (
+              <SidebarRow
+                tooltip={hints.tooltip(open.commandId)}
+                editing={editing()}
+                mainRef={(element) => {
+                  openButton = element;
+                  if (movable()) focusButtons.set(reorderKey, element);
+                }}
+                action={{
+                  class: "otk-project-open",
+                  "aria-label": `Open project ${name()}${
+                    project().parentLabel ? ` in ${project().parentLabel}` : ""
+                  }${duplicate() ? ` on ${project().label}` : ""}${
+                    project().annotation ? `, ${project().annotation}` : ""
+                  }`,
+                  onClick: () => void open(project()),
+                  onKeyDown: titleKeys,
+                }}
+                avatar={project().artwork === "avatar" &&
+                    (project().summary?.presentation?.name ||
+                      project().summary?.presentation?.color)
+                  ? {
+                    name: name(),
+                    color: project().summary?.presentation?.color,
+                  }
+                  : undefined}
+                title={{
+                  text: name(),
+                  pending: renaming()
+                    ? props.projectRename!.state.pendingTitle
+                    : undefined,
+                  emphasis: !!project().unread,
+                  qualifiers: [
+                    ...(project().inactive && project().parentLabel
+                      ? [{
+                        text: project().parentLabel!,
+                        title: project().topology?.canonicalRoot,
+                      }]
+                      : []),
+                    ...(duplicate()
+                      ? [{ text: project().label, title: project().label }]
+                      : []),
+                  ],
+                }}
+                editor={editing()
+                  ? (
+                    <TitleEditor
+                      owner={props.projectRename!}
+                      label="Rename project"
+                      feedbackID={rowErrorID}
+                    />
+                  )
+                  : undefined}
+                meta={
+                  <Show
+                    when={!collapsed() && !editing()}
+                  >
+                    <Show
+                      when={(project().source ?? "tracked") === "tracked" &&
+                        project().annotation}
                     >
-                      {project().annotation}
-                    </ChromeMeta>
-                  </MetaItem>
+                      <MetaItem rank={1}>
+                        <ChromeMeta
+                          class="otk-project-availability"
+                          title="Availability"
+                        >
+                          {project().annotation}
+                        </ChromeMeta>
+                      </MetaItem>
+                    </Show>
+                    <SidebarTimer
+                      class="otk-project-visit"
+                      value={project().timer}
+                    />
+                  </Show>
+                }
+                control={!collapsed() && !editing()
+                  ? (
+                    <CommandMenu
+                      class="otk-project-menu"
+                      triggerClass="otk-project-menu-trigger"
+                      label={`Project menu for ${name()}`}
+                      tooltip={`Project actions - open the menu for ${name()}.`}
+                      trigger={<MoreIcon />}
+                      targets={() => [target()]}
+                    />
+                  )
+                  : undefined}
+              />
+            )}
+            feedback={() => (
+              <SidebarFeedback>
+                <Show when={renaming() && props.projectRename!.state.invalid}>
+                  <TitleFeedback
+                    owner={props.projectRename!}
+                    id={rowErrorID}
+                    expanded
+                  />
                 </Show>
-                <SidebarTimer
-                  class="otk-project-visit"
-                  value={project().timer}
-                />
-              </Show>
-            }
-            control={!collapsed() && !editing()
-              ? (
-                <CommandMenu
-                  class="otk-project-menu"
-                  triggerClass="otk-project-menu-trigger"
-                  label={`Project menu for ${name()}`}
-                  tooltip={`Project actions - open the menu for ${name()}.`}
-                  trigger="⋯"
-                  targets={() => [target()]}
-                />
-              )
-              : undefined}
+              </SidebarFeedback>
+            )}
           />
-        )}
-        feedback={() => (
-          <SidebarFeedback>
-            <Show when={renaming()}>
-              <Show
-                when={props.projectRename!.state.invalid}
-              >
-                <TitleFeedback
-                  owner={props.projectRename!}
-                  id={rowErrorID}
-                  expanded
-                />
-              </Show>
-            </Show>
-          </SidebarFeedback>
         )}
       />
     );
@@ -1652,17 +1658,19 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           description={`Discovered projects, ${projectLists().discoveredCount}`}
           count={projectLists().discoveredCount}
           compact={collapsed()}
-          open={discoveredOpen()}
-          onOpen={(value) => void toggleDiscovered(value).catch(failLayout)}
+          kind="discovered"
+          binding={discoveredDisclosure}
+          controls={discoveredRegion}
         />
         <section
+          id={discoveredRegion}
           aria-label="Discovered projects"
           class="otk-discovered-projects"
         >
           <Branches name="Discovered" />
         </section>
       </Show>
-      <Show when={!collapsed() && projectLists().inactiveCount}>
+      <Show when={projectLists().inactiveCount}>
         <SectionHeader
           sidebar
           path={[]}
@@ -1671,18 +1679,21 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           label="Inactive"
           tooltip={hints.tooltip("projects.inactive")}
           count={projectLists().inactiveCount}
-          open={inactiveOpen()}
-          onOpen={(value) =>
-            void inactiveDisclosure.set(value).catch(failLayout)}
+          compact={collapsed()}
+          kind="inactive"
+          binding={inactiveDisclosure}
+          controls={inactiveRegion}
         />
-        <Show when={inactiveOpen()}>
-          <section aria-label="Inactive projects" class="otk-inactive-projects">
+        <section
+          id={inactiveRegion}
+          aria-label="Inactive projects"
+          class="otk-inactive-projects"
+          hidden={!inactiveOpen()}
+        >
+          <Show when={inactiveOpen()}>
             <Branches name="Inactive" />
-          </section>
-        </Show>
-      </Show>
-      <Show when={collapsed()}>
-        <Branches name="Inactive" />
+          </Show>
+        </section>
       </Show>
       <Show when={!collapsed()}>
         <Switch>

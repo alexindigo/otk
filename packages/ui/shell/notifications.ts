@@ -148,11 +148,16 @@ export function applicationNotifications(input: {
     const object = cause !== null && typeof cause === "object"
       ? cause
       : undefined;
-    if (object && localReceipts.has(object)) return;
+    if (object && localReceipts.has(object) && !value.recover) return;
     const note = operationFailureNote(value);
     if (!note) return;
     const previous = receiptsByOccurrence.get(note.id);
-    if (previous?.dismissalKey === note.dismissalKey) return;
+    // The request can publish before its feature owner supplies recovery.
+    // Enrich the same delivered receipt; do not create a second notification.
+    if (
+      previous?.dismissalKey === note.dismissalKey &&
+      (!value.recover || recovery.has(note.id))
+    ) return;
     if (object) localReceipts.add(object);
     const target = note.operation;
     const location = target && input.locate?.({

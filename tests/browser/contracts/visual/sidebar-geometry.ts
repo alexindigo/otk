@@ -63,14 +63,25 @@ export async function sidebarGeometry(page: Page, compact = false) {
       }
       return true;
     };
-    return Array.from(root.querySelectorAll(".otk-tree-frame")).filter(visible)
-      .map((frame) => {
-        const row = frame.querySelector(".otk-sidebar-row")!;
-        const heading = frame.closest(".otk-tree-heading")!;
+    return Array.from(root.querySelectorAll(".otk-tree-heading")).filter(
+      visible,
+    )
+      .filter((heading) =>
+        heading.querySelector(
+          ":scope > .otk-section-header, :scope > .otk-tree-frame > .otk-tree-label .otk-sidebar-row",
+        )
+      )
+      .map((heading) => {
+        const section = heading.querySelector(":scope > .otk-section-header");
+        const frame = heading.querySelector(":scope > .otk-tree-frame")!;
+        const row = section ?? frame.querySelector(".otk-sidebar-row")!;
         const name = row.querySelector(
-          ".otk-sidebar-title-text, .otk-section-row-label .otk-control-label",
+          ".otk-sidebar-title-text, .otk-disclosure-label .otk-control-label",
         );
-        const label = row.querySelector(".otk-sidebar-label")!;
+        const textLabel = row.querySelector(
+          ".otk-sidebar-label, .otk-disclosure-label",
+        );
+        const label = textLabel ?? row;
         const style = getComputedStyle(label);
         const textStyle = getComputedStyle(name ?? label);
         const probe = document.createElement("span");
@@ -89,14 +100,14 @@ export async function sidebarGeometry(page: Page, compact = false) {
         const range = document.createRange();
         range.selectNodeContents(name ?? label);
         const fullText = range.getBoundingClientRect().width;
-        const required = name?.closest(".otk-section-row-label")
-          ? fullText
-          : Math.min(sixCharacters, fullText);
-        const lamp = frame.querySelector(
-          ".otk-lamp-body",
-        );
+        const required = section ? fullText : Math.min(sixCharacters, fullText);
+        const lamp = heading.querySelector(".otk-lamp-body");
         const svg = heading.querySelector(
-          ":scope > .otk-tree-trigger-slot .otk-disclosure-icon svg",
+          ":scope > .otk-tree-trigger-slot .otk-disclosure-icon svg, :scope > .otk-section-header .otk-disclosure-icon svg",
+        );
+        const meta = row.querySelector(".otk-sidebar-meta");
+        const icon = row.querySelector(
+          ".otk-sidebar-icon, .otk-disclosure-lead",
         );
         const selection =
           heading.querySelector(".otk-sidebar-selection.is-selected") ??
@@ -107,7 +118,7 @@ export async function sidebarGeometry(page: Page, compact = false) {
           svg,
           lamp,
           row.querySelector(".otk-project-avatar"),
-          label,
+          textLabel,
           row.querySelector(".otk-project-visit"),
         ]
           .filter((e): e is Element => !!e && visible(e)).map((e) => ({
@@ -153,7 +164,8 @@ export async function sidebarGeometry(page: Page, compact = false) {
           painted,
           label: box(label),
           lampSlot: box(frame.querySelector(".otk-tree-node-lane")!),
-          iconSlot: box(row.querySelector(".otk-sidebar-icon")!),
+          iconSlot: icon ? box(icon) : null,
+          section: !!section,
           labelText: box(name ?? label),
           required,
           whiteSpace: style.whiteSpace,
@@ -166,12 +178,12 @@ export async function sidebarGeometry(page: Page, compact = false) {
               clipRight: box(availabilityClip!).right,
             }
             : null,
-          meta: box(row.querySelector(".otk-sidebar-meta")!),
+          meta: meta ? box(meta) : null,
           hasMeta: !!row.querySelector(
             ".otk-sidebar-meta .otk-meta-item, .otk-sidebar-control",
           ),
           facts: Array.from(
-            row.querySelectorAll(".otk-sidebar-meta .otk-meta-item"),
+            row.querySelectorAll(".otk-meta-item"),
           )
             .filter(visible).map((item) => {
               const clip = item.parentElement!;
@@ -204,7 +216,7 @@ export async function sidebarGeometry(page: Page, compact = false) {
       { row: row.text, y: row.heading.y, bottom },
     );
     bottom = row.heading.bottom;
-    if (!compact) {
+    if (!compact && !row.section && row.iconSlot) {
       const current = [row.lampSlot.x, row.iconSlot.x],
         previous = edges.get(row.depth);
       if (previous) {
@@ -231,6 +243,8 @@ export async function sidebarGeometry(page: Page, compact = false) {
         "label starts after the artwork track",
         { row: row.text, x: row.label.x, artworkRight: row.iconSlot.right },
       );
+    }
+    if (!compact) {
       check(
         row.labelText.w >= row.required - .5,
         `minimum readable label: ${row.text}`,
@@ -262,7 +276,7 @@ export async function sidebarGeometry(page: Page, compact = false) {
           row.text,
         );
       }
-      if (!row.hasMeta) {
+      if (row.meta && !row.hasMeta) {
         check(row.meta.w <= .5, "absent meta consumes no track", {
           row: row.text,
           width: row.meta.w,

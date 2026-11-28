@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createSignal, For, onSettled } from "solid-js";
+import { For, onSettled } from "solid-js";
+import { createDisclosures } from "@otk/client";
+import { solidState } from "../../state/binding.ts";
 import {
   createEntityStateStore,
   createLiveWork,
@@ -24,12 +26,8 @@ import Todo from "../../components/Todo.tsx";
 import Clock from "../../components/Clock.tsx";
 import ChromeMeta from "../../components/ChromeMeta.tsx";
 import { ActivityIcon } from "../../components/ChromeIcons.tsx";
-import { DisclosureIcon } from "../../components/Disclosure.tsx";
-import {
-  TreeItem,
-  TreeNode,
-  treeTriggerClass,
-} from "../../components/Tree.tsx";
+import { BoundDisclosure } from "../../components/Disclosure.tsx";
+import { TreeItem, TreeNode } from "../../components/Tree.tsx";
 import StatusLight from "../../components/StatusLight.tsx";
 import Subagents from "../../components/Subagents.tsx";
 import { UnknownPart } from "../../components/parts/UnknownPart.tsx";
@@ -138,12 +136,17 @@ function SubagentTimes() {
 
 /** Controlled inputs go through the same owners as app data, not copied markup. */
 function SpanTrigger(props: { label: string }) {
+  const owner = createDisclosures({ factory: solidState });
   return (
-    <button type="button" class={treeTriggerClass()}>
-      <DisclosureIcon open />
-      <ActivityIcon />
-      <span class="otk-control-label">{props.label}</span>
-    </button>
+    <BoundDisclosure
+      kind="taskHeading"
+      binding={owner.bind("taskHeading", { scope: "scene", id: props.label })}
+      variant="label"
+      label={props.label}
+      lead={() => <ActivityIcon />}
+      flat
+      hasContent={() => true}
+    />
   );
 }
 
@@ -378,7 +381,8 @@ export default function UiConventions() {
       </section>
     );
   }
-  const [open, setOpen] = createSignal(true);
+  const owner = createDisclosures({ factory: solidState });
+  const binding = owner.bind("taskHeading", { scope: "scene", id: "Task" });
   return (
     <section class="error-review-run">
       <h2>Tree junctions on panel surfaces</h2>
@@ -386,9 +390,20 @@ export default function UiConventions() {
         <div class="otk-panel-body">
           <h3>Sessions</h3>
           <TreeNode
-            label="Task"
-            open={open()}
-            onOpen={setOpen}
+            trigger={{
+              variant: "cell",
+              element: () => (
+                <BoundDisclosure
+                  kind="taskHeading"
+                  binding={binding}
+                  variant="compact"
+                  label="Task"
+                  flat
+                  hasContent={() => true}
+                />
+              ),
+            }}
+            bodyVisible={binding.open()}
             node={() => <StatusLight state="working" />}
             header={() => <div class="otk-control-row">Task</div>}
             body={() => (
@@ -399,10 +414,6 @@ export default function UiConventions() {
                 {(label, index) => (
                   <TreeItem last={index() === 1}>
                     <TreeNode
-                      label={label()}
-                      open={open()}
-                      onOpen={setOpen}
-                      hasChildren
                       node={() => <StatusLight state="none" />}
                       header={() => <div class="otk-control-row">{label()}
                       </div>}
