@@ -236,6 +236,7 @@ type OperationReportOptions = {
   readonly severity?: "recovery" | "quiet";
   readonly recover?: { readonly label: string; run(): void | Promise<void> };
   readonly discard?: { readonly label: string; run(): void | Promise<void> };
+  readonly dismiss?: () => void;
 };
 type OperationNoticeKind = "conflict" | "warning" | "info";
 /** A producer submits facts, not a delivery. Only the notification owner
