@@ -78,7 +78,9 @@ function fixture(variant = "default") {
   let fence = 0,
     agent = "build",
     model = { providerID: "fake", id: "scripted", variant },
-    fail = "";
+    fail = "",
+    busy = false,
+    queued = false;
   const submissions: { sessionID: string; messageID: string }[] = [];
   const operation: OperationContext = {
     signal: new AbortController().signal,
@@ -110,6 +112,11 @@ function fixture(variant = "default") {
         return Promise.reject(new TypeError("transport lost"));
       }
       if (init?.method === "GET") {
+        if (path.endsWith("/inbox")) {
+          return Promise.resolve(
+            Response.json({ data: queued ? [{ id: "msg_queued" }] : [] }),
+          );
+        }
         if (/\/message$/.test(path)) {
           return Promise.resolve(Response.json({ data: [], cursor: {} }));
         }
@@ -126,6 +133,7 @@ function fixture(variant = "default") {
             data: {
               id: "ses_root",
               location: { directory: "/repo" },
+              time: busy ? { busy: 2, idle: 1 } : { busy: 1, idle: 2 },
               agent,
               model,
             },
@@ -168,11 +176,33 @@ function fixture(variant = "default") {
     calls,
     receipts,
     operation,
+    busy: () => busy = true,
+    queued: () => queued = true,
     fail: (path: string) => {
       fail = path;
     },
   };
 }
+Deno.test("V2 queued selection never mutates a session with an active or queued predecessor", async () => {
+  for (const predecessor of ["busy", "queued"] as const) {
+    const f = fixture();
+    f[predecessor]();
+    await assertRejects(() =>
+      f.prompt.prompt({
+        sessionID: "opcv2-ses_root",
+        mode: "normal",
+        delivery: "queue",
+        agent: "plan",
+        parts: [{ kind: "text", text: "Do not change the active turn" }],
+      }, f.operation), OperationFailure);
+    assertEquals(f.calls.map(({ path }) => path.split("/").at(-1)), [
+      "ses_root",
+      "inbox",
+      "ses_root",
+    ]);
+    assertEquals(f.receipts, []);
+  }
+});
 Deno.test("V2 prepares then separately fences changed agent/model/variant and sends exact prompt without selection fields", async () => {
   const f = fixture();
   const input = {

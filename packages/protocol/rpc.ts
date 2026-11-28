@@ -179,12 +179,14 @@ export type PromptPart =
     }
   )
   & { mention?: { start: number; end: number; text: string } };
+export type PromptDelivery = "queue" | "steer";
 export interface PromptInput {
   sessionID: string;
   /** Caller-captured native identity correlates pending and committed input. */
   messageID?: string;
   parts: PromptPart[];
   mode: "normal" | "shell";
+  delivery?: PromptDelivery;
   agent?: string;
   model?: ModelRef;
   variant?: string;
@@ -193,6 +195,8 @@ export interface PromptInput {
 export interface PromptReceipt {
   messageID: string;
   state: "accepted" | "queued" | "started";
+  /** Effective native delivery, after any native prompt hook. */
+  delivery?: PromptDelivery;
 }
 export interface WithdrawReceipt {
   state: "withdrawn" | "started" | "absent" | "unconfirmed";

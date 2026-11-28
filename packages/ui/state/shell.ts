@@ -115,6 +115,7 @@ export function createShellState(
     confirm(message: string): Promise<boolean>;
     reportOperation: import("@otk/client").OperationReportPort;
     promptCommitted?(message: import("@otk/protocol").UserMessage): void;
+    sendNotice?: Parameters<typeof createSessionActions>[0]["sendNotice"];
   },
 ): ShellState {
   const index = createIndex();
@@ -469,6 +470,7 @@ export function createShellState(
   const actions = createSessionActions({
     promptCommitted: o.promptCommitted,
     reportOperation: o.reportOperation,
+    sendNotice: o.sendNotice,
     resources,
     session,
     current,
@@ -607,8 +609,41 @@ export function createShellState(
     confirm: o.confirm,
     reportOperation: o.reportOperation,
   });
+  reload.register("send-lifecycle", {
+    snapshot: actions.snapshotSends,
+    restore(value) {
+      for (
+        const { target, sends } of value as ReturnType<
+          SessionActions["snapshotSends"]
+        >
+      ) {
+        if (!hasServer(target.sidecarId)) continue;
+        const key = sessionKey(target.sidecarId, target.sessionID);
+        for (const saved of sends) {
+          const id = saved.messageID;
+          const outcome = id &&
+            drafts.resumeSend(
+              key,
+              id,
+              () => void actions.delivery(target).reload(),
+            );
+          actions.restoreSend(
+            target,
+            saved,
+            outcome
+              ? {
+                outcome,
+                recovery: () =>
+                  drafts.recoveries(key).find((draft) => draft.id === id),
+              }
+              : undefined,
+          );
+        }
+      }
+    },
+  });
   reload.register("transcripts", {
-    snapshot: () => session.transcripts.snapshot(),
+    snapshot: () => [], // Only old checkpoints carry local sends here.
     restore(value) {
       const unavailable = session.transcripts.restore(
         value,

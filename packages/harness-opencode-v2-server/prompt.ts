@@ -18,7 +18,9 @@ import type { OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import { Messages } from "./messages.ts";
+import { millis } from "./metadata.ts";
 import { applySelection } from "./selection.ts";
+import { promptPost } from "@otk/protocol";
 import { submissionID } from "./submission-id.ts";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
 type Prepared = Pick<NativeInput, "text" | "files" | "agents">;
@@ -301,24 +303,55 @@ export class V2Prompt implements PromptCapability {
               },
           });
         },
+        input.delivery === "queue"
+          ? async () => {
+            const inbox = await this.reader.inbox(
+              input.sessionID,
+              operation?.signal ?? client.signal,
+            );
+            const live = await client.read(
+              (api) => api.session.get({ sessionID: native }),
+              operation?.signal,
+              "control",
+            );
+            if (
+              inbox.state !== "available" || inbox.items.length ||
+              millis(live.time.busy) > millis(live.time.idle)
+            ) {
+              throw new OperationFailure(
+                "rejected",
+                "session.busy",
+                new Error(
+                  "The session began other work before its selection could change.",
+                ),
+              );
+            }
+          }
+          : undefined,
       );
       const origin = operation?.key.origin;
       const id = input.messageID ?? submissionID();
       if (this.submitted && origin) {
         await this.submitted(input.sessionID, id, origin);
       }
-      await client.effect(
+      const response = await client.effect(
         (api) =>
           api.session.prompt({
             sessionID: native,
             id,
             ...prepared,
+            ...(input.delivery ? { delivery: input.delivery } : {}),
           }),
-        operation,
+        promptPost(operation),
       );
       // The native prompt endpoint durably enqueues this identity. Delivery into
       // its conversation is a later event, not an RPC completion fact.
-      return { messageID: id, state: "queued" as const };
+      const admitted = response;
+      return {
+        messageID: admitted?.id ?? id,
+        state: "queued" as const,
+        ...(admitted?.delivery ? { delivery: admitted.delivery } : {}),
+      };
     }, operation);
     const tail = work.then(() => {}, () => {});
     this.#tails.set(native, tail);

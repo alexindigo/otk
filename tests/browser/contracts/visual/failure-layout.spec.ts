@@ -375,23 +375,21 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
       }
       if (surface === "send") {
         const pending = page.locator('[data-message="unknown"]');
-        await expect(pending.locator(".otk-failure-signal")).toHaveCount(0);
-        await expect(pending.locator(".otk-failure-heading")).toHaveText(
-          "Checking whether sending prompt finished",
-        );
-        await expect(page.locator(".otk-send-failure .otk-failure-target"))
+        const rejected = page.locator('[data-message="rejected"]');
+        // D87: failure details are in the actual toast stack, exercised by the
+        // send-loss browser case. The row keeps only its delivery witness.
+        await expect(pending.locator(".otk-send-meta")).toHaveCount(0);
+        await expect(rejected.locator(".otk-send-meta")).toHaveText("Not sent");
+        await expect(page.locator(".otk-user-message .otk-failure-content"))
           .toHaveCount(0);
-        for (const message of await page.locator(".otk-user-message").all()) {
-          const edge = await message.evaluate((el) => ({
-            bubble:
-              el.querySelector(".otk-user-bubble")!.getBoundingClientRect()
-                .right,
-            feedback:
-              el.querySelector(".otk-send-failure")!.getBoundingClientRect()
-                .right,
-          }));
-          expect(Math.abs(edge.bubble - edge.feedback)).toBeLessThanOrEqual(1);
-        }
+        const axes = await rejected.evaluate((el) => {
+          const center = (selector: string) => {
+            const rect = el.querySelector(selector)!.getBoundingClientRect();
+            return rect.top + rect.height / 2;
+          };
+          return Math.abs(center("time") - center(".otk-send-meta"));
+        });
+        expect(axes).toBeLessThanOrEqual(1);
       }
       if (surface === "icons") {
         await expect(

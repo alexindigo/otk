@@ -71,13 +71,17 @@ a newer durable intent makes mutable evidence ambiguous, the older unconfirmed
 change closes with an unknown outcome, not success or a retry. An
 already-confirmed receipt stays authoritative.
 
-Prompt submission completes when the native async endpoint confirms it was sent;
-the agent's subsequent reply has its own lifecycle. Shell, command and
-compaction wait for their owned HTTP exchange. A transcript may therefore show
-completed native work while its operation still awaits HTTP settlement. Captured
-input is retained until reliable admission/settlement evidence; a newer edited
-draft is never cleared by the older result. Successful sends are not made to
-look unsent by later visit/location bookkeeping.
+Prompt submission distinguishes request-lane admission, `prompt-attempted` (the
+actual native prompt POST boundary), durable inbox admission, matching user
+message commitment and matching reply start. V1 handler acceptance is not
+commitment. With the advertised `promptDelivery` capability, the receipt and
+inbox row report effective Queue or Steer; a native inbox item is not yet a
+committed user message. A locally waiting send does not occupy a coordinator
+slot or consume the observation window. Check send only reads existing evidence
+for the captured identity. Shell, command and compaction still wait for their
+owned HTTP exchange. Captured input is kept by the browser draft owner until
+settlement, and cannot clear newer input. Visit/location bookkeeping does not
+decide whether a send succeeded.
 
 Question answers and skips use the existing request tracker, keyed by the native
 request identity. The dock shows its captured answer and request status; the

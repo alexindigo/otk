@@ -91,7 +91,12 @@ export function composerLabel(mode: ComposerMode): string {
   return mode === "stop" ? "Stop" : "Send";
 }
 /** Draft facts, not element existence, determine ordinary Send readiness. */
-export type ComposerSource = "enter" | "shortcut" | "button" | "interrupt";
+export type ComposerSource =
+  | "enter"
+  | "shortcut"
+  | "button"
+  | "interrupt"
+  | "steer";
 export interface ComposerFacts extends SessionActivity {
   active: boolean;
   suspended: boolean;
@@ -134,7 +139,7 @@ export function composerAction(
     ? "Answer the pending request first"
     : undefined;
   if (source === "interrupt" || mode === "stop") {
-    if (source === "enter" || source === "shortcut") {
+    if (source === "enter" || source === "shortcut" || source === "steer") {
       return verdict("none", "Type a message to send");
     }
     return verdict(
@@ -195,7 +200,7 @@ export function createComposerAction<T>(options: {
   draft(): T;
   local?(draft: T): (() => Promise<void>) | undefined;
   prepare(): Promise<void>;
-  send(draft: T, activation: string): Promise<void>;
+  send(draft: T, activation: string, source: ComposerSource): Promise<void>;
   stop(): Promise<void>;
   refuse(
     reason: string,
@@ -310,7 +315,7 @@ export function createComposerAction<T>(options: {
         }
         if (prepared.local) return await prepared.local();
         sendDiagnostic("admitted", { activation });
-        await options.send(draft, activation);
+        await options.send(draft, activation, source);
       } catch (cause) {
         sendDiagnostic("refused", { activation });
         throw cause;

@@ -19,6 +19,7 @@ export interface PromptProps {
   value: Draft;
   connected: boolean;
   activity(): import("@otk/client").SessionActivity;
+  deliveryHint?: () => { text: string; steer: boolean } | undefined;
   suspended?: boolean;
   /** Start with settings only; the user can join this conversation. */
   joinRequired?: boolean;
@@ -34,6 +35,7 @@ export interface PromptProps {
     mode: Draft["mode"],
     selection: PromptChoices,
     capture?: DraftSendCapture,
+    delivery?: import("@otk/protocol").PromptDelivery,
   ): Promise<void>;
   onStop(): Promise<void>;
   /** A joined notice stays visible when a request takes over the input. */

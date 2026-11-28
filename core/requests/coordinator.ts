@@ -316,6 +316,14 @@ export class RequestCoordinator {
     }
   }
   #progress(entry: Entry, progress: RequestProgress): void {
+    // Keep the exact prompt POST witness in resumable metadata when the
+    // generic coordinator later yields or reacquires its working turn.
+    if (
+      progress.code === "working" &&
+      entry.record.progress_code === "prompt-attempted"
+    ) {
+      progress = { ...progress, code: "prompt-attempted" };
+    }
     if (terminal(entry.record)) {
       if (entry.record.state === "succeeded" && entry.policy.kind === "read") {
         this.#emit(entry, {

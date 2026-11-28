@@ -56,11 +56,19 @@ function fixture(
       return Promise.resolve();
     },
   } as unknown as TranscriptOwner;
+  const notices = new Map<
+    string,
+    import("../session-delivery.ts").SendNotice
+  >();
   const owner = createSessionDelivery({
     target: { sidecarId: "server", sessionID: "opcv2-root" },
     title: () => "Captured session",
     transcript: () => observation === "missing" ? undefined : transcript,
     committed,
+    notice(id, feedback) {
+      if (feedback) notices.set(id, feedback);
+      else notices.delete(id);
+    },
     ...{ withdraw },
     clock: {
       set(run, ms) {
@@ -76,6 +84,7 @@ function fixture(
   return {
     owner,
     projection,
+    notices,
     message(id: string, model?: UserMessage["model"], answer = false) {
       const message: UserMessage = {
         id,
@@ -131,6 +140,23 @@ function localSend() {
   };
 }
 
+Deno.test("durable queue admission ends the send observation clock before transcript delivery", async () => {
+  const f = fixture();
+  const entry = localSend();
+  try {
+    await f.owner.send((dispatch) => {
+      dispatch();
+      return Promise.resolve({ state: "queued", messageID: entry.message.id });
+    }, entry);
+    assertEquals(f.counts().timers, 0);
+    f.expire();
+    assertEquals(f.owner.state.receipts[0]?.phase, "queued");
+    assertEquals(f.owner.state.receipts[0]?.feedback, undefined);
+  } finally {
+    f.owner.stop();
+  }
+});
+
 Deno.test("Send shows the originating entry during preparation without observing native delivery yet", async () => {
   const f = fixture();
   const held = Promise.withResolvers<void>();
@@ -161,7 +187,7 @@ Deno.test("Send shows the originating entry during preparation without observing
 });
 
 for (const observation of ["missing", "no-entry"] as const) {
-  Deno.test(`a native acceptance with ${observation} transcript ownership is uncertain`, async () => {
+  Deno.test(`a native acceptance with ${observation} transcript ownership watches by exact ID`, async () => {
     const f = fixture(undefined, undefined, observation);
     const entry = localSend();
     try {
@@ -172,8 +198,14 @@ for (const observation of ["missing", "no-entry"] as const) {
           messageID: entry.message.id,
         });
       }, entry);
-      assertEquals(outcome.kind, "failed");
-      assertEquals(outcome.kind === "failed" && outcome.certainty, "uncertain");
+      assertEquals(outcome.kind, "accepted");
+      assertEquals(f.notices.size, 0);
+      f.expire();
+      assertEquals(
+        f.owner.presentation(entry.message.id)?.phase,
+        "unconfirmed",
+      );
+      assertEquals(f.notices.size, 1);
     } finally {
       f.owner.stop();
     }
@@ -211,7 +243,7 @@ Deno.test("Stop waits for a dispatched receipt and never guesses an unconfirmed 
   assertEquals(unstarted(), []);
 });
 
-Deno.test("a native reply retires the unstarted send but not its unsettled submission", async () => {
+Deno.test("native reply evidence retires the unstarted send and settles its presentation", async () => {
   const f = fixture();
   const receipt = Promise.withResolvers<PromptReceipt>();
   const seen: SendOutcome["kind"][] = [];
@@ -233,9 +265,9 @@ Deno.test("a native reply retires the unstarted send but not its unsettled submi
   f.message("prompt", undefined, true);
   try {
     assertEquals(f.owner.state.unstarted.length, 0);
-    assertEquals(seen, ["started"]);
+    assertEquals(seen, ["committed", "started"]);
     for (let i = 0; i < 5; i++) await Promise.resolve();
-    assertEquals(finished, false);
+    assertEquals(finished, true);
   } finally {
     receipt.resolve({ messageID: "prompt", state: "accepted" });
     await pending;
@@ -321,31 +353,38 @@ for (const outcome of ["rejected", "unobserved", "preparing"] as const) {
       for (let n = 0; n < 10; n++) await Promise.resolve();
     } else if (outcome === "unobserved") f.expire();
     const restored = f.projection.entry(entry.message.id)?.send;
-    assertEquals(restored?.phase, "failed");
+    assertEquals(
+      f.owner.presentation(entry.message.id)?.phase,
+      outcome === "unobserved" ? "unconfirmed" : "failed",
+    );
     assertEquals(restored?.message.parts, entry.message.parts);
-    assert(restored?.feedback?.failure);
+    const feedback = f.notices.get(entry.intent.key);
+    assert(feedback?.failure);
     if (outcome === "preparing") {
       assert(
-        restored.feedback.failure.reason.includes(
+        feedback.failure.reason.includes(
           "before this message was sent",
         ),
       );
     } else if (outcome === "rejected") {
       assertEquals(
-        restored.feedback.failure.reason,
+        feedback.failure.reason,
         "Native refused the original send",
       );
       assertEquals(
-        restored.retry,
+        feedback.action,
         undefined,
         "do not offer Reload as a new-intent Retry",
       );
     } else {
-      assert(restored.feedback.failure.reason.includes("not been observed"));
-      restored.retry?.();
+      assert(feedback.failure.reason.includes("not been observed"));
+      assertEquals(feedback.action?.label, "Check send");
+      feedback.action?.run();
+      await Promise.resolve();
       assertEquals(f.counts().reads, 1);
     }
     f.message(entry.message.id);
+    assertEquals(f.notices.size, 0);
     assertEquals(
       f.projection.entry(entry.message.id)?.send?.phase,
       "committed",
@@ -379,8 +418,7 @@ Deno.test("a restored rejection returns to draft custody without replaying the o
     );
     for (let i = 0; i < 10; i++) await Promise.resolve();
     assertEquals(seen.map((result) => result.kind), ["failed"]);
-    assertEquals(f.counts().reads, 0);
-    assertEquals(f.projection.entry(entry.message.id)?.send?.retry, undefined);
+    assertEquals(f.notices.get(entry.intent.key)?.action, undefined);
   } finally {
     f.owner.stop();
   }
@@ -435,9 +473,10 @@ Deno.test("send custody stays correlated after an unconfirmed receipt disappears
         },
       },
     );
-    assertEquals(f.owner.state.receipts, []);
+    assertEquals(f.notices.size, 1);
     f.message("native-send");
     f.message("native-send");
+    assertEquals(f.notices.size, 0);
     assertEquals(seen.map((value) => value.kind), ["unconfirmed", "committed"]);
   } finally {
     f.owner.stop();
@@ -557,11 +596,10 @@ Deno.test("applied prompt bookkeeping survives presentation before native model 
   );
   await Promise.resolve();
   f.message("sent");
-  // Native acceptance hands the send to its pending entry (2.39).
   assertEquals(await sending, { kind: "accepted", messageID: "sent" });
   assertEquals(seen, []);
   f.owner.presented(["sent"]);
-  assertEquals(f.owner.state.receipts, []);
+  assertEquals(f.notices.size, 0);
   f.message("unrelated", { provider: "other", model: "other" });
   assertEquals(seen, []);
   f.message("sent", { provider: "native", model: "applied-later" });
@@ -573,35 +611,29 @@ Deno.test("applied prompt bookkeeping survives presentation before native model 
   f.owner.stop();
 });
 
-Deno.test("accepted send is not admitted or presented by RPC success, deadline or another identity", async () => {
+Deno.test("durable queue admission does not imply transcript commitment or expire", async () => {
   const f = fixture();
   let sends = 0;
   const sending = f.owner.send(() => {
     sends++;
     return Promise.resolve({ messageID: "sent", state: "queued" });
   });
-  await Promise.resolve();
+  assertEquals((await sending).kind, "accepted");
   assertEquals(f.owner.state.receipts[0].phase, "queued");
-  assertEquals(f.counts().reads, 1);
   f.owner.presented(["other"]);
   f.expire();
-  assertEquals((await sending).kind, "failed");
-  const failed = f.owner.state.receipts[0].feedback;
-  assert(failed?.failure);
-  assertEquals(failed.failure.target, { label: "" });
-  assert(failed.failure.reason.includes("not been observed"));
-  assert(failed.failure.recovery?.includes("Do not send it again"));
+  assertEquals(f.notices.size, 0);
+  assertEquals(f.counts().timers, 0);
   await f.owner.reload();
   assertEquals(sends, 1);
   f.message("sent");
   assertEquals(f.owner.state.receipts[0].phase, "admitted");
   assertEquals(f.owner.state.receipts[0].feedback, undefined);
   f.owner.presented(["sent"]);
-  assertEquals(f.owner.state.receipts, []);
-  assertEquals(f.owner.state.last?.phase, "presented");
-  assertEquals(f.owner.state.last?.clock, { epoch: "content", seq: 2 });
+  assertEquals(f.notices.size, 0);
   f.owner.stop();
-  assertEquals(f.counts(), { reads: 2, pins: 0, timers: 0, listeners: 0 });
+  assertEquals(f.counts().timers, 0);
+  assertEquals(f.counts().listeners, 0);
 });
 
 Deno.test("presentation before native result joins the same identity without a receipt leak", async () => {
@@ -613,13 +645,13 @@ Deno.test("presentation before native result joins the same identity without a r
   assertEquals(f.owner.state.receipts[0].phase, "submitted");
   accepted.resolve({ messageID: "fast", state: "accepted" });
   await pending;
-  assertEquals(f.owner.state.receipts, []);
+  assertEquals(f.owner.presentation("fast")?.phase, "confirmed");
   assertEquals(f.counts().timers, 0);
   assertEquals(f.counts().pins, 0);
   f.owner.stop();
 });
 
-Deno.test("admission without presentation retains an actionable observation failure until real source visibility", async () => {
+Deno.test("admission without viewport presentation is confirmed and cannot time out", async () => {
   const f = fixture();
   f.message("offscreen");
   await f.owner.send(() =>
@@ -627,15 +659,11 @@ Deno.test("admission without presentation retains an actionable observation fail
   );
   assertEquals(f.owner.state.receipts[0].phase, "admitted");
   f.expire();
-  assert(
-    f.owner.state.receipts[0].feedback?.failure?.reason.includes(
-      "presentation",
-    ),
-  );
+  assertEquals(f.notices.size, 0);
   f.message("unrelated");
-  assert(f.owner.state.receipts[0].feedback);
+  assertEquals(f.notices.size, 0);
   f.owner.presented(["offscreen"]);
-  assertEquals(f.owner.state.receipts.length, 0);
+  assertEquals(f.owner.presentation("offscreen")?.phase, "confirmed");
   f.owner.stop();
 });
 
@@ -645,7 +673,7 @@ Deno.test("rejected native send leaves failure and draft settlement to the reque
     (await f.owner.send(() => Promise.reject(new Error("rejected")))).kind,
     "refused",
   );
-  assertEquals(f.owner.state.receipts, []);
+  assertEquals(f.notices.size, 1);
   assertEquals(f.counts().reads, 0);
   assertEquals(f.owner.state.follow, 1);
   f.owner.stop();
@@ -688,7 +716,7 @@ Deno.test("pending input is visible before acknowledgement and commits by identi
   }, entry);
   assertEquals(duplicates, 0);
   assertEquals(f.projection.state.replyIDs, ["send-key"]);
-  assertEquals(f.owner.state.receipts, []);
+  assertEquals(f.owner.presentation("msg_local")?.phase, "confirmed");
   f.owner.stop();
 });
 
@@ -722,7 +750,7 @@ Deno.test("refused submission preparation retires only its unsubmitted entry, le
   f.owner.stop();
 });
 
-Deno.test("unacknowledged send has bounded visible failure; Retry observes without another mutation", async () => {
+Deno.test("unacknowledged send publishes one notice; Check send observes without another mutation", async () => {
   const f = fixture(), acknowledgement = Promise.withResolvers<PromptReceipt>();
   let sends = 0;
   const sending = f.owner.send((dispatch) => {
@@ -738,22 +766,24 @@ Deno.test("unacknowledged send has bounded visible failure; Retry observes witho
     phase: "pending",
   });
   f.expire();
-  const entry = f.projection.entry("msg_timeout")!.send!;
-  assertEquals(entry.phase, "failed");
-  assert(entry.feedback?.failure?.reason.includes("ten seconds"));
+  const feedback = f.notices.get("send-key");
+  assertEquals(f.owner.presentation("msg_timeout")?.phase, "unconfirmed");
+  assert(feedback?.failure);
+  assert(feedback.failure.reason.includes("ten seconds"));
   assertEquals(
-    entry.feedback?.failure?.heading,
+    feedback.failure.heading,
     "Checking whether sending prompt finished",
   );
-  assertEquals(entry.feedback?.failure?.target, { label: "" });
-  assertEquals(entry.feedback?.kind, "pending");
-  entry.feedback?.action?.run();
+  assertEquals(feedback.kind, "pending");
+  assertEquals(feedback.action?.label, "Check send");
+  feedback.action?.run();
   assertEquals(
-    f.projection.entry("msg_timeout")?.send?.phase,
-    "pending",
+    f.owner.presentation("msg_timeout")?.phase,
+    "unconfirmed",
   );
   assertEquals(sends, 1);
   f.message("msg_timeout");
+  assertEquals(f.notices.size, 0);
   acknowledgement.resolve({ messageID: "msg_timeout", state: "queued" });
   await sending;
   f.owner.stop();
@@ -775,6 +805,7 @@ Deno.test("a local pending body cannot satisfy native admission or suppress read
       phase: "pending",
     },
   );
+  assertEquals((await sending).kind, "accepted");
   await Promise.resolve();
   assertEquals(f.counts().reads, 1);
   assertEquals(f.owner.state.receipts[0].phase, "accepted");
@@ -783,7 +814,8 @@ Deno.test("a local pending body cannot satisfy native admission or suppress read
   f.expire();
   // The entry, not a second composer outcome, owns the observation failure.
   assertEquals((await sending).kind, "accepted");
-  assertEquals(f.projection.entry("msg_pending")?.send?.phase, "failed");
+  assertEquals(f.owner.presentation("msg_pending")?.phase, "unconfirmed");
+  assertEquals(f.notices.size, 1);
   f.owner.stop();
 });
 
@@ -807,7 +839,7 @@ Deno.test("an entry committed before native acceptance settles as committed", as
   f.owner.stop();
 });
 
-Deno.test("definite failure retains the prompt and Retry action in that same entry", async () => {
+Deno.test("definite failure retains one prompt and reports once without a replay action", async () => {
   const f = fixture();
   let retries = 0;
   const outcome = await f.owner.send((dispatch) => {
@@ -837,14 +869,14 @@ Deno.test("definite failure retains the prompt and Retry action in that same ent
     },
   });
   assertEquals(outcome.kind, "failed");
-  const entry = f.projection.entry("msg_failure")!.send!;
-  assertEquals(entry.phase, "failed");
-  assert(entry.feedback?.failure?.reason.includes("selected model"));
-  assertEquals(entry.feedback?.failure?.reference, undefined);
-  assertEquals(entry.feedback?.failure?.heading, "Sending prompt failed");
-  assertEquals(entry.feedback?.failure?.target, { label: "" });
-  entry.feedback?.action?.run();
-  assertEquals(retries, 1);
+  const feedback = f.notices.get("send-key");
+  assertEquals(f.owner.presentation("msg_failure")?.phase, "failed");
+  assert(feedback?.failure);
+  assert(feedback.failure.reason.includes("selected model"));
+  assertEquals(feedback.failure.reference, undefined);
+  assertEquals(feedback.failure.heading, "Sending prompt failed");
+  assertEquals(feedback.action, undefined);
+  assertEquals(retries, 0);
   assertEquals(f.projection.state.replyIDs, ["send-key"]);
   f.owner.stop();
 });
@@ -875,7 +907,7 @@ Deno.test("uncorrelatable native completion is explicitly unconfirmed, never com
   );
   assert(outcome.kind === "unconfirmed");
   assertEquals(outcome.reason, "This native command API has no identity.");
-  assertEquals(f.owner.state.receipts, []);
+  assertEquals(f.notices.size, 1);
   assertEquals(f.counts().timers, 0);
   f.owner.stop();
 });
@@ -906,7 +938,7 @@ for (
     "native.5xx",
   ]
 ) {
-  Deno.test(`${code} closes the native Send with its visible reason and retry`, async () => {
+  Deno.test(`${code} reports its reason and offers only a read-only check`, async () => {
     const f = fixture();
     const outcome = await f.owner.send((dispatch) => {
       dispatch();
@@ -921,7 +953,7 @@ for (
     });
     assert(outcome.kind === "failed");
     assertEquals(outcome.reason, code);
-    assertEquals(typeof outcome.retry, "function");
+    assertEquals([...f.notices.values()][0]?.action?.label, "Check send");
     f.owner.stop();
   });
 }

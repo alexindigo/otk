@@ -15,6 +15,8 @@ export interface PromptCapability {
 }
 export interface PromptCapabilities {
   prompt: PromptCapability;
+  /** The prompt port supports a durable inbox and explicit delivery modes. */
+  promptDelivery?: true;
 }
 export const legacyPromptCapabilities: readonly (keyof PromptCapabilities)[] = [
   "prompt",

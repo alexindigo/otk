@@ -16,6 +16,7 @@ import { RequestFailure } from "./failures.ts";
 export interface DraftSendCapture {
   readonly draft: Draft;
   readonly activation?: string;
+  recovery?(messageID: string): DraftRecovery | undefined;
   take(
     messageID: string,
     check: () => void,
@@ -106,6 +107,41 @@ export function clearDraft(draft: Draft): Draft {
 export const draftHasInput = (draft: Draft) =>
   !!draft.input || draft.chips.length > 0 || !!draft.editor;
 const isReading = (draft: Draft) => draft.chips.some((chip) => chip.pending);
+
+/** Recall adds the captured content before the current draft. Inline chip
+ * coordinates remain relative to the merged text; independent files stay files. */
+function mergeRecalledDraft(current: Draft, recalled: Draft): Draft {
+  if (!draftHasInput(current)) return recalled;
+  const prefix = recalled.input +
+    (recalled.input && current.input ? "\n\n" : "");
+  const ids = new Set(current.chips.map((chip) => chip.id));
+  const recovered = recalled.chips.map((chip) =>
+    ids.has(chip.id) ? { ...chip, id: randomID() } : chip
+  );
+  return {
+    ...current,
+    input: prefix + current.input,
+    chips: [
+      ...recovered,
+      ...current.chips.map((chip) =>
+        chip.start === undefined || chip.end === undefined ? chip : {
+          ...chip,
+          start: chip.start + prefix.length,
+          end: chip.end + prefix.length,
+        }
+      ),
+    ],
+    ...(current.editor && !current.editor.chipID
+      ? {
+        editor: {
+          text: recalled.input +
+            (recalled.input && current.editor.text ? "\n\n" : "") +
+            current.editor.text,
+        },
+      }
+      : {}),
+  };
+}
 
 /** Only finish an already-owned attachment read through a retired writer. */
 function finishReading(draft: Draft, change: DraftChange): Draft {
@@ -432,10 +468,19 @@ export function createDrafts(
         changed();
       } else if (outcome.kind === "unconfirmed" && outcome.stop) {
         offer(key, owner, id, value, "recoverable", "stop-unconfirmed");
+      } else if (outcome.kind === "withdrawn" && outcome.recall) {
+        const recalled = value.saved.draft;
+        owner.captures.delete(id);
+        if (recalled) {
+          writer(key)((current) => mergeRecalledDraft(current, recalled));
+        } else changed();
+        return !!recalled;
       } else if (
         outcome.kind === "unconfirmed" ||
         outcome.kind === "failed" && outcome.certainty === "uncertain"
       ) {
+        // Preserve only the independent kept-copy custody actions. The live
+        // composer never presents this as a separate send verdict.
         if (!value.saved.offer?.cause) {
           offer(key, owner, id, value, "uncertain");
         }
@@ -591,6 +636,7 @@ export function createDrafts(
       let taken = false;
       return {
         draft: captured,
+        recovery: (id) => owner?.captures.get(id)?.recovery,
         take(id, check, intent) {
           if (
             taken || !owner || values.get(key) !== owner ||

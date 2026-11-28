@@ -4,7 +4,6 @@ import {
   attentionCount,
   createModelRecency,
   globalAttention,
-  requireCommittedSend,
 } from "@otk/client";
 import PaneState from "../components/PaneState.tsx";
 import PaneHero from "../components/PaneHero.tsx";
@@ -136,6 +135,10 @@ export default function Shell(
     confirmAction(commands, message);
   const operationPort = operationReportsDuringStartup();
   const reportOperation = operationPort.report;
+  const sendPort: {
+    publish?: ReturnType<typeof applicationNotifications>["send"];
+    pending: Parameters<ReturnType<typeof applicationNotifications>["send"]>[];
+  } = { pending: [] };
   const {
     reload,
     resources,
@@ -164,6 +167,10 @@ export default function Shell(
     confirm: confirmCommand,
     reportOperation,
     promptCommitted: (message) => recentModel(message),
+    sendNotice: (...args) => {
+      if (sendPort.publish) sendPort.publish(...args);
+      else sendPort.pending.push(args);
+    },
   });
   const {
     sidecars,
@@ -322,6 +329,8 @@ export default function Shell(
     },
   });
   operationPort.attach(notifications.report);
+  sendPort.publish = notifications.send;
+  for (const args of sendPort.pending.splice(0)) notifications.send(...args);
   createEffect(
     () =>
       toggles.state.prefs["notify.badge"]
@@ -1288,20 +1297,22 @@ export default function Shell(
                                     onDraft={drafts.writer(draftKey())}
                                     captureSend={(draft) =>
                                       drafts.captureSend(draftKey(), draft)}
-                                    draftRecoveries={drafts.recoveries(
-                                      draftKey(),
-                                    )}
                                     onPrompt={(
                                       parts,
                                       _mode,
                                       selection,
                                       capture,
+                                      mode,
                                     ) =>
-                                      actions.prompt(parts, selection, capture)
-                                        .then(
-                                          requireCommittedSend,
-                                        )}
+                                      actions.prompt(
+                                        parts,
+                                        selection,
+                                        capture,
+                                        mode,
+                                      ).then(() => {})}
                                     activity={() => actions.activity()}
+                                    deliveryHint={() =>
+                                      actions.deliveryHint(target)}
                                     onStop={() => actions.stop()}
                                   />
                                 </SessionProvider>

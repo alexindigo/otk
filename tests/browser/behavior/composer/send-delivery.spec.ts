@@ -180,8 +180,22 @@ test(
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Pending prompt delivery",
     });
+    // V2 selection changes publish their own history before the prompt. Settle
+    // those rows before measuring the prompt's pending-to-native promotion.
+    const v2 = state.controller.info!.version.startsWith("2.");
+    if (v2) {
+      await state.queue(["Initial selection is ready."]);
+      await state.native(`/session/${session.id}/message`, "POST", {
+        agent: "build",
+        model: { providerID: "fake", modelID: "scripted" },
+        parts: [{ type: "text", text: "Set the initial agent and model." }],
+      });
+    }
     const frames = await wire(page);
     await openSession(state, page, session.id);
+    if (v2) {
+      await reply(state, page, session.id, "Initial selection is ready.");
+    }
     frames.hold((frame, request) =>
       frame.t === "content" && frame.sessionID === session.id ||
       frame.t === "load.chunk" &&
@@ -212,6 +226,12 @@ test(
     await receipt.evaluate((element) => {
       (window as unknown as { pendingEntry: Element }).pendingEntry = element;
     });
+    // The first pending row closes the empty pane's spacer. Measure native
+    // commitment against the settled pending layout, not that transition.
+    const view = page.locator(".otk-session-view");
+    await expect.poll(() =>
+      view.evaluate((el) => getComputedStyle(el, "::after").flexGrow)
+    ).toBe("0");
     const before = await receipt.locator(".otk-user-bubble").boundingBox();
     const dock = await page.locator(".otk-prompt").boundingBox();
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {

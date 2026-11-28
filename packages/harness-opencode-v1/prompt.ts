@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptPost } from "@otk/protocol";
 import { nativeModel, nativeVariant } from "./selection.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
 import {
@@ -78,7 +79,10 @@ export function prompt(
         {
           method: "POST",
           ...(operation
-            ? { classification: "effect" as const, operation }
+            ? {
+              classification: "effect" as const,
+              operation: promptPost(operation),
+            }
             : {}),
           query: { directory: dir },
           body: {

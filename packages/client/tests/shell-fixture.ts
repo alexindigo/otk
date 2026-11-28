@@ -108,6 +108,29 @@ export function shellFixture(
       status() {},
       frame() {},
     }, { attachments: { concurrency: 4, maxrefs: 64, maxbytes: 33554432 } });
+    const start = connection.rpc.start.bind(connection.rpc);
+    connection.rpc.start = <M extends RpcMethod>(
+      method: M,
+      params: RpcParams<M>,
+      options?: client.RequestOptions,
+    ): client.Operation<RpcResult<M>> => {
+      if (method !== "session.prompt") return start(method, params, options);
+      const ref = { ...connection.rpc.intent(), id: "test", window: "test" };
+      return {
+        state: {
+          method,
+          ref,
+          phase: "running",
+          connection: "connected",
+          seq: 0,
+          progress: { phase: "running", code: "prompt-attempted" },
+        },
+        subscribe: () => () => {},
+        result: connection.rpc.call(method, params, options),
+        retry() {},
+        release() {},
+      };
+    };
     connection.rpc.call = <M extends RpcMethod>(
       method: M,
       params: RpcParams<M>,

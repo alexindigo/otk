@@ -112,22 +112,26 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
       await send.click();
       await expect(input).toHaveValue("");
       await expect(stop).toBeFocused();
-      // The V1 async receipt can arrive before persistence. Prove there is a
-      // queued message to withdraw while the first request still owns the run.
-      if (state.controller.info!.version === "1.19.3") {
-        await expect.poll(async () =>
-          JSON.stringify(await messages(state, session.id))
-        )
-          .toContain("Keep this draft after Stop");
-      }
-      await stop.click();
-      if (newer) await input.fill("A newer draft");
+      await expect(
+        page.locator("[data-role=user]").filter({
+          hasText: "Keep this draft after Stop",
+        }).getByText("Queued", { exact: true }),
+      ).toBeVisible();
+      expect(JSON.stringify(await messages(state, session.id))).not.toContain(
+        "Keep this draft after Stop",
+      );
+      if (newer) {
+        // The local queue can complete withdrawal synchronously. Establish the
+        // competing draft before invoking the same Stop action from the keyboard.
+        await input.fill("A newer draft");
+        await input.press("Escape");
+        await input.press("Escape");
+      } else await stop.click();
       frames.release();
       if (newer) {
         await expect(input).toHaveValue("A newer draft");
-        const notice = page.locator(".otk-composer-notice-row").filter({
-          hasText:
-            "Stopped before it started. Draft kept separately: Keep this draft after Stop",
+        const notice = page.locator(".otk-toast").filter({
+          hasText: "Stopped before it started. Draft kept separately.",
         });
         const recover = notice.getByRole("button", { name: "Recover draft" });
         await expect(notice).toBeVisible();
@@ -144,13 +148,14 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
       );
       if (!newer) {
         await expect(readyChips(page)).toHaveCount(1);
-        const notice = page.locator(".otk-composer-notice-row").filter({
+        const notice = page.locator(".otk-toast").filter({
           hasText:
             "Stopped before it started. Your message is back in the composer.",
         });
         await expect(notice).toBeVisible();
         await expect(send).toBeFocused();
-        await notice.getByRole("button", { name: "Dismiss notice" }).click();
+        await notice.getByRole("button", { name: "Dismiss notification" })
+          .click();
         await expect(notice).toHaveCount(0);
         await expect(input).toHaveValue("Keep this draft after Stop");
         await expect(readyChips(page)).toHaveCount(1);
