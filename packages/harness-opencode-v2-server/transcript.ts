@@ -109,9 +109,10 @@ interface Cursor {
   reuse?: boolean;
   snapshot?: true;
 }
+type ShellMessage = Extract<NativeMessage, { type: "shell" }>;
 interface LiveShell {
   session: string;
-  raw: Extract<NativeMessage, { type: "shell" }>;
+  raw: ShellMessage;
   context: MessageContext;
   location: { directory: string };
   controller: AbortController;
@@ -281,9 +282,9 @@ export class Transcript {
       this.#retireShellLookup(key);
     }
   }
-  #projected = new Map<
+  #shellRecords = new Map<
     string,
-    { shells: Map<string, string> }
+    Map<string, { messageID: string; settled?: ShellMessage }>
   >();
   /** Live lifecycle authority, never replaced by historical mapping. */
   #compactions = new Map<
@@ -783,9 +784,13 @@ export class Transcript {
           const shell = [...this.#shells.values()].find((owner) =>
             owner.session === id && owner.raw.id === value.id
           );
+          const settledShell = this.#shellRecords.get(id)?.values().find(
+            (record) => record.messageID === value.id,
+          )?.settled;
           let raw = live?.session === id
             ? live.raw
-            : shell?.raw ?? await this.reader.get(id, value.id, signal);
+            : settledShell ?? shell?.raw ??
+              await this.reader.get(id, value.id, signal);
           if (raw.type === "assistant") {
             const ordinals = { text: 0, reasoning: 0 };
             const terminal = raw.time.completed != null;
@@ -1065,8 +1070,8 @@ export class Transcript {
         shell.controller.abort();
       }
     }
-    if (id === undefined) this.#projected.clear();
-    else this.#projected.delete(id);
+    if (id === undefined) this.#shellRecords.clear();
+    else this.#shellRecords.delete(id);
     if (id === undefined) this.#compactions.clear();
     else this.#compactions.delete(id);
     if (id === undefined) this.#queued.clear();
@@ -1106,8 +1111,8 @@ export class Transcript {
         shell.controller.abort();
       }
     }
-    if (id === undefined) this.#projected.clear();
-    else this.#projected.delete(id);
+    if (id === undefined) this.#shellRecords.clear();
+    else this.#shellRecords.delete(id);
     if (id === undefined) this.#compactions.clear();
     else this.#compactions.delete(id);
     if (id === undefined) this.#queued.clear();
@@ -1270,6 +1275,7 @@ export class Transcript {
     // The retained execution outcome owns failed-idle presentation on both
     // snapshot and live paths. Do not project a second native activity record.
     if (raw.type === "idle" && raw.outcome === "failed") return;
+    if (raw.type === "shell") raw = this.#acquireShell(id, raw, context);
     if (raw.type === "compaction" && raw.status === "running") {
       const current = this.#compactions.get(id);
       if (current?.id === raw.id) {
@@ -1359,12 +1365,6 @@ export class Transcript {
     if (!mapped) return;
     mapped = this.#decorateAgent(mapped, id);
     mapped = this.#decorateHelpers(mapped, !settled);
-    if (raw.type === "shell") {
-      let known = this.#projected.get(id);
-      if (!known) this.#projected.set(id, known = { shells: new Map() });
-      known.shells.set(raw.shellID, raw.id);
-      if (raw.status === "running") this.#watchShell(id, raw, context);
-    }
     if (raw.type !== "assistant") return mapped;
     if (!settled && !this.#finished.get(id)?.has(raw.id)) {
       this.#live.set(raw.id, {
@@ -2633,15 +2633,11 @@ export class Transcript {
     nativeID: string,
     event: V2Event,
     context: MessageContext,
-    found?: Extract<NativeMessage, { type: "shell" }>,
+    found?: ShellMessage,
   ): void {
     const shell = record(event.data.shell),
       previous = this.#shells.get(String(shell.id));
     this.#retireShellLookup(`${id}/${shell.id}`);
-    if (event.type.endsWith("ended")) {
-      previous?.controller.abort();
-      this.#shells.delete(String(shell.id));
-    }
     let raw = found ?? {
       id: nativeID,
       type: "shell",
@@ -2662,7 +2658,7 @@ export class Transcript {
       },
       ...(event.data.output ? { output: event.data.output } : {}),
       exit: shell.exit,
-    } as Extract<NativeMessage, { type: "shell" }>;
+    } as ShellMessage;
     if (
       found && event.type.endsWith("ended") &&
       found.time.completed === undefined
@@ -2990,7 +2986,7 @@ export class Transcript {
         this.#repairHistory(id);
         return;
       }
-      const nativeID = this.#projected.get(id)?.shells.get(shell.id) ??
+      const nativeID = this.#shellRecords.get(id)?.get(shell.id)?.messageID ??
         (event.type.endsWith("started") ? sourceID : undefined);
       if (!nativeID) {
         this.#findShell(id, shell.id, event);
@@ -3552,9 +3548,31 @@ export class Transcript {
     if (!known) this.#queued.set(session, known = new Map());
     known.set(inboxID, kind);
   }
+  #acquireShell(
+    id: string,
+    raw: ShellMessage,
+    context: MessageContext,
+  ): ShellMessage {
+    let records = this.#shellRecords.get(id);
+    if (!records) this.#shellRecords.set(id, records = new Map());
+    if (raw.status === "running") {
+      // A read can cross the end event carrying an older native row. Never
+      // publish that row or use it to restart the output watcher.
+      const settled = records.get(raw.shellID)?.settled;
+      if (settled) return settled;
+      records.set(raw.shellID, { messageID: raw.id });
+      this.#watchShell(id, raw, context);
+    } else {
+      records.set(raw.shellID, { messageID: raw.id, settled: raw });
+      const watcher = this.#shells.get(raw.shellID);
+      this.#shells.delete(raw.shellID);
+      watcher?.controller.abort();
+    }
+    return raw;
+  }
   #watchShell(
     id: string,
-    raw: Extract<NativeMessage, { type: "shell" }>,
+    raw: ShellMessage,
     context: MessageContext,
   ): void {
     if (this.#shells.has(raw.shellID) || !this.#subscriptions.has(id)) return;
