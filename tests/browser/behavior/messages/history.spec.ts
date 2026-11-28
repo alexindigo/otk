@@ -92,7 +92,7 @@ test(
       : '[data-native-record="opencode-v1/compaction"]';
     await expect(transcript.locator(compaction)).toBeVisible();
     await expect(transcript.locator(compaction)).toContainText(
-      v2 ? /compact/i : "Session compaction",
+      v2 ? /compact/i : "Compacting context",
     );
     await expect(transcript.locator(`.otk-user-bubble ${compaction}`))
       .toHaveCount(0);

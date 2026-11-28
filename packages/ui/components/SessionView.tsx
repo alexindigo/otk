@@ -23,6 +23,7 @@ import type {
   RevertInfo,
 } from "@otk/protocol";
 import Message, { type MessageControl } from "./Message.tsx";
+import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
@@ -57,10 +58,10 @@ import type { ShellWork } from "../state/shell.ts";
 import SessionError from "./SessionError.tsx";
 import type { SessionErrorState } from "@otk/protocol";
 import {
-  boundaryRepresentative,
   createRevertRecordProjection,
   createTranscriptInteraction,
   createTranscriptProjection,
+  currentCompaction,
   type FailureValue,
   replyKey,
   RequestFailure,
@@ -251,6 +252,12 @@ export default function SessionView(props: {
     revertRecords(projection(), rollbackState())
   );
   const recordGroups = () => displayedRecords();
+  const readMessage = (id: string) => projection().messagesByID[id];
+  const currentBoundary = createMemo(() => {
+    const { keys, boundaries } = recordGroups();
+    return currentCompaction(keys, boundaries, readMessage);
+  });
+  const boundaryControls = new Map<string, () => void>();
   const footerCompletion = (key: string) => {
     const group = recordGroups().groups[recordGroups().completions[key]];
     return group?.silent ? group : undefined;
@@ -338,11 +345,31 @@ export default function SessionView(props: {
           when={recordGroups().groups[key]}
           fallback={
             <Show
-              keyed
-              when={boundaryRepresentative(recordGroups().boundaries[key])}
+              when={recordGroups().boundaries[key]}
               fallback={one(key)}
             >
-              {one}
+              {(members) => (
+                <SessionBoundary
+                  entry={key}
+                  fallback={() => one(key)}
+                  members={members()}
+                  read={readMessage}
+                  progress={progressRecord()}
+                  current={key === currentBoundary()}
+                  prefs={props.prefs}
+                  sidecarId={props.sidecarId}
+                  sessionTitle={props.entry?.title ?? props.info?.title}
+                  directory={props.info?.directory}
+                  control={(reveal) => {
+                    boundaryControls.set(key, reveal);
+                    return () => {
+                      if (
+                        boundaryControls.get(key) === reveal
+                      ) boundaryControls.delete(key);
+                    };
+                  }}
+                />
+              )}
             </Show>
           }
         >
@@ -633,11 +660,9 @@ export default function SessionView(props: {
       }
       interaction.reveal(ancestors);
       const focus = () => {
-        const member = recordOwner &&
-          boundaryRepresentative(recordGroups().boundaries[recordOwner]);
-        const control = controls.get(
-          member || (reply?.message.id ?? target.messageID),
-        );
+        const boundary = boundaryControls.get(recordOwner ?? key);
+        if (boundary) return boundary();
+        const control = controls.get(reply?.message.id ?? target.messageID);
         if (!control) {
           throw new RequestFailure({
             code: "message.missing",

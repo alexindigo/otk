@@ -128,8 +128,7 @@ interface ModelInput {
   presentation: (part: Part) => PartPresentation;
   /** Change when preferences that affect the part presentation change. */
   presentationRevision?: () => unknown;
-  now: () => number;
-  retainClock?: () => () => void;
+  clock: import("./live-clock.ts").LiveClock;
   panelPresentation?: RunInput["panelPresentation"];
   prepareTool?: RunInput["prepareTool"];
 }
@@ -166,8 +165,8 @@ export function createWorkModel(
         panelPresentation: input.panelPresentation,
         prepareTool: input.prepareTool,
       },
-      input.now,
-      input.retainClock,
+      input.clock.now,
+      input.clock.retain,
     );
     cache.set(reply, { revision: reply.revision, presentation, value });
     return value;

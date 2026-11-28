@@ -155,6 +155,7 @@ export default function Shell(
     listInteraction,
     disclosures,
     work,
+    liveClock,
     toggles,
     interact,
   } = createShellState({
@@ -1208,6 +1209,7 @@ export default function Shell(
                                     actions,
                                     session,
                                     guard,
+                                    liveClock,
                                     prefs: () => toggles.state.prefs,
                                     tabs: () => {
                                       const owner = project();
