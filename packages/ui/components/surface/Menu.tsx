@@ -5,7 +5,7 @@ import Popover, {
   type PopoverControl,
   type PopoverOpenReason,
 } from "./Popover.tsx";
-import { focusControl } from "../../keyboard/focus.ts";
+import { focusControl, hasLayoutBox } from "../../keyboard/focus.ts";
 
 export default function Menu(props: {
   label: string;
@@ -31,7 +31,7 @@ export default function Menu(props: {
   let titleButton: HTMLElement | undefined;
   const titleControl = () =>
     titleButton instanceof HTMLButtonElement && !titleButton.disabled &&
-      titleButton.getClientRects().length
+      hasLayoutBox(titleButton)
       ? titleButton
       : undefined;
   let query = "", typedAt = 0;
@@ -49,7 +49,7 @@ export default function Menu(props: {
     [...root.querySelectorAll<HTMLButtonElement>("button")]
       .filter((button) =>
         !button.disabled && button.closest('[role="menu"]') === root &&
-        !!button.getClientRects().length
+        hasLayoutBox(button)
       );
   const rove = (button: HTMLButtonElement | undefined) => {
     for (const item of items()) {

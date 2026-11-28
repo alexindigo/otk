@@ -18,6 +18,35 @@ export function copyConfirmation(publish: (command: string) => void) {
   };
 }
 
+function selectionRectContains(
+  range: Range,
+  point: { x: number; y: number },
+): boolean {
+  return [...range.getClientRects()].some((rect) =>
+    point.x >= rect.left && point.x <= rect.right &&
+    point.y >= rect.top && point.y <= rect.bottom
+  );
+}
+
+/** Read a native selection only when the context gesture actually hit it. */
+export function selectionTextAt(
+  selection: Selection | null,
+  target: Node | undefined,
+  point?: { x: number; y: number },
+): string {
+  const text = selection?.toString() ?? "";
+  if (!text || !selection) return "";
+  const here = point
+    ? Array.from(
+      { length: selection.rangeCount },
+      (_, index) => selection.getRangeAt(index),
+    )
+      .some((range) => selectionRectContains(range, point))
+    : !!target && selection.rangeCount !== 0 &&
+      selection.containsNode(target, true);
+  return here ? sourceSelectionText(selection) ?? text : "";
+}
+
 /** Copy projected inline values as source, in both selection copy paths. */
 export function sourceSelectionText(selection: Selection): string | undefined {
   const ranges = Array.from(

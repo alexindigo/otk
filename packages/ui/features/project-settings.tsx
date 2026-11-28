@@ -5,6 +5,7 @@ import type { ProjectEditor, ProjectSettingConflict } from "@otk/client";
 import type { ProjectEditField } from "@otk/protocol";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
 import Form, { FormInput, FormTextarea } from "../components/Form.tsx";
+import { nativeFilePicker } from "../components/native-attributes.ts";
 import { ProjectAvatar } from "../components/ProjectChip.tsx";
 import { selection } from "../components/selection.ts";
 import SelectionContent from "../components/SelectionContent.tsx";
@@ -151,7 +152,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
       },
     );
   }
-  let iconInput!: HTMLInputElement;
   const formID = createUniqueId();
   const reviewID = (field: ProjectEditField) => `${formID}-${field}-review`;
   const describes = (field: ProjectEditField) =>
@@ -181,6 +181,7 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
       })
     );
   };
+  const iconPicker = nativeFilePicker((file) => void upload(file));
   return (
     <section class="otk-native-project-settings" aria-label="Project settings">
       <Show when={editor.state.confirming}>
@@ -271,8 +272,7 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 />
                 <button
                   type="button"
-                  onClick={() =>
-                    iconInput.click()}
+                  onClick={iconPicker.open}
                   {...tooltip(
                     "Project icon - choose an image file for this project.",
                   )}
@@ -280,21 +280,19 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                   Upload image
                 </button>
                 <input
-                  ref={(element) => iconInput = element}
+                  ref={iconPicker.ref}
                   name="projectIcon"
                   type="file"
                   accept="image/*"
                   hidden
-                  onChange={(e) => {
-                    void upload(e.currentTarget.files?.[0]);
-                    e.currentTarget.value = "";
-                  }}
+                  onChange={iconPicker.change}
                 />
                 <Show when={editor.state.values.icon}>
                   <button
                     {...tooltip("Project icon - clear the uploaded image.")}
                     type="button"
-                    onClick={() => editor.edit("icon", "")}
+                    onClick={() =>
+                      editor.edit("icon", "")}
                   >
                     Remove icon
                   </button>

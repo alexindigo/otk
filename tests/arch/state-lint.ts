@@ -4,6 +4,7 @@ import { component, derivations, tail } from "./state-lint-derivation.ts";
 import {
   layoutEffect,
   listener,
+  nativePopoverClose,
   nodeReceiver,
   rawEvidence,
   schedulerEffect,
@@ -587,7 +588,8 @@ function scan(s: ViewSource): Diagnostic[] {
         if (
           mutatesDOM.test(field) &&
             (nodeReceiver(s, object) || field === "showModal" ||
-              field === "showPopover" || field === "hidePopover") ||
+              field === "showPopover" || field === "hidePopover") &&
+            !nativePopoverClose(s, n) ||
           target?.keys.at(-1) === "classList" &&
             /^(?:add|remove|toggle|replace)$/.test(field) ||
           storeMutators.test(field) &&

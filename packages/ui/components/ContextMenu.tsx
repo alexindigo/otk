@@ -13,6 +13,7 @@ import { contextTargets } from "./context-target.ts";
 import CommandMenu from "./CommandMenu.tsx";
 import {
   anchorBounds,
+  type PointAnchor,
   type PopoverControl,
   type PopoverOpenReason,
 } from "./surface/Popover.tsx";
@@ -51,21 +52,18 @@ export default function ContextMenu(
   onCleanup(registerBrowserContextCommands(commands));
   const open = (
     path: EventTarget[],
-    x: number,
-    y: number,
-    focused: HTMLElement | null,
     reason: PopoverOpenReason,
-    width = 0,
-    height = 0,
+    anchor: PointAnchor,
   ) => {
     menu.close(false);
     releaseOrigin();
+    const { origin, returnTo: focused } = anchor;
     targets = focused === document.body && reason === "keyboard"
       ? []
       : browserContextTargets(
         path,
         (node, invocation) => contextTargets([node], invocation),
-        reason === "pointer" ? { x, y } : undefined,
+        reason === "pointer" ? anchor : undefined,
       );
     returnFocus = () => {
       focusControl(focused, {
@@ -73,16 +71,13 @@ export default function ContextMenu(
           (dispatcher?.focusOwner.modality() ?? reason) === "keyboard",
       });
     };
-    const origin =
-      path.find((node): node is HTMLElement => node instanceof HTMLElement) ??
-        props.root;
     origin.dispatchEvent(
       new CustomEvent("otk-context-retain", {
         bubbles: true,
         detail: { release: retained },
       }),
     );
-    menu.open({ x, y, width, height, origin, returnTo: focused }, reason);
+    menu.open(anchor, reason);
   };
   const openFor = (
     origin: HTMLElement,
@@ -98,16 +93,15 @@ export default function ContextMenu(
       path.push(node);
       if (node === props.root) break;
     }
-    const rect = anchorBounds(origin);
-    open(
-      path,
-      rect.left,
-      rect.top,
-      focused,
-      "keyboard",
-      origin === props.root ? 0 : rect.width,
-      origin === props.root ? 0 : rect.height,
-    );
+    const { left, top, width, height } = anchorBounds(origin);
+    open(path, "keyboard", {
+      x: left,
+      y: top,
+      origin,
+      returnTo: focused,
+      width: origin === props.root ? 0 : width,
+      height: origin === props.root ? 0 : height,
+    });
   };
   onSettled(() => {
     const root = props.root;
@@ -164,7 +158,11 @@ export default function ContextMenu(
         ? document.activeElement
         : null;
       const path = event.composedPath(), x = event.clientX, y = event.clientY;
-      pending = () => open(path, x, y, focused, "pointer");
+      const origin = path.find((node): node is HTMLElement =>
+        node instanceof HTMLElement
+      ) ?? props.root;
+      pending = () =>
+        open(path, "pointer", { x, y, origin, returnTo: focused });
       if (!rightPressed) finish();
     };
     const keyboard = (event: KeyboardEvent) => {
