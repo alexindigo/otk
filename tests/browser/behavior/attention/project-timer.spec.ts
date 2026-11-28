@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { writeFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -122,4 +123,68 @@ test("attention.sidebar-timers-use-run-and-visit-clocks", {
     await state.release(gate);
   }
   await expect(green).toHaveAttribute("data-rollup", "finished");
+});
+
+test.describe("native sidebar shell clock", () => {
+  // The isolated inventory profile permits a read of the native shell roster.
+  test.use({ profile: "attention-orphaned-jobs" });
+
+  test("attention.sidebar-times-a-running-shell-without-a-model-run", {
+    tag: ["@attention", "@projects", "@sessions", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    const owner = await seed(state, "Shell owner");
+    const v2 = owner.id.startsWith("opcv2-");
+    const release = "release-sidebar-shell";
+    // V1 wraps the submitted command in eval. Keep the loop in a fixture file
+    // so that V1 cannot expand the command substitution before Bash parses it.
+    await writeFile(
+      `${state.directory}/hold-sidebar-shell.sh`,
+      `for i in $(seq 1 300); do test -f ${release} && exit 0; sleep 0.1; done; exit 1\n`,
+    );
+    const row = page.locator(
+      `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
+    );
+    const clock = row.locator('.otk-project-visit time[data-tone="muted"]');
+    await openSession(state, page, owner.id);
+    await expect(row).toHaveAttribute("data-rollup", "none");
+    const input = page.locator("textarea[name=prompt]");
+    await input.press("!");
+    await input.fill("bash ./hold-sidebar-shell.sh");
+    const native = () =>
+      state.native<Record<string, { type?: string }>>("/session/status");
+    try {
+      await input.press("Enter");
+      if (v2) {
+        const runningShell = async () => {
+          const { data } = await state.native<{
+            data: {
+              metadata: { sessionID?: string };
+              time: { started: number };
+              status: string;
+            }[];
+          }>("/shell");
+          return data.find(({ metadata, status }) =>
+            metadata.sessionID === owner.nativeID && status === "running"
+          );
+        };
+        await expect.poll(runningShell).toBeTruthy();
+        expect((await native())[owner.nativeID]).toBeUndefined();
+        const shell = (await runningShell())!;
+        await expect(row).toHaveAttribute("data-rollup", "working");
+        await expect(clock).toHaveAttribute(
+          "datetime",
+          new Date(shell.time.started).toISOString(),
+        );
+      } else {
+        await expect.poll(async () => (await native())[owner.nativeID]?.type)
+          .toBe("busy");
+        await expect(row).toHaveAttribute("data-rollup", "working");
+        await expect(clock).toBeVisible();
+      }
+    } finally {
+      await writeFile(`${state.directory}/${release}`, "done\n");
+    }
+    await expect(row).not.toHaveAttribute("data-rollup", "working");
+    await expect(clock).toHaveCount(0);
+  });
 });

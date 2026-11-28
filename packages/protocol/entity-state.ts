@@ -105,7 +105,7 @@ export interface EntityState {
   dependencies?: number;
   /** Aggregate work evidence, even when another state wins the lamp (D78). */
   liveWork?: true;
-  /** Oldest proven start among the aggregate's still-running member executions. */
+  /** Oldest proven start among the aggregate's live member executions or shells. */
   runStartedAt?: number;
   terminal?: number;
   /** Stable record identity for a native helper run, separate from its clock. */
