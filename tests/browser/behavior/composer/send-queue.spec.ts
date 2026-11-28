@@ -11,6 +11,7 @@ import {
   readyChips,
   upload,
 } from "../../pages/composer.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import {
   compactionBoundary,
@@ -23,6 +24,23 @@ test.use({ profile: "revert-native" });
 const tags = { tag: ["@composer", "@messages", "@isolated"] };
 const turn = "Finish the current job before working on the follow-ups.";
 const reply = "The original job finished without interruption.";
+const warmupPrompt = "Initialize the scripted provider for the queue fixture.";
+
+async function readyQueueProvider(state: TestState) {
+  if (state.controller.info!.version !== "1.19.3") return;
+  // V1's first turn also initializes its native model runtime. Join that
+  // work in a setup session before testing the held turn's delivery deadline.
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Queue fixture provider readiness",
+  });
+  const answer = "The queue fixture provider is ready.";
+  await state.queue([answer]);
+  await state.native(`/session/${id}/message`, "POST", {
+    model: { providerID: "fake", modelID: "scripted" },
+    parts: [{ type: "text", text: warmupPrompt }],
+  });
+  await settledNativeReply(state, id, answer);
+}
 
 async function providerRequests(state: TestState, selected = false) {
   const { requests, selectedRequests } = await state.observe<{
@@ -31,7 +49,10 @@ async function providerRequests(state: TestState, selected = false) {
   }>();
   return (selected ? selectedRequests : requests).map((request) =>
     JSON.stringify(request)
-  ).filter((body) => !body.includes("Generate a title for this conversation:"));
+  ).filter((body) =>
+    !body.includes("Generate a title for this conversation:") &&
+    !body.includes(warmupPrompt)
+  );
 }
 
 async function captureStates(
@@ -73,6 +94,7 @@ for (const surface of ["bubble", "menu"] as const) {
     `composer.recall-queued-prompt-${surface}`,
     tags,
     async ({ isolatedState: state, page }, info) => {
+      await readyQueueProvider(state);
       const { id } = await state.native<{ id: string }>("/session", "POST", {
         title: "Recall a follow-up",
       });
@@ -196,6 +218,7 @@ for (const busy of ["compaction", "turn"] as const) {
     `composer.send-queue-during-${busy}`,
     tags,
     async ({ isolatedState: state, page }, info) => {
+      if (busy === "turn") await readyQueueProvider(state);
       const { id } = await state.native<{ id: string }>("/session", "POST", {
         title: `Follow-ups during ${busy}`,
         ...(busy === "compaction"
@@ -291,6 +314,7 @@ test(
     isolatedState: state,
     page,
   }) => {
+    await readyQueueProvider(state);
     const { id } = await state.native<{ id: string }>("/session", "POST", {
       title: "Reload a conversation with a queued prompt",
     });
@@ -378,6 +402,119 @@ test(
     expect(native.filter(({ info }) => info.id === firstID)).toHaveLength(1);
   },
 );
+
+test("composer.unavailable-send-reload-notice-once", tags, async ({
+  isolatedState: state,
+  page,
+}) => {
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Release notes",
+  });
+  const task = "Review the release";
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: task,
+    sessions: [id],
+  });
+  const frames = await wire(page);
+  const missing = "ses_staleUnavailablePrompt";
+  const text = "Keep this unsent text in its original draft";
+  const target = { sidecarId: "local", sessionID: missing };
+  const messageID = "msg_staleUnavailablePrompt";
+  const key = `local/${missing}`;
+  const empty = { input: "", chips: [], mode: "normal" };
+  await openSession(state, page, id);
+  // Seed one pre-existing checkpoint, not a Send in this page. On all later
+  // reloads the application's real beforeunload checkpoint is the only writer.
+  const encode = (value: unknown): unknown[] => {
+    if (Array.isArray(value)) return ["array", value.map(encode)];
+    if (value && typeof value === "object") {
+      return [
+        "object",
+        Object.entries(value).map(([key, item]) => [key, encode(item)]),
+      ];
+    }
+    return ["value", value];
+  };
+  const saved = JSON.stringify(encode(Object.entries({
+    drafts: {
+      drafts: [[key, empty]],
+      sends: [{
+        key,
+        revision: 1,
+        items: [[messageID, {
+          draft: { ...empty, input: text },
+          waiting: true,
+          vacancy: 1,
+        }]],
+      }],
+      reverts: [],
+    },
+    "send-lifecycle": [{
+      target,
+      sends: [{
+        id: "stale-unavailable-send",
+        messageID,
+        phase: "preparing",
+        forwarded: false,
+        attempted: false,
+      }],
+    }, {
+      target: { sidecarId: "local", sessionID: id },
+      sends: [{
+        id: "stale-known-send",
+        phase: "preparing",
+        forwarded: false,
+        attempted: false,
+      }],
+    }],
+  })));
+  await page.addInitScript(({ saved, origin }) => {
+    if (sessionStorage.getItem("test-seeded-unavailable-send")) return;
+    sessionStorage.setItem("test-seeded-unavailable-send", "yes");
+    sessionStorage.setItem(`otk.reload.v1:${new URL("/api/", origin)}`, saved);
+  }, { saved, origin: state.url });
+  const notices = page.locator(".otk-toast").filter({
+    has: page.getByText("Prompt not sent", { exact: true }),
+  });
+  await page.reload();
+  await expect(notices).toHaveCount(2);
+  const { card: known } = await expectOtkNotice(page, {
+    title: "Prompt not sent",
+    text: "Release notes",
+    kind: "warning",
+    lifetime: "sticky",
+  });
+  await expect(known.locator(".otk-toast-project-name")).toBeVisible();
+  await expect(known.locator(".otk-toast-task")).toHaveText(task);
+  await expect(known.locator(".otk-toast-session")).toHaveText("Release notes");
+  const { card: notice, close } = await expectOtkNotice(page, {
+    title: "Prompt not sent",
+    text: "Unknown session",
+    kind: "warning",
+    lifetime: "sticky",
+    reason: "The page reloaded before this message was sent.",
+    inspectDetails: async (details) => {
+      await expect(details.getByText(missing, { exact: true })).toBeVisible();
+    },
+  });
+  await expect(notice).not.toContainText(missing);
+  await close.click();
+  await expect(notice).toHaveCount(0);
+  await page.reload();
+  await expect(input(page)).toBeAttached();
+  // Leaving the other notice open is not permission to publish it again.
+  await expect(notices).toHaveCount(0);
+  const checkpoint = await page.evaluate(() =>
+    Object.entries(sessionStorage).find(([key]) =>
+      key.startsWith("otk.reload.v1:")
+    )?.[1]
+  );
+  expect(checkpoint).toContain(text);
+  expect(checkpoint).not.toContain("stale-unavailable-send");
+  expect(frames.sent.some(({ frame }) => frame.method === "session.prompt"))
+    .toBe(false);
+});
 
 test("composer.native-client-wins-idle-handoff", tags, async ({
   isolatedState: state,
@@ -518,6 +655,7 @@ test("composer.explicit-steer-enters-next-step-after-held-tool", tags, async ({
   page,
 }) => {
   const v2 = state.controller.info!.version === "2.2.6";
+  await readyQueueProvider(state);
   const { id } = await state.native<{ id: string }>("/session", "POST", {
     title: "Steer through a held tool continuation",
   });
