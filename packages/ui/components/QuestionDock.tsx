@@ -20,7 +20,7 @@ export function registerQuestionDock(docks: DockRegistry): void {
 }
 import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
 import type { QuestionRequest } from "@otk/protocol";
-import { createQuestionForm, type QuestionResponse } from "@otk/client";
+import { createQuestionForm } from "@otk/client";
 import { solidState } from "../state/binding.ts";
 import TakeoverHeader from "./TakeoverHeader.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
@@ -75,8 +75,7 @@ function QuestionTakeover(
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 /**
  * View of one question request. All answer logic lives in `createQuestionForm`;
- * this renders its state and forwards intents. View-only state: collapse,
- * keyboard focus movement.
+ * this renders its state and forwards intents. Focus stays at the UI edge.
  */
 function Request(
   props: {
@@ -98,13 +97,18 @@ function Request(
     ),
     text: form.answers().map((answer) => answer.join(", ")).join("\n"),
   }), (dirty, text) => props.onDirty(dirty, text));
-  const [collapsed, setCollapsed] = createSignal(false);
-  const [response, setResponse] = createSignal<QuestionResponse>();
-  createEffect(() => props.request.id, (id) => {
-    const update = () => setResponse(session.questionResponse?.(id));
-    update();
-    return session.observeQuestionResponse?.(update);
+  const collapsed = () => form.state.collapsed;
+  const [responseRevision, setResponseRevision] = createSignal(0);
+  onSettled(() => {
+    const invalidate = () => setResponseRevision((value) => value + 1);
+    const release = session.observeQuestionResponse?.(invalidate);
+    invalidate();
+    return release;
   });
+  const response = () => {
+    responseRevision();
+    return session.questionResponse?.(props.request.id);
+  };
   const pending = () => response()?.state === "sending";
   const feedback = () => {
     const state = response();
@@ -130,7 +134,7 @@ function Request(
   const rowRefs: HTMLElement[][] = form.questions.map(() => []);
   const ownFields: HTMLTextAreaElement[] = [];
   const step = () => form.state.step;
-  const onReview = () => step() === form.review;
+  const onReview = () => form.hasReview && step() === form.review;
   const answers = () =>
     form.questions.map((question, index) => ({
       question: question.header || question.text,
@@ -178,7 +182,16 @@ function Request(
     },
   });
   const primary = createPrimaryAction<"answer" | "submit">({
-    label: () => "Answer",
+    label: () => {
+      switch (form.primary()) {
+        case "next":
+          return "Next";
+        case "review":
+          return "Review";
+        case "send":
+          return form.hasReview ? "Send answers" : "Send answer";
+      }
+    },
     unavailable: () =>
       !alive
         ? "Question is no longer active"
@@ -188,7 +201,9 @@ function Request(
     pending,
     pendingReason: "Sending answer",
     run: (intent) =>
-      intent === "submit" || onReview() ? reply(form.answers()) : form.next(),
+      intent === "submit" || form.primary() === "send"
+        ? reply(form.answers())
+        : form.next(),
   });
   const primaryState = bindPrimaryAction(primary);
   const answer = ownedCommand(ports, {
@@ -200,7 +215,7 @@ function Request(
   });
   const goTo = (target: number) => {
     form.goTo(target);
-    setCollapsed(false);
+    form.setCollapsed(false);
   };
   // One projection for every step/collapse transition, after DOM visibility has
   // settled. Arrival itself does not move focus into an answer action.
@@ -344,7 +359,7 @@ function Request(
             where={props.where}
             childTitle={props.childTitle}
             collapsed={collapsed()}
-            onCollapse={setCollapsed}
+            onCollapse={form.setCollapsed}
           />
         }
         actions={() => (
@@ -372,11 +387,11 @@ function Request(
             <button
               type="button"
               class="otk-pill otk-question-submit"
-              hidden={pending()}
+              hidden={pending() || !form.hasReview || onReview()}
               onClick={() => void submit()}
               {...tooltip("Question answers - send the answers given so far.")}
             >
-              Submit
+              Send answers so far
             </button>
             <RequestDismiss onDismiss={props.onDismiss} />
           </div>
@@ -396,25 +411,27 @@ function Request(
               </p>
             }
           >
-            <Tabs
-              label="Questions"
-              tooltip={(tab) =>
-                tab.label === "Confirm"
-                  ? "Answer review - show your answers before sending them."
-                  : `Question ${tab.label} - show this question and its answer choices.`}
-              tabs={[
-                ...form.questions.map((q, index) => ({
-                  label: q.header || `Question ${index + 1}`,
-                  panel: () => questionPanel(index),
-                })),
-                {
-                  label: "Confirm",
-                  panel: () => <QuestionAnswers items={answers()} />,
-                },
-              ]}
-              selected={step()}
-              onSelect={goTo}
-            />
+            <Show when={form.hasReview} fallback={questionPanel(0)}>
+              <Tabs
+                label="Questions"
+                tooltip={(tab) =>
+                  tab.label === "Confirm"
+                    ? "Answer review - show your answers before sending them."
+                    : `Question ${tab.label} - show this question and its answer choices.`}
+                tabs={[
+                  ...form.questions.map((q, index) => ({
+                    label: q.header || `Question ${index + 1}`,
+                    panel: () => questionPanel(index),
+                  })),
+                  {
+                    label: "Confirm",
+                    panel: () => <QuestionAnswers items={answers()} />,
+                  },
+                ]}
+                selected={step()}
+                onSelect={goTo}
+              />
+            </Show>
           </Show>
         </Show>
       </Takeover>

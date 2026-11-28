@@ -93,11 +93,9 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
   await expect(page.locator(".otk-prompt")).toBeHidden();
   await page.locator(".otk-question-options button").click();
   await expect(page.locator(".otk-question-actions .otk-primary")).toHaveText(
-    "Answer",
+    "Send answer",
   );
-  await page.locator(".otk-question-actions .otk-primary").click();
-  await expect(page.locator(".otk-question-dock [role=tab]").last())
-    .toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".otk-question-dock [role=tab]")).toHaveCount(0);
   await page.locator(".otk-question-actions .otk-primary").click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);
   await sessionStatus(page, a.id, "idle");

@@ -20,6 +20,7 @@ export interface FormState {
   drafts: Record<string, FormDraft>;
   review: boolean;
   step: number;
+  collapsed?: boolean;
 }
 export interface FormProjection {
   answer: FormAnswer;
@@ -32,6 +33,7 @@ export interface FormController {
   state: FormState;
   edit(key: string, change: (draft: FormDraft) => void): void;
   goTo(step: number, limit: number): void;
+  setCollapsed(value: boolean): void;
   derive(): FormProjection;
   pick(key: string, value: string): void;
   customText(key: string, text: string): void;
@@ -222,6 +224,11 @@ export function createForm(
     goTo: (step: number, limit: number) => {
       store.update((s) => {
         s.step = Math.max(0, Math.min(limit, step));
+      });
+    },
+    setCollapsed: (value) => {
+      store.update((state) => {
+        state.collapsed = value;
       });
     },
     derive: () => deriveForm(request.fields, store.state.drafts),

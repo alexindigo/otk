@@ -72,7 +72,8 @@ for (const kind of ["question", "permission", "form"] as const) {
   }, async ({ isolatedState: state, page }) => {
     await page.goto(`${state.url}/?scene=request-lifetime&kind=${kind}`);
     if (kind === "question") {
-      await page.getByRole("button", { name: "Submit", exact: true }).click();
+      await page.getByRole("button", { name: "Send answer", exact: true })
+        .click();
     } else {
       await page.locator("[data-primary-action]").click();
       if (kind === "form") await page.locator("[data-primary-action]").click();

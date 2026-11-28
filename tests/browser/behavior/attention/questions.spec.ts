@@ -55,8 +55,8 @@ test("attention.question-answer-survives-session-switch", {
   await prompt(page, "Ask for a choice");
   const dock = page.getByRole("region", { name: "Pending question" });
   await dock.getByRole("button", { name: /Typed/ }).click();
-  await dock.getByRole("tab", { name: "Confirm" }).click();
-  await dock.getByRole("button", { name: "Answer", exact: true }).click();
+  await expect(dock.getByRole("tab")).toHaveCount(0);
+  await dock.getByRole("button", { name: "Send answer", exact: true }).click();
   try {
     await expect.poll(() => !!forward).toBe(true);
     await expect(page.getByText(/^Sending answer(?:\.\.\.)?$/)).toHaveCount(1);
@@ -67,7 +67,7 @@ test("attention.question-answer-survives-session-switch", {
     await page.locator(`[data-session="${asking.id}"]`).click();
     await expect(dock).toBeVisible();
     await expect(dock.getByText("Typed", { exact: true })).toBeVisible();
-    await expect(dock.getByRole("button", { name: "Answer", exact: true }))
+    await expect(dock.getByRole("button", { name: "Send answer", exact: true }))
       .toBeDisabled();
     await expect(page.getByText(/^Sending answer(?:\.\.\.)?$/)).toHaveCount(1);
     if (info.project.name === "oc-2.2.6") {
@@ -132,7 +132,9 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
     "aria-pressed",
     "true",
   );
+  await expect(page.locator(primary)).toHaveText("Next");
   await page.locator(primary).click();
+  await expect(page.locator(primary)).toHaveText("Review");
   await expect(active.locator("p").first()).toHaveText(
     "Choose details (select all that apply)",
   );
@@ -172,6 +174,7 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   await tabs.first().click();
   for (const key of ["l", "h", "l", "l"]) await page.keyboard.press(key);
   await expect(tabs.last()).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(primary)).toHaveText("Send answers");
   await page.locator(primary).click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);
   await openLatestWork(page);
@@ -197,8 +200,8 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   ).toEqual([["Typed"], ["Tools", "Custom detail"]]);
   await tool(state, "question", { questions: [questions[0]] });
   await prompt(page, "Ask again, to reject");
-  await expect(tabs).toHaveCount(2);
-  await tabs.first().click();
+  await expect(page.locator(".otk-question-dock")).toBeVisible();
+  await expect(tabs).toHaveCount(0);
   await page.getByRole("button", { name: "Skip question", exact: true })
     .click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);
