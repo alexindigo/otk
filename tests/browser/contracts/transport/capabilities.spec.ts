@@ -34,7 +34,13 @@ test.describe("core capabilities", () => {
     await input.press("!");
     await expectPrompt(input, "!");
     await expect(page.locator(".otk-prompt label")).toHaveText("Prompt");
+    const destinations = frames.sent.filter(({ frame }) =>
+      frame.method === "tasks.destination"
+    );
+    expect(destinations).toHaveLength(1);
+    expect(destinations[0].frame.params).toEqual({ sessionID: "tstv1-core" });
     const allowed = [
+      "tasks.destination",
       "session.get",
       "session.messages",
       "prefs.get",
