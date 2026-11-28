@@ -22,15 +22,28 @@ export function serverNote(
   const owner = local ? "OTK" : label;
   const problem = serverProblem(continuity, owner);
   if (problem) {
+    const check = problem.outage?.check;
+    const action = check?.kind === "waiting"
+      ? {
+        label: "Check now",
+        description: "Check the connection now. Your drafts stay.",
+      }
+      : check?.kind === "checking"
+      ? { label: "Checking...", description: "Checking the connection." }
+      : {
+        label: SERVER_RELOAD_LABEL,
+        description: check && "Reload this page. Your drafts stay.",
+      };
     return {
       id: `server/${id}`,
       kind: "server",
       operation: { sidecarId: id, label: owner },
       lifetime: "sticky",
       title: problem.title,
-      body: problem.refusal ?? problem.body,
+      body: problem.refusal ??
+        (check ? "Your drafts stay in this page." : problem.body),
       ...(problem.outage && {
-        // Copy the plain facts out of the reactive sidecar replica.
+        // Sidecar state may be a reactive proxy; publish a plain data snapshot.
         detail: { ...problem.outage.check },
         dismissAction: {
           label: "Dismiss notification",
@@ -40,15 +53,10 @@ export function serverNote(
       }),
       dismissalKey: problem.key,
       actions: [{
-        label: SERVER_RELOAD_LABEL,
+        ...action,
         command: SERVER_RELOAD,
         args: { sidecarId: id },
         default: true,
-        ...(problem.outage && {
-          description: problem.outage.check.kind === "back"
-            ? "Reload this page and keep your drafts."
-            : "Check the connection now without reloading.",
-        }),
       }],
     };
   }
