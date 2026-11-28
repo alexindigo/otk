@@ -2378,7 +2378,7 @@ Deno.test("UI convention: unknown outcomes have neutral tone derived by FailureP
   }
 });
 
-export function attachmentFixtureErrors(path: string, text: string): string[] {
+function attachmentFailureErrors(path: string, text: string): string[] {
   const source = new Source(text, path);
   const errors = source.all.filter((node): node is t.ObjectProperty => {
     if (
@@ -2400,64 +2400,45 @@ export function attachmentFixtureErrors(path: string, text: string): string[] {
       imported?.module !== "@otk/client" ||
       imported.name !== "attachmentFailure"
     ) return false;
-    if (path.includes("features/prompt/")) {
-      const object = source.parent.get(node),
-        patch = object && source.parent.get(object);
-      return patch?.type === "CallExpression" &&
-        source.name(patch.callee) === "patch" &&
-        source.name(call.arguments[0]) === "error" &&
-        source.name(call.arguments[1]) === "file.name";
-    }
-    const parent = source.parent.get(node);
-    const label = parent?.type === "ObjectExpression"
-      ? parent.properties.find((p) =>
-        p.type === "ObjectProperty" && property(p.key) === "label"
-      )
-      : undefined;
-    let consumer: t.Node | undefined = node;
-    while (consumer && consumer.type !== "JSXAttribute") {
-      consumer = source.parent.get(consumer);
-    }
-    const opening = consumer && source.parent.get(consumer);
-    return consumer?.type === "JSXAttribute" &&
-      property(consumer.name) === "chips" &&
-      opening?.type === "JSXOpeningElement" &&
-      source.imported(opening.name)?.module.endsWith("/prompt/Chips.tsx") ===
-        true &&
-      label?.type === "ObjectProperty" &&
-      source.string(label.value) !== undefined &&
-      source.string(label.value) === source.string(call.arguments[1]);
+    const object = source.parent.get(node),
+      patch = object && source.parent.get(object);
+    return patch?.type === "CallExpression" &&
+      source.name(patch.callee) === "patch" &&
+      source.name(call.arguments[0]) === "error" &&
+      source.name(call.arguments[1]) === "file.name" &&
+      source.all.some((candidate) =>
+        candidate.type === "CallExpression" && source.live(candidate) &&
+        source.name(candidate.callee) === "ctx.fail" &&
+        source.value(candidate.arguments[0]) === call
+      );
   });
   return valid.length === 1 && errors.length === 1 ? [] : [
-    `${path}: actual chip error must consume attachmentFailure(cause, original filename)`,
+    `${path}: chip patch and operation reporter must share attachmentFailure(cause, original filename)`,
   ];
 }
 
-Deno.test("UI convention: attachment fixtures and the app use the same file-target failure builder", async () => {
+Deno.test("UI convention: the attachment owner patches and reports the same file-target failure", async () => {
+  const path = "packages/ui/features/prompt/attachments.tsx";
+  const text = await Deno.readTextFile(
+    new URL(`../../${path}`, import.meta.url),
+  );
+  assertEquals(attachmentFailureErrors(path, text), []);
   for (
-    const path of [
-      "packages/ui/features/prompt/attachments.tsx",
-      "packages/ui/tests/style-consumer/error-surfaces.tsx",
+    const changed of [
+      text.replace("error: failure", "error: error"),
+      text.replace(
+        "attachmentFailure, RequestFailure",
+        "unrelated as attachmentFailure, RequestFailure",
+      ),
+      text.replace("error, file.name", 'error, "wrong.txt"'),
+      text.replace("ctx.fail(failure)", "ctx.fail(error)"),
     ]
   ) {
-    const text = await Deno.readTextFile(
-      new URL(`../../${path}`, import.meta.url),
+    assert(
+      changed !== text,
+      "attachment failure mutation must exercise the witness",
     );
-    assertEquals(attachmentFixtureErrors(path, text), []);
-    for (
-      const changed of [
-        text.replace("error: attachmentFailure(", "error: unrelated("),
-        text.replace("import { attachmentFailure }", "import { unrelated }"),
-        text.replace("error, file.name", 'error, "wrong.txt"').replace(
-          '"unreadable-attachment.txt",\n                )',
-          '"wrong.txt",\n                )',
-        ),
-      ]
-    ) {
-      if (changed !== text) {
-        assert(attachmentFixtureErrors(path, changed).length > 0);
-      }
-    }
+    assert(attachmentFailureErrors(path, changed).length > 0);
   }
 });
 

@@ -2,12 +2,14 @@
 import { onCleanup, onSettled, Show } from "solid-js";
 import {
   attachmentFailure,
+  createDisclosures,
+  emptyDraft,
   errorFeedback,
+  insertChip,
   operationFailure,
   presentFailure,
   type SidecarState,
 } from "@otk/client";
-import { createDisclosures } from "@otk/client";
 import { solidState } from "../../state/binding.ts";
 import { DEFAULT_PREFS, type PublicFailure } from "@otk/protocol";
 import ProjectInbox from "../../components/ProjectInbox.tsx";
@@ -21,6 +23,8 @@ import Settings from "../../components/Settings.tsx";
 import ProjectChip from "../../components/ProjectChip.tsx";
 import ToolFrame from "../../components/tools/ToolFrame.tsx";
 import { ToolIcon } from "../../components/ChromeIcons.tsx";
+import PromptPill from "../../components/prompt/PromptPill.tsx";
+import PromptText from "../../components/prompt/PromptText.tsx";
 import Chips from "../../components/prompt/Chips.tsx";
 import Message from "../../components/Message.tsx";
 import { useUiRegistries } from "../../registries/context.tsx";
@@ -77,6 +81,32 @@ const save = errorFeedback(
     target: { label: "/home/tester/projects/error-presentation-review" },
   },
 )!;
+const unreadable = "unreadable-attachment.txt";
+const attachment = attachmentFailure(
+  "The attachment could not be read",
+  unreadable,
+);
+const attached = ["readable-notes.txt", unreadable].reduce(
+  (current, name) =>
+    insertChip(current, current.input.length, current.input.length, name, {
+      kind: "file",
+      source: "path",
+      path: `/workspace/${name}`,
+    }),
+  { ...emptyDraft(), input: "Keep this draft while the failure is shown. " },
+);
+const oversize = "oversize-attachment.txt";
+const withUpload = insertChip(attached, attached.input.length, attached.input.length, oversize, {
+  kind: "file", source: "upload", name: oversize, mime: "text/plain", dataBase64: "",
+});
+const draft = {
+  ...withUpload,
+  chips: withUpload.chips.map((chip) =>
+    chip.label === unreadable ? { ...chip, error: attachment }
+      : chip.label === oversize ? { ...chip, validation: "upload-size" as const }
+      : chip
+  ),
+};
 
 /** Production components with controlled failure facts; no duplicate error markup. */
 export default function ErrorSurfaces() {
@@ -151,10 +181,6 @@ export default function ErrorSurfaces() {
       </section>
     );
   }
-  const attachment = attachmentFailure(
-    "The attachment could not be read",
-    "unreadable-attachment.txt",
-  );
   const commands = noticeSessionCommands(target);
   const notifications = applicationNotifications({
     commands,
@@ -192,10 +218,14 @@ export default function ErrorSurfaces() {
       body: "The selected project name was saved",
       actions: [],
     });
-    notifications.report(operationFailure(send));
-    notifications.report(operationFailure(attachment, {
-      occurrence: "attachment-review",
-    }));
+    notifications.report(
+      operationFailure(send, { occurrence: "error-review" }),
+    );
+    if (attachment) {
+      notifications.report(
+        operationFailure(attachment, { occurrence: "attachment-review" }),
+      );
+    }
   });
   return (
     <Show
@@ -319,42 +349,26 @@ export default function ErrorSurfaces() {
                 }}
               />
             </ComposerNotice>
-            <Chips
-              chips={[{
-                id: "readable-attachment",
-                label: "readable-notes.txt",
-                part: {
-                  kind: "file",
-                  source: "path",
-                  path: "/workspace/readable-notes.txt",
-                },
-              }, {
-                id: "attachment",
-                label: "unreadable-attachment.txt",
-                part: {
-                  kind: "file",
-                  source: "path",
-                  path: "/workspace/unreadable-attachment.txt",
-                },
-                error: attachment,
-              }, {
-                id: "oversize-attachment",
-                label: "oversize-attachment.txt",
-                part: {
-                  kind: "file",
-                  source: "upload",
-                  name: "oversize-attachment.txt",
-                  mime: "text/plain",
-                  dataBase64: "",
-                },
-                validation: "upload-size",
-              }]}
-              onOpen={() => {}}
-              onRemove={() => {}}
+            <Chips chips={draft.chips} onOpen={() => {}} onRemove={() => {}} />
+            <span id="review-prompt-label">Prompt</span>
+            <PromptText
+              value={draft}
+              labelID="review-prompt-label"
+              placeholder="Write a prompt"
+              control={() => {}}
+              edit={(_edit, before) => before}
+              caret={() => {}}
+              pill={(chip) => (
+                <PromptPill
+                  chip={chip()}
+                  onOpen={() => {}}
+                  onRemove={() => {}}
+                />
+              )}
+              onPaste={() => {}}
+              onKeyDown={() => {}}
+              onBlur={() => {}}
             />
-            <label>
-              Prompt<textarea value="Keep this draft while the failure is shown." />
-            </label>
             <button type="button">Send</button>
           </section>
         </div>

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { For, onSettled } from "solid-js";
+import { For, onCleanup, onSettled } from "solid-js";
 import { createDisclosures } from "@otk/client";
 import { solidState } from "../../state/binding.ts";
 import {
   createEntityStateStore,
   createLiveWork,
   elapsed,
+  operationFailure,
   presentedEntity,
+  presentFailure,
   taskHelpers,
 } from "@otk/client";
 import TimeText from "../../components/TimeText.tsx";
@@ -20,6 +22,8 @@ import {
 import { useUiRegistries } from "../../registries/context.tsx";
 import { useCommandPorts } from "../../keyboard/context.tsx";
 import Message from "../../components/Message.tsx";
+import Toasts from "../../components/Toasts.tsx";
+import { applicationNotifications } from "../../shell/notifications.ts";
 import ToolLine from "../../components/ToolLine.tsx";
 import Todo from "../../components/Todo.tsx";
 import Clock from "../../components/Clock.tsx";
@@ -226,6 +230,26 @@ export default function UiConventions() {
     );
   }
   if (surface === "send") {
+    const { commands } = useCommandPorts();
+    const notifications = applicationNotifications({
+      commands,
+      prefs: () => ({
+        ...DEFAULT_PREFS,
+        "notify.os": false,
+        "notify.sound": false,
+      }),
+      selection: () => undefined,
+      viewing: () => false,
+      entry: () => undefined,
+      observeEntries: () => () => {},
+      connection: () => {
+        throw new Error("No connection acquired");
+      },
+      entities: () => {
+        throw new Error("No native attention acquired");
+      },
+    });
+    onCleanup(() => notifications.stop());
     const message: UserMessage = {
       id: "pending",
       sessionID: "opcv2-ses_review",
@@ -252,6 +276,25 @@ export default function UiConventions() {
           keyed={(outcome) => outcome}
         >
           {(outcome) => {
+            const feedback = presentFailure({
+              code: "send.review",
+              retry: "none",
+              diagnosticID: `send-${outcome()}`,
+              facts: {
+                outcome: outcome(),
+                actionLabel: "Sending prompt",
+                target: {
+                  sessionID: message.sessionID,
+                  label: "Prompt delivery",
+                },
+                reason: outcome() === "unknown"
+                  ? "The server has not confirmed the outcome"
+                  : "The provider refused the request",
+              },
+            });
+            onSettled(() => {
+              notifications.report(operationFailure(feedback));
+            });
             return (
               <>
                 <h3>
@@ -271,6 +314,7 @@ export default function UiConventions() {
             );
           }}
         </For>
+        <Toasts model={notifications.toast} onMore={() => {}} />
       </section>
     );
   }

@@ -151,7 +151,7 @@ export default function PromptText(props: Props): View {
       caret.collapse(true);
       const viewport = acquireViewport(el);
       try {
-        viewport.owner.revealCaret(caret.getBoundingClientRect());
+        viewport.owner.revealCaret(caret);
       } finally {
         viewport.release();
       }

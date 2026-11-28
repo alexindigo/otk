@@ -220,12 +220,20 @@ function ActionToasts(): Element {
     });
   }
   const notices = consumerNotices(commands);
-  for (const id of ["current", "refused", "other"]) {
+  for (
+    const [id, label] of [
+      ["current", "Current"],
+      ["refused", "Refused"],
+      ["other", "Other"],
+    ]
+  ) {
     notices.hub.publish({
       id,
       kind: "error",
       title: `Target ${id}`,
       dismissOnView: false,
+      // A project-only location keeps the explicit Open session action label.
+      location: { project: { name: `Fixture · ${label}` } },
       actions: [{
         label: "Open session",
         command: "session.open",

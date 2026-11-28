@@ -43,11 +43,18 @@ test(
     );
     await expect(trigger).toBeVisible();
     await expect(page.locator(".otk-session-notice")).toHaveCount(0);
+    const transcript = page.locator(".otk-messages");
+    const expectTranscript = async () => {
+      await expect(transcript).toContainText(
+        "The transcript is still available.",
+      );
+      await expect(transcript).not.toContainText(reason);
+      await expect(page.locator(".otk-session-notice")).toHaveCount(0);
+    };
+    await expectTranscript();
     await expect(notice.getByRole("button", { name: /Retry/ })).toHaveCount(0);
     await expect(
-      page.getByRole("alert").filter({
-        hasText: "Queued messages aren't available on this server.",
-      }),
+      page.getByRole("alert").filter({ hasText: reason }),
     ).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Retry messages", exact: true }),
@@ -58,12 +65,8 @@ test(
         "data-otk-theme",
         theme,
       );
-      await expect(notice).toHaveCSS(
-        "color",
-        await page.locator(".otk-messages").evaluate((element) =>
-          getComputedStyle(element).color
-        ),
-      );
+      await expect(notice.locator(".otk-surface[data-signal=info]"))
+        .toBeVisible();
       await info.attach(`unsupported-inbox-${theme}`, {
         body: await page.screenshot({ fullPage: true }),
         contentType: "image/png",
@@ -75,13 +78,13 @@ test(
     await expect(notice).toHaveCount(0);
     await page.reload();
     await expectInboxNotice();
-    await expect(page.locator(".otk-messages")).toContainText(
-      "The transcript is still available.",
-    );
+    await expectTranscript();
     await openSession(state, page, values.permission);
     await expectInboxNotice();
+    await expectTranscript();
     await openSession(state, page, values.form);
     await expectInboxNotice();
+    await expectTranscript();
     expect(
       (await state.observe<{ inboxReads: number }>()).inboxReads -
         values.inboxReads,
