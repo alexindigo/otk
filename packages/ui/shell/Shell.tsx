@@ -92,6 +92,10 @@ import Login from "../components/Login.tsx";
 import NotificationSettings from "../components/NotificationSettings.tsx";
 import { paintVisualPreferences } from "../features/visual.ts";
 import { ProjectSettings } from "../features/projects.tsx";
+import {
+  ContainerTemplates,
+  OtherContainerSettings,
+} from "../features/program-container-settings.tsx";
 import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
 import Settings from "../components/Settings.tsx";
 import Setup from "../components/Setup.tsx";
@@ -1349,6 +1353,26 @@ export default function Shell(
                               commands.run("prefs.set", { key, value })}
                           />
                           <ProjectSettings programs={resources.programs} />
+                          <Show
+                            when={resources.programs(LOCAL_SIDECAR)
+                              .containerSettings}
+                          >
+                            {(settings) => (
+                              <>
+                                <OtherContainerSettings
+                                  settings={settings()}
+                                  ready={resources.connected(LOCAL_SIDECAR)}
+                                  onChange={(setting) => {
+                                    void resources.setProgramContainer(setting)
+                                      .catch(fail);
+                                  }}
+                                />
+                                <ContainerTemplates
+                                  templates={settings().templates}
+                                />
+                              </>
+                            )}
+                          </Show>
                         </>
                       }
                       notifications={

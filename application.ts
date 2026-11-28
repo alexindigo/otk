@@ -76,6 +76,7 @@ import {
 } from "./core/features/catalogs.ts";
 import type { SectionObserver } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
+import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
 import { TerminalMux } from "./core/terminals/mux.ts";
 import { InlineImages } from "./core/files/inline-images.ts";
@@ -110,6 +111,7 @@ export async function startApplication(
     signal?: AbortSignal;
     sources?: readonly FrameSource[];
     environment?: Readonly<Record<string, string>>;
+    programContainers?: ProgramContainerRuntime;
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -168,6 +170,8 @@ export async function startApplication(
       cfg.digest.maxpending,
       backend.core.hydrate,
       options.discoveryProject,
+      undefined,
+      options.programContainers,
     );
     sources.push(inbox);
     inbox.register(rpc);
