@@ -221,18 +221,22 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         await expect(page.locator(".otk-prompt-chip .otk-failure-content"))
           .toHaveCount(0);
         await expect(
-          page.locator(".otk-prompt-attachments .otk-failure-heading"),
+          page.locator(".otk-prompt-attachments .otk-field-feedback"),
         ).toHaveCount(1);
         await expect(
-          page.locator(".otk-prompt-attachments .otk-failure-target"),
+          page.locator(".otk-prompt-chip.has-error .otk-control-label"),
         )
-          .toHaveText("unreadable-attachment.txt");
+          .toHaveText("oversize-attachment.txt");
         await expect(page.locator(".otk-prompt-chip.has-error")).toHaveCount(1);
-        await expect(page.locator(".otk-prompt-chip:not(.has-error)"))
+        await expect(
+          page.locator(".otk-prompt-chip:not(.has-error)").filter({
+            hasText: "readable-notes.txt",
+          }),
+        )
           .toHaveText("readable-notes.txt");
         await expect(
-          page.locator(".otk-prompt-attachments .otk-failure-reason:visible"),
-        ).toHaveText("The attachment could not be read");
+          page.locator(".otk-prompt-attachments .otk-field-feedback:visible"),
+        ).toHaveText(/^Each upload must be \d+ MiB or smaller$/);
         await expect(
           page.locator(".otk-operation-feedback .otk-composer-notice-icon"),
         ).toHaveCount(1);
@@ -241,44 +245,52 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         ).toHaveCount(0);
         await expect(page.locator(".otk-toast .otk-failure-signal"))
           .toHaveCount(0);
-        await expect(page.locator(".otk-toast .otk-failure-target"))
-          .toHaveText("Error presentation review");
+        const sendNotice = page.locator(".otk-toast").filter({
+          has: page.getByRole("link", {
+            name: "Error presentation review",
+            exact: true,
+          }),
+        });
+        await expect(sendNotice.locator(".otk-toast-session")).toBeVisible();
         const plain = page.locator('.otk-toast[data-note="ordinary-review"]');
-        await expect(plain.locator(".otk-toast-lead, [data-signal]"))
-          .toHaveCount(0);
+        const fileFailure = page.locator(
+          '.otk-toast[data-note="operation/local/attachment-review"]',
+        );
+        await expect(fileFailure).toContainText("unreadable-attachment.txt");
+        await expect(fileFailure).toContainText(
+          "The attachment could not be read",
+        );
+        await expect(plain.locator(".otk-toast-lead svg")).toHaveCount(1);
+        await expect(plain.locator("[data-signal]")).toHaveCount(0);
         await expect(plain.locator(".otk-toast-title")).toHaveText(
           "Project saved",
         );
         const toastOffsets = await page.locator(
-          ".otk-toast-title, .otk-toast .otk-failure-heading",
+          ".otk-toast-title",
         ).evaluateAll((elements) =>
           elements.map((element) => {
-            const row = element.closest(".otk-toast-row")!;
-            const style = getComputedStyle(row);
-            const track = element.matches(".otk-failure-heading")
-              ? parseFloat(style.gridTemplateColumns) +
-                parseFloat(style.columnGap)
-              : 0;
+            const row = element.closest(".otk-toast-line")!;
             return element.getBoundingClientRect().left -
-              row.getBoundingClientRect().left - track;
+              row.getBoundingClientRect().left;
           })
         );
-        expect(toastOffsets).toHaveLength(2);
+        expect(toastOffsets).toHaveLength(3);
         for (const offset of toastOffsets) {
           expect(Math.abs(offset)).toBeLessThanOrEqual(1);
         }
-        const failure = page.locator(".otk-inbox-footer").getByRole("button", {
+        await expect(page.locator(".otk-inbox-footer .otk-failure-content"))
+          .toHaveCount(0);
+        const toggle = sendNotice.getByRole("button", {
           name: "Details",
           exact: true,
         });
-        const toggle = failure;
-        await toggle.press("ArrowRight");
+        await expect(toggle).toBeVisible();
+        await toggle.press("Enter");
         await expect(toggle).toHaveAttribute("aria-expanded", "true");
-        await expect(
-          page.locator(".otk-inbox-footer .otk-failure-reason:visible"),
-        )
-          .toBeVisible();
-        await toggle.press("ArrowLeft");
+        await expect(sendNotice.locator(".otk-toast-details")).toContainText(
+          "the account has no remaining credit",
+        );
+        await page.keyboard.press("Escape");
         await expect(toggle).toHaveAttribute("aria-expanded", "false");
       }
       if (surface === "interval") {
@@ -375,23 +387,21 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
       }
       if (surface === "send") {
         const pending = page.locator('[data-message="unknown"]');
-        await expect(pending.locator(".otk-failure-signal")).toHaveCount(0);
-        await expect(pending.locator(".otk-failure-heading")).toHaveText(
-          "Checking whether sending prompt finished",
-        );
-        await expect(page.locator(".otk-send-failure .otk-failure-target"))
+        const rejected = page.locator('[data-message="rejected"]');
+        // D87: failure details are in the actual toast stack, exercised by the
+        // send-loss browser case. The row keeps only its delivery witness.
+        await expect(pending.locator(".otk-send-meta")).toHaveCount(0);
+        await expect(rejected.locator(".otk-send-meta")).toHaveText("Not sent");
+        await expect(page.locator(".otk-user-message .otk-failure-content"))
           .toHaveCount(0);
-        for (const message of await page.locator(".otk-user-message").all()) {
-          const edge = await message.evaluate((el) => ({
-            bubble:
-              el.querySelector(".otk-user-bubble")!.getBoundingClientRect()
-                .right,
-            feedback:
-              el.querySelector(".otk-send-failure")!.getBoundingClientRect()
-                .right,
-          }));
-          expect(Math.abs(edge.bubble - edge.feedback)).toBeLessThanOrEqual(1);
-        }
+        const axes = await rejected.evaluate((el) => {
+          const center = (selector: string) => {
+            const rect = el.querySelector(selector)!.getBoundingClientRect();
+            return rect.top + rect.height / 2;
+          };
+          return Math.abs(center("time") - center(".otk-send-meta"));
+        });
+        expect(axes).toBeLessThanOrEqual(1);
       }
       if (surface === "icons") {
         await expect(

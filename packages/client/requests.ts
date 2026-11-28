@@ -32,6 +32,8 @@ import {
 export type ClientIntent = Omit<IntentIdentity, "window">;
 
 export interface RequestOptions {
+  /** An exact request consumed by its session's send lifecycle. */
+  presentation?: "delivery" | "delivery-result";
   signal?: AbortSignal;
   intent?: ClientIntent;
   owner?: string;
@@ -39,6 +41,7 @@ export interface RequestOptions {
   facts?: import("@otk/protocol").FailureFacts;
 }
 export interface OperationState {
+  presentation?: RequestOptions["presentation"];
   ref: RequestRef;
   method: string;
   owner?: string;
@@ -68,7 +71,7 @@ export interface RememberedRequests {
   operations: (
     & Pick<
       OperationState,
-      "ref" | "method" | "owner" | "seq" | "phase"
+      "ref" | "method" | "owner" | "seq" | "phase" | "presentation"
     >
     & { principal?: string }
   )[];
@@ -169,6 +172,10 @@ export class RequestTracker {
             ref,
             method: item.method,
             owner: typeof item.owner === "string" ? item.owner : undefined,
+            presentation: item.presentation === "delivery" ||
+                item.presentation === "delivery-result"
+              ? item.presentation
+              : undefined,
             seq: item.seq,
             phase: "reconciling",
             connection: "reconnecting",
@@ -195,6 +202,7 @@ export class RequestTracker {
           ref: { ...state.ref },
           method: state.method,
           owner: state.owner,
+          presentation: state.presentation,
           seq: state.seq,
           phase: state.phase,
         })),
@@ -514,6 +522,7 @@ export class RequestTracker {
         ref,
         method,
         owner: options.owner,
+        presentation: options.presentation,
         facts: this.failureFacts(method, params, options),
         phase: "sending",
         connection: this.#connected ? "connected" : "reconnecting",

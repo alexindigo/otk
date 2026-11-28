@@ -78,7 +78,6 @@ import {
   type ViewportSnapshot,
 } from "./viewport.ts";
 import JumpToLatest from "./JumpToLatest.tsx";
-import MessageDelivery from "./MessageDelivery.tsx";
 import { highlightingScope } from "../highlight/client.ts";
 import {
   HighlightProvider,
@@ -162,6 +161,7 @@ export default function SessionView(props: {
   draftRecoveries?: readonly import("@otk/client").DraftRecovery[];
   onPrompt: PromptProps["onSubmit"];
   activity: PromptProps["activity"];
+  deliveryHint?: PromptProps["deliveryHint"];
   onStop: PromptProps["onStop"];
 }): Element {
   const writeDraft = props.onDraft;
@@ -216,9 +216,20 @@ export default function SessionView(props: {
   const projection = () => props.transcript?.state ?? fallback();
   const messageIDs = createMemo(() => new Set(projection().messageIDs));
   const hasRecord = (id: string) => messageIDs().has(id);
+  const diagnostics = createMemo(() => {
+    const state = props.diagnostics;
+    const delivery = sessionPorts?.delivery;
+    if (!state || !delivery) return state;
+    const observations = state.observations.filter(({ failure }) =>
+      !failure || !delivery.ownsFailure(failure.diagnosticID)
+    );
+    return observations.length === state.observations.length
+      ? state
+      : { ...state, observations };
+  });
   const feedback = createMemo(() => {
     const value = rollbackPresentation().feedback;
-    const state = props.diagnostics;
+    const state = diagnostics();
     const native = state?.observations.filter((observation) => {
       const source = observation.failure?.facts?.record?.messageID;
       if (observation.source === "http") return false;
@@ -889,8 +900,10 @@ export default function SessionView(props: {
                               />
                             </Show>
                             <SessionError
-                              state={props.diagnostics}
-                              error={props.sessionError}
+                              state={diagnostics()}
+                              error={diagnostics() === props.diagnostics
+                                ? props.sessionError
+                                : undefined}
                               target={failureTarget()}
                               operationKey={feedback()?.identity}
                               diagnosticID={feedback()?.diagnosticID}
@@ -1083,6 +1096,11 @@ export default function SessionView(props: {
                                                       message={message()}
                                                       work={work()}
                                                       send={reply().send}
+                                                      delivery={sessionPorts
+                                                        ?.delivery
+                                                        ?.presentation(
+                                                          message().id,
+                                                        )}
                                                       sourceTime={(id) =>
                                                         projection()
                                                           .messagesByID[id]
@@ -1218,10 +1236,6 @@ export default function SessionView(props: {
                                 );
                               }}
                             </Show>
-                            <MessageDelivery
-                              owner={sessionPorts?.delivery}
-                              class="otk-transcript-delivery"
-                            />
                           </div>
                         </ScrollRegion>
                         <JumpToLatest
@@ -1268,6 +1282,7 @@ export default function SessionView(props: {
                       suspended={active()}
                       context={props.latestPrompt}
                       activity={props.activity}
+                      deliveryHint={props.deliveryHint}
                       value={props.draft}
                       connected={props.connected}
                       onChange={writeDraft}

@@ -7,8 +7,13 @@ import { presentFailure } from "./failure-features.ts";
 export type SendOutcome =
   | { kind: "committed"; messageID: string }
   | { kind: "started"; messageID: string }
-  | { kind: "withdrawn"; messageID: string; native: "withdrawn" | "absent" }
   | { kind: "canceled" }
+  | {
+    kind: "withdrawn";
+    messageID: string;
+    native: "withdrawn" | "absent";
+    recall?: true;
+  }
   /** Native accepted a send whose pending transcript entry carries its
    * identity. That entry owns commitment in place or its bounded observation
    * failure with Retry (2.39). */
@@ -28,7 +33,9 @@ export type SendOutcome =
     stop?: true;
   };
 
-export function refusedSend(cause: unknown): SendOutcome {
+export function refusedSend(
+  cause: unknown,
+): Extract<SendOutcome, { kind: "refused" | "canceled" }> {
   if (isCancellation(cause)) return { kind: "canceled" };
   const failure = cause instanceof RequestFailure ? cause.failure : undefined;
   return {

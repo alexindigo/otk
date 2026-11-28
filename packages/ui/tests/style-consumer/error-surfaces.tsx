@@ -4,7 +4,7 @@ import {
   attachmentFailure,
   CommandHub,
   errorFeedback,
-  failureNote,
+  operationFailure,
   presentFailure,
   type SidecarState,
 } from "@otk/client";
@@ -149,6 +149,10 @@ export default function ErrorSurfaces() {
       </section>
     );
   }
+  const attachment = attachmentFailure(
+    "The attachment could not be read",
+    "unreadable-attachment.txt",
+  );
   const notifications = applicationNotifications({
     commands: new CommandHub(),
     prefs: () => ({
@@ -159,6 +163,13 @@ export default function ErrorSurfaces() {
     selection: () => undefined,
     viewing: () => false,
     entry: () => undefined,
+    locate: ({ session }) =>
+      session
+        ? {
+          project: { name: "Review project", directory: "/workspace" },
+          session: "Error presentation review",
+        }
+        : undefined,
     observeEntries: () => () => {},
     connection: () => {
       throw new Error("No connection acquired");
@@ -173,15 +184,15 @@ export default function ErrorSurfaces() {
     notifications.hub.publish({
       id: "ordinary-review",
       kind: "info",
+      lifetime: "sticky",
       title: "Project saved",
       body: "The selected project name was saved",
       actions: [],
     });
-    notifications.hub.publish({
-      ...failureNote(send)!,
-      id: "error-review",
-      actions: [],
-    });
+    notifications.report(operationFailure(send));
+    notifications.report(operationFailure(attachment, {
+      occurrence: "attachment-review",
+    }));
   });
   return (
     <Show
@@ -307,10 +318,18 @@ export default function ErrorSurfaces() {
                   source: "path",
                   path: "/workspace/unreadable-attachment.txt",
                 },
-                error: attachmentFailure(
-                  "The attachment could not be read",
-                  "unreadable-attachment.txt",
-                ),
+                error: attachment,
+              }, {
+                id: "oversize-attachment",
+                label: "oversize-attachment.txt",
+                part: {
+                  kind: "file",
+                  source: "upload",
+                  name: "oversize-attachment.txt",
+                  mime: "text/plain",
+                  dataBase64: "",
+                },
+                validation: "upload-size",
               }]}
               onOpen={() => {}}
               onRemove={() => {}}

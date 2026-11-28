@@ -36,6 +36,7 @@ import OperationFeedback from "./OperationFeedback.tsx";
 import { ModelLabel, PromptSetting, selectionLabel } from "./prompt/labels.tsx";
 import { contextTarget } from "./context-target.ts";
 import PrimaryAction from "./PrimaryAction.tsx";
+import ActionButton from "./ActionButton.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import OverflowRow from "./OverflowRow.tsx";
 import Popover, { type PopoverControl } from "./surface/Popover.tsx";
@@ -190,6 +191,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   const performSend = async (
     draft: PromptProps["value"],
     activation: string,
+    source: ComposerSource,
   ) => {
     const capture = props.captureSend?.(draft);
     const draftSend = capture && { ...capture, activation };
@@ -204,7 +206,13 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       }
     }
     if (!handled) {
-      await props.onSubmit(parts, draft.mode, selection, draftSend);
+      await props.onSubmit(
+        parts,
+        draft.mode,
+        selection,
+        draftSend,
+        source === "steer" ? "steer" : "queue",
+      );
     }
     for (const feature of features) {
       try {
@@ -241,6 +249,22 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     if (unavailable) primary.cancelEnter();
   });
   const primaryState = bindPrimaryAction(primary);
+  const steer = {
+    subscribe: primary.subscribe,
+    availability() {
+      const verdict = primary.verdict("steer");
+      return verdict.available && props.deliveryHint?.()?.steer
+        ? { available: true as const }
+        : {
+          available: false as const,
+          reason: verdict.reason ?? "No active turn to steer",
+        };
+    },
+    async run() {
+      await activate("steer");
+      return { kind: "shown" as const };
+    },
+  };
   const refusal = () => {
     const last = lastRefusal();
     if (!last) return;
@@ -574,6 +598,19 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             </OverflowRow>
           );
         })()}
+        <Show
+          when={editable() && props.value.mode === "normal" &&
+            primaryState().mode === "send" && primaryState().available &&
+            props.deliveryHint?.()?.steer}
+        >
+          <ActionButton
+            action={steer}
+            class="otk-button"
+            tooltip="Steers at the next model step"
+          >
+            Steer
+          </ActionButton>
+        </Show>
         <div class={["otk-prompt-send-slot", { "is-join": collapsed() }]}>
           <PrimaryAction
             state={collapsed() ? joinAction : primaryState()}
@@ -589,6 +626,10 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
                 `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
               ].filter(Boolean).join(" ")
               : hints.tooltip("prompt.submit")}
+            description={primaryState().mode === "send" &&
+                props.value.mode === "normal"
+              ? props.deliveryHint?.()?.text
+              : undefined}
             onInvoke={() => {
               if (collapsed()) setJoined(true);
               else void activate("button");

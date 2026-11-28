@@ -5,6 +5,7 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import type { AssistantMessage, Message } from "@otk/protocol";
+import { pendingMessage } from "../pending-send.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 import { createTranscript } from "../transcript.ts";
 import { SidecarConnection } from "../connection.ts";
@@ -27,6 +28,40 @@ const step = (id: string, turn = "prompt", created = 1): AssistantMessage => ({
   interrupted: false,
   time: { created, completed: created + 1 },
   parts: [{ id: `part-${id}`, kind: "text", synthetic: false, blocks: [] }],
+});
+
+Deno.test("cold local input keeps FIFO order after native history arrives", () => {
+  for (const replace of [false, true]) {
+    const p = createTranscriptProjection();
+    const bubble = (id: string, created: number) => ({
+      ...pendingMessage(id, "tstv1-s", [{ kind: "text", text: id }]),
+      time: { created },
+    });
+    const first = bubble("first", 10), second = bubble("second", 11);
+    for (const message of [first, second]) {
+      p.send({
+        intent: { clientID: "restored", key: message.id },
+        message,
+        phase: "pending",
+      });
+    }
+    const page = [
+      { ...bubble("original", 1), sourceOrder: 1 },
+      { ...step("reply", "original", 3), sourceOrder: 2 },
+    ];
+    if (replace) p.reset(page);
+    else p.reconcile(page);
+    assertEquals(p.state.messageIDs, ["original", "reply", "first", "second"]);
+    assertEquals(p.state.replyIDs, [
+      "original",
+      "reply:original",
+      "first",
+      "second",
+    ]);
+    p.reconcile([{ ...first, sourceOrder: 3 }]);
+    assertEquals(p.state.messagesByID.first.sourceOrder, 3);
+    assertEquals(p.state.messageIDs, ["original", "reply", "first", "second"]);
+  }
 });
 
 Deno.test("reconcile keeps absent and equal rows while updating only changed bodies", () => {

@@ -160,7 +160,7 @@ for (
       assertEquals(draft, committed ? "" : "Retained input");
       if (committed) assertEquals(outcome.messageID, "native-message");
       else assertEquals(outcome.reason, `${fault} refused`);
-      if (fault === "native") assertEquals(typeof outcome.retry, "function");
+      if (fault === "native") assertEquals(outcome.retry, undefined);
     } finally {
       delivery.stop();
     }

@@ -178,6 +178,8 @@ export interface TranscriptProjection {
   /** Retire a local entry refused before native dispatch; committed source wins. */
   cancelSend(messageID: string, withdrawn?: boolean): void;
   started(messageID: string): boolean;
+  startedExact(messageID: string): boolean;
+  finished(messageID: string): boolean;
   entry(messageID: string): TranscriptReply | undefined;
   committed(messageID: string): boolean;
   materialized(messageID: string): boolean;
@@ -559,8 +561,10 @@ export function createTranscriptProjection(): TranscriptProjection {
     let queued = state.queuedIDs;
     for (const id of touched) {
       const created = userClocks.get(id);
-      const inQueue = busy && created !== undefined && created > cutoff &&
-        !answers.has(id);
+      const message = read(id);
+      const inQueue = message?.role === "user" && (!!message.inbox ||
+        !sends.has(id) && busy && created !== undefined && created > cutoff &&
+          !answers.has(id));
       if (queued.has(id) !== inQueue) {
         if (queued === state.queuedIDs) queued = new Set(queued);
         if (inQueue) queued.add(id);
@@ -786,6 +790,13 @@ export function createTranscriptProjection(): TranscriptProjection {
       const position = userOrder.indexOf(messageID);
       return position >= 0 &&
         userOrder.slice(position + 1).some((id) => answers.has(id));
+    },
+    startedExact(messageID: string) {
+      return answers.has(messageID);
+    },
+    finished(messageID: string) {
+      const reply = state.repliesByID[`reply:${messageID}`]?.message;
+      return reply?.role === "assistant" && isAssistantTerminal(reply);
     },
     releaseCommittedSends() {
       for (const [id, send] of sends) {

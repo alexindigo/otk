@@ -92,7 +92,8 @@ for (const mode of ["prompt", "command"] as const) {
           await openSession(state, page, other.id);
           await expect(prompt(page)).toHaveValue("");
           await openSession(state, page, session.id);
-          expect(await readDraft()).toEqual(original);
+          // The route and transcript can settle before the composer rebinds.
+          await expect.poll(readDraft).toEqual(original);
           if (fault === "missing") {
             await writeFile(path, "selected attachment bytes");
           } else await chmod(path, 0o600);
@@ -110,10 +111,11 @@ for (const mode of ["prompt", "command"] as const) {
                 hasText: "did not provide a way to confirm its message",
               }),
             ).toHaveCount(1);
-            await expect(page.locator(".otk-composer-notice")).not
-              .toContainText(
-                "did not provide a way to confirm its message",
-              );
+            await expect(
+              page.locator(".otk-composer-notice").filter({
+                hasText: "did not provide a way to confirm its message",
+              }),
+            ).toHaveCount(0);
             await expect(page.getByRole("button", { name: "Check send" }))
               .toBeVisible();
           } else {

@@ -23,6 +23,7 @@ import {
   RequestFailure,
   requestIdle,
   type Selection,
+  type SendNotice,
   serverNote,
   type ServerResources,
   type SidecarConnection,
@@ -170,6 +171,7 @@ export function applicationNotifications(input: {
       }
       : undefined;
     if (value.recover) recovery.set(note.id, value.recover);
+    if (value.discard) recovery.set(`${note.id}/discard`, value.discard);
     const next = {
       ...note,
       location,
@@ -183,6 +185,13 @@ export function applicationNotifications(input: {
             args: note.id,
           }]
           : []),
+        ...(value.discard
+          ? [{
+            label: value.discard.label,
+            command: "notification.recover-operation",
+            args: `${note.id}/discard`,
+          }]
+          : []),
       ],
     };
     const published = (previous && hub.replace(previous, next)) ??
@@ -190,6 +199,7 @@ export function applicationNotifications(input: {
     receiptsByOccurrence.set(note.id, published);
     return () => {
       recovery.delete(note.id);
+      recovery.delete(`${note.id}/discard`);
       if (receiptsByOccurrence.has(note.id)) hub.retract(note.id);
     };
   };
@@ -257,6 +267,15 @@ export function applicationNotifications(input: {
     os = registerOsChannel(hub, report),
     sound = registerSoundChannel(hub),
     badge = attentionBadge();
+  const sendActions = new Map<string, NonNullable<SendNotice["action"]>>();
+  const releaseSendCommand = input.commands.register({
+    id: "send.notice.action",
+    title: "Send recovery",
+    category: "Transcript",
+    arguments: { type: "string" },
+    enabled: (_ctx, id?: string) => !!id && sendActions.has(id),
+    run: (_ctx, id: string) => sendActions.get(id)?.run(),
+  });
   const candidates = new Map<string, Note>();
   const receipts = new Map<string, Note>();
   const publish = (incoming: Note, previous?: Note) => {
@@ -500,6 +519,32 @@ export function applicationNotifications(input: {
     info: (text: string) => report(operationNotice("info", text)),
     report,
     error: fail,
+    send(target: Selection, id: string, feedback?: SendNotice) {
+      const key = `send/${target.sidecarId}/${target.sessionID}/${id}`;
+      sendActions.delete(`${key}/primary`);
+      sendActions.delete(`${key}/secondary`);
+      if (!feedback) {
+        hub.retract(key);
+        return;
+      }
+      const actions = ([["primary", feedback.action], [
+        "secondary",
+        feedback.secondaryAction,
+      ]] as const).flatMap(([slot, action]) => {
+        if (!action) return [];
+        const args = `${key}/${slot}`;
+        sendActions.set(args, action);
+        return [{ label: action.label, command: "send.notice.action", args }];
+      });
+      hub.publish({
+        id: key,
+        kind: "info",
+        title: feedback.text,
+        dismissOnView: false,
+        lifetime: actions.length > 0 ? "sticky" : undefined,
+        actions,
+      });
+    },
     servers: servers.update,
     receive(sidecar: string, frame: ServerFrame) {
       if (!observed.has(sidecar)) {
@@ -515,6 +560,7 @@ export function applicationNotifications(input: {
           .observeOperations((state) => {
             if (
               state.phase === "failed" && state.error &&
+              !state.presentation &&
               connection.rpc.metadata.get(state.method)?.presentation !==
                 "feature-owned"
             ) {
@@ -581,6 +627,8 @@ export function applicationNotifications(input: {
       recovery.clear();
       stopBranches?.();
       for (const stop of stopCommands) stop();
+      releaseSendCommand();
+      sendActions.clear();
       triggers.stop();
       for (const stop of observed.values()) stop();
       observed.clear();

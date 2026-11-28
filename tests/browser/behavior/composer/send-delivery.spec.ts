@@ -79,7 +79,9 @@ test(
       return canvas.toDataURL("image/png").split(",")[1];
     });
     try {
-      // Native drains queued user inputs as one prompt batch, not one model call per input.
+      // Native inputs may share a model turn; OTK keeps its own image out of
+      // that batch and waits for the native queue and turn to finish.
+      await state.queue(["The other client's queued work finishes."]);
       await state.queue(["The queued image reply arrives live."]);
       await state.native(`/session/${session.id}/prompt_async`, "POST", {
         parts: [{ type: "text", text: "External client queues before OTK" }],
@@ -95,9 +97,19 @@ test(
       );
       await send(page).click();
       await expect(prompt(page)).toHaveValue("");
-      // Draft custody transfers at dispatch, before native queue admission.
-      // Establish the requested native order before sending from the other
-      // client; the empty editor is not a delivery acknowledgement.
+      const row = page.locator("[data-role=user]").filter({
+        hasText: "Busy image prompt must remain in the live stream.",
+      });
+      await expect(row.getByText("Queued", { exact: true })).toBeVisible();
+      expect(
+        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
+      )
+        .toHaveLength(0);
+      await state.native(`/session/${session.id}/prompt_async`, "POST", {
+        parts: [{ type: "text", text: "External client queues after OTK" }],
+      });
+      await expect.soft(row).toBeInViewport();
+      await state.release(first.gate);
       await expect.poll(() => {
         const sent = frames.sent.find(({ frame }) =>
           frame.method === "session.prompt"
@@ -108,15 +120,6 @@ test(
             (frame.outcome as { ok: boolean }).ok
           );
       }).toBe(true);
-      await state.native(`/session/${session.id}/prompt_async`, "POST", {
-        parts: [{ type: "text", text: "External client queues after OTK" }],
-      });
-      await expect.soft(
-        page.getByText("Busy image prompt must remain in the live stream.", {
-          exact: true,
-        }),
-      ).toBeInViewport();
-      await state.release(first.gate);
       await reply(
         state,
         page,
@@ -180,13 +183,28 @@ test(
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Pending prompt delivery",
     });
+    // V2 selection changes publish their own history before the prompt. Settle
+    // those rows before measuring the prompt's pending-to-native promotion.
+    const v2 = state.controller.info!.version.startsWith("2.");
+    if (v2) {
+      await state.queue(["Initial selection is ready."]);
+      await state.native(`/session/${session.id}/message`, "POST", {
+        agent: "build",
+        model: { providerID: "fake", modelID: "scripted" },
+        parts: [{ type: "text", text: "Set the initial agent and model." }],
+      });
+    }
     const frames = await wire(page);
     await openSession(state, page, session.id);
+    if (v2) {
+      await reply(state, page, session.id, "Initial selection is ready.");
+    }
     frames.hold((frame, request) =>
       frame.t === "content" && frame.sessionID === session.id ||
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
-      request?.method === "session.messages"
+      request?.method === "session.messages" ||
+      frame.t === "request.result" && request?.method === "session.prompt"
     );
     await state.queue(["The accepted response is retained."]);
     await prompt(page).fill(
@@ -212,6 +230,12 @@ test(
     await receipt.evaluate((element) => {
       (window as unknown as { pendingEntry: Element }).pendingEntry = element;
     });
+    // The first pending row closes the empty pane's spacer. Measure native
+    // commitment against the settled pending layout, not that transition.
+    const view = page.locator(".otk-session-view");
+    await expect.poll(() =>
+      view.evaluate((el) => getComputedStyle(el, "::after").flexGrow)
+    ).toBe("0");
     const before = await receipt.locator(".otk-user-bubble").boundingBox();
     const dock = await page.locator(".otk-prompt").boundingBox();
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
@@ -232,7 +256,7 @@ test(
     await expect(toast).toHaveCount(1, { timeout: 20_000 });
     const pane = page.getByRole("region", { name: "Transcript", exact: true });
     const action = toast.getByRole("button", {
-      name: "Retry",
+      name: "Check send",
       exact: true,
     });
     const bounds = await page.locator(".otk-app").boundingBox(),
@@ -273,7 +297,7 @@ test(
     expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
       .toHaveLength(1);
     await action.click();
-    await expect(receipt).toHaveAttribute("data-send-state", "pending");
+    await expect(receipt).toHaveAttribute("data-send-state", "failed");
     frames.release();
     await reply(state, page, session.id, "The accepted response is retained.");
     await expect(page.locator(`[data-message="${messageID}"]`)).toHaveCount(1);
