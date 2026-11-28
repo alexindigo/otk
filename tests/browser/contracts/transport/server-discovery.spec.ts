@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
@@ -141,8 +142,23 @@ test("transport.server-discovery-outcomes-and-cancel", {
         }, endpoints.native)
         : reason;
       await add(name);
-      await expect(steps.getByRole("alert")).toContainText(expected);
-      await expect(steps.getByRole("alert")).toContainText(endpoints[name]);
+      const { card, close } = await expectOtkNotice(page, {
+        title: "Checking OTK failed",
+        kind: "error",
+        lifetime: "sticky",
+        inspectDetails: async (details) => {
+          await expect(details).toContainText(expected);
+          if (name === "blocked") {
+            await expect(details).toContainText(
+              new URL(endpoints.local).origin,
+            );
+          }
+        },
+      });
+      await expect(card).toContainText(endpoints[name]);
+      await expect(steps.getByRole("alert")).toHaveCount(0);
+      if (name === "blocked") await capture("origin-result");
+      await close.click();
       await expect(steps).not.toContainText("Could not finish this action");
       await expect(url).toBeEditable();
       await expect(
@@ -161,8 +177,6 @@ test("transport.server-discovery-outcomes-and-cancel", {
         contentType: "text/plain",
       });
     }
-    await expect(steps).toContainText(new URL(endpoints.local).origin);
-    await capture("origin-result");
     await add("held");
     await expect(settings.getByRole("button", { name: "Cancel", exact: true }))
       .toBeVisible();
@@ -232,10 +246,15 @@ test("transport.server-discovery-outcomes-and-cancel", {
     await crossSite.getByLabel("Password", { exact: true }).fill("secret");
     await crossSite.getByRole("button", { name: "Log in", exact: true })
       .click();
-    await expect(crossSite.getByRole("alert")).toContainText(
-      "OTK accepted sign-in, but this page is still not authenticated",
-    );
-    await expect(crossSite.getByRole("alert")).toContainText("cookie settings");
+    await expectOtkNotice(page, {
+      title: "Checking OTK failed",
+      reason: "OTK accepted sign-in, but this page is still not authenticated",
+      recovery:
+        "Open that server's OTK page and check browser cookie settings before signing in again",
+      kind: "error",
+      lifetime: "sticky",
+    });
+    await expect(crossSite.getByRole("alert")).toHaveCount(0);
     await expect(crossSite.locator("[data-connection]")).toHaveAttribute(
       "title",
       /^cross-site: login required;/,
@@ -420,6 +439,12 @@ test(
         "OTK accepted sign-in, but this page is still not authenticated",
       );
       await expect(card).not.toContainText("cookie settings");
+      const notifications = page.getByRole("region", {
+        name: "Notifications",
+      });
+      await expect(notifications).not.toContainText(
+        "OTK accepted sign-in, but this page is still not authenticated",
+      );
       fail = false;
       release();
       await expect(card.locator("[data-connection]")).toHaveAttribute(
