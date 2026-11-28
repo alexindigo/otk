@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
-import type { DeliveryScan } from "@otk/harness";
+import type { DeliveryScan, DeliveryWitness } from "@otk/harness";
 import { millis, record, text } from "./map.ts";
 import { opencodeV2SessionID as ids, optionalSessionID } from "./ids.ts";
 import { interpretTool, toolScalarSQL } from "./tool-interpretation.ts";
@@ -61,16 +61,20 @@ export function scanDeliveries(
   parentID: string,
   cursor: string,
   limit: number,
+  witness?: DeliveryWitness,
 ): DeliveryScan {
   const parent = ids.decode(parentID);
   const [seq, ordinal] = cursor
     ? JSON.parse(cursor) as [number, number]
     : [-1, -2];
-  const keys = db.prepare(
-    `SELECT seq FROM session_message WHERE session_id=? AND seq${
-      ordinal === Number.MAX_SAFE_INTEGER ? ">" : ">="
-    }? ORDER BY seq LIMIT ?`,
-  ).all(parent, seq, limit);
+  const keys = witness
+    ? db.prepare("SELECT seq FROM session_message WHERE session_id=? AND id=?")
+      .all(parent, witness.id)
+    : db.prepare(
+      `SELECT seq FROM session_message WHERE session_id=? AND seq${
+        ordinal === Number.MAX_SAFE_INTEGER ? ">" : ">="
+      }? ORDER BY seq LIMIT ?`,
+    ).all(parent, seq, limit);
   if (!keys.length) return { updates: [], complete: true, cursor };
   const upper = Number(keys.at(-1)!.seq);
   const split = db.prepare("PRAGMA table_info(session_part)").all().some((r) =>
@@ -105,15 +109,18 @@ export function scanDeliveries(
         } FROM session_part p JOIN bounded m ON m.session_id=p.session_id AND m.id=p.message_id WHERE p.session_id=? AND p.type='tool' AND json_valid(p.data) AND json_extract(p.data,'$.name') IN ('subagent','task')`
         : ""
     }
-  ) SELECT * FROM candidates WHERE (seq,ordinal)>(?,?) ORDER BY seq,ordinal LIMIT ?`,
+  ) SELECT * FROM candidates WHERE ${
+      witness ? "receipt=?" : "(seq,ordinal)>(?,?)"
+    } ORDER BY seq,ordinal LIMIT ?`,
   )
     .all(
       parent,
       Number(keys[0].seq),
       upper,
       ...(split ? [parent] : []),
-      seq,
-      ordinal,
+      ...(witness
+        ? [witness.call ? `${witness.id}:${witness.call}` : witness.id]
+        : [seq, ordinal]),
       limit,
     );
   const revalidated: string[] = [];

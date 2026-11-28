@@ -311,6 +311,14 @@ export class OpencodeV1DigestSink implements DigestSink {
           (run) => storage.transaction(run),
           policy.publishrows,
         );
+        if (input.witness) {
+          return Promise.resolve(index.record(
+            input.parentID,
+            native.identity,
+            Number(parent.time_updated),
+            scanDeliveries(native.db, input.parentID, "", 1, input.witness),
+          ));
+        }
         return Promise.resolve(
           index.step(
             input,

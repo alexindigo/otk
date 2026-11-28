@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { DeliveryIndex, type DeliveryScan } from "@otk/harness";
+import {
+  DeliveryIndex,
+  type DeliveryScan,
+  type DeliveryWitness,
+} from "@otk/harness";
 
 const envelope = (state = "completed", child = "child") =>
   `<task id="${child}" state="${state}">\n<${
@@ -37,6 +41,7 @@ export function deliveryContract(
     parentID: string,
     cursor: string,
     limit: number,
+    witness?: DeliveryWitness,
   ) => DeliveryScan,
   migrations: { migrations: readonly { version: number; sql: URL }[] },
   decode: (
@@ -432,6 +437,75 @@ export function deliveryContract(
       step("replacement", 3);
       assertEquals(count(), 0);
       assertEquals(f.index().facts([`${prefix}-kept`]), []);
+    } finally {
+      f.close();
+    }
+  });
+  Deno.test(`V${version} an exact event records both receipt shapes over an existing partial index`, () => {
+    const f = fixture();
+    try {
+      f.add("old", 1);
+      const index = f.index();
+      index.step(
+        { parentID },
+        "source",
+        1,
+        (cursor) => scan(f.native, parentID, cursor, 1),
+      );
+      const checkpoint = () =>
+        f.derived.prepare(
+          `SELECT * FROM ${prefix}_delivery_scan WHERE parent_id=?`,
+        ).get(parentID);
+      const before = checkpoint();
+      assertEquals(before?.complete, 0);
+      f.add("background", 200, "synthetic");
+      f.add("foreground", 201, "tool");
+      f.add("admitted", 202, "tool", "running");
+      const committed = (witness: DeliveryWitness, source = "source") =>
+        index.record(
+          parentID,
+          source,
+          2,
+          scan(f.native, parentID, "", 1, witness),
+        );
+      const background = version === 2 ? "receipt-background" : "000200";
+      const foreground = version === 2
+        ? { id: "receipt-foreground", call: "call" }
+        : { id: "000201" };
+      assertEquals(
+        committed({
+          id: version === 2 ? "receipt-admitted" : "000202",
+          call: "call",
+        }).updates,
+        [],
+      );
+      assertEquals(committed({ id: background }).updates.map((row) => row.id), [
+        `${prefix}-background`,
+      ]);
+      for (let replay = 0; replay < 2; replay++) {
+        assertEquals(committed(foreground).updates.map((row) => row.id), [
+          `${prefix}-foreground`,
+        ]);
+      }
+      assertEquals(
+        checkpoint(),
+        before,
+        "live recording cannot consume historical scan credit",
+      );
+      assertEquals(
+        f.index().facts(
+          ["old", "background", "foreground"].map((id) => `${prefix}-${id}`),
+        ).length,
+        3,
+      );
+      const next = committed(foreground, "replacement");
+      assertEquals(next.reset, true);
+      assertEquals(
+        f.index().facts([`${prefix}-old`, `${prefix}-foreground`]).map((row) =>
+          row.id
+        ),
+        [`${prefix}-foreground`],
+      );
     } finally {
       f.close();
     }

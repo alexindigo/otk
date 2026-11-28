@@ -44,7 +44,12 @@ export interface ProviderReadKinds
     chunk: import("@otk/protocol").SessionMetadata[];
   };
   "supervision.deliveries": {
-    input: { parentID: string; after?: string; refresh?: boolean };
+    input: {
+      parentID: string;
+      after?: string;
+      refresh?: boolean;
+      witness?: DeliveryWitness;
+    };
     result: DeliveryPage;
     chunk: DeliveryPage;
   };
@@ -57,6 +62,12 @@ export interface ProviderReadKinds
     result: DeliveryScalar[];
     chunk: DeliveryScalar[];
   };
+}
+/** Exact native record named by a committed delivery event. The adapter owns
+ * its interpretation (a V1 part, V2 message, or V2 tool within a message). */
+export interface DeliveryWitness {
+  id: string;
+  call?: string;
 }
 export interface DeliveryPage {
   updates: {
