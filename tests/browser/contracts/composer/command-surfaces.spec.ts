@@ -232,7 +232,7 @@ test(
     });
     await expect(probe).toBeVisible();
     await probe.click();
-    await expect(prompt(page)).toHaveValue("/probe ");
+    await expectPrompt(prompt(page), "/probe ");
     await prompt(page).fill("/export");
     await prompt(page).press("Enter");
     const failure = page.locator('.otk-toast[data-kind="error"]');
