@@ -32,6 +32,7 @@ import {
   type ProjectSelection,
   route,
   type Selection,
+  serverReachable,
   type ServerResources,
   SESSION_TREE_DISCLOSURES,
   type SessionActions,
@@ -114,7 +115,7 @@ export function createShellState(
       }),
   });
   const { sidecars, entry } = resources;
-  const listScopes = createListScopes();
+  const listScopes = createListScopes(solidState);
   const toggles = createToggles(resources.setPreference);
   const layout = () => toggles.state.prefs.shellLayout;
   const expanded = (collapsed: boolean | undefined) =>
@@ -245,11 +246,7 @@ export function createShellState(
     key: `otk.reload.v1:${o.api.href}`,
     storage: tabStorage,
     navigate: () => globalThis.location.reload(),
-    reachable: () =>
-      fetch(new URL("health", o.api), {
-        cache: "no-store",
-        signal: AbortSignal.timeout(5000),
-      }).then((response) => response.ok, () => false),
+    reachable: () => serverReachable(o.api),
     owners: {
       drafts,
       connections: keyedReload({

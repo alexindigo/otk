@@ -1,7 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { HttpRequests } from "../mod.ts";
+import { HttpRequests, serverReachable } from "../mod.ts";
 import type { RequestRef } from "@otk/protocol";
+
+Deno.test("reload reachability uses the mounted API without caching", async () => {
+  const responses = [new Response(null), new Response(null, { status: 503 })];
+  const base = new URL("http://otk.home/prefix/api/");
+  const fetcher: typeof fetch = (url, init) => {
+    assertEquals(String(url), "http://otk.home/prefix/api/health");
+    assertEquals(init?.cache, "no-store");
+    assertEquals(init?.signal instanceof AbortSignal, true);
+    const response = responses.shift();
+    return response
+      ? Promise.resolve(response)
+      : Promise.reject(new TypeError());
+  };
+  assertEquals(await serverReachable(base, fetcher), true);
+  assertEquals(await serverReachable(base, fetcher), false);
+  assertEquals(await serverReachable(base, fetcher), false);
+});
 
 Deno.test("HTTP consumer keeps one intent/receipt and settles only from its event stream", async () => {
   const requests: { url: string; body: unknown; secret: string | null }[] = [];

@@ -26,12 +26,48 @@ import { Portal } from "@solidjs/web";
 import { DEFAULT_PREFS } from "@otk/protocol";
 import {
   canRenameProject,
+  type CollectionState,
   CommandHub,
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
   shellTitle,
 } from "@otk/client";
+
+function ProjectLanding(props: {
+  state: CollectionState | "unavailable";
+  title: string;
+}) {
+  return (
+    <Show when={props.state !== "items"}>
+      <div class="otk-welcome otk-project-hero">
+        <PaneState>
+          <h1 class="otk-control-label">
+            {props.state === "loading"
+              ? props.title
+              : props.state === "unavailable"
+              ? "Sessions unavailable"
+              : "Choose a session"}
+          </h1>
+          <div class="otk-project-hero-detail">
+            <Show
+              when={props.state === "loading"}
+              fallback={
+                <p>
+                  {props.state === "unavailable"
+                    ? "Reconnect or choose a different project."
+                    : "Open Sessions in the right panel, or start a new session."}
+                </p>
+              }
+            >
+              <ProgressStatus text="Loading sessions..." />
+            </Show>
+          </div>
+        </PaneState>
+      </div>
+    </Show>
+  );
+}
 import {
   registerPreferenceCommands,
   terminalRunFailureOwned,
@@ -51,6 +87,7 @@ import { registerServerCommands } from "./commands/server.ts";
 import { permissionNotificationDetail } from "../features/permission-notification.tsx";
 import { CommandProvider } from "../keyboard/context.tsx";
 import { createShellState } from "../state/shell.ts";
+import { sidebarTime } from "../state/sidebar-time.ts";
 import { createPanelPresentation } from "../state/panel-presentation.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
 import { focusControl } from "../keyboard/focus.ts";
@@ -184,7 +221,7 @@ export default function Shell(
   const backTarget = createMemo(() => target("back"));
   const forwardTarget = createMemo(() => target("forward"));
   const [dialog, setDialog] = createSignal("");
-  const [now, setNow] = createSignal(Date.now());
+  const now = sidebarTime(30_000);
   const [root, setRoot] = createSignal<HTMLDivElement>();
   const [leftRail, setLeftRail] = createSignal<HTMLElement>();
   const layout = () => toggles.state.prefs.shellLayout;
@@ -670,11 +707,9 @@ export default function Shell(
       key: "Mod+Shift+a",
       inPrompt: true,
     });
-    const timer = setInterval(() => setNow(Date.now()), 30_000);
     navigation.start();
     sidecars.start();
     return () => {
-      clearInterval(timer);
       stopNotifications();
       stopKeyboard();
       unbindPalette();
@@ -1025,48 +1060,15 @@ export default function Shell(
                                   </div>
                                 }
                               >
-                                {(owner) => {
-                                  // A default lookup chooses a route, not what
-                                  // the Sessions collection is known to contain.
-                                  const state = createMemo(() =>
-                                    navigation.state.projectSelection ===
-                                        "unavailable"
-                                      ? "unavailable"
-                                      : resources.projectContents(owner())
-                                  );
-                                  return (
-                                    <Show when={state() !== "items"}>
-                                      <div class="otk-welcome otk-project-hero">
-                                        <PaneState>
-                                          <h1 class="otk-control-label">
-                                            {state() === "loading"
-                                              ? resources.checkoutLabel(
-                                                owner().sidecarId,
-                                                owner().directory,
-                                              )
-                                              : state() === "unavailable"
-                                              ? "Sessions unavailable"
-                                              : "Choose a session"}
-                                          </h1>
-                                          <div class="otk-project-hero-detail">
-                                            <Show
-                                              when={state() === "loading"}
-                                              fallback={
-                                                <p>
-                                                  {state() === "unavailable"
-                                                    ? "Reconnect or choose a different project."
-                                                    : "Open Sessions in the right panel, or start a new session."}
-                                                </p>
-                                              }
-                                            >
-                                              <ProgressStatus text="Loading sessions..." />
-                                            </Show>
-                                          </div>
-                                        </PaneState>
-                                      </div>
-                                    </Show>
-                                  );
-                                }}
+                                {(owner) => (
+                                  <ProjectLanding
+                                    state={navigation.projectLanding()}
+                                    title={resources.checkoutLabel(
+                                      owner().sidecarId,
+                                      owner().directory,
+                                    )}
+                                  />
+                                )}
                               </Show>
                             }
                           >

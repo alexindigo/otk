@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type ProjectPlacement, projectPlacement } from "@otk/protocol";
+import type { InboxProject } from "./inbox.ts";
 export { type ProjectPlacement, projectPlacement };
+
+/** Source provenance never decides presentation groups. */
+export function projectGroup(
+  project: Pick<InboxProject, "group" | "source" | "inactive" | "section">,
+): "active" | "discovered" | "inactive" | "archived" {
+  return (project.section === "live" ? "active" : project.section) ??
+    project.group ??
+    (project.inactive
+      ? "inactive"
+      : project.source === "template"
+      ? "discovered"
+      : "active");
+}
 
 type RowPlacement = ProjectPlacement & {
   group: "active" | Exclude<ProjectPlacement["section"], "live">;

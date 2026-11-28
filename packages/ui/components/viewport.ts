@@ -2,6 +2,28 @@
 import type { WindowAnchor } from "@otk/client";
 import { isCancellation } from "@otk/protocol";
 
+/** Acknowledge committed UI only after the browser has had a paint opportunity. */
+export function createAfterPaint() {
+  const frames = new Set<number>();
+  let stopped = false;
+  const schedule = (apply: () => void) => {
+    if (stopped) return;
+    const id = requestAnimationFrame(() => {
+      frames.delete(id);
+      apply();
+    });
+    frames.add(id);
+  };
+  return {
+    afterPaint: (accepted: () => void) => schedule(() => schedule(accepted)),
+    stop() {
+      stopped = true;
+      for (const id of frames) cancelAnimationFrame(id);
+      frames.clear();
+    },
+  };
+}
+
 /** A user-opened disclosure asks its nearest window to measure its frame. */
 export interface ViewportRevealRequest {
   align?: ViewportNavigation["align"];
@@ -130,7 +152,7 @@ export interface ViewportNavigation {
 export interface ViewportPosition {
   following(): boolean;
   /** Explicit scrollbar input shares navigation cancellation and position application. */
-  input(top: number): void;
+  input(top: number | { delta: number }): void;
   snapshot(): ViewportSnapshot;
   subscribeSnapshot(change: (snapshot: ViewportSnapshot) => void): () => void;
   history(value: ViewportHistory): void;
@@ -383,7 +405,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     previous.abort.abort(error);
     previous.reject(error);
   };
-  function applyPosition(top: number) {
+  function applyPosition(target: number | { delta: number }) {
+    const top = typeof target === "number"
+      ? target
+      : viewport.scrollTop + target.delta;
     const value = clamp(top);
     if (viewport.scrollTop !== value) {
       viewport.scrollTop = value;

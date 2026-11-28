@@ -351,6 +351,25 @@ function dismiss(v: { onDismiss: () => void }) { v.onDismiss(); }`,
   );
 });
 
+Deno.test("navigation views consume typed list and browser-effect ports", () => {
+  const diagnostics = inspect(
+    new Map([[
+      "packages/ui/example.tsx",
+      `import type { CollectionState, ListInteraction } from "@otk/client";
+     import type { ListPickerControl } from "./components/ListPicker.tsx";
+     import { Show } from "solid-js";
+     function Sessions(props: { readonly state: CollectionState; list: ListInteraction;
+       picker: ListPickerControl; row: HTMLElement; onDisclosure(open: boolean): void }) {
+       return <><Show when={props.state === 'empty'}><p>No matching sessions</p></Show>
+         <input value={props.list.query} onInput={e => props.list.search(e.currentTarget.value)} />
+         <button onClick={() => props.onDisclosure(true)}>Expand</button>
+         <button onClick={() => props.picker.open({ bottomRight: props.row, origin: props.row })}>Move</button></>;
+     }`,
+    ]]),
+  );
+  assertEquals(diagnostics, []);
+});
+
 Deno.test("new/renamed helpers and direct re-exports cannot hide the state constructor", () => {
   const helper = "packages/ui/features/renamed/wiring.mts";
   const good =

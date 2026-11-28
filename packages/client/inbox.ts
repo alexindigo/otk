@@ -205,18 +205,7 @@ export function projectHierarchy<
   for (const root of projectTree(rows)) walk(root);
   return result;
 }
-/** Source provenance never decides presentation groups. */
-export function projectGroup(
-  project: Pick<InboxProject, "group" | "source" | "inactive" | "section">,
-): "active" | "discovered" | "inactive" | "archived" {
-  return (project.section === "live" ? "active" : project.section) ??
-    project.group ??
-    (project.inactive
-      ? "inactive"
-      : project.source === "template"
-      ? "discovered"
-      : "active");
-}
+export { projectGroup } from "./project-placement.ts";
 /** One projection shared by the column, collapsed rail and tab badges. */
 export function inboxProjects(
   entries: readonly (IndexMetadata & OperationAttention)[],
