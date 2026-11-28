@@ -62,7 +62,10 @@ test("committed metadata writes survive observer failure and notify independent 
     assertEquals(tasks.reorder("/p", [task.id]).length, 1);
     assertEquals(delivered, beforeReorder, "unchanged order emits no delta");
     tasks.close(task.id);
-    assertEquals(tasks.list(), []);
+    assertEquals(
+      tasks.list().map((row) => [row.id, row.closed, row.sessions]),
+      [[task.id, true, ["c"]]],
+    );
     assertEquals(seen.mark("u", "s"), 8);
     assertEquals(finishes.record("s"), 9);
     assertEquals(templates.set(["/root/{project}"]), ["/root/{project}"]);

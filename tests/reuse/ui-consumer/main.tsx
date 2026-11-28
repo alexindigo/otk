@@ -202,14 +202,14 @@ function ActionToasts(): Element {
     session: current(),
     viewing: viewing(),
   }));
-  for (const id of ["session.open", "session.preview"]) {
+  for (const id of ["session.open", "session.open-target"]) {
     commands.register({
       id,
       title: "Open session",
       category: "Test",
       arguments: { type: "object" },
       availability: (context, target?: { sessionID: string }) =>
-        id === "session.preview" && context.viewing !== false &&
+        id === "session.open-target" && context.viewing !== false &&
           target?.sessionID === current()
           ? { available: false, reason: "Already open", hidden: true }
           : { available: true },

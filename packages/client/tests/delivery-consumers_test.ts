@@ -60,9 +60,9 @@ Deno.test("delivered helper shares unseen across rollup, name, family, navigatio
   assertEquals(summaries.values.get("/p")?.unseenCount, 0);
   const tabs = createTabs(() => Promise.reject(new Error("No promotion")));
   tabs.update({ directory: "/p", entries: [root, helper], inbox });
-  tabs.preview("root");
+  tabs.observeSelection("root");
   assertEquals(tabs.crumbs().map((c) => c.id), ["root"]);
-  tabs.preview("helper");
+  tabs.observeSelection("helper");
   assertEquals(tabs.path().map((c) => c.id), ["root", "helper"]);
   helper.activity.work = { keys: ["resumed"], fresh: true };
   helper.activity.terminal = 200;

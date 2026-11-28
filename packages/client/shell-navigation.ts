@@ -5,10 +5,15 @@ import {
   failureValue,
   operationFailure,
 } from "./failure-features.ts";
-import type { ProjectLocation, TaskRecord } from "@otk/protocol";
+import type {
+  ProjectLocation,
+  TaskDestination,
+  TaskRecord,
+} from "@otk/protocol";
 import {
   entityKey,
   entityRequiresVisibility,
+  legacyUnassignedRoot,
   type ProjectSelectionPhase,
   projectSelectionTransition,
 } from "@otk/protocol";
@@ -40,6 +45,8 @@ import { LOCAL_SIDECAR } from "./sidecars.ts";
 
 export interface ShellNavigationState {
   project?: ProjectSelection;
+  /** Metadata interest while the accepted URL's destination is resolving. */
+  pendingSelection?: Selection;
   projectSelection?: ProjectSelectionPhase;
   selectionNotice?: string;
   settings: boolean;
@@ -120,9 +127,10 @@ export interface ShellNavigation {
   openProject(project: ProjectSelection): void;
   openAttention(project: ProjectSelection): void;
   /** False when the guarded navigation refused the transition. */
-  openChild(id: string): boolean;
+  openChild(id: string): Promise<boolean>;
   projectHome(): boolean;
-  preview(target: Selection): boolean;
+  selectTask(project: ProjectSelection, id: TaskRecord["id"]): Promise<void>;
+  openSessionInTask(target: Selection): Promise<boolean>;
   pin(target: Selection): Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
   remove(target: Selection): Promise<boolean>;
@@ -167,6 +175,28 @@ export function createShellNavigation(o: {
     viewed = "",
     viewedFinish = 0,
     viewedRun: string | undefined;
+  // History can reopen a task without recording a new explicit D76 open.
+  type RouteCause = "default" | "explicit" | "history" | "restore";
+  let routeCause: RouteCause = "explicit";
+  let capturedDestination: TaskDestination | undefined;
+  let pendingRoute: {
+    target: Selection;
+    cause: RouteCause;
+    at: number;
+    connection?: number;
+    destination?: TaskDestination;
+    completion: PromiseWithResolvers<boolean>;
+  } | undefined;
+  const advanceIntent = (): number => {
+    const at = ++revision;
+    if (pendingRoute) {
+      pendingRoute.completion.resolve(false);
+      pendingRoute = undefined;
+      store.update((draft) => delete draft.pendingSelection);
+    }
+    return at;
+  };
+  let activeTask: (ProjectSelection & { id: string }) | undefined;
   const pendingProject = (): ProjectSelection | undefined => {
     const entry = navigation.current();
     return entry && !entry.page ? projectRoute(entry.hash) : undefined;
@@ -257,7 +287,49 @@ export function createShellNavigation(o: {
         }
       }
       if (frame.t === "prefs" || frame.t === "welcome") resolveProject();
+      if (
+        frame.t === "inbox.patch" || frame.t === "inbox.snapshot" ||
+        frame.t === "index.patch"
+      ) {
+        const shown = session.state.selection;
+        const member = shown?.sidecarId === id &&
+          resources.entry(id, shown.sessionID)?.hierarchy?.membership;
+        if (
+          !pendingRoute && member && member.kind === "assigned" && !activeTask
+        ) {
+          activeTask = {
+            sidecarId: id,
+            directory: member.taskDirectory,
+            id: member.taskID,
+          };
+          project(activeTask);
+          remember(activeTask, shown?.sessionID);
+        }
+        const closedTasks = new Set(
+          resources.inbox(id).state.inbox.tasks.filter((task) => task.closed)
+            .map((task) => task.id),
+        );
+        const closedLocation = (location: ProjectLocation) => {
+          if (location.sidecarId !== id || !location.sessionID) return;
+          const owner = resources.entry(id, location.sessionID)?.hierarchy
+            ?.taskID;
+          if (owner && closedTasks.has(owner)) remember(location);
+        };
+        for (const location of locations) closedLocation(location);
+        for (const { location } of acceptedLocations.values()) {
+          closedLocation(location);
+        }
+        if (activeTask?.sidecarId === id && closedTasks.has(activeTask.id)) {
+          const target = activeTask;
+          guard.release({ draft: "kept" });
+          remember(target);
+          projectPage(target, "replace");
+        }
+      }
     },
+  });
+  const releaseConnection = resources.sidecars.subscribe(() => {
+    if (pendingRoute) resolveSessionRoute(pendingRoute);
   });
   const project = (value?: ProjectSelection): void => {
     value = value && presentation(value);
@@ -285,10 +357,8 @@ export function createShellNavigation(o: {
     );
   };
   const navigation = createNavigation({
-    intent: () => {
-      revision++;
-    },
-    apply(hash, entry) {
+    intent: advanceIntent,
+    apply(hash, entry, source) {
       store.update((draft) => {
         delete draft.selectionNotice;
         draft.projectSelection = projectSelectionTransition(
@@ -305,6 +375,11 @@ export function createShellNavigation(o: {
       const changes = target?.sidecarId !== previous?.sidecarId ||
         target?.sessionID !== previous?.sessionID;
       const server = target?.sidecarId ?? projectTarget?.sidecarId;
+      store.update((draft) => {
+        draft.pendingSelection = target && server && resources.server(server)
+          ? target
+          : undefined;
+      });
       if (!target && !projectTarget && /^#\/[^/]+\//.test(hash)) {
         store.update((draft) => {
           draft.error = errorFeedback(
@@ -325,24 +400,25 @@ export function createShellNavigation(o: {
         project();
       } else {
         clearError();
-        session.open(target);
-        project(
-          projectTarget ??
-            (target && resources.entry(target.sidecarId, target.sessionID)
-              ? {
-                sidecarId: target.sidecarId,
-                directory: resources.entry(target.sidecarId, target.sessionID)!
-                  .directory,
-              }
-              : undefined),
-        );
-        const directory = target &&
-          resources.entry(target.sidecarId, target.sessionID)?.directory;
-        if (target && directory) {
-          remember(
-            { sidecarId: target.sidecarId, directory },
-            target.sessionID,
-          );
+        if (target) {
+          const attempt = {
+            target,
+            cause: source === "start"
+              ? "restore" as const
+              : source === "history"
+              ? "history" as const
+              : routeCause,
+            at: revision,
+            destination: capturedDestination,
+            completion: Promise.withResolvers<boolean>(),
+          };
+          pendingRoute = attempt;
+          resolveSessionRoute(attempt);
+        } else {
+          pendingRoute = undefined;
+          activeTask = undefined;
+          session.open();
+          project(projectTarget);
         }
         if (projectTarget) {
           observeProject(
@@ -370,20 +446,76 @@ export function createShellNavigation(o: {
         opened,
       },
     );
+  function resolveSessionRoute(
+    attempt: NonNullable<typeof pendingRoute>,
+  ): void {
+    const { target, cause } = attempt, id = target.sidecarId;
+    if (!resources.connected(id) || attempt.at !== revision) return;
+    const connection = resources.server(id)?.connectionVersion ?? 0;
+    if (attempt.connection === connection) return;
+    attempt.connection = connection;
+    const rpc = resources.sidecars.connection(id).rpc;
+    const current = () =>
+      pendingRoute === attempt && attempt.at === revision &&
+      resources.connected(id) &&
+      (resources.server(id)?.connectionVersion ?? 0) === connection;
+    void (async () => {
+      const destination = attempt.destination ??
+        await rpc.call("tasks.destination", { sessionID: target.sessionID });
+      if (!current()) return;
+      const task = destination?.task;
+      if (task?.closed && cause === "default") {
+        projectPage({ sidecarId: id, directory: task.directory }, "replace");
+        return;
+      }
+      if (task?.closed) {
+        await rpc.call("tasks.open", {
+          id: task.id,
+          sessionID: target.sessionID,
+          closeRevision: task.closeRevision ?? 0,
+          explicit: cause === "explicit" && !destination?.deleted,
+        }, { owner: task.id });
+        if (!current()) return;
+      }
+      const directory = task?.directory ?? destination?.directory;
+      const location = directory && presentation({ sidecarId: id, directory });
+      activeTask = task && location ? { ...location, id: task.id } : undefined;
+      project(location || undefined);
+      session.open({
+        ...target,
+        ...(destination?.deleted ? { metadataOnly: true as const } : {}),
+        ...(task ? { taskMember: true as const } : {}),
+      });
+      if (!current()) return;
+      pendingRoute = undefined;
+      store.update((draft) => delete draft.pendingSelection);
+      if (location) remember(location, target.sessionID);
+      if (
+        cause === "explicit" && !destination?.deleted && !task?.closed &&
+        destination?.hierarchy.membership?.kind !== "pending"
+      ) {
+        void setOpened(target, true).catch(fail);
+      }
+      attempt.completion.resolve(true);
+    })().catch((error) => {
+      if (!current()) return;
+      pendingRoute = undefined;
+      store.update((draft) => delete draft.pendingSelection);
+      attempt.completion.resolve(false);
+      fail(error);
+    });
+  }
   const navigate = (
     input: Selection,
     mode?: "push" | "replace",
     explicit = false,
   ): boolean => {
     const selection = actions.family(input), previous = session.state.selection;
-    if (!navigation.open(hashFor(selection), mode)) return false;
+    routeCause = explicit ? "explicit" : "default";
+    const accepted = navigation.open(hashFor(selection), mode);
+    routeCause = "explicit";
+    if (!accepted) return false;
     closeSettings();
-    if (
-      explicit &&
-      !resources.entry(selection.sidecarId, selection.sessionID)?.deleted
-    ) {
-      void setOpened(selection, true).catch(fail);
-    }
     if (
       previous?.sidecarId === selection.sidecarId &&
       previous.sessionID === selection.sessionID && !session.state.loading
@@ -396,6 +528,15 @@ export function createShellNavigation(o: {
       ).catch(fail);
     }
     return true;
+  };
+  // Commands observe the committed view, not the synchronously accepted URL.
+  const openSessionInTask = async (target: Selection): Promise<boolean> => {
+    if (!resources.connected(target.sidecarId)) return false;
+    if (!navigate(target, undefined, true)) return false;
+    if (pendingRoute) return await pendingRoute.completion.promise;
+    const selected = session.state.selection;
+    return selected?.sidecarId === target.sidecarId &&
+      selected.sessionID === target.sessionID;
   };
   const resolveProject = (
     input?: ProjectSelection,
@@ -460,7 +601,11 @@ export function createShellNavigation(o: {
               ? "replace"
               : "push";
             if (
-              navigate({ sidecarId: target.sidecarId, sessionID: id }, mode) &&
+              navigate(
+                { sidecarId: target.sidecarId, sessionID: id },
+                mode,
+                explicitAttention,
+              ) &&
               !explicitAttention && id !== preferred
             ) {
               const title = resources.entry(target.sidecarId, id)?.title ?? id;
@@ -522,7 +667,7 @@ export function createShellNavigation(o: {
       async (group) => {
         const create = group.options("create", directory);
         const add = group.options("add", directory);
-        const intent = ++revision;
+        const intent = advanceIntent();
         const taskActions = resources.taskActions({ sidecarId, directory });
         try {
           const created = await rpc.call(
@@ -532,7 +677,7 @@ export function createShellNavigation(o: {
           );
           if (task) await taskActions.add(task, created.id, add);
           if (intent === revision) {
-            navigate({ sidecarId, sessionID: created.id });
+            navigate({ sidecarId, sessionID: created.id }, undefined, true);
           }
         } catch (error) {
           if (o.reportOperation) {
@@ -563,13 +708,17 @@ export function createShellNavigation(o: {
     const target = { ...selected }, intent = revision;
     const directory = await actions.directory(target);
     if (intent !== revision) return false;
-    const p = presentation({ sidecarId: target.sidecarId, directory });
-    const entries = resources.projectEntries(p);
-    const entry = entries.find((entry) => entry.id === target.sessionID);
+    const entry = resources.entry(target.sidecarId, target.sessionID);
     if (!entry) return false;
+    const membership = entry.hierarchy?.membership;
+    const p = presentation({
+      sidecarId: target.sidecarId,
+      directory: membership?.kind === "assigned"
+        ? membership.taskDirectory
+        : directory,
+    });
     const deleted = () =>
       !!(resources.entry(target.sidecarId, target.sessionID) ?? entry).deleted;
-    const inbox = resources.inbox(target.sidecarId).state.inbox;
     const states = resources.entities(target.sidecarId);
     if (
       disposition === "kept" && !deleted() && !states.isStale &&
@@ -591,17 +740,18 @@ export function createShellNavigation(o: {
     if (discard === false) return false;
     if (intent !== revision) return false;
     const model = resources.tabs(p);
-    const task = inbox.tasks.find((task) =>
-      task.directory === directory && task.sessions.includes(target.sessionID)
-    );
-    const remaining = task?.sessions.find((id) => !ids.includes(id));
+    model.update(resources.tabSnapshot(p));
+    const taskTab = membership?.kind === "assigned"
+      ? model.tabs().find((tab) =>
+        tab.kind === "task" && tab.id === membership.taskID
+      )
+      : undefined;
+    const remaining = taskTab?.sessions.find((id) => !ids.includes(id));
     if (disposition === "dropped") {
       await actions.remove(target);
       if (discard) discard();
       for (const key of keys) o.drafts.drop(key);
       if (shown()) guard.clear();
-    } else if (task) {
-      await resources.taskActions(p).remove(task, target.sessionID);
     }
     if (disposition === "kept" && !deleted()) {
       await setOpened(target, false);
@@ -634,6 +784,36 @@ export function createShellNavigation(o: {
     state: store.state,
     subscribe: store.subscribe,
     navigate: (target) => navigate(target, undefined, true),
+    openSessionInTask,
+    async selectTask(project, id) {
+      const { sidecarId } = project;
+      if (!resources.connected(sidecarId)) return;
+      const model = resources.tabs(project), at = advanceIntent();
+      const connection = resources.server(sidecarId)?.connectionVersion;
+      const value = await resources.sidecars.connection(sidecarId).rpc.call(
+        "tasks.select",
+        {
+          id,
+          preferred: model.rememberedFor(id),
+        },
+      );
+      if (
+        !value || at !== revision || !resources.connected(sidecarId) ||
+        resources.server(sidecarId)?.connectionVersion !== connection
+      ) return;
+      if (!value.sessionID || !value.destination) {
+        if (projectPage(project)) {
+          model.select({ kind: "task", id }, "task-home");
+        }
+        return;
+      }
+      capturedDestination = value.destination;
+      try {
+        navigate({ sidecarId, sessionID: value.sessionID }, undefined, true);
+      } finally {
+        capturedDestination = undefined;
+      }
+    },
     back: () => navigation.go(-1),
     forward: () => navigation.go(1),
     traverse: (direction) => navigation.traverse(direction === "back" ? -1 : 1),
@@ -644,7 +824,7 @@ export function createShellNavigation(o: {
     openAttention(target) {
       // Capture a distinct explicit intent without letting a project-route
       // default race it. The accepted session route still owns the input guard.
-      revision++;
+      advanceIntent();
       closeSettings();
       resolveProject(target, true);
     },
@@ -655,33 +835,26 @@ export function createShellNavigation(o: {
         store.state.project.directory === target.directory &&
         session.state.selection && resources.connected(target.sidecarId)
       ) {
-        revision++;
+        advanceIntent();
         closeSettings();
         void resources.inbox(target.sidecarId).openProject(target.directory)
           .catch(fail);
         resolveProject(target);
         return;
       }
+      const at = revision;
       if (navigation.open(projectHash(target))) {
+        // An explicit project click starts a lookup even if its URL is
+        // already showing. Route deduplication only avoids new history.
+        if (revision === at) advanceIntent();
         closeSettings();
         resolveProject(target);
       }
     },
-    openChild: (id) => navigate(actions.child(id), undefined, true),
+    openChild: (id) => openSessionInTask(actions.child(id)),
     projectHome: () =>
       !!store.state.project &&
       projectPage(store.state.project),
-    preview(target) {
-      if (!navigate(target, undefined, true)) return false;
-      const directory = resources.entry(target.sidecarId, target.sessionID)
-        ?.directory;
-      if (directory) {
-        resources.tabs({ sidecarId: target.sidecarId, directory }).preview(
-          target.sessionID,
-        );
-      }
-      return true;
-    },
     async pin(target) {
       if (!actions.eligibility(target).live) return false;
       if (!navigate(target, undefined, true)) return false;
@@ -689,8 +862,12 @@ export function createShellNavigation(o: {
         ?.directory;
       if (!directory) return false;
       const model = resources.tabs({ sidecarId: target.sidecarId, directory });
-      model.preview(target.sessionID);
-      if (model.state.selected?.kind === "task") return true;
+      if (
+        !legacyUnassignedRoot(
+          resources.entry(target.sidecarId, target.sessionID)?.hierarchy
+            ?.membership,
+        )
+      ) return true;
       await model.pin(target.sessionID);
       return true;
     },
@@ -698,7 +875,7 @@ export function createShellNavigation(o: {
     remove: (target) => releaseSession(target, "dropped"),
     async fork(input, through) {
       const target = { ...input };
-      const intent = ++revision;
+      const intent = advanceIntent();
       const title = target.title ??
         resources.entry(target.sidecarId, target.sessionID)?.title ??
         target.sessionID;
@@ -719,10 +896,15 @@ export function createShellNavigation(o: {
       const directory = "directory" in target
         ? target.directory
         : await actions.directory(target);
-      if (intent === revision) await createIn(sidecarId, directory);
+      const task = !input && activeTask?.sidecarId === sidecarId
+        ? resources.inbox(sidecarId).state.inbox.tasks.find((task) =>
+          task.id === activeTask?.id && !task.closed
+        )
+        : undefined;
+      if (intent === revision) await createIn(sidecarId, directory, task);
     },
     showSettings() {
-      revision++;
+      advanceIntent();
       store.update((draft) => {
         draft.settings = true;
       });
@@ -739,6 +921,7 @@ export function createShellNavigation(o: {
       if (discard === false || revisionAtInvocation !== revision) return false;
       if (
         (session.state.selection?.sidecarId === id ||
+          pendingRoute?.target.sidecarId === id ||
           store.state.project?.sidecarId === id) &&
         !navigation.open("", "replace")
       ) {
@@ -776,8 +959,12 @@ export function createShellNavigation(o: {
       const directory = indexed?.directory ??
         (!value.loading ? value.directory : undefined);
       if (directory && !value.settings && value.connected) {
-        const location = { sidecarId: value.selected.sidecarId, directory };
-        const presented = presentation(location, indexed?.projectID);
+        const location = activeTask ??
+          { sidecarId: value.selected.sidecarId, directory };
+        const presented = presentation(
+          location,
+          activeTask ? undefined : indexed?.projectID,
+        );
         project(presented);
         remember(location, value.selected.sessionID);
         if (indexed) {
@@ -827,10 +1014,11 @@ export function createShellNavigation(o: {
     },
     start: navigation.start,
     stop() {
-      revision++;
+      advanceIntent();
       navigation.stop();
       releaseHistory();
       releaseLocations();
+      releaseConnection();
       acceptedLocations.clear();
     },
   };

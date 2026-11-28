@@ -146,6 +146,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "tasks.rename",
     "tasks.reorder",
     "tasks.close",
+    "tasks.open",
     "tasks.removeSession",
     "projects.inactive",
     "projects.move",
@@ -160,6 +161,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
   ];
   const prepared = [
     "tasks.create",
+    "tasks.promote",
     "tasks.addSession",
     "tasks.sessions",
     "sessions.seen",
@@ -173,6 +175,8 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "projects.list",
     "projects.scan",
     "tasks.list",
+    "tasks.destination",
+    "tasks.select",
     "sessions.finishes",
     "prefs.get",
     "frecency.list",
@@ -374,6 +378,10 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   );
   const rows = [
     "tasks.create",
+    "tasks.promote",
+    "tasks.open",
+    "tasks.destination",
+    "tasks.select",
     "tasks.rename",
     "tasks.reorder",
     "tasks.close",
@@ -493,10 +501,10 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 39,
+      read: 41,
       native: 24,
-      local: 25,
-      "prepared-local": 11,
+      local: 26,
+      "prepared-local": 12,
       lease: 2,
     });
   } finally {
@@ -822,7 +830,12 @@ test("real metadata actions settle with their writes and replay original results
     assertEquals(f.frecency.list("/p")[0].score, 1);
     assert(observations.length > 10);
     assertEquals(new Set(observations), new Set(["succeeded"]));
-    assertEquals(f.stores.tasks.list(), []);
+    assertEquals(
+      f.stores.tasks.list().map((row) => [row.id, row.sessions, row.closed]),
+      [
+        [task.id, ["tstv1-two"], true],
+      ],
+    );
   } finally {
     for (const stop of stops) stop();
     await coordinator.stop();

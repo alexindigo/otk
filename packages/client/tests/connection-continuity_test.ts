@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { PROTOCOL_VERSION } from "@otk/protocol";
+import { PROTOCOL_VERSION, type ServerFrame } from "@otk/protocol";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import {
@@ -96,5 +96,59 @@ Deno.test("one grace timer across refused socket attempts, with welcome and Relo
     } finally {
       connection.stop();
     }
+  }
+});
+
+Deno.test("a directory invalidation survives a newer selection in that directory", async () => {
+  const frames: ServerFrame[] = [];
+  const socket = {
+    onopen: () => {},
+    onmessage: (_event: { data: string }) => {},
+    readyState: WebSocket.OPEN,
+    close() {},
+    send() {},
+  };
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame: (frame) => {
+      frames.push(frame);
+    },
+  }, {
+    policy: fixtureRequestPolicy,
+    fetcher: bootstrapFetch(),
+    socket: () => socket as unknown as WebSocket,
+  });
+  const receive = (frame: ServerFrame) =>
+    socket.onmessage({ data: JSON.stringify(frame) });
+  try {
+    await connection.connect();
+    const view = { directory: "/repo", crumbs: [], rows: [] };
+    connection.view({ ...view, selected: "tstv1-first" });
+    socket.onopen();
+    receive({
+      t: "welcome",
+      protocol: PROTOCOL_VERSION,
+      messages: fixtureMessagePolicy,
+      requests: fixtureRequests(),
+      sidecar: {
+        build: "a",
+        instance: "a",
+        version: "test",
+        harness: { kind: "test", version: "test", url: "" },
+      },
+    });
+    frames.length = 0;
+    const epoch = connection.viewEpoch;
+    connection.view({ ...view, selected: "tstv1-newer" });
+    const changed = {
+      t: "sessions.changed",
+      directory: "/repo",
+      epoch,
+    } as const;
+    receive({ t: "harness", state: "reconnecting", epoch });
+    receive(changed);
+    assertEquals(frames, [changed]);
+  } finally {
+    connection.stop();
   }
 });
