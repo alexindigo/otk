@@ -1,0 +1,14 @@
+{
+  "name": "@otk/harness-opencode-docker",
+  "version": "0.1.0",
+  "license": "LGPL-3.0-only",
+  "exports": "./mod.ts",
+  "imports": {
+    "@std/path": "jsr:@std/path@1.1.5",
+    "@std/toml": "jsr:@std/toml@1.0.11"
+  },
+  "publish": {
+    "include": ["*.ts", "deno.json", "README.md", "LICENSE"],
+    "exclude": ["tests/"]
+  }
+}
