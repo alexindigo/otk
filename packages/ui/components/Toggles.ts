@@ -12,9 +12,11 @@ export interface Toggles {
   state: { prefs: Preferences; ready: boolean; error: FailureValue };
   receive(frame: ServerFrame): void;
   set(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
+  /** The invoking dialog owns the failure; do not also publish a menu error. */
+  save(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
 }
 export function createToggles(
-  save: (
+  persist: (
     key: PreferenceKey,
     value: Preferences[PreferenceKey],
   ) => Promise<unknown>,
@@ -24,8 +26,13 @@ export function createToggles(
     ready: false,
     error: "",
   });
+  const save: Toggles["save"] = async (key, value) => {
+    // The sidecar's ordered broadcast owns state, including concurrent tabs.
+    await persist(key, value);
+  };
   return {
     state,
+    save,
     receive(frame: ServerFrame): void {
       if (frame.t !== "prefs") return;
       setState((draft) => {
@@ -39,7 +46,6 @@ export function createToggles(
       value: Preferences[PreferenceKey],
     ): Promise<void> {
       try {
-        // The sidecar's ordered broadcast owns state, including concurrent tabs.
         await save(key, value);
       } catch (error) {
         setState((draft) => {

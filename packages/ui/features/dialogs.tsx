@@ -8,11 +8,7 @@ import { DisplayPreferences } from "../components/DisplayMenu.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { useShellPorts } from "../shell/context.tsx";
 import type { DialogRegistry } from "../registries/shell.ts";
-import {
-  type ActionControl,
-  type CommandHub,
-  LOCAL_SIDECAR,
-} from "@otk/client";
+import type { ActionControl, CommandHub } from "@otk/client";
 
 interface Confirmation {
   message: string;
@@ -107,12 +103,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
         <KeysHelp
           keymap={keyboard!.keymap}
           ready={shell.toggles.state.ready}
-          onSave={async (value) => {
-            await shell.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
-              key: "keymap",
-              value,
-            });
-          }}
+          onSave={(value) => shell.toggles.save("keymap", value)}
           onClose={props.close}
         />
       );
@@ -129,18 +120,9 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
           theme={shell.theme}
           ready={shell.toggles.state.ready}
           systemLightTheme={shell.toggles.state.prefs.systemLightTheme}
-          onSystemLightSave={async (value) => {
-            await shell.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
-              key: "systemLightTheme",
-              value,
-            });
-          }}
-          onSave={async (value) => {
-            await shell.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
-              key: "theme",
-              value,
-            });
-          }}
+          onSystemLightSave={(value) =>
+            shell.toggles.save("systemLightTheme", value)}
+          onSave={(value) => shell.toggles.save("theme", value)}
           onClose={props.close}
         />
       );
