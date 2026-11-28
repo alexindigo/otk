@@ -28,6 +28,7 @@ import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import {
   draftHasInput,
+  observeTime,
   recordKindDisclosure,
   remaining,
   sessionComposerFeedback,
@@ -478,6 +479,11 @@ export default function SessionView(props: {
     </ComposerNotice>
   );
   const [now, setNow] = createSignal(Date.now());
+  onSettled(() =>
+    observeTime(1000, (at) => {
+      if (props.retryState) setNow(at);
+    })
+  );
   const older = ownedAction("session.page", () => props.onOlder());
   const retry = ownedAction("session.refetch", () => props.onRetry());
   let list!: HTMLDivElement, flow!: HTMLDivElement;
@@ -689,9 +695,6 @@ export default function SessionView(props: {
     const lifetime = new AbortController();
     onCleanup(() => lifetime.abort());
     onSettled(() => {
-      const clock = setInterval(() => {
-        if (props.retryState) setNow(Date.now());
-      }, 1000);
       following = followViewport(list, flow, undefined, () => {
         if (!count()) return false;
         jumpToLatest();
@@ -741,7 +744,6 @@ export default function SessionView(props: {
         });
       }
       return () => {
-        clearInterval(clock);
         releaseGeometry();
         releaseSends?.();
         following?.dispose();

@@ -4,7 +4,8 @@ import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   ActivityPresence,
   countLabel,
-  elapsed,
+  observeTime,
+  segmentTime,
   sessionShellsState,
   unknownTime,
 } from "@otk/client";
@@ -54,8 +55,8 @@ export default function LiveWork(
     if (retiring) popover?.close(props.focusHome);
   });
   const [now, setNow] = createSignal(Date.now());
-  let timer: ReturnType<typeof setInterval> | undefined;
-  const stop = () => clearInterval(timer);
+  let releaseClock: (() => void) | undefined;
+  const stop = () => releaseClock?.();
   onCleanup(stop);
   return (
     <Show when={presence.mounted}>
@@ -75,7 +76,7 @@ export default function LiveWork(
           presence.opened();
           stop();
           setNow(Date.now());
-          timer = setInterval(() => setNow(Date.now()), 1000);
+          releaseClock = observeTime(1000, setNow);
         }}
         onClose={() => {
           stop();
@@ -108,6 +109,11 @@ export default function LiveWork(
           <For each={props.shells?.items} keyed={(item) => item.id}>
             {(item) => {
               const name = () => item().title || item().label;
+              const duration = () =>
+                segmentTime({
+                  start: item().startedAt,
+                  end: now(),
+                });
               return (
                 <div
                   class="otk-live-work-item"
@@ -130,20 +136,22 @@ export default function LiveWork(
                     class="otk-live-work-elapsed"
                     aria-label="Running for"
                   >
-                    {item().startedAt === undefined
-                      ? (
+                    <Show
+                      when={duration()}
+                      fallback={
                         <TimeValue
                           value={unknownTime(
                             "The native start time was not recorded.",
                           )}
                         />
-                      )
-                      : (
+                      }
+                    >
+                      {(time) => (
                         <>
-                          Running for{" "}
-                          <TimeText time={elapsed(now() - item().startedAt!)} />
+                          Running for <TimeText time={time()} />
                         </>
                       )}
+                    </Show>
                   </ChromeMeta>
                   <Show when={termination.available(item().id)}>
                     <div class="otk-live-work-terminate">

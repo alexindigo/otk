@@ -15,8 +15,8 @@ import { createMemo, For, onSettled, Show } from "solid-js";
 import {
   type MessagePresentation,
   messagePresentation,
-  replyAgents,
   type ReplyAgentSource,
+  replyAgentSummary,
 } from "@otk/client";
 import WorkStrip from "./WorkStrip.tsx";
 import { InlineWorkFailureGroup } from "./WorkFailureGroup.tsx";
@@ -266,9 +266,8 @@ export default function Message(
         { segments: segments() },
       )
   );
-  const replySources = createMemo(() =>
-    presentation().agents ??
-      (props.message.role === "assistant" ? replyAgents(segments()) : [])
+  const agents = createMemo(() =>
+    presentation().agentSummary ?? replyAgentSummary(props.message, segments())
   );
   const streaming = () => presentation().streaming;
   const progress = () => presentation().progress;
@@ -490,7 +489,7 @@ export default function Message(
                       whole
                       completion={props.completion}
                       leading={
-                        <Show when={replySources()[0]}>
+                        <Show when={agents().leading}>
                           {replySource}
                         </Show>
                       }
@@ -542,7 +541,7 @@ export default function Message(
                       </Show>
                       {/* Fit turn-level metadata before the other agent facts. */}
                       <For
-                        each={replySources().slice(1)}
+                        each={agents().additional}
                         keyed={(source) => source.agent}
                       >
                         {replySource}

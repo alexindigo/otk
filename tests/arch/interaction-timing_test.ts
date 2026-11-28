@@ -140,11 +140,23 @@ Deno.test("hover intent has one theme policy and reader; persistent message acti
     0,
     "D21 message actions are always visible",
   );
+  assertEquals(actions.calls("setTimeout").length, 0);
+  const [confirmation] = actions.calls("copyConfirmation");
+  assertEquals(actions.calls("copyConfirmation").length, 1);
   assertEquals(
-    actions.calls("setTimeout").map((call) =>
-      actions.text.slice(call.start!, call.end!)
-    ),
-    ["setTimeout(clear, COPY_FEEDBACK_MS)"],
-    "The only timer clears successful Copy feedback; it cannot gate controls",
+    actions.imported(confirmation.callee)?.module,
+    "../clipboard.ts",
+  );
+  assertEquals(property(confirmation.arguments[0]), "setCopied");
+  const clipboard = await component("clipboard.ts");
+  const [deadline] = clipboard.calls("createPresentationDeadline");
+  assertEquals(clipboard.calls("createPresentationDeadline").length, 1);
+  assertEquals(clipboard.imported(deadline.callee)?.module, "@otk/client");
+  const [arm] = clipboard.calls("arm");
+  assertEquals(clipboard.calls("arm").length, 1);
+  assertEquals(
+    clipboard.text.slice(arm.start!, arm.end!),
+    'expiry.arm(1500, () => publish(""))',
+    "The owned deadline clears the Copy receipt only; it cannot gate controls",
   );
 });

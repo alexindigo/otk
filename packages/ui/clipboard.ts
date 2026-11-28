@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { RequestFailure } from "@otk/client";
+import { createPresentationDeadline, RequestFailure } from "@otk/client";
 import { randomID } from "@otk/protocol";
 import { nativeTextField } from "./keyboard/ownership.ts";
 
 const source = "[data-copy-source]";
 const proseBlock = /^(?:P|DIV|H[1-6]|PRE|LI|BLOCKQUOTE|TR)$/;
+
+/** A transient success receipt, independent of pointer state or button paint. */
+export function copyConfirmation(publish: (command: string) => void) {
+  const expiry = createPresentationDeadline();
+  return {
+    copied(command: string) {
+      publish(command);
+      expiry.arm(1500, () => publish(""));
+    },
+    stop: expiry.cancel,
+  };
+}
 
 /** Copy projected inline values as source, in both selection copy paths. */
 export function sourceSelectionText(selection: Selection): string | undefined {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createState, type StateFactory, type StateStore } from "./state.ts";
+import { observeTime } from "./clock.ts";
 
 /** An unset turn follows the latest reply with work. */
 export interface WorkChoice {
@@ -24,20 +25,19 @@ export function createWorkClock(publish: (now: number) => void): {
   retain(): () => void;
   stop(): void;
 } {
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let releaseClock: (() => void) | undefined;
   let readers = 0;
   let stopped = false;
   const clear = () => {
-    clearInterval(timer);
-    timer = undefined;
+    releaseClock?.();
+    releaseClock = undefined;
   };
-  const tick = () => publish(Date.now());
   return {
     retain() {
       if (stopped) return () => {};
       if (++readers === 1) {
-        tick();
-        timer = setInterval(tick, 1000);
+        publish(Date.now());
+        releaseClock = observeTime(1000, publish);
       }
       let retained = true;
       return () => {

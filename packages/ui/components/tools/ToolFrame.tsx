@@ -2,7 +2,7 @@
 import "./ToolFrame.css" with { type: "text" };
 import { type Element, Show } from "solid-js";
 import type { Preferences, ToolCall } from "@otk/protocol";
-import { elapsed, errorFeedback, toolFailure } from "@otk/client";
+import { errorFeedback, segmentTime, toolFailure } from "@otk/client";
 import FeedbackStatus from "../FeedbackStatus.tsx";
 import ActivityIndicator from "../ActivityIndicator.tsx";
 import { ToolIcon } from "../ChromeIcons.tsx";
@@ -146,16 +146,8 @@ export default function ToolFrame(props: {
                 </span>
                 {" "}
               </Show>
-              <Show
-                when={props.call.time.start !== undefined &&
-                  props.call.time.end !== undefined}
-              >
-                <TimeText
-                  class="otk-tool-duration"
-                  time={elapsed(
-                    props.call.time.end! - props.call.time.start!,
-                  )}
-                />
+              <Show when={segmentTime(props.call.time)}>
+                {(time) => <TimeText class="otk-tool-duration" time={time()} />}
               </Show>
             </>
           )}
