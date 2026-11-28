@@ -10,11 +10,22 @@ import type { Locator, Page } from "@playwright/test";
 import { archiveFault, heldSend } from "./archive-fixture.ts";
 
 const plainReason = "The earlier conversation couldn't be saved.";
+const archiveFailure = (page: Page) =>
+  page.locator(".otk-toast").filter({ hasText: plainReason });
+async function dismissArchiveFailure(page: Page) {
+  const toast = archiveFailure(page);
+  await expect(toast).toHaveCount(1);
+  await toast.getByRole("button", { name: "Dismiss notification" }).click();
+  await expect(toast).toHaveCount(0);
+}
 async function failureDetails(surface: Locator) {
-  await expect(surface.locator(".otk-failure-detail-body")).toHaveCount(0);
+  await expect(surface.locator(".otk-toast-details")).toHaveCount(0);
   await expect(surface).not.toContainText(/localStorage|\bbytes\b|5 MB/);
   await surface.getByRole("button", { name: "Details", exact: true }).click();
-  const details = surface.locator(".otk-failure-detail-body");
+  const details = surface.locator(".otk-toast-details");
+  await expect(details).toContainText(
+    "Check the connection to the server, then Retry, or Keep without a saved copy.",
+  );
   await expect(details).toContainText(
     "The server did not confirm a durable copy",
   );
@@ -344,28 +355,24 @@ test(
     await page.locator('[data-message-command="prompt.revert"]').click();
     await page.getByRole("button", { name: "Confirm revert", exact: true })
       .click();
-    const alert = page.getByRole("alert");
-    await expect(alert).toHaveCount(1);
-    await expect(alert).toContainText("Reverted from");
-    await expect(alert).not.toContainText("Quota-protected branch");
-    await expect(alert.locator(".otk-failure-target")).toHaveCount(0);
-    await expect(alert).toContainText("Copy not saved");
-    await expect(alert).not.toContainText(plainReason);
-    await expect(alert.getByRole("button", { name: "Retry", exact: true }))
+    const group = page.locator(".otk-revert-group");
+    const alert = archiveFailure(page);
+    await expect(page.getByRole("alert")).toHaveCount(1);
+    await expect(group).toContainText("Reverted from");
+    await expect(group).toHaveAttribute("data-phase", "failed");
+    await expect(group).not.toContainText("Quota-protected branch");
+    await expect(group.locator(".otk-failure-target")).toHaveCount(0);
+    await expect(group).not.toContainText(plainReason);
+    await expect(group.getByRole("button", { name: "Retry", exact: true }))
       .toBeVisible();
     await expect(alert).not.toContainText(/localStorage|\bbytes\b|5 MB/);
-    await alert.locator(".otk-record-group-toggle").click();
-    await expect(alert.locator(".otk-revert-reason")).toHaveCount(0);
-    await expect(alert.locator(".otk-failure-reason:visible")).toHaveCount(1);
+    await group.locator(".otk-record-group-toggle").click();
+    await expect(group.locator(".otk-revert-reason")).toHaveCount(0);
+    await expect(alert).toContainText(plainReason);
     await page.setViewportSize({ width: 760, height: 1000 });
-    await expect(alert.locator(".otk-revert-reason")).toHaveCount(0);
-    await expect(alert.locator(".otk-failure-reason:visible")).toHaveText(
-      plainReason,
-    );
+    await expect(group.locator(".otk-revert-reason")).toHaveCount(0);
+    await expect(alert).toContainText(plainReason);
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await expect(alert).toContainText(
-      "Check the connection to the server, then Retry, or Keep without a saved copy.",
-    );
     await failureDetails(alert);
     expect(
       (await state.product("session.get", { sessionID: source.id })).revert,
@@ -385,11 +392,11 @@ test(
       exact: true,
     });
     const instructions = choice.locator(
-      ".otk-failure-detail-body .otk-failure-recovery",
+      ".otk-toast-details",
     );
     await expect(instructions).toHaveCount(0);
     await details.click();
-    await expect(instructions).toHaveText(
+    await expect(instructions).toContainText(
       "Retry, Send anyway, or Cancel.",
     );
     await expect(choice).not.toContainText(plainReason);
@@ -399,7 +406,7 @@ test(
     await expect(choice.getByRole("button", { name: "Retry", exact: true }))
       .toBeEnabled();
     await details.click();
-    await expect(instructions).toHaveText(
+    await expect(instructions).toContainText(
       "Retry, Send anyway, or Cancel.",
     );
     await expect(choice).not.toContainText(plainReason);
@@ -451,7 +458,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
   const group = page.locator(".otk-revert-group");
-  await expect(group).toContainText("Copy not saved");
+  await expect(group).toHaveAttribute("data-phase", "failed");
   await expect(group).not.toContainText("replacement was not sent");
   const input = page.locator("textarea[name=prompt]");
   await input.fill("Keep this edited replacement");
@@ -464,20 +471,21 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
       exact: true,
     }),
   ).toBeVisible();
-  await expect(page.locator(".otk-composer-notice")).toContainText(
+  const toast = archiveFailure(page);
+  await expect(toast).toContainText(
     "Saving the earlier conversation",
   );
-  await expect(
-    page.locator(".otk-composer-notice .otk-failure-summary-reason"),
-  ).toHaveText(plainReason + " The conversation was restored.");
-  await expect(page.locator(".otk-composer-notice")).not.toContainText(
+  await expect(toast).toContainText(
+    plainReason + " The conversation was restored.",
+  );
+  await expect(toast).not.toContainText(
     "replacement was not sent",
   );
   await expect(input).toHaveValue("Keep this edited replacement");
   await expect(page.locator(".otk-composer-notice")).not.toContainText(
     /\bRestore\b/,
   );
-  await failureDetails(page.locator(".otk-composer-notice"));
+  await failureDetails(toast);
   for (
     const [theme, id] of [["dark", "otk-dark"], ["linen", "otk-light"], [
       "stone",
@@ -519,10 +527,12 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
       path: test.info().outputPath(`restore-copy-failure-${theme}.png`),
       fullPage: true,
     });
-    await page.setViewportSize({ width: 760, height: 1000 });
-    await noClippedRecovery(page);
-    await page.setViewportSize({ width: 1440, height: 1000 });
   }
+  // D87's overlay may be dismissed without consuming the copy recovery.
+  await dismissArchiveFailure(page);
+  await page.setViewportSize({ width: 760, height: 1000 });
+  await noClippedRecovery(page);
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(
     page.getByRole("button", {
@@ -548,7 +558,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
   await page.locator('[data-message-command="prompt.revert"]').click();
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
-  await expect(group).toContainText("Copy not saved");
+  await expect(group).toHaveAttribute("data-phase", "failed");
   await input.fill("Keep this edited replacement");
   await page.getByRole("button", { name: "Restore conversation", exact: true })
     .click();
@@ -612,9 +622,12 @@ test("revert.dismissed-background-failure-keeps-recovery-and-send-consent", {
       exact: true,
     }),
   ).toBeVisible();
-  await expect(notice).toContainText(plainReason);
-  await failureDetails(notice);
-  await expect(notice).not.toContainText("replacement was not sent");
+  await expect(archiveFailure(page)).toContainText(plainReason);
+  await failureDetails(archiveFailure(page));
+  await expect(archiveFailure(page)).not.toContainText(
+    "replacement was not sent",
+  );
+  await dismissArchiveFailure(page);
   await notice.getByRole("button", {
     name: "Keep without a saved copy",
     exact: true,
@@ -712,6 +725,7 @@ test(
     await expect(input).toHaveValue("Keep this narrow draft");
     // D74 / WL3: a closed sheet returns the conversation's width. Shrink the
     // exposed lane further to force the recovery action into the overflow.
+    await dismissArchiveFailure(page);
     await state.product("layout.patch", { leftWidth: 360 });
     await page.setViewportSize({ width: 620, height: 1000 });
     await expect(page.locator(".otk-project-inbox")).toHaveCSS(

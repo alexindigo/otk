@@ -176,6 +176,7 @@ export function createSessionRevert(options: {
         | "retryCopy"
         | "hydrateRollback"
         | "fail"
+        | "ownsFailure"
       >
     >;
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
@@ -364,7 +365,7 @@ export function createSessionRevert(options: {
         if (state.record?.boundaryID !== record.boundaryID) return;
         state.phase = "failed";
         state.error = failureValue(cause);
-        if (state.error) {
+        if (state.error && !options.branchHistory?.ownsFailure?.(cause)) {
           options.reportOperation?.(
             operationFailure(state.error, { facts: { target } }),
           );

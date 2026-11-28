@@ -512,9 +512,14 @@ export function applicationNotifications(input: {
             enrich(sidecar);
           },
         );
-        const offRequests = input.connection(sidecar).requests
+        const connection = input.connection(sidecar);
+        const offRequests = connection.requests
           .observeOperations((state) => {
-            if (state.phase === "failed" && state.error) {
+            if (
+              state.phase === "failed" && state.error &&
+              connection.rpc.metadata.get(state.method)?.presentation !==
+                "feature-owned"
+            ) {
               report(operationFailure(new RequestFailure(state.error), {
                 facts: {
                   ...state.facts,
