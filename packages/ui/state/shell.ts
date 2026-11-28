@@ -30,6 +30,7 @@ import {
   type InputGuard,
   keyedReload,
   type ListInteraction,
+  operationFailure,
   permissionTool,
   type ProjectSelection,
   route,
@@ -111,6 +112,7 @@ export function createShellState(
     build?: string;
     policy?: import("@otk/protocol").ClientRequestPolicy;
     confirm(message: string): Promise<boolean>;
+    reportOperation: import("@otk/client").OperationReportPort;
     promptCommitted?(message: import("@otk/protocol").UserMessage): void;
   },
 ): ShellState {
@@ -152,6 +154,20 @@ export function createShellState(
     `otk.disclosure.program:${JSON.stringify([scope, id])}`;
   const disclosures = createDisclosures({
     factory: solidState,
+    onSaveFailure: (kind, { scope, id }, cause) =>
+      o.reportOperation(operationFailure(cause, {
+        facts: {
+          actionLabel: "Saving tree layout",
+          target: kind === "projectBranch"
+            ? { sidecarId: scope, directory: id }
+            : kind === SESSION_TREE_DISCLOSURES.session
+            ? { sidecarId: scope, sessionID: id }
+            : kind === SESSION_TREE_DISCLOSURES.task
+            ? { sidecarId: scope }
+            : undefined,
+        },
+        taskID: kind === SESSION_TREE_DISCLOSURES.task ? id : undefined,
+      })),
     durable: {
       [SESSION_TREE_DISCLOSURES.session]: treeStore("session"),
       [SESSION_TREE_DISCLOSURES.task]: treeStore("task"),
@@ -202,6 +218,7 @@ export function createShellState(
     (id) => resources.inbox(id).entities,
     disclosures,
     (scope) => panel.retire(scope),
+    o.reportOperation,
   );
   const [workNow, setWorkNow] = createSignal<number>();
   const workClock = createWorkClock(setWorkNow);
@@ -407,6 +424,7 @@ export function createShellState(
   );
   const forkNotes = createForkNotes(solidState);
   const branchHistory = connectBranchHistory({
+    reportOperation: o.reportOperation,
     storage,
     drafts,
     factory: solidState,
@@ -417,6 +435,7 @@ export function createShellState(
   });
   const actions = createSessionActions({
     promptCommitted: o.promptCommitted,
+    reportOperation: o.reportOperation,
     resources,
     session,
     current,
@@ -480,6 +499,7 @@ export function createShellState(
   }
   const rename = createSessionRename({
     rename: actions.rename,
+    reportOperation: o.reportOperation,
     title: (target) =>
       resources.entry(target.sidecarId, target.sessionID)?.title,
     factory: solidState,
@@ -487,6 +507,7 @@ export function createShellState(
   reload.register("rename", rename);
   const projectRename = createProjectRename({
     update: (target, name) => resources.updateProject(target, { name }),
+    reportOperation: o.reportOperation,
     label: (target) =>
       resources.checkoutLabel(target.sidecarId, target.directory),
     factory: solidState,
@@ -499,6 +520,7 @@ export function createShellState(
     },
   });
   const revert = createSessionRevert({
+    reportOperation: o.reportOperation,
     session,
     actions,
     drafts,
@@ -574,6 +596,7 @@ export function createShellState(
     factory: solidState,
     presence: () => ({ focused: focused(), visible: visible() }),
     confirm: o.confirm,
+    reportOperation: o.reportOperation,
   });
   const transcriptScopes = createTranscriptScopes({ resources, session });
   createEffect(() => {

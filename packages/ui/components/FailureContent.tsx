@@ -16,6 +16,35 @@ export interface FailureFeedbackRow {
   actions: readonly FittedAction[];
 }
 
+/** Safe facts shared by the native record and the notification card. */
+export function FailureDetailsFacts(
+  props: { failure: FailurePresentation },
+): Element {
+  return (
+    <>
+      <Show
+        when={props.failure.value.diagnosticID !== "validation"}
+        fallback={
+          <p class="otk-failure-diagnostic">No diagnostic ID supplied</p>
+        }
+      >
+        <div class="otk-failure-diagnostic">
+          <span>Diagnostic ID</span>
+          <code
+            class="otk-control-label"
+            title={props.failure.value.diagnosticID}
+          >
+            {props.failure.value.diagnosticID}
+          </code>
+        </div>
+      </Show>
+      <Show when={props.failure.details}>
+        {(details) => <p class="otk-failure-diagnostic">{details()}</p>}
+      </Show>
+    </>
+  );
+}
+
 /** One presentation of failure facts. Containers choose density, never wording. */
 export default function FailureContent(
   props:
@@ -59,32 +88,13 @@ export default function FailureContent(
       </Show>
     </div>
   );
-  const diagnostic = () => (
-    <div class="otk-failure-diagnostic">
-      <Show
-        when={props.failure.value.diagnosticID !== "validation"}
-        fallback={<span>No diagnostic ID supplied</span>}
-      >
-        <span>Diagnostic ID</span>
-        <code
-          class="otk-control-label"
-          title={props.failure.value.diagnosticID}
-        >
-          {props.failure.value.diagnosticID}
-        </code>
-      </Show>
-    </div>
-  );
   const detailBody = () => (
     <ScrollRegion axis="y" class="otk-failure-detail-body">
       <div class="otk-failure-disclosed-reason">{reason()}</div>
       <Show when={props.placement === "record" && props.time !== undefined}>
         <Clock at={props.time!} class="otk-failure-time" />
       </Show>
-      {diagnostic()}
-      <Show when={props.failure.details}>
-        {(details) => <p class="otk-failure-diagnostic">{details()}</p>}
-      </Show>
+      <FailureDetailsFacts failure={props.failure} />
     </ScrollRegion>
   );
   const details = () => (

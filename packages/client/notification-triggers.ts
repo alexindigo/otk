@@ -49,13 +49,13 @@ function diagnosticFacts(
   entry: IndexEntry,
 ): Pick<Facts, "error" | "observations" | "errorIdentity"> {
   const { diagnostic } = decodeIndexObservation(entry);
-  const errors = diagnostic["errorState"]?.observations.filter((item) =>
-    !item.cleared
-  );
+  const all = diagnostic.errorState?.observations;
+  const errors = all?.filter((item) => !item.cleared && item.source !== "http");
+  const error = all?.length && !errors?.length ? undefined : diagnostic.error;
   return {
-    error: diagnostic.error,
+    error,
     observations: errors,
-    errorIdentity: JSON.stringify(errors ?? diagnostic.error ?? ""),
+    errorIdentity: JSON.stringify(errors ?? error ?? ""),
   };
 }
 const facts = (entry?: IndexEntry): Facts | undefined => {
@@ -496,6 +496,9 @@ export class NotificationTriggers {
       const failures = (entry.observations?.length
         ? entry.observations
         : [terminalObservation])
+        .filter((observation) =>
+          observation?.source !== "http"
+        )
         .map((observation) =>
           sessionFailure(
             observation,
@@ -514,9 +517,7 @@ export class NotificationTriggers {
               },
             },
           )
-        ).filter((value) =>
-          value !== undefined
-        );
+        ).filter((value) => value !== undefined);
       const latest = failures.at(-1);
       if (latest) {
         failure = failureNote(

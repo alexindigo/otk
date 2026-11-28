@@ -39,7 +39,7 @@ export default function ConnectionStatus(
     <Show when={feedback()}>
       {(feedback) => (
         <Show
-          when={feedback().failure || feedback().action}
+          when={feedback().action}
           fallback={
             <ChromeMeta class={classes()} role="status">
               {feedback().text}
@@ -48,20 +48,9 @@ export default function ConnectionStatus(
         >
           <FeedbackStatus
             class={classes()}
-            subgrid={props.subgrid && !!feedback().failure}
+            subgrid={props.subgrid}
             compact={props.compact}
-            feedback={{
-              ...feedback(),
-              ...(feedback().failure && props.onSettings
-                ? {
-                  action: {
-                    label: "Server settings",
-                    description: "Server connection - open its settings.",
-                    run: () => props.onSettings?.(),
-                  },
-                }
-                : {}),
-            }}
+            feedback={feedback()}
           />
         </Show>
       )}

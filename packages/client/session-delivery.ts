@@ -11,6 +11,8 @@ import type { Selection } from "./session.ts";
 import {
   errorFeedback,
   failureValue,
+  operationFailure,
+  type OperationReportPort,
   presentFailure,
 } from "./failure-features.ts";
 import type { Feedback } from "./failures.ts";
@@ -73,6 +75,7 @@ export interface SessionDelivery {
 /** Source-free submission receipts borrow the canonical projection and read owner. */
 export function createSessionDelivery(input: {
   target: Selection;
+  reportOperation?: OperationReportPort;
   title(): string | undefined;
   transcript(): TranscriptOwner | undefined;
   withdraw?(messageID: string): Promise<WithdrawReceipt>;
@@ -123,7 +126,16 @@ export function createSessionDelivery(input: {
     stopUnconfirmed?: boolean;
   };
   const watches = new Map<string, Watch>();
+  const observations = new Map<string, () => void>();
   const observe = (id: string, outcome: SendOutcome) => {
+    if (
+      outcome.kind === "committed" || outcome.kind === "started" ||
+      outcome.kind === "withdrawn" || outcome.kind === "refused" ||
+      outcome.kind === "failed" && outcome.certainty === "definite"
+    ) {
+      observations.get(id)?.();
+      observations.delete(id);
+    }
     const watch = watches.get(id);
     if (!watch) return;
     if (
@@ -140,6 +152,40 @@ export function createSessionDelivery(input: {
   const finish = (id: string, outcome: SendOutcome) => {
     const restored = observe(id, outcome);
     const pending = outcomes.get(id);
+    if (
+      outcome.kind === "unconfirmed" ||
+      outcome.kind === "failed" && outcome.certainty === "uncertain"
+    ) {
+      const facts = {
+        actionLabel: "Sending message",
+        reason: outcome.reason,
+        target: { ...input.target, label: input.title() },
+        outcome: "unknown" as const,
+        recovery:
+          "Check the session's latest messages before sending it again.",
+      };
+      const retry = outcome.kind === "failed" ? outcome.retry : undefined;
+      const retire = input.reportOperation?.(
+        operationFailure(
+          new RequestFailure(
+            outcome.failure ?? {
+              code: "send.unconfirmed",
+              diagnosticID: id,
+              retry: "none",
+              facts,
+            },
+          ),
+          {
+            facts,
+            occurrence: outcome.kind === "failed" && outcome.failure
+              ? outcome.failure.diagnosticID
+              : id,
+            recover: retry && { label: "Retry", run: retry },
+          },
+        ),
+      );
+      if (retire) observations.set(id, retire);
+    }
     if (!pending) return restored;
     outcomes.delete(id);
     pending.resolve(outcome);
@@ -296,21 +342,26 @@ export function createSessionDelivery(input: {
       const entry = "message" in saved ? saved : undefined;
       const id = "message" in saved ? saved.message.id : saved.messageID;
       if (!result && entry?.dispatched === false) {
+        const failure: import("@otk/protocol").PublicFailure = {
+          code: "send.not-submitted",
+          retry: "new-intent",
+          diagnosticID: entry.intent.key,
+          facts: {
+            actionLabel: "Sending prompt",
+            target: { ...input.target, label: input.title() },
+            reason: "The page reloaded before this message was sent.",
+            recovery:
+              "The message is retained here. Copy it to the composer to send it.",
+          },
+        };
+        input.reportOperation?.(operationFailure(new RequestFailure(failure)));
         transcript?.send?.({
           ...entry,
           phase: "failed",
-          feedback: presentFailure({
-            code: "send.not-submitted",
-            retry: "new-intent",
-            diagnosticID: entry.intent.key,
-            facts: {
-              actionLabel: "Sending prompt",
-              target: { ...input.target, label: input.title() },
-              reason: "The page reloaded before this message was sent.",
-              recovery:
-                "The message is retained here. Copy it to the composer to send it.",
-            },
-          }, { surface: "record", view: input.target }),
+          feedback: presentFailure(failure, {
+            surface: "record",
+            view: input.target,
+          }),
         });
         return;
       }

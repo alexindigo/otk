@@ -113,7 +113,7 @@ test("composer.deleted-recall-rejects-with-complete-draft-and-no-send", {
   await expect(chips(page)).toHaveCount(1);
   await state.native(`/session/${source.id}`, "DELETE");
   await send(page).click();
-  await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
+  await expect(page.locator(".otk-toast")).toHaveCount(
     1,
   );
   await expect(prompt(page)).toHaveValue("Keep this recalled draft");
@@ -152,10 +152,10 @@ test("composer.definitive-recall-rejection-is-one-visible-failure", {
   );
   await expect(page.locator(".otk-composer-notice")).toHaveCount(0);
   await prompt(page).press("ArrowUp");
-  await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
+  await expect(page.locator(".otk-toast")).toHaveCount(
     1,
   );
-  await expect(page.locator(".otk-composer-notice [role=alert]"))
+  await expect(page.locator(".otk-toast"))
     .toContainText("Unknown method: fixture.history.unavailable");
   await expect(prompt(page)).toHaveValue("");
   await expect(chips(page)).toHaveCount(0);

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { FailureTarget } from "@otk/protocol";
+import { type FailureTarget, requestFailureFacts } from "@otk/protocol";
 import {
   commandFailureFacts,
   errorFeedback,
   failureValue,
+  operationFailure,
+  type OperationReportPort,
 } from "./failure-features.ts";
-import type { Feedback } from "./failures.ts";
+import { type Feedback, RequestReleased } from "./failures.ts";
 import {
   type CommandArguments,
   freezeCommandArguments,
@@ -130,6 +132,7 @@ export class CommandHub {
     readonly context: () => CommandContext = () => ({}),
     readonly keys: (id: string) => string[] = () => [],
     readonly confirm?: (message: string) => boolean | Promise<boolean>,
+    readonly reportOperation?: OperationReportPort,
   ) {}
   register<A = void, R = unknown>(
     command: CommandDefinition<A, R>,
@@ -234,7 +237,47 @@ export class CommandHub {
     args?: unknown,
     context: CommandContext = this.context(),
   ): Promise<R> {
-    return await this.#run<R>(id, args, context, false);
+    return await this.#invoke<R>(
+      id,
+      args,
+      context,
+      false,
+      this.#commands.get(id)?.title,
+    );
+  }
+  async #invoke<R>(
+    id: string,
+    args: unknown,
+    context: CommandContext,
+    confirmed: boolean,
+    title?: string,
+  ): Promise<R> {
+    const fields = args && typeof args === "object"
+      ? args as Record<string, unknown>
+      : {};
+    const sidecar = typeof fields.sidecarId === "string"
+      ? fields.sidecarId
+      : context.sidecar;
+    const facts = requestFailureFacts(id, args, sidecar);
+    const target = {
+      ...facts.target,
+      sessionID: facts.target?.sessionID ??
+        (sidecar === context.sidecar && !facts.target?.directory
+          ? context.session
+          : undefined),
+    };
+    const report = this.#commands.get(id)?.scope !== "control";
+    try {
+      return await this.#run<R>(id, args, context, confirmed);
+    } catch (cause) {
+      if (report) {
+        this.reportOperation?.(operationFailure(cause, {
+          facts: { ...commandFailureFacts({ id, title }), target },
+          taskID: typeof fields.taskID === "string" ? fields.taskID : undefined,
+        }));
+      }
+      throw cause;
+    }
   }
   /** Bind a control to the command owner and its consumer-observed result.
    * Legacy run() ports remain for M6 migration; controls cannot infer success
@@ -312,7 +355,7 @@ export class CommandHub {
     if (command.context?.confirm && !confirmed) {
       if (!this.confirm) throw new Error("Command confirmation is unavailable");
       if (!await this.confirm(command.context.confirm(args))) {
-        throw new Error("Command cancelled");
+        throw new RequestReleased("Command cancelled");
       }
       if (this.#commands.get(id) !== command) {
         throw new Error("This action is no longer available.");
@@ -341,7 +384,13 @@ export class CommandHub {
       item.key === action.key
     );
     if (!current) throw new Error("This action is no longer available.");
-    return await this.#run<R>(current.id, current.args, this.context(), true);
+    return await this.#invoke<R>(
+      current.id,
+      current.args,
+      this.context(),
+      true,
+      current.title,
+    );
   }
   /** Data-only menu projection; execution always rechecks the ordinary command. */
   contextActions(

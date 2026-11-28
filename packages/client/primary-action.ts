@@ -99,7 +99,11 @@ export interface ComposerFacts extends SessionActivity {
   supported: boolean;
   stopSupported: boolean;
   content: boolean;
-  chips: readonly { pending?: boolean; error?: unknown }[];
+  chips: readonly {
+    pending?: boolean;
+    error?: unknown;
+    validation?: "upload-size";
+  }[];
   sending: boolean;
   /** Explicit local commands are input, not a native submission. */
   local?: boolean;
@@ -157,7 +161,7 @@ export function composerAction(
         ? kind === "send" ? "Reconnecting - message kept" : "Reconnect to send"
         : !facts.supported
         ? "Sending is not supported here"
-        : facts.chips.some((chip) => chip.error)
+        : facts.chips.some((chip) => chip.error || chip.validation)
         ? "Remove or retry the failed attachment"
         : facts.chips.some((chip) => chip.pending)
         ? "Waiting for attachment"

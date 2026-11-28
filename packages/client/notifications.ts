@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestAgeText } from "./format.ts";
+import type { FailureTarget } from "@otk/protocol";
 export interface NotificationLocation {
   readonly project: { readonly name: string; readonly color?: string };
-  readonly task: string;
-  readonly session: string;
+  readonly task?: string;
+  readonly session?: string;
 }
 export interface NoteSession {
   readonly sidecar: string;
@@ -26,6 +27,10 @@ export interface Note {
     | "info"
     | "server";
   readonly sessionRef?: NoteSession;
+  /** App operations never use attention channel or viewed-session policy. */
+  readonly operation?: Readonly<FailureTarget & { taskID?: string }>;
+  readonly lifetime?: "sticky" | "timed";
+  readonly createdAt?: number;
   /** A delivery snapshot borrowed from the target's project and task owners. */
   readonly location?: NotificationLocation;
   readonly title: string;
@@ -50,6 +55,8 @@ export interface NoteDelivery {
 }
 export interface NotificationChannel {
   readonly id: string;
+  /** This channel can replace a live delivery without remounting its surface. */
+  readonly updateInPlace?: boolean;
   available(): boolean;
   deliver(note: Note, delivery: NoteDelivery): void;
   retract(id: string): void;
@@ -78,7 +85,10 @@ export class NotificationHub {
     readonly policy: NotificationPolicy,
     readonly run: (command: string, args?: unknown) => Promise<unknown>,
     readonly error: (error: unknown, note?: Note, action?: NoteAction) => void,
-    readonly locate?: (target: NoteSession) => NotificationLocation | undefined,
+    readonly locate?: (
+      target: NoteSession,
+      operation?: Note["operation"],
+    ) => NotificationLocation | undefined,
   ) {}
   registerChannel(channel: NotificationChannel): () => void {
     if (!channel.id || this.#channels.has(channel.id)) {
@@ -98,14 +108,24 @@ export class NotificationHub {
     return this.#notes.get(note.id)?.note === note;
   }
   publish(input: Note): Note {
-    return this.#publish(input, true);
+    // A new episode can occupy the same presentation slot. Keep the channel
+    // mounted without inheriting the previous episode's dismissal or actions.
+    const previous = input.dismissalKey ? this.#notes.get(input.id) : undefined;
+    return this.#publish(input, true, undefined, previous);
   }
-  #publish(input: Note, fresh: boolean, dismissed?: ReadonlySet<string>): Note {
-    this.retract(input.id);
-    const location = (input.sessionRef && this.locate?.(input.sessionRef)) ??
-      input.location;
+  #publish(
+    input: Note,
+    fresh: boolean,
+    dismissed?: ReadonlySet<string>,
+    previous?: ActiveNote,
+  ): Note {
+    if (!previous) this.retract(input.id);
+    const location = input.location ??
+      (input.sessionRef && this.locate?.(input.sessionRef, input.operation));
     const note: Note = Object.freeze({
       ...input,
+      createdAt: input.createdAt ?? Date.now(),
+      operation: input.operation && Object.freeze({ ...input.operation }),
       detail: input.detail === undefined
         ? undefined
         : structuredClone(input.detail),
@@ -137,7 +157,18 @@ export class NotificationHub {
       ),
     };
     this.#notes.set(note.id, active);
+    const preserved = [];
+    if (previous) {
+      for (const id of previous.deliveries.keys()) {
+        const channel = this.#channels.get(id);
+        if (channel?.updateInPlace) preserved.push(channel);
+        else channel?.retract(note.id);
+      }
+    }
     this.#route(active, fresh);
+    for (const channel of preserved) {
+      if (!active.deliveries.has(channel.id)) channel.retract(note.id);
+    }
     return note;
   }
   replace(previous: Note, input: Note): Note | undefined {
@@ -148,6 +179,9 @@ export class NotificationHub {
         false,
         previous.id === input.id && previous.dismissalKey === input.dismissalKey
           ? active.dismissed
+          : undefined,
+        input.id === previous.id && input.dismissalKey === previous.dismissalKey
+          ? active
           : undefined,
       )
       : undefined;
@@ -175,7 +209,9 @@ export class NotificationHub {
   removeSidecar(sidecar: string, preserve?: (note: Note) => boolean): void {
     for (const active of this.#notes.values()) {
       if (
-        active.note.sessionRef?.sidecar === sidecar && !preserve?.(active.note)
+        (active.note.sessionRef?.sidecar === sidecar ||
+          active.note.operation?.sidecarId === sidecar) &&
+        !preserve?.(active.note)
       ) {
         this.retract(active.note.id);
       }

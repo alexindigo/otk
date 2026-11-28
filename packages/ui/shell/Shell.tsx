@@ -31,6 +31,7 @@ import {
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
+  sameView,
   shellTitle,
 } from "@otk/client";
 
@@ -82,7 +83,10 @@ import { registerSessionActionCommands } from "./commands/session-actions.ts";
 import { registerCodeBlockCommands } from "../features/code-blocks.tsx";
 import { registerFileCommands } from "../features/file-paths.tsx";
 import { registerWorkCommands } from "../features/work.tsx";
-import { applicationNotifications } from "./notifications.ts";
+import {
+  applicationNotifications,
+  operationReportsDuringStartup,
+} from "./notifications.ts";
 import { registerServerCommands } from "./commands/server.ts";
 import { permissionNotificationDetail } from "../features/permission-notification.tsx";
 import { CommandProvider } from "../keyboard/context.tsx";
@@ -141,6 +145,8 @@ export default function Shell(
   const { parts, panels, tools } = useUiRegistries();
   const confirmCommand = (message: string): Promise<boolean> =>
     confirmAction(commands, message);
+  const operationPort = operationReportsDuringStartup();
+  const reportOperation = operationPort.report;
   const {
     reload,
     resources,
@@ -167,6 +173,7 @@ export default function Shell(
     policy: props.policy,
     build: props.build,
     confirm: confirmCommand,
+    reportOperation,
     promptCommitted: (message) => recentModel(message),
   });
   const {
@@ -192,7 +199,6 @@ export default function Shell(
     fail: (cause) => navigation.fail(cause),
   });
   const settings = () => navigation.state.settings;
-  const error = () => navigation.state.error;
   const project = () => navigation.state.project;
   const { fail, navigate, openProject } = navigation;
   const target = (direction: "back" | "forward") =>
@@ -223,6 +229,7 @@ export default function Shell(
   const forwardTarget = createMemo(() => target("forward"));
   const [dialog, setDialog] = createSignal("");
   const now = sidebarTime(30_000);
+  const [modalLayer, setModalLayer] = createSignal<HTMLDialogElement>();
   const [root, setRoot] = createSignal<HTMLDivElement>();
   const [leftRail, setLeftRail] = createSignal<HTMLElement>();
   const layout = () => toggles.state.prefs.shellLayout;
@@ -234,12 +241,6 @@ export default function Shell(
       : layout().rightCollapsed
       ? "Open right panel"
       : "Collapse right panel";
-  const [transcriptLayer, setTranscriptLayer] = createSignal<HTMLDivElement>();
-  const mountTranscriptLayer = (stage: HTMLDivElement) => {
-    setTranscriptLayer(stage);
-    return () =>
-      setTranscriptLayer((current) => current === stage ? undefined : current);
-  };
   const commands = new CommandHub(
     () => ({
       sidecar: session.state.selection?.sidecarId,
@@ -253,6 +254,7 @@ export default function Shell(
         row.key
       ),
     confirmCommand,
+    (report) => notifications.report(report),
   );
   const keyboard = createKeyboard(commands, fail, isMacKeyboard());
   const leaveSheet = async () => {
@@ -318,7 +320,18 @@ export default function Shell(
     entities: resources.entities,
     locate: resources.notificationLocation,
     observeEntries: resources.observeEntries,
+    revealRecord: async (target, messageID) => {
+      if (!sameView(session.state.selection, target)) {
+        await commands.run("session.open", target);
+      }
+      await leaveSheet();
+      // Never use the mounted reveal command for a different conversation.
+      if (sameView(session.state.selection, target)) {
+        await commands.run("transcript.reveal", { messageID });
+      }
+    },
   });
+  operationPort.attach(notifications.report);
   createEffect(
     () =>
       toggles.state.prefs["notify.badge"]
@@ -371,9 +384,6 @@ export default function Shell(
       ] as const,
     () => notifications.update(),
   );
-  createEffect(() => error(), (text) => {
-    if (text) notifications.error(text);
-  });
   for (
     const command of [
       {
@@ -760,6 +770,7 @@ export default function Shell(
       <CommandProvider
         commands={commands}
         keyboard={keyboard}
+        reportOperation={notifications.report}
         failureOwned={(cause) =>
           resources.ownsFailure?.(cause) || terminalRunFailureOwned(cause)}
       >
@@ -1152,7 +1163,6 @@ export default function Shell(
                                 >
                                   <SessionView
                                     work={work}
-                                    mountTranscriptLayer={mountTranscriptLayer}
                                     sidecarId={target.sidecarId}
                                     revert={session.state.content.revert}
                                     rollback={revert}
@@ -1341,9 +1351,9 @@ export default function Shell(
               />
             </div>
             <Show when={root()}>
-              <Portal mount={transcriptLayer() ?? root()}>
+              {/* Native modal inertness changes custody, not the fixed frame anchor. */}
+              <Portal mount={modalLayer() ?? root()}>
                 <Toasts
-                  layout={transcriptLayer() ? "layer" : undefined}
                   model={notifications.toast}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
@@ -1355,7 +1365,7 @@ export default function Shell(
                 />
               </Portal>
             </Show>
-            <DialogHost onChange={setDialog} />
+            <DialogHost onChange={setDialog} onModal={setModalLayer} />
             <ContextMenu
               root={root()!}
               control={(openFor) => openFileMenu = openFor}

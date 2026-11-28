@@ -16,7 +16,12 @@ import {
   usageTool,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import {
+  type FailureValue,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 import type { SidecarConnection } from "./connection.ts";
 import { type ClientIndex, createIndex } from "./index.ts";
 import { createTurnPricing, type TurnUsage } from "./usage.ts";
@@ -74,6 +79,7 @@ export function createSessionUsage(
   connection: (id: string) => SidecarConnection,
   factory: StateFactory = createState,
   metadata?: (target: UsageTarget) => IndexEntry | undefined,
+  reportOperation?: OperationReportPort,
 ): SessionUsageOwner {
   const state: UsageState = { entries: {} };
   const binding = factory({ revision: 0 });
@@ -121,6 +127,7 @@ export function createSessionUsage(
     pendingDemand?: Demand;
     refreshDemand?: Demand;
     retry?: ReturnType<typeof setTimeout>;
+    retireFailure?: () => void;
   }
   const resources = new Map<string, Resource>();
   const notify = () =>
@@ -340,6 +347,8 @@ export function createSessionUsage(
         resource.positions = candidate.positions;
         resource.clock = candidate.clock;
         resource.minimum = value.version;
+        resource.retireFailure?.();
+        resource.retireFailure = undefined;
         publish(key, resource);
       } catch (error) {
         if (resources.get(key) === resource && !abort.signal.aborted) {
@@ -347,7 +356,17 @@ export function createSessionUsage(
             resource.again = true;
             return;
           }
-          publish(key, resource, false, failureValue(error));
+          const failure = failureValue(error, {
+            actionLabel: "Loading usage details",
+            target: resource.target,
+          });
+          if (failure && !resource.retireFailure) {
+            const retire = reportOperation?.(operationFailure(failure, {
+              severity: "quiet",
+            }));
+            if (retire) resource.retireFailure = retire;
+          }
+          publish(key, resource, false, failure);
           schedule(resource);
         }
       } finally {

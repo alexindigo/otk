@@ -13,6 +13,8 @@ Deno.test("server notes are selected from continuity and use one action and dism
     title: "Can't reach OTK",
     body: "Retrying. Drafts are kept.",
     dismissalKey: "unreachable:12",
+    lifetime: "sticky",
+    operation: { sidecarId: "x", label: "OTK" },
     actions: [{
       label: "Reload",
       command: "server.reload",
@@ -28,6 +30,7 @@ Deno.test("server notes are selected from continuity and use one action and dism
       ...note(offline)!,
       title: "Can't reach Lab",
       body: "Still offline",
+      operation: { sidecarId: "x", label: "Lab" },
     },
   );
   assertEquals(note({ kind: "updated", build: "b" }), {

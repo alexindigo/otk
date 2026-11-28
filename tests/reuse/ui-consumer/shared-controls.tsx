@@ -20,6 +20,9 @@ import {
   elapsed,
   exactCount,
   type MergedEntry,
+  NotificationHub,
+  operationFailureNote,
+  type OperationReportPort,
   type SessionDelivery,
   type SidecarState,
 } from "@otk/client";
@@ -66,6 +69,7 @@ import {
   registerPatchTool,
   registerTaskDialogs,
   registerTextPart,
+  registerToastChannel,
   registerToolPart,
   registerUnknownPart,
   RightPanel,
@@ -75,6 +79,7 @@ import {
   Sidebar,
   solidState,
   TimeText,
+  Toasts,
   ToolLine,
   ToolOutput,
   ToolPath,
@@ -239,6 +244,17 @@ export function PickerLifetime(): Element {
 
 export function LayoutTabs(props: { onTheme(id: string): void }): Element {
   const commands = new CommandHub();
+  const hub = new NotificationHub(
+    () => ({ channels: ["toast"] }),
+    () => Promise.resolve(),
+    () => {},
+  );
+  const toast = registerToastChannel(hub);
+  const reportOperation: OperationReportPort = (report) => {
+    const note = operationFailureNote(report);
+    if (note) hub.publish(note);
+  };
+  onCleanup(toast.stop);
   const entries: MergedEntry[] = Array.from({ length: 12 }, (_, i) => ({
     id: `tstv1-independent-${i}`,
     parentID: i ? `tstv1-independent-${i - 1}` : undefined,
@@ -288,7 +304,7 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
     call: () => Promise.reject(new Error("Unexpected task mutation")),
   }, "/independent");
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={reportOperation}>
       <button
         type="button"
         data-theme-dark
@@ -329,11 +345,17 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
         inbox={inbox}
         rename={rename}
         ready
-        onOpen={() => true}
+        onOpen={() => {
+          if (new URLSearchParams(location.search).has("reject-tab-control")) {
+            throw new Error("Tab control fixture refused");
+          }
+          return true;
+        }}
         onEmpty={() => true}
         onCreateSession={() => Promise.resolve()}
         actions={actions}
       />
+      <Toasts model={toast.model} onMore={() => {}} />
     </CommandProvider>
   );
 }
@@ -758,6 +780,17 @@ export function InteractionFailures(
   props: { onTheme(id: string): void },
 ): Element {
   const ui = createUiRegistries(), commands = new CommandHub();
+  const hub = new NotificationHub(
+    () => ({ channels: ["toast"] }),
+    () => Promise.resolve(),
+    () => {},
+  );
+  const toast = registerToastChannel(hub);
+  const reportOperation: OperationReportPort = (report) => {
+    const note = operationFailureNote(report);
+    if (note) hub.publish(note);
+  };
+  onCleanup(toast.stop);
   registerGenericTool(ui.tools);
   registerUnknownPart(ui.parts);
   registerTextPart(ui.parts);
@@ -779,7 +812,7 @@ export function InteractionFailures(
     }),
   });
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={reportOperation}>
       <UiProvider registries={ui}>
         <main
           style={{
@@ -925,6 +958,7 @@ export function InteractionFailures(
             />
           </SessionProvider>
         </main>
+        <Toasts model={toast.model} onMore={() => {}} />
       </UiProvider>
     </CommandProvider>
   );

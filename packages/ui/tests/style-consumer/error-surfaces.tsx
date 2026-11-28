@@ -231,7 +231,7 @@ export default function ErrorSurfaces() {
             <ProjectChip
               directory="/home/tester/projects/error-review"
               name="error-review"
-              feedback={save}
+              pending
             />
           </header>
           <section data-review-region="record">

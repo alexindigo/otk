@@ -117,6 +117,7 @@ export function createSession(
   entities?: (server: string) => import("./entity-state.ts").EntityStateStore,
   disclosures?: import("./disclosure.ts").Disclosures,
   retireTranscriptScope?: (scope: string) => void,
+  reportOperation?: import("./failure-features.ts").OperationReportPort,
 ): ClientSession {
   const store = factory<SessionState>({
     content: emptyContent(),
@@ -130,6 +131,7 @@ export function createSession(
     connection,
     factory,
     (t) => entry(t.sidecarId, t.sessionID),
+    reportOperation,
   );
   const transcripts = createTranscripts({
     connection,
@@ -139,6 +141,7 @@ export function createSession(
     entities,
     disclosures,
     retireScope: retireTranscriptScope,
+    reportOperation,
   });
   let selected: Selection | undefined, resource: TranscriptOwner | undefined;
   let release: (() => void) | undefined,

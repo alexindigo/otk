@@ -19,7 +19,6 @@ import { CloseIcon, RevertIcon } from "./ChromeIcons.tsx";
 import ActivityIndicator from "./ActivityIndicator.tsx";
 import FailureContent from "./FailureContent.tsx";
 import { branchCopyRecoveryActions } from "./SavedBranches.tsx";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 import ChangeCounts from "./ChangeCounts.tsx";
 import ToolPath from "./tools/ToolPath.tsx";
 import RecordList from "./RecordList.tsx";
@@ -328,9 +327,6 @@ export function RevertConfirmation(props: { owner: SessionRevert }): Element {
           </div>
         )}
       </For>
-      <Show when={props.owner.state.error}>
-        <FeedbackStatus error={props.owner.state.error} singleLine />
-      </Show>
       <div class="otk-control-row">
         <button
           {...tooltip(

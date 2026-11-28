@@ -120,12 +120,12 @@ export async function composerError(
         )
       ),
     ).toEqual(arrival);
-    const composerOwnsPointer = current.observations.some((report) =>
-      !report.cleared && report.failure?.facts?.origin === "composer"
-    );
     const pointer = page.locator(".otk-session-error");
-    await expect(pointer).toHaveCount(composerOwnsPointer ? 0 : 1);
-    if (!composerOwnsPointer) {
+    // The retained native event keeps its session pointer. An HTTP refusal
+    // neither paints a second pointer nor transfers custody to the composer.
+    const nativePointer = observation.source === "event";
+    await expect(pointer).toHaveCount(nativePointer ? 1 : 0);
+    if (nativePointer) {
       await expect(pointer).toHaveAttribute(
         "data-error-revision",
         String(current.revision),
@@ -141,6 +141,11 @@ export async function composerError(
         observation.failure?.facts?.reason ?? observation.message,
       );
     }
+    await expect(
+      page.locator(".otk-composer-notice").filter({
+        hasText: observation.failure?.facts?.reason ?? observation.message,
+      }),
+    ).toHaveCount(0);
   } else {
     await expect(page.locator(".otk-session-error")).toHaveAttribute(
       "data-error-revision",

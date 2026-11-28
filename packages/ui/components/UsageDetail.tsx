@@ -6,8 +6,7 @@ import { exactCount, type TurnUsage as Usage, usageTokens } from "@otk/client";
 import { timingExplanation, workingTimeValue } from "@otk/client";
 import TimeValue from "./TimeValue.tsx";
 import UsageCost from "./UsageCost.tsx";
-import { errorFeedback, type FailureValue } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import type { FailureValue } from "@otk/client";
 
 /** Presentation only; the usage owner supplies every call, price and clock. */
 export default function UsageDetail(
@@ -63,7 +62,7 @@ export default function UsageDetail(
         <Show
           when={props.usage}
           fallback={props.error
-            ? <FeedbackStatus feedback={errorFeedback(props.error)} />
+            ? <p>Usage unavailable</p>
             : <p>Loading usage breakdown...</p>}
         >
           {(usage) => (

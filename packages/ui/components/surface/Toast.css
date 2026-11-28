@@ -1,7 +1,13 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
-.otk-toast {
-  pointer-events: auto;
+:is(.otk-toast, .otk-toast-gap) {
+  pointer-events: none;
   display: flex;
   flex: 0 1 auto;
   min-height: 0;
+  inline-size: max-content;
+  max-inline-size: min(100%, 80rem);
+}
+.otk-toast-gap {
+  visibility: hidden;
+  pointer-events: none;
 }

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import {
-  createFailurePresenter,
-  createFormIntent,
-  type Feedback,
-} from "@otk/client";
+import { createFailurePresenter, createFormIntent } from "@otk/client";
 import "./Form.css" with { type: "text" };
 import {
   createContext,
@@ -17,13 +13,17 @@ import {
 } from "solid-js";
 import type { ComponentProps } from "@solidjs/web";
 import { nativeAttributes } from "./native-attributes.ts";
-import { ownedAction } from "../keyboard/context.tsx";
+import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
 import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
 import Select, { type SelectProps } from "./Select.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 const FormContext = createContext<
-  | { pending(): boolean; feedback(): Feedback | undefined; feedbackID: string }
+  | {
+    pending(): boolean;
+    invalid(): { name: string; text: string } | undefined;
+    feedbackID: string;
+  }
   | null
 >(null);
 export default function Form(
@@ -38,7 +38,7 @@ export default function Form(
     pending?: boolean;
     /** Read-only probes capture a value but do not lock the user's next edit. */
     editableWhilePending?: boolean;
-    feedback?: Feedback | null;
+    feedback?: import("@otk/client").Feedback | null;
     onCancel?(): Promise<void>;
     children: Element;
     onSubmit(form: FormData): Promise<void>;
@@ -53,6 +53,8 @@ export default function Form(
     presenter: createFailurePresenter(),
     diagnostic: (id, cause) => console.error("Form diagnostic", id, cause),
   });
+  const report = useOperationReporter();
+  const [invalid, setInvalid] = createSignal<{ name: string; text: string }>();
   const [revision, setRevision] = createSignal(0);
   onCleanup(intent.subscribe(() => setRevision(revision() + 1)));
   const state = () => {
@@ -60,13 +62,9 @@ export default function Form(
     return intent.state;
   };
   const pending = () => props.pending ?? state().pending;
-  const feedback = () =>
-    props.feedback === undefined
-      ? state().feedback
-      : props.feedback ?? undefined;
   const context = {
     pending: () => pending() && !props.editableWhilePending,
-    feedback,
+    invalid,
     feedbackID: createUniqueId(),
   };
   let status: { focus(): void } | undefined, button!: HTMLButtonElement;
@@ -81,13 +79,34 @@ export default function Form(
   const submit = async (event: SubmitEvent) => {
     event.preventDefault();
     if (pending()) return;
-    const data = new FormData(event.currentTarget as HTMLFormElement);
+    const form = event.currentTarget as HTMLFormElement;
+    for (const field of form.elements) {
+      if (
+        !(field instanceof HTMLInputElement ||
+          field instanceof HTMLTextAreaElement ||
+          field instanceof HTMLSelectElement) ||
+        !field.willValidate || field.validity.valid
+      ) continue;
+      const reason = field.validity.valueMissing
+        ? "Fill in this field."
+        : field.validity.typeMismatch && field instanceof HTMLInputElement &&
+            field.type === "url"
+        ? "Enter a complete URL, including http:// or https://."
+        : field.validationMessage;
+      setInvalid({ name: field.name, text: reason });
+      field.focus();
+      return;
+    }
+    setInvalid(undefined);
+    const data = new FormData(form);
     const focus = event.submitter === document.activeElement;
     try {
       const work = intent.submit(data, send);
       if (focus) queueMicrotask(() => status?.focus());
       await work;
-    } catch { /* The client intent owns classified feedback. */ }
+    } catch (cause) {
+      report(cause, { actionLabel: props.submitLabel });
+    }
   };
   return (
     <FormContext value={context}>
@@ -97,6 +116,8 @@ export default function Form(
           "is-spacious": props.spacious,
         }]}
         onSubmit={submit}
+        novalidate
+        onInput={() => setInvalid(undefined)}
         aria-busy={pending() ? "true" : undefined}
       >
         <fieldset aria-label={props.title}>
@@ -130,12 +151,14 @@ export default function Form(
               props.cancelTooltip ??
                 "Form submission - cancel the current attempt.",
             )}
-            onClick={() => void cancel()}
+            onClick={() =>
+              void cancel().catch((cause) =>
+                report(cause, { actionLabel: "Cancelling operation" })
+              )}
           >
             Cancel
           </button>
         </Show>
-        <FieldFeedback id={context.feedbackID} action feedback={feedback()} />
       </form>
     </FormContext>
   );
@@ -146,22 +169,22 @@ function formField(
   described: () => unknown,
 ) {
   const form = useContext(FormContext),
-    id = form?.feedbackID ?? createUniqueId();
-  const feedback = () =>
-    typeof name() === "string" && form?.feedback()?.field === name()
-      ? form?.feedback()
+    id = createUniqueId();
+  const validation = () =>
+    typeof name() === "string" && form?.invalid()?.name === name()
+      ? form?.invalid()?.text
       : undefined;
   return {
     form,
     id,
-    feedback,
+    validation,
     get description() {
       const description = described();
       return [typeof description === "string" ? description : undefined, id]
         .filter(Boolean).join(" ");
     },
     get invalid(): "true" | undefined {
-      return feedback()?.kind === "error" ? "true" : undefined;
+      return validation() ? "true" : undefined;
     },
   };
 }
@@ -177,8 +200,8 @@ export function FormInput(props: ComponentProps<"input">): Element {
         aria-describedby={field.description}
         aria-invalid={field.invalid}
       />
-      <Show when={!field.form}>
-        <FieldFeedback id={field.id} feedback={field.feedback()} />
+      <Show when={field.validation()}>
+        <FieldFeedback id={field.id} validation={field.validation()} />
       </Show>
     </>
   );
@@ -197,8 +220,8 @@ export function FormTextarea(props: ComponentProps<"textarea">): Element {
         aria-describedby={field.description}
         aria-invalid={field.invalid}
       />
-      <Show when={!field.form}>
-        <FieldFeedback id={field.id} feedback={field.feedback()} />
+      <Show when={field.validation()}>
+        <FieldFeedback id={field.id} validation={field.validation()} />
       </Show>
     </>
   );
@@ -215,8 +238,8 @@ export function FormSelect(
         aria-describedby={field.description}
         aria-invalid={field.invalid}
       />
-      <Show when={!field.form}>
-        <FieldFeedback id={field.id} feedback={field.feedback()} />
+      <Show when={field.validation()}>
+        <FieldFeedback id={field.id} validation={field.validation()} />
       </Show>
     </>
   );

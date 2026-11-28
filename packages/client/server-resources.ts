@@ -173,7 +173,10 @@ export interface ServerResources {
   duplicateProjectName(name: string): boolean;
   checkoutLabel(sidecarId: string, directory: string): string;
   projectLabel(sidecarId: string, directory: string): string;
-  notificationLocation(target: NoteSession): NotificationLocation | undefined;
+  notificationLocation(
+    target: NoteSession,
+    operation?: import("./notifications.ts").Note["operation"],
+  ): NotificationLocation | undefined;
   updateProject(
     target: ProjectSelection & ProjectEditTarget,
     patch: ProjectPatch,
@@ -1172,18 +1175,26 @@ export function createServerResources(o: {
     projectProgress: (p) => o.index.progress(p.sidecarId, p.directory),
     checkoutLabel: (id, directory) => projectOwner(id).label(directory),
     projectLabel: (id, directory) => projectOwner(id).projectLabel(directory),
-    notificationLocation({ sidecar, session }) {
+    notificationLocation({ sidecar, session }, operation) {
       const entry = o.index.getMetadata(sidecar, session);
-      if (!entry) return undefined;
       const projects = projectOwner(sidecar);
-      const directory = projects.resolve(entry.directory, entry.projectID);
+      const source = operation?.directory ?? entry?.directory;
+      if (!source) return undefined;
+      const directory = projects.resolve(source, entry?.projectID);
       const project = { sidecarId: sidecar, directory };
       const model = tabs(project);
       model.update(tabInput(project));
-      const title = sessionTitle(session, entry.title);
+      const title = session
+        ? sessionTitle(session, entry?.title ?? operation?.label)
+        : undefined;
+      const task = operation?.taskID
+        ? model.tasks().find(({ id }) => id === operation.taskID)?.name
+        : session
+        ? model.taskTitleFor(session)
+        : undefined;
       return {
         project: projects.projectIdentity(directory),
-        task: model.taskTitleFor(session) ?? title,
+        task: task ?? (!operation ? title : undefined),
         session: title,
       };
     },

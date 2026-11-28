@@ -36,16 +36,20 @@ test.describe("pre-message rejection", () => {
       "Configuration rejected before send",
     );
     await expect(failure.locator(".otk-failure-recovery")).toHaveCount(0);
-    const notice = page.locator(".otk-operation-feedback");
-    await expect(notice.locator(".otk-record-row-label")).toHaveText(
-      "Not sent. Sending prompt failed",
+    const notice = page.locator(".otk-toast");
+    await expect(notice).toHaveCount(1);
+    await expect(notice.locator(".otk-toast-title")).toHaveText(
+      "Sending prompt failed",
     );
-    await expect(notice).not.toContainText("opencode.config.ts");
-    await expect(notice).not.toContainText("HTTP 400");
+    await expect(notice).toContainText("opencode.config.ts");
+    await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
+      0,
+    );
     await expect(editor).toHaveValue("Keep this unsent draft intact");
-    await notice.getByRole("button", { name: "Show error" })
+    await notice.getByRole("button", { name: "Dismiss notification" })
       .click();
-    await expect(failure.locator("xpath=ancestor::article")).toBeFocused();
+    await expect(notice).toHaveCount(0);
+    await expect(failure).toHaveCount(1);
     await expect(editor).toHaveValue("Keep this unsent draft intact");
     // 2.39: rejected input remains one failed local transcript entry, not a
     // native prompt. Refusal must retain both its input and the editable draft.
@@ -96,11 +100,12 @@ test.describe("pre-message rejection", () => {
     for (const text of ["x/y2", "x/y3", "HTTP 404"]) {
       await expect(record).toContainText(text);
     }
-    const notice = page.locator(".otk-operation-feedback");
-    await expect(notice.locator(".otk-record-row-label")).toHaveText(
-      "Not sent. Sending prompt failed",
+    const notice = page.locator(".otk-toast");
+    await expect(notice).toHaveCount(1);
+    await expect(notice.locator(".otk-toast-title")).toHaveText(
+      "Sending prompt failed",
     );
-    await expect(notice.getByRole("button", { name: "Show error" }))
+    await expect(notice.getByRole("button", { name: "Dismiss notification" }))
       .toBeVisible();
     await expect(editor).toHaveValue("Keep the model draft");
   });

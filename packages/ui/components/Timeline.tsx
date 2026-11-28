@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import "./Timeline.css" with { type: "text" };
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  onCleanup,
-  Show,
-} from "solid-js";
+import { createEffect, createMemo, createSignal, Show } from "solid-js";
 import type { CollectionState, Selection, TimelinePrompt } from "@otk/client";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import { contextTarget } from "./context-target.ts";
 import MessageFooter from "./MessageFooter.tsx";
 import SidebarRow from "./SidebarRow.tsx";
@@ -82,33 +75,22 @@ export default function Timeline(props: {
   onReveal(messageID: string): Promise<void>;
 }): import("solid-js").Element {
   const [selected, setSelected] = createSignal("");
-  const [error, setError] = createSignal<FailureValue>("");
-  let operation = 0;
-  onCleanup(() => {
-    operation++;
-  });
+  const report = useOperationReporter();
   const prompts = createMemo(() =>
     new Map(props.prompts.map((prompt) => [prompt.id, prompt]))
   );
   createEffect(() => props.session, () => {
-    operation++;
     setSelected("");
-    setError("");
   });
   const perform = async (action: () => Promise<void>) => {
-    const request = ++operation;
-    const session = props.session;
-    setError("");
+    const target = props.session;
     try {
       await action();
     } catch (error) {
-      if (session === props.session && request === operation) {
-        setError(
-          failureValue(error, {
-            actionLabel: "Revealing prompt in conversation",
-          }),
-        );
-      }
+      report(error, {
+        actionLabel: "Revealing prompt in conversation",
+        target,
+      });
     }
   };
   return (
@@ -174,9 +156,6 @@ export default function Timeline(props: {
             </Show>
           )}
         />
-      </Show>
-      <Show when={error()}>
-        <FeedbackStatus feedback={errorFeedback(error())} />
       </Show>
     </section>
   );

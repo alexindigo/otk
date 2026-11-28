@@ -27,7 +27,11 @@ import Message, { type MessageControl } from "./Message.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
-import { recordKindDisclosure, remaining } from "@otk/client";
+import {
+  recordKindDisclosure,
+  remaining,
+  sessionComposerFeedback,
+} from "@otk/client";
 import TimeText from "./TimeText.tsx";
 import { activeProgressRecord } from "@otk/client";
 import { PathProvider } from "./PathProvider.tsx";
@@ -44,7 +48,6 @@ import ComposerNotice, { ComposerActionNotice } from "./ComposerNotice.tsx";
 import OperationFeedback from "./OperationFeedback.tsx";
 import DraftRecoveryNotice from "./DraftRecoveryNotice.tsx";
 import PaneState from "./PaneState.tsx";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 import { bindFeedback } from "../state/feedback.ts";
 import { useSessionPorts } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
@@ -54,21 +57,16 @@ import SessionError from "./SessionError.tsx";
 import type { SessionErrorState } from "@otk/protocol";
 import {
   boundaryRepresentative,
-  contextualFailure,
   createRevertRecordProjection,
   createTranscriptInteraction,
   createTranscriptProjection,
-  errorFeedback,
   type FailureValue,
-  failureValue,
-  placeFailure,
   replyKey,
   RequestFailure,
   revertFlowBoundary,
   revertPresentation,
   revertRecordKey,
   savedBranchMatches,
-  sessionComposerFeedback,
   sessionResult,
   type SessionUsageOwner,
   type TranscriptOwner,
@@ -92,6 +90,7 @@ import {
   ownedAction,
   ownedCommand,
   useCommandPorts,
+  useOperationReporter,
 } from "../keyboard/context.tsx";
 import {
   replySourceIncomplete,
@@ -152,7 +151,6 @@ export default function SessionView(props: {
   strip?: import("@otk/client").RevertStrip;
   busy: boolean;
   retryState?: { attempt: number; message?: string; next?: number };
-  mountTranscriptLayer?(stage: HTMLDivElement): () => void;
   onOlder(): Promise<void>;
   onRetry(): Promise<void>;
   onDraft(value: DraftChange): Draft;
@@ -162,8 +160,6 @@ export default function SessionView(props: {
   activity: PromptProps["activity"];
   onStop: PromptProps["onStop"];
 }): Element {
-  let releaseTranscriptLayer: (() => void) | undefined;
-  onCleanup(() => releaseTranscriptLayer?.());
   const writeDraft = props.onDraft;
   const sessionPorts = useSessionPorts();
   const { composerDocks } = useUiRegistries();
@@ -179,8 +175,15 @@ export default function SessionView(props: {
   const failureTarget = () => ({
     sidecarId: props.sidecarId,
     sessionID: props.info?.id,
+    directory: props.info?.directory,
     label: props.info?.title,
   });
+  const report = useOperationReporter();
+  const revealFailure = (cause: unknown) =>
+    report(cause, {
+      actionLabel: "Revealing messages",
+      target: failureTarget(),
+    });
   let noticeControl: { focus(): void } | undefined;
   const [activationNotice, setActivationNotice] = createSignal<string>();
   const revealLifetime = new AbortController();
@@ -201,14 +204,22 @@ export default function SessionView(props: {
   const projection = () => props.transcript?.state ?? fallback();
   const messageIDs = createMemo(() => new Set(projection().messageIDs));
   const hasRecord = (id: string) => messageIDs().has(id);
-  const feedback = createMemo(() =>
-    sessionComposerFeedback(
-      props.diagnostics,
+  const feedback = createMemo(() => {
+    const value = rollbackPresentation().feedback;
+    const state = props.diagnostics;
+    const native = state?.observations.filter((observation) => {
+      const source = observation.failure?.facts?.record?.messageID;
+      if (observation.source === "http") return false;
+      return observation.failure?.code === "native.execution" ||
+        observation.source === "event" && !!source;
+    });
+    return sessionComposerFeedback(
+      state && { ...state, observations: native! },
       failureTarget(),
-      rollbackPresentation().feedback,
+      value?.failure || value?.kind === "error" ? undefined : value,
       hasRecord,
-    )
-  );
+    );
+  });
   const rollbackState = () => rollbackPresentation().state;
   const revertRecords = createRevertRecordProjection();
   const displayedRecords = createMemo(() =>
@@ -366,8 +377,6 @@ export default function SessionView(props: {
           }
           : undefined}
         warning={props.branchHistory?.preservationWarning()}
-        failure={rollbackPresentation().recordFailure?.failure}
-        failureStatus={rollbackPresentation().recordStatus}
         recoverCopy={rollbackPresentation().recordRecovery}
         onOpenCopy={props.branchHistory && rollbackState().record
           ? () => {
@@ -426,9 +435,7 @@ export default function SessionView(props: {
           <OperationFeedback
             feedback={value()}
             onReveal={(messageID) =>
-              void reveal({ messageID }).catch((cause) =>
-                setRevealError(failureValue(cause))
-              )}
+              void reveal({ messageID }).catch((cause) => revealFailure(cause))}
             control={(control) => noticeControl = control}
           />
         )}
@@ -447,12 +454,8 @@ export default function SessionView(props: {
     </ComposerNotice>
   );
   const [now, setNow] = createSignal(Date.now());
-  const [revealError, setRevealError] = createSignal<FailureValue>();
   const older = ownedAction("session.page", () => props.onOlder());
-  const retry = ownedAction("session.refetch", () => {
-    setRevealError(undefined);
-    return props.onRetry();
-  });
+  const retry = ownedAction("session.refetch", () => props.onRetry());
   let list!: HTMLDivElement, flow!: HTMLDivElement;
   let following: ReturnType<typeof followViewport> | undefined;
   const [geometry, setGeometry] = createSignal<ViewportSnapshot>();
@@ -500,13 +503,13 @@ export default function SessionView(props: {
       void window?.reveal(revertRecordKey(next.boundary!), { align: "nearest" })
         .catch((cause) => {
           if (!isCancellation(cause)) {
-            setRevealError(failureValue(cause, {
+            report(cause, {
               actionLabel: "Revealing the staged revert",
               target: failureTarget(),
               reason: "The reverted messages could not be brought into view.",
               recovery:
                 "Use Jump to latest to see the revert and its Restore action.",
-            }));
+            });
           }
         });
     });
@@ -553,7 +556,6 @@ export default function SessionView(props: {
       _ctx,
       target: { messageID: string; partID?: string; replyOnly?: boolean },
     ) => {
-      setRevealError(undefined);
       await props.transcript?.ensure(target.messageID, revealLifetime.signal);
       const message = projection().messagesByID[target.messageID];
       if (!message) {
@@ -703,16 +705,7 @@ export default function SessionView(props: {
           await window?.restore(returnAnchor);
         }).catch((error) => {
           if (!isCancellation(error)) {
-            setRevealError(
-              failureValue(error, {
-                actionLabel: "Revealing prompt",
-                target: {
-                  sidecarId: props.sidecarId,
-                  sessionID: props.info?.id,
-                  label: props.info?.title,
-                },
-              }),
-            );
+            revealFailure(error);
           }
         });
       }
@@ -752,14 +745,8 @@ export default function SessionView(props: {
             <div class="otk-session-content">
               <div
                 class={["otk-transcript-stage", {
-                  "has-bounded-viewport": !!props.transcript ||
-                    !!props.mountTranscriptLayer,
+                  "has-bounded-viewport": !!props.transcript,
                 }]}
-                ref={(element) => {
-                  releaseTranscriptLayer = props.mountTranscriptLayer?.(
-                    element,
-                  );
-                }}
               >
                 <Show when={props.branchHistory?.state.opened}>
                   <div class="otk-transcript-viewport">
@@ -811,7 +798,8 @@ export default function SessionView(props: {
                           >
                             <PaneState
                               feedback={{
-                                ...errorFeedback(props.error)!,
+                                kind: "info",
+                                text: "Messages unavailable",
                                 action: {
                                   label: "Retry messages",
                                   description:
@@ -867,7 +855,8 @@ export default function SessionView(props: {
                             >
                               <PaneState
                                 feedback={{
-                                  ...errorFeedback(props.error)!,
+                                  kind: "info",
+                                  text: "Messages unavailable",
                                   action: {
                                     label: "Retry messages",
                                     description:
@@ -875,11 +864,6 @@ export default function SessionView(props: {
                                     run: () => void retry(),
                                   },
                                 }}
-                              />
-                            </Show>
-                            <Show when={revealError()}>
-                              <PaneState
-                                feedback={errorFeedback(revealError())}
                               />
                             </Show>
                             <SessionError
@@ -892,27 +876,9 @@ export default function SessionView(props: {
                               hasRecord={hasRecord}
                               onReveal={(messageID) =>
                                 void reveal({ messageID }).catch((cause) =>
-                                  setRevealError(failureValue(cause))
+                                  revealFailure(cause)
                                 )}
                             />
-                            <For each={props.info?.notices}>
-                              {(failure) => (
-                                <FeedbackStatus
-                                  class="otk-session-notice"
-                                  singleLine
-                                  feedback={placeFailure(
-                                    contextualFailure(failure, {
-                                      target: failureTarget(),
-                                    }),
-                                    {
-                                      surface: "session",
-                                      view: failureTarget(),
-                                      hasRecord,
-                                    },
-                                  )}
-                                />
-                              )}
-                            </For>
                             <Show when={props.retryState}>
                               {(retry) => (
                                 <div class="otk-retry-banner" role="status">
@@ -1075,7 +1041,7 @@ export default function SessionView(props: {
                                                             import("@otk/client").Feedback;
                                                         },
                                                       ) =>
-                                                        setRevealError(
+                                                        revealFailure(
                                                           outcome.feedback,
                                                         ),
                                                     }
@@ -1256,18 +1222,7 @@ export default function SessionView(props: {
                             "Jump to latest",
                           )}
                           onJump={() => {
-                            void latest().catch((error) => {
-                              if (!isCancellation(error)) {
-                                setRevealError(failureValue(error, {
-                                  actionLabel: "Revealing latest messages",
-                                  target: {
-                                    sidecarId: props.sidecarId,
-                                    sessionID: props.info?.id,
-                                    label: props.info?.title,
-                                  },
-                                }));
-                              }
-                            });
+                            void latest().catch(revealFailure);
                           }}
                         />
                       </div>

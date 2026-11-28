@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
 import "./PreferenceControls.css" with { type: "text" };
-import { createSignal, type Element, For, onCleanup, Show } from "solid-js";
+import { type Element, For, onCleanup, Show } from "solid-js";
 import {
   type PreferenceKey,
   type PreferenceRegistry,
@@ -10,8 +9,7 @@ import {
   preferences,
   preferenceToggleValue,
 } from "@otk/protocol";
-import { ownedAction } from "../keyboard/context.tsx";
-import FieldFeedback from "./FieldFeedback.tsx";
+import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
 import Select from "./Select.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
@@ -61,7 +59,7 @@ export function SettingsToggle(props: {
 export default function PreferenceControls(
   props: PreferenceControlsProps & { group?: string; children?: Element },
 ): Element {
-  const [error, setError] = createSignal<FailureValue>("");
+  const report = useOperationReporter();
   let alive = true;
   onCleanup(() => {
     alive = false;
@@ -84,11 +82,8 @@ export default function PreferenceControls(
     value: Preferences[PreferenceKey],
     restore?: () => void,
   ) => {
-    setError("");
     void set({ key, value }).catch((failure: unknown) => {
-      if (alive) {
-        setError(failureValue(failure, { actionLabel: "Saving preferences" }));
-      }
+      report(failure, { actionLabel: "Saving preferences" });
     }).finally(() => {
       if (alive) restore?.();
     });
@@ -191,10 +186,6 @@ export default function PreferenceControls(
         </For>
         {props.children}
       </fieldset>
-      <FieldFeedback
-        action
-        feedback={errorFeedback(error())}
-      />
     </div>
   );
 }

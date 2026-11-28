@@ -30,11 +30,12 @@ for (const kind of ["form", "permission"] as const) {
       const notice = page.locator(".otk-toast").filter({
         hasText: reason,
       });
+      await expect(notice).toHaveCount(1);
       await expect(notice).toBeVisible();
       await notice.getByRole("button", { name: "Details", exact: true })
         .click();
       await expect(
-        notice.locator(".otk-failure-detail-body").getByText(reason, {
+        notice.locator(".otk-toast-details").getByText(reason, {
           exact: true,
         }),
       ).toBeVisible();
