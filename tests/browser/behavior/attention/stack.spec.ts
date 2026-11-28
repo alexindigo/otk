@@ -109,7 +109,7 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
   );
   await details.click();
   const measurements = [];
-  const stage = page.locator(".otk-transcript-stage");
+  const frame = page.locator(".otk-app");
   for (const width of [600, 1280]) {
     await page.setViewportSize({ width, height: 800 });
     const back = page.getByRole("button", {
@@ -167,8 +167,8 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
       };
     });
     expect(geometry.contained).toBe(true);
-    const bounds = (await stage.boundingBox())!;
-    const gutter = await cssLength(stage, "--overlay-gutter");
+    const bounds = (await frame.boundingBox())!;
+    const gutter = await cssLength(frame, "--overlay-gutter");
     expect.soft(
       Math.abs(bounds.y + bounds.height - gutter - geometry.cardBottom),
       `${width}px: overflow must not displace the bottom toast`,
@@ -216,7 +216,8 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
     );
   const notes = (...indices: number[]) =>
     indices.map((index) => `local/${sessions[index - 1].id}`);
-  await expect.poll(visible).toEqual(notes(6, 5, 4));
+  // Refilling the page adds cards at its free edge without moving survivors.
+  await expect.poll(visible).toEqual(notes(4, 5, 6));
   await page.getByRole("button", { name: "3 more need you", exact: true })
     .click();
   await expect.poll(visible).toEqual(notes(3, 2, 1));

@@ -91,10 +91,13 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
   await expect(toast).toHaveCount(1);
   await toast.getByRole("button", { name: "Details", exact: true }).click();
   const region = toast.locator(".otk-toast-details");
-  expect(await region.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(
-    true,
-  );
-  await region.evaluate((el) => el.scrollTop = el.scrollHeight);
+  await expect(region).toBeVisible();
+  const scrollport = toast.locator(".otk-popover-panel .otk-scroll");
+  expect(await scrollport.evaluate((el) => el.scrollHeight > el.clientHeight))
+    .toBe(
+      true,
+    );
+  await scrollport.evaluate((el) => el.scrollTop = el.scrollHeight);
   await expect(
     toast.getByRole("button", { name: "Dismiss notification", exact: true }),
   )
@@ -107,9 +110,8 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
   ).toBe(true);
   await expect(toast).toContainText("END OF REASON");
   const geometry = await toast.evaluate((el) => {
-    const header = el.querySelector(".otk-toast-title")!
-      .getBoundingClientRect();
-    const actions = el.querySelector(".otk-toast-details")!
+    const card = el.getBoundingClientRect();
+    const panel = el.querySelector(".otk-popover-panel:popover-open")!
       .getBoundingClientRect();
     const walker = document.createTreeWalker(
       el.querySelector(".otk-toast-details")!,
@@ -123,11 +125,12 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
       range.setEnd(node, index + 13);
       const end = range.getBoundingClientRect();
       return {
-        flowing: actions.top >= header.bottom,
+        separate: panel.right <= card.left || panel.left >= card.right ||
+          panel.bottom <= card.top,
         reachable: end.top >= 0 && end.bottom <= innerHeight,
       };
     }
-    return { flowing: false, reachable: false };
+    return { separate: false, reachable: false };
   });
-  expect(geometry).toEqual({ flowing: true, reachable: true });
+  expect(geometry).toEqual({ separate: true, reachable: true });
 });

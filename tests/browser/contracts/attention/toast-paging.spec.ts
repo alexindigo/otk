@@ -54,9 +54,9 @@ test("attention.toasts.page-survives-dismiss", {
   }).click();
   await expect(count).toHaveAttribute("data-note-count", "6");
   await expect(reasons).toHaveText([
+    "The native session was not found",
     "Distinct failure 3",
     "Distinct failure 1",
-    "The native session was not found",
   ]);
   await expect(more).toHaveText("1 more failure, 2 more need you");
 });

@@ -8,6 +8,8 @@ export default function Toast(props: {
   id: string;
   kind: string;
   signal?: "error" | "info";
+  anchorName?: string;
+  vacant?: boolean;
   onHold?(held: boolean): void;
   children: Element;
 }): Element {
@@ -15,10 +17,13 @@ export default function Toast(props: {
   onSettled(() => bindToastHold(card, (held) => props.onHold?.(held)));
   return (
     <article
-      class="otk-toast"
+      class={props.vacant ? "otk-toast-gap" : "otk-toast"}
+      inert={props.vacant}
+      aria-hidden={props.vacant ? "true" : undefined}
+      style={{ "anchor-name": props.anchorName }}
       ref={card}
-      data-note={props.id}
-      data-kind={props.kind}
+      data-note={props.vacant ? undefined : props.id}
+      data-kind={props.vacant ? undefined : props.kind}
     >
       <Surface
         layout="fill"

@@ -44,15 +44,16 @@ export function registerToastChannel(
   const timers = new Map<string, {
     delivery: NoteDelivery;
     timer?: ReturnType<typeof setTimeout>;
-    held?: boolean;
   }>();
+  const heldCards = new Set<string>();
   const schedule = (expiry: NonNullable<ReturnType<typeof timers.get>>) => {
     expiry.timer = setTimeout(() => expiry.delivery.dismiss(), AUTO_DISMISS_MS);
   };
   const hold = (id: string, held: boolean) => {
+    if (held) heldCards.add(id);
+    else heldCards.delete(id);
     const expiry = timers.get(id);
     if (!expiry) return;
-    expiry.held = held;
     if (held) {
       clearTimeout(expiry.timer);
       expiry.timer = undefined;
@@ -67,20 +68,20 @@ export function registerToastChannel(
     updateInPlace: true,
     available: () => true,
     retract(id) {
+      heldCards.delete(id);
       cancelExpiry(id);
       disclosures?.retire({ scope: id });
       setItems(without(id));
     },
     deliver(note, delivery) {
-      const wasHeld = timers.get(note.id)?.held;
       cancelExpiry(note.id);
       if (
         note.lifetime === "timed" ||
         !note.lifetime && (note.kind === "info" || note.kind === "done")
       ) {
-        const expiry = { delivery, held: wasHeld };
+        const expiry = { delivery };
         timers.set(note.id, expiry);
-        if (!wasHeld) schedule(expiry);
+        if (!heldCards.has(note.id)) schedule(expiry);
       }
       const next = { note, delivery };
       const items = store.state.items;
@@ -118,6 +119,7 @@ export function registerToastChannel(
       release();
       for (const { timer } of timers.values()) clearTimeout(timer);
       timers.clear();
+      heldCards.clear();
     },
   };
 }

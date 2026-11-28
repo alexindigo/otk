@@ -38,6 +38,31 @@ import { registerOsChannel } from "../features/notify/os.ts";
 import { registerSoundChannel } from "../features/notify/sound.ts";
 import { registerToastChannel } from "../features/notify/toast.ts";
 
+/** Checkpoint restoration may report before the delivery owner is attached. */
+export function operationReportsDuringStartup() {
+  const pending = new Map<OperationReport, { retire?: () => void }>();
+  let publish: OperationReportPort | undefined;
+  const report: OperationReportPort = (value) => {
+    if (publish) return publish(value);
+    const item: { retire?: () => void } = {};
+    pending.set(value, item);
+    return () => {
+      pending.delete(value);
+      item.retire?.();
+    };
+  };
+  return {
+    report,
+    attach(deliver: OperationReportPort) {
+      publish = deliver;
+      for (const [value, item] of pending) {
+        item.retire = deliver(value) || undefined;
+      }
+      pending.clear();
+    },
+  };
+}
+
 /** Retain delivery receipts, not a second copy of server continuity. */
 export function serverNotifications(hub: NotificationHub) {
   const published = new Map<string, Note>();
@@ -202,9 +227,9 @@ export function applicationNotifications(input: {
   });
   const hub = new NotificationHub(
     notificationPolicy(context),
-    async (id, args) => {
+    (id, args) => {
       if (id === "notification.recover-operation" && typeof args === "string") {
-        return recovery.get(args)?.run();
+        return Promise.resolve(recovery.get(args)?.run());
       }
       if (id === "notification.reveal-record" && input.revealRecord) {
         const { sidecarId, sessionID, messageID } = args as Selection & {
