@@ -2,6 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { send } from "../../pages/primary-action.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 
 test.use({
   profile: "contract-menus-session-actions-no-history",
@@ -64,16 +65,26 @@ for (
       });
       await expect(send(page)).toBeEnabled();
       await input.press("Enter");
-      await expect(page.locator(".otk-permanence-choice")).toContainText(
-        "Sending makes the revert permanent",
+      const { card } = await expectOtkNotice(page, {
+        title: "Earlier conversation not saved",
+        kind: "error",
+        lifetime: "sticky",
+        reason: "Replacement not sent; your draft is still here.",
+        recovery: "Retry, Send anyway, or Cancel.",
+      });
+      await expect(input).toHaveValue(
+        "Continue without a saved earlier branch",
       );
-      await page.getByRole("button", { name: "Send anyway", exact: true })
+      expect((await state.observe<{ calls: unknown[] }>()).calls).not
+        .toContainEqual(["prompt", "tstv1-core"]);
+      await card.getByRole("button", { name: "Send anyway", exact: true })
         .click();
       await expect.poll(async () =>
         (await state.observe<{ calls: unknown[] }>()).calls
       )
         .toContainEqual(["prompt", "tstv1-core"]);
       await expect(strip).toHaveCount(0);
+      await expect(card).toHaveCount(0);
       await expect(page.getByRole("alert")).toHaveCount(0);
       await expect(page.getByRole("button", { name: /Saved earlier branches/ }))
         .toHaveCount(
