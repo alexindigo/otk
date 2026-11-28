@@ -67,6 +67,9 @@ import { createFileFacts, type FileFacts } from "./file-facts.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
 import type { NoteSession, NotificationLocation } from "./notifications.ts";
 import { sessionTitle } from "./session-title.ts";
+import { createProjectEditor, type ProjectEditor } from "./project-editor.ts";
+import { createProjectSettings } from "./project-settings.ts";
+import type { OperationReportPort } from "./failure-features.ts";
 
 export interface FrameObserver {
   frame?(id: string, frame: ServerFrame, accepted: boolean): void;
@@ -115,6 +118,10 @@ export interface ServerResources {
   sidecars: ClientSidecars;
   inbox(id: string): InboxModel;
   directoryCatalog(id: string, directory: string): DirectoryCatalogLease;
+  openProjectEditor(
+    target: ProjectSelection & { projectID?: string },
+    options: { signal?: AbortSignal; reportOperation?: OperationReportPort },
+  ): Promise<ProjectEditor>;
   fileFacts(id: string): FileFacts;
   frecencyCatalog(id: string, directory: string): FrecencyCatalogLease;
   approvals(id: string): ApprovalModel;
@@ -968,6 +975,81 @@ export function createServerResources(o: {
     for (const id of projections.keys()) projection(id);
   });
   const api: ServerResources = {
+    async openProjectEditor({ sidecarId, directory, projectID }, options) {
+      const connection = sidecars.connection(sidecarId);
+      const lease = declares(sidecarId, "catalogs")
+        ? directoryOwner(sidecarId).acquire(directory)
+        : undefined;
+      const active = () =>
+        !!server(sidecarId) &&
+        sidecars.connection(sidecarId) === connection;
+      const source = createProjectSettings({
+        target: { directory, projectID },
+        read: (signal) =>
+          connection.rpc.call("project.settings", { directory }, signal),
+        clock() {
+          const catalog = lease?.state.catalog;
+          const project = catalog?.values.project;
+          return {
+            generation: `${server(sidecarId)?.connectionVersion ?? 0}/${
+              catalog?.generation ?? ""
+            }`,
+            revision: project?.revision ?? 0,
+            availability: !active() || !linked(sidecarId)
+              ? "unavailable"
+              : lease && !catalog || project?.state === "digesting"
+              ? "updating"
+              : project?.state ?? "ready",
+          };
+        },
+        watch(listener) {
+          const stopCatalog = lease?.subscribe(listener);
+          const stopConnection = sidecars.subscribe(listener);
+          return () => {
+            stopConnection();
+            stopCatalog?.();
+            lease?.release();
+          };
+        },
+      });
+      const signal = options.signal;
+      const abort = () => source.dispose();
+      signal?.addEventListener("abort", abort, { once: true });
+      try {
+        signal?.throwIfAborted();
+        await lease?.ready("project");
+        await source.settled();
+        signal?.throwIfAborted();
+        const snapshot = source.state.snapshot;
+        if (!snapshot || source.state.availability !== "ready") {
+          throw source.state.cause ??
+            new Error("Project settings are unavailable");
+        }
+        return createProjectEditor({
+          source,
+          target: {
+            directory: snapshot.directory,
+            projectID: snapshot.projectID,
+          },
+          sidecarId,
+          reportOperation: options.reportOperation,
+          factory,
+          async update(target, patch, expected) {
+            if (!active()) throw new Error("The project server changed");
+            await connection.rpc.call("project.update", {
+              ...target,
+              patch,
+              expected,
+            });
+          },
+        });
+      } catch (cause) {
+        source.dispose();
+        throw cause;
+      } finally {
+        signal?.removeEventListener("abort", abort);
+      }
+    },
     progress: (id, directory) => {
       const owner = progressOwner(id),
         label = "Indexing sessions";

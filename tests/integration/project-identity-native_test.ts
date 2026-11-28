@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { OperationFailure } from "@otk/protocol";
 import { DatabaseSync } from "node:sqlite";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { test } from "../support/resources.ts";
@@ -148,6 +149,7 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
       () => ({ seen: 0, finish: 0 }),
       (row) => trace.push(`summary ${row.directory}`),
     );
+    const bootstrapped = Promise.withResolvers<void>();
     try {
       await adapter.core.start({
         connection() {},
@@ -156,7 +158,7 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
         indexRemove() {},
         content() {},
         invalidate() {},
-        bootstrapComplete() {},
+        bootstrapComplete: bootstrapped.resolve,
         projectSeeds(rows) {
           trace.push("seed inventory");
           summaries.seed(rows);
@@ -168,6 +170,9 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
         () => summaries.values.get(oc.directory)?.presentation?.id,
         (id) => id === projectID,
       );
+      // Seed chunks can supply the identity before the startup inventory's
+      // terminal publication. Measure none of that startup traffic as an edit.
+      await bootstrapped.promise;
       const edit = adapter.capabilities.projectEdit;
       assert(edit);
       await run(edit, name, trace);
@@ -204,8 +209,24 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
       `summary ${oc.directory}`,
       `summary ${oc.directory}`,
     ]);
+    const writesBeforeConflict = trace.filter((line) =>
+      line.startsWith("PATCH ")
+    ).length;
+    const conflict = await assertRejects(async () => {
+      await (await edit.prepare(target, { name: "Stale write" }, undefined, {
+        name: "Renamed fixture",
+      }))();
+    }, OperationFailure);
+    assertEquals(conflict.code, "project.conflict");
     assertEquals(
-      (await (await edit.prepare(target, { name: "" }))()).values.name,
+      trace.filter((line) => line.startsWith("PATCH ")).length,
+      writesBeforeConflict,
+    );
+    assertEquals((await edit.read(oc.directory)).values.name, "External name");
+    assertEquals(
+      (await (await edit.prepare(target, { name: "" }, undefined, {
+        name: "External name",
+      }))()).values.name,
       "",
     );
     await waitFor(name, (value) => !value);

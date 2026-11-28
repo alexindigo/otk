@@ -46,9 +46,9 @@ export const viewSources = (root?: URL) =>
   sourceInventory({ root, directories: uiRoots, include: isViewSource });
 
 const protectedFact =
-  /^(?:active(?:Project|Session|Task)|(?:selected(?:Project|Session|Task|Model|Agent)|selection)|(?:project|session|task)(?:Status|State|Rows|Count|Order)|unseenCount|draft(?:s|Text|Recovery|Recoveries)?|attachments|queued(?:Send|Input|Prompt)|(?:send|request|answer|submission|delivery)(?:State|Status|Pending|Error|Outcome|Ready)|work(?:Runs|Segments|State|Status|Selection|Timing)|(?:preferences?|disclosure))$/i;
+  /^(?:active(?:Project|Session|Task)|(?:selected(?:Project|Session|Task|Model|Agent)|selection)|(?:project|session|task)(?:Status|State|Rows|Count|Order)|projectSettings|unseenCount|draft(?:s|Text|Recovery|Recoveries)?|attachments|queued(?:Send|Input|Prompt)|(?:send|request|answer|submission|delivery)(?:State|Status|Pending|Error|Outcome|Ready)|work(?:Runs|Segments|State|Status|Selection|Timing)|(?:preferences?|disclosure))$/i;
 const protectedType =
-  /^(?:EntityState|EntityStateStore|ProjectStatus|SessionSelection|ProjectSelection|BrowserDraft|DraftState|RequestState|DeliveryState|ComposerAction|LayoutPrefs|DisclosureIntent)$/;
+  /^(?:EntityState|EntityStateStore|ProjectStatus|SessionSelection|ProjectSelection|ProjectEditSnapshot|BrowserDraft|DraftState|RequestState|DeliveryState|ComposerAction|LayoutPrefs|DisclosureIntent)$/;
 const noticeType =
   /^(?:Feedback|FeedbackFailure|Notification|NoticeState|NotificationState|ComposerFeedback)$/;
 const noticeName =
