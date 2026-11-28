@@ -21,6 +21,8 @@ import {
   ProjectTemplates,
   projectTemplatesMigrations,
   requestsMigrations,
+  SavedBranches,
+  savedBranchesMigrations,
   Seen,
   seenMigrations,
   sessionReferenceMigrations,
@@ -67,6 +69,7 @@ import { RequestAttention } from "./core/features/request-attention.ts";
 import { registerDigests } from "./core/features/digests.ts";
 import { NavigationDefault } from "./core/features/navigation-default.ts";
 import { registerProjectEdit } from "./core/features/project-edit.ts";
+import { registerSavedBranches } from "./core/features/saved-branches.ts";
 import {
   createCatalogCodecs,
   registerCatalogs,
@@ -117,6 +120,7 @@ export async function startApplication(
     sessionReferenceMigrations,
     requestsMigrations,
     pluginStorageMigrations,
+    savedBranchesMigrations,
   ], { ...cfg.storage, diagnostic: (message) => diagnostic("info", message) });
   const sources: FrameSource[] = [...options.sources ?? []];
   let terminals: TerminalHost | undefined;
@@ -196,6 +200,7 @@ export async function startApplication(
     registerShell(rpc, backend);
     registerCommands(rpc, backend);
     registerHistory(rpc, backend);
+    registerSavedBranches(rpc, backend, new SavedBranches(store));
     registerFiles(rpc, backend);
     registerAgents(rpc, backend);
     registerModels(rpc, backend);

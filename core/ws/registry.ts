@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
 import type { OtkDb } from "@otk/store";
-import type { IndexMetadata, RpcMethod, RpcResult } from "@otk/protocol";
+import type {
+  CapabilityName,
+  IndexMetadata,
+  RpcMethod,
+  RpcResult,
+} from "@otk/protocol";
 import { object } from "./params.ts";
 import type {
   PreparedRequest,
@@ -45,6 +50,7 @@ export interface RpcDefinition<P, R> {
 }
 /** Dispatch has no knowledge of feature implementations or method names. */
 export class RpcRegistry {
+  readonly capabilities = new Set<CapabilityName>();
   #handlers = new Map<
     string,
     (p: Record<string, unknown>) => PreparedRequest

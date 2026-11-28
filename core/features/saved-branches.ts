@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
+import { type Harness, HarnessError } from "@otk/harness";
+import {
+  isRealPrompt, legacyBranchKey, MESSAGE_PAGE_SIZE, type Message, type MessagePage,
+  type NativeSource, type RequestReceipts, SAVED_BRANCH_CHUNK, SAVED_BRANCH_LIST_PAGE,
+  type SavedBranchSummary, type SavedBranchWitness, type PromptPart,
+  sha256, unpackBranch, type BranchArchive, type LegacyBranchReceipt,
+} from "@otk/protocol";
+import { type BranchScope, SavedBranches } from "@otk/store";
+import {
+  localExecution, localWrite, metadataReceipt, preparedLocalExecution,
+  readExecution,
+} from "../requests/policies.ts";
+import { object, sessionID, text } from "../ws/params.ts";
+import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+
+declare module "@otk/protocol" {
+  interface RequestReceipts {
+    "savedBranches.write": null;
+    "savedBranches.capture": SavedBranchSummary;
+    "savedBranches.import": LegacyBranchReceipt;
+  }
+}
+
+const invalid = () => new HarnessError("params", "Invalid saved branch parameters");
+const stale = () => new HarnessError("conflict", "The staged conversation changed before it could be saved");
+const integer = (value: unknown): number => {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw invalid();
+  return value;
+};
+const key = (p: Record<string, unknown>, name: string) => {
+  const value = text(p, name)!;
+  if (value.length > 4096 || value.includes("\0")) throw invalid();
+  return value;
+};
+const uuid = (p: Record<string, unknown>, name: string) => {
+  const value = key(p, name);
+  if (!/^[a-f\d-]{36}$/.test(value)) throw invalid();
+  return value;
+};
+const profile = (p: Record<string, unknown>) => uuid(p, "profile");
+const reference = (p: Record<string, unknown>) => ({ id: uuid(p, "id"), profile: profile(p) });
+const wait = <T>(ctx: RpcContext, result: Promise<T>) => ctx.execution?.wait?.(result) ?? result;
+const yieldWork = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const sameIDs = (a: readonly string[], b?: readonly string[]) =>
+  a.length === b?.length && a.every((id, i) => id === b[i]);
+
+const summary = metadataReceipt("savedBranches.capture", (value): RequestReceipts["savedBranches.capture"] => {
+  const p = object(value);
+  const committedAt = p.committedAt === undefined ? undefined : integer(p.committedAt);
+  if (typeof p.pending !== "boolean") throw invalid();
+  return {
+    id: uuid(p, "id"), session: sessionID(p, "session")!, boundary: key(p, "boundary"),
+    created: integer(p.created), records: integer(p.records), bytes: integer(p.bytes),
+    pending: p.pending, ...(committedAt === undefined ? {} : { committedAt }),
+  };
+});
+const written = metadataReceipt("savedBranches.write", (value) => {
+  if (value !== null) throw invalid();
+  return null;
+});
+const globalScope = () => ({});
+const importReceipt = metadataReceipt("savedBranches.import", (value): LegacyBranchReceipt => {
+  const row = object(value);
+  if (row.state !== "staging" && row.state !== "published" && row.state !== "retired") throw invalid();
+  return { id: uuid(row, "id"), state: row.state };
+});
+
+const importIdentity = (p: Record<string, unknown>) => {
+  const legacyKey = key(p, "legacyKey"), digest = text(p, "digest")!;
+  if (!/^[0-9a-f]{64}$/.test(digest)) throw invalid();
+  const identity = legacyBranchKey(legacyKey);
+  sessionID(identity, "session");
+  return { profile: profile(p), legacyKey, digest, identity };
+};
+
+export function registerSavedBranches(rpc: RpcRegistry, harness: Harness, store: SavedBranches): void {
+  const core = harness.core;
+  const history = harness.capabilities.history;
+  const source = harness.capabilities.source;
+  const snapshot = core.snapshotMessages?.bind(core);
+  if (!history || !snapshot) return;
+  rpc.capabilities.add("savedBranches");
+  const scope = async (ctx: RpcContext, profile: string): Promise<BranchScope> => {
+    const principal = ctx.execution?.principal;
+    if (!principal) throw new HarnessError("forbidden", "Saved branches require an authenticated request");
+    return { principal, profile: await wait(ctx, sha256(profile)) };
+  };
+  const reclaim = async (ctx: RpcContext, owner: BranchScope, id: string) => {
+    while (store.reclaim(owner, id)) await wait(ctx, yieldWork());
+  };
+  rpc.register("savedBranches.importStatus", {
+    params: importIdentity,
+    execution: readExecution(globalScope),
+    handler: async (ctx, p) => store.legacy(await scope(ctx, p.profile), p.legacyKey, p.digest) ?? null,
+  });
+  rpc.register("savedBranches.importBegin", {
+    params(p) {
+      const legacy = importIdentity(p);
+      if (p.id !== legacy.identity.id || p.sessionID !== legacy.identity.session || typeof p.pending !== "boolean") throw invalid();
+      return { ...legacy, id: legacy.identity.id, boundary: key(p, "boundary"), created: integer(p.created), pending: p.pending,
+        committedAt: p.committedAt === undefined ? undefined : integer(p.committedAt) };
+    },
+    execution: localExecution(globalScope, importReceipt),
+    async handler(ctx, p) {
+      const owner = await scope(ctx, p.profile);
+      return localWrite(ctx, (tx) => {
+        const existing = store.legacy(owner, p.legacyKey, p.digest);
+        if (existing) return existing;
+        store.begin(owner, { ...p, session: p.identity.session, witness: "legacy",
+          legacy: { key: p.legacyKey, digest: p.digest } }, tx);
+        return { id: p.id, state: "staging" };
+      }, importReceipt);
+    },
+  });
+  rpc.register("savedBranches.importChunk", {
+    params(p) {
+      const data = text(p, "data")!;
+      if (data.length > Math.ceil(SAVED_BRANCH_CHUNK / 3) * 4 || typeof p.last !== "boolean") throw invalid();
+      const payload = decodeBase64(data);
+      if (!payload.length || payload.length > SAVED_BRANCH_CHUNK) throw invalid();
+      return { ...importIdentity(p), offset: integer(p.offset), last: p.last, payload };
+    },
+    execution: localExecution(globalScope, written),
+    async handler(ctx, p) {
+      const owner = await scope(ctx, p.profile);
+      return localWrite(ctx, (tx) => {
+        const receipt = store.legacy(owner, p.legacyKey, p.digest);
+        if (!receipt) throw invalid();
+        if (receipt.state === "staging" && !store.sameChunk(owner, receipt.id, 0, p.offset, p.payload)) {
+          store.append(owner, receipt.id, 0, "legacy", p.offset, p.payload, p.last, tx);
+        }
+        return null;
+      }, written);
+    },
+  });
+  rpc.register("savedBranches.importFinish", {
+    params: importIdentity,
+    execution: localExecution(globalScope, importReceipt),
+    async handler(ctx, p) {
+      const owner = await scope(ctx, p.profile);
+      const receipt = store.legacy(owner, p.legacyKey, p.digest);
+      if (!receipt) throw invalid();
+      if (receipt.state !== "staging") return localWrite(ctx, () => receipt, importReceipt);
+      const provisional = store.provisional(owner, receipt.id);
+      if (provisional?.records !== 1) throw invalid();
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const segments: string[] = [];
+      let offset = 0;
+      for (;;) {
+        ctx.execution?.signal.throwIfAborted();
+        const next = store.chunk(owner, receipt.id, 0, offset, true);
+        if (!next || next.type !== "legacy") throw invalid();
+        segments.push(decoder.decode(next.payload, { stream: !next.last }));
+        offset += next.payload.length;
+        if (next.last) break;
+        await wait(ctx, yieldWork());
+      }
+      const body = segments.join("");
+      if (await wait(ctx, sha256(body)) !== p.digest) throw invalid();
+      const parsed = object(JSON.parse(body));
+      const legacy = parsed.schema === 2 ? object(unpackBranch(parsed as unknown as BranchArchive)) : parsed;
+      if (legacy.schema !== 1 || legacy.id !== provisional.id || object(legacy.session).id !== provisional.session ||
+        legacy.boundary !== provisional.boundary || legacy.created !== provisional.created || legacy.pending !== provisional.pending ||
+        legacy.committedAt !== provisional.committedAt || !Array.isArray(legacy.messages) || !Array.isArray(legacy.drafts) || !Array.isArray(legacy.prompts) ||
+        !legacy.messages.every((value) => {
+          const row = object(value);
+          return typeof row.id === "string" && row.sessionID === provisional.session && Array.isArray(row.parts);
+        })) throw invalid();
+      return localWrite(ctx, (tx) => {
+        const current = store.legacy(owner, p.legacyKey, p.digest);
+        if (!current) throw invalid();
+        if (current.state !== "staging") return current;
+        store.finalize(owner, receipt.id, 1, tx);
+        return { id: receipt.id, state: "published" };
+      }, importReceipt);
+    },
+  });
+  rpc.register("savedBranches.list", {
+    params(p) {
+      const after = p.after === undefined ? undefined : object(p.after);
+      return { profile: profile(p), sessionID: sessionID(p)!, after: after && { id: uuid(after, "id"), created: integer(after.created) } };
+    },
+    execution: readExecution(globalScope),
+    handler: async (ctx, p) => store.list(await scope(ctx, p.profile), p.sessionID, SAVED_BRANCH_LIST_PAGE, p.after),
+  });
+  rpc.register("savedBranches.summary", {
+    params: reference,
+    execution: readExecution(globalScope),
+    handler: async (ctx, p) => store.get(await scope(ctx, p.profile), p.id) ?? null,
+  });
+  rpc.register("savedBranches.read", {
+    params: (p) => ({ ...reference(p), ordinal: integer(p.ordinal), offset: integer(p.offset) }),
+    execution: readExecution(globalScope),
+    async handler(ctx, p) {
+      const chunk = store.chunk(await scope(ctx, p.profile), p.id, p.ordinal, p.offset);
+      return chunk ? { type: chunk.type, data: encodeBase64(chunk.payload), last: chunk.last } : null;
+    },
+  });
+  rpc.register("savedBranches.begin", {
+    params: (p) => ({ ...reference(p), sessionID: sessionID(p)!, boundary: key(p, "boundary"), created: integer(p.created) }),
+    execution: preparedLocalExecution(globalScope, written),
+    async handler(ctx, p) {
+      const owner = await scope(ctx, p.profile);
+      const current = await wait(ctx, core.getSession(p.sessionID, ctx.execution?.signal));
+      if (current.revert?.boundaryID !== p.boundary) throw stale();
+      const capture = await wait(ctx, snapshot(p.sessionID, { scope: { messageIDs: current.revert.messageIDs, validate: true } }, ctx.execution?.signal));
+      if (capture.session.revert?.boundaryID !== p.boundary || !sameIDs(current.revert.messageIDs, capture.session.revert?.messageIDs)) throw stale();
+      const witness = JSON.stringify({ boundary: p.boundary, epoch: capture.clock.epoch, ids: current.revert.messageIDs, revisions: capture.revisions ?? {} });
+      return localWrite(ctx, (tx) => {
+        store.begin(owner, { ...p, session: p.sessionID, pending: true, witness }, tx);
+        return null;
+      }, written);
+    },
+  });
+  rpc.register("savedBranches.draftChunk", {
+    params(p) {
+      const data = text(p, "data")!;
+      if (data.length > Math.ceil(SAVED_BRANCH_CHUNK / 3) * 4 || typeof p.last !== "boolean" || p.type !== "draft") throw invalid();
+      const payload = decodeBase64(data);
+      if (!payload.length || payload.length > SAVED_BRANCH_CHUNK) throw invalid();
+      return { ...reference(p), ordinal: integer(p.ordinal), offset: integer(p.offset), payload, last: p.last, edit: p.edit === undefined ? undefined : uuid(p, "edit") };
+    },
+    execution: localExecution(globalScope, written),
+    async handler(ctx, p) {
+      const owner = await scope(ctx, p.profile);
+      return localWrite(ctx, (tx) => {
+        store.append(owner, p.id, p.ordinal, "draft", p.offset, p.payload, p.last, tx, p.edit);
+        return null;
+      }, written);
+    },
+  });
+  rpc.register("savedBranches.settle", {
+    params: reference,
+    execution: preparedLocalExecution(globalScope, written),
+    async handler(ctx, p) {
+      const owner = await scope(ctx, p.profile);
+      const branch = store.get(owner, p.id);
+      if (!branch) throw stale();
+      const native = await wait(ctx, core.getSession(branch.session, ctx.execution?.signal));
+      if (native.revert?.boundaryID === branch.boundary) throw stale();
+      const committed = native.revertCommitted;
+      return localWrite(ctx, (tx) => {
+        store.settle(owner, p.id, committed?.boundaryID === branch.boundary ? committed.at : undefined, tx);
+        return null;
+      }, written);
+    },
+  });
+
+  const materialize = async (ctx: RpcContext, session: string, message: Message) => {
+    const holders: { source?: NativeSource }[] = [message];
+    for (const part of message.parts) {
+      if ("source" in part) holders.push(part);
+      if (part.kind !== "tool") continue;
+      const calls = [part.call];
+      for (const call of calls) {
+        holders.push(call);
+        calls.push(...call.children ?? []);
+      }
+    }
+    for (const holder of holders) {
+      if (!holder.source?.ref) continue;
+      const { ref, ...safe } = holder.source;
+      if (!source) throw new HarnessError("unsupported", "Conversation source is unavailable");
+      holder.source = { ...safe, ...await wait(ctx, source.getSource(session, ref, ctx.execution?.signal)) };
+    }
+  };
+
+  rpc.register("savedBranches.capture", {
+    params: (p) => ({ ...reference(p), sessionID: sessionID(p)!, drafts: integer(p.drafts) }),
+    execution: preparedLocalExecution(globalScope, summary),
+    async handler(ctx, p) {
+      const owner = await scope(ctx, p.profile);
+      const staged = store.provisional(owner, p.id);
+      if (!staged || staged.session !== p.sessionID || staged.records !== p.drafts) throw stale();
+      const witness = JSON.parse(staged.witness) as SavedBranchWitness;
+      const signal = ctx.execution?.signal;
+      const valid = (page: MessagePage, ids: string[]) => {
+        if (page.clock.epoch !== witness.epoch || page.session.revert?.boundaryID !== witness.boundary ||
+          !sameIDs(witness.ids, page.session.revert?.messageIDs) ||
+          ids.some((id) => !Number.isSafeInteger(witness.revisions[id]) || witness.revisions[id] !== page.revisions?.[id])) throw stale();
+      };
+      let ordinal = p.drafts;
+      const put = async (type: string, value: unknown) => {
+        const bytes = new TextEncoder().encode(JSON.stringify(value));
+        for (let offset = 0; offset < bytes.length; offset += SAVED_BRANCH_CHUNK) {
+          signal?.throwIfAborted();
+          const end = Math.min(offset + SAVED_BRANCH_CHUNK, bytes.length);
+          store.append(owner, p.id, ordinal, type, offset, bytes.subarray(offset, end), end === bytes.length);
+          await wait(ctx, yieldWork());
+        }
+        ordinal++;
+      };
+      const turnIDs = new Set<string>();
+      try {
+        for (let i = 0; i < witness.ids.length; i += MESSAGE_PAGE_SIZE) {
+          const ids = witness.ids.slice(i, i + MESSAGE_PAGE_SIZE);
+          const page = await wait(ctx, snapshot(p.sessionID, { scope: { messageIDs: ids } }, signal));
+          valid(page, ids);
+          if (!i) await put("session", page.session);
+          for (const id of ids) {
+            const found = page.items.find((row) => row.id === id);
+            if (!found) throw stale();
+            const message = structuredClone(found);
+            await materialize(ctx, p.sessionID, message);
+            if (isRealPrompt(message)) {
+              const entry = await wait(ctx, history.entry(p.sessionID, id, signal));
+              if (!entry) throw stale();
+              const parts: PromptPart[] = [];
+              for (const part of entry.parts) {
+                if (part.kind === "file" && part.source === "history") {
+                  const upload = await wait(ctx, history.attachment({ messageID: part.messageID, partID: part.partID }, signal));
+                  parts.push(upload);
+                  const preview = message.parts.find((value) => value.id === part.partID);
+                  if (preview?.kind === "file") preview.url = `data:${upload.mime};base64,${upload.dataBase64}`;
+                } else parts.push(part);
+              }
+              await put("prompt", { messageID: id, entry: { ...entry, parts } });
+            }
+            await put("message", message);
+          }
+          for (const [turnID, turn] of Object.entries(page.turns)) {
+            if (turnIDs.has(turnID)) continue;
+            turnIDs.add(turnID);
+            await put("turn", [turnID, turn]);
+          }
+        }
+        for (let i = 0; i < witness.ids.length; i += MESSAGE_PAGE_SIZE) {
+          const ids = witness.ids.slice(i, i + MESSAGE_PAGE_SIZE);
+          valid(await wait(ctx, snapshot(p.sessionID, { scope: { messageIDs: ids, validate: true } }, signal)), ids);
+        }
+        signal?.throwIfAborted();
+        return localWrite(ctx, (tx) => store.finalize(owner, p.id, ordinal, tx), summary);
+      } catch (cause) {
+        if (store.retire(owner, p.id, false)) await reclaim(ctx, owner, p.id);
+        throw cause;
+      }
+    },
+  });
+  for (const [method, published] of [["savedBranches.delete", true], ["savedBranches.cancel", false]] as const) {
+    rpc.register(method, {
+      params: reference,
+      execution: localExecution(globalScope, written),
+      async handler(ctx, p) {
+        const owner = await scope(ctx, p.profile);
+        const result = localWrite(ctx, (tx) => {
+          store.retire(owner, p.id, published, tx);
+          return null;
+        }, written);
+        await reclaim(ctx, owner, p.id);
+        return result;
+      },
+    });
+  }
+}
