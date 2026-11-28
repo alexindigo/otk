@@ -60,7 +60,7 @@ test("independent public store consumer recovers the original task result withou
   try {
     const tasks = new Tasks(db), requests = new Requests(db);
     const task = tasks.list()[0];
-    tasks.rename(task.id, "newer");
+    const renamed = tasks.rename(task.id, "newer");
     const replay = requests.admit(intent);
     assertEquals(replay.inserted, false);
     assertEquals(JSON.parse(replay.record.receipt_json!).name, "original");
@@ -70,7 +70,12 @@ test("independent public store consumer recovers the original task result withou
       requests.admit(intent).record.receipt_json,
       replay.record.receipt_json,
     );
-    assertEquals(tasks.list(), []);
+    // 2.139: Close hides the tab, not its durable identity or membership.
+    assertEquals(tasks.list(), [{
+      ...renamed,
+      closed: true,
+      closeRevision: 1,
+    }]);
   } finally {
     db.close();
   }

@@ -193,6 +193,12 @@ export default function Shell(
   });
   const settings = () => navigation.state.settings;
   const project = () => navigation.state.project;
+  // Resolve the active model at the shell boundary rather than re-running
+  // project identity lookup for every tab, crumb and status-light binding.
+  const projectTabs = createMemo(() => {
+    const owner = project();
+    return owner ? tabsFor(owner) : undefined;
+  });
   const { fail, navigate, openProject } = navigation;
   const target = (direction: "back" | "forward") =>
     historyTarget(
@@ -1037,7 +1043,7 @@ export default function Shell(
                                         : undefined}
                                     />
                                   }
-                                  model={tabsFor(owner)}
+                                  model={projectTabs()!}
                                   currentEntry={(id) =>
                                     resources.entry(owner.sidecarId, id)}
                                   inbox={inbox(owner.sidecarId).state.inbox}

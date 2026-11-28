@@ -1566,6 +1566,47 @@ export class InboxFeature implements FrameSource {
     };
   }
 
+  #checkTaskRoot(
+    root: string,
+    directory: string,
+    sessionID = root,
+    id?: string,
+  ): void {
+    const hierarchy = this.index.hierarchy;
+    const node = hierarchy.node(sessionID);
+    if (
+      node?.rootID !== root || (node.taskID && node.taskID !== id) ||
+      this.index.getMetadata(sessionID)?.deleted ||
+      this.index.getMetadata(root)?.deleted
+    ) {
+      throw new HarnessError(
+        "params",
+        "Task membership changed or is unavailable",
+      );
+    }
+    const source = hierarchy.directory(root);
+    if (
+      !source ||
+      hierarchy.repository(source) !== hierarchy.repository(directory)
+    ) {
+      throw new HarnessError("params", "Session belongs to another project");
+    }
+  }
+
+  #taskMembershipEdit(id: string): () => TaskRecord {
+    const tasks = this.stores.tasks, before = tasks.get(id);
+    const unavailable = () =>
+      new HarnessError("params", "The task closed before membership was saved");
+    if (before.closed) throw unavailable();
+    return () => {
+      const task = tasks.get(id);
+      if (task.closed || task.closeRevision !== before.closeRevision) {
+        throw unavailable();
+      }
+      return task;
+    };
+  }
+
   register(rpc: RpcRegistry): void {
     const s = this.stores, user = () => this.user;
     const added = (ctx: RpcContext, session: ContentSession) => {
@@ -1864,20 +1905,13 @@ export class InboxFeature implements FrameSource {
         sessions: p.sessions === undefined ? [] : sessions(p),
       }),
       handler: async (ctx, p) => {
-        for (const id of p.sessions) {
-          const target = await this.#taskDestination(ctx, id);
-          if (
-            target?.hierarchy.rootID !== id || target.task || target.deleted
-          ) {
-            throw new HarnessError(
-              "params",
-              "Only an unassigned session root can start a task",
-            );
-          }
-        }
+        for (const id of p.sessions) await this.#taskDestination(ctx, id);
         return localWrite(
           ctx,
-          (tx) => s.tasks.create(p.directory, p.name, p.sessions, tx),
+          (tx) => {
+            for (const id of p.sessions) this.#checkTaskRoot(id, p.directory);
+            return s.tasks.create(p.directory, p.name, p.sessions, tx);
+          },
           taskReceipt,
         );
       },
@@ -1981,6 +2015,7 @@ export class InboxFeature implements FrameSource {
       },
       params: member,
       handler: async (ctx, p) => {
+        const current = this.#taskMembershipEdit(p.id);
         const target = await this.#taskDestination(ctx, p.sessionID);
         const root = target?.hierarchy.rootID;
         if (!root || target.deleted) {
@@ -1990,16 +2025,7 @@ export class InboxFeature implements FrameSource {
           );
         }
         return localWrite(ctx, (tx) => {
-          const current = this.index.hierarchy.node(p.sessionID);
-          if (
-            current?.rootID !== root ||
-            current.taskID && current.taskID !== p.id
-          ) {
-            throw new HarnessError(
-              "params",
-              "This session subtree already belongs to another task",
-            );
-          }
+          this.#checkTaskRoot(root, current().directory, p.sessionID, p.id);
           return s.tasks.addSession(p.id, root, tx);
         }, taskReceipt);
       },
@@ -2033,27 +2059,12 @@ export class InboxFeature implements FrameSource {
       },
       params: (p) => ({ id: text(p, "id")!, sessions: sessions(p) }),
       handler: async (ctx, p) => {
-        for (const id of p.sessions) {
-          const target = await this.#taskDestination(ctx, id);
-          if (
-            target?.hierarchy.rootID !== id ||
-            target.task && target.task.id !== p.id || target.deleted
-          ) {
-            throw new HarnessError(
-              "params",
-              "Only unassigned roots or this task's own roots can be selected",
-            );
-          }
-        }
+        const current = this.#taskMembershipEdit(p.id);
+        for (const id of p.sessions) await this.#taskDestination(ctx, id);
         return localWrite(ctx, (tx) => {
+          const task = current();
           for (const id of p.sessions) {
-            const current = this.index.hierarchy.node(id);
-            if (
-              current?.rootID !== id ||
-              current.taskID && current.taskID !== p.id
-            ) {
-              throw new HarnessError("params", "Task membership changed");
-            }
+            this.#checkTaskRoot(id, task.directory, id, p.id);
           }
           return s.tasks.sessions(p.id, p.sessions, tx);
         }, taskReceipt);

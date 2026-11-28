@@ -99,6 +99,17 @@ test("task member operations are idempotent, ordered, exclusive, validated and d
       RequestFailure,
     );
     assertEquals(foreign.failure.code, "request.params");
+    await assertRejects(() =>
+      c.rpc("tasks.create", {
+        directory: base.directory,
+        name: "Foreign root",
+        sessions: ["tstv1-atmosphera"],
+      }), RequestFailure);
+    await assertRejects(() =>
+      c.rpc("tasks.sessions", {
+        id: task.id,
+        sessions: [base.id, "tstv1-atmosphera"],
+      }), RequestFailure);
     assertEquals((await remove("tstv1-third")).sessions, [
       base.id,
       "tstv1-second",
@@ -150,51 +161,79 @@ test("task member operations are idempotent, ordered, exclusive, validated and d
   }
 });
 
-test("task membership validation cannot publish into a task closed while awaiting the backend", async () => {
-  const root = await fixture(), f = await inboxBrowserFixture(root);
-  const a = new WsClient(f.url), b = new WsClient(f.url);
-  for (const client of [a, b]) {
-    client.lease({ directory: f.entries[0].directory, crumbs: [], rows: [] });
-  }
-  const entered = Promise.withResolvers<void>(),
-    release = Promise.withResolvers<void>();
-  const get = f.app.backend.core.identities;
-  f.app.backend.core.identities = async (ids) => {
-    if (ids.includes("tstv1-late")) {
-      entered.resolve();
-      await release.promise;
-      return [{ ...(await get(["tstv1-otk"]))[0], id: "tstv1-late" }];
-    }
-    return await get(ids);
-  };
-  try {
-    await a.connect();
-    await b.connect();
-    const task = await a.rpc<TaskRecord>("tasks.create", {
-      directory: f.entries[0].directory,
-      name: "Closing task",
-    });
-    const pending = assertRejects(() =>
-      a.rpc("tasks.addSession", { id: task.id, sessionID: "tstv1-late" })
-    );
-    await entered.promise;
-    await b.rpc("tasks.close", { id: task.id });
-    release.resolve();
-    await pending;
-    const next = await b.rpc<TaskRecord>("tasks.create", {
-      directory: f.entries[0].directory,
-      name: "Next task",
-      sessions: ["tstv1-late"],
-    });
-    assertEquals(
-      await a.rpc<TaskRecord[]>("tasks.list", {}),
-      [next],
-      "Closed task left orphan membership behind",
-    );
-  } finally {
-    release.resolve();
-    await a.close();
-    await b.close();
-    await f.app.stop();
-  }
-});
+for (const reopen of [false, true]) {
+  test(
+    reopen
+      ? "task membership validation cannot publish across a close and reopen"
+      : "task membership validation cannot publish into a task closed while awaiting the backend",
+    async () => {
+      const root = await fixture(), f = await inboxBrowserFixture(root);
+      const a = new WsClient(f.url), b = new WsClient(f.url);
+      for (const client of [a, b]) {
+        client.lease({
+          directory: f.entries[0].directory,
+          crumbs: [],
+          rows: [],
+        });
+      }
+      const entered = Promise.withResolvers<void>(),
+        release = Promise.withResolvers<void>();
+      const get = f.app.backend.core.identities;
+      f.app.backend.core.identities = async (ids) => {
+        if (ids.includes("tstv1-late")) {
+          entered.resolve();
+          await release.promise;
+          return [{ ...(await get(["tstv1-otk"]))[0], id: "tstv1-late" }];
+        }
+        return await get(ids);
+      };
+      try {
+        await a.connect();
+        await b.connect();
+        const task = await a.rpc<TaskRecord>("tasks.create", {
+          directory: f.entries[0].directory,
+          name: "Closing task",
+          sessions: [f.entries[0].id],
+        });
+        const pending = assertRejects(() =>
+          a.rpc("tasks.addSession", { id: task.id, sessionID: "tstv1-late" })
+        );
+        await entered.promise;
+        await b.rpc("tasks.close", { id: task.id });
+        const retained = { ...task, closed: true as const, closeRevision: 1 };
+        assertEquals(await a.rpc<TaskRecord[]>("tasks.list", {}), [retained]);
+        const expected = reopen
+          ? await b.rpc<TaskRecord>("tasks.open", {
+            id: task.id,
+            sessionID: task.sessions[0],
+            closeRevision: 1,
+          })
+          : retained;
+        if (reopen) {
+          assertEquals(expected, {
+            ...task,
+            closeRevision: 1,
+            reopenSession: task.sessions[0],
+          });
+        }
+        release.resolve();
+        await pending;
+        const next = await b.rpc<TaskRecord>("tasks.create", {
+          directory: f.entries[0].directory,
+          name: "Next task",
+          sessions: ["tstv1-late"],
+        });
+        assertEquals(
+          await a.rpc<TaskRecord[]>("tasks.list", {}),
+          [expected, next],
+          "2.139 retains the closed task and its original members, not the late add",
+        );
+      } finally {
+        release.resolve();
+        await a.close();
+        await b.close();
+        await f.app.stop();
+      }
+    },
+  );
+}
