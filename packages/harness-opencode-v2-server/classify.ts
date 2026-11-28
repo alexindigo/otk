@@ -157,6 +157,8 @@ function nativeOutcomeTime(raw: NativeMessage) {
   });
 }
 /** Total native-record classifier. Snapshot, live, inbox and recovery use it. */
+export const interruptionRecord = "opencode-v2/interrupted";
+
 export function mapMessage(
   raw: NativeMessage,
   sessionID: string,
@@ -268,7 +270,7 @@ function deriveMessage(
       parts.push({
         kind: "external",
         id: `${raw.id}:interrupted`,
-        name: "opencode-v2/interrupted",
+        name: interruptionRecord,
         source: nativeSource("interrupted", raw.error),
         activity: {
           kindLabel: "Interruption",
@@ -409,16 +411,16 @@ function deriveMessage(
         : "completed",
       summary = failed ? errorText(raw.error) : raw.summary,
       title = running
-        ? "Session compaction started"
+        ? "Compacting context"
         : outcome === "cancelled"
-        ? "Session compaction cancelled"
+        ? "Compaction cancelled"
         : outcome === "interrupted"
-        ? "Session compaction interrupted"
+        ? "Compaction interrupted"
         : failed
-        ? "Session compaction failed"
+        ? "Compaction failed"
         : record(Reflect.get(raw, "native")).messages
-        ? "Session compacted by provider"
-        : "Session compacted",
+        ? "Context compacted by provider"
+        : "Context compacted",
       t = !running ? record(Reflect.get(raw, "tokens")) : {},
       cache = record(t.cache),
       input = Number(t.input ?? 0) + Number(cache.read ?? 0) +
@@ -432,13 +434,15 @@ function deriveMessage(
       kindLabel: "Compaction",
       layout: "boundary",
       category: "compaction",
-      title: input + output > 0
-        ? `${title} - ${count.format(input)} in - ${count.format(output)} out`
-        : title,
+      title,
       tone: outcome === "failed" ? "error" : "normal",
       // A failure's cause stays on the row; cancellation and interruption
       // have no error card natively.
-      ...(outcome === "failed" && summary ? { detail: summary } : {}),
+      detail: outcome === "failed"
+        ? summary
+        : input + output > 0
+        ? `${count.format(input)} to ${count.format(output)} tokens`
+        : undefined,
       state: {
         key: outcome,
         label: outcome,

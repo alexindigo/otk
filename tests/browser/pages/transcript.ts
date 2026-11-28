@@ -822,6 +822,10 @@ export function shellOutput(
 export async function openRecord(page: Page, selector: string) {
   await revealAcquired(page, selector);
   const toggle = recordToggle(page.locator(selector).first());
+  if (await page.locator(selector).first().getAttribute("data-phase")) {
+    await openDisclosure(page, toggle, selector + " .otk-boundary-plate");
+    return;
+  }
   await openDisclosure(
     page,
     toggle,
@@ -832,39 +836,47 @@ export async function openRecord(page: Page, selector: string) {
 /** Opening a header is not acquisition of its lazily windowed prose body. */
 export async function readRecordBody(page: Page, selector: string) {
   await openRecord(page, selector);
-  await revealAcquired(page, selector + " .otk-tool-body > .otk-text");
+  const body = await page.locator(selector).first().getAttribute("data-phase")
+    ? " .otk-boundary-body .otk-text"
+    : " .otk-tool-body > .otk-text";
+  await revealAcquired(page, selector + body);
 }
 
 /** A record owns its state control; tree labels do not own disclosure. */
 export function recordToggle(record: Locator) {
-  return record.locator(".otk-tool-state > .otk-tool-toggle").first();
+  return record.locator(
+    ".otk-tool-state > .otk-tool-toggle, .otk-boundary-plate",
+  ).first();
 }
 
 /** Plugin-owned compaction boundaries, with each harness's lifecycle wording. */
 export function compactionBoundary(state: TestState) {
   // The native record header owns the title; compact/expanded records share it.
   const title = (name: string) =>
-    `[data-native-record="${name}"] .otk-tool-state .otk-tool-brief:first-child`;
+    `[data-native-record="${name}"] .otk-boundary-title`;
   return v2(state)
     ? {
       selector: '[data-native-record="opencode-v2/compaction"]',
       records: '[data-native-record="opencode-v2/compaction"]',
       title: title("opencode-v2/compaction"),
-      queued: title("opencode-v2/compaction"),
+      queued:
+        '[data-native-record="opencode-v2/compaction"] .otk-tool-state .otk-tool-brief:first-child',
       queuedLabel: "Session compaction queued",
-      running: "Session compaction started",
-      completed: /^Session compacted(?: by provider)?(?: - .* in - .* out)?$/,
+      running: "Compacting context",
+      completed: /^Context compacted(?: by provider)?$/,
     }
     : {
       selector: '[data-native-record="opencode-v1/compaction-summary"]',
       records:
         '[data-native-record="opencode-v1/compaction"], [data-native-record="opencode-v1/compaction-summary"]',
-      title: title("opencode-v1/compaction-summary"),
+      title: `${title("opencode-v1/compaction-summary")}, ${
+        title("opencode-v1/compaction")
+      }`,
       // Before its summary exists, a queued compaction is its marker record.
       queued: title("opencode-v1/compaction"),
-      queuedLabel: "Session compaction",
-      running: "Session compaction",
-      completed: "Session compacted",
+      queuedLabel: "Compacting context",
+      running: "Compacting context",
+      completed: "Context compacted",
     };
 }
 
@@ -969,7 +981,9 @@ export async function expectCompactionSummary(
     }, { name, text });
     return messageID;
   }, { timeout }).toBeTruthy();
-  const record = `[data-message=${JSON.stringify(messageID)}] ${selector}`;
+  const record = `[data-record-members*=${
+    JSON.stringify(JSON.stringify(messageID))
+  }] ${selector}`;
   await readRecordBody(page, record);
   await expect(page.locator(record)).toContainText(text, { timeout });
 }

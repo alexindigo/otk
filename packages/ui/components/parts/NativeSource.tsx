@@ -31,6 +31,7 @@ export default function NativeSource(props: {
   reference?: string;
   preview?: { text: string; bytes: number; truncated: boolean };
   prefs: Preferences;
+  presentation?: "flat";
 }): import("solid-js").Element {
   const identify = transcriptDisclosureIdentity();
   const hasContent = () => !!(props.reference || props.preview);
@@ -83,6 +84,59 @@ export default function NativeSource(props: {
       ? value
       : { state: "loading" };
   };
+  const body = () => (
+    <div
+      class="otk-tool-body"
+      aria-busy={shown()?.state === "loading" ? "true" : "false"}
+    >
+      <Show when={shown()?.state === "loading"}>
+        <small class="otk-muted">Loading source</small>
+      </Show>
+      <Show
+        when={(() => {
+          const value = shown();
+          return value?.state === "failed" ? value : undefined;
+        })()}
+      >
+        <small class="otk-muted">Source unavailable</small>
+        <Show when={resource()}>
+          {(owner) => (
+            <ActionButton
+              action={{
+                availability: () => ({ available: true }),
+                subscribe: (listener) => owner().subscribe(listener),
+                run: () => {
+                  owner().retry();
+                  return Promise.resolve({ kind: "shown" });
+                },
+              }}
+            >
+              Retry
+            </ActionButton>
+          )}
+        </Show>
+      </Show>
+      <Show
+        when={(() => {
+          const value = shown();
+          return value?.state === "ready" ? value : undefined;
+        })()}
+      >
+        {(value) => (
+          <>
+            <small class="otk-muted">
+              {value().bytes}{" "}
+              bytes{value().truncated ? " - Preview truncated" : ""}
+            </small>
+            <CodeBlock
+              source={{ kind: "output", text: value().text }}
+              textClass="otk-native-preview"
+            />
+          </>
+        )}
+      </Show>
+    </div>
+  );
   return (
     <section class={["otk-tool-line otk-native-source", { "is-open": open() }]}>
       <BoundDisclosure
@@ -94,76 +148,28 @@ export default function NativeSource(props: {
         lead={() => <WorkLogIcon />}
         label="Source"
         hasContent={hasContent}
-        layout={({ trigger, region, open, frame }) => (
-          <TreeNode
-            class="otk-tool-row"
-            ref={frame}
-            trigger={{ variant: "span", element: trigger, hasBox: hasContent }}
-            bodyVisible={open()}
-            region={region}
-          />
-        )}
-      >
-        {() => (
-          <TreeItem last>
+        layout={props.presentation === "flat"
+          ? undefined
+          : ({ trigger, region, open, frame }) => (
             <TreeNode
-              header={() => (
-                <div
-                  class="otk-tool-body"
-                  aria-busy={shown()?.state === "loading" ? "true" : "false"}
-                >
-                  <Show when={shown()?.state === "loading"}>
-                    <small class="otk-muted">Loading source</small>
-                  </Show>
-                  <Show
-                    when={(() => {
-                      const value = shown();
-                      return value?.state === "failed" ? value : undefined;
-                    })()}
-                  >
-                    <small class="otk-muted">Source unavailable</small>
-                    <Show when={resource()}>
-                      {(owner) => (
-                        <ActionButton
-                          action={{
-                            availability: () => ({ available: true }),
-                            subscribe: (listener) =>
-                              owner().subscribe(listener),
-                            run: () => {
-                              owner().retry();
-                              return Promise.resolve({ kind: "shown" });
-                            },
-                          }}
-                        >
-                          Retry
-                        </ActionButton>
-                      )}
-                    </Show>
-                  </Show>
-                  <Show
-                    when={(() => {
-                      const value = shown();
-                      return value?.state === "ready" ? value : undefined;
-                    })()}
-                  >
-                    {(value) => (
-                      <>
-                        <small class="otk-muted">
-                          {value().bytes}{" "}
-                          bytes{value().truncated ? " - Preview truncated" : ""}
-                        </small>
-                        <CodeBlock
-                          source={{ kind: "output", text: value().text }}
-                          textClass="otk-native-preview"
-                        />
-                      </>
-                    )}
-                  </Show>
-                </div>
-              )}
+              class="otk-tool-row"
+              ref={frame}
+              trigger={{
+                variant: "span",
+                element: trigger,
+                hasBox: hasContent,
+              }}
+              bodyVisible={open()}
+              region={region}
             />
-          </TreeItem>
-        )}
+          )}
+      >
+        {() =>
+          props.presentation === "flat" ? body() : (
+            <TreeItem last>
+              <TreeNode header={body} />
+            </TreeItem>
+          )}
       </BoundDisclosure>
     </section>
   );

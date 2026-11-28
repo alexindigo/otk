@@ -188,7 +188,7 @@ Deno.test("NT3 completed boundary matcher accepts every declared completion dial
   const source = Deno.readTextFileSync(
     new URL("../../../tests/browser/pages/transcript.ts", import.meta.url),
   );
-  const declared = source.match(/completed: \/(\^Session compacted[^\n]+)\/,/);
+  const declared = source.match(/completed: \/(\^Context compacted[^\n]+)\/,/);
   assert(declared);
   const pattern = new RegExp(declared[1]);
   for (const native of [undefined, { messages: [] }]) {

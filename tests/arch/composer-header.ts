@@ -38,16 +38,16 @@ export function composerHeaderErrors(
       }
     }
   }
-  check("LiveLink", ".otk-live-link", {
+  check("DotRail", ".otk-dot-rail", {
     flex: "1 1 0",
     "min-inline-size": "var(--space-6)",
   });
-  for (const { selector, declarations, condition } of rules(css("LiveLink"))) {
+  for (const { selector, declarations, condition } of rules(css("DotRail"))) {
     if (!condition.includes("@keyframes ") && outOfFlow(declarations)) {
       errors.push(`${selector}: link must stay in flow`);
     }
   }
-  cssTree.walk(cssTree.parse(css("LiveLink")), {
+  cssTree.walk(cssTree.parse(css("DotRail")), {
     visit: "Declaration",
     enter(node) {
       if (

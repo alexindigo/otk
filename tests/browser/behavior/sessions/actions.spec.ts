@@ -89,8 +89,12 @@ test("sessions.compact-real-duration-queued-behind-current-work", {
     "busy",
   );
   // A running compaction is active work with the one in-flow progress.
-  await expect(page.locator(".otk-response-progress")).toHaveCount(1);
-  await expect(page.locator(".otk-response-progress")).toBeVisible();
+  await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+  await expect(
+    page.locator(
+      '.otk-boundary[data-phase="live"] .otk-status-light[data-state="working"]',
+    ),
+  ).toBeVisible();
   expect(
     await page.locator(compaction.selector).evaluate((e) =>
       !e.closest(".otk-user-bubble") &&
@@ -156,8 +160,10 @@ test("sessions.compact-real-duration-queued-behind-current-work", {
         hasText: new RegExp(`^${compaction.queuedLabel}$`),
       }),
   ).toBeVisible();
-  // One progress per active turn, even with the next compaction queued.
+  // This turn's unfinished reply still owns progress; a queued compaction
+  // cannot claim it. Live compaction itself is covered above (2.141).
   await expect(page.locator(".otk-response-progress")).toHaveCount(1);
+  await expect(page.locator('.otk-boundary[data-phase="live"]')).toHaveCount(0);
   const history = await state.native<Message[]>(`/session/${s.id}/message`);
   const v2 = state.controller.info!.version.startsWith("2.");
   const queued = v2

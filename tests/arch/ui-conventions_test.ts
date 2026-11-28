@@ -16,6 +16,7 @@ import { textLayoutErrors } from "./text-layout.ts";
 import { containerChromeErrors } from "./container-chrome.ts";
 import { messageHeaderClockErrors } from "./message-clocks.ts";
 import { terminalRunErrors } from "./terminal-run.ts";
+import { boundaryConventionErrors } from "./boundaries.ts";
 import { workLogErrors } from "./work-log.ts";
 import { foldRecords } from "../../packages/client/record-folds.ts";
 import { PreferenceRegistry } from "../../packages/protocol/prefs.ts";
@@ -24,6 +25,39 @@ import {
   codeSeparatorErrors,
   styleBoundaryErrors,
 } from "./style-boundaries.ts";
+
+Deno.test("UI convention: transcript boundaries and dot rails have one owner", async () => {
+  const client = "packages/client/boundaries.ts";
+  const other = "packages/ui/components/Other.tsx";
+  const boundary = "packages/ui/components/Boundary.css";
+  const rail = "packages/ui/components/DotRail.css";
+  const otherCSS = "packages/ui/components/Other.css";
+  const mask =
+    ".rail{mask:radial-gradient(circle,#000,transparent) 0 50% / 8px 8px space no-repeat}";
+  for (
+    const [rule, reject, accept] of [
+      ["B1", [other, 'input?.["layout"] === "boundary"'], [
+        client,
+        'input.layout === "boundary"',
+      ]],
+      ["B2", [
+        other,
+        'import Render from "./Boundary.tsx"; input.activity.state.key === "completed"',
+      ], [other, 'import Render from "./Boundary.tsx"; view.phase === "done"']],
+      ["B3", [boundary, ".otk-boundary{margin:4px}"], [
+        boundary,
+        ".otk-boundary{display:grid}",
+      ]],
+      ["B4", [otherCSS, mask], [rail, mask]],
+    ] as const
+  ) {
+    assertEquals(boundaryConventionErrors(new Map([reject])), [
+      `${rule}: ${reject[0]}`,
+    ]);
+    assertEquals(boundaryConventionErrors(new Map([accept])), []);
+  }
+  assertEquals(boundaryConventionErrors(await productionSources()), []);
+});
 
 const popoverCSS = "packages/ui/components/surface/Popover.css";
 
@@ -480,8 +514,8 @@ const headerFixture = () =>
     ["LiveCount.css", ".otk-live-count{gap:var(--space-2)}"],
     ["LiveWork.css", ".otk-live-work-trigger{display:flex}"],
     [
-      "LiveLink.css",
-      ".otk-live-link{flex:1 1 0;min-inline-size:var(--space-6)}",
+      "DotRail.css",
+      ".otk-dot-rail{flex:1 1 0;min-inline-size:var(--space-6)}",
     ],
     ["Subagents.css", ".otk-subagent-row{grid-template-columns:subgrid}"],
   ]);
@@ -507,9 +541,9 @@ Deno.test("UI convention: composer header rejects duplicated spacing and positio
   const files = headerFixture();
   files.set("LiveWork.css", ".otk-live-work-trigger{gap:var(--space-2)}");
   files.set(
-    "LiveLink.css",
-    files.get("LiveLink.css") +
-      ".otk-live-link-light{position:absolute}@keyframes otk-live-link-travel{to{left:0}}",
+    "DotRail.css",
+    files.get("DotRail.css") +
+      ".otk-dot-rail-light{position:absolute}@keyframes otk-live-link-travel{to{left:0}}",
   );
   files.set(
     "Subagents.css",
@@ -518,7 +552,7 @@ Deno.test("UI convention: composer header rejects duplicated spacing and positio
   );
   assertEquals(composerHeaderErrors(files), [
     ".otk-live-work-trigger: trigger must not own lamp spacing",
-    ".otk-live-link-light: link must stay in flow",
+    ".otk-dot-rail-light: link must stay in flow",
     "otk-live-link-travel: unexpected left",
     ".otk-subagent-row>.otk-subagent-time: row layout must not use margin-inline-start",
   ]);

@@ -40,6 +40,7 @@ import {
   completeTokens,
   deriveInboxMessage,
   inboxMessage,
+  interruptionRecord,
   lifecycleRecord,
   mapMessage,
   mapSession,
@@ -3424,7 +3425,7 @@ export class Transcript {
           header.terminal = true;
         }
         const boundaries = header.parts.filter((p) =>
-          p.kind === "external" && p.activity?.layout === "boundary"
+          p.kind === "external" && p.name === interruptionRecord
         );
         header.parts = [];
         this.#publish(id, { op: "message.upsert", message: header });

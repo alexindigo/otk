@@ -136,6 +136,7 @@ export function transcriptDisclosureIdentity() {
   const interaction = useContext(Interaction);
   return (options?: {
     owner?: string;
+    generation?: string;
     category?: DisclosureCategory;
     content?: ContentIdentity;
   }) => {
@@ -144,7 +145,8 @@ export function transcriptDisclosureIdentity() {
     const id = options?.category && owner
       ? recordKindKey(owner, options.category)
       : owner ?? contentIdentityKey(content);
-    const generation = owner ?? content.partID ?? content.ownerID ??
+    const generation = options?.generation ?? owner ?? content.partID ??
+      content.ownerID ??
       content.messageID ?? id;
     return interaction?.owner.identify(
       id,

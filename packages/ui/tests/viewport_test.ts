@@ -1031,8 +1031,11 @@ function viewportFixture(
       frames.delete(id);
     },
     class {
-      constructor(callback: () => void) {
-        resize = callback;
+      constructor(
+        callback: (entries: Pick<ResizeObserverEntry, "target">[]) => void,
+      ) {
+        // A real observer always passes its resized targets.
+        resize = () => callback([{ target: pane }]);
       }
       observe() {}
       unobserve() {}

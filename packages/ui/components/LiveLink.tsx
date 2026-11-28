@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import "./LiveLink.css" with { type: "text" };
+import DotRail from "./DotRail.tsx";
 import { Show } from "solid-js";
 import type { ComposerLinkState } from "@otk/protocol";
 
@@ -16,13 +16,11 @@ export default function LiveLink(props: { state: ComposerLinkState }) {
 /** Shared decorative pattern, independent of the reason the light moves. */
 export function DotSignal(props: { moving: boolean; field?: boolean }) {
   return (
-    <span
+    <DotRail
       class="otk-live-link"
-      data-variant={props.field ? "field" : undefined}
-      data-state={props.moving ? "running" : "idle"}
-      aria-hidden="true"
-    >
-      <span class="otk-live-link-light" />
-    </span>
+      lightClass="otk-live-link-light"
+      field={props.field}
+      state={props.moving ? "running" : "idle"}
+    />
   );
 }

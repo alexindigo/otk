@@ -1663,9 +1663,13 @@ export async function collections456(input: Inputs) {
             }
           }
           if (name === "chips") {
-            await expect(page.locator(".otk-compaction-divider")).toBeVisible();
             await expect(
-              page.locator(".otk-user-bubble .otk-compaction-divider"),
+              page.locator('.otk-boundary[data-native-record="compaction"]'),
+            ).toBeVisible();
+            await expect(
+              page.locator(
+                '.otk-user-bubble .otk-boundary[data-native-record="compaction"]',
+              ),
             ).toHaveCount(0);
             await expect(page.locator(".otk-messages")).toContainText(
               "File: fixture.txt",

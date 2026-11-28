@@ -198,7 +198,7 @@ Deno.test("native history repairs a missed compaction, prompt and reply without 
     assert(
       marker.kind === "external" && marker.activity?.layout === "boundary",
     );
-    assert(marker.activity.title.startsWith("Session compacted"));
+    assert(marker.activity.title.startsWith("Context compacted"));
     assertEquals(x.projection.state.messagesByID.after.role, "assistant");
     assert(x.reads.some((r) => r.cursor === nativeForwardCursor("before")));
     const count = x.reads.length;
