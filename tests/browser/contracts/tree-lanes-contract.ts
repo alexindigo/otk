@@ -36,6 +36,11 @@ export async function treeLaneFindings(
         .filter((lane) => lane.closest(".otk-tree-row") === row);
       const name = row.querySelector("[data-row-title]")?.textContent?.trim() ||
         `${i + 1}: ${row.textContent?.trim().slice(0, 60)}`;
+      const junction = own(".otk-tree-junction");
+      const node = own(".otk-tree-frame > .otk-tree-node-lane");
+      const trigger = own(".otk-tree-trigger-slot") ??
+        own("button.otk-tree-trigger");
+      const outgoing = row.classList.contains("is-outgoing");
       const paint = segments.flatMap((lane) => {
         const parts = Array.from(lane.querySelectorAll("[data-lane-paint]"))
           .filter((part) => getComputedStyle(part).backgroundImage !== "none")
@@ -55,19 +60,59 @@ export async function treeLaneFindings(
         }
         return parts;
       });
+      const ends = paint.filter((p) => near(p.bottom, rect.bottom)).map(x);
+      if (junction?.matches(".is-branch-open")) {
+        // An opened fold routes from the box to the child lane along the
+        // bottom of the row. Accept that endpoint only if the route is painted
+        // and every join is continuous; ordinary straight lanes still match
+        // across row boundaries below.
+        const glyph = trigger?.querySelector(".otk-disclosure-icon svg, svg");
+        const turn = own(".otk-tree-branch-turn[data-lane-paint]");
+        const descent = Array.from(junction.querySelectorAll(
+          ".otk-tree-lower[data-lane-paint], .otk-tree-lane-extension[data-lane-paint]",
+        )).filter((part) => box(part).height > 0);
+        const turnBox = turn && box(turn);
+        const from = turnBox && (outgoing ? turnBox.right : turnBox.left);
+        const to = turnBox && (outgoing ? turnBox.left : turnBox.right);
+        let bottom = glyph ? box(glyph).bottom : NaN;
+        const joined = descent.length > 0 && descent.every((part) => {
+          const bounds = box(part), style = getComputedStyle(part);
+          const ok = from !== null && near(x(bounds), from) &&
+            near(bottom, bounds.top) && style.visibility === "visible" &&
+            style.borderInlineStartStyle === "dotted" &&
+            parseFloat(style.borderInlineStartWidth) > 0;
+          bottom = bounds.bottom;
+          return ok;
+        });
+        if (
+          turn && turnBox && glyph && node && from !== null && to !== null &&
+          joined && getComputedStyle(turn).visibility === "visible" &&
+          getComputedStyle(turn).borderBlockEndStyle === "dotted" &&
+          parseFloat(getComputedStyle(turn).borderBlockEndWidth) > 0 &&
+          near(from, x(box(glyph))) && near(to, x(box(node))) &&
+          near(turnBox.bottom, bottom) && near(turnBox.bottom, rect.bottom)
+        ) {
+          ends.push(to);
+        } else {
+          findings.push({
+            rule: "continuity",
+            row: name,
+            detail: "open fold does not paint from the box to the child lane",
+          });
+        }
+      }
       return {
         name,
         gap: row.matches(".is-gap"),
         depth: Number(row.dataset.treeDepth),
-        outgoing: row.classList.contains("is-outgoing"),
+        outgoing,
         rect,
-        junction: own(".otk-tree-junction"),
+        junction,
         line: own(".otk-tree-junction > .otk-tree-junction-line"),
-        node: own(".otk-tree-frame > .otk-tree-node-lane"),
-        trigger: own(".otk-tree-trigger-slot") ??
-          own("button.otk-tree-trigger"),
+        node,
+        trigger,
         starts: paint.filter((p) => near(p.top, rect.top)).map(x),
-        ends: paint.filter((p) => near(p.bottom, rect.bottom)).map(x),
+        ends,
       };
     });
     const parents = [
