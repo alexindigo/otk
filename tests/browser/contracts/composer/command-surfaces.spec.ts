@@ -221,8 +221,17 @@ test(
       model: "scripted",
     });
     const before = frames.sent.length;
-    // The shipped terminal action now matches /terminal in completion.
-    // Export remains unsupported by both native adapters.
+    // /probe's fixture description matches "export" despite its unrelated name.
+    const completions = page.getByRole("listbox", {
+      name: "Prompt completions",
+    });
+    await prompt(page).fill("/expor");
+    const probe = completions.getByRole("option", {
+      name: /^\/probe\b.*Export fixture data/,
+    });
+    await expect(probe).toBeVisible();
+    await probe.click();
+    await expect(prompt(page)).toHaveValue("/probe ");
     await prompt(page).fill("/export");
     await prompt(page).press("Enter");
     const failure = page.locator('.otk-toast[data-kind="error"]');
@@ -231,6 +240,7 @@ test(
     await expect(page.locator(".otk-composer-dock [role=alert]")).toHaveCount(
       0,
     );
+    await expect(completions).toHaveCount(0);
     await expect(prompt(page)).toHaveValue("/export");
     expect(
       frames.sent.slice(before).filter(({ frame }) =>

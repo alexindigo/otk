@@ -123,7 +123,7 @@ export function composerProfile(profile: Profile) {
       ? "---\ndescription: Attachment probe\n---\nReview every attachment: $ARGUMENTS"
       : profile === "composer-long-command"
       ? "---\ndescription: Long fixture command\n---\nLONG-COMMAND $ARGUMENTS"
-      : "---\ndescription: Fixture project command\n---\nCOMMAND-FIXTURE $ARGUMENTS";
+      : "---\ndescription: Export fixture data\n---\nCOMMAND-FIXTURE $ARGUMENTS";
   }
   if (profile === "composer-commands") {
     files[".opencode/skills/canary/SKILL.md"] =
