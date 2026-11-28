@@ -6,6 +6,7 @@ import {
   notificationPolicy,
   operationFailure,
   operationFailureNote,
+  operationNotice,
   RequestFailure,
 } from "@otk/client";
 
@@ -32,6 +33,72 @@ Deno.test("linked failure feedback keeps existing channel preferences and on-scr
   assertEquals(policy(note, () => true, true).channels, ["os", "sound"]);
   context.focused = true;
   assertEquals(policy(note, () => true, true).channels, []);
+});
+
+Deno.test("failure toast titles name the failed action", () => {
+  const report = operationFailure(
+    new RequestFailure({
+      code: "fixture.read",
+      retry: "none",
+      diagnosticID: "title-failure",
+      facts: { actionLabel: "Reading fixture" },
+    }),
+  );
+  const note = operationFailureNote(report)!;
+  assertEquals([report.kind, note.kind, note.title, note.lifetime], [
+    "failure",
+    "error",
+    "Reading fixture failed",
+    "sticky",
+  ]);
+});
+
+Deno.test("conflict toast titles name what changed and stay sticky", () => {
+  const report = operationFailure(
+    new RequestFailure({
+      code: "project.conflict",
+      retry: "new-intent",
+      diagnosticID: "title-conflict",
+      facts: { actionLabel: "Editing project settings" },
+    }),
+    { severity: "quiet" },
+  );
+  const note = operationFailureNote(report)!;
+  assertEquals([report.kind, note.kind, note.title, note.lifetime], [
+    "conflict",
+    "conflict",
+    "Project settings changed elsewhere",
+    "sticky",
+  ]);
+});
+
+Deno.test("warning toast titles describe an unconfirmed outcome without calling it a failure", () => {
+  const report = operationFailure(
+    new RequestFailure({
+      code: "send.unconfirmed",
+      retry: "none",
+      diagnosticID: "title-warning",
+      facts: { actionLabel: "Sending message", outcome: "unknown" },
+    }),
+  );
+  const note = operationFailureNote(report)!;
+  assertEquals([report.kind, note.kind, note.title, note.lifetime], [
+    "warning",
+    "warning",
+    "Checking whether sending message finished",
+    "sticky",
+  ]);
+});
+
+Deno.test("info toast titles describe the outcome and time out", () => {
+  const report = operationNotice("info", "Server added");
+  const note = operationFailureNote(report)!;
+  assertEquals([report.kind, note.kind, note.title, note.lifetime], [
+    "info",
+    "info",
+    "Server added",
+    "timed",
+  ]);
 });
 
 Deno.test("operation reports stay in-page regardless of attention preferences or focus", () => {

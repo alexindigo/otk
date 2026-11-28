@@ -130,8 +130,15 @@ export default function Toasts(
             const note = () => item().note;
             const failure = createMemo(() => notificationFailure(note()));
             const signal = () => {
-              const value = failure();
-              return value && (value.tone === "info" ? "info" : "error");
+              switch (note().kind) {
+                case "conflict":
+                case "warning":
+                  return "warning";
+                case "info":
+                  return note().operation || failure() ? "info" : undefined;
+                case "error":
+                  return "error";
+              }
             };
             const session = () =>
               !note().operation && props.entities && note().sessionRef;
@@ -153,7 +160,7 @@ export default function Toasts(
             const detail = createMemo(() => props.detail?.(note()));
             const location = () => note().location;
             const heading = () =>
-              note().kind === "info"
+              note().operation || note().kind === "info"
                 ? note().title
                 : failure()?.heading ?? note().title;
             const body = () => {
@@ -285,7 +292,8 @@ export default function Toasts(
                   <span class="otk-toast-lead">
                     <Show
                       when={session()}
-                      fallback={urgent() || note().kind === "error"
+                      fallback={urgent() || signal() === "error" ||
+                          signal() === "warning"
                         ? <AlertIcon />
                         : note().kind === "done"
                         ? <CheckIcon />
