@@ -69,7 +69,7 @@ export default function Popover(props: {
   >;
   title?: string;
   titleAction?: Element;
-  size?: "wide" | "content" | "fit";
+  size?: "wide" | "content" | "fit" | "picker";
   place?: "bounds-end";
   density?: "menu";
   class?: string;
@@ -396,6 +396,7 @@ export default function Popover(props: {
               "otk-popover-wide": props.size === "wide",
               "otk-popover-content": props.size === "content",
               "otk-popover-fit": props.size === "fit",
+              "otk-popover-picker": props.size === "picker",
               "otk-popover-bounds-end": props.place === "bounds-end",
               "otk-popover-point": !!point() && !point()!.width &&
                 !point()!.height,

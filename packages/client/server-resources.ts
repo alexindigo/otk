@@ -7,6 +7,9 @@ import type {
   ProjectLocation,
   ProjectMove,
   ProjectPatch,
+  RpcMethod,
+  RpcParams,
+  RpcResult,
   ServerFrame,
   SessionStructure,
   SessionTreeTarget,
@@ -75,7 +78,13 @@ type ServerProjectRow = ProjectProjectionRow & {
   otkProjectID?: string;
   program?: ProjectProgram;
 };
+type ProgramMutation = Extract<RpcMethod, `programs.${string}`>;
 export interface ServerResources {
+  mutateProgram<M extends ProgramMutation>(
+    sidecarId: string,
+    method: M,
+    params: RpcParams<M>,
+  ): Promise<RpcResult<M>>;
   forms(id: string): readonly import("@otk/protocol").FormRequest[];
   progress(server: string, directory?: string): ProgressDisplay;
   ownsFailure?(cause: unknown): boolean;
@@ -1085,6 +1094,16 @@ export function createServerResources(o: {
       await projectOrder(id).settled(result.revision);
     },
     programs,
+    async mutateProgram(id, method, params) {
+      const result = await sidecars.connection(id).rpc.call(method, params);
+      await Promise.all([
+        programs(id).settled(result.revision),
+        "orderRevision" in result
+          ? projectOrder(id).settled(result.orderRevision)
+          : undefined,
+      ]);
+      return result;
+    },
     entry,
     server,
     connected,

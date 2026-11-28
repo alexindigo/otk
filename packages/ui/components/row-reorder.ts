@@ -8,24 +8,24 @@ interface Row {
   sidecar: string;
   element(): HTMLElement | undefined;
 }
-interface Drop<S> {
-  section: S;
-  index: number;
-  target: ProjectMoveTarget;
-}
+export type RowDrop<S> =
+  | { section: S; before?: string; target: ProjectMoveTarget; onto?: never }
+  | { section: S; onto: string; before?: never; target?: never };
 
 /** Pointer intent only. The published project order never changes here. */
 export function createRowReorder<S extends string>(options: {
   items(section: S): Row[];
+  destination(hit: Element, from: S, sidecar: string): S | undefined;
+  label?(hit: Element, from: S, sidecar: string): RowDrop<S> | undefined;
   scroller(): HTMLElement | undefined;
   scrollBy(delta: number): void;
-  move(key: string, target: ProjectMoveTarget): Promise<void>;
+  move(key: string, drop: RowDrop<S>): Promise<void>;
   menu(key: string): void;
   failure(key: string, error: unknown): void;
 }) {
   const [lift, setLift] = createSignal<string>();
   const [touchRow, setTouchRow] = createSignal<string>();
-  const [drop, setDrop] = createSignal<Drop<S>>();
+  const [drop, setDrop] = createSignal<RowDrop<S>>();
   let gesture: {
     section: S;
     key: string;
@@ -45,19 +45,18 @@ export function createRowReorder<S extends string>(options: {
     mounted = true;
   let suppressClick: AbortController | undefined;
 
-  function candidate(): Drop<S> | undefined {
+  function candidate(): RowDrop<S> | undefined {
     const g = gesture, scroller = options.scroller();
     if (!g || !scroller) return;
     const hit = document.elementFromPoint(g.x, g.y);
-    if (
-      hit?.closest("[data-project-section]")?.getAttribute(
-          "data-project-section",
-        ) !== g.section || hit.closest(".otk-project-archive")
-    ) return;
-    const rows = options.items(g.section);
-    const from = rows.findIndex((row) => row.key === g.key);
-    if (from < 0) return;
-    const source = rows[from];
+    if (!hit || hit.closest(".otk-project-archive")) return;
+    const source = options.items(g.section).find((row) => row.key === g.key);
+    if (!source) return;
+    const labelled = options.label?.(hit, g.section, source.sidecar);
+    if (labelled) return labelled;
+    const section = options.destination(hit, g.section, source.sidecar);
+    if (section === undefined) return;
+    const rows = options.items(section);
     const over = hit.closest<HTMLElement>("[data-project-root]")?.dataset
       .projectRoot;
     if (
@@ -65,31 +64,31 @@ export function createRowReorder<S extends string>(options: {
     ) return;
     const peers = rows.flatMap((row, index) => {
       const box = row.element()?.getBoundingClientRect();
-      return row.sidecar === source.sidecar && box && box.height > 0
+      return row.id && row.sidecar === source.sidecar && box && box.height > 0
         ? [{ row, box, index }]
         : [];
     });
     const first = peers[0], last = peers.at(-1);
     if (
-      peers.length < 2 || !last || g.y < first.box.top - first.box.height / 2 ||
+      !first || !last || g.y < first.box.top - first.box.height / 2 ||
       g.y > last.box.bottom + last.box.height / 2
     ) return;
-    const others = peers.filter(({ index }) => index !== from);
+    const others = peers.filter(({ row }) => row.key !== g.key);
     const next = others.find(({ box }) => g.y < box.top + box.height / 2);
     const previous = next ? others[others.indexOf(next) - 1] : others.at(-1);
     const to = next ? others.indexOf(next) : others.length;
-    if (to === peers.findIndex(({ index }) => index === from)) return;
+    if (to === peers.findIndex(({ row }) => row.key === g.key)) return;
     if (next) {
       return {
-        section: g.section,
-        index: next.index,
+        section,
+        before: next.row.key,
         target: { before: next.row.id },
       };
     }
     return previous &&
       {
-        section: g.section,
-        index: previous.index + 1,
+        section,
+        before: rows[previous.index + 1]?.key,
         target: { after: previous.row.id },
       };
   }
@@ -179,7 +178,7 @@ export function createRowReorder<S extends string>(options: {
       return;
     }
     setDrop(result);
-    void options.move(g.key, result.target).catch((error) => {
+    void options.move(g.key, result).catch((error) => {
       if (mounted) options.failure(g.key, error);
     }).finally(() => {
       if (mounted) clear();
@@ -248,7 +247,11 @@ export function createRowReorder<S extends string>(options: {
     lifted: (key: string) => lift() === key,
     defersTouchMenu: (key: string) => touchRow() === key,
     active: () => lift() !== undefined,
-    drop: (section: S) =>
-      drop()?.section === section ? drop()?.index : undefined,
+    before: (section: S, key?: string) => {
+      const marker = drop();
+      return !!marker && marker.section === section && !!marker.target &&
+        marker.before === key;
+    },
+    onto: (key: string) => drop()?.onto === key,
   };
 }
