@@ -57,6 +57,7 @@ export interface BranchHistoryState {
   branches: SavedBranch[];
   opened?: string;
   pending: boolean;
+  opening?: string;
   error?: FailureValue;
   choice?: { branchID: string; label: string; draft: Draft };
   permanence?: {
@@ -76,6 +77,7 @@ export interface BranchHistory {
   readonly state: BranchHistoryState;
   /** A capability limitation, not a failed preservation attempt. */
   preservationWarning(): string | undefined;
+  viewingLive(): boolean;
   select(target: Selection | undefined): void;
   /** Every archive acquisition is scoped by the staged revert's ID record. */
   prepare(
@@ -298,6 +300,7 @@ export function createBranchHistory(options: {
   };
   const failures = new Map<string, RequestFailure>();
   type SendChoice = {
+    id: string;
     target: Selection;
     record: RevertInfo;
     draft: Draft;
@@ -499,10 +502,13 @@ export function createBranchHistory(options: {
     return branch;
   };
   const retainPublished = (t: Selection, branch: SavedBranch) => {
-    archiveRows.set(draftKey(t), [
-      branch,
-      ...load(t).filter((b) => b.id !== branch.id),
-    ]);
+    archiveRows.set(
+      draftKey(t),
+      [
+        branch,
+        ...load(t).filter((b) => b.id !== branch.id),
+      ].sort((a, b) => b.created - a.created || b.id.localeCompare(a.id)),
+    );
     refresh(t);
   };
   const readIndex = async (t: Selection, signal?: AbortSignal) => {
@@ -1169,12 +1175,11 @@ export function createBranchHistory(options: {
   };
   const owner: BranchHistory = {
     state: store.state,
+    viewingLive: () => !store.state.opened && !store.state.opening,
     refreshSaved,
     heldChoices: () =>
-      [...sends.values()].flatMap(({ target, choice }) =>
-        choice.error && choice.error.diagnosticID
-          ? [{ target, id: choice.error.diagnosticID, feedback: choice.error }]
-          : []
+      [...sends.values()].flatMap(({ target, choice, id }) =>
+        choice.error ? [{ target, id, feedback: choice.error }] : []
       ),
     preservationWarning: () => {
       const target = store.state.target;
@@ -1198,6 +1203,7 @@ export function createBranchHistory(options: {
       selected = target && { ...target };
       store.update((s) => {
         s.target = selected;
+        s.opening = undefined;
         s.opened = undefined;
         s.choice = undefined;
         s.permanence = target ? sends.get(draftKey(target))?.choice : undefined;
@@ -1320,7 +1326,14 @@ export function createBranchHistory(options: {
             ? cause.failure.diagnosticID
             : undefined,
         };
-        sends.set(draftKey(t), { target, record, draft, choice, wait });
+        sends.set(draftKey(t), {
+          id: randomID(),
+          target,
+          record,
+          draft,
+          choice,
+          wait,
+        });
         publishSend(t);
         return await wait.promise;
       }
@@ -1482,19 +1495,28 @@ export function createBranchHistory(options: {
         const row = load(target).find((branch) => branch.id === id);
         if (!row) return;
         const controller = opening = new AbortController();
+        store.update((s) => {
+          s.opening = id;
+        });
         void loadedBranch(target, row, controller.signal).then((branch) => {
           if (controller.signal.aborted || !same(selected, target)) return;
           retainPublished(target, branch);
           store.update((s) => {
             s.opened = id;
+            s.opening = undefined;
             s.choice = undefined;
           });
         }).catch((cause) => {
-          if (!controller.signal.aborted) owner.fail(cause);
+          if (controller.signal.aborted) return;
+          store.update((s) => {
+            s.opening = undefined;
+          });
+          owner.fail(cause);
         });
         return;
       }
       store.update((s) => {
+        s.opening = undefined;
         s.opened = id;
         s.choice = undefined;
         s.error = undefined;

@@ -654,7 +654,7 @@ export function createShellState(
     visible();
     // Reading an earlier branch is not viewing the live session's terminal.
     // Resume this ordinary view intent with current facts when returning live.
-    if (branchHistory.state.opened) return;
+    if (!branchHistory.viewingLive()) return;
     const selected = session.state.selection, data = actions.info();
     const project = selected ? undefined : navigation.state.project;
     const sidecar = selected?.sidecarId ?? project?.sidecarId;

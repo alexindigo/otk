@@ -315,7 +315,7 @@ export default function Shell(
     prefs: () => toggles.state.prefs,
     selection: () => session.state.selection,
     viewing: () => !settings(),
-    transcript: () => !branchHistory.state.opened,
+    transcript: branchHistory.viewingLive,
     connection: (id) => sidecars.connection(id),
     entry,
     entities: resources.entities,
@@ -765,7 +765,7 @@ export default function Shell(
     panels,
     selection: () => session.state.selection,
     ready: () =>
-      toggles.state.ready && !settings() && !branchHistory.state.opened &&
+      toggles.state.ready && !settings() && branchHistory.viewingLive() &&
       session.state.view !== "deleted",
     layout,
     saveLayout,
