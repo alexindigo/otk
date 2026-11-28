@@ -47,10 +47,10 @@ export class FakeLlm {
   readonly server: Deno.HttpServer;
   readonly port: number;
   #stop: () => Promise<void>;
-  constructor() {
+  constructor(readonly hostname = "127.0.0.1") {
     const scope = resources();
     this.server = Deno.serve(
-      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      { hostname, port: 0, onListen() {} },
       async (request) => {
         if (new URL(request.url).pathname === "/v1/models") {
           return Response.json({

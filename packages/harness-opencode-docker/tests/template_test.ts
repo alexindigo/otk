@@ -27,7 +27,7 @@ Deno.test("docker template loading validates user files independently of the shi
     }
     await Deno.writeTextFile(
       join(templates, "personal.toml"),
-      stringify({ ...SHIPPED_TEMPLATE, name: "personal" }),
+      stringify({ ...SHIPPED_TEMPLATE, name: "personal", network: "host" }),
     );
     await Deno.writeTextFile(
       join(templates, "mismatch.toml"),
@@ -54,6 +54,8 @@ Deno.test("docker template loading validates user files independently of the shi
     ]);
     assert("config" in values[0]);
     assert("config" in values[3]);
+    assertEquals(values[0].config.network, "pasta");
+    assertEquals(values[3].config.network, "host");
     assertEquals(values[3].config.shared, [join(root, ".config/opencode")]);
     assertEquals(values[4], { name: "secret", error: "Invalid TOML syntax" });
     for (

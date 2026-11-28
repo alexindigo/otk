@@ -321,12 +321,16 @@ for (const network of ["host", "pasta"] as const) {
               "--init",
               "--name",
               "otk-oc-work",
+              "--hostname",
+              "otk-oc-work",
               "--label",
               "otk.instance=work",
               "--label",
               `otk.data=${config.data}`,
               "--userns=keep-id",
-              `--network=${network}`,
+              network === "pasta"
+                ? "--network=pasta:-a,10.0.2.15,-n,24,-g,10.0.2.2"
+                : "--network=host",
               "--env-file",
               paths.env,
               "--cidfile",

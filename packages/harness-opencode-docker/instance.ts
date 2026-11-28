@@ -332,12 +332,17 @@ export class DockerInstance {
         "--init",
         "--name",
         this.#name,
+        "--hostname",
+        this.#name,
         "--label",
         `otk.instance=${cfg.instance}`,
         "--label",
         `otk.data=${cfg.data}`,
         "--userns=keep-id",
-        `--network=${cfg.network}`,
+        cfg.network === "pasta"
+          // Distinct from the host LAN address: host-bound services must route out.
+          ? "--network=pasta:-a,10.0.2.15,-n,24,-g,10.0.2.2"
+          : "--network=host",
         "--env-file",
         paths.env,
         "--cidfile",
