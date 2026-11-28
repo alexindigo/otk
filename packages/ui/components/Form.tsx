@@ -14,6 +14,7 @@ import {
 import type { ComponentProps } from "@solidjs/web";
 import { nativeAttributes } from "./native-attributes.ts";
 import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
+import { afterFocusChange } from "../keyboard/focus.ts";
 import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
 import Select, { type SelectProps } from "./Select.tsx";
@@ -106,7 +107,7 @@ export default function Form(
     const focus = event.submitter === document.activeElement;
     try {
       const work = intent.submit(data, send);
-      if (focus) queueMicrotask(() => status?.focus());
+      if (focus) afterFocusChange(document, () => status?.focus());
       await work;
     } catch (cause) {
       if (props.submitFailure !== "feature-owned") {

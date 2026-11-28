@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { CommandHub, ContextTarget } from "@otk/client";
-import { copyText, sourceSelectionText } from "../clipboard.ts";
+import { copyText, selectionTextAt } from "../clipboard.ts";
 import type { ContextInvocation } from "../components/context-target.ts";
 import { nativeTextField } from "../keyboard/ownership.ts";
 
@@ -29,24 +29,12 @@ export function browserContextTargets(
   const nodes = path.filter((node): node is HTMLElement =>
     node instanceof HTMLElement
   );
-  const selection = document.getSelection();
   const targets: ContextTarget[] = [];
-  const text = selection?.toString() ?? "";
-  const selectedHere = !!text && selection &&
-    Array.from(
-      { length: selection.rangeCount },
-      (_, index) => selection.getRangeAt(index),
-    ).some((range) =>
-      point
-        ? [...range.getClientRects()].some((rect) =>
-          point.x >= rect.left && point.x <= rect.right &&
-          point.y >= rect.top && point.y <= rect.bottom
-        )
-        : !!nodes[0] && selection.containsNode(nodes[0], true)
-    );
-  const selectedText = selectedHere
-    ? sourceSelectionText(selection) ?? text
-    : "";
+  const selectedText = selectionTextAt(
+    document.getSelection(),
+    nodes[0],
+    point,
+  );
   if (selectedText) {
     targets.push({ kind: "selection", data: { text: selectedText } });
   }

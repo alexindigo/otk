@@ -308,6 +308,10 @@ export class ViewSource extends Source {
       : undefined;
   }
 
+  declaresType(name: string): boolean {
+    return this.types.has(name);
+  }
+
   typeOf(n: t.Node): t.TSType | undefined {
     if (!this.typeCache.has(n)) {
       this.typeCache.set(n, this.resolveType(n, new Set()));
