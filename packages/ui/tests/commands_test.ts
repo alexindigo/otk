@@ -342,6 +342,45 @@ Deno.test("registry retains unavailable commands while slash rendering waits for
     consumer.stop();
   }
 });
+Deno.test("slash completion waits for exact catalog ownership before offering fuzzy matches", async () => {
+  const catalog = Promise.withResolvers<CommandOption[]>();
+  const consumer = catalogConsumer(() => catalog.promise);
+  const release = consumer.commands.register({
+    id: "consumer.preview",
+    name: "preview",
+    title: "Preview a report",
+    category: "Consumer",
+    run: () => {},
+  });
+  const options = async (query: string) =>
+    (await consumer.source.options({ start: 0, end: query.length + 1, query }))
+      .map((option) => option.label);
+  try {
+    const pending = options("report");
+    catalog.resolve([
+      {
+        name: "report",
+        source: "builtin",
+        aliases: [],
+        unavailable: "No report support",
+      },
+      {
+        name: "one",
+        description: "Preview alternative",
+        source: "server",
+        aliases: ["shared"],
+      },
+      { name: "two", source: "server", aliases: ["shared"] },
+    ]);
+    assertEquals(await pending, []);
+    assertEquals(await options("repor"), ["/preview"]);
+    assertEquals(await options("preview"), ["/preview"]);
+    assertEquals(await options("shared"), []);
+  } finally {
+    release();
+    consumer.stop();
+  }
+});
 Deno.test("slash catalog owns response generations and updates changed native metadata without stale aliases", async () => {
   const pending: ((value: CommandOption[]) => void)[] = [];
   const consumer = catalogConsumer(() =>

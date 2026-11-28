@@ -5,7 +5,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import type { PublicFailure } from "@otk/protocol";
-import { pick, rightClick } from "../../pages/menus.ts";
+import { clickFittedAction, pick, rightClick } from "../../pages/menus.ts";
 import {
   expectNoConversation,
   expectRestoredPrompts,
@@ -237,9 +237,15 @@ test("revert.shared-directory-native-rollback-restore-other-edit", {
     code: "ENOENT",
   });
   expect(await state.native(`/session/${b.id}/message`)).toEqual(transcript);
-  await page.locator(".otk-revert-group .otk-record-group-toggle").click();
-  await page.locator(".otk-revert-restore").click();
-  await expect(page.locator(".otk-revert-group")).toHaveCount(0);
+  const group = page.locator(".otk-revert-group");
+  await group.locator(".otk-record-group-toggle").click();
+  // Successful copy capture changes the heading's fitted action set.
+  await expect(group).toHaveAttribute("data-phase", "saved");
+  await clickFittedAction(
+    group.locator(".otk-record-group-heading"),
+    "Restore conversation",
+  );
+  await expect(group).toHaveCount(0);
   expect(await readFile(path, "utf8")).toBe("B\n");
   expect(await state.native(`/session/${b.id}/message`)).toEqual(transcript);
   expect(dialogs).toEqual([]);
@@ -426,14 +432,19 @@ test("revert.files-conversation-copy-reload-restore-and-commit", {
     .toBe("Run edit");
   await page.reload();
   await expectRevert(state, page, s.id);
-  await expect(page.locator(".otk-revert-group .otk-record-group-toggle"))
+  const group = page.locator(".otk-revert-group");
+  await expect(group.locator(".otk-record-group-toggle"))
     .toHaveAttribute(
       "aria-expanded",
       "false",
     );
-  await page.locator(".otk-revert-group .otk-record-group-toggle").click();
-  await page.locator(".otk-revert-restore").click();
-  await expect(page.locator(".otk-revert-group")).toHaveCount(0);
+  await group.locator(".otk-record-group-toggle").click();
+  await expect(group).toHaveAttribute("data-phase", "saved");
+  await clickFittedAction(
+    group.locator(".otk-record-group-heading"),
+    "Restore conversation",
+  );
+  await expect(group).toHaveCount(0);
   await expectRestoredPrompts(state, page, s.id, 2);
   expect(await readFile(state.directory + "/revert.txt", "utf8")).toBe(
     "after\n",

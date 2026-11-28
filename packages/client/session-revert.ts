@@ -362,25 +362,32 @@ export function createSessionRevert(options: {
   };
   const savedCopy = (
     record: RevertInfo,
-    target = options.session.state.selection,
-  ) =>
-    historyFor(target)?.branches.find((branch) =>
+    history: BranchHistoryState | undefined,
+  ) => {
+    const copy = history?.branches.find((branch) =>
       savedBranchMatches(branch, record)
     );
-  const applyCopy = (state: RevertRecord, messages: Message[]) => {
+    if (!copy) return;
+    // A manifest proves preservation, but only a fully hydrated boundary
+    // can replace the staged bodies in the record or the next review.
+    const bodies = new Map(
+      copy.messages.map((message) => [message.id, message]),
+    );
+    const messages = record.messageIDs.every((id) => bodies.has(id))
+      ? record.messageIDs.map((id) => bodies.get(id)!)
+      : undefined;
+    return { id: copy.id, messages };
+  };
+  const applyCopy = (state: RevertRecord, messages: Message[] | undefined) => {
     state.phase = "saved";
     state.copyRemoved = undefined;
     state.error = undefined;
     state.failure = undefined;
-    // A manifest proves preservation, but cannot replace a native preview
-    // until every body in the boundary's exact identity set is hydrated.
-    const bodies = new Map(messages.map((message) => [message.id, message]));
-    if (!state.record.messageIDs.every((id) => bodies.has(id))) return;
-    const exact = state.record.messageIDs.map((id) => bodies.get(id)!);
+    if (!messages) return;
     if (
-      state.messages?.length !== exact.length ||
-      exact.some((message, i) => message !== state.messages?.[i])
-    ) state.messages = exact;
+      state.messages?.length !== messages.length ||
+      messages.some((message, i) => message !== state.messages?.[i])
+    ) state.messages = messages;
   };
   const save = (target: Selection, staged: RevertRecord) => {
     const capturedKey = `${target.sidecarId}/${target.sessionID}`;
@@ -399,7 +406,7 @@ export function createSessionRevert(options: {
     void Promise.resolve().then(() =>
       history.prepare(target, record.boundaryID, record)
     ).then(async () => {
-      const copy = savedCopy(record, target);
+      const copy = savedCopy(record, historyFor(target));
       if (
         copy && key === capturedKey &&
         flow().staged === staged &&
@@ -413,11 +420,12 @@ export function createSessionRevert(options: {
       }
       updateRecord(capturedKey, staged, (state) => {
         if (state.copyRemoved) return;
-        if (key !== capturedKey || !historyFor(target)) {
+        const history = historyFor(target);
+        if (key !== capturedKey || !history) {
           state.phase = "staged";
           return;
         }
-        const copy = savedCopy(record, target);
+        const copy = savedCopy(record, history);
         if (copy) applyCopy(state, copy.messages);
         else {
           state.phase = "failed";
@@ -458,9 +466,7 @@ export function createSessionRevert(options: {
     const { record } = staged;
     const history = historyFor(target);
     if (!history) return;
-    const copy = history.branches.find((branch) =>
-      savedBranchMatches(branch, record)
-    );
+    const copy = savedCopy(record, history);
     if (copy) {
       updateRecord(key, staged, (state) => applyCopy(state, copy.messages));
     } else if (ownsStageRecovery(record, history.recovery)) {
@@ -554,7 +560,8 @@ export function createSessionRevert(options: {
   const candidates = () => {
     const staged = flow().staged;
     const retained = staged
-      ? savedCopy(staged.record)?.messages ?? staged.messages ?? []
+      ? savedCopy(staged.record, historyFor())?.messages ?? staged.messages ??
+        []
       : [];
     return [
       ...new Map(

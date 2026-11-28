@@ -78,14 +78,6 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
           ),
       });
       ctx.own(owner.dispose);
-      // CM3 adds disabled-row paint. The registry inventory itself is complete.
-      const options = () =>
-        ctx.commands.availableCommands().map((cmd) => ({
-          name: ctx.commands.spelling(cmd.id),
-          description: cmd.description ?? cmd.title,
-          aliases: [...cmd.aliases ?? [], cmd.id],
-          source: cmd.source ?? "builtin" as const,
-        }));
       let mounted = false;
       let registered: readonly CommandOption[] | undefined;
       const empty: readonly CommandOption[] = [];
@@ -129,9 +121,30 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
               ? { start: 0, end: caret, query: before.slice(1) }
               : undefined;
           },
-          options: (token) => {
-            void ctx.directoryCatalog?.ready("commands").catch(ctx.fail);
-            return Promise.resolve(commandOptions(options(), token.query));
+          async options(token, signal) {
+            await ctx.directoryCatalog?.ready("commands");
+            if (signal?.aborted || !ctx.active()) return [];
+            refresh();
+            // A registered spelling owns its token even when it cannot run.
+            // No completion leaves refusal and draft custody to typed submit.
+            let exact: string | undefined;
+            try {
+              exact = ctx.commands.resolveSlash(token.query);
+            } catch {
+              return []; // Typed submit reports ambiguity through the hub.
+            }
+            const available = ctx.commands.availableCommands().filter((cmd) =>
+              exact === undefined || cmd.id === exact
+            ).map((cmd) => ({
+              name: ctx.commands.spelling(cmd.id),
+              description: cmd.description ?? cmd.title,
+              aliases: [...cmd.aliases ?? [], cmd.id],
+              source: cmd.source ?? "builtin" as const,
+            }));
+            return commandOptions(
+              available,
+              exact === undefined ? token.query : "",
+            );
           },
           select(token, option) {
             const command = option.command;

@@ -585,7 +585,9 @@ export default function ProjectSessions(props: {
             />
           </Show>
           <Show when={state() === "empty" && !!query().trim()}>
-            <p class="otk-muted">No matching sessions</p>
+            <p class="otk-project-session-empty otk-muted">
+              No matching sessions
+            </p>
           </Show>
         </div>
         <div class="otk-session-loading-slot">

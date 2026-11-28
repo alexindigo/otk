@@ -5,7 +5,13 @@ import { openSession } from "../../fixtures/wire.ts";
 import { prompt, scrollTranscript } from "../../pages/transcript.ts";
 import { chips, messages, pendingChips, upload } from "../../pages/composer.ts";
 import { send } from "../../pages/primary-action.ts";
-import { contextMenu, dismiss, pick, rightClick } from "../../pages/menus.ts";
+import {
+  clickFittedAction,
+  contextMenu,
+  dismiss,
+  pick,
+  rightClick,
+} from "../../pages/menus.ts";
 import type { Locator, Page } from "@playwright/test";
 import { archiveFault, heldSend } from "./archive-fixture.ts";
 
@@ -703,20 +709,7 @@ test(
     await expect.poll(async () => (await fit()).every(Boolean), {
       message: "All visible header controls fit whole after layout settles",
     }).toBe(true);
-    const restore = header.getByRole("button", {
-      name: "Restore conversation",
-      exact: true,
-    });
-    if (await restore.isVisible()) {
-      await restore.click();
-    } else {
-      await header.getByRole("button", { name: "More actions", exact: true })
-        .click();
-      await page.getByRole("menuitem", {
-        name: "Restore conversation",
-        exact: true,
-      }).click();
-    }
+    await clickFittedAction(header, "Restore conversation");
     await expect(group).toHaveCount(0);
     await scrollTranscript(page, true);
     await expect(page.locator(".otk-messages")).toContainText(
