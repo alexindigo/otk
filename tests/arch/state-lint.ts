@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { sourceInventory } from "./analysis.ts";
 import { component, derivations, tail } from "./state-lint-derivation.ts";
+import { disclosures } from "./state-lint-disclosure.ts";
 import {
   layoutEffect,
   listener,
@@ -23,6 +24,7 @@ const rules = {
   S6: "no-view-scheduler",
   S7: "no-imperative-notice",
   S8: "no-operation-error-sink",
+  S9: "no-hand-rolled-disclosure",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -659,6 +661,14 @@ function scan(s: ViewSource): Diagnostic[] {
       );
     }
   }
+  disclosures(s, (node, operation) =>
+    emit(
+      "S9",
+      node,
+      "Use the shared disclosure trigger and its authoritative state port.",
+      operation,
+      "Disclosure / disclosure owner",
+    ));
   return [...found.values()];
 }
 
@@ -718,6 +728,7 @@ export function report(
     S6: 0,
     S7: 0,
     S8: 0,
+    S9: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -767,7 +778,11 @@ export function render(
 }
 
 export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
-  diagnostics.some(({ rule }) => rule === "S8" || current === "fail") ? 1 : 0;
+  diagnostics.some(({ rule }) =>
+      rule === "S8" || rule === "S9" || current === "fail"
+    )
+    ? 1
+    : 0;
 
 if (import.meta.main) {
   if (
