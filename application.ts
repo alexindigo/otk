@@ -277,7 +277,7 @@ export async function startApplication(
       signal: options.signal ?? new AbortController().signal,
       publishRows: cfg.digest.publishrows,
     });
-    registerTerminals(rpc, terminals);
+    registerTerminals(rpc, terminals, backend.capabilities.containerTerminal);
     const home = environment.HOME ?? "";
     const files = new LocalFiles({
       home,

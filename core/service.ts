@@ -62,6 +62,7 @@ function startBackend(
     index,
     retainedSessions: sources.flatMap((source) => source.retained?.() ?? []),
     error: (value) => connections.broadcast({ t: "error", ...value }),
+    capabilitiesChanged: () => connections.publishHarness(),
     connection: (state) => {
       if (state !== "connected") index.projectAuthority("stale");
       connections.connection(state);

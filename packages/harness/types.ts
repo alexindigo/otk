@@ -38,6 +38,7 @@ export interface HarnessSink {
   /** Persisted unseen identities, not the retained population. */
   readonly retainedSessions?: readonly string[];
   connection(state: HarnessState): void;
+  capabilitiesChanged?(): void;
   /** Background failure with producer-selected safe copy; never a session error.
    * Original causes remain at the producer's diagnostic port. */
   error?(value: { code: string; message: string }): void;

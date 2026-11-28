@@ -77,7 +77,11 @@ type ServerMessage =
       };
     };
   }
-  | { t: "harness"; state: HarnessState }
+  | {
+    t: "harness";
+    state: HarnessState;
+    containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
+  }
   | { t: "view.ready"; epoch: number }
   | { t: "storage"; state: StorageState }
   | { t: "digest.progress"; values: import("./progress.ts").ProgressFacts[] }

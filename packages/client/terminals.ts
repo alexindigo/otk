@@ -574,12 +574,17 @@ export class SessionTerminals {
       }
     }
   }
-  async create(cols: number, rows: number): Promise<TerminalInfo> {
+  async create(
+    cols: number,
+    rows: number,
+    target: import("@otk/protocol").TerminalTarget = "host",
+  ): Promise<TerminalInfo> {
     if (!this.#alive) throw new Error("Session terminals are disposed");
     const info = await this.conn.rpc.call("terminal.create", {
       sessionID: this.sessionID,
       cols,
       rows,
+      ...(target === "container" ? { target } : {}),
     });
     await this.refresh();
     if (this.#alive) {
