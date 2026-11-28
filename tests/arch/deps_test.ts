@@ -19,6 +19,7 @@ const allowed: Record<string, readonly string[]> = {
   harness: ["protocol"],
   "harness-opencode-v1": ["protocol", "content", "harness"],
   "harness-opencode-v2-server": ["protocol", "content", "harness"],
+  "harness-opencode-docker": ["harness"],
   store: [],
   client: ["protocol"],
   ui: ["protocol", "client"],
