@@ -23,6 +23,7 @@ import {
   NotificationHub,
   operationFailureNote,
   type OperationReportPort,
+  type Operation,
   type SessionDelivery,
   type SidecarState,
 } from "@otk/client";
@@ -38,6 +39,7 @@ import {
   type PreferenceKey,
   type Preferences,
   type ShellLayout,
+  type SubmissionReceipt,
   type ToolBase,
 } from "@otk/protocol";
 import {
@@ -1037,7 +1039,13 @@ export const deliverFixturePrompt: SessionDelivery["send"] = async (
   id = "msg_fixture",
   custody,
 ) => {
-  await action(() => custody?.admit?.(id, () => {}));
+  await action(
+    Object.assign(() => custody?.admit?.(id, () => {}), {
+      track: (
+        operation: Operation<SubmissionReceipt | null>,
+      ) => operation.result,
+    }),
+  );
   const outcome = { kind: "committed", messageID: id } as const;
   custody?.outcome(outcome);
   return outcome;

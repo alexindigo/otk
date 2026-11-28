@@ -2,7 +2,7 @@
 import { tooltip } from "../../components/tooltip.ts";
 import "./skills.css" with { type: "text" };
 import { createSignal, Show } from "solid-js";
-import { requireCommittedSend, skillChoices } from "@otk/client";
+import { skillChoices } from "@otk/client";
 import type { SkillOption } from "@otk/protocol";
 import ListPicker, {
   type ListPickerControl,
@@ -24,7 +24,7 @@ export function registerSkillsPrompt(prompt: PromptRegistry): void {
             name: skill.name,
             aliases: [],
             source: "skill",
-          }, { skill }).then(requireCommittedSend),
+          }, { skill }).then(() => {}),
       );
       return {
         overlay: picker,

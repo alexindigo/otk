@@ -42,9 +42,9 @@
   align-items: center;
   gap: var(--space-1);
 }
-.otk-send-failure {
-  justify-self: end;
-  inline-size: fit-content;
+.otk-send-meta {
+  flex: none;
+  white-space: nowrap;
 }
 
 .otk-reply-end {

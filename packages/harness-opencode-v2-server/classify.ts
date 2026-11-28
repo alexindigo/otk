@@ -743,6 +743,12 @@ export function deriveInboxMessage(
     time: { created },
   } as NativeMessage;
   const message = mapMessage(raw, sessionID, context);
+  if (
+    message.role === "user" &&
+    (item.delivery === "queue" || item.delivery === "steer")
+  ) {
+    message.inbox = { delivery: item.delivery };
+  }
   message.source = nativeSource(
     "inbox",
     { ...item, id, sessionID: ids.decode(sessionID), time: { created } },

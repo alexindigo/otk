@@ -129,7 +129,7 @@ Deno.test("failed branch preservation prevents native send and Compact", async (
   f.resources.stop();
 });
 
-Deno.test("a permanence choice waits before pending-send publication and captures its original target", async () => {
+Deno.test("a permanence choice fences dispatch and captures its original target", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
@@ -157,7 +157,10 @@ Deno.test("a permanence choice waits before pending-send publication and capture
     text: "Captured invocation",
   }], {});
   await entered.promise;
-  assertEquals(actions.delivery(target).state.receipts, []);
+  assertEquals(
+    actions.delivery(target).state.receipts.map((receipt) => receipt.phase),
+    ["submitted"],
+  );
   assertEquals(f.calls.some((call) => call[1] === "session.prompt"), false);
   f.session.state.selection = { sidecarId: "local", sessionID: "other" };
   choice.resolve({ target });
@@ -168,13 +171,17 @@ Deno.test("a permanence choice waits before pending-send publication and capture
   f.resources.stop();
 });
 
-Deno.test("Retry publishes an early refusal once without another native Send", async () => {
+Deno.test("a native refusal publishes once without providing a mutation replay", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
   let attempts = 0;
+  const notices: client.Feedback[] = [];
   const actions = client.createSessionActions({
     ...f,
+    sendNotice: (_target, _id, feedback) => {
+      if (feedback) notices.push(feedback);
+    },
     branchHistory: {
       prepare: () => Promise.resolve(),
       beforeCommit: () => Promise.resolve(),
@@ -216,17 +223,13 @@ Deno.test("Retry publishes an early refusal once without another native Send", a
       kind: "text",
       text: "Retained prompt",
     }], {});
-    if (outcome.kind !== "failed") {
-      throw new Error("Expected a retryable native failure");
-    }
-    assert(outcome.retry);
-    outcome.retry();
+    assertEquals(outcome.kind, "failed");
+    assertEquals(notices.length, 1);
+    assertEquals(notices[0].action, undefined);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assertEquals(
-      sink.current()?.failure?.reason,
-      "Draft preservation unavailable",
-    );
-    assertEquals(visible, 1);
+    assertEquals(notices[0].failure?.reason, "Native send refused");
+    assertEquals(visible, 0);
+    assertEquals(attempts, 1);
     assertEquals(
       f.calls.filter((call) => call[1] === "session.prompt").length,
       1,
@@ -282,7 +285,7 @@ for (const kind of ["revert", "restore"] as const) {
     actions.dispose();
     f.resources.stop();
     assertEquals(beforeSettlement, false);
-    assertEquals(receipts, []);
+    assertEquals(receipts.map(({ phase }) => phase), ["submitted"]);
   });
 }
 
@@ -734,6 +737,7 @@ Deno.test("session actions prompt captures invocation target and enters submissi
       sessionID: "selected",
       messageID: captured.messageID,
       mode: "normal",
+      delivery: "queue",
       parts: [
         {
           kind: "file",

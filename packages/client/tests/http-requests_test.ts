@@ -43,9 +43,15 @@ Deno.test("HTTP consumer keeps one intent/receipt and settles only from its even
           replayed: true,
         }) + "\n" +
           JSON.stringify({
-            t: "request.result",
+            t: "request.progress",
             ref,
             seq: 2,
+            progress: { phase: "running", code: "prompt-attempted" },
+          }) + "\n" +
+          JSON.stringify({
+            t: "request.result",
+            ref,
+            seq: 3,
             outcome: { ok: true, result: { ok: true } },
           }) + "\n",
       );
@@ -74,8 +80,11 @@ Deno.test("HTTP consumer keeps one intent/receipt and settles only from its even
     assertEquals(requests.length, 2);
     assertEquals(requests[0].secret?.length, 64);
     assertEquals(requests[0].secret, requests[1].secret);
+    const observed: (string | undefined)[] = [];
+    operation.subscribe(() => observed.push(operation.state.progress?.code));
     held.resolve();
     assertEquals(await operation.result, { ok: true });
+    assertEquals(observed.includes("prompt-attempted"), true);
   } finally {
     held.resolve();
     await http.stop();

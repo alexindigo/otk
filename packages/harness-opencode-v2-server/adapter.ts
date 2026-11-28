@@ -343,6 +343,7 @@ export class OpencodeV2ServerAdapter implements Harness {
             signal ?? new AbortController().signal,
           ),
       },
+      promptDelivery: true,
       prompt: {
         prompt: (input, operation) =>
           this.#action(

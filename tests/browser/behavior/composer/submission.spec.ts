@@ -133,8 +133,10 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
         : path === "normal"
         ? "session.prompt"
         : "session.command";
-      expect(sent.filter((frame) => frame.method === "tasks.create"))
+      expect(sent.filter((frame) => frame.method === "tasks.promote"))
         .toHaveLength(1);
+      expect(sent.filter((frame) => frame.method === "tasks.create"))
+        .toHaveLength(0);
       expect(sent.filter((frame) => frame.method === method)).toHaveLength(
         turn + 1,
       );

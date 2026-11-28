@@ -16,7 +16,7 @@ import { CheckIcon, CopyIcon, ForkIcon, RevertIcon } from "./ChromeIcons.tsx";
 import { RunIcon } from "./tools/ToolIcons.tsx";
 
 const actions = {
-  prompt: ["prompt.revert", "prompt.copy"],
+  prompt: ["prompt.revert", "prompt.copy", "prompt.recall"],
   reply: ["reply.fork", "reply.copy"],
   code: ["code.copy", "code.run"],
 };
@@ -104,7 +104,10 @@ export default function MessageActions(props: {
                   <Match when={action().id === "reply.fork"}>
                     <ForkIcon />
                   </Match>
-                  <Match when={action().id === "prompt.revert"}>
+                  <Match
+                    when={action().id === "prompt.revert" ||
+                      action().id === "prompt.recall"}
+                  >
                     <RevertIcon />
                   </Match>
                   <Match when={action().id === "code.run"}>

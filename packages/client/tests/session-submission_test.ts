@@ -259,7 +259,8 @@ Deno.test("session submission preserves action errors without visits and retries
     messageID: "submitted",
   });
   await f.tabs.pin("original");
-  assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
+  // Promotion and project visit are independent, non-blocking bookkeeping.
+  assertEquals(f.calls.map((value) => String((value as unknown[])[0])).sort(), [
     "projects.visit",
     "tasks.promote",
   ]);

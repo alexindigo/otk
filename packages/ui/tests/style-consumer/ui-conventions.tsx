@@ -7,7 +7,6 @@ import {
   createLiveWork,
   elapsed,
   presentedEntity,
-  presentFailure,
   taskHelpers,
 } from "@otk/client";
 import TimeText from "../../components/TimeText.tsx";
@@ -253,22 +252,6 @@ export default function UiConventions() {
           keyed={(outcome) => outcome}
         >
           {(outcome) => {
-            const feedback = presentFailure({
-              code: "send.review",
-              retry: "none",
-              diagnosticID: `send-${outcome()}`,
-              facts: {
-                outcome: outcome(),
-                actionLabel: "Sending prompt",
-                target: {
-                  sessionID: message.sessionID,
-                  label: "Prompt delivery",
-                },
-                reason: outcome() === "unknown"
-                  ? "The server has not confirmed the outcome"
-                  : "The provider refused the request",
-              },
-            });
             return (
               <>
                 <h3>
@@ -280,15 +263,9 @@ export default function UiConventions() {
                   permissions={[]}
                   queued={false}
                   onOpenChild={() => {}}
-                  send={{
-                    phase: "failed",
-                    intent: {
-                      clientID: "review",
-                      key: outcome(),
-                    },
-                    message,
-                    feedback,
-                  }}
+                  delivery={outcome() === "unknown"
+                    ? { phase: "unconfirmed" }
+                    : { phase: "failed", label: "Not sent" }}
                 />
               </>
             );

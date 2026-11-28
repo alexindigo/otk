@@ -25,6 +25,7 @@ export interface ContentTarget extends ContentIdentity {
   lastID?: string;
   completed?: boolean;
   queued?: boolean;
+  recall?(): void;
   text?: string;
   source?(): string | Promise<string>;
   command?: string;

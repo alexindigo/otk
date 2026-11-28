@@ -44,6 +44,12 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
         agent: text(p, "agent", true),
         variant: text(p, "variant", true),
       };
+      if (p.delivery !== undefined) {
+        if (p.delivery !== "queue" && p.delivery !== "steer") {
+          throw new HarnessError("params", "Invalid prompt delivery mode");
+        }
+        input.delivery = p.delivery;
+      }
       if (
         input.messageID && !/^msg_[a-zA-Z0-9]{20,40}$/.test(input.messageID)
       ) {

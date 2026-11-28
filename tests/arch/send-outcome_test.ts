@@ -81,7 +81,7 @@ function silentPaths(text: string): string[] {
     const settled = node.body.body.some((item) =>
       item.type === "ExpressionStatement" &&
       item.expression.type === "CallExpression" &&
-      property(item.expression.callee) === "finish"
+      ["finish", "fail"].includes(property(item.expression.callee) ?? "")
     );
     const thrown = last?.type === "ThrowStatement";
     if (!returned && !settled && !thrown) {
