@@ -235,7 +235,7 @@ test(
       name: "Retry",
       exact: true,
     });
-    const bounds = await pane.boundingBox(),
+    const bounds = await page.locator(".otk-app").boundingBox(),
       button = await action.boundingBox();
     expect(button!.x).toBeGreaterThanOrEqual(bounds!.x);
     expect(button!.x + button!.width).toBeLessThanOrEqual(

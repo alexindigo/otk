@@ -44,35 +44,35 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
   const permission = page.locator(toast(c.id));
   await expect(permission).toContainText("Permission needed");
   const cards = page.locator(".otk-toast");
-  const stage = page.locator(".otk-transcript-stage");
+  const frame = page.locator(".otk-app");
+  const stack = page.getByRole("region", { name: "Notifications" });
   const dock = page.locator(".otk-composer-dock");
   const assertBottom = async (key: string, count: number) => {
     await expect(cards).toHaveCount(count);
-    const gutter = await cssLength(stage, "--overlay-gutter");
-    const [stageGeometry, dockTop] = await Promise.all([
-      stage.evaluate((element) => {
-        const box = (el: Element) => el.getBoundingClientRect();
-        const stack = element.querySelector(".otk-toasts")!;
-        return {
-          stage: box(element).bottom,
-          transcript: box(element.querySelector('[aria-label="Transcript"]')!)
-            .bottom,
-          toast: box(Array.from(stack.querySelectorAll(".otk-toast")).at(-1)!)
-            .bottom,
-          stack: box(stack).toJSON(),
-          parent: box(stack.parentElement!).toJSON(),
-        };
-      }),
-      dock.evaluate((element) => element.getBoundingClientRect().top),
-    ]);
-    const geometry = { ...stageGeometry, dock: dockTop };
-    const label = `${key}: ${JSON.stringify({ ...geometry, gutter })}`;
-    expect.soft(Math.abs(geometry.stage - geometry.dock), label)
-      .toBeLessThanOrEqual(0.5);
-    expect.soft(Math.abs(geometry.stage - geometry.transcript), label)
-      .toBeLessThanOrEqual(0.5);
-    expect.soft(Math.abs(geometry.stage - gutter - geometry.toast), label)
-      .toBeLessThanOrEqual(0.5);
+    const gutter = await cssLength(frame, "--overlay-gutter");
+    const edge = await frame.evaluate((el) => {
+      const { bottom, right } = el.getBoundingClientRect();
+      return { bottom, right };
+    });
+    const anchor = await stack.evaluate((el) => {
+      const { bottom, right } = el.getBoundingClientRect();
+      return { bottom, right };
+    });
+    for (const axis of ["bottom", "right"] as const) {
+      expect.soft(
+        Math.abs(edge[axis] - gutter - anchor[axis]),
+        `${key}: frame ${axis}`,
+      )
+        .toBeLessThanOrEqual(0.5);
+    }
+    for (const card of await cards.all()) {
+      await expect(card).toBeInViewport({ ratio: 1 });
+      const right = await card.evaluate((el) =>
+        el.getBoundingClientRect().right
+      );
+      expect.soft(Math.abs(right - anchor.right), `${key}: trailing edge`)
+        .toBeLessThanOrEqual(0.5);
+    }
   };
   await assertBottom("one toast", 1);
   frames.fault({
@@ -93,19 +93,6 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
   await expect(done).toContainText("Session done");
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
   await expect(cards).toHaveCount(3);
-  const assertAboveDock = async (key: string) => {
-    await expect(cards).toHaveCount(3);
-    await expect(dock).toBeVisible();
-    const dockBox = (await dock.boundingBox())!;
-    for (const [index, card] of (await cards.all()).entries()) {
-      await expect(card).toBeInViewport({ ratio: 1 });
-      const cardBox = (await card.boundingBox())!;
-      expect.soft(
-        cardBox.y + cardBox.height,
-        `${key}: toast ${index + 1} must end above the entire composer dock`,
-      ).toBeLessThanOrEqual(dockBox.y);
-    }
-  };
   const measure = () =>
     done.evaluate((card) => {
       const box = (selector: string) =>
@@ -171,7 +158,6 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
         )
       ).toBe(scale);
       const key = `toast-compact-${theme}-${textSize}`;
-      await assertAboveDock(key);
       await assertBottom(key, 3);
       await page.screenshot({
         path: info.outputPath(`${key}.png`),
@@ -242,7 +228,10 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
         if (label === "name") {
           await name.focus();
           await page.keyboard.press("Shift+Tab");
-        } else await name.focus();
+        } else {
+          await done.getByRole("button", { name: "Details", exact: true })
+            .focus();
+        }
         await page.keyboard.press("Tab");
         await expect(control).toBeFocused();
         await done.screenshot({
@@ -290,7 +279,6 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
         await back.click();
       }
       await expect(page.locator(".otk-main")).not.toHaveAttribute("inert");
-      await assertAboveDock(`browser zoom ${zoom * 100}%`);
       await assertBottom(`browser zoom ${zoom * 100}%`, 3);
     }
   } finally {
@@ -324,7 +312,7 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
     );
     await expect(note.locator("[data-signal]")).toHaveCount(0);
   }
-  await expect(failure.locator(".otk-surface")).toHaveAttribute(
+  await expect(failure.locator(":scope > .otk-surface")).toHaveAttribute(
     "data-signal",
     "error",
   );
@@ -364,6 +352,9 @@ test("attention.toast-hover-and-focus-hold-one-expiry", {
   await expect(note).toBeVisible();
   await name.focus();
   await page.mouse.move(1, 1);
+  await page.keyboard.press("Tab");
+  await expect(note.getByRole("button", { name: "Details", exact: true }))
+    .toBeFocused();
   await page.keyboard.press("Tab");
   await expect(close).toBeFocused();
   await page.clock.fastForward(7000);

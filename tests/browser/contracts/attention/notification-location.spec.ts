@@ -147,10 +147,18 @@ test("attention.notifications-name-the-background-project-and-task", {
       box(short),
       box(background),
     ]);
-    expect.soft(longInStack.width, "widest toast enlarges the stack")
+    expect.soft(longInStack.width, "each toast keeps its intrinsic width")
       .toBeGreaterThan(shortWidth);
-    near(shortInStack.x, longInStack.x, "aligned start edges");
-    near(shortInStack.width, longInStack.width, "equal widths");
+    near(
+      shortInStack.x + shortInStack.width,
+      longInStack.x + longInStack.width,
+      "aligned trailing edges",
+    );
+    near(
+      shortInStack.width,
+      shortWidth,
+      "short card does not stretch on arrival",
+    );
     await capture("stack");
   } finally {
     for (const gate of gates) await state.release(gate);
@@ -191,7 +199,7 @@ test("attention.notifications-name-the-background-project-and-task", {
   near(
     (await box(background)).width,
     stackWidth,
-    "stack uses widest natural width",
+    "remaining card keeps its intrinsic width",
   );
   await capture("long");
   await state.product("layout.patch", { rightCollapsed: true });
@@ -200,7 +208,8 @@ test("attention.notifications-name-the-background-project-and-task", {
     "true",
   );
   await page.setViewportSize({ width: 900, height: 860 });
-  await expect(session).toBeHidden();
+  // The frame now has room for the complete label even when the pane does not.
+  await expect(session).toBeVisible();
   await expect(task).toBeVisible();
   await expect(project).toBeVisible();
   await expect(page.locator(".otk-main")).not.toHaveAttribute("inert", "");

@@ -87,7 +87,10 @@ export default function Popover(props: {
   title?: string;
   titleAction?: Element;
   size?: "wide" | "content" | "fit" | "picker";
-  place?: "bounds-end";
+  place?: "bounds-end" | "beside";
+  /** Optional named CSS anchor, independent of the initiating control. */
+  anchorName?: string;
+  restoreOnLightDismiss?: boolean;
   density?: "menu";
   class?: string;
   dismissOnAction?: boolean;
@@ -405,9 +408,10 @@ export default function Popover(props: {
             ? anchor
             : props.triggerAttributes?.["aria-describedby"]}
           aria-expanded={props.href ? undefined : open() ? "true" : "false"}
+          aria-controls={props.href ? undefined : anchor}
           popovertarget={props.href ? undefined : anchor}
           style={{
-            "anchor-name": point() ? undefined : anchor,
+            "anchor-name": point() || props.anchorName ? undefined : anchor,
             "--control-color": props.triggerColor,
           }}
           ref={(el: HTMLElement) => {
@@ -440,6 +444,7 @@ export default function Popover(props: {
               "otk-popover-fit": props.size === "fit",
               "otk-popover-picker": props.size === "picker",
               "otk-popover-bounds-end": props.place === "bounds-end",
+              "otk-popover-beside": props.place === "beside",
               "otk-popover-point": !!point() && !point()!.width &&
                 !point()!.height,
               "otk-popover-tooltip": props.tooltipOnly,
@@ -450,14 +455,22 @@ export default function Popover(props: {
             aria-label={props.tooltipOnly
               ? undefined
               : props.title ?? props.label}
-            style={{ "position-anchor": anchor }}
+            style={{ "position-anchor": props.anchorName ?? anchor }}
             ref={(el) => {
               panel = el;
             }}
             onBeforeToggle={(event) => {
               // Closing is non-cancellable and must not disappear into coalesced
               // toggle tasks. Opening/focus waits until the panel is actually shown.
-              if (event.newState === "closed") release();
+              if (event.newState === "closed") {
+                if (props.restoreOnLightDismiss && active && !restoringFocus) {
+                  const invoker = trigger;
+                  queueMicrotask(() => {
+                    if (!active && invoker.isConnected) focusControl(invoker);
+                  });
+                }
+                release();
+              }
             }}
             onToggle={() => {
               const visible = panel.matches(":popover-open");

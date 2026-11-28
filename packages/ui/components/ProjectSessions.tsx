@@ -13,7 +13,6 @@ import ProgressStatus from "./ProgressStatus.tsx";
 import {
   createEffect,
   createMemo,
-  createSignal,
   createUniqueId,
   onCleanup,
   Show,

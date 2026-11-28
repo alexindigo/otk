@@ -22,7 +22,7 @@
   --popover-bound-width: anchor-size(--otk-popover-bounds width,
     calc(100vw - 2 * var(--popover-gutter)));
   top: var(--popover-block-start, 0);
-  right: var(--popover-bound-right);
+  right: var(--popover-inline-end, var(--popover-bound-right));
   bottom: var(--popover-block-end, max(var(--popover-gutter), anchor(top)));
   left: var(--popover-inline-start, max(var(--popover-bound-left),
     anchor(left)));
@@ -109,4 +109,24 @@
   max-width: min(22rem, var(--popover-bound-width));
   overflow-wrap: anywhere;
   font: var(--text-ui)/var(--line-ui) var(--font-ui);
+}
+.otk-popover-panel.otk-popover-beside {
+  /* Start on the free side of a trailing-edge card. Narrow frames can
+     flip inline or use the full-width space above that card. */
+  --popover-block-start: auto;
+  --popover-block-end: auto;
+  --popover-inline-start: auto;
+  --popover-inline-end: auto;
+  position-area: left span-top;
+  position-try-fallbacks: flip-inline, --otk-popover-above-card;
+  position-try-order: normal;
+  align-self: end;
+  justify-self: end;
+  margin: var(--popover-gutter);
+  min-width: min(16rem, var(--popover-bound-width));
+  max-width: min(28rem, var(--popover-bound-width));
+}
+@position-try --otk-popover-above-card {
+  position-area: top span-all;
+  justify-self: end;
 }
