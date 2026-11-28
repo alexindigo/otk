@@ -3,6 +3,7 @@ import Palette from "../components/Palette.tsx";
 import KeysHelp from "../components/KeysHelp.tsx";
 import ThemePicker from "../components/ThemePicker.tsx";
 import ActionButton from "../components/ActionButton.tsx";
+import "./dialogs.css" with { type: "text" };
 import { DisplayPreferences } from "../components/DisplayMenu.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { useShellPorts } from "../shell/context.tsx";
@@ -15,6 +16,9 @@ import {
 
 interface Confirmation {
   message: string;
+  title?: string;
+  action?: string;
+  destructive?: boolean;
   resolve(accepted: boolean): void;
 }
 
@@ -32,11 +36,12 @@ function dialogAction(run: () => void): ActionControl {
 export function confirmAction(
   commands: CommandHub,
   message: string,
+  options?: Pick<Confirmation, "title" | "action" | "destructive">,
 ): Promise<boolean> {
   const { promise, resolve } = Promise.withResolvers<boolean>();
   void commands.run("dialog.open", {
     id: "confirm-action",
-    input: { message, resolve } satisfies Confirmation,
+    input: { message, resolve, ...options } satisfies Confirmation,
   }).catch(() => resolve(false));
   return promise;
 }
@@ -44,22 +49,30 @@ export function confirmAction(
 export function registerCommandDialogs(dialogs: DialogRegistry): void {
   dialogs.register<Confirmation>({
     id: "confirm-action",
-    title: "Confirm action",
+    title: (input) => input.title ?? "Confirm action",
     ended: (input) => input.resolve(false),
     component: ({ input }) => <p>{input.message}</p>,
     actions: ({ input, close }) => (
       <>
-        <ActionButton class="otk-pill" action={dialogAction(close)}>
+        <ActionButton
+          class="otk-pill"
+          title="Cancel"
+          action={dialogAction(close)}
+          autofocus={input.destructive}
+        >
           Cancel
         </ActionButton>
         <ActionButton
-          class="otk-primary otk-pill"
+          class={input.destructive
+            ? "otk-confirm-danger otk-pill"
+            : "otk-primary otk-pill"}
+          title={input.action}
           action={dialogAction(() => {
             input.resolve(true);
             close();
           })}
         >
-          Continue
+          {input.action ?? "Continue"}
         </ActionButton>
       </>
     ),

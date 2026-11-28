@@ -21,9 +21,11 @@ export default function ActionButton(props: {
   class?: string;
   label?: string;
   title?: string;
+  autofocus?: boolean;
   id?: string;
   inline?: { popup?: "dialog" | "menu"; description?: string };
   expanded?: boolean;
+  controls?: string;
   href?: string;
   ref?(element: HTMLElement): void;
   selection?: ReturnType<typeof selection>;
@@ -96,6 +98,7 @@ export default function ActionButton(props: {
     ...props.selection,
     ...props.location,
     class: props.location?.class ?? props.selection?.class ?? props.class,
+    autofocus: props.autofocus || undefined,
     onClick: activate,
     onKeyDown: props.inline
       ? (event: KeyboardEvent) => {
@@ -129,6 +132,7 @@ export default function ActionButton(props: {
         }}
         {...native.attributes}
         aria-label={props.label}
+        aria-controls={props.controls}
         aria-expanded={props.expanded === undefined
           ? undefined
           : props.expanded

@@ -20,6 +20,7 @@ export type DisclosureKind =
   | "taskHeading"
   | "noTask"
   | "projectBranch"
+  | "program"
   | "archive"
   | "discovered"
   | "inactive"
@@ -47,6 +48,7 @@ export const DISCLOSURE_KINDS = {
   taskHeading: { default: true, lifetime: "durable", empty: "leaf" },
   noTask: { default: true, lifetime: "durable", empty: "leaf" },
   projectBranch: { default: true, lifetime: "durable", empty: "leaf" },
+  program: { default: true, lifetime: "durable", empty: "leaf" },
   archive: { default: false, lifetime: "tab", empty: "hide" },
   discovered: { default: true, lifetime: "durable", empty: "hide" },
   inactive: { default: false, lifetime: "tab", empty: "hide" },
