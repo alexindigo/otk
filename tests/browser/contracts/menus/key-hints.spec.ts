@@ -76,6 +76,11 @@ test.describe("live hints", () => {
         action: "hold",
       });
       await expect(lamp).toHaveAttribute("data-state", "working");
+      await prompt(page).fill("Inspect queued shortcut hint");
+      await expect(button).toHaveAttribute(
+        "aria-description",
+        `${reboundTitle} Queues after current work`,
+      );
       await page.keyboard.press("Control+q");
       await expect(page.locator("[data-interrupt-confirmation]")).toHaveText(
         "Ctrl+Q again to interrupt",
@@ -90,7 +95,10 @@ test.describe("live hints", () => {
       ).toBe(1);
       await expect(lamp).toHaveAttribute("data-state", "none");
       await prompt(page).fill("Inspect reset shortcut hints");
-      await expect(button).toHaveAttribute("aria-description", reboundTitle);
+      await expect(button).toHaveAttribute(
+        "aria-description",
+        `${reboundTitle} Queues after current work`,
+      );
       await state.product("prefs.set", {
         key: "keymap",
         value: {
@@ -104,14 +112,17 @@ test.describe("live hints", () => {
         .toHaveText("Unbound");
       await expect(button).toHaveAttribute(
         "aria-description",
-        "Prompt - send this draft, or queue it next if a reply is running.",
+        "Prompt - send this draft, or queue it next if a reply is running. Queues after current work",
       );
       await page.keyboard.press("Escape");
       await state.product("prefs.set", { key: "keymap", value: {} });
       await page.locator(".otk-keys-entry").click();
       await expect(page.locator('[data-binding="prompt.submit"] kbd'))
         .toHaveText("Enter");
-      await expect(button).toHaveAttribute("aria-description", defaultTitle);
+      await expect(button).toHaveAttribute(
+        "aria-description",
+        `${defaultTitle} Queues after current work`,
+      );
       await page.keyboard.press("Escape");
     },
   );

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -103,28 +104,30 @@ test("messages.native-source-loads-exactly-when-its-fold-opens", {
   await open(againToggle);
   const failed = again.locator(".otk-native-source");
   await open(failed.getByRole("button", { name: "Source", exact: true }));
-  const status = failed.locator(".otk-feedback-status");
-  await expect(status).toBeVisible();
   // The plugin says why and the next step fits opening a fold.
-  await expect(status).toContainText(
-    "This source reference is no longer valid",
-  );
-  await expect(status).toContainText(
-    "Reload the conversation, then open Source again",
-  );
-  await expect(status).not.toContainText("Review the target and input");
-  await expect(status.getByRole("button", { name: "Retry" })).toBeVisible();
+  const { card } = await expectOtkNotice(page, {
+    title: "Loading source failed",
+    kind: "error",
+    lifetime: "timed",
+    reason: /This source reference is no longer valid/,
+    recovery: /Reload the conversation, then open Source again/,
+    inspectDetails: async (details) => {
+      await expect(details).not.toContainText("Review the target and input");
+    },
+  });
+  const retry = failed.getByRole("button", { name: "Retry", exact: true });
+  await expect(retry).toBeVisible();
   await expect(failed.locator(".otk-native-preview")).toHaveCount(0);
   // A failed result is kept too: a remount shows it without reading again.
   await againToggle.click();
   await open(againToggle);
-  await expect(status).toBeVisible();
+  await expect(retry).toBeVisible();
   await shoot("failed");
   expect(await page.evaluate("window.sourceReads.length")).toBe(1);
-  await expect(status).not.toContainText("identical failures");
+  await expect(card).not.toContainText("identical failures");
   // Retry is the only re-read; restored transport loads the exact source.
   await page.evaluate("window.sourceMode='pass'");
-  await status.getByRole("button", { name: "Retry" }).click();
+  await retry.click();
   await expect(failed.locator(".otk-native-preview")).toContainText(
     "native-source",
   );

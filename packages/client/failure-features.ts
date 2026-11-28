@@ -7,6 +7,7 @@ import {
 import {
   contextualFailure,
   failureFeedback,
+  failureOccurrence,
   type FailurePlacement,
   type FailurePresentation,
   FailurePresenter,
@@ -338,7 +339,12 @@ export function operationFailureNote(
       : failure.heading);
   const { occurrence: _occurrence, ...details } = failure;
   const target = failure.value.facts?.target;
-  const occurrence = report.occurrence ?? failure.value.diagnosticID;
+  // Validation is a display sentinel, not a diagnostic identity. Two local
+  // refusals can use it without sharing a delivery or dismissal episode.
+  const occurrence = report.occurrence ??
+    (failure.value.diagnosticID === "validation"
+      ? failureOccurrence(failure.value)
+      : failure.value.diagnosticID);
   return {
     ...note,
     kind,

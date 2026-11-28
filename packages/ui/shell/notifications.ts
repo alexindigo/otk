@@ -247,7 +247,7 @@ export function applicationNotifications(input: {
         };
         return input.revealRecord({ sidecarId, sessionID }, messageID);
       }
-      return input.commands.run(id, args);
+      return input.commands.runNotification(id, args);
     },
     (error, note, action) =>
       fail(error, {

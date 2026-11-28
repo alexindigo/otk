@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -28,25 +29,36 @@ test("transport.rpc-feedback-ownership", {
   corrupt = true;
   await page.getByRole("button", { name: "Collapse projects", exact: true })
     .click();
-  const failures = page.locator(".otk-toast .otk-failure-content");
-  await expect(failures).toHaveCount(1);
+  const layout = await expectOtkNotice(page, {
+    title: "Saving layout failed",
+    kind: "error",
+    lifetime: "sticky",
+  });
   await page.getByRole("button", { name: "Display options", exact: true })
     .click();
-  // D21 removed the clock toggle; rejected preference writes still belong here.
+  // D21 removed the clock toggle; D87 moves rejected writes to notifications.
   await expect(page.locator('.otk-display-menu input[name="timestamps"]'))
     .toHaveCount(0);
   await page.locator('.otk-display-menu input[name="thinking"]').click();
-  await expect(page.locator(".otk-display-menu [role=alert]")).toBeVisible();
-  await expect(failures).toHaveCount(1);
+  const preference = await expectOtkNotice(page, {
+    title: "Saving failed",
+    kind: "error",
+    lifetime: "sticky",
+    reason: /OTK has no further details|invalid/i,
+  });
+  await expect(page.locator(".otk-display-menu [role=alert]")).toHaveCount(0);
+  await expect(layout.card).toBeVisible();
+  await expect(preference.card).toBeVisible();
   frames.fault({
     t: "error",
     code: "fixture",
     message: "Unsolicited protocol failure",
   });
-  await expect(failures).toHaveCount(2);
-  await expect(
-    failures.filter({
-      hasText: "Unsolicited protocol failure",
-    }),
-  ).toBeVisible();
+  await expectOtkNotice(page, {
+    title: /failed$/,
+    kind: "error",
+    lifetime: "sticky",
+    text: "Unsolicited protocol failure",
+    reason: "Unsolicited protocol failure",
+  });
 });

@@ -269,8 +269,17 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   });
   ownedAction(
     "project.inactive",
-    (input: { sidecarId: string; directory: string; value: boolean }) =>
-      props.onInactive(input, input.value),
+    async (input: { sidecarId: string; directory: string; value: boolean }) => {
+      try {
+        await props.onInactive(input, input.value);
+      } catch (cause) {
+        report(cause, {
+          actionLabel: input.value ? "Mark inactive" : "Mark active",
+          target: input,
+        });
+        throw cause;
+      }
+    },
     {
       arguments: {
         type: "object",
