@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
 import {
+  assertProjectEditBase,
   OperationFailure,
   type ProjectEditCapability,
   type ProjectEditField,
@@ -93,26 +93,22 @@ export function projectEditor(
       ]);
       return snapshot(project, directory, writable);
     },
-    async prepare(target, patch, signal) {
+    async prepare(target, patch, signal, expected) {
       const current = generation();
-      const [identity, writable] = await Promise.all([
-        client.json<{ id: string }>("/project/current", {
-          query: { directory: target.directory },
-          signal,
-        }),
+      const directory = target.directory;
+      const [project, writable] = await Promise.all([
+        expected ? readNativeProject(client, directory, signal) : undefined,
         fields(signal),
       ]);
-      if (
-        identity.id !== target.projectID ||
-        Object.keys(patch).some((field) =>
-          !writable.includes(field as ProjectEditField)
-        )
-      ) {
-        throw new HarnessError(
-          "project.target",
-          "The project or its writable fields changed. Reopen project settings.",
-        );
-      }
+      const baseline = project ? snapshot(project, directory, writable) : {
+        directory,
+        projectID: (await client.json<{ id: string }>("/project/current", {
+          query: { directory },
+          signal,
+        })).id,
+        fields: writable,
+      };
+      assertProjectEditBase(target, baseline, patch, expected);
       return async (operation) => {
         if (current !== generation()) {
           throw new OperationFailure(

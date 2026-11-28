@@ -289,7 +289,13 @@ export class V2Catalogs {
     }
     const kinds = invalidations[event.type];
     if (!kinds) return;
-    if (event.location?.directory) {
+    if (event.type === "project.updated") {
+      const id = event.data.id;
+      this.catalogs.invalidateProject(
+        typeof id === "string" ? id : undefined,
+        event.location?.directory,
+      );
+    } else if (event.location?.directory) {
       this.catalogs.invalidate(event.location.directory, kinds);
     } else this.catalogs.invalidateAll(kinds);
   }

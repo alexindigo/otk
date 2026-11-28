@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "../components/tooltip.ts";
-import { For, onCleanup, Show } from "solid-js";
-import type { ProjectEditor } from "@otk/client";
+import { createUniqueId, For, Show } from "solid-js";
+import type { ProjectEditor, ProjectSettingConflict } from "@otk/client";
+import type { ProjectEditField } from "@otk/protocol";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
 import Form, { FormInput, FormTextarea } from "../components/Form.tsx";
 import { ProjectAvatar } from "../components/ProjectChip.tsx";
@@ -10,6 +11,7 @@ import SelectionContent from "../components/SelectionContent.tsx";
 import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import "./project-settings.css" with { type: "text" };
 import { retainForReload } from "../state/reload.tsx";
+import ActionButton from "../components/ActionButton.tsx";
 
 export interface ProjectSettingsInput {
   key?: string;
@@ -25,37 +27,149 @@ export function registerProjectSettings(dialogs: DialogRegistry): void {
     dismiss: (input, close) => {
       if (input.editor.dismiss()) close();
     },
+    ended: (input) => input.editor.dispose(),
     component: ProjectSettingsPage,
   });
 }
+function UpdatedProjectValue(props: {
+  field: ProjectEditField;
+  label: string;
+  value: string;
+  editor: ProjectEditor;
+}) {
+  const color = () =>
+    props.editor.state.colors.find((item) => item.value === props.value);
+  if (props.field === "icon") {
+    return (
+      <div class="otk-control-row" aria-label={props.label}>
+        <ProjectAvatar
+          size="control"
+          name={props.editor.state.values.name}
+          icon={props.value || undefined}
+        />
+        <span>{props.value ? props.label : "No uploaded image"}</span>
+      </div>
+    );
+  }
+  if (props.field === "color") {
+    return (
+      <div class="otk-control-row" aria-label={props.label}>
+        <Show when={color()}>
+          {(item) => (
+            <span
+              class="otk-project-color-swatch"
+              style={{ "--project-swatch": item().color }}
+            />
+          )}
+        </Show>
+        <span>{color()?.label ?? (props.value || "Default")}</span>
+      </div>
+    );
+  }
+  if (props.field === "startScript") {
+    return (
+      <FormTextarea
+        name="updatedScript"
+        aria-label={props.label}
+        class="otk-path"
+        rows={3}
+        readonly
+        value={props.value}
+      />
+    );
+  }
+  return (
+    <FormInput
+      name="updatedName"
+      aria-label={props.label}
+      readonly
+      value={props.value}
+    />
+  );
+}
+
+function ConflictReview(props: {
+  editor: ProjectEditor;
+  field: ProjectEditField;
+  label: string;
+  conflict: ProjectSettingConflict;
+  id: string;
+}) {
+  const useUpdated = props.editor.reviewAction(props.field, "updated");
+  const keepEdit = props.editor.reviewAction(props.field, "keep");
+  const restore = props.editor.reviewAction(props.field, "restore");
+  return (
+    <section class="otk-project-conflict" aria-labelledby={props.id}>
+      <strong id={props.id}>
+        {props.conflict.supported ? "Changed elsewhere" : "No longer writable"}
+      </strong>
+      <Show when={props.conflict.supported}>
+        <span class="otk-control-label">Updated value</span>
+        <UpdatedProjectValue
+          field={props.field}
+          label={`Updated ${props.label}`}
+          editor={props.editor}
+          value={props.conflict.updated}
+        />
+      </Show>
+      <Show when={props.conflict.observed !== undefined}>
+        <span class="otk-control-label">Outside value seen during save</span>
+        <UpdatedProjectValue
+          field={props.field}
+          label={`Outside ${props.label}`}
+          editor={props.editor}
+          value={props.conflict.observed!}
+        />
+      </Show>
+      <div class="otk-control-row">
+        <ActionButton action={useUpdated}>
+          {props.conflict.supported ? "Use updated value" : "Discard this edit"}
+        </ActionButton>
+        <Show when={props.conflict.supported}>
+          <ActionButton action={keepEdit}>
+            Keep my edit
+          </ActionButton>
+          <Show when={props.conflict.observed !== undefined}>
+            <ActionButton action={restore}>
+              Draft outside value
+            </ActionButton>
+          </Show>
+        </Show>
+      </div>
+    </section>
+  );
+}
+
 function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
   const editor = props.input.editor;
   if (props.input.key) {
     retainForReload(
       `project-settings:${props.input.key}`,
       {
-        snapshot: () => {
-          if (editor.state.reading) {
-            throw new Error(
-              "Wait for the project image to finish reading before reloading",
-            );
-          }
-          return editor.state.dirty ? editor.state.values : undefined;
-        },
-        restore(value) {
-          if (!value) return;
-          for (const field of editor.state.fields) {
-            const saved = (value as Record<string, string>)[field];
-            if (saved !== undefined) editor.edit(field, saved);
-          }
-        },
+        snapshot: editor.checkpoint,
+        restore: editor.restore,
       },
     );
   }
   let iconInput!: HTMLInputElement;
-  onCleanup(() => editor.dispose());
-  const has = (field: import("@otk/protocol").ProjectEditField) =>
-    editor.state.fields.includes(field);
+  const formID = createUniqueId();
+  const reviewID = (field: ProjectEditField) => `${formID}-${field}-review`;
+  const describes = (field: ProjectEditField) =>
+    editor.state.conflicts[field] ? reviewID(field) : undefined;
+  const has = (field: ProjectEditField) => editor.state.fields.includes(field);
+  const review = (field: ProjectEditField, label: string) => (
+    <Show when={editor.state.conflicts[field]}>
+      {(conflict) => (
+        <ConflictReview
+          editor={editor}
+          field={field}
+          label={label}
+          conflict={conflict()}
+          id={reviewID(field)}
+        />
+      )}
+    </Show>
+  );
   const upload = async (file: File | undefined) => {
     if (!file || !file.type.startsWith("image/")) return;
     await editor.image(() =>
@@ -99,6 +213,15 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
           </div>
         </section>
       </Show>
+      <Show when={editor.state.availability !== "ready"}>
+        <p role="status" class="otk-project-availability">
+          {editor.state.availability === "updating"
+            ? "Checking current project settings..."
+            : editor.state.availability === "retargeted"
+            ? "This folder now belongs to another project. Copy any edits you want to keep, then reopen Project settings."
+            : "Current project settings are unavailable. Your edits are kept."}
+        </p>
+      </Show>
       <Show when={editor.state.fields.length}>
         <Form
           spacious
@@ -109,6 +232,8 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
             ? "Reading image..."
             : "Saving project settings..."}
           pending={editor.state.pending || editor.state.reading}
+          submitDisabled={!editor.state.canSave}
+          submitAlign="start"
           submitFailure="feature-owned"
           onSubmit={async () => {
             await editor.save();
@@ -118,13 +243,20 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
             <label>
               Project name<FormInput
                 name="projectName"
+                aria-describedby={describes("name")}
                 value={editor.state.values.name}
                 onInput={(e) => editor.edit("name", e.currentTarget.value)}
               />
             </label>
+            {review("name", "project name")}
           </Show>
           <Show when={has("icon")}>
-            <div class="otk-project-icon-field">
+            <div
+              class="otk-project-icon-field"
+              role="group"
+              aria-label="Icon"
+              aria-describedby={describes("icon")}
+            >
               <span class="otk-control-label">Icon</span>
               <div class="otk-control-row">
                 <ProjectAvatar
@@ -169,9 +301,14 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 </Show>
               </div>
             </div>
+            {review("icon", "project icon")}
           </Show>
           <Show when={has("color")}>
-            <fieldset class="otk-project-colors" aria-label="Color">
+            <fieldset
+              class="otk-project-colors"
+              aria-label="Color"
+              aria-describedby={describes("color")}
+            >
               <legend>Color</legend>
               <div class="otk-control-row">
                 <button
@@ -213,11 +350,13 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 </For>
               </div>
             </fieldset>
+            {review("color", "project color")}
           </Show>
           <Show when={has("startScript")}>
             <label>
               Worktree startup script<FormTextarea
                 name="startScript"
+                aria-describedby={describes("startScript")}
                 class="otk-path"
                 rows={5}
                 spellcheck={false}
@@ -226,6 +365,7 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                   editor.edit("startScript", e.currentTarget.value)}
               />
             </label>
+            {review("startScript", "startup script")}
             <div class="otk-project-startup-hints">
               <p>Runs when a new worktree is created.</p>
               <For each={editor.state.hints} keyed={(hint) => hint.variable}>

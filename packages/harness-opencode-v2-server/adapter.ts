@@ -328,7 +328,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       projectEdit: projectEditor(
         () => this.stream.client,
         (project) => {
-          this.catalogs?.catalogs.invalidateAll(["project"]);
+          this.catalogs?.catalogs.invalidateProject(project.id);
           const update = nativeProjectMetadata({ ...project });
           if (update) this.#sink?.projectMetadata?.(update, "reply");
         },

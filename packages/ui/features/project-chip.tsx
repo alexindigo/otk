@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, onCleanup, onSettled } from "solid-js";
-import {
-  createProjectEditor,
-  type DirectoryCatalogLease,
-  folderName,
-} from "@otk/client";
+import { type DirectoryCatalogLease, folderName } from "@otk/client";
 import ProjectChip from "../components/ProjectChip.tsx";
 import { useShellPorts } from "../shell/context.tsx";
 import { useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
-import { solidState } from "../state/binding.ts";
 
 /** A thin binding over the existing per-directory catalog owner. */
 export default function ProjectLocation(props: {
@@ -26,8 +21,6 @@ export default function ProjectLocation(props: {
       : folderName(props.directory);
   const [loading, setLoading] = createSignal(false);
   const controller = new AbortController();
-  const connection = () =>
-    props.sidecarId ? shell?.connection(props.sidecarId) : undefined;
   const project = lease?.view("project"),
     repository = lease?.view("repository");
   onCleanup(() => {
@@ -46,58 +39,54 @@ export default function ProjectLocation(props: {
       project={project?.state.value?.[0]}
       repository={repository?.state.value?.[0]}
       pending={loading()}
-      onEdit={shell?.servers().find((server) => server.id === props.sidecarId)
-          ?.capabilities.includes("projectEdit")
-        ? (ready) => {
-          const rpc = connection()!.rpc, directory = props.directory;
+      onEdit={props.sidecarId &&
+          shell?.servers().find((server) => server.id === props.sidecarId)
+            ?.capabilities.includes("projectEdit")
+        ? async (ready) => {
           const target = {
-            sidecarId: props.sidecarId,
-            directory,
+            sidecarId: props.sidecarId!,
+            directory: props.directory,
             label: name(),
           };
+          const projectID = project?.state.value?.[0]?.id;
           setLoading(true);
-          void rpc.call("project.settings", { directory }, controller.signal)
-            .then((snapshot) => {
+          try {
+            const editor = await shell.openProjectEditor({
+              ...target,
+              projectID,
+            }, {
+              signal: controller.signal,
+              reportOperation,
+            });
+            try {
               controller.signal.throwIfAborted();
-              setLoading(false);
-              const editor = createProjectEditor({
-                snapshot,
-                sidecarId: target.sidecarId,
-                reportOperation,
-                factory: solidState,
-                update: async (target, patch) => {
-                  await rpc.call("project.update", { ...target, patch });
-                },
-                refresh: async () => {
-                  const snapshot = await rpc.call("project.settings", {
-                    directory,
-                  });
-                  await project?.refresh();
-                  return snapshot;
-                },
-              });
               ready();
-              return commands.run("dialog.open", {
+              await commands.run("dialog.open", {
                 id: "project-settings",
                 input: {
                   key: JSON.stringify([
-                    props.sidecarId,
-                    snapshot.directory,
-                    snapshot.projectID,
+                    target.sidecarId,
+                    editor.target.directory,
+                    editor.target.projectID,
                   ]),
-                  name: name(),
+                  name: target.label,
                   editor,
                 },
               });
-            }).catch((cause) => {
-              if (controller.signal.aborted) return;
-              setLoading(false);
-              report(cause, {
-                actionLabel: "Opening project settings",
-                target,
-                recovery: "Reopen the project menu and try again.",
-              });
+            } catch (cause) {
+              editor.dispose();
+              throw cause;
+            }
+          } catch (cause) {
+            if (controller.signal.aborted) return;
+            report(cause, {
+              actionLabel: "Opening project settings",
+              target,
+              recovery: "Reopen the project menu and try again.",
             });
+          } finally {
+            if (!controller.signal.aborted) setLoading(false);
+          }
         }
         : undefined}
       onOpen={() => {

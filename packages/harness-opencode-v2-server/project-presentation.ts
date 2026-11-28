@@ -50,11 +50,11 @@ export function projectPresentation(project: NativeProject): CatalogProject {
     repository: project.vcs ? "Local repository" : undefined,
   };
 }
-export async function readProject(
+export async function readNativeProject(
   client: V2Client,
   directory: string,
-  signal: AbortSignal,
-): Promise<CatalogProject[]> {
+  signal?: AbortSignal,
+): Promise<NativeProject | undefined> {
   const location = await client.read(
     (api) => api.location.get({ location: { directory } }, { signal }),
     signal,
@@ -63,9 +63,14 @@ export async function readProject(
     (api) => api.project.list({ archived: true }, { signal }),
     signal,
   );
-  const project = projects.find((project) =>
-    project.id === location.project.id
-  );
+  return projects.find((project) => project.id === location.project.id);
+}
+export async function readProject(
+  client: V2Client,
+  directory: string,
+  signal: AbortSignal,
+): Promise<CatalogProject[]> {
+  const project = await readNativeProject(client, directory, signal);
   if (!project) return [];
   const server = await client.read(
     (api) => api.server.info({ signal }),

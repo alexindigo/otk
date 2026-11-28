@@ -2,21 +2,13 @@
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
+import type { TestState } from "../fixtures/test-state.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
 
-test.use({ profile: "isolated" });
-test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
-  tag: ["@projects", "@visual"],
-}, async ({ isolatedState: state, page }, info) => {
-  let refuseSave = false;
-  const traffic = await wire(
-    page,
-    (frame) =>
-      refuseSave && frame.method === "project.update"
-        ? { ...frame, params: {} }
-        : frame,
-  );
+async function nativeProjectSession(state: TestState) {
   // The ordinary fixture's empty Git repository is native-global. A real root
   // commit and fixture-only restart establish independent native ownership.
   await promisify(execFile)("git", [
@@ -39,9 +31,24 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
     lease: state.lease.lease,
     target: "sidecar",
   });
-  const session = await state.native<{ id: string }>("/session", "POST", {
+  return await state.native<{ id: string }>("/session", "POST", {
     title: "Project settings fixture",
   });
+}
+
+test.use({ profile: "isolated" });
+test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
+  tag: ["@projects", "@visual"],
+}, async ({ isolatedState: state, page }, info) => {
+  let refuseSave = false;
+  const traffic = await wire(
+    page,
+    (frame) =>
+      refuseSave && frame.method === "project.update"
+        ? { ...frame, params: {} }
+        : frame,
+  );
+  const session = await nativeProjectSession(state);
   await openSession(state, page, session.id);
   const original = await state.product("project.settings", {
     directory: state.directory,
@@ -183,4 +190,176 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
     (await state.product("project.settings", { directory: state.directory }))
       .values
   ).toEqual(original.values);
+});
+
+// The lease's native registration belongs to this isolated test stack. Use its
+// own HTTP endpoint, not product RPC, to model a second native client.
+async function nativeProjectRequest<T>(
+  state: TestState,
+  projectID?: string,
+  patch?: {
+    name?: string;
+    commands?: { start: string };
+    icon?: { color: string };
+  },
+): Promise<T> {
+  const info = state.controller.info!;
+  const headers = new Headers({ "Content-Type": "application/json" });
+  const url = new URL(
+    projectID ? `/project/${encodeURIComponent(projectID)}` : "/project",
+    info.nativeUrl,
+  );
+  if (info.version.startsWith("2.")) {
+    const registration = JSON.parse(
+      await readFile(
+        join(info.root, "discovery/opencode/service.json"),
+        "utf8",
+      ),
+    );
+    if (registration.url !== info.nativeUrl) {
+      throw new Error("Wrong fixture native");
+    }
+    if (registration.password) {
+      headers.set(
+        "Authorization",
+        `Basic ${
+          Buffer.from(`opencode:${registration.password}`).toString("base64")
+        }`,
+      );
+    }
+    url.pathname = "/api" + url.pathname;
+  } else url.searchParams.set("directory", state.directory);
+  const response = await fetch(url, {
+    headers,
+    method: patch ? "PATCH" : "GET",
+    body: patch ? JSON.stringify(patch) : undefined,
+    signal: AbortSignal.timeout(10_000),
+  });
+  expect(response.ok, `Fixture native project request (${response.status})`)
+    .toBe(true);
+  return await response.json() as T;
+}
+
+test("projects.native-settings-follow-external-edits", {
+  tag: ["@projects"],
+}, async ({ isolatedState: state, page, browser }, info) => {
+  const traffic = await wire(page);
+  const session = await nativeProjectSession(state);
+  await openSession(state, page, session.id);
+  const { projectID } = await state.product("project.settings", {
+    directory: state.directory,
+  });
+  expect(projectID).not.toBe("global");
+  const native = (
+    patch: NonNullable<Parameters<typeof nativeProjectRequest>[2]>,
+  ) => nativeProjectRequest(state, projectID, patch);
+  const current = async () =>
+    (await nativeProjectRequest<
+      { id: string; name: string; icon?: { color: string } }[]
+    >(
+      state,
+    )).find((project) => project.id === projectID);
+  const writes = () =>
+    traffic.sent.filter(({ frame }) => frame.method === "project.update");
+  const chip = page.locator(".otk-project-chip-trigger");
+  await chip.click();
+  await page.getByRole("menuitem", { name: "Edit project", exact: true })
+    .click();
+  const name = page.getByRole("textbox", { name: "Project name", exact: true });
+  await expect(name).toBeVisible();
+  await native({ name: "Release tools" });
+  await expect(chip).toContainText("Release tools");
+  await expect(name).toHaveValue("Release tools");
+  await native({ commands: { start: "echo ready" } });
+  await expect(page.getByRole("textbox", { name: "Worktree startup script" }))
+    .toHaveValue("echo ready");
+
+  const capture = async (stage: string) => {
+    if (process.env.OTK_CAPTURE_PROJECT_CONFLICT !== "1") return;
+    for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
+      await state.product("prefs.set", { key: "theme", value: theme });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        theme,
+      );
+      await page.screenshot({
+        path: info.outputPath(`project-settings-${stage}-${theme}.png`),
+        fullPage: true,
+        animations: "disabled",
+      });
+    }
+  };
+  await capture("clean");
+  await name.fill("Release workspace");
+  await native({ name: "Release engineering", icon: { color: "blue" } });
+  await expect(name).toHaveValue("Release workspace");
+  await expect(page.getByRole("button", { name: "Blue color" }))
+    .toHaveAttribute("aria-pressed", "true");
+  const marker = page.getByText("Changed elsewhere", { exact: true });
+  const toast = page.locator('.otk-toast[data-kind="error"]');
+  const save = page.getByRole("button", { name: "Save changes", exact: true });
+  await expect(marker).toBeVisible();
+  await expect(page.getByLabel("Updated project name", { exact: true }))
+    .toHaveValue("Release engineering");
+  await expect(toast).toHaveCount(1);
+  await expect(save).toBeDisabled();
+  expect(writes()).toHaveLength(0);
+  expect(await current()).toMatchObject({ name: "Release engineering" });
+  await capture("conflict");
+  await toast.getByRole("button", { name: "Dismiss notification" }).click();
+  await expect(toast).toHaveCount(0);
+  await expect(marker).toBeVisible();
+  await page.getByRole("button", { name: "Use updated value" }).click();
+  await expect(name).toHaveValue("Release engineering");
+  await expect(marker).toHaveCount(0);
+  expect(writes()).toHaveLength(0);
+  await name.fill("Release workspace");
+  await native({ name: "Release automation" });
+  await expect(toast).toHaveCount(1);
+  await page.getByRole("button", { name: "Keep my edit" }).click();
+  await expect(marker).toHaveCount(0);
+  await expect(name).toHaveValue("Release workspace");
+  expect(await current()).toMatchObject({ name: "Release automation" });
+  await save.click();
+  await expect(chip).toContainText("Release workspace");
+  await expect(
+    page.locator(`[data-project="${state.directory}"] .otk-sidebar-title-text`),
+  ).toHaveText("Release workspace");
+  expect(writes()).toHaveLength(1);
+  expect(writes()[0].frame.params).toMatchObject({
+    patch: { name: "Release workspace" },
+  });
+  expect(Object.keys((writes()[0].frame.params as { patch: object }).patch))
+    .toEqual(["name"]);
+  expect(await current()).toMatchObject({
+    name: "Release workspace",
+    icon: { color: "blue" },
+  });
+
+  const other = await (await state.newContext(browser)).newPage();
+  await openSession(state, other, session.id);
+  const otherRow = other.locator(`[data-project="${state.directory}"]`);
+  await otherRow.getByRole("button", { name: /^Project menu for / }).click();
+  await other.getByRole("menuitem", { name: "Rename", exact: true }).click();
+  const rename = other.getByRole("textbox", {
+    name: "Rename project",
+    exact: true,
+  });
+  await rename.fill("Release operations");
+  await rename.press("Enter");
+  await expect(name).toHaveValue("Release operations");
+  await expect(save).toBeDisabled();
+  await name.fill("Local after reconnect");
+  const openSockets = traffic.connections().opened;
+  traffic.close();
+  await native({ name: "Remote after reconnect" });
+  await expect.poll(() => traffic.connections().opened).toBeGreaterThan(
+    openSockets,
+  );
+  await expect(name).toHaveValue("Local after reconnect");
+  await expect(page.getByLabel("Updated project name", { exact: true }))
+    .toHaveValue("Remote after reconnect");
+  await expect(marker).toBeVisible();
+  await expect(save).toBeDisabled();
+  expect(writes()).toHaveLength(1);
 });
