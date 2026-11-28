@@ -5,6 +5,7 @@ import { dynamic } from "@solidjs/web";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
+import { tooltip } from "./tooltip.ts";
 
 /** One list-row frame; consumers inject content and actions. */
 export default function ListRow(props: {
@@ -14,6 +15,7 @@ export default function ListRow(props: {
   class?: string;
   labelClass?: string;
   labelTitle?: string;
+  tooltip?: string;
   actionClass?: string;
   activate?(): void;
   leading?: Element;
@@ -26,10 +28,16 @@ export default function ListRow(props: {
   const Control = dynamic(() => props.editing ? "div" : props.as ?? "button");
   const Label = dynamic(() => props.activate ? "button" : "span");
   const control = nativeAttributes(() => props.attributes ?? {});
-  const label = nativeAttributes(() => ({ onClick: props.activate }));
+  const label = nativeAttributes(() => ({
+    onClick: props.activate,
+    title: props.activate ? undefined : props.labelTitle,
+  }));
   return (
     <Control
       {...control.attributes}
+      {...tooltip(
+        !props.editing && props.as !== "div" ? props.tooltip : undefined,
+      )}
       type={props.editing || props.as === "div" ? undefined : "button"}
       ref={(element: HTMLElement) => {
         control.ref(element);
@@ -59,7 +67,7 @@ export default function ListRow(props: {
               ? ` otk-list-row-action ${props.actionClass ?? ""}`
               : ""
           }`}
-          title={props.labelTitle}
+          {...tooltip(props.activate ? props.tooltip : undefined)}
           {...label.attributes}
         >
           {props.children}

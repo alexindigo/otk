@@ -15,6 +15,7 @@ export default function Surface(props: {
   scrollable?: boolean;
   title?: Element;
   titleAction?: Element;
+  description?: Element;
   actions?: Element;
   children: Element;
 }): Element {
@@ -39,6 +40,11 @@ export default function Surface(props: {
             {(action) => <div class="otk-surface-title-action">{action()}</div>}
           </Show>
         </header>
+      </Show>
+      <Show when={props.description}>
+        {(description) => (
+          <div class="otk-surface-description">{description()}</div>
+        )}
       </Show>
       <ScrollRegion
         borrowed={props.scrollable === false}

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { commandHints } from "../../keyboard/context.tsx";
+import { tooltip } from "../../components/tooltip.ts";
 import { createEffect, onSettled } from "solid-js";
 import type { PromptRegistry } from "../../registries/prompt.ts";
 import { editorSave } from "../../components/prompt/model.ts";
@@ -20,11 +22,13 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "editor",
     create: (ctx) => {
+      const hints = commandHints(ctx);
       let dialog: { close(): void } | undefined;
       ctx.own(() => dialog?.close());
       const open = ownedCommand(ctx, {
         id: "prompt.editor",
         title: "Edit prompt",
+        description: "Prompt editor - open a larger editor for this draft.",
         category: "Prompt",
         context: { kind: "composer", order: 20 },
         name: "editor",
@@ -112,7 +116,7 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
             type="button"
             class="otk-icon-button"
             aria-label="Edit prompt"
-            title="Edit prompt"
+            {...tooltip(hints.tooltip(open.commandId))}
             onClick={() => void open(undefined).catch(ctx.fail)}
           >
             <PencilIcon />

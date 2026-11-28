@@ -60,7 +60,7 @@ test("composer.shells.terminate-one-native-job", {
   await expect(row).toHaveCount(1);
   const terminate = row.getByRole("button", { name: `Terminate ${command}` });
   await expect(terminate).toBeVisible();
-  await expect(terminate).toHaveAttribute("title", `Terminate ${command}`);
+  await expect(terminate).toHaveAccessibleDescription(/Running .* - stop it/);
   const shellID = (await row.getAttribute("data-running-work"))!.slice(
     "shell/".length,
   );

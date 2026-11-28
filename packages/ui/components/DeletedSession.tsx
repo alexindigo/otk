@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./DeletedSession.css" with { type: "text" };
 import type { Draft, DraftRecovery } from "@otk/client";
 import ComposerNotice from "./ComposerNotice.tsx";
@@ -73,14 +74,32 @@ export default function DeletedSession(props: {
         </For>
       </dl>
       <div class="otk-control-row">
-        <button type="button" onClick={props.copy}>Copy title</button>
+        <button
+          {...tooltip(
+            "Deleted session title - copy its last known name to the clipboard.",
+          )}
+          type="button"
+          onClick={props.copy}
+        >
+          Copy title
+        </button>
         <Show when={props.remove}>
-          <button type="button" onClick={() => props.remove?.()}>
+          <button
+            {...tooltip("Deleted session - remove its entry from this task.")}
+            type="button"
+            onClick={() => props.remove?.()}
+          >
             Remove from task
           </button>
         </Show>
         <Show when={props.close}>
-          <button type="button" onClick={() => props.close?.()}>
+          <button
+            {...tooltip(
+              "Deleted session - close this view without recovering the session.",
+            )}
+            type="button"
+            onClick={() => props.close?.()}
+          >
             Close session
           </button>
         </Show>

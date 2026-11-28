@@ -49,7 +49,7 @@ test(
     await expect(page.locator(".otk-auth-view")).toHaveCount(0);
     await expect(page.locator(".otk-corner-right")).toBeEnabled();
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /: connected;/);
+      .toHaveAttribute("aria-label", /: connected;/);
     await expectPublicSession(context.request, open.url, {
       authenticated: true,
       setupRequired: false,
@@ -99,7 +99,7 @@ test(
     await page.locator(".otk-auth-view button[type=submit]").click();
     await expect(page.locator(".otk-auth-view")).toHaveCount(0);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /: connected;/);
+      .toHaveAttribute("aria-label", /: connected;/);
     await page.locator(
       `[data-project="${session.directory}"] .otk-project-open`,
     ).click();

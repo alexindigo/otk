@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { type Element, For, Show } from "solid-js";
 import OverflowRow from "./OverflowRow.tsx";
 import { MoreIcon } from "./ChromeIcons.tsx";
@@ -38,6 +39,7 @@ export default function FittedActions(
         more={(keys) => (
           <Menu
             label="More actions"
+            tooltip="More actions - open the actions that do not fit in this row."
             trigger={<MoreIcon />}
             triggerClass="otk-icon-button"
           >
@@ -50,7 +52,7 @@ export default function FittedActions(
                 <button
                   type="button"
                   disabled={item().disabled}
-                  title={item().title}
+                  {...tooltip(item().title)}
                   aria-label={item().ariaLabel}
                   class={item().class}
                   onClick={() => item().run()}
@@ -69,7 +71,7 @@ export default function FittedActions(
               .filter(Boolean).join(" ")}
             aria-label={item().ariaLabel ?? item().label}
             disabled={item().disabled}
-            title={item().title}
+            {...tooltip(item().title)}
             onClick={() => item().run()}
           >
             <Show when={item().icon} fallback={item().label}>

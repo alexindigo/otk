@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../components/tooltip.ts";
 import { bindSourceSelectionCopy, copyText } from "../clipboard.ts";
 import {
   attentionCount,
@@ -343,6 +344,8 @@ export default function Shell(
       {
         id: "palette.open",
         title: "Open command palette",
+        description:
+          "Command search - open the searchable list of actions and navigation.",
         category: "Commands",
         dialog: "palette",
         context: { kind: "app" },
@@ -350,12 +353,16 @@ export default function Shell(
       {
         id: "help.keys",
         title: "Keyboard shortcuts",
+        description:
+          "Keyboard shortcuts - view or change the current bindings.",
         category: "Commands",
         dialog: "keys",
       },
       {
         id: "display.open",
         title: "Display preferences",
+        description:
+          "Display preferences - open appearance and layout options.",
         category: "Display",
         dialog: "display",
         context: { kind: "app" },
@@ -363,6 +370,7 @@ export default function Shell(
       {
         id: "theme.open",
         title: "Choose theme",
+        description: "Theme - open the theme preview and selection dialog.",
         category: "Display",
         dialog: "theme",
         name: "theme",
@@ -405,6 +413,8 @@ export default function Shell(
     commands.register({
       id: "history.back",
       title: "Go back",
+      description:
+        "Session history - return to the previous session you viewed.",
       category: "Navigation",
       availability: () =>
         backTarget().enabled
@@ -417,6 +427,7 @@ export default function Shell(
     commands.register({
       id: "history.forward",
       title: "Go forward",
+      description: "Session history - reopen the next session you viewed.",
       category: "Navigation",
       availability: () =>
         forwardTarget().enabled
@@ -440,6 +451,7 @@ export default function Shell(
     commands.register({
       id: "settings.open",
       title: "Settings",
+      description: "Settings - open the settings and server connections page.",
       category: "Connections",
       run: async () => {
         await leaveSheet();
@@ -451,6 +463,7 @@ export default function Shell(
     commands.register({
       id: "settings.close",
       title: "Close settings",
+      description: "Settings - return to the session view.",
       category: "Connections",
       run: navigation.closeSettings,
     }),
@@ -823,9 +836,11 @@ export default function Shell(
                       ? "Expand projects"
                       : "Collapse projects"}
                     aria-expanded={layout().leftCollapsed ? "false" : "true"}
-                    title={layout().leftCollapsed
-                      ? "Expand projects"
-                      : "Collapse projects"}
+                    {...tooltip(
+                      `Projects - ${
+                        layout().leftCollapsed ? "show" : "hide"
+                      } the Projects column.`,
+                    )}
                     onClick={() =>
                       void commands.run("layout.projects.toggle").catch(fail)}
                   >
@@ -1301,7 +1316,13 @@ export default function Shell(
                       ]}
                       aria-label={panelToggleTitle()}
                       aria-expanded={layout().rightCollapsed ? "false" : "true"}
-                      title={panelToggleTitle()}
+                      {...tooltip(
+                        `${panelToggleTitle()} - ${
+                          layout().rightCollapsed
+                            ? "show the right panel"
+                            : "return to the main session view"
+                        }.`,
+                      )}
                       onClick={() =>
                         void commands.run("layout.panel.toggle").catch(fail)}
                     >

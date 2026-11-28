@@ -61,9 +61,8 @@ for (const kind of ["question", "permission"] as const) {
     await primary.click();
     await expect(primary).toBeVisible();
     await expect(primary).toBeDisabled();
-    await expect(primary).toHaveAttribute(
-      "aria-description",
-      kind === "question" ? "Sending answer" : "Sending response",
+    await expect(primary).toHaveAccessibleDescription(
+      kind === "question" ? /Sending answer$/ : /Sending response$/,
     );
     const replies = () =>
       frames.sent.filter(({ frame }) => frame.method === `${kind}.reply`);

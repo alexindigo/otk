@@ -69,7 +69,7 @@ for (const interruption of ["restart", "disconnect"] as const) {
       message:
         "The server must acknowledge the changed view without another navigation",
     }).toBeGreaterThan(0);
-    await expect(connection).toHaveAttribute("title", /: reconnecting;/);
+    await expect(connection).toHaveAttribute("aria-label", /: reconnecting;/);
     expect(
       outgoing().some((f) => f.t === "view.settled" && f.sessionID === a.id),
     )
@@ -93,7 +93,7 @@ for (const interruption of ["restart", "disconnect"] as const) {
         "The server must install and settle A without another navigation",
     })
       .toBe(true);
-    await expect(connection).toHaveAttribute("title", /: connected;/);
+    await expect(connection).toHaveAttribute("aria-label", /: connected;/);
     await expect(page.getByRole("region", { name: "Transcript", exact: true }))
       .toContainText("Session A transcript");
     expect(documents).toBe(1);

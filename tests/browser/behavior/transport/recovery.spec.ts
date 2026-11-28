@@ -99,11 +99,11 @@ test(
     const frames = await wire(page);
     await page.goto(state.url);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /: connected;/);
+      .toHaveAttribute("aria-label", /: connected;/);
     const initial = frames.connections();
     const elapsed = await throughDuration(75_000, async () => {
       await expect(page.locator(".otk-server-status[data-connection=local]"))
-        .toHaveAttribute("title", /: connected;/);
+        .toHaveAttribute("aria-label", /: connected;/);
       expect(frames.connections()).toEqual(initial);
     });
     const pongs = frames.sent.filter(({ frame }) => frame.t === "pong");
@@ -236,7 +236,7 @@ isolatedTest.describe("missed terminal recovery", () => {
       )
     ).toBe(true);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /: connected;/);
+      .toHaveAttribute("aria-label", /: connected;/);
     await expect(page.locator(".otk-text pre")).toContainText("const otk = 1;");
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute(

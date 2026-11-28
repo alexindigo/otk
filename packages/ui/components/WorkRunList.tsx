@@ -317,6 +317,7 @@ export default function WorkRunList(props: {
           })}
         >
           <Disclosure
+            tooltip={`Work run ${input.run.label} - show or hide its tool and activity records.`}
             kind="activity"
             variant="label"
             label={input.run.label}

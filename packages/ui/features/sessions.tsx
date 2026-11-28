@@ -12,6 +12,7 @@ export function registerSessionsPanel(
   registry.register({
     id: "sessions",
     title: "Sessions",
+    description: "Sessions - show this project's session tree.",
     icon: SessionsIcon,
     component: () => {
       const shell = useShellPorts(), { commands } = useCommandPorts();

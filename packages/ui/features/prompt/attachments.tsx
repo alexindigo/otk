@@ -21,6 +21,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
       ownedCommand(ctx, {
         id: command,
         title: "Attach files",
+        description: "Attach files - choose files to add to this draft.",
         category: "Prompt",
         context: { kind: "composer", order: 30 },
         enabled: () => !ctx.collapsed() && !ctx.props.suspended,

@@ -38,7 +38,11 @@ for (const phase of ["initial-load", "reload", "focused", "after-editor"]) {
       mimeType: "text/plain",
       buffer: Buffer.from("first-click attachment"),
     });
-    await expect(page.getByTitle("first-click.txt", { exact: true }))
+    await expect(
+      page.locator(
+        '.otk-prompt-chip button[aria-description$="first-click.txt"]',
+      ),
+    )
       .toBeVisible();
   });
 }

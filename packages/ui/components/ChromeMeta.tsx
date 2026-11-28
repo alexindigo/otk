@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { type Element, For, Show } from "solid-js";
 import type { ComponentProps } from "@solidjs/web";
 import { META_SEPARATOR, metaParts, type TimeText as Time } from "@otk/client";
@@ -78,6 +79,7 @@ export function SectionHeaderMeta(
 export function SectionHeader(props: {
   label: string;
   description?: string;
+  tooltip?: string;
   count?: number;
   open: boolean;
   onOpen(open: boolean): void;
@@ -100,6 +102,9 @@ export function SectionHeader(props: {
       (props.count === undefined
         ? props.label
         : `${props.label}, ${props.count}`);
+  const help = () =>
+    props.tooltip ??
+      `${props.label} - ${props.open ? "hide" : "show"} these rows.`;
   const sectionControl = (
     toggleID: string,
     className: string,
@@ -116,7 +121,7 @@ export function SectionHeader(props: {
         className,
       ]}
       aria-label={description()}
-      title={description()}
+      {...tooltip(help())}
       aria-expanded={props.open ? "true" : "false"}
       onClick={() => props.onOpen(!props.open)}
     >
@@ -135,6 +140,7 @@ export function SectionHeader(props: {
         props.class,
       ].filter(Boolean).join(" ")}
       label={description()}
+      tooltip={help()}
       open={props.open}
       hasChildren={props.hasChildren ?? true}
       showEmptyToggle

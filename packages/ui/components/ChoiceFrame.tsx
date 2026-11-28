@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { type Element, Show } from "solid-js";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
@@ -29,19 +30,20 @@ export function ChoiceFrame(props: {
         </span>
       )
       : undefined;
+  const help = () =>
+    props.editor
+      ? "Custom answer - select this choice and put the cursor in its text field."
+      : `Answer ${props.label} - select it, or add or remove it when more than one answer is allowed.`;
   const content = () => (
     <span class="otk-choice-body">
-      <span class="otk-control-label otk-choice-label" title={props.label}>
+      <span class="otk-control-label otk-choice-label">
         {props.label}
       </span>
       <Show
         when={props.editor}
         fallback={
           <Show when={props.description}>
-            <span
-              class="otk-muted otk-control-label otk-choice-detail"
-              title={props.description}
-            >
+            <span class="otk-muted otk-control-label otk-choice-detail">
               {props.description}
             </span>
           </Show>
@@ -62,6 +64,7 @@ export function ChoiceFrame(props: {
             data-otk-selection="vertical"
             ref={(element) => props.row?.(element)}
             {...selection(state())}
+            {...tooltip(help())}
             onClick={props.onPick}
           >
             <SelectionContent class="otk-choice-content" leading={marker()}>
@@ -74,6 +77,7 @@ export function ChoiceFrame(props: {
           data-question-row
           data-otk-selection="vertical"
           role="button"
+          {...tooltip(help())}
           tabindex="-1"
           ref={(element) => props.row?.(element)}
           {...selection(state())}

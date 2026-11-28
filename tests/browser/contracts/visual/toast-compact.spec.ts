@@ -200,7 +200,9 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
       for (const card of await cards.all()) {
         const close = card.getByRole("button", { name: dismiss, exact: true });
         await expect(close).toHaveCount(1);
-        await expect(close).toHaveAttribute("title", dismiss);
+        await expect(close).toHaveAccessibleDescription(
+          "This notification - remove it from the stack.",
+        );
         await expect(card.getByRole("button", { name: "Dismiss", exact: true }))
           .toHaveCount(0);
         await expect(card.getByRole("button", { name: "Open", exact: true }))
@@ -217,9 +219,8 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
       }
       expect(Math.min(...metrics.title, ...metrics.name))
         .toBeGreaterThanOrEqual(12 * scale - 1);
-      await expect(name).toHaveAttribute(
-        "title",
-        `Open ${await name.textContent()}`,
+      await expect(name).toHaveAccessibleDescription(
+        "Session - open this conversation.",
       );
       const checkInteractionPadding = async () => {
         const state = await measure();

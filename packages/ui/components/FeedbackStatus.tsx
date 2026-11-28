@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { errorFeedback, type Feedback, validationFeedback } from "@otk/client";
 import { createMemo, type Element, Show } from "solid-js";
 import { feedbackState } from "./feedback-state.ts";
@@ -82,6 +83,7 @@ export default function FeedbackStatus(props: {
       <Show when={!feedback()?.failure && feedback()?.action}>
         {(action) => (
           <button
+            {...tooltip(action().description ?? action().label)}
             type="button"
             onClick={() => action().run()}
           >

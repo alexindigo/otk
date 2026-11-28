@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../tooltip.ts";
 import "./Chips.css" with { type: "text" };
 import { createUniqueId, For, Show } from "solid-js";
 import type { Chip } from "./model.ts";
@@ -46,9 +47,15 @@ export default function Chips(
               aria-busy={chip().pending ? "true" : "false"}
             >
               <button
+                {...tooltip(
+                  `Attachment ${chip().label} - open the attached file preview.${
+                    title(chip()) && title(chip()) !== chip().label
+                      ? ` ${title(chip())}`
+                      : ""
+                  }`,
+                )}
                 type="button"
                 class="otk-control-grow"
-                title={title(chip()) ?? chip().label}
                 aria-describedby={chip().error ? feedbackID(chip()) : undefined}
                 onClick={() => void open(chip())}
               >
@@ -65,6 +72,9 @@ export default function Chips(
                 </span>
               </button>
               <button
+                {...tooltip(
+                  `Attachment ${chip().label} - remove this file from the draft.`,
+                )}
                 type="button"
                 aria-label={`Remove ${chip().label}`}
                 onClick={() => void remove(chip())}

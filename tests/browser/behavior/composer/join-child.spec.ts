@@ -60,7 +60,7 @@ test("composer.join-delivered-child-and-send", {
   const shield = page.getByRole("button", { name: "Auto-approve" });
   await expect(shield).toHaveAttribute("aria-pressed", "false");
   await expect(shield).toHaveAccessibleDescription(
-    "Applies to Project planning and its helpers",
+    /permission request once for Project planning and its helpers/,
   );
   await shield.click();
   await expect(shield).toHaveAttribute("aria-pressed", "true");

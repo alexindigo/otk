@@ -2,6 +2,7 @@
 import { type Element, For, Show } from "solid-js";
 import type { ComponentProps } from "@solidjs/web";
 import { nativeAttributes } from "./native-attributes.ts";
+import { tooltip } from "./tooltip.ts";
 import { ProjectAvatar } from "./ProjectChip.tsx";
 import { selection } from "./selection.ts";
 import { MetaRow } from "./MetaRow.tsx";
@@ -46,7 +47,7 @@ export function SidebarFeedback(props: { children: Element }): Element {
 
 export function SidebarLampAction(props: {
   label: string;
-  title: string;
+  tooltip: string;
   onClick(): void;
   children: Element;
 }): Element {
@@ -55,7 +56,7 @@ export function SidebarLampAction(props: {
       type="button"
       class="otk-sidebar-lamp-action"
       aria-label={props.label}
-      title={props.title}
+      {...tooltip(props.tooltip)}
       onClick={() => props.onClick()}
     >
       {props.children}
@@ -81,6 +82,7 @@ export default function SidebarRow(props: {
   editing?: boolean;
   mainRef?(element: HTMLButtonElement): void;
   action?: Omit<ComponentProps<"button">, "children">;
+  tooltip?: string;
   frame?: Frame;
 }): Element {
   const native = nativeAttributes(() => props.action ?? {});
@@ -148,6 +150,7 @@ export default function SidebarRow(props: {
               props.mainRef?.(element);
             }}
             {...native.attributes}
+            {...tooltip(props.tooltip)}
             type="button"
             class={["otk-sidebar-row-main", props.action?.class]}
           >

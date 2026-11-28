@@ -73,8 +73,9 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     const blocked = async (reason: string, screenshot?: string) => {
       await expect(send).toBeVisible();
       await expect(send).toBeDisabled();
-      await expect(send).toHaveAttribute("title", reason);
-      await expect(send).toHaveAttribute("aria-description", reason);
+      await expect(send).toHaveAccessibleDescription(
+        new RegExp(reason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+      );
       const before = frames.sent.filter(({ frame }) =>
         frame.method === "session.prompt"
       ).length;
@@ -255,9 +256,8 @@ test(
     const send = page.getByRole("button", { name: "Send", exact: true });
     await expect(send).toBeVisible();
     await expect(send).toBeDisabled();
-    await expect(send).toHaveAttribute(
-      "aria-description",
-      "Sending is not supported here",
+    await expect(send).toHaveAccessibleDescription(
+      /Sending is not supported here$/,
     );
     await page.locator("textarea[name=prompt]").press("Enter");
     await send.evaluate((node) => (node as HTMLButtonElement).click());

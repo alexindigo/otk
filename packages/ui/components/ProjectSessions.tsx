@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { TreeNode } from "./Tree.tsx";
 import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
 import { solidState } from "../state/binding.ts";
@@ -312,6 +313,9 @@ export default function ProjectSessions(props: {
           showEmptyToggle={false}
           onOpen={(value) => void disclosure()?.set(value)}
           label={`Child sessions of ${title()}`}
+          tooltip={`Child sessions - ${
+            disclosure()?.open() ? "hide" : "show"
+          } sub-sessions of ${title()}.`}
           frame={({ class: surface, children }) => (
             <SidebarFrame
               frame={{
@@ -354,12 +358,15 @@ export default function ProjectSessions(props: {
           )}
           header={() => (
             <SidebarRow
+              tooltip={[
+                costDescription(key),
+                `Session ${title()} - open this conversation.`,
+              ].filter(Boolean).join(". ")}
               mainRef={(element) => control = element}
               action={entry() && !editing()
                 ? {
                   class: "otk-session-open",
                   "aria-label": description(),
-                  "aria-description": costDescription(key),
                 }
                 : undefined}
               title={{
@@ -476,7 +483,9 @@ export default function ProjectSessions(props: {
             <button
               type="button"
               class="otk-icon-button otk-panel-new-session"
-              title="New session"
+              {...tooltip(
+                "New session - start a conversation in this project.",
+              )}
               aria-label={`New session in ${props.project!.directory}`}
               onClick={() => run(create(props.project!))}
             >

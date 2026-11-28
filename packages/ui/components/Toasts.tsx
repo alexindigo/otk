@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./Toasts.css" with { type: "text" };
 import {
   createMemo,
@@ -85,6 +86,9 @@ export default function Toasts(
       <Show when={remaining().length > 0}>
         <div class="otk-toasts-pager">
           <button
+            {...tooltip(
+              "More notifications - load the next group in this stack.",
+            )}
             ref={(el) => more = el}
             type="button"
             class="otk-toasts-more"
@@ -321,10 +325,10 @@ export default function Toasts(
                   )}
                 </Show>
                 <button
+                  {...tooltip("This notification - remove it from the stack.")}
                   type="button"
                   class="otk-icon-button otk-toast-close"
                   aria-label="Dismiss notification"
-                  title="Dismiss notification"
                   onClick={() => item().delivery.dismiss()}
                 >
                   <CloseIcon />
@@ -342,8 +346,10 @@ export default function Toasts(
                             <button
                               class="otk-toast-action otk-control-label"
                               type="button"
-                              title={action.description}
-                              aria-description={action.description}
+                              {...tooltip(
+                                action.description ??
+                                  `${action.label} - perform this notification action.`,
+                              )}
                               onClick={() =>
                                 void item().delivery.invoke(action)}
                             >

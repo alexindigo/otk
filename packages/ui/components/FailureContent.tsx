@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import type { FailurePresentation, Feedback } from "@otk/client";
 import { type Element, Show } from "solid-js";
 import Disclosure from "./Disclosure.tsx";
@@ -89,6 +90,7 @@ export default function FailureContent(
   const details = () => (
     <div class="otk-failure-details">
       <Disclosure
+        tooltip="Failure details - show or hide the reason, target and available diagnostics."
         trackAligned={props.placement === "record" && props.subgrid}
         kind="failureDetails"
         variant="label"
@@ -224,7 +226,11 @@ export default function FailureContent(
                           <a
                             class="otk-failure-target otk-control-label"
                             href={props.failure.target.href}
-                            title={props.failure.target.label}
+                            {...tooltip(
+                              `Failure target ${
+                                props.failure.target.label ?? ""
+                              } - open the linked session or resource.`,
+                            )}
                           >
                             {props.failure.target.label}
                           </a>
@@ -267,6 +273,9 @@ export default function FailureContent(
               <Show when={props.action}>
                 {(action) => (
                   <button
+                    {...tooltip(
+                      action().description ?? action().label,
+                    )}
                     class="otk-failure-action"
                     type="button"
                     onClick={() => action().run()}
@@ -288,9 +297,11 @@ export default function FailureContent(
           >
             {(reveal) => (
               <button
+                {...tooltip(
+                  "Related message - jump to the record that caused or describes this failure.",
+                )}
                 class="otk-failure-reference otk-control-label"
                 type="button"
-                title={reference().label}
                 onClick={() => reveal()(reference().messageID)}
               >
                 {reference().label}

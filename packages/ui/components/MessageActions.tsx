@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./MessageActions.css" with { type: "text" };
 import {
   createSignal,
@@ -123,9 +124,10 @@ export default function MessageActions(props: {
                   : action().title}
                 disabled={action().unavailable !== undefined}
                 aria-disabled={action().unavailable ? "true" : undefined}
-                aria-description={action().unavailable ?? shown()}
-                title={action().unavailable ?? shown() ??
-                  hints.title(action().id, action().title)}
+                {...tooltip(
+                  [hints.tooltip(action().id), action().unavailable ?? shown()]
+                    .filter(Boolean).join(" "),
+                )}
                 aria-busy={pending() === action().id ? "true" : undefined}
                 onClick={() => void run(action())}
               >
