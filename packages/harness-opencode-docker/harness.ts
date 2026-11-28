@@ -5,6 +5,7 @@ import { OperationFailure } from "@otk/protocol";
 import type { DockerConfig } from "./config.ts";
 import { OPENCODE_VERSION } from "./templates.ts";
 import { DockerInstance, dockerPaths, type InstancePorts } from "./instance.ts";
+import { CallbackRelays, relayProviders } from "./callbacks.ts";
 
 export function createDockerHarness(
   options: InstancePorts & {
@@ -17,9 +18,15 @@ export function createDockerHarness(
 ): Harness {
   const { config, statePath, makeInner } = options;
   let capabilitySink: HarnessSink | undefined;
+  const callbacks = new CallbackRelays(
+    `otk-oc-${config.instance}`,
+    config.network,
+    () => instance.running,
+  );
   const instance = new DockerInstance(config, {
     ...options,
     status: (status) => {
+      if (status !== "running") callbacks.stop();
       options.status?.(status);
       capabilitySink?.capabilitiesChanged?.();
     },
@@ -33,6 +40,7 @@ export function createDockerHarness(
   let boot: AbortController | undefined;
   let innerAttempted = false;
   const release = async () => {
+    callbacks.stop();
     try {
       if (innerAttempted) {
         innerAttempted = false;
@@ -113,6 +121,13 @@ export function createDockerHarness(
     })
     : inner.capabilities;
   const registry = new CapabilityRegistry();
+  registry.register("callbacks", callbacks);
+  if (inner.capabilities.providers) {
+    registry.register(
+      "providers",
+      relayProviders(inner.capabilities.providers, callbacks),
+    );
+  }
   const reason = "The session's container is not running.";
   registry.register("containerTerminal", {
     status: () =>

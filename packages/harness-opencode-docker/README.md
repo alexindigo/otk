@@ -4,9 +4,9 @@ Owns one rootless Podman container around the stock OpenCode V2 harness. OTK
 starts it, waits for authenticated readiness, supplies the stock adapter with a
 private registration, restarts an unexpectedly exited container and stops it on
 shutdown. Session identifiers are unchanged. Terminals open on the host by
-default; **New terminal in container** opens a shell named `otk-oc-<key>`.
-This is an x86-64 Linux home pilot, not an isolation boundary for
-untrusted tools or templates.
+default; **New terminal in container** opens a shell named `otk-oc-<key>`. This
+is an x86-64 Linux home pilot, not an isolation boundary for untrusted tools or
+templates.
 
 The shipped `opencode-debian` template pins the Debian image, OpenCode 2.2.6 and
 Claude Code 2.1.323. Additional templates live in
@@ -39,10 +39,10 @@ sha256 = "604d29a6869409106b6a1110bdadcc8b72e8654a5a865d23258f938a696e348e"
 `mounts`, `shared`, and `readonly` bind existing directories at the same paths.
 The shipped `pasta` network gives each container its own IPv4 address in its
 network namespace and publishes only OpenCode's server port on host loopback.
-Host LAN services are reachable by their normal DNS names and addresses; no
-name overrides are installed. Services bound only to host loopback are not
-reachable in this mode. Pasta can map them to its gateway with `--map-gw`,
-which OTK does not turn on. Existing templates keep their network mode.
+Host LAN services are reachable by their normal DNS names and addresses; no name
+overrides are installed. Services bound only to host loopback are not reachable
+in this mode. Pasta can map them to its gateway with `--map-gw`, which OTK does
+not turn on. Existing templates keep their network mode.
 
 The first workspace is the working directory. Both `mounts` and `shared` are
 **read-write**; edits and rename-replacements to shared configuration appear on
@@ -68,3 +68,10 @@ The wrapper connects login and the TUI to OTK's running server without using or
 changing the host service policy (`~/.config/opencode/service.json`). The file
 remains visible if its directory is shared, just like other shared files. The
 Claude login command is available on templates with Claude Code.
+
+For browser sign-in, use **Settings > Providers** from a browser on the same
+machine as OTK. In `pasta` mode OTK briefly listens on IPv4 loopback and
+forwards the provider's callback into the selected container's loopback. If
+another sign-in holds that port, finish or cancel it first. `host` mode needs no
+relay. A browser on another machine cannot deliver this loopback callback; use a
+provider's device code or paste option when offered.

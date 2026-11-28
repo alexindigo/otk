@@ -5,14 +5,23 @@ export type PodmanRunner = (
 ) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 /** The only Podman process boundary. No shell or implicit environment values in argv. */
-export const runPodman: PodmanRunner = async (args, options = {}) => {
-  const child = new Deno.Command("podman", {
+export function spawnPodman(
+  args: readonly string[],
+  options: Pick<Deno.CommandOptions, "stdin" | "stderr" | "signal">,
+): Deno.ChildProcess {
+  return new Deno.Command("podman", {
     args: [...args],
-    stdin: options.stdin === undefined ? "null" : "piped",
+    ...options,
     stdout: "piped",
+  }).spawn();
+}
+
+export const runPodman: PodmanRunner = async (args, options = {}) => {
+  const child = spawnPodman(args, {
+    stdin: options.stdin === undefined ? "null" : "piped",
     stderr: "piped",
     signal: options.signal,
-  }).spawn();
+  });
   const feed = async () => {
     if (options.stdin === undefined) return;
     const writer = child.stdin.getWriter();

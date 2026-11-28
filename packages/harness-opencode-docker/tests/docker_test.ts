@@ -422,8 +422,10 @@ for (const network of ["host", "pasta"] as const) {
         },
         log: (_level, message) => logs.push(message),
       });
-      const { containerTerminal, ...delegated } = harness.capabilities;
+      const { containerTerminal, callbacks, ...delegated } =
+        harness.capabilities;
       assertEquals(delegated, stock.capabilities);
+      assert(callbacks);
       assertEquals(containerTerminal!.status().available, false);
       await harness.core.start(sink);
       assertEquals(containerTerminal!.status(), { available: true });

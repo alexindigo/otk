@@ -15,6 +15,7 @@ import type { HarnessState } from "@otk/protocol";
 import type { SessionIndex } from "./index.ts";
 export type {
   AgentsCapability,
+  CallbacksCapability,
   Capabilities,
   CapabilityName,
   CommandsCapability,
