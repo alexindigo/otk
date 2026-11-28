@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import {
@@ -241,32 +242,25 @@ test("menus.project-dots-shared-projection-owned-failure-and-readiness", {
   });
   await expect(dots.getByRole("menuitem")).toHaveText(["Mark inactive"]);
   await expect(dots.getByRole("menuitem")).toBeFocused();
+  const project = page.locator("#project-probe [data-project]");
+  const before = await project.boundingBox();
   await dots.getByRole("menuitem").click();
-  const alert = page.locator("#project-probe .otk-project-error");
-  await expect(alert).toHaveText(/OTK has no further details/);
-  await expect.poll(() =>
-    dots.getByRole("menuitem").evaluate((el) =>
-      document.getElementById(el.getAttribute("aria-describedby")!) ===
-        document.querySelector("#project-probe .otk-project-error")
-    )
-  ).toBe(true);
+  await expect(dots.getByRole("menuitem")).toBeFocused();
+  await expect(dots.getByRole("menuitem")).not.toHaveAccessibleDescription(
+    /OTK has no further details/,
+  );
   await expect(dots.getByRole("alert")).toHaveCount(0);
-  // Issue 2.116: the shared sidebar feedback band spans artwork to metadata,
-  // leaving the tree/lamp gutter and trailing row padding outside the band.
-  await expect.poll(() =>
-    alert.evaluate((el) => {
-      const row = el.closest("[data-project]")!;
-      const frame = row.getBoundingClientRect();
-      const action = row.querySelector(".otk-project-open")!
-        .getBoundingClientRect();
-      const meta = row.querySelector(".otk-sidebar-meta")!
-        .getBoundingClientRect();
-      const feedback = el.getBoundingClientRect();
-      return feedback.top >= action.bottom && feedback.bottom <= frame.bottom &&
-        Math.abs(feedback.left - action.left) <= .5 &&
-        Math.abs(feedback.right - meta.right) <= .5;
-    })
-  ).toBe(true);
+  await expectOtkNotice(page, {
+    title: "Mark inactive failed",
+    reason: "OTK has no further details",
+    kind: "error",
+    lifetime: "sticky",
+  });
+  await expect(project.getByRole("alert")).toHaveCount(0);
+  // D87: publishing operation feedback does not move the sidebar frame.
+  expect(await project.boundingBox()).toEqual(before);
+  await page.locator("#project-probe .otk-project-menu button").click();
+  await expect(dots).toBeVisible();
   await page.locator("#disconnect-project").evaluate((el) =>
     (el as HTMLElement).click()
   );

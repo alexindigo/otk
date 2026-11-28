@@ -2,6 +2,7 @@
 import { basename } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { revealAcquired } from "../../pages/transcript.ts";
 import {
@@ -46,15 +47,12 @@ test(
     await expect(dialog).toBeHidden();
     await page.getByRole("button", { name: "Outside image", exact: true })
       .click();
-    const failure = page.getByRole("alert", {
-      name: /Open preview failed.*Outside allowed folders/,
+    await expectOtkNotice(page, {
+      title: "Open preview failed",
+      kind: "error",
+      lifetime: "sticky",
+      reason: "Outside allowed folders",
     });
-    await failure.getByRole("button", { name: "Details" }).click();
-    await expect(
-      failure.getByRole("paragraph").filter({
-        hasText: /^Outside allowed folders$/,
-      }),
-    ).toBeVisible();
     await expect(page.getByRole("dialog", { name: "blocked.png" })).toHaveCount(
       0,
     );
@@ -123,6 +121,10 @@ test(
   async ({ isolatedState: state, page }) => {
     const f = await openImages(state, page);
     await showReply(state, page, f.reply);
+    // The send can return before the reply publishes. Join publication and the
+    // measured transcript window before Playwright hit-tests the control.
+    await expect(images(page)).toHaveCount(samples.length);
+    await revealImage(page, samples[0].alt);
     await first(page).click();
     const dialog = page.getByRole("dialog", { name: "a.png" });
     await expect(dialog).toBeVisible();
@@ -199,7 +201,9 @@ test(
   async ({ isolatedState: state, page }) => {
     const f = await openImages(state, page);
     await showReply(state, page, f.reply);
-    await first(page).locator("img").click({ button: "right" });
+    await expect(images(page)).toHaveCount(samples.length);
+    const image = await revealImage(page, samples[0].alt);
+    await image.click({ button: "right" });
     for (
       const name of [
         "Open preview",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, For, onCleanup, Show } from "solid-js";
 import { render } from "@solidjs/web";
+import { consumerNotices } from "../../reuse/ui-consumer/notices.tsx";
 import {
   type CommandDefinition,
   CommandHub,
@@ -398,12 +399,16 @@ function Consumer() {
     </main>
   );
 }
-render(() => (
-  <UiProvider registries={ui}>
-    <CommandProvider commands={commands}>
-      <DisclosuresProvider owner={disclosures}>
-        <Consumer />
-      </DisclosuresProvider>
-    </CommandProvider>
-  </UiProvider>
-), document.getElementById("app")!);
+render(() => {
+  const notices = consumerNotices(commands);
+  return (
+    <UiProvider registries={ui}>
+      <CommandProvider commands={commands} reportOperation={notices.report}>
+        <DisclosuresProvider owner={disclosures}>
+          <Consumer />
+          <notices.Host />
+        </DisclosuresProvider>
+      </CommandProvider>
+    </UiProvider>
+  );
+}, document.getElementById("app")!);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
@@ -312,10 +313,17 @@ for (const witness of ["visible", "load", "failed"] as const) {
           },
         },
       });
+      await expectOtkNotice(page, {
+        title: "Loading messages failed",
+        reason: "OTK has no further details",
+        kind: "error",
+        lifetime: "sticky",
+      });
       await expect(
-        gap.getByText("Couldn't load earlier messages", { exact: true }),
-      ).toBeVisible();
-      await expect(gap.locator(".otk-failure-signal.is-gutter")).toHaveCount(1);
+        gap.getByText("Earlier messages not loaded", { exact: true }),
+      )
+        .toBeVisible();
+      await expect(gap.locator(".otk-failure-signal")).toHaveCount(0);
       await expect(action("Retry")).toHaveAccessibleDescription(
         "Retry loading earlier messages",
       );

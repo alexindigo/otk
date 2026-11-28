@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertNotEquals } from "@std/assert";
 import { DEFAULT_PREFS } from "@otk/protocol";
 import {
+  errorFeedback,
   failureNote,
   notificationPolicy,
   operationFailure,
@@ -9,6 +10,18 @@ import {
   operationNotice,
   RequestFailure,
 } from "@otk/client";
+
+Deno.test("local notices keep distinct dismissal episodes without diagnostic IDs", () => {
+  const first = errorFeedback("Could not connect", {
+    actionLabel: "Checking OTK",
+  })!;
+  const second = errorFeedback("HTTP 401", { actionLabel: "Checking OTK" })!;
+  const a = operationFailureNote(operationFailure(first))!;
+  const b = operationFailureNote(operationFailure(second))!;
+  assertEquals(operationFailureNote(operationFailure(first))?.id, a.id);
+  assertNotEquals(a.id, b.id);
+  assertNotEquals(a.dismissalKey, b.dismissalKey);
+});
 
 Deno.test("linked failure feedback keeps existing channel preferences and on-screen suppression, without input badges", () => {
   const context = {

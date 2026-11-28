@@ -7,7 +7,6 @@ import {
   createDrafts,
   createSessionSubmission,
   emptyDraft,
-  NotificationHub,
   SidecarConnection,
 } from "@otk/client";
 import {
@@ -37,7 +36,6 @@ import {
   registerGenericTool,
   registerOtkThemes,
   registerTaskTool,
-  registerToastChannel,
   registerToolPart,
   registerUnknownPart,
   ScrollRegion,
@@ -50,7 +48,6 @@ import {
   StatusLight,
   ThemeEngine,
   ThemeRegistry,
-  Toasts,
   ToolLine,
   ToolOutput,
   type ToolProps,
@@ -74,6 +71,7 @@ import SharedControls, {
   SecondaryFailures,
   SourceOwnership,
 } from "./shared-controls.tsx";
+import { consumerNotices } from "./notices.tsx";
 
 declare module "@otk/protocol" {
   interface CapabilityContracts {
@@ -142,6 +140,7 @@ function ActionOutcomes(props: { commands: CommandHub }): Element {
       id,
       title: id,
       category: "Consumer",
+      scope: "control",
       availability,
       run,
     });
@@ -220,14 +219,9 @@ function ActionToasts(): Element {
       },
     });
   }
-  const hub = new NotificationHub(
-    () => ({ channels: ["toast"] }),
-    (id, args) => commands.run(id, args),
-    () => {},
-  );
-  const toast = registerToastChannel(hub);
+  const notices = consumerNotices(commands);
   for (const id of ["current", "refused", "other"]) {
-    hub.publish({
+    notices.hub.publish({
       id,
       kind: "error",
       title: `Target ${id}`,
@@ -240,7 +234,7 @@ function ActionToasts(): Element {
     });
   }
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={notices.report}>
       <Show when={viewing()} fallback={<p data-toast-settings>Settings</p>}>
         <output data-toast-view>{current()}</output>
       </Show>
@@ -261,9 +255,7 @@ function ActionToasts(): Element {
       >
         Allow session view
       </button>
-      <Toasts
-        model={toast.model}
-        onMore={() => {}}
+      <notices.Host
         detail={params.has("tall")
           ? (note) => (
             <div>
@@ -363,7 +355,8 @@ function ChildNavigation(): Element {
 }
 
 function Consumer(): Element {
-  const commands = new CommandHub();
+  const notices = consumerNotices();
+  const { commands } = notices;
   const preferenceRegistry = createPreferences();
   preferenceRegistry.register({
     key: "consumer.compact",
@@ -511,7 +504,7 @@ function Consumer(): Element {
   // These are independent consumers presenting the same native call ID.
   const isolatedDisclosures = createDisclosures({});
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={notices.report}>
       <UiProvider registries={ui}>
         <section
           data-visual-gallery
@@ -703,7 +696,7 @@ function Consumer(): Element {
           >
             Open external dialog
           </button>
-          <DialogHost />
+          <DialogHost onModal={notices.setModal} />
           <output id="submitted">{submitted()}</output>
           <button
             type="button"
@@ -758,6 +751,7 @@ function Consumer(): Element {
           </section>
         </DisclosuresProvider>
       </UiProvider>
+      <notices.Host />
     </CommandProvider>
   );
 }

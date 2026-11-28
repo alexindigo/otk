@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, onSettled } from "solid-js";
 import { createSessionRename, createTabs, type MergedEntry } from "@otk/client";
-import type { ContentSession, InboxSnapshot } from "@otk/protocol";
+import {
+  type ContentSession,
+  entityKey,
+  type InboxSnapshot,
+  projectSessionHierarchy,
+  taskEntityID,
+} from "@otk/protocol";
 import ProjectTabs from "../../components/ProjectTabs.tsx";
 import CommandMenu from "../../components/CommandMenu.tsx";
 import Subagents from "../../components/Subagents.tsx";
@@ -63,6 +69,10 @@ export default function Scene() {
     const rows = publication
       ? publication.entries.map((row) => ({ ...row, sidecarId: "local" }))
       : ids.map(entry);
+    if (!publication) {
+      const hierarchy = projectSessionHierarchy(rows, snapshot.tasks);
+      for (const row of rows) row.hierarchy = hierarchy.get(row.id);
+    }
     setDirectory(task.directory);
     setEntries(rows);
     setInbox(snapshot);
@@ -71,7 +81,7 @@ export default function Scene() {
       entries: rows,
       inbox: snapshot,
     });
-    tabs.observeSelection(selected);
+    if (selected) tabs.observeSelection(selected);
     setSession(
       selected
         ? {
@@ -131,6 +141,12 @@ export default function Scene() {
     return () => releases.forEach((release) => release());
   });
   let home!: HTMLDivElement;
+  // The fixture receives the server-owned task and helper evidence together.
+  // The composer inventory uses that task, not the separately tested crumbs.
+  const helperTask = () => {
+    const task = inbox().tasks[0];
+    return task && entityKey("task", taskEntityID("task", task.id));
+  };
   return (
     <>
       <ProjectTabs
@@ -163,10 +179,10 @@ export default function Scene() {
           focusHome={() => home.focus()}
           entities={tabs.entities()}
           // 2.152 distinguishes unknown task evidence from an empty roster.
-          task={tabs.trail().task}
+          task={helperTask()}
           helpers={(() => {
             void tabs.state.revision;
-            const store = tabs.entities(), key = tabs.trail().task;
+            const store = tabs.entities(), key = helperTask();
             return key && !store.isStale ? store.get(key)?.helpers : undefined;
           })()}
           current={session()?.id ?? ""}

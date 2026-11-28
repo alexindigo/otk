@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 
@@ -52,12 +53,14 @@ for (const draft of [false, true]) {
         );
       }
       await page.locator(".otk-copy-message").click();
-      await expect(page.locator(".otk-message [role=alert]")).toHaveText(
-        /The browser refused access to the clipboard/,
-      );
-      await expect(page.locator(".otk-message [role=alert]")).toContainText(
-        "Ctrl+C",
-      );
+      await expectOtkNotice(page, {
+        title: /Copy.*failed/,
+        reason: "The browser refused access to the clipboard.",
+        recovery: /Ctrl\+C/,
+        kind: "error",
+        lifetime: "sticky",
+      });
+      await expect(page.locator(".otk-message [role=alert]")).toHaveCount(0);
       await expect(page.locator("body")).toContainText(
         "Keep this reply available",
       );
@@ -80,16 +83,29 @@ test("harness.public-ui-unknown-failure-owned-feedback", {
   for (const kind of ["null", "string"]) {
     await page.locator(`[data-${kind}]`).click();
     for (
-      const [control, region] of [
-        ["[data-login] button[type=submit]", "data-login"],
-        ["[data-preferences] input[name=reducedColors]", "data-preferences"],
-        ['[data-command="consumer.failure"]', "data-palette"],
-      ]
+      const [control, region, title] of [
+        ["[data-login] button[type=submit]", "data-login", /Log.*failed/],
+        [
+          "[data-preferences] input[name=reducedColors]",
+          "data-preferences",
+          /Saving .*failed/,
+        ],
+        [
+          '[data-command="consumer.failure"]',
+          "data-palette",
+          "Run failing action failed",
+        ],
+      ] as const
     ) {
       await page.locator(control).click();
-      await expect(page.locator(`[${region}] [role=alert]`)).toHaveText(
-        /OTK has no further details/,
-      );
+      const { close } = await expectOtkNotice(page, {
+        title,
+        reason: "OTK has no further details",
+        kind: "error",
+        lifetime: "sticky",
+      });
+      await expect(page.locator(`[${region}] [role=alert]`)).toHaveCount(0);
+      await close.click();
     }
     await expect(page.locator("[data-login] input[name=username]")).toHaveValue(
       "consumer",

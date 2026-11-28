@@ -27,7 +27,7 @@ import {
   type Selection,
 } from "@otk/client";
 import { entityKey } from "@otk/protocol";
-import type { ToastsModel } from "../features/notify/toast.ts";
+import { toastLifetime, type ToastsModel } from "../features/notify/toast.ts";
 import { type StackSlot, stackSlots } from "../features/notify/stack-layout.ts";
 import Toast from "./surface/Toast.tsx";
 import RequestAge from "./RequestAge.tsx";
@@ -174,7 +174,12 @@ export default function Toasts(
                 ? `${text.slice(0, 137)}...`
                 : text;
             };
-            const name = () => failure()?.target.label ?? note().body;
+            // A synthetic error presentation falls back to "OTK". It is
+            // not a label for the session captured by an explicit Open offer.
+            const name = () =>
+              sessionOpen() && !failure()?.value.facts?.target
+                ? note().body
+                : failure()?.target.label ?? note().body;
             const subject = () => {
               const label = failure()?.value.facts?.target?.label;
               const loc = location();
@@ -209,6 +214,18 @@ export default function Toasts(
                 )}
               </Show>
             );
+            const fallbackOpen = () => {
+              const action = sessionOpen();
+              if (!action) return;
+              const loc = location();
+              return loc
+                ? !loc.task && !notificationSessionLabel(loc)
+                  ? action
+                  : undefined
+                : !name() || name() === body()
+                ? action
+                : undefined;
+            };
             const locationLine = () => (
               <Show when={location()}>
                 {(loc) => {
@@ -257,8 +274,7 @@ export default function Toasts(
                 }}
               </Show>
             );
-            const urgent = () =>
-              note().kind === "server" ||
+            const urgent = () => note().kind === "server" ||
               note().lifetime === "sticky" && !!note().operation ||
               note().kind === "error" && !note().operation;
             const anchor = `--otk-toast-${
@@ -280,6 +296,7 @@ export default function Toasts(
               <Toast
                 id={note().id}
                 kind={note().kind}
+                lifetime={toastLifetime(note())}
                 signal={signal()}
                 anchorName={anchor}
                 vacant={vacant()}
@@ -422,14 +439,30 @@ export default function Toasts(
                       </Show>
                     </div>
                   </Show>
-                  <Show when={note().context || actions().length}>
+                  <Show
+                    when={note().context || actions().length || fallbackOpen()}
+                  >
                     <div class="otk-toast-more otk-toast-foot">
                       <RequestAge
                         class="otk-toast-age"
                         value={note().context}
                       />
-                      <Show when={actions().length}>
+                      <Show when={actions().length || fallbackOpen()}>
                         <div class="otk-toast-foot-actions">
+                          <Show when={fallbackOpen()}>
+                            {(action) => (
+                              <ActionButton
+                                class="otk-toast-action"
+                                action={openControl(
+                                  action().args,
+                                  action().label,
+                                )}
+                                tooltip={action().description}
+                              >
+                                {action().label}
+                              </ActionButton>
+                            )}
+                          </Show>
                           <For each={actions()}>
                             {(action) => (
                               <button

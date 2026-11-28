@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { type Frame, openSession } from "../../fixtures/wire.ts";
@@ -255,14 +256,19 @@ test("terminal.run-code-unavailable-is-quiet-and-disabled", {
       name: "Terminal",
       exact: true,
     });
-    await expect(
-      terminal.getByText("Terminal host is unavailable", { exact: true }),
-    ).toHaveCount(1);
+    const { card } = await expectOtkNotice(page, {
+      title: "Creating terminal failed",
+      reason: "Terminal host is unavailable",
+      kind: "error",
+      lifetime: "sticky",
+    });
+    await expect(terminal.getByRole("alert")).toHaveCount(0);
     // An open terminal can occupy the bounded transcript's viewport. Hiding
     // the dock must retain the reason on the same session's code control.
     await terminal.getByRole("button", { name: "Hide terminal", exact: true })
       .click();
     await expect(terminal).toHaveCount(0);
+    await expect(card).toBeVisible();
     await expect(run(page)).toBeDisabled();
     await expect(run(page)).toHaveAccessibleDescription(
       /Terminals are unavailable on this OTK server$/,

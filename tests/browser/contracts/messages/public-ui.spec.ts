@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -9,29 +10,39 @@ test("messages.constrained-toasts-keep-detail-and-actions-reachable", {
 }, async ({ isolatedState: state, page }, info) => {
   await page.setViewportSize({ width: 400, height: 220 });
   const stack = page.getByRole("region", { name: "Notifications" });
-  const toast = stack.locator('[data-note="other"]');
-  const heading = toast.getByText("Target other", { exact: true });
-  const lastDetail = toast.getByText("Detail 14 for other", { exact: true });
-  const dismiss = toast.getByRole("button", {
-    name: "Dismiss notification",
-    exact: true,
-  });
   for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await page.goto(`${state.url}/?action-toasts&tall&theme=${theme}`);
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    const { card: toast, trigger, close } = await expectOtkNotice(page, {
+      title: "Target other",
+      kind: "error",
+      lifetime: "sticky",
+    });
+    await expect(toast).toHaveAttribute("data-note", "other");
+    const heading = toast.getByText("Target other", { exact: true });
+    const lastDetail = toast.getByText("Detail 14 for other", { exact: true });
     await expect(heading).toBeInViewport();
     await expect(lastDetail).not.toBeInViewport();
-    await heading.hover();
+    const before = await toast.boundingBox();
+    await trigger.click();
+    const details = toast.locator(".otk-popover-panel:popover-open");
+    await expect(details).toBeVisible();
+    await expect(lastDetail).not.toBeInViewport();
+    await details.getByText("Detail 1 for other", { exact: true }).hover();
     await page.mouse.wheel(0, 2000);
     await expect(lastDetail).toBeInViewport();
-    await expect(heading).not.toBeInViewport();
+    await expect(details.getByText("Detail 1 for other", { exact: true }))
+      .not.toBeInViewport();
+    expect(await toast.boundingBox()).toEqual(before);
     await page.screenshot({
       path: info.outputPath(`toast-constrained-${theme}.png`),
     });
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
     await toast.getByRole("button", { name: "Open session", exact: true })
       .click();
     await expect(page.locator("[data-toast-view]")).toHaveText("other");
-    await dismiss.click();
+    await close.click();
     await expect(toast).toHaveCount(0);
     await expect(stack.locator('[data-note="refused"]')).toHaveCount(1);
   }
@@ -158,15 +169,24 @@ test("messages.public-ui-action-controls-never-end-silently", {
   const action = (id: string) => page.locator(`[data-action="${id}"]`);
   const button = (id: string) =>
     action(id).getByRole("button", { name: id, exact: true });
-  // An owner-observed non-result is a refusal with its reason, in flow.
+  // D87: both outcomes go to the one notice owner, not the triggering control.
   await button("Open unobserved").click();
-  await expect(action("Open unobserved")).toContainText(
-    "The fixture view did not open.",
-  );
-  // A thrown effect is a failure on the control, not a dropped promise.
+  const unobserved = await expectOtkNotice(page, {
+    title: "Open unobserved failed",
+    reason: "The fixture view did not open.",
+    recovery: "Choose the fixture again",
+    lifetime: "sticky",
+    kind: "error",
+  });
+  await expect(action("Open unobserved").getByRole("alert")).toHaveCount(0);
+  await unobserved.close.click();
   await button("Open failing").click();
-  await expect(action("Open failing").locator(".otk-feedback-status"))
-    .toBeVisible();
+  await expectOtkNotice(page, {
+    title: "Open failing failed",
+    reason: "OTK has no further details",
+    lifetime: "sticky",
+    kind: "error",
+  });
   await expect(button("Open failing")).toBeEnabled();
   // Unavailable is disabled with its reason; a self-target is not offered.
   await expect(button("Open closed")).toBeDisabled();
@@ -198,9 +218,17 @@ test(
       name: "Open session",
       exact: true,
     }).click();
-    await expect(toast("refused")).toContainText(
-      "The requested view did not open.",
-    );
+    const refused = () =>
+      expectOtkNotice(page, {
+        title: "Open session failed",
+        reason:
+          "The requested view did not open. Your current view and input were kept.",
+        kind: "error",
+        lifetime: "sticky",
+      });
+    const rejected = await refused();
+    await expect(toast("refused")).not.toContainText("did not open");
+    await rejected.close.click();
     await expect(page.locator("[data-toast-view]")).toHaveText("current");
     await toast("other").getByRole("button", {
       name: "Open session",
@@ -217,9 +245,9 @@ test(
       name: "Open session",
       exact: true,
     }).click();
-    await expect(toast("other")).toContainText(
-      "The requested view did not open.",
-    );
+    const notShown = await refused();
+    await expect(toast("other")).not.toContainText("did not open");
+    await notShown.close.click();
     await expect(page.locator("[data-toast-view]")).toHaveCount(0);
     await page.getByRole("button", { name: "Allow session view", exact: true })
       .click();

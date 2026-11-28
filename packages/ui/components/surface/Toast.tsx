@@ -7,6 +7,7 @@ import { bindToastHold } from "../../features/notify/hold.ts";
 export default function Toast(props: {
   id: string;
   kind: string;
+  lifetime: "timed" | "sticky";
   signal?: "error" | "warning" | "info";
   anchorName?: string;
   vacant?: boolean;
@@ -24,6 +25,7 @@ export default function Toast(props: {
       ref={card}
       data-note={props.vacant ? undefined : props.id}
       data-kind={props.vacant ? undefined : props.kind}
+      data-lifetime={props.vacant ? undefined : props.lifetime}
     >
       <Surface
         layout="fill"
