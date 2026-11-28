@@ -223,6 +223,7 @@ export default function Shell(
   const forwardTarget = createMemo(() => target("forward"));
   const [dialog, setDialog] = createSignal("");
   const now = sidebarTime(30_000);
+  const [modalLayer, setModalLayer] = createSignal<HTMLDialogElement>();
   const [root, setRoot] = createSignal<HTMLDivElement>();
   const [leftRail, setLeftRail] = createSignal<HTMLElement>();
   const layout = () => toggles.state.prefs.shellLayout;
@@ -253,6 +254,7 @@ export default function Shell(
         row.key
       ),
     confirmCommand,
+    (report) => notifications.report(report),
   );
   const keyboard = createKeyboard(commands, fail, isMacKeyboard());
   const leaveSheet = async () => {
@@ -1339,9 +1341,9 @@ export default function Shell(
               />
             </div>
             <Show when={root()}>
-              <Portal mount={transcriptLayer() ?? root()}>
+              <Portal mount={modalLayer() ?? transcriptLayer() ?? root()}>
                 <Toasts
-                  layout={transcriptLayer() ? "layer" : undefined}
+                  layout={!modalLayer() && transcriptLayer() ? "layer" : undefined}
                   model={notifications.toast}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
@@ -1353,7 +1355,7 @@ export default function Shell(
                 />
               </Portal>
             </Show>
-            <DialogHost onChange={setDialog} />
+            <DialogHost onChange={setDialog} onModal={setModalLayer} />
             <ContextMenu
               root={root()!}
               control={(openFor) => openFileMenu = openFor}

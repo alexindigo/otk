@@ -3,13 +3,11 @@ import { createSignal, onCleanup, onSettled } from "solid-js";
 import {
   createProjectEditor,
   type DirectoryCatalogLease,
-  type FailureValue,
-  failureValue,
   folderName,
 } from "@otk/client";
 import ProjectChip from "../components/ProjectChip.tsx";
 import { useShellPorts } from "../shell/context.tsx";
-import { useCommandPorts } from "../keyboard/context.tsx";
+import { useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
 import { solidState } from "../state/binding.ts";
 
 /** A thin binding over the existing per-directory catalog owner. */
@@ -19,12 +17,13 @@ export default function ProjectLocation(props: {
   catalog?: DirectoryCatalogLease;
 }) {
   const lease = props.catalog;
-  const shell = useShellPorts(), { commands } = useCommandPorts();
+  const shell = useShellPorts(), { commands, reportOperation } = useCommandPorts();
+  const report = useOperationReporter();
   const name = () =>
     props.sidecarId && shell
       ? shell.projectLabel(props.sidecarId, props.directory)
       : folderName(props.directory);
-  const [error, setError] = createSignal<FailureValue>("");
+  const [loading, setLoading] = createSignal(false);
   const controller = new AbortController();
   const connection = () =>
     props.sidecarId ? shell?.connection(props.sidecarId) : undefined;
@@ -45,18 +44,21 @@ export default function ProjectLocation(props: {
       name={name()}
       project={project?.state.value?.[0]}
       repository={repository?.state.value?.[0]}
-      feedback={error() || project?.state.error || repository?.state.error}
+      feedback={loading() ? { kind: "pending", text: "Loading project settings..." } : undefined}
       onEdit={shell?.servers().find((server) => server.id === props.sidecarId)
           ?.capabilities.includes("projectEdit")
         ? (ready) => {
           const rpc = connection()!.rpc, directory = props.directory;
-          setError({ kind: "pending", text: "Loading project settings..." });
+          const target = { sidecarId: props.sidecarId, directory, label: name() };
+          setLoading(true);
           void rpc.call("project.settings", { directory }, controller.signal)
             .then((snapshot) => {
               controller.signal.throwIfAborted();
-              setError("");
+              setLoading(false);
               const editor = createProjectEditor({
                 snapshot,
+                sidecarId: target.sidecarId,
+                reportOperation,
                 factory: solidState,
                 update: async (target, patch) => {
                   await rpc.call("project.update", { ...target, patch });
@@ -84,13 +86,12 @@ export default function ProjectLocation(props: {
               });
             }).catch((cause) => {
               if (controller.signal.aborted) return;
-              setError(
-                failureValue(cause, {
+              setLoading(false);
+              report(cause, {
                   actionLabel: "Opening project settings",
-                  target: { directory, label: name() },
+                  target,
                   recovery: "Reopen the project menu and try again.",
-                }),
-              );
+              });
             });
         }
         : undefined}

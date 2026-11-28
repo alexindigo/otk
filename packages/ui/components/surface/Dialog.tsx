@@ -18,6 +18,7 @@ export default function Dialog(props: {
   origin?: HTMLElement;
   onClose(): void;
   onClosed?(): void;
+  onModal?(element?: HTMLDialogElement): void;
   actions?: Element;
   children: Element;
 }): Element {
@@ -37,9 +38,11 @@ export default function Dialog(props: {
     const prior = props.origin ?? document.activeElement as HTMLElement | null;
     const originID = prior?.id;
     dialog.showModal();
+    props.onModal?.(dialog);
     const release = ports.keyboard?.layer(`${props.id}.close`, () => true, 30);
     return () => {
       release?.();
+      props.onModal?.();
       dialog.close();
       // Content publication can replace the opening control during the modal.
       const origin = originID

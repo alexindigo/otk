@@ -5,7 +5,13 @@ import {
   type Part,
   sourceEntries,
 } from "@otk/protocol";
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import {
+  type FailureValue,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
+import type { FailureTarget } from "@otk/protocol";
 import { createState } from "./state.ts";
 
 export type NativeSourceState =
@@ -33,6 +39,8 @@ export function createNativeSources(options: {
   messages(): Record<string, Message>;
   load(ref: string, signal: AbortSignal): Promise<NativeSourceView>;
   limit: number;
+  target?: FailureTarget;
+  reportOperation?: OperationReportPort;
 }): NativeSources {
   type Entry = {
     owner: NativeSourceOwner;
@@ -94,6 +102,10 @@ export function createNativeSources(options: {
         }
       }, (error) => {
         if (active && generation === read.generation) {
+          options.reportOperation?.(operationFailure(error, {
+            facts: { actionLabel: "Load source", target: options.target },
+            severity: "quiet",
+          }));
           publish({
             state: "failed",
             failure: failureValue(error, { actionLabel: "Load source" }),

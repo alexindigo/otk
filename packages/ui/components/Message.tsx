@@ -4,7 +4,6 @@ import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
 import {
-  errorFeedback,
   failedSendPresentation,
   messageOutcomeAt,
   messageTimeValue,
@@ -376,10 +375,8 @@ export default function Message(
           <FeedbackStatus
             feedback={props.recovery === "unavailable"
               ? {
-                ...errorFeedback("Response refresh unavailable.", {
-                  actionLabel: "Refreshing response",
-                  target: identity(),
-                })!,
+                kind: "info",
+                text: "Response unavailable",
                 action: props.onRetryRecovery
                   ? { label: "Retry response", run: props.onRetryRecovery }
                   : undefined,

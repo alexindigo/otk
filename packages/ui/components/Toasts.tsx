@@ -28,6 +28,7 @@ import Clock from "./Clock.tsx";
 import Disclosure from "./Disclosure.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
+import { focusControl } from "../keyboard/focus.ts";
 import ActionButton from "./ActionButton.tsx";
 import { sessionTargetOpenControl } from "./session-open.ts";
 import StatusLight from "./StatusLight.tsx";
@@ -132,8 +133,11 @@ export default function Toasts(
             );
           const detail = createMemo(() => props.detail?.(note()));
           const location = () => note().location;
-          const heading = () => failure()?.heading ?? note().title;
-          const body = () => failure()?.reason ?? (!sessionOpen() ? note().body : undefined);
+          const heading = () => note().kind === "info" ? note().title : failure()?.heading ?? note().title;
+          const body = () => {
+            const text = failure()?.reason ?? (!sessionOpen() ? note().body : undefined);
+            return text !== heading() ? text : undefined;
+          };
           const name = () => failure()?.target.label ?? note().body;
           const strong = () => (
             <strong class="otk-toast-title otk-control-label" title={heading()}>
@@ -202,7 +206,6 @@ export default function Toasts(
           const urgent = () => note().kind === "server" ||
             note().lifetime === "sticky" && !!note().operation ||
             note().kind === "error" && !note().operation;
-          const focusHome = () => (more?.isConnected ? more : stack)?.focus({ preventScroll: true });
           return (
             <Toast
               id={note().id}
@@ -245,8 +248,11 @@ export default function Toasts(
                   aria-label="Dismiss notification"
                   onClick={(event) => {
                     const keyboard = event.detail === 0;
+                    const buttons = [...(stack?.querySelectorAll<HTMLButtonElement>(".otk-toast-close") ?? [])];
+                    const index = buttons.indexOf(event.currentTarget);
+                    const next = buttons[index + 1] ?? buttons[index - 1];
                     item().delivery.dismiss();
-                    if (keyboard) focusHome();
+                    if (keyboard) focusControl(next?.isConnected ? next : more?.isConnected ? more : stack);
                   }}
                 >
                   <CloseIcon />
@@ -263,7 +269,7 @@ export default function Toasts(
                   >
                     {() => (
                       <ScrollRegion axis="y" class="otk-toast-details">
-                        <Show when={location()}>{() => <p>{notificationBody(note())}</p>}</Show>
+                        <Show when={location()}><p>{notificationBody(note())}</p></Show>
                         <Show when={failure()}>
                           {(value) => (
                             <>

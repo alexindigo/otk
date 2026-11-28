@@ -12,10 +12,8 @@ export default function DraftRecoveryNotice(
     <OperationFeedback
       feedback={{
         kind: "info",
-        text: recovery().cause === "stop-unconfirmed"
-          ? "Couldn't confirm the stop; your message is kept."
-          : recovery().kind === "uncertain"
-          ? "Send not confirmed. The submitted draft is kept separately."
+        text: recovery().kind === "uncertain" || recovery().cause === "stop-unconfirmed"
+          ? "Submitted draft kept separately."
           : `${
             recovery().cause === "withdrawn"
               ? "Stopped before it started. "

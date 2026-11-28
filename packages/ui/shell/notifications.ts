@@ -112,15 +112,35 @@ export function applicationNotifications(input: {
       actions: [],
     });
   const receiptsByOccurrence = new Map<string, Note>();
+  const localReceipts = new WeakSet<object>();
   const report: OperationReportPort = (value) => {
+    const { cause } = value;
+    const object = cause !== null && typeof cause === "object" ? cause : undefined;
+    if (object && localReceipts.has(object)) return;
     const note = operationFailureNote(value);
     if (!note || receiptsByOccurrence.has(note.id)) return;
+    if (object) localReceipts.add(object);
     const target = note.operation;
     const location = target && input.locate?.({
       sidecar: target.sidecarId ?? LOCAL_SIDECAR,
       session: target.sessionID ?? "",
     }, target);
     receiptsByOccurrence.set(note.id, hub.publish({ ...note, location }));
+  };
+  const enrich = (sidecar: string) => {
+    for (const [key, previous] of receiptsByOccurrence) {
+      const target = previous.operation;
+      if (!target || target.sidecarId !== sidecar || !hub.current(previous)) continue;
+      const location = input.locate?.({ sidecar, session: target.sessionID ?? "" }, target);
+      if (!location || previous.location?.task && previous.location.session ||
+          JSON.stringify(location) === JSON.stringify(previous.location)) continue;
+      const next = hub.replace(previous, { ...previous, location: {
+        project: previous.location?.project ?? location.project,
+        task: previous.location?.task ?? location.task,
+        session: previous.location?.session ?? location.session,
+      } });
+      if (next) receiptsByOccurrence.set(key, next);
+    }
   };
   const fail = (error: unknown, facts?: FailureFacts) =>
     report(operationFailure(error, { facts }));
@@ -147,7 +167,7 @@ export function applicationNotifications(input: {
     input.locate,
   );
   const toast = registerToastChannel(hub, input.disclosures),
-    os = registerOsChannel(hub),
+    os = registerOsChannel(hub, report),
     sound = registerSoundChannel(hub),
     badge = attentionBadge();
   const candidates = new Map<string, Note>();
@@ -330,7 +350,7 @@ export function applicationNotifications(input: {
       if (!observed.has(sidecar)) {
         const offEntries = input.observeEntries(
           sidecar,
-          (changes) => triggers.entriesChanged(sidecar, changes),
+          (changes) => { triggers.entriesChanged(sidecar, changes); enrich(sidecar); },
         );
         const offRequests = input.connection(sidecar).requests.observeOperations((state) => {
           if (state.phase === "failed" && state.error) {
@@ -341,7 +361,7 @@ export function applicationNotifications(input: {
       }
       if (frame.t === "welcome") {
         triggers.reset(sidecar);
-        hub.removeSidecar(sidecar, (note) => !!note.operation || !!notificationFailure(note));
+        hub.removeSidecar(sidecar, (note) => !!note.operation);
       }
       if (frame.t === "error") {
         fail(frame, {

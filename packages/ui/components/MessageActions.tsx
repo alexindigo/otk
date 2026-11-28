@@ -7,21 +7,12 @@ import {
   Match,
   onCleanup,
   onSettled,
-  Show,
   Switch,
 } from "solid-js";
-import {
-  commandFailureFacts,
-  type ContextAction,
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-} from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import type { ContextAction } from "@otk/client";
 import type { ContentTarget } from "../features/transcript-context.tsx";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import {
-  AlertIcon,
   CheckIcon,
   CopyIcon,
   ForkIcon,
@@ -45,7 +36,6 @@ export default function MessageActions(props: {
   const ports = useCommandPorts(), hints = commandHints(ports);
   const [revision, setRevision] = createSignal(0);
   const [pending, setPending] = createSignal("");
-  const [error, setError] = createSignal<{ id: string; value: FailureValue }>();
   const [copied, setCopied] = createSignal("");
   let stopConfirmation: (() => void) | undefined;
   let active = true;
@@ -73,9 +63,7 @@ export default function MessageActions(props: {
   const run = async (action: ContextAction) => {
     if (pending() || action.unavailable) return;
     const { id } = action;
-    const facts = commandFailureFacts(action);
     setPending(id);
-    setError(undefined);
     try {
       await ports.commands.run(id, props.target);
       if (active && id.endsWith(".copy")) {
@@ -83,26 +71,12 @@ export default function MessageActions(props: {
         setCopied(id);
         stopConfirmation = clearCopied(() => setCopied(""));
       }
-    } catch (error) {
-      if (ports.failureOwned?.(error)) return;
-      if (active) {
-        setError({
-          id,
-          value: failureValue(error, {
-            ...facts,
-            target: props.target,
-          }),
-        });
-      }
+    } catch {
+      // The command owner delivers failure independently of this row.
     } finally {
       if (active) setPending("");
     }
   };
-  const feedback = () => errorFeedback(error()?.value ?? "");
-  const marker = (id: string) =>
-    props.failure === "marker" && error()?.id === id && error()?.value
-      ? feedback()?.text
-      : undefined;
   return (
     <span
       class={["otk-message-action-group", props.class]}
@@ -110,31 +84,25 @@ export default function MessageActions(props: {
       <span class="otk-message-actions">
         <For each={available()} keyed={(action) => action.id}>
           {(action) => {
-            const shown = () => marker(action().id);
             return (
               <button
                 type="button"
                 class={["otk-icon-button", {
                   "otk-copy-message": action().id === "reply.copy",
-                  "is-done": copied() === action().id && !shown(),
+                  "is-done": copied() === action().id,
                 }]}
                 data-message-command={action().id}
-                aria-label={shown()
-                  ? `${action().title} failed`
-                  : action().title}
+                aria-label={action().title}
                 disabled={action().unavailable !== undefined}
                 aria-disabled={action().unavailable ? "true" : undefined}
                 {...tooltip(
-                  [hints.tooltip(action().id), action().unavailable ?? shown()]
+                  [hints.tooltip(action().id), action().unavailable]
                     .filter(Boolean).join(" "),
                 )}
                 aria-busy={pending() === action().id ? "true" : undefined}
                 onClick={() => void run(action())}
               >
                 <Switch fallback={<CopyIcon />}>
-                  <Match when={shown()}>
-                    <AlertIcon />
-                  </Match>
                   <Match when={copied() === action().id}>
                     <CheckIcon />
                   </Match>
@@ -156,9 +124,6 @@ export default function MessageActions(props: {
       <span class="otk-copy-confirmation" role="status">
         {copied() ? "Copied" : ""}
       </span>
-      <Show when={props.failure !== "marker" && error()?.value}>
-        <FeedbackStatus feedback={feedback()} />
-      </Show>
     </span>
   );
 }
