@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { recordToggle } from "../../pages/transcript.ts";
@@ -60,8 +61,15 @@ test(
       exact: true,
     });
     await missingToggle.click();
-    await expect(missingSource).toContainText("This view has no source reader");
-    await expect(missingSource).not.toContainText("identical failures");
+    const { card } = await expectOtkNotice(page, {
+      title: "Reading source failed",
+      reason: "This view has no source reader.",
+      recovery: "Open the conversation in its own view.",
+      kind: "error",
+      lifetime: "timed",
+    });
+    await expect(card).not.toContainText("identical failures");
+    await expect(missingSource.getByRole("alert")).toHaveCount(0);
     await missingToggle.click();
     await missingToggle.click();
     await expect(

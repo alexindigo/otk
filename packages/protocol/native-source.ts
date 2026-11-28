@@ -10,7 +10,11 @@ import type { RequestMetadata } from "./request-metadata.ts";
 
 export const sourceRequestMetadata: Readonly<Record<string, RequestMetadata>> =
   {
-    "source.get": { kind: "read", pending: "Loading source" },
+    "source.get": {
+      kind: "read",
+      pending: "Loading source",
+      presentation: "feature-owned",
+    },
   };
 export interface SourceRpcMethods {
   "source.get": {
