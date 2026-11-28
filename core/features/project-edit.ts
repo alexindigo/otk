@@ -112,15 +112,30 @@ export function registerProjectEdit(rpc: RpcRegistry, harness: Harness): void {
           fields.includes(key as ProjectEditField) && typeof value === "string"
         )
       ) throw new HarnessError("params", "Expected writable project fields");
-      return { ...target(p), patch: patch as ProjectPatch };
+      const expected = p.expected === undefined
+        ? undefined
+        : object(p.expected);
+      if (
+        expected && (
+          Object.keys(expected).length !== Object.keys(patch).length ||
+          !Object.keys(patch).every((field) =>
+            Object.hasOwn(expected, field) &&
+            typeof expected[field] === "string"
+          )
+        )
+      ) {
+        throw new HarnessError(
+          "params",
+          "Expected base values for each written project field",
+        );
+      }
+      return {
+        ...target(p),
+        patch: patch as ProjectPatch,
+        expected: expected as ProjectPatch | undefined,
+      };
     },
     async handler(ctx, p) {
-      const ready = capability.prepare(
-        p,
-        p.patch,
-        ctx.execution?.signal,
-      );
-      const update = await (ctx.execution?.wait?.(ready) ?? ready);
       await ctx.execution?.checkpoint(
         intent.kind,
         intent.encode({
@@ -134,6 +149,13 @@ export function registerProjectEdit(rpc: RpcRegistry, harness: Harness): void {
           ),
         }),
       );
+      const ready = capability.prepare(
+        p,
+        p.patch,
+        ctx.execution?.signal,
+        p.expected,
+      );
+      const update = await (ctx.execution?.wait?.(ready) ?? ready);
       await nativeEffect(ctx, async (operation) => {
         const result = await update(operation);
         if (

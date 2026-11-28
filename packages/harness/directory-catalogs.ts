@@ -503,6 +503,24 @@ export class DirectoryCatalogs {
       this.invalidate(directory, kinds);
     }
   }
+  /** A checkout-tagged event can change the same project in sibling checkouts. */
+  invalidateProject(projectID?: string, directory?: string): void {
+    if (!projectID) {
+      this.invalidateAll(["project"]);
+      return;
+    }
+    for (const resource of this.#resources.values()) {
+      const current = resource.kinds.get("project")?.state.value as
+        | DirectoryCatalogKinds["project"]
+        | undefined;
+      if (
+        !current?.length || current.some((row) => row.id === projectID) ||
+        resource.directory === directory
+      ) {
+        this.invalidate(resource.directory, ["project"]);
+      }
+    }
+  }
   update<K extends keyof DirectoryCatalogKinds>(
     directory: string,
     kind: K,

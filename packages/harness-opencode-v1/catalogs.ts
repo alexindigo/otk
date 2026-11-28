@@ -73,7 +73,13 @@ export class DirectoryCatalogs extends Catalogs {
   event(event: Envelope): readonly (keyof DirectoryCatalogKinds)[] | undefined {
     const kinds = nativeCatalogEvents[event.payload.type];
     if (!kinds) return;
-    if (event.directory === undefined) this.invalidateAll(kinds);
+    if (event.payload.type === "project.updated") {
+      const id = event.payload.properties?.id;
+      this.invalidateProject(
+        typeof id === "string" ? id : undefined,
+        event.directory,
+      );
+    } else if (event.directory === undefined) this.invalidateAll(kinds);
     else this.invalidate(event.directory, kinds);
     return kinds;
   }
