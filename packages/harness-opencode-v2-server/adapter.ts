@@ -1585,10 +1585,33 @@ export class OpencodeV2ServerAdapter implements Harness {
     }
     if (changedID && generation === this.#generation) {
       if (
-        /^session\.(tool\.(success|failed)|inbox\.delivered|revert\.)/.test(
-          event.type,
-        )
-      ) this.#deliveries?.request(changedID, true);
+        event.type === "session.inbox.delivered" &&
+        typeof event.data.inboxID === "string"
+      ) {
+        this.#deliveries?.record(changedID, { id: event.data.inboxID });
+      }
+      if (
+        event.type === "session.tool.success" &&
+        typeof event.data.assistantMessageID === "string" &&
+        typeof event.data.id === "string"
+      ) {
+        const result = event.data.metadata as
+          | Record<string, unknown>
+          | undefined;
+        if (
+          result?.status === "completed" &&
+          (typeof result.sessionID === "string" ||
+            typeof result.sessionId === "string")
+        ) {
+          this.#deliveries?.record(changedID, {
+            id: event.data.assistantMessageID,
+            call: event.data.id,
+          });
+        }
+      }
+      if (event.type.startsWith("session.revert.")) {
+        this.#deliveries?.request(changedID, true);
+      }
       if (
         /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
       ) {

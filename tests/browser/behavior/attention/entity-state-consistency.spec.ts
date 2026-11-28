@@ -273,6 +273,17 @@ test.describe("independent helper wake", () => {
       state,
       "Keep the first receipt on the first execution",
     );
+    const task = await state.product("tasks.create", {
+      directory: state.directory,
+      name: "Helper delivery consistency",
+      sessions: [parent.id],
+    });
+    const taskLamp = page.locator(`[data-tab="${task.id}"] .otk-status-light`);
+    const projectLamp = page.locator(
+      `.otk-project-row[data-project=${
+        JSON.stringify(state.directory)
+      }] .otk-status-light`,
+    );
     const v2 = parent.id.startsWith("opcv2-");
     const release = `${state.directory}/release-helper-shell`;
     const stream = await wire(page);
@@ -315,6 +326,14 @@ test.describe("independent helper wake", () => {
         "Subagents: 1 running",
       );
     } else await expect(subagents(page)).toHaveCount(0);
+    await expect(taskLamp).toHaveAttribute(
+      "data-state",
+      v2 ? "working" : "none",
+    );
+    await expect(projectLamp).toHaveAttribute(
+      "data-state",
+      v2 ? "working" : "none",
+    );
 
     const sibling = await seed(
       state,
@@ -380,12 +399,22 @@ test.describe("independent helper wake", () => {
       });
       await expect(page.getByRole("group", { name: "Finished 1" }))
         .toBeVisible();
+      await expect(subagents(page)).toHaveAccessibleName(
+        "Subagents: 1 finished, 1 running",
+      );
+      await expect(taskLamp).toHaveAttribute("data-state", "finished");
+      await expect(projectLamp).toHaveAttribute("data-state", "finished");
       stream.hold((frame, request) =>
         frame.t === "request.result" &&
         request?.method === "sessions.acknowledge"
       );
       await page.getByRole("button", { name: "Clear finished" }).click();
       await expect(subagentLamp(page, childID)).toHaveCount(0);
+      await expect(subagents(page)).toHaveAccessibleName(
+        "Subagents: 1 running",
+      );
+      await expect(taskLamp).toHaveAttribute("data-state", "working");
+      await expect(projectLamp).toHaveAttribute("data-state", "working");
       await expect.poll(() => stream.held.length).toBe(1);
       const third = await state.queue(["Third helper report"], "held");
       try {
