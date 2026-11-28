@@ -1056,6 +1056,9 @@ export default function SessionView(props: {
                                                       key,
                                                       run,
                                                     ),
+                                                    () =>
+                                                      following
+                                                        ?.readRevealedWork(),
                                                   ),
                                                 onFeedback: (
                                                   outcome: {

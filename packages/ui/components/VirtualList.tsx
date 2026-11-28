@@ -260,11 +260,12 @@ export default function VirtualList(props: {
     return offset === undefined ? undefined : origin() + offset;
   };
   const anchorable = (key: string) => props.anchorable?.(key) !== false;
-  const logicalAnchor = (eligible = anchorable) => {
+  const logicalAnchor = (eligible = anchorable, settling = false) => {
     const root = viewport(), bounds = windowGeometry.bounds(root);
     const candidates = [...elements].flatMap(([key, element]) => {
       if (
-        !eligible(key) || !element.isConnected || measuring.has(key) ||
+        !eligible(key) || !element.isConnected ||
+        (!settling && measuring.has(key)) ||
         !model.measured(key)
       ) {
         return [];
@@ -461,7 +462,9 @@ export default function VirtualList(props: {
   };
   const sync = () => {
     if (disposed || !container) return;
-    const witness = logicalAnchor();
+    // Connected rows whose bounds still match this window's measurements are
+    // valid range witnesses while unrelated descendants hold geometry leases.
+    const witness = logicalAnchor(anchorable, true);
     const local = witness
       ? model.offset(witness.key)! + witness.offset
       : position();
@@ -532,23 +535,27 @@ export default function VirtualList(props: {
         // Translate the last materialized window in the new key order before
         // Solid can mount from a stale numeric top. This is not new demand.
         const frontier = initialized ? model.anchor(top()) : undefined;
-        positionOwner?.remap(path, (anchor) => {
-          if (included.has(anchor.key) && anchorable(anchor.key)) return anchor;
-          const at = previous?.indexOf(anchor.key) ?? -1;
-          const measuredNeighbor = (key: string) =>
-            included.has(key) && anchorable(key) &&
-            elements.get(key)?.isConnected && model.measured(key) &&
-            !measuring.has(key);
-          const neighbor = previous?.slice(at + 1).find((key) =>
-            measuredNeighbor(key)
-          ) ?? [...previous?.slice(0, at) ?? []].reverse().find((key) =>
-            measuredNeighbor(key)
-          );
-          const base = neighbor ? rowStart(neighbor) : undefined;
-          return neighbor && base !== undefined
-            ? { key: neighbor, offset: viewport().scrollTop - base }
-            : undefined;
-        });
+        if (initialized) {
+          positionOwner?.remap(path, (anchor) => {
+            if (
+              included.has(anchor.key) && anchorable(anchor.key)
+            ) return anchor;
+            const at = previous?.indexOf(anchor.key) ?? -1;
+            const measuredNeighbor = (key: string) =>
+              included.has(key) && anchorable(key) &&
+              elements.get(key)?.isConnected && model.measured(key) &&
+              !measuring.has(key);
+            const neighbor = previous?.slice(at + 1).find((key) =>
+              measuredNeighbor(key)
+            ) ?? [...previous?.slice(0, at) ?? []].reverse().find((key) =>
+              measuredNeighbor(key)
+            );
+            const base = neighbor ? rowStart(neighbor) : undefined;
+            return neighbor && base !== undefined
+              ? { key: neighbor, offset: viewport().scrollTop - base }
+              : undefined;
+          });
+        }
         changing();
         if (intrinsic() && !initialized) {
           // Establish complete-content intrinsic geometry once, before retiring

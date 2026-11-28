@@ -152,6 +152,7 @@ export interface ViewportNavigation {
 }
 export interface ViewportPosition {
   following(): boolean;
+  acceptsVerticalInput(): boolean;
   input(top: number | { delta: number }): void;
   snapshot(): ViewportSnapshot;
   subscribeSnapshot(change: (snapshot: ViewportSnapshot) => void): () => void;
@@ -349,7 +350,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const resolve = (source?: Attachment) =>
     source && geometries.get(source.id)?.resolve(source.anchor);
   const retain = (source = anchored()) => {
-    if (retained?.id === source?.id && retained?.key === source?.anchor.key) {
+    if (
+      retained?.id === source?.id && retained?.key === source?.anchor.key &&
+      (retained?.release || !source || !geometries.has(source.id))
+    ) {
       return;
     }
     const previous = retained;
@@ -519,7 +523,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
           command?.kind === "reveal" ? command.align : undefined,
         )
         : attached ??
-          (follow
+          // Unlike an attached row, the natural tail is not a position
+          // witness while a descendant's measured extent is provisional.
+          (follow && !leases
             ? facts.maximum
             : state.kind === "Read"
             ? state.top
@@ -627,8 +633,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const scoped = (event: Event) => {
     if (event.defaultPrevented) return false;
     for (const element of event.composedPath()) {
-      if (element === viewport) return true;
-      if (positions.has(element as HTMLElement)) return false;
+      if (element === viewport) return owner.acceptsVerticalInput();
+      if (positions.get(element as HTMLElement)?.owner.acceptsVerticalInput()) {
+        return false;
+      }
     }
     return false;
   };
@@ -747,6 +755,8 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   viewport.addEventListener("touchcancel", touchEnd);
 
   const owner: ViewportPosition = {
+    acceptsVerticalInput: () =>
+      tail || geometries.size > 0 || capture().maximum > 0,
     following: () =>
       intent.kind === "Follow" ||
       intent.kind === "Navigate" && intent.command.kind === "latest" &&
@@ -1032,6 +1042,7 @@ export function followViewport(
     history: owner.history,
     latest: owner.latest,
     restore: owner.restore,
+    readRevealedWork: owner.keepAnchor,
     acceptedSend: owner.follow,
     dispose() {
       releaseEnd?.();

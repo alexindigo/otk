@@ -534,6 +534,60 @@ Deno.test("settled geometry does not repeatedly assign an already-applied positi
   });
 });
 
+Deno.test("reader intent: an unbound source reacquires its pin when its window returns", () => {
+  viewportFixture(({ pane, flush }) => {
+    const lease = acquireViewport(pane), { owner } = lease;
+    const register = () =>
+      owner.register({
+        id: "rows",
+        depth: 1,
+        anchor: () => ({ key: "source", offset: -20 }),
+        resolve: (anchor) => 420 + anchor.offset,
+        retain: ({ key }) => {
+          retained.add(key);
+          return () => retained.delete(key);
+        },
+      });
+    const retained = new Set<string>();
+    let release = register();
+    try {
+      owner.keepAnchor();
+      flush();
+      assertEquals([...retained], ["source"]);
+      release();
+      flush();
+      assertEquals([...retained], []);
+      release = register();
+      assertEquals([...retained], ["source"]);
+      flush();
+      assertEquals(pane.scrollTop, 400);
+    } finally {
+      release();
+      lease.release();
+    }
+  });
+});
+
+Deno.test("reader intent: Follow does not publish a provisional tail as position", () => {
+  viewportFixture(({ pane, height, flush }) => {
+    const lease = acquireViewport(pane), { owner } = lease;
+    try {
+      flush();
+      assertEquals(pane.scrollTop, 900);
+      const measured = owner.hold();
+      owner.transaction(() => height(1200));
+      assertEquals(pane.scrollTop, 900);
+      height(1100);
+      measured();
+      flush();
+      assertEquals(pane.scrollTop, 1000);
+      assertEquals(owner.following(), true);
+    } finally {
+      lease.release();
+    }
+  });
+});
+
 Deno.test("scrollend without a new input or layout does not undo an observed reader position", () => {
   viewportFixture(({ pane, height, resize, flush }) => {
     pane.scrollTop = 892;
