@@ -177,8 +177,10 @@ test("menus.captured-session-task-and-project-effects", {
   expect(await menuLabels(page)).toEqual([
     "Move up",
     "Move down",
+    "Move to program...",
     "Mark inactive",
     "Add project",
+    "New program",
     "Collapse projects",
   ]);
   await pick(page, "Mark inactive");
@@ -189,8 +191,10 @@ test("menus.captured-session-task-and-project-effects", {
   expect(await menuLabels(page)).toEqual([
     "Move up",
     "Move down",
+    "Move to program...",
     "Mark active",
     "Add project",
+    "New program",
     "Hide inactive projects",
     "Collapse projects",
   ]);
