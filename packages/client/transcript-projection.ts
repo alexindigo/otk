@@ -51,6 +51,15 @@ export interface TranscriptProjectionState {
   queuedIDs: Set<string>;
   records: RecordProjection;
 }
+
+export type TranscriptInsertion =
+  | { kind: "older-page"; revision: number; rows: readonly string[] }
+  | {
+    kind: "live-commit";
+    revision: number;
+    prompt: string;
+    rows: readonly string[];
+  };
 export const replyKey = (message: Message): string =>
   (message.role === "assistant" ||
       message.role === "context" && message.replyTo !== undefined)
@@ -174,6 +183,11 @@ function insert(
 export interface TranscriptProjection {
   pendingSends(): readonly PendingSend[];
   readonly state: TranscriptProjectionState;
+  /** Complete insertion provenance against this projection's previous order. */
+  insertion(
+    kind: TranscriptInsertion["kind"],
+    messages: readonly string[],
+  ): (revision: number) => TranscriptInsertion | undefined;
   send(value: PendingSend): void;
   /** Retire a local entry refused before native dispatch; committed source wins. */
   cancelSend(messageID: string, withdrawn?: boolean): void;
@@ -828,6 +842,53 @@ export function createTranscriptProjection(): TranscriptProjection {
       localParts.add(id);
       put(value.message);
       queues();
+    },
+    insertion(
+      kind: TranscriptInsertion["kind"],
+      messages: readonly string[],
+    ): (revision: number) => TranscriptInsertion | undefined {
+      const fresh = messages.filter((id) => !read(id));
+      if (!fresh.length) return () => undefined;
+      const before = state.records;
+      const promptID = kind === "live-commit"
+        ? state.messageIDs.findLast((id) => isRealPrompt(read(id)))
+        : undefined;
+      const prompt = promptID && locations.get(promptID)?.key;
+      return (revision) => {
+        const after = state.records;
+        if (after === before) return;
+        const order = new Map(after.keys.map((key, i) => [key, i]));
+        const seen = new Set(before.keys);
+        const sources = new Set(fresh);
+        const rows = [
+          ...new Set(fresh.flatMap((id) => {
+            const reply = locations.get(id)?.key;
+            const row = reply && (after.owners[reply] ?? reply);
+            if (!row || seen.has(row) || !order.has(row)) return [];
+            // A regrouped row containing an old body is not an insertion.
+            const members = after.groups[row]?.members ?? [row];
+            if (
+              !members.every((key) =>
+                state.repliesByID[key]?.messageIDs.every((id) =>
+                  sources.has(id)
+                )
+              )
+            ) return [];
+            return [row];
+          })),
+        ];
+        if (kind === "older-page") {
+          if (rows.length) return { kind, revision, rows };
+          return;
+        }
+        if (!prompt || !promptID || locations.get(promptID)?.key !== prompt) {
+          return;
+        }
+        const at = order.get(prompt);
+        if (at === undefined || !seen.has(prompt)) return;
+        const prefix = rows.filter((row) => order.get(row)! < at);
+        if (prefix.length) return { kind, revision, prompt, rows: prefix };
+      };
     },
     boundary: (turnID: string) => boundaries.get(turnID),
     messages: (): Message[] => detached ??= state.messageIDs.map(read),

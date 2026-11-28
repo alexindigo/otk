@@ -136,3 +136,11 @@
 .otk-session-view:has(> [data-composer-layout="takeover"])::after {
   transition: none;
 }
+.otk-transcript-viewport[hidden] {
+  display: none;
+}
+.otk-viewport-range {
+  flex: none;
+  overflow-anchor: none;
+  pointer-events: none;
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { WindowAnchor } from "@otk/client";
+import type { TranscriptInsertion, WindowAnchor } from "@otk/client";
 import { isCancellation } from "@otk/protocol";
 
 /** Acknowledge committed UI only after the browser has had a paint opportunity. */
@@ -24,7 +24,6 @@ export function createAfterPaint() {
   };
 }
 
-/** A user-opened disclosure asks its nearest window to measure its frame. */
 export interface ViewportRevealRequest {
   align?: ViewportNavigation["align"];
   settled?: Promise<void>;
@@ -68,9 +67,10 @@ export function sourceViewport(
     const ranks = new Map(order().map((id, index) => [id, index]));
     const sources = [
       ...new Set([...visible].map((element) => ids.get(element)!)),
-    ].filter((id) => ranks.has(id)).sort((a, b) =>
-      ranks.get(a)! - ranks.get(b)!
-    );
+    ]
+      .filter((id) => ranks.has(id)).sort((a, b) =>
+        ranks.get(a)! - ranks.get(b)!
+      );
     const first = sources[0],
       last = sources.at(-1),
       key = JSON.stringify([first, last]);
@@ -119,8 +119,10 @@ export interface ViewportGeometry {
   anchorable?(key: string): boolean;
   anchor(anchorable?: (key: string) => boolean): WindowAnchor | undefined;
   resolve(anchor: WindowAnchor): number | undefined;
-  /** Retain the source and every enclosing window row until anchor transfer. */
   retain?(anchor: WindowAnchor): () => void;
+  /** Connected, actual extent, never a virtual estimate. */
+  extent?(key: string): number | undefined;
+  prompt?(): WindowAnchor | undefined;
 }
 export interface ViewportTarget {
   start: number;
@@ -146,17 +148,14 @@ export interface ViewportSnapshot {
 }
 export interface ViewportNavigation {
   align?: "center" | "nearest" | "start";
-  /** Only explicit reader actions may take and pin the viewport intent. */
   intent?: "user";
 }
 export interface ViewportPosition {
   following(): boolean;
-  /** Explicit scrollbar input shares navigation cancellation and position application. */
   input(top: number | { delta: number }): void;
   snapshot(): ViewportSnapshot;
   subscribeSnapshot(change: (snapshot: ViewportSnapshot) => void): () => void;
   history(value: ViewportHistory): void;
-  /** Acquire the authoritative live tail, then follow measured root geometry. */
   latest(ready: (signal: AbortSignal) => Promise<void>): Promise<void>;
   /** Route plain End on this scrollport to its transcript's live-tail command. */
   bindEnd(action: () => boolean): () => void;
@@ -167,12 +166,16 @@ export interface ViewportPosition {
   ): Promise<void>;
   follow(): void;
   keepAnchor(): void;
+  bindTranscript(
+    flow: HTMLElement,
+    insertion?: () => TranscriptInsertion | undefined,
+  ): () => void;
+  /** The live rows needed to measure this revision, not a history read request. */
+  insertionKeys(id: string): readonly string[];
   layout(): void;
-  /** One revision includes prefix changes, DOM materialization and compensation. */
+  reconcileAfterDOM(): void;
   transaction(change: () => void): void;
-  /** Commit sibling window measurements together before publishing position. */
   measure(change: () => void): () => void;
-  /** A descendant must record its actual size before releasing this barrier. */
   hold(): () => void;
   register(geometry: ViewportGeometry): () => void;
   remap(
@@ -187,15 +190,43 @@ export interface ViewportPosition {
   observe(flow: HTMLElement): () => void;
   dispose(): void;
 }
+
+type Attachment = { id: string; anchor: WindowAnchor };
+type Read = { kind: "Read"; source?: Attachment; top?: number };
+type Follow = { kind: "Follow"; prompt?: Attachment };
+type Reading = Read | Follow;
+type Command =
+  | {
+    kind: "latest";
+    ready: boolean;
+    abort: AbortController;
+    promise: Promise<void>;
+    resolve(): void;
+    reject(error: unknown): void;
+  }
+  | { kind: "restore"; abort: AbortController }
+  | {
+    kind: "reveal";
+    target(): ViewportTarget | undefined;
+    align: NonNullable<ViewportNavigation["align"]>;
+    explicit: boolean;
+    resolve(): void;
+    reject(error: unknown): void;
+  };
+type ReaderIntent = Reading | {
+  kind: "Navigate";
+  command: Command;
+  origin: Reading;
+};
+type Bridge = { source: Attachment; credit: number };
+
 const positions = new WeakMap<
   HTMLElement,
   { owner: ViewportPosition; users: number }
 >();
 
-/** Every borrower of a root acquires this same authority; models never scroll. */
-export function acquireViewport(
-  viewport: HTMLElement,
-): { owner: ViewportPosition; release(): void } {
+/** Borrowers of a root share its one position writer and its intent lifetime. */
+export function acquireViewport(viewport: HTMLElement) {
   let entry = positions.get(viewport);
   if (!entry) {
     entry = { owner: createViewportPosition(viewport), users: 0 };
@@ -217,423 +248,406 @@ export function acquireViewport(
   };
 }
 
-/** Sole owner of both scroll intent and application. Geometry is borrowed from
- * createWindow-backed windows; capture/resolve never duplicates prefix math. */
+/** Render the geometry owner's trailing extent as a single normal-flow child. */
+function createRangeTrack(viewport: HTMLElement) {
+  let element: HTMLElement | undefined;
+  return {
+    get present() {
+      return element !== undefined;
+    },
+    fit(size: number) {
+      if (!size) {
+        element?.remove();
+        element = undefined;
+        return;
+      }
+      if (!element) {
+        element = document.createElement("div");
+        element.className = "otk-viewport-range";
+        element.setAttribute("aria-hidden", "true");
+        viewport.append(element);
+      }
+      const block = `${size}px`;
+      if (element.style.blockSize !== block) element.style.blockSize = block;
+    },
+  };
+}
+
 function createViewportPosition(viewport: HTMLElement): ViewportPosition {
-  const geometries = new Map<string, ViewportGeometry>(),
-    listeners = new Set<() => void>();
+  const geometries = new Map<string, ViewportGeometry>();
+  const listeners = new Set<() => void>();
+  const snapshotListeners = new Set<(snapshot: ViewportSnapshot) => void>();
   const flows = new Map<HTMLElement, number>();
   let measurements = new Set<() => void>();
-  let measurementFrame: number | undefined;
-  let mode: "following" | "free-scrolled" | "user-pinned" = "free-scrolled",
-    disposed = false,
-    dragging = false,
-    pressed = false;
-  let gesture: "toward" | "away" | undefined,
-    gestureMoved = false,
-    compensated = false,
-    startX = 0,
-    startY = 0;
-  let position = viewport.scrollTop,
-    frame: number | undefined,
-    revision = 0,
-    leases = 0,
-    changing = 0;
-  let applying = false;
-  let anchors: { id: string; anchor: WindowAnchor }[] = [];
-  let releaseAnchor: (() => void) | undefined;
-  let geometryPending = true;
-  let readerCapturePending = false;
+  let measurementFrame: number | undefined, frame: number | undefined;
+  let intent: ReaderIntent = { kind: "Read" };
+  let disposed = false, applying = false, pending = true, publishing = false;
+  let materializing = false;
+  let postDOM = false;
+  let changing = 0, leases = 0, revision = 0, publishedGeometry = -1;
+  let tail = false;
+  let retained: { id: string; key: string; release?: () => void } | undefined;
+  let transcript: {
+    flow: HTMLElement;
+    insertion?: () => TranscriptInsertion | undefined;
+  } | undefined;
+  let bridge: Bridge | undefined;
+  const track = createRangeTrack(viewport);
+  let consumed = 0;
+  let gesture:
+    | { id: number; x: number; y: number; active: boolean }
+    | undefined;
   let history: ViewportHistory = Object.freeze({ exhausted: false });
   let newMessages = false;
   let onEnd: (() => boolean) | undefined;
   let snapshot: ViewportSnapshot = Object.freeze({
-    newMessages: false,
     revision: 0,
+    newMessages,
+    history,
+    following: false,
     scrollTop: viewport.scrollTop,
     contentHeight: viewport.scrollHeight,
+    viewportHeight: viewport.clientHeight,
     distanceFromBottom: Math.max(
       0,
       viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop,
     ),
-    viewportHeight: viewport.clientHeight,
-    following: false,
-    history,
   });
-  let publishedGeometry = -1;
-  const snapshotListeners = new Set<(snapshot: ViewportSnapshot) => void>();
-  let latest: {
-    abort: AbortController;
-    promise: Promise<void>;
-    ready: boolean;
-    resolve(): void;
-    reject(reason: unknown): void;
-  } | undefined;
-  let navigation: {
-    target: () => ViewportTarget | undefined;
-    align: NonNullable<ViewportNavigation["align"]>;
-    intent: ViewportNavigation["intent"];
-    resolve(): void;
-    reject(error: Error): void;
-  } | undefined;
-  let restoration: AbortController | undefined;
-  const clamp = (top: number) =>
-    Math.max(
-      0,
-      Math.min(top, Math.max(0, viewport.scrollHeight - viewport.clientHeight)),
-    );
-  // Only a consumer that declares a live tail (a transcript) can be followed.
-  // A paged list's end is its oldest acquired row: reaching it is a position.
-  let tail = false;
-  const atTail = () =>
-    tail &&
-    viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 24;
-  let publishing = false;
-  // Transactions can commit many times in one task. Windows observe one
-  // position publication per microtask checkpoint, still before paint.
-  const notify = () => {
-    if (publishing) return;
-    publishing = true;
-    queueMicrotask(() => {
-      publishing = false;
-      if (disposed) return;
-      for (const change of listeners) change();
-      // Windows can materialize descendants while observing position. Publish
-      // consumer geometry only after that revision's compensation has committed.
-      if (geometryPending || changing || leases) return;
-      const distanceFromBottom = Math.max(
-        0,
-        viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop,
-      );
-      const viewportHeight = viewport.clientHeight,
-        contentHeight = viewport.scrollHeight,
-        scrollTop = viewport.scrollTop,
-        following = mode === "following";
-      if (following && distanceFromBottom <= 1) newMessages = false;
-      if (
-        publishedGeometry === revision &&
-        snapshot.distanceFromBottom === distanceFromBottom &&
-        snapshot.viewportHeight === viewportHeight &&
-        snapshot.contentHeight === contentHeight &&
-        snapshot.scrollTop === scrollTop &&
-        snapshot.following === following && snapshot.history === history &&
-        snapshot.newMessages === newMessages
-      ) return;
-      publishedGeometry = revision;
-      snapshot = Object.freeze({
-        newMessages,
-        revision: snapshot.revision + 1,
-        distanceFromBottom,
-        viewportHeight,
-        contentHeight,
-        scrollTop,
-        following,
-        history,
-      });
-      for (const change of snapshotListeners) change(snapshot);
-      // Window publication may materialize descendants and acquire leases. The
-      // command settles at this same committed consumer boundary, not before it.
-      if (
-        latest?.ready && mode === "following" && !geometryPending && !leases &&
-        publishedGeometry === revision && distanceFromBottom <= 1
-      ) {
-        const completed = latest;
-        latest = undefined;
-        completed.resolve();
-      }
-    });
+
+  const reading = () => intent.kind === "Navigate" ? intent.origin : intent;
+  const same = (a: Attachment | undefined, b: Attachment | undefined) =>
+    !!a && !!b && a.id === b.id && a.anchor.key === b.anchor.key;
+  const root = () =>
+    [...geometries.values()].find((geometry) => geometry.prompt);
+  function capture(flow?: HTMLElement) {
+    const top = viewport.scrollTop, height = viewport.clientHeight;
+    const content = viewport.scrollHeight;
+    const end = flow?.isConnected
+      ? flow.getBoundingClientRect().bottom -
+        viewport.getBoundingClientRect().top + top
+      : content;
+    return {
+      top,
+      height,
+      content,
+      end,
+      maximum: Math.max(0, content - height),
+    };
+  }
+  const insertion = () => {
+    const value = transcript?.insertion?.();
+    return value && value.revision > consumed ? value : undefined;
   };
-  const attach = (id: string, anchor: WindowAnchor) => {
-    if (anchors[0]?.id === id && anchors[0]?.anchor.key === anchor.key) {
-      anchors[0].anchor = { ...anchor };
+  const anchored = () => {
+    const state = reading();
+    return state.kind === "Read" ? state.source : bridge?.source;
+  };
+  const paintedPrompt = () => {
+    const geometry = root(), anchor = geometry?.prompt?.();
+    return geometry && anchor && { id: geometry.id, anchor };
+  };
+  const resolve = (source?: Attachment) =>
+    source && geometries.get(source.id)?.resolve(source.anchor);
+  const retain = (source = anchored()) => {
+    if (retained?.id === source?.id && retained?.key === source?.anchor.key) {
       return;
     }
-    const release = geometries.get(id)?.retain?.(anchor);
-    const previous = releaseAnchor;
-    anchors = [{ id, anchor: { ...anchor } }];
-    releaseAnchor = release;
-    previous?.();
+    const previous = retained;
+    retained = source && {
+      id: source.id,
+      key: source.anchor.key,
+      release: geometries.get(source.id)?.retain?.(source.anchor),
+    };
+    previous?.release?.();
   };
-  const anchorable = (id: string, key: string) =>
-    geometries.get(id)?.anchorable?.(key) !== false;
-  const capture = () => {
-    if (mode === "following") {
-      readerCapturePending = false;
-      anchors = [];
-      releaseAnchor?.();
-      releaseAnchor = undefined;
-      return;
-    }
-    // A disclosure press, keyboard activation, or geometry notification is not
-    // reader displacement and must not replace an explicitly revealed source.
-    if (mode === "user-pinned" || navigation) return;
-    if (leases || changing) return;
+  const captureAnchor = (): Attachment | undefined => {
     const candidates = [...geometries.values()].flatMap((geometry) => {
       const anchor = geometry.anchor(geometry.anchorable);
-      if (!anchor || !anchorable(geometry.id, anchor.key)) return [];
+      if (!anchor || geometry.anchorable?.(anchor.key) === false) return [];
       const prefix = `${geometry.id}/${encodeURIComponent(anchor.key)}/`;
-      // A container covering estimated descendant spacers is not a source.
       if ([...geometries.keys()].some((id) => id.startsWith(prefix))) return [];
       return [{ geometry, anchor }];
     }).sort((a, b) =>
       (a.geometry.distance?.() ?? 0) - (b.geometry.distance?.() ?? 0) ||
       b.geometry.depth - a.geometry.depth
     );
-    const source = candidates[0];
-    // Crossing estimated space keeps the adjacent measured attachment. Mounting
-    // a guessed predecessor can never retire the source the reader just saw.
-    if (!source) return;
-    attach(source.geometry.id, source.anchor);
-    readerCapturePending = false;
+    const first = candidates[0];
+    if (first) return { id: first.geometry.id, anchor: first.anchor };
   };
-  const setMode = (next: typeof mode) => {
-    mode = next;
-    // Every route into follow (including native movement at the tail) retires
-    // anchored source retention, even while descendant geometry is pending.
-    if (next === "following") capture();
-  };
-  const cancelNavigation = (reason = "Viewport intent superseded") => {
-    const previous = restoration;
-    restoration = undefined;
-    previous?.abort(new DOMException(reason, "AbortError"));
-    const old = navigation;
-    navigation = undefined;
-    old?.reject(new DOMException(reason, "AbortError"));
-  };
-  const cancelLatest = (reason = "Viewport intent superseded") => {
-    const previous = latest;
-    latest = undefined;
-    if (!previous) return;
+  const cancel = (reason = "Viewport intent superseded") => {
+    if (intent.kind !== "Navigate") return;
+    const { command, origin } = intent;
+    intent = origin;
     const error = new DOMException(reason, "AbortError");
-    previous.abort.abort(error);
-    previous.reject(error);
+    if (command.kind !== "reveal") command.abort.abort(error);
+    if (command.kind !== "restore") command.reject(error);
   };
-  function applyPosition(target: number | { delta: number }) {
-    const top = typeof target === "number"
-      ? target
-      : viewport.scrollTop + target.delta;
-    const value = clamp(top);
-    if (viewport.scrollTop !== value) {
-      viewport.scrollTop = value;
-      if (gesture) compensated = true;
-    }
-    position = viewport.scrollTop;
-    notify();
+  function applyPosition(top: number) {
+    const value = Math.round(Math.max(0, Math.min(top, capture().maximum)));
+    if (viewport.scrollTop !== value) viewport.scrollTop = value;
   }
-  const externalPosition = () => {
-    const top = viewport.scrollTop, expected = clamp(position);
-    if (Math.abs(top - expected) <= 1) return false;
-    if (gesture) gestureMoved = true;
-    position = top;
-    if ((gesture || dragging) && mode === "free-scrolled") {
-      const delta = top - expected;
-      anchors = anchors.map(({ id, anchor }) => ({
-        id,
-        anchor: { key: anchor.key, offset: anchor.offset + delta },
-      }));
-      // Input can reach unmaterialized space before a window starts its geometry
-      // barrier. Keep transfer pending until an intersecting measured source is
-      // captured, even when the first capture attempt finds no mounted row.
-      readerCapturePending = true;
-      if (geometryPending) {
-        // Reader motion is a displacement of the saved identities, even when
-        // their DOM offsets have already changed in this layout transaction.
-        schedule();
-      } else capture();
-      return false;
-    }
-    // Only an accepted input/intent supersedes navigation. Native clamping of
-    // the old range can arrive after a reveal was requested, before it applies.
-    if (
-      gesture || dragging || navigation ||
-      (geometryPending && (mode !== "following" || geometries.size > 0))
-    ) return false;
-    if (frame !== undefined) cancelAnimationFrame(frame);
-    frame = undefined;
-    geometryPending = false;
-    cancelNavigation();
-    if (mode === "user-pinned") setMode("free-scrolled");
-    capture();
-    return true;
+  const releaseBridge = () => {
+    bridge = undefined;
+  };
+  const supersedeRange = () => {
+    consumed = insertion()?.revision ?? consumed;
+    releaseBridge();
   };
   const schedule = () => {
-    if (!disposed && frame === undefined) frame = requestAnimationFrame(apply);
+    if (!disposed && frame === undefined) frame = requestAnimationFrame(commit);
   };
-  function apply() {
+  const layout = () => {
+    pending = true;
+    revision++;
+    schedule();
+  };
+  const notify = () => {
+    if (publishing) return;
+    publishing = true;
+    queueMicrotask(() => {
+      if (postDOM && !disposed) {
+        postDOM = false;
+        commit();
+      }
+      publishing = false;
+      if (materializing && !disposed) {
+        materializing = false;
+        for (const change of listeners) change();
+      }
+      if (disposed || pending || changing || leases) return;
+      const facts = capture();
+      const scrollTop = facts.top, viewportHeight = facts.height;
+      const contentHeight = facts.content, following = intent.kind === "Follow";
+      const distanceFromBottom = Math.max(
+        0,
+        contentHeight - viewportHeight - scrollTop,
+      );
+      if (following && !bridge) newMessages = false;
+      if (
+        publishedGeometry === revision && snapshot.scrollTop === scrollTop &&
+        snapshot.contentHeight === contentHeight &&
+        snapshot.viewportHeight === viewportHeight &&
+        snapshot.following === following &&
+        snapshot.newMessages === newMessages && snapshot.history === history
+      ) return;
+      publishedGeometry = revision;
+      snapshot = Object.freeze({
+        revision: snapshot.revision + 1,
+        scrollTop,
+        contentHeight,
+        viewportHeight,
+        distanceFromBottom,
+        following,
+        newMessages,
+        history,
+      });
+      for (const change of snapshotListeners) change(snapshot);
+      if (
+        intent.kind === "Navigate" && intent.command.kind === "latest" &&
+        intent.command.ready && !changing && !leases && !pending
+      ) {
+        const complete = intent.command;
+        intent = { kind: "Follow", prompt: paintedPrompt() };
+        complete.resolve();
+        notify();
+      }
+    });
+  };
+  const targetTop = (
+    target: ViewportTarget,
+    align: ViewportNavigation["align"],
+  ) => {
+    const { top, height } = capture();
+    return align === "center"
+      ? (target.start + target.end - height) / 2
+      : align === "start"
+      ? target.start
+      : target.start < top
+      ? target.start
+      : target.end > top + height
+      ? target.end - height
+      : top;
+  };
+
+  function commit() {
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
     if (disposed || applying || changing) return;
+    const facts = capture();
+    if (!facts.height) return;
     applying = true;
     try {
-      if (externalPosition()) return;
-      const appliedRevision = revision;
-      const request = navigation;
-      if (request) {
+      const current = intent, state = reading(), at = revision;
+      const command = current.kind === "Navigate" ? current.command : undefined;
+      let target: ViewportTarget | undefined;
+      if (command?.kind === "reveal") {
         try {
-          const target = request.target();
-          if (!target) {
-            schedule();
-            return;
-          }
-          const wanted = request.align === "center"
-            ? (target.start + target.end - viewport.clientHeight) / 2
-            : request.align === "start"
-            ? target.start
-            : target.start < viewport.scrollTop
-            ? target.start
-            : target.end > viewport.scrollTop + viewport.clientHeight
-            ? target.end - viewport.clientHeight
-            : viewport.scrollTop;
-          applyPosition(wanted);
-          if (!leases && target.measured && appliedRevision === revision) {
-            navigation = undefined;
-            geometryPending = false;
-            const source = target.anchor &&
-                anchorable(target.anchor.id, target.anchor.key)
-              ? target.anchor
-              : undefined;
-            if (request.intent === "user") {
-              setMode(source ? "user-pinned" : "free-scrolled");
-            }
-            if (mode !== "following" && source) {
-              attach(source.id, {
-                key: source.key,
-                offset: position - source.start,
-              });
-            } else capture();
-            request.resolve();
-          } else schedule();
+          target = command.target();
         } catch (error) {
-          navigation = undefined;
-          request.reject(
-            error instanceof Error ? error : new Error(String(error)),
+          intent = state;
+          command.reject(error);
+        }
+      }
+      const admitted = insertion();
+      const geometry = root();
+      const live =
+        admitted?.kind === "live-commit" && current.kind !== "Navigate"
+          ? admitted
+          : undefined;
+      const prompt = state.kind === "Read" ? state.source : state.prompt;
+      const isPrompt = live && prompt && geometry?.id === prompt.id &&
+        live.prompt === prompt.anchor.key;
+      let earned = 0;
+      if (isPrompt && (!bridge || same(bridge.source, prompt))) {
+        const sizes = live.rows.map((row) => geometry.extent?.(row));
+        if (
+          sizes.every((size): size is number => size !== undefined) &&
+          resolve(prompt) !== undefined
+        ) earned = Math.round(sizes.reduce((sum, size) => sum + size, 0));
+      } else if (admitted) consumed = admitted.revision;
+
+      const follow = state.kind === "Follow" ||
+        (command?.kind === "latest" && command.ready);
+      const source = bridge?.source ?? (earned ? prompt : undefined);
+      const credit = (bridge?.credit ?? 0) + earned;
+      const attached = resolve(state.kind === "Read" ? state.source : source);
+      let wanted = command?.kind === "latest" && command.ready
+        ? facts.maximum
+        : target
+        ? targetTop(
+          target,
+          command?.kind === "reveal" ? command.align : undefined,
+        )
+        : attached ??
+          (follow
+            ? facts.maximum
+            : state.kind === "Read"
+            ? state.top
+            : undefined);
+      if (source && credit) {
+        const { end } = capture(transcript?.flow);
+        const maximum = Math.max(0, Math.round(end) - facts.height);
+        const top = resolve(source);
+        const shortfall = top === undefined
+          ? undefined
+          : Math.round(top) - maximum;
+        if (shortfall !== undefined && shortfall <= 0 && !leases) {
+          releaseBridge();
+          track.fit(0);
+          if (follow) wanted = maximum;
+        } else if (shortfall !== undefined) {
+          const extra = Math.min(credit, Math.max(0, shortfall));
+          track.fit(
+            extra ? Math.max(0, facts.height + maximum + extra - end) : 0,
           );
         }
+        if (live && earned && !leases && shortfall !== undefined) {
+          consumed = live.revision;
+          if (shortfall > 0) bridge = { source, credit };
+        }
+      } else if (track.present && !admitted) track.fit(0);
+      if (wanted !== undefined) applyPosition(wanted);
+      const top = capture().top;
+      // This is the single materialization notification. It follows the position
+      // write and can open measurement leases, but not another intent.
+      materializing = true;
+      notify();
+      if (at !== revision || leases || current !== intent) {
+        if (pending || at !== revision) schedule();
         return;
       }
-      if (mode === "following") applyPosition(viewport.scrollHeight);
-      else {
-        for (const saved of anchors) {
-          const top = geometries.get(saved.id)?.resolve(saved.anchor);
-          if (top !== undefined) {
-            applyPosition(top);
-            break;
-          }
+      pending = false;
+      if (command?.kind === "reveal" && target?.measured) {
+        const anchor = target.anchor;
+        intent = !command.explicit ? state : {
+          kind: "Read",
+          source: anchor &&
+              geometries.get(anchor.id)?.anchorable?.(anchor.key) !== false
+            ? {
+              id: anchor.id,
+              anchor: { key: anchor.key, offset: top - anchor.start },
+            }
+            : captureAnchor(),
+        };
+        command.resolve();
+      } else if (
+        state.kind === "Read" && (state.top !== undefined || !state.source)
+      ) {
+        const source = captureAnchor();
+        if (source) {
+          state.source = source;
+          state.top = undefined;
         }
-        notify();
+      } else if (state.kind === "Follow" && !bridge && !insertion()) {
+        state.prompt = paintedPrompt();
       }
-      if (!leases && appliedRevision === revision) {
-        geometryPending = false;
-        // Input consumed during descendant measurement must transfer to the
-        // newly visible measured source once compensation commits. Otherwise
-        // its adjacent old source remains pinned forever after the last gesture.
-        if (readerCapturePending || !anchors.length) capture();
-      } else schedule();
+      retain();
+      notify();
+      if (
+        command?.kind === "reveal" && !target?.measured && current === intent
+      ) schedule();
     } finally {
       applying = false;
     }
   }
-  const layout = () => {
-    geometryPending = true;
-    revision++;
-    schedule();
+
+  const input = (target: number | { delta: number }, canFollow = true) => {
+    const facts = capture(track.present ? transcript?.flow : undefined),
+      old = reading();
+    const before = old.kind === "Read" ? old.top ?? facts.top : facts.top;
+    const source = old.kind === "Read"
+      ? (pending ? old.source : captureAnchor() ?? old.source)
+      : captureAnchor();
+    const requested = typeof target === "number"
+      ? target
+      : before + target.delta;
+    cancel();
+    supersedeRange();
+    const maximum = track.present
+      ? Math.max(0, Math.round(facts.end) - facts.height)
+      : facts.maximum;
+    if (canFollow && tail && requested >= maximum && requested >= before) {
+      intent = { kind: "Follow" };
+    } else {
+      const top = Math.max(0, Math.min(requested, maximum));
+      const displaced = source && {
+        id: source.id,
+        anchor: {
+          key: source.anchor.key,
+          offset: source.anchor.offset + top - before,
+        },
+      };
+      intent = { kind: "Read", source: displaced, top };
+    }
+    retain();
+    layout();
   };
-  const scroll = () => {
-    const changed = externalPosition();
-    position = viewport.scrollTop;
-    if (gesture || dragging) {
-      if (dragging) setMode(atTail() ? "following" : "free-scrolled");
-      else if (gesture === "toward" && (mode === "following" || atTail())) {
-        setMode("following");
-      }
-      if (!geometryPending) capture();
-      else schedule();
-      if (mode === "following") schedule();
-    } else if (changed && !navigation && !geometryPending) capture();
-    notify();
+  // Actual events supply displacement, not an inferred scrollTop mismatch or
+  // a flag waiting for an unrelated native scroll/scrollend notification.
+  const scoped = (event: Event) => {
+    if (event.defaultPrevented) return false;
+    for (const element of event.composedPath()) {
+      if (element === viewport) return true;
+      if (positions.has(element as HTMLElement)) return false;
+    }
+    return false;
   };
-  const away = () => {
-    cancelNavigation();
-    cancelLatest();
-    const captureNow = mode !== "free-scrolled" || !geometryPending;
-    setMode("free-scrolled");
-    if (captureNow) capture();
-  };
-  const beginGesture = (direction: "away" | "toward") => {
-    gesture = direction;
-    gestureMoved = false;
-    compensated = false;
-    if (gesture === "away") away();
-    else if (mode === "user-pinned" || navigation) {
-      away();
-      if (atTail()) setMode("following");
-    } else if (atTail()) setMode("following");
-    // An input intent at a native boundary cannot produce a scrollend event.
-    // Settle that intent here rather than indefinitely blocking geometry work.
+  const editable = (event: Event) =>
+    event.target instanceof Element &&
+    !!event.target.closest("input,textarea,select,[contenteditable=true]");
+  const wheel = (event: WheelEvent) => {
     if (
-      (gesture === "away" && viewport.scrollTop <= 0) ||
-      (gesture === "toward" &&
-        viewport.scrollTop >= viewport.scrollHeight - viewport.clientHeight)
-    ) {
-      gesture = undefined;
-      layout();
-    }
-  };
-  const wheel = (event: WheelEvent) =>
-    beginGesture(event.deltaY < 0 ? "away" : "toward");
-  const down = (event: PointerEvent) => {
-    capture();
-    pressed = true;
-    startX = event.clientX;
-    startY = event.clientY;
-    const rect = viewport.getBoundingClientRect();
-    dragging = event.target === viewport &&
-      event.clientX >= rect.left + viewport.clientLeft + viewport.clientWidth;
-    if (dragging) {
-      gesture = undefined;
-      away();
-    }
-  };
-  const move = (event: PointerEvent) => {
-    if (pressed && (event.clientX !== startX || event.clientY !== startY)) {
-      dragging = true;
-      gesture = undefined;
-      away();
-    }
-  };
-  const touch = () => {
-    pressed = true;
-  };
-  const touchMove = () => {
-    if (pressed) {
-      dragging = true;
-      gesture = undefined;
-      away();
-    }
-  };
-  const up = () => {
-    pressed = false;
-    if (dragging) {
-      dragging = false;
-      setMode(atTail() ? "following" : "free-scrolled");
-      if (!geometryPending) capture();
-      schedule();
-    }
-  };
-  const end = () => {
-    const userGesture = !!gesture || dragging;
-    // A previous programmatic scroll can end after new input was accepted but
-    // before its native displacement/notification. Join that displacement while
-    // its intent still owns the anchors; an unrelated ending cannot retire it.
-    if (userGesture) externalPosition();
-    if (gesture && !gestureMoved) return;
-    // Compensating during animated input can make the browser end its scroll
-    // sequence while the input's native displacement continues. That ending is
-    // the owner's write, not the reader's; the next uncompensated one ends it.
-    if (gesture && compensated) compensated = false;
-    else gesture = undefined;
-    if (userGesture && !geometryPending) capture();
-    if (geometryPending) schedule();
+      !scoped(event) || editable(event) || event.ctrlKey || event.metaKey ||
+      !event.deltaY ||
+      Math.abs(event.deltaX) > Math.abs(event.deltaY)
+    ) return;
+    const unit = event.deltaMode === 2
+      ? capture().height
+      : event.deltaMode === 1
+      ? 16
+      : 1;
+    event.preventDefault();
+    input({ delta: event.deltaY * unit }, event.deltaY > 0);
   };
   const key = (event: KeyboardEvent) => {
     if (event.defaultPrevented) return;
@@ -648,34 +662,70 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       return;
     }
     if (
-      event.target instanceof Element &&
-      event.target.closest(
-        "input,textarea,[contenteditable=true],button,a,select,summary,[role=button]",
-      )
-    ) {
-      capture();
+      !scoped(event) || editable(event) || event.altKey || event.metaKey ||
+      event.ctrlKey ||
+      (event.target instanceof Element &&
+        event.target.closest("button,a,summary,[role=button],[role=menuitem]"))
+    ) return;
+    const facts = capture(), page = facts.height;
+    const line = event.key === "ArrowUp" || event.key === "ArrowDown" ? 16 : 0;
+    const delta = event.key === "ArrowUp"
+      ? -line
+      : event.key === "ArrowDown"
+      ? line
+      : event.key === "PageUp"
+      ? -page
+      : event.key === "PageDown"
+      ? page
+      : event.key === " "
+      ? (event.shiftKey ? -page : page)
+      : undefined;
+    if (delta === undefined && event.key !== "Home" && event.key !== "End") {
       return;
     }
+    event.preventDefault();
+    input(
+      delta === undefined
+        ? (event.key === "Home" ? 0 : facts.maximum)
+        : { delta },
+      delta === undefined ? event.key === "End" : delta > 0,
+    );
+  };
+  const touchStart = (event: TouchEvent) => {
+    if (!scoped(event) || editable(event) || event.touches.length !== 1) return;
+    const { identifier: id, clientX: x, clientY: y } = event.touches[0];
+    gesture = { id, x, y, active: false };
+  };
+  const touchMove = (event: TouchEvent) => {
+    if (!gesture || event.touches.length !== 1 || !event.cancelable) return;
+    const touch = event.touches[0], delta = gesture.y - touch.clientY;
     if (
-      ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]
-        .includes(event.key)
-    ) {
-      beginGesture(
-        ["ArrowUp", "PageUp", "Home"].includes(event.key) ||
-          (event.key === " " && event.shiftKey)
-          ? "away"
-          : "toward",
-      );
+      touch.identifier !== gesture.id || !delta ||
+      (!gesture.active &&
+        Math.abs(delta) <= Math.abs(gesture.x - touch.clientX))
+    ) return;
+    event.preventDefault();
+    gesture.y = touch.clientY;
+    gesture.active = true;
+    input({ delta }, delta > 0);
+  };
+  const touchEnd = () => gesture = undefined;
+  // Native notices report geometry only. A focus scroll or a clamp may not
+  // transfer an attachment or cancel an acquired navigation.
+  const scroll = () => {
+    if (pending) return;
+    if (!tail && !anchored()) {
+      for (const change of listeners) change();
     }
+    notify();
   };
   const observer = new ResizeObserver(layout);
-  // Flow chrome can reconcile after window rows have already committed their
-  // geometry (for example paging status becoming an older-page control). Join
-  // that DOM-content boundary too, rather than leaving a gap until a resize RAF.
   const mutations = new MutationObserver(() => {
     if (disposed || !flows.size) return;
-    layout();
-    apply();
+    if (!postDOM) {
+      layout();
+      commit();
+    }
   });
   const observeMutations = () => {
     mutations.disconnect();
@@ -688,42 +738,24 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     }
   };
   observer.observe(viewport);
-  viewport.addEventListener("scroll", scroll);
-  viewport.addEventListener("scrollend", end);
-  viewport.addEventListener("wheel", wheel, { passive: true });
-  viewport.addEventListener("pointerdown", down);
-  viewport.addEventListener("pointermove", move);
-  viewport.addEventListener("touchstart", touch, { passive: true });
-  viewport.addEventListener("touchmove", touchMove, { passive: true });
+  viewport.addEventListener("scroll", scroll, { passive: true });
+  viewport.addEventListener("wheel", wheel, { passive: false });
   viewport.addEventListener("keydown", key);
-  document.addEventListener("pointerup", up);
-  document.addEventListener("pointercancel", up);
-  document.addEventListener("touchend", up);
-  document.addEventListener("touchcancel", up);
+  viewport.addEventListener("touchstart", touchStart, { passive: true });
+  viewport.addEventListener("touchmove", touchMove, { passive: false });
+  viewport.addEventListener("touchend", touchEnd);
+  viewport.addEventListener("touchcancel", touchEnd);
+
   const owner: ViewportPosition = {
-    following: () => mode === "following",
-    input(top) {
-      away();
-      gesture = undefined;
-      dragging = false;
-      const previous = position;
-      applyPosition(top);
-      const delta = position - previous;
-      anchors = anchors.map(({ id, anchor }) => ({
-        id,
-        anchor: { key: anchor.key, offset: anchor.offset + delta },
-      }));
-      readerCapturePending = true;
-      if (!geometryPending) capture();
-      setMode(atTail() ? "following" : "free-scrolled");
-      layout();
-    },
+    following: () =>
+      intent.kind === "Follow" ||
+      intent.kind === "Navigate" && intent.command.kind === "latest" &&
+        intent.command.ready,
+    input: (top) => input(top),
     snapshot: () => snapshot,
     subscribeSnapshot(change) {
       snapshotListeners.add(change);
-      return () => {
-        snapshotListeners.delete(change);
-      };
+      return () => snapshotListeners.delete(change);
     },
     history(value) {
       if (
@@ -732,48 +764,44 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         history.appendRevision === value.appendRevision
       ) return;
       if (
-        mode !== "following" &&
+        !owner.following() &&
         (value.appendRevision ?? 0) > (history.appendRevision ?? 0)
       ) newMessages = true;
       history = Object.freeze({ ...value });
-      layout();
+      notify();
     },
     latest(ready) {
-      if (latest) return latest.promise;
+      if (intent.kind === "Navigate" && intent.command.kind === "latest") {
+        return intent.command.promise;
+      }
       if (disposed) {
         return Promise.reject(
           new DOMException("Viewport retired", "AbortError"),
         );
       }
-      cancelNavigation();
-      const pending = {
+      cancel();
+      const command = {
         ...Promise.withResolvers<void>(),
+        kind: "latest" as const,
         abort: new AbortController(),
         ready: false,
       };
-      latest = pending;
-      // Keep the source anchor while acquiring authority. Only this intent's
-      // successful readiness can release it and enter the existing follow path.
-      let acquired: Promise<void>;
-      try {
-        acquired = ready(pending.abort.signal);
-      } catch (error) {
-        acquired = Promise.reject(error);
-      }
-      void acquired.then(() => {
-        if (latest !== pending || pending.abort.signal.aborted) return;
-        pending.ready = true;
-        tail = true;
-        setMode("following");
-        gesture = undefined;
-        dragging = false;
-        layout();
-      }).catch((error) => {
-        if (latest !== pending) return;
-        latest = undefined;
-        pending.reject(error);
-      });
-      return pending.promise;
+      intent = { kind: "Navigate", command, origin: reading() };
+      supersedeRange();
+      void (async () => {
+        try {
+          await ready(command.abort.signal);
+          if (intent.kind !== "Navigate" || intent.command !== command) return;
+          tail = true;
+          command.ready = true;
+          layout();
+        } catch (error) {
+          if (intent.kind !== "Navigate" || intent.command !== command) return;
+          intent = intent.origin;
+          command.reject(error);
+        }
+      })();
+      return command.promise;
     },
     bindEnd(action) {
       onEnd = action;
@@ -783,74 +811,98 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     },
     async restore(ready, apply) {
       if (disposed) return;
-      cancelNavigation();
-      cancelLatest();
-      const controller = restoration = new AbortController();
+      cancel();
+      const abort = new AbortController();
+      const request = {
+        kind: "Navigate" as const,
+        command: { kind: "restore" as const, abort },
+        origin: reading(),
+      };
+      intent = request;
+      supersedeRange();
       try {
-        await ready(controller.signal);
-        if (
-          restoration !== controller || controller.signal.aborted || disposed
-        ) return;
-        // Normal measured navigation inside apply owns its own cancellation.
-        // It must not retire the acquisition that has just completed itself.
-        restoration = undefined;
+        await ready(abort.signal);
+        if (intent !== request || disposed) return;
+        intent = request.origin;
         await apply();
       } catch (error) {
-        if (!controller.signal.aborted) throw error;
+        if (!abort.signal.aborted) throw error;
       } finally {
-        if (restoration === controller) restoration = undefined;
+        if (intent === request) intent = request.origin;
       }
     },
     follow() {
-      cancelNavigation();
-      cancelLatest();
+      cancel();
+      supersedeRange();
       tail = true;
-      setMode("following");
-      gesture = undefined;
-      dragging = false;
+      intent = { kind: "Follow" };
+      retain();
       layout();
     },
     keepAnchor() {
-      away();
-      gesture = undefined;
+      cancel();
+      const source = captureAnchor();
+      supersedeRange();
+      intent = { kind: "Read", source };
+      retain();
       layout();
     },
+    bindTranscript(flow, readInsertion) {
+      const binding = { flow, insertion: readInsertion };
+      transcript = binding;
+      consumed = readInsertion?.()?.revision ?? 0;
+      const release = owner.observe(flow);
+      return () => {
+        release();
+        if (transcript === binding) transcript = undefined;
+      };
+    },
+    insertionKeys(id) {
+      const entry = insertion();
+      if (entry?.kind !== "live-commit" || intent.kind === "Navigate") {
+        return [];
+      }
+      const source = intent.kind === "Read" ? intent.source : intent.prompt;
+      return source?.id === id && source.anchor.key === entry.prompt
+        ? entry.rows
+        : [];
+    },
     layout,
+    reconcileAfterDOM() {
+      if (disposed || postDOM) return;
+      postDOM = true;
+      pending = true;
+      revision++;
+      notify();
+    },
     transaction(change) {
-      externalPosition();
       changing++;
-      geometryPending = true;
+      pending = true;
       revision++;
       try {
         change();
       } finally {
-        changing--;
-        if (!changing) {
-          layout();
-          // Measured reconciliation and its compensation commit before paint.
-          // The legacy layout intent remains queued, preserving pending native
-          // notifications that predate that reconciliation.
-          apply();
-        }
+        if (!--changing) commit();
       }
     },
     measure(change) {
-      const pending = measurements;
-      pending.add(change);
+      const scheduled = measurements;
+      scheduled.add(change);
       measurementFrame ??= requestAnimationFrame(() => {
         measurementFrame = undefined;
         const batch = measurements;
         measurements = new Set();
-        if (disposed || !batch.size) return;
-        owner.transaction(() => {
-          for (const measure of batch) measure();
-        });
+        if (!disposed && batch.size) {
+          owner.transaction(() => {
+            for (const measure of batch) measure();
+          });
+        }
       });
-      return () => pending.delete(change);
+      return () => scheduled.delete(change);
     },
     hold() {
       leases++;
-      geometryPending = true;
+      pending = true;
       let live = true;
       return () => {
         if (!live) return;
@@ -864,64 +916,56 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         throw new Error(`Duplicate viewport geometry: ${geometry.id}`);
       }
       geometries.set(geometry.id, geometry);
-      if (!anchors.length && mode === "free-scrolled") capture();
+      if (anchored()?.id === geometry.id) retain();
       layout();
       return () => {
-        if (geometries.get(geometry.id) === geometry) {
-          geometries.delete(geometry.id);
-          if (anchors.some((saved) => saved.id === geometry.id)) {
-            if (mode === "user-pinned") setMode("free-scrolled");
-            anchors = [];
-            const release = releaseAnchor;
-            releaseAnchor = undefined;
-            release?.();
-            layout();
-          }
+        geometries.delete(geometry.id);
+        if (retained?.id === geometry.id) {
+          retained.release?.();
+          retained = undefined;
         }
+        layout();
       };
     },
     remap(id, change) {
-      const saved = anchors.find((saved) => saved.id === id);
-      if (!saved) return;
-      const anchor = change(saved.anchor);
-      if (anchor && anchorable(id, anchor.key)) attach(id, anchor);
-      else {
-        if (mode === "user-pinned") setMode("free-scrolled");
-        anchors = [];
-        releaseAnchor?.();
-        releaseAnchor = undefined;
-      }
+      const state = reading(), source = anchored();
+      if (source?.id !== id) return;
+      const anchor = change(source.anchor);
+      const next =
+        anchor && geometries.get(id)?.anchorable?.(anchor.key) !== false
+          ? { id, anchor }
+          : undefined;
+      if (state.kind === "Read") state.source = next;
+      if (bridge && !same(bridge.source, next)) releaseBridge();
+      retain();
     },
     subscribe(change) {
       listeners.add(change);
-      return () => {
-        listeners.delete(change);
-      };
+      return () => listeners.delete(change);
     },
-    navigate(target, { align = "nearest", intent } = {}) {
+    navigate(target, { align = "nearest", intent: explicit } = {}) {
       if (disposed) {
         return Promise.reject(
           new DOMException("Viewport retired", "AbortError"),
         );
       }
-      if (intent === "user") {
-        cancelNavigation();
-        cancelLatest();
-        readerCapturePending = false;
-        gesture = undefined;
-        dragging = false;
-      } else {
-        // Layout positioning may not preempt newer reader intent or its pin.
-        if (
-          mode === "user-pinned" || navigation?.intent === "user" || latest ||
-          restoration || gesture || dragging
-        ) return Promise.resolve();
-        cancelNavigation();
+      // A transcript's observations do not get a navigation port. The optional
+      // implicit form is for initial position of a standalone, non-live list.
+      if (!explicit && (intent.kind === "Navigate" || anchored())) {
+        return Promise.resolve();
       }
-      return new Promise<void>((resolve, reject) => {
-        navigation = { target, align, intent, resolve, reject };
-        layout();
-      });
+      cancel();
+      const command = {
+        ...Promise.withResolvers<void>(),
+        kind: "reveal" as const,
+        explicit: explicit === "user",
+        target,
+        align,
+      };
+      intent = { kind: "Navigate", command, origin: reading() };
+      supersedeRange();
+      layout();
+      return command.promise;
     },
     observe(flow) {
       flows.set(flow, (flows.get(flow) ?? 0) + 1);
@@ -940,8 +984,11 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     },
     dispose() {
       disposed = true;
-      cancelNavigation("Viewport retired");
-      cancelLatest("Viewport retired");
+      cancel("Viewport retired");
+      releaseBridge();
+      track.fit(0);
+      retained?.release?.();
+      retained = undefined;
       if (frame !== undefined) cancelAnimationFrame(frame);
       if (measurementFrame !== undefined) {
         cancelAnimationFrame(measurementFrame);
@@ -953,37 +1000,29 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       listeners.clear();
       snapshotListeners.clear();
       flows.clear();
-      anchors = [];
-      releaseAnchor?.();
-      releaseAnchor = undefined;
       viewport.removeEventListener("scroll", scroll);
-      viewport.removeEventListener("scrollend", end);
       viewport.removeEventListener("wheel", wheel);
-      viewport.removeEventListener("pointerdown", down);
-      viewport.removeEventListener("pointermove", move);
-      viewport.removeEventListener("touchstart", touch);
-      viewport.removeEventListener("touchmove", touchMove);
       viewport.removeEventListener("keydown", key);
-      document.removeEventListener("pointerup", up);
-      document.removeEventListener("pointercancel", up);
-      document.removeEventListener("touchend", up);
-      document.removeEventListener("touchcancel", up);
+      viewport.removeEventListener("touchstart", touchStart);
+      viewport.removeEventListener("touchmove", touchMove);
+      viewport.removeEventListener("touchend", touchEnd);
+      viewport.removeEventListener("touchcancel", touchEnd);
     },
   };
   return owner;
 }
 
-/** Transcript compatibility facade: intent requests to the same root owner used
- * by VirtualList, not another scroll controller or measurement observer. */
+/** The selection supplies the root; descendants only borrow this existing owner. */
 export function followViewport(
   viewport: HTMLElement,
   flow: HTMLElement,
   range?: () => void,
+  insertion?: () => TranscriptInsertion | undefined,
   endAction?: () => boolean,
 ) {
   const lease = acquireViewport(viewport), owner = lease.owner;
-  const releaseFlow = owner.observe(flow),
-    releaseRange = range ? owner.subscribe(range) : () => {};
+  const releaseFlow = owner.bindTranscript(flow, insertion);
+  const releaseRange = range ? owner.subscribe(range) : () => {};
   const releaseEnd = endAction && owner.bindEnd(endAction);
   owner.follow();
   return {
@@ -993,11 +1032,7 @@ export function followViewport(
     history: owner.history,
     latest: owner.latest,
     restore: owner.restore,
-    pause: owner.keepAnchor,
-    reset: owner.follow,
-    update(_paging: boolean) {
-      owner.layout();
-    },
+    acceptedSend: owner.follow,
     dispose() {
       releaseEnd?.();
       releaseRange();

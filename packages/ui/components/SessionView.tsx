@@ -3,7 +3,7 @@ import { tooltip } from "./tooltip.ts";
 import { randomID } from "@otk/protocol";
 import "./SessionView.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
-import { isCancellation } from "@otk/protocol";
+import { isCancellation, isRealPrompt } from "@otk/protocol";
 import {
   createEffect,
   createMemo,
@@ -522,7 +522,6 @@ export default function SessionView(props: {
     last: projection().messageIDs.at(-1),
     exhausted: props.exhausted,
   }), () => publishHistory());
-  let followIntent = true;
   let window: VirtualListControl | undefined;
   let focusHome: HTMLElement | undefined;
   let source: ReturnType<typeof sourceViewport> | undefined;
@@ -535,7 +534,10 @@ export default function SessionView(props: {
       next.boundary === previous?.boundary && previous.phase !== "confirming"
     ) return;
     onSettled(() => {
-      void window?.reveal(revertRecordKey(next.boundary!), { align: "nearest" })
+      void window?.reveal(revertRecordKey(next.boundary!), {
+        align: "nearest",
+        intent: "user",
+      })
         .catch((cause) => {
           if (!isCancellation(cause)) {
             report(cause, {
@@ -682,33 +684,29 @@ export default function SessionView(props: {
       releaseHighlighting = undefined;
     }
   });
-  createEffect(
-    () => ({
-      paging: props.paging,
-      id: props.info?.id,
-    }),
-    (value, previous) => {
-      if (value.id && value.id !== previous?.id) following?.reset();
-      following?.update(value.paging);
-    },
-  );
   const mountViewport = () => {
     const returnAnchor = props.transcript?.interaction.anchor();
     const lifetime = new AbortController();
     onCleanup(() => lifetime.abort());
     onSettled(() => {
-      following = followViewport(list, flow, undefined, () => {
-        if (!count()) return false;
-        jumpToLatest();
-        return true;
-      });
+      following = followViewport(
+        list,
+        flow,
+        undefined,
+        () => props.transcript?.state.insertion,
+        () => {
+          if (!count()) return false;
+          jumpToLatest();
+          return true;
+        },
+      );
       let sendRevision = sessionPorts?.delivery?.state.follow;
       const releaseSends = sessionPorts?.delivery?.subscribe(() => {
         const next = sessionPorts.delivery?.state.follow;
         if (next === sendRevision) return;
         sendRevision = next;
         props.transcript?.interaction.anchor(null);
-        following?.reset();
+        following?.acceptedSend();
       });
       publishHistory();
       setGeometry(following.snapshot());
@@ -737,7 +735,6 @@ export default function SessionView(props: {
             AbortSignal.any([signal, lifetime.signal]),
           ), async () => {
           lifetime.signal.throwIfAborted();
-          follower.pause();
           await window?.restore(returnAnchor);
         }).catch((error) => {
           if (!isCancellation(error)) {
@@ -758,6 +755,7 @@ export default function SessionView(props: {
       };
     });
   };
+  mountViewport();
   return (
     <HighlightProvider lease={highlightLease()}>
       <TranscriptContext
@@ -794,470 +792,448 @@ export default function SessionView(props: {
                     />
                   </div>
                 </Show>
-                <Show when={!props.branchHistory?.state.opened}>
-                  {(_live) => {
-                    mountViewport();
-                    return (
-                      <div class="otk-transcript-viewport">
-                        <ScrollRegion
-                          role="region"
-                          aria-label="Transcript"
-                          tabindex={0}
-                          aria-busy={transcriptBusy() ? "true" : "false"}
-                          class={[
-                            "otk-messages",
-                            {
-                              "is-empty": noRows(),
-                            },
-                          ]}
-                          scrollbar={props.prefs.scrollbar ? "otk" : "hidden"}
-                          ref={[
-                            (element) => {
-                              list = element;
-                            },
-                            contextTarget(() => ({
-                              kind: "session",
-                              area: true,
-                              data: props.info && {
-                                sidecarId: props.sidecarId,
-                                sessionID: props.info.id,
-                                directory: props.info.directory,
-                                title: props.info.title,
-                              },
-                            })),
-                          ]}
+                <div
+                  class="otk-transcript-viewport"
+                  hidden={!!props.branchHistory?.state.opened}
+                >
+                  <ScrollRegion
+                    role="region"
+                    aria-label="Transcript"
+                    tabindex={0}
+                    aria-busy={transcriptBusy() ? "true" : "false"}
+                    class={[
+                      "otk-messages",
+                      {
+                        "is-empty": noRows(),
+                      },
+                    ]}
+                    scrollbar={props.prefs.scrollbar ? "otk" : "hidden"}
+                    ref={[
+                      (element) => {
+                        list = element;
+                      },
+                      contextTarget(() => ({
+                        kind: "session",
+                        area: true,
+                        data: props.info && {
+                          sidecarId: props.sidecarId,
+                          sessionID: props.info.id,
+                          directory: props.info.directory,
+                          title: props.info.title,
+                        },
+                      })),
+                    ]}
+                  >
+                    <Show
+                      when={!count() &&
+                        !sessionPorts?.delivery?.state.receipts.length &&
+                        props.error}
+                    >
+                      <PaneState
+                        feedback={{
+                          kind: "info",
+                          text: "Messages unavailable",
+                          action: {
+                            label: "Retry messages",
+                            description:
+                              "Missing messages - retry loading the conversation.",
+                            run: () => void retry(),
+                          },
+                        }}
+                      />
+                    </Show>
+                    <Show when={props.initialLoad}>
+                      {(readout) => (
+                        <PaneState>
+                          <PaneHero
+                            context={metaList([
+                              props.projectLabel,
+                              destination()?.task,
+                            ])}
+                            title={destination()?.session ??
+                              props.info?.title ?? props.label}
+                            signal="loading"
+                            readout={readout()}
+                          />
+                        </PaneState>
+                      )}
+                    </Show>
+                    <div
+                      class="otk-message-flow"
+                      data-message-count={count()}
+                      ref={(element) => {
+                        flow = element;
+                      }}
+                    >
+                      <Show
+                        when={!props.exhausted && count() &&
+                          !props.paging && !props.loading &&
+                          props.continuity !== "missing"}
+                      >
+                        <button
+                          {...tooltip(
+                            "Earlier messages - load the previous page of this conversation.",
+                          )}
+                          type="button"
+                          class="otk-load-older"
+                          onClick={() => void older()}
                         >
-                          <Show
-                            when={!count() &&
-                              !sessionPorts?.delivery?.state.receipts.length &&
-                              props.error}
-                          >
-                            <PaneState
-                              feedback={{
-                                kind: "info",
-                                text: "Messages unavailable",
-                                action: {
-                                  label: "Retry messages",
-                                  description:
-                                    "Missing messages - retry loading the conversation.",
-                                  run: () => void retry(),
-                                },
-                              }}
-                            />
-                          </Show>
-                          <Show when={props.initialLoad}>
-                            {(readout) => (
-                              <PaneState>
-                                <PaneHero
-                                  context={metaList([
-                                    props.projectLabel,
-                                    destination()?.task,
-                                  ])}
-                                  title={destination()?.session ??
-                                    props.info?.title ?? props.label}
-                                  signal="loading"
-                                  readout={readout()}
+                          Load older messages
+                        </button>
+                      </Show>
+                      <Show
+                        when={props.error && !!count() &&
+                          !gaps()?.some((gap) => gap.failure === props.error)}
+                      >
+                        <PaneState
+                          feedback={{
+                            kind: "info",
+                            text: "Messages unavailable",
+                            action: {
+                              label: "Retry messages",
+                              description:
+                                "Earlier messages - retry loading the previous page of this conversation.",
+                              run: () => void retry(),
+                            },
+                          }}
+                        />
+                      </Show>
+                      <SessionError
+                        state={diagnostics()}
+                        error={diagnostics() === props.diagnostics
+                          ? props.sessionError
+                          : undefined}
+                        target={failureTarget()}
+                        operationKey={feedback()?.identity}
+                        diagnosticID={feedback()?.diagnosticID}
+                        composer={feedback()}
+                        hasRecord={hasRecord}
+                        onReveal={(messageID) =>
+                          void reveal({ messageID }).catch((cause) =>
+                            revealFailure(cause)
+                          )}
+                      />
+                      <Show when={props.retryState}>
+                        {(retry) => (
+                          <div class="otk-retry-banner" role="status">
+                            <strong>
+                              Retrying · attempt {retry().attempt}
+                            </strong>
+                            <Show when={retry().message}>
+                              {(message) => <p title={message()}>{message()}
+                              </p>}
+                            </Show>
+                            <Show when={retry().next !== undefined}>
+                              <span>
+                                Next attempt in{" "}
+                                <TimeText
+                                  time={remaining(
+                                    retry().next! - now(),
+                                    "second",
+                                  )}
                                 />
-                              </PaneState>
-                            )}
-                          </Show>
-                          <div
-                            class="otk-message-flow"
-                            data-message-count={count()}
-                            ref={(element) => {
-                              flow = element;
-                            }}
-                          >
-                            <Show
-                              when={!props.exhausted && count() &&
-                                !props.paging && !props.loading &&
-                                props.continuity !== "missing"}
-                            >
-                              <button
-                                {...tooltip(
-                                  "Earlier messages - load the previous page of this conversation.",
-                                )}
-                                type="button"
-                                class="otk-load-older"
-                                onClick={() => void older()}
-                              >
-                                Load older messages
-                              </button>
-                            </Show>
-                            <Show
-                              when={props.error && !!count() &&
-                                !gaps()?.some((gap) =>
-                                  gap.failure === props.error
-                                )}
-                            >
-                              <PaneState
-                                feedback={{
-                                  kind: "info",
-                                  text: "Messages unavailable",
-                                  action: {
-                                    label: "Retry messages",
-                                    description:
-                                      "Earlier messages - retry loading the previous page of this conversation.",
-                                    run: () => void retry(),
-                                  },
-                                }}
-                              />
-                            </Show>
-                            <SessionError
-                              state={diagnostics()}
-                              error={diagnostics() === props.diagnostics
-                                ? props.sessionError
-                                : undefined}
-                              target={failureTarget()}
-                              operationKey={feedback()?.identity}
-                              diagnosticID={feedback()?.diagnosticID}
-                              composer={feedback()}
-                              hasRecord={hasRecord}
-                              onReveal={(messageID) =>
-                                void reveal({ messageID }).catch((cause) =>
-                                  revealFailure(cause)
-                                )}
-                            />
-                            <Show when={props.retryState}>
-                              {(retry) => (
-                                <div class="otk-retry-banner" role="status">
-                                  <strong>
-                                    Retrying · attempt {retry().attempt}
-                                  </strong>
-                                  <Show when={retry().message}>
-                                    {(message) => (
-                                      <p title={message()}>{message()}</p>
-                                    )}
-                                  </Show>
-                                  <Show when={retry().next !== undefined}>
-                                    <span>
-                                      Next attempt in{" "}
-                                      <TimeText
-                                        time={remaining(
-                                          retry().next! - now(),
-                                          "second",
-                                        )}
-                                      />
-                                    </span>
-                                  </Show>
-                                </div>
-                              )}
-                            </Show>
-                            <Show
-                              when={!props.transcript ||
-                                props.transcript.state.temperature === "screen"}
-                            >
-                              {(_screen) => {
-                                const positionAnchor = props.transcript
-                                  ?.interaction
-                                  .anchor();
-                                return (
-                                  <VirtualList
-                                    keys={transcriptKeys()}
-                                    revision={recordGroups().revision}
-                                    anchorable={(key) => !gapKey(key)}
-                                    measurementKey={(key) =>
-                                      gapKey(key)
-                                        ? key
-                                        : `${key}:${
-                                          recordGroups().revisions[key] ?? 0
-                                        }:${
-                                          footerCompletion(key)?.revision ?? 0
-                                        }`}
-                                    label="Transcript messages"
-                                    viewport={() => list}
-                                    samples={[{
-                                      role: "reply",
-                                      class: "otk-window-reply-estimate",
-                                    }]}
-                                    role={() => "reply"}
-                                    overscan={0}
-                                    retainExcluded={false}
-                                    measurements={props.transcript?.interaction
-                                      .measurements}
-                                    control={(control) => {
-                                      window = control;
-                                    }}
-                                    position={positionAnchor
-                                      ? {
-                                        scrollTop: 0,
-                                        anchor: positionAnchor,
-                                      }
-                                      : undefined}
-                                    onPosition={(position) => {
-                                      followIntent = following?.following() ??
-                                        followIntent;
-                                      if (followIntent) {
-                                        props.transcript?.interaction.anchor(
-                                          null,
-                                        );
-                                        return;
-                                      }
-                                      if (position.anchor) {
-                                        props.transcript?.interaction.anchor(
-                                          {
-                                            ...position.anchor,
-                                            messageID: projection()
-                                              .repliesByID[
-                                                recordGroups()
-                                                  .groups[position.anchor.key]
-                                                  ?.members[0] ??
-                                                  position.anchor.key
-                                              ]
-                                              ?.messageIDs[0],
-                                          },
-                                        );
-                                      }
-                                    }}
-                                    onPins={(keys) =>
-                                      props.transcript?.pin(
-                                        keys.flatMap((key) =>
-                                          (recordGroups().boundaries[key] ??
-                                            recordGroups().groups[key]
-                                              ?.members ??
-                                            [
-                                              key,
-                                              ...(footerCompletion(key)
-                                                ?.members ??
-                                                []),
-                                            ])
-                                            .flatMap((member) =>
-                                              projection().repliesByID[member]
-                                                ?.messageIDs ?? []
-                                            )
-                                        ),
-                                      )}
-                                    render={(key) =>
-                                      renderGroup(
-                                        key,
-                                        function renderReply(key): Element {
-                                          return (
-                                            <Show
-                                              when={projection()
-                                                .repliesByID[key]}
-                                            >
-                                              {(reply) => {
-                                                const message = () =>
-                                                  reply().message;
-                                                const turnID = () =>
-                                                  message().role === "assistant"
-                                                    ? (message() as import("@otk/protocol").AssistantMessage)
-                                                      .replyTo ?? message().id
-                                                    : message().id;
-                                                const target = () => ({
-                                                  sidecarId: props.sidecarId!,
-                                                  sessionID:
-                                                    message().sessionID,
-                                                  turnID: turnID(),
-                                                });
-                                                const work = () => {
-                                                  const runs = replyWork(key);
-                                                  const target = workTarget(
-                                                    key,
-                                                  );
-                                                  return runs && target
-                                                    ? {
-                                                      runs,
-                                                      shown: props.work?.shows(
-                                                        target,
-                                                        key,
-                                                      ) ?? false,
-                                                      action: (run?: string) =>
-                                                        workOpenAction(
-                                                          commands,
-                                                          props.work,
-                                                          workOpenTarget(
-                                                            target,
-                                                            key,
-                                                            run,
-                                                          ),
-                                                          () =>
-                                                            following?.pause(),
-                                                        ),
-                                                      onFeedback: (
-                                                        outcome: {
-                                                          feedback:
-                                                            import("@otk/client").Feedback;
-                                                        },
-                                                      ) =>
-                                                        revealFailure(
-                                                          outcome.feedback,
-                                                        ),
-                                                    }
-                                                    : undefined;
-                                                };
-                                                return (
-                                                  <>
-                                                    <Message
-                                                      sidecarId={props
-                                                        .sidecarId}
-                                                      sessionTitle={props.entry
-                                                        ?.title ??
-                                                        props.info?.title}
-                                                      ownerID={reply().key}
-                                                      segments={reply()
-                                                        .segments}
-                                                      message={message()}
-                                                      work={work()}
-                                                      send={reply().send}
-                                                      delivery={sessionPorts
-                                                        ?.delivery
-                                                        ?.presentation(
-                                                          message().id,
-                                                        )}
-                                                      sourceTime={(id) =>
-                                                        projection()
-                                                          .messagesByID[id]
-                                                          ?.time.created}
-                                                      sourceOutcomeTime={(
-                                                        id,
-                                                      ) => {
-                                                        const source =
-                                                          projection()
-                                                            .messagesByID[id];
-                                                        return source?.role !==
-                                                            "user"
-                                                          ? source?.outcomeTime
-                                                          : undefined;
-                                                      }}
-                                                      lastID={reply().lastID}
-                                                      pending={reply().pending}
-                                                      completion={completionPort(
-                                                        key,
-                                                        renderReply,
-                                                      )}
-                                                      recovery={props.transcript
-                                                        ?.state
-                                                        .content
-                                                        .recovering
-                                                        ?.find((
-                                                          p,
-                                                        ) =>
-                                                          reply().messageIDs
-                                                            .includes(
-                                                              p.messageID,
-                                                            )
-                                                        )
-                                                        ?.state ??
-                                                        (props.transcript?.state
-                                                            .recovering
-                                                            .some((
-                                                              p,
-                                                            ) =>
-                                                              reply().messageIDs
-                                                                .includes(
-                                                                  p.messageID,
-                                                                )
-                                                            )
-                                                          ? "recovering"
-                                                          : undefined)}
-                                                      onRetryRecovery={() =>
-                                                        void retry()}
-                                                      usage={props.usageOwner
-                                                        ?.priced(
-                                                          target(),
-                                                          props.catalog,
-                                                        )}
-                                                      summary={sessionResult(
-                                                        props.entry,
-                                                        message(),
-                                                      )}
-                                                      openUsage={props.openUsage
-                                                        ? () =>
-                                                          props.openUsage!(
-                                                            turnID(),
-                                                          )
-                                                        : undefined}
-                                                      usageError={() =>
-                                                        props.usageError?.(
-                                                          turnID(),
-                                                        )}
-                                                      copySource={props
-                                                          .transcript
-                                                        ? (id, text) =>
-                                                          props.transcript!
-                                                            .source(
-                                                              id,
-                                                              text,
-                                                            )
-                                                        : undefined}
-                                                      activeRecord={progressRecord() ===
-                                                        message().id}
-                                                      copyIncomplete={!!props
-                                                        .transcript &&
-                                                        replySourceIncomplete(
-                                                          props.transcript,
-                                                          reply(),
-                                                          props.exhausted,
-                                                        )}
-                                                      prefs={props.prefs}
-                                                      directory={props.info
-                                                        ?.directory}
-                                                      permissions={props
-                                                        .permissions}
-                                                      onOpenChild={props
-                                                        .onOpenChild}
-                                                      queued={projection()
-                                                        .queuedIDs
-                                                        .has(
-                                                          message().id,
-                                                        )}
-                                                      control={(control) => {
-                                                        const id = message().id;
-                                                        controls.set(
-                                                          id,
-                                                          control,
-                                                        );
-                                                        return () => {
-                                                          if (
-                                                            controls.get(id) ===
-                                                              control
-                                                          ) {
-                                                            controls
-                                                              .delete(id);
-                                                          }
-                                                        };
-                                                      }}
-                                                    />
-                                                    <Show
-                                                      when={props.rollback &&
-                                                        rollbackPresentation()
-                                                            .confirmationMessageID ===
-                                                          message().id}
-                                                    >
-                                                      <RevertConfirmation
-                                                        owner={props.rollback!}
-                                                      />
-                                                    </Show>
-                                                  </>
-                                                );
-                                              }}
-                                            </Show>
-                                          );
-                                        },
-                                      )}
-                                  />
-                                );
-                              }}
+                              </span>
                             </Show>
                           </div>
-                        </ScrollRegion>
-                        <JumpToLatest
-                          visible={!!geometry() &&
-                            (geometry()!.newMessages ||
-                              geometry()!.distanceFromBottom >
-                                geometry()!.viewportHeight)}
-                          newMessages={geometry()?.newMessages}
-                          title={hints.title(
-                            "transcript.latest",
-                            "Jump to latest",
-                          )}
-                          onJump={jumpToLatest}
-                        />
-                      </div>
-                    );
-                  }}
-                </Show>
+                        )}
+                      </Show>
+                      <Show
+                        when={!props.transcript ||
+                          props.transcript.state.temperature === "screen"}
+                      >
+                        {(_screen) => {
+                          return (
+                            <VirtualList
+                              keys={transcriptKeys()}
+                              revision={recordGroups().revision}
+                              anchorable={(key) => !gapKey(key)}
+                              livePrompt={(key) => {
+                                const message = projection().repliesByID[key]
+                                  ?.message;
+                                return !!message && isRealPrompt(message);
+                              }}
+                              measurementKey={(key) =>
+                                gapKey(key)
+                                  ? key
+                                  : `${key}:${
+                                    recordGroups().revisions[key] ?? 0
+                                  }:${footerCompletion(key)?.revision ?? 0}`}
+                              label="Transcript messages"
+                              viewport={() => list}
+                              samples={[{
+                                role: "reply",
+                                class: "otk-window-reply-estimate",
+                              }]}
+                              role={() => "reply"}
+                              overscan={0}
+                              retainExcluded={false}
+                              measurements={props.transcript?.interaction
+                                .measurements}
+                              control={(control) => {
+                                window = control;
+                              }}
+                              onPosition={(position) => {
+                                if (!following) return;
+                                if (following.following()) {
+                                  props.transcript?.interaction.anchor(
+                                    null,
+                                  );
+                                  return;
+                                }
+                                if (position.anchor) {
+                                  props.transcript?.interaction.anchor(
+                                    {
+                                      ...position.anchor,
+                                      messageID: projection()
+                                        .repliesByID[
+                                          recordGroups()
+                                            .groups[position.anchor.key]
+                                            ?.members[0] ??
+                                            position.anchor.key
+                                        ]
+                                        ?.messageIDs[0],
+                                    },
+                                  );
+                                }
+                              }}
+                              onPins={(keys) =>
+                                props.transcript?.pin(
+                                  keys.flatMap((key) =>
+                                    (recordGroups().boundaries[key] ??
+                                      recordGroups().groups[key]
+                                        ?.members ??
+                                      [
+                                        key,
+                                        ...(footerCompletion(key)
+                                          ?.members ??
+                                          []),
+                                      ])
+                                      .flatMap((member) =>
+                                        projection().repliesByID[member]
+                                          ?.messageIDs ?? []
+                                      )
+                                  ),
+                                )}
+                              render={(key) =>
+                                renderGroup(
+                                  key,
+                                  function renderReply(key): Element {
+                                    return (
+                                      <Show
+                                        when={projection()
+                                          .repliesByID[key]}
+                                      >
+                                        {(reply) => {
+                                          const message = () => reply().message;
+                                          const turnID = () =>
+                                            message().role === "assistant"
+                                              ? (message() as import("@otk/protocol").AssistantMessage)
+                                                .replyTo ?? message().id
+                                              : message().id;
+                                          const target = () => ({
+                                            sidecarId: props.sidecarId!,
+                                            sessionID: message().sessionID,
+                                            turnID: turnID(),
+                                          });
+                                          const work = () => {
+                                            const runs = replyWork(key);
+                                            const target = workTarget(
+                                              key,
+                                            );
+                                            return runs && target
+                                              ? {
+                                                runs,
+                                                shown: props.work?.shows(
+                                                  target,
+                                                  key,
+                                                ) ?? false,
+                                                action: (run?: string) =>
+                                                  workOpenAction(
+                                                    commands,
+                                                    props.work,
+                                                    workOpenTarget(
+                                                      target,
+                                                      key,
+                                                      run,
+                                                    ),
+                                                  ),
+                                                onFeedback: (
+                                                  outcome: {
+                                                    feedback:
+                                                      import("@otk/client").Feedback;
+                                                  },
+                                                ) =>
+                                                  revealFailure(
+                                                    outcome.feedback,
+                                                  ),
+                                              }
+                                              : undefined;
+                                          };
+                                          return (
+                                            <>
+                                              <Message
+                                                sidecarId={props
+                                                  .sidecarId}
+                                                sessionTitle={props.entry
+                                                  ?.title ??
+                                                  props.info?.title}
+                                                ownerID={reply().key}
+                                                segments={reply()
+                                                  .segments}
+                                                message={message()}
+                                                work={work()}
+                                                send={reply().send}
+                                                delivery={sessionPorts?.delivery
+                                                  ?.presentation(message().id)}
+                                                sourceTime={(id) =>
+                                                  projection()
+                                                    .messagesByID[id]
+                                                    ?.time.created}
+                                                sourceOutcomeTime={(
+                                                  id,
+                                                ) => {
+                                                  const source = projection()
+                                                    .messagesByID[id];
+                                                  return source?.role !==
+                                                      "user"
+                                                    ? source?.outcomeTime
+                                                    : undefined;
+                                                }}
+                                                lastID={reply().lastID}
+                                                pending={reply().pending}
+                                                completion={completionPort(
+                                                  key,
+                                                  renderReply,
+                                                )}
+                                                recovery={props.transcript
+                                                  ?.state
+                                                  .content
+                                                  .recovering
+                                                  ?.find((
+                                                    p,
+                                                  ) =>
+                                                    reply().messageIDs
+                                                      .includes(
+                                                        p.messageID,
+                                                      )
+                                                  )
+                                                  ?.state ??
+                                                  (props.transcript?.state
+                                                      .recovering
+                                                      .some((
+                                                        p,
+                                                      ) =>
+                                                        reply().messageIDs
+                                                          .includes(
+                                                            p.messageID,
+                                                          )
+                                                      )
+                                                    ? "recovering"
+                                                    : undefined)}
+                                                onRetryRecovery={() =>
+                                                  void retry()}
+                                                usage={props.usageOwner
+                                                  ?.priced(
+                                                    target(),
+                                                    props.catalog,
+                                                  )}
+                                                summary={sessionResult(
+                                                  props.entry,
+                                                  message(),
+                                                )}
+                                                openUsage={props.openUsage
+                                                  ? () =>
+                                                    props.openUsage!(
+                                                      turnID(),
+                                                    )
+                                                  : undefined}
+                                                usageError={() =>
+                                                  props.usageError?.(
+                                                    turnID(),
+                                                  )}
+                                                copySource={props
+                                                    .transcript
+                                                  ? (id, text) =>
+                                                    props.transcript!
+                                                      .source(
+                                                        id,
+                                                        text,
+                                                      )
+                                                  : undefined}
+                                                activeRecord={progressRecord() ===
+                                                  message().id}
+                                                copyIncomplete={!!props
+                                                  .transcript &&
+                                                  replySourceIncomplete(
+                                                    props.transcript,
+                                                    reply(),
+                                                    props.exhausted,
+                                                  )}
+                                                prefs={props.prefs}
+                                                directory={props.info
+                                                  ?.directory}
+                                                permissions={props
+                                                  .permissions}
+                                                onOpenChild={props
+                                                  .onOpenChild}
+                                                queued={projection()
+                                                  .queuedIDs
+                                                  .has(
+                                                    message().id,
+                                                  )}
+                                                control={(control) => {
+                                                  const id = message().id;
+                                                  controls.set(
+                                                    id,
+                                                    control,
+                                                  );
+                                                  return () => {
+                                                    if (
+                                                      controls.get(id) ===
+                                                        control
+                                                    ) {
+                                                      controls
+                                                        .delete(id);
+                                                    }
+                                                  };
+                                                }}
+                                              />
+                                              <Show
+                                                when={props.rollback &&
+                                                  rollbackPresentation()
+                                                      .confirmationMessageID ===
+                                                    message().id}
+                                              >
+                                                <RevertConfirmation
+                                                  owner={props.rollback!}
+                                                />
+                                              </Show>
+                                            </>
+                                          );
+                                        }}
+                                      </Show>
+                                    );
+                                  },
+                                )}
+                            />
+                          );
+                        }}
+                      </Show>
+                    </div>
+                  </ScrollRegion>
+                  <JumpToLatest
+                    visible={!!geometry() &&
+                      (geometry()!.newMessages ||
+                        geometry()!.distanceFromBottom >
+                          geometry()!.viewportHeight)}
+                    newMessages={geometry()?.newMessages}
+                    title={hints.title(
+                      "transcript.latest",
+                      "Jump to latest",
+                    )}
+                    onJump={jumpToLatest}
+                  />
+                </div>
               </div>
               <div class="otk-session-docks" hidden={!auxiliaryVisible()}>
                 <For
