@@ -84,6 +84,7 @@ for (
               await page.screenshot({
                 path: `${dirs}/${size}-${name}-${scene}.png`,
                 fullPage: true,
+                caret: scene === "caret-long-paste" ? "initial" : "hide",
               });
             }
           };

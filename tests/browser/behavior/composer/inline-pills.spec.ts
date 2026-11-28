@@ -6,6 +6,8 @@ import { expectPrompt, selectionOffsets } from "../../support/prompt.ts";
 
 const paste = "x".repeat(2400);
 const label = "Pasted 2.4k chars";
+const png =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF9sAAAAASUVORK5CYII=";
 
 test("composer.reference-pill-reloads-and-sends-the-visible-mention", {
   tag: "@composer",
@@ -50,6 +52,65 @@ test("composer.reference-pill-reloads-and-sends-the-visible-mention", {
   );
 });
 
+test("composer.upload-pill-reloads-by-reference-and-sends-original-bytes", {
+  tag: "@composer",
+}, async ({ state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {});
+  const frames = await wire(page);
+  await openSession(state, page, session.id);
+  const box = prompt(page);
+  await box.fill("Keep this unsent image");
+  const source = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 24;
+    const context = canvas.getContext("2d")!;
+    context.fillStyle = "#315782";
+    context.fillRect(0, 0, 24, 24);
+    return canvas.toDataURL("image/png");
+  });
+  const bytes = source.split(",")[1];
+  await upload(page, [{ name: "unsent.png", bytes, mime: "image/png" }]);
+  const attachment = page.locator(".otk-prompt-tray img");
+  await expect(attachment).toHaveAttribute("src", source);
+  await page.reload();
+  await expect(attachment).toHaveCount(1);
+  await expect(attachment).toHaveAttribute("src", source);
+  await expectPrompt(box, "Keep this unsent image");
+  const storage = await page.evaluate((bytes) => {
+    const checkpoint = Object.entries(sessionStorage).find(([key]) =>
+      key.startsWith("otk.reload.v1:")
+    )?.[1];
+    return {
+      checkpoint,
+      retainsBody: [localStorage, sessionStorage].some((store) =>
+        Object.values(store).some((value) => value.includes(bytes))
+      ),
+    };
+  }, bytes);
+  expect(storage.retainsBody).toBe(false);
+  expect(storage.checkpoint).toMatch(
+    /\["upload",\{"draft":"[^"]+","attachment":"[^"]+"/,
+  );
+  await state.queue(["The original image arrived."]);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() =>
+    frames.sent.find(({ frame }) => frame.method === "session.prompt")?.frame
+      .params?.parts
+  ).toEqual([
+    { kind: "text", text: "Keep this unsent image" },
+    {
+      kind: "file",
+      source: "upload",
+      name: "unsent.png",
+      mime: "image/png",
+      dataBase64: bytes,
+    },
+  ]);
+  await expect(page.locator(".otk-messages")).toContainText(
+    "The original image arrived.",
+  );
+});
+
 test(
   "composer.only-images-use-the-attachment-tray",
   { tag: "@composer" },
@@ -58,8 +119,6 @@ test(
     await openSession(state, page, session.id);
     const box = prompt(page);
     await box.fill("Compare these ");
-    const png =
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF9sAAAAASUVORK5CYII=";
     await upload(page, [
       { name: "first.png", bytes: png, mime: "image/png" },
       { name: "second.png", bytes: png, mime: "image/png" },
