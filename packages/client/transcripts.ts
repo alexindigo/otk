@@ -74,6 +74,8 @@ export interface TranscriptsOwner {
     sessions: readonly BodyTarget[],
   ): void;
   get(target: BodyTarget): TranscriptOwner | undefined;
+  /** Allocate the cold projection for restored local input, without acquiring native body demand. */
+  restoreTarget(target: BodyTarget): TranscriptOwner;
   snapshotPage(
     target: BodyTarget,
     before?: string,
@@ -384,6 +386,7 @@ export function createTranscripts(o: {
       reconcile();
     },
     get: (target) => resources.get(key(target))?.owner,
+    restoreTarget: resource,
     snapshotPage: (target, before, signal, scope) =>
       resource(target).snapshotPage(before, signal, scope),
     receive(server, frame, accepted) {

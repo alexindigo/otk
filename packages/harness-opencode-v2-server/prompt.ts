@@ -280,6 +280,17 @@ export class V2Prompt implements PromptCapability {
         this.policy,
         operation?.signal,
       );
+      const readSession = () =>
+        client.read(
+          (api) => api.session.get({ sessionID: native }),
+          operation?.signal,
+          "control",
+        );
+      const busy = (live: typeof session) =>
+        millis(live.time?.busy) > millis(live.time?.idle);
+      // A drain is an immediate handoff when idle, not a second FIFO. A native
+      // run racing it may accept a same-selection prompt in its own inbox.
+      const effective = input.delivery === "idle" ? undefined : input.delivery;
       await applySelection(
         client,
         session,
@@ -303,20 +314,17 @@ export class V2Prompt implements PromptCapability {
               },
           });
         },
-        input.delivery === "queue"
+        input.delivery === "idle" || input.delivery === "queue"
           ? async () => {
             const inbox = await this.reader.inbox(
               input.sessionID,
               operation?.signal ?? client.signal,
             );
-            const live = await client.read(
-              (api) => api.session.get({ sessionID: native }),
-              operation?.signal,
-              "control",
-            );
+            const live = await readSession();
             if (
-              inbox.state !== "available" || inbox.items.length ||
-              millis(live.time.busy) > millis(live.time.idle)
+              inbox.state !== "available" || inbox.items.some((item) =>
+                item.type !== "synthetic"
+              ) || busy(live)
             ) {
               throw new OperationFailure(
                 "rejected",
@@ -334,13 +342,16 @@ export class V2Prompt implements PromptCapability {
       if (this.submitted && origin) {
         await this.submitted(input.sessionID, id, origin);
       }
+      const delivery = input.delivery === "idle" && busy(await readSession())
+        ? "queue"
+        : effective;
       const response = await client.effect(
         (api) =>
           api.session.prompt({
             sessionID: native,
             id,
             ...prepared,
-            ...(input.delivery ? { delivery: input.delivery } : {}),
+            ...(delivery ? { delivery } : {}),
           }),
         promptPost(operation),
       );

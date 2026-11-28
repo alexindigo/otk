@@ -140,6 +140,66 @@ function localSend() {
   };
 }
 
+Deno.test("an idle handoff that the native queues keeps its identity and cannot be recalled or dispatched twice", async () => {
+  let runnable = false, running = true, turns = 0;
+  let wake = () => {};
+  const owner = createSessionDelivery({
+    target: { sidecarId: "server", sessionID: "opcv2-root" },
+    title: () => "Busy race",
+    transcript: () => undefined,
+    working: () => running,
+    observeReady(listener) {
+      wake = listener;
+      return () => {};
+    },
+    withdraw() {
+      throw new Error("Recall must not reach native cancellation");
+    },
+  });
+  try {
+    const entry = localSend();
+    const { id, sessionID } = entry.message;
+    const reply = Promise.withResolvers<void>();
+    const outcome = await owner.send(
+      (dispatch) => {
+        dispatch();
+        turns++;
+        reply.resolve();
+        return Promise.resolve({
+          state: "queued",
+          delivery: "queue",
+          messageID: id,
+        });
+      },
+      entry,
+      id,
+      { outcome() {} },
+      {
+        prompt: { sessionID, messageID: id, mode: "normal", parts: [] },
+        ready: () => runnable ? "runnable" : "wait",
+      },
+    );
+    assertEquals(outcome, { kind: "accepted", messageID: id });
+    assertEquals(turns, 0);
+    const staleRecall = owner.presentation(id)?.recall;
+    assert(staleRecall);
+    runnable = true;
+    running = false;
+    wake();
+    await reply.promise;
+    await Promise.resolve();
+    assertEquals(owner.presentation(id)?.label, "Queued");
+    assertEquals(owner.presentation(id)?.recall, undefined);
+    staleRecall();
+    wake();
+    await Promise.resolve();
+    assertEquals(owner.snapshot().map(({ messageID }) => messageID), [id]);
+    assertEquals(turns, 1);
+  } finally {
+    owner.stop();
+  }
+});
+
 Deno.test("durable queue admission ends the send observation clock before transcript delivery", async () => {
   const f = fixture();
   const entry = localSend();
@@ -243,38 +303,42 @@ Deno.test("Stop waits for a dispatched receipt and never guesses an unconfirmed 
   assertEquals(unstarted(), []);
 });
 
-Deno.test("native reply evidence retires the unstarted send and settles its presentation", async () => {
-  const f = fixture();
-  const receipt = Promise.withResolvers<PromptReceipt>();
-  const seen: SendOutcome["kind"][] = [];
-  const pending = f.owner.send(
-    (dispatch) => {
-      dispatch();
-      return receipt.promise;
-    },
-    undefined,
-    "prompt",
-    {
-      outcome: (value) => {
-        seen.push(value.kind);
+for (const hasEntry of [true, false]) {
+  Deno.test(`native reply evidence retires unstarted work; ${hasEntry ? "a prompt settles immediately" : "an entry-less command awaits its exchange"}`, async () => {
+    const f = fixture();
+    const receipt = Promise.withResolvers<PromptReceipt>();
+    const entry = hasEntry ? localSend() : undefined;
+    const id = entry?.message.id ?? "prompt";
+    const seen: SendOutcome["kind"][] = [];
+    const pending = f.owner.send(
+      (dispatch) => {
+        dispatch();
+        return receipt.promise;
       },
-    },
-  );
-  let finished = false;
-  void pending.then(() => finished = true);
-  f.message("prompt", undefined, true);
-  try {
-    assertEquals(f.owner.state.unstarted.length, 0);
-    assertEquals(seen, ["committed", "started"]);
-    for (let i = 0; i < 5; i++) await Promise.resolve();
+      entry,
+      id,
+      {
+        outcome: (value) => {
+          seen.push(value.kind);
+        },
+      },
+    );
+    let finished = false;
+    void pending.then(() => finished = true);
+    f.message(id, undefined, true);
+    try {
+      assertEquals(f.owner.state.unstarted.length, 0);
+      assertEquals(seen, ["committed", "started"]);
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      assertEquals(finished, hasEntry);
+    } finally {
+      receipt.resolve({ messageID: id, state: "accepted" });
+      await pending;
+      f.owner.stop();
+    }
     assertEquals(finished, true);
-  } finally {
-    receipt.resolve({ messageID: "prompt", state: "accepted" });
-    await pending;
-    f.owner.stop();
-  }
-  assertEquals(finished, true);
-});
+  });
+}
 
 Deno.test("an unconfirmed Stop keeps custody recoverable without using a guessed ID", async () => {
   const calls: string[] = [];

@@ -111,10 +111,11 @@ for (const mode of ["prompt", "command"] as const) {
                 hasText: "did not provide a way to confirm its message",
               }),
             ).toHaveCount(1);
-            await expect(page.locator(".otk-composer-notice")).not
-              .toContainText(
-                "did not provide a way to confirm its message",
-              );
+            await expect(
+              page.locator(".otk-composer-notice").filter({
+                hasText: "did not provide a way to confirm its message",
+              }),
+            ).toHaveCount(0);
             await expect(page.getByRole("button", { name: "Check send" }))
               .toBeVisible();
           } else {

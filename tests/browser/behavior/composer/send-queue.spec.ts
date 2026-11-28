@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
+import type { Locator, Page, TestInfo } from "@playwright/test";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
@@ -23,11 +24,48 @@ const tags = { tag: ["@composer", "@messages", "@isolated"] };
 const turn = "Finish the current job before working on the follow-ups.";
 const reply = "The original job finished without interruption.";
 
-async function providerRequests(state: TestState) {
-  const { requests } = await state.observe<{ requests: unknown[] }>();
-  return requests.map((request) => JSON.stringify(request)).filter((body) =>
-    !body.includes("Generate a title for this conversation:")
-  );
+async function providerRequests(state: TestState, selected = false) {
+  const { requests, selectedRequests } = await state.observe<{
+    requests: unknown[];
+    selectedRequests: unknown[];
+  }>();
+  return (selected ? selectedRequests : requests).map((request) =>
+    JSON.stringify(request)
+  ).filter((body) => !body.includes("Generate a title for this conversation:"));
+}
+
+async function captureStates(
+  state: TestState,
+  page: Page,
+  info: TestInfo,
+  label: string,
+  recall?: Locator,
+) {
+  if (
+    state.controller.info!.version !== "2.2.6" && !recall &&
+    label !== "rejected"
+  ) return;
+  for (
+    const [theme, name] of [
+      ["otk-dark", "dark"],
+      ["otk-light", "linen"],
+      ["otk-light-stone", "stone"],
+    ]
+  ) {
+    await state.product("prefs.set", { key: "theme", value: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    await page.evaluate(() => document.fonts.ready.then(() => true));
+    if (recall) {
+      await recall.hover();
+      await expect(page.getByRole("tooltip").filter({ hasText: "Recall" }))
+        .toBeVisible();
+    }
+    await page.screenshot({
+      path: info.outputPath(`${label}-${name}.png`),
+      fullPage: true,
+      animations: "disabled",
+    });
+  }
 }
 
 for (const surface of ["bubble", "menu"] as const) {
@@ -49,6 +87,15 @@ for (const surface of ["bubble", "menu"] as const) {
       await expect(status).toHaveAttribute("data-status", "busy");
 
       const text = "Review the deployment checklist next.";
+      const first = "Keep this earlier queued follow-up.";
+      if (surface === "menu") {
+        await state.queue(["The earlier follow-up ran once."]);
+        await prompt(page, first);
+        await expect(
+          page.locator("[data-role=user]").filter({ hasText: first })
+            .getByText("Queued", { exact: true }),
+        ).toBeVisible();
+      }
       let attachment: string | null = null;
       if (surface === "menu") {
         const bytes = await page.evaluate(() => {
@@ -70,6 +117,10 @@ for (const surface of ["bubble", "menu"] as const) {
       });
       await expect(bubble.getByText("Queued", { exact: true })).toBeVisible();
       await expect(bubble).toHaveCount(1);
+      expect(
+        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
+      )
+        .toHaveLength(1);
       await expect(input(page)).toHaveValue("");
       if (surface === "menu") {
         await input(page).fill("Also check the rollback instructions.");
@@ -101,28 +152,7 @@ for (const surface of ["bubble", "menu"] as const) {
         expect(geometry.alignment).toBeLessThanOrEqual(1);
         expect(geometry.labelReadable).toBe(true);
         expect(geometry.adjacent).toBe(true);
-        for (
-          const [theme, name] of [
-            ["otk-dark", "dark"],
-            ["otk-light", "linen"],
-            ["otk-light-stone", "stone"],
-          ]
-        ) {
-          await state.product("prefs.set", { key: "theme", value: theme });
-          await expect(page.locator("html")).toHaveAttribute(
-            "data-otk-theme",
-            theme,
-          );
-          await page.evaluate(() => document.fonts.ready.then(() => true));
-          await recall.hover();
-          await expect(page.getByRole("tooltip").filter({ hasText: "Recall" }))
-            .toBeVisible();
-          await page.screenshot({
-            path: info.outputPath(`queued-recall-${name}.png`),
-            fullPage: true,
-            animations: "disabled",
-          });
-        }
+        await captureStates(state, page, info, "queued-recall", recall);
         await recall.click();
       }
       await expect(input(page)).toHaveValue(
@@ -141,12 +171,19 @@ for (const surface of ["bubble", "menu"] as const) {
       await expect(status).toHaveAttribute("data-status", "busy");
       expect(frames.sent.some(({ frame }) => frame.method === "session.abort"))
         .toBe(false);
+      expect(
+        frames.sent.some(({ frame }) => frame.method === "session.withdraw"),
+      )
+        .toBe(false);
       await state.release(held.gate);
       await settledNativeReply(state, id, reply);
+      if (surface === "menu") {
+        await settledNativeReply(state, id, "The earlier follow-up ran once.");
+      }
       await expect(status).toHaveAttribute("data-status", "idle");
       expect(
         (await messages(state, id)).filter(({ info }) => info.role === "user"),
-      ).toHaveLength(1);
+      ).toHaveLength(surface === "menu" ? 2 : 1);
       expect(
         (await providerRequests(state)).some((body) => body.includes(text)),
       ).toBe(false);
@@ -158,7 +195,7 @@ for (const busy of ["compaction", "turn"] as const) {
   test(
     `composer.send-queue-during-${busy}`,
     tags,
-    async ({ isolatedState: state, page }) => {
+    async ({ isolatedState: state, page }, info) => {
       const { id } = await state.native<{ id: string }>("/session", "POST", {
         title: `Follow-ups during ${busy}`,
         ...(busy === "compaction"
@@ -228,6 +265,7 @@ for (const busy of ["compaction", "turn"] as const) {
       await expect(
         bubble(text).getByRole("button", { name: "Recall", exact: true }),
       ).toHaveCount(0);
+      if (busy === "turn") await captureStates(state, page, info, "started");
       await state.release(second.gate);
       await settledNativeReply(state, id, "The release notes are reviewed.");
       await expect(queued(next)).toHaveCount(0);
@@ -262,7 +300,31 @@ test(
     await prompt(page, turn);
     const status = page.locator(`[data-session="${id}"]`);
     await expect(status).toHaveAttribute("data-status", "busy");
+    const first = "This earlier queued send must drain after reload.";
+    const firstReply = "The restored first queue item ran once.";
+    await state.queue([firstReply]);
+    await prompt(page, first);
+    const firstRow = page.locator("[data-message][data-role=user]").filter({
+      hasText: first,
+    });
+    await expect(firstRow.getByText("Queued", { exact: true })).toBeVisible();
+    const firstID = await firstRow.getAttribute("data-message");
+    expect(firstID).toBeTruthy();
     const text = "The queued prompt survives reload";
+    const image = await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 47;
+      canvas.height = 31;
+      canvas.getContext("2d")!.fillRect(2, 3, 6, 7);
+      return canvas.toDataURL("image/png");
+    });
+    const bytes = image.split(",")[1];
+    await upload(page, [{
+      name: "queued-proof.png",
+      mime: "image/png",
+      bytes,
+    }]);
+    await expect(readyChips(page)).toHaveCount(1);
     await prompt(page, text);
     const row = page.locator("[data-message][data-role=user]").filter({
       hasText: text,
@@ -276,21 +338,109 @@ test(
         frame.params?.messageID === messageID
       ).length;
     const originalAttempts = attempts();
+    const checkpoint = () =>
+      page.evaluate(() => ({
+        checkpoint: Object.entries(sessionStorage).find(([key]) =>
+          key.startsWith("otk.reload.v1:")
+        )?.[1],
+        storage: [Object.values(sessionStorage), Object.values(localStorage)]
+          .flat().join("\n"),
+      }));
     await page.reload();
     await expect(row).toHaveAttribute("data-message", messageID!);
     await expect(recall).toBeVisible();
+    // Reload can land at the tail, outside the first row's virtualized body.
+    // Acquire by the original identity, then verify the rendered text and state.
+    const restoredFirst = page.locator(`[data-message="${firstID}"]`);
+    await restoredFirst.scrollIntoViewIfNeeded();
+    await expect(restoredFirst).toContainText(first);
+    await expect(restoredFirst.getByText("Queued", { exact: true }))
+      .toBeVisible();
+    const saved = await checkpoint();
+    expect(saved.checkpoint).toContain(first);
+    expect(saved.checkpoint).toContain(text);
+    expect(saved.checkpoint).toContain("queued-proof.png");
+    expect(saved.storage).not.toContain(bytes);
     await input(page).fill("Draft typed after reload");
     await recall.click();
     await expect(input(page)).toHaveValue(
       `${text}\n\nDraft typed after reload`,
     );
+    await expect(readyChips(page)).toHaveCount(1);
+    await expect(readyChips(page).locator("img")).toHaveAttribute("src", image);
     await expect(status).toHaveAttribute("data-status", "busy");
     await state.release(held.gate);
     await settledNativeReply(state, id, reply);
+    await settledNativeReply(state, id, firstReply);
     expect(attempts()).toBe(originalAttempts);
-    expect(JSON.stringify(await messages(state, id))).not.toContain(text);
+    const native = await messages(state, id);
+    expect(JSON.stringify(native)).not.toContain(text);
+    expect(native.filter(({ info }) => info.id === firstID)).toHaveLength(1);
   },
 );
+
+test("composer.native-client-wins-idle-handoff", tags, async ({
+  isolatedState: state,
+  page,
+}, info) => {
+  const v2 = state.controller.info!.version === "2.2.6";
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Competing native send",
+  });
+  const frames = await wire(page);
+  await openSession(state, page, id);
+  const status = page.locator(`[data-session="${id}"]`);
+  await state.queue(["The initial turn is complete."]);
+  await prompt(page, "Set the same model and agent for the race.");
+  await settledNativeReply(state, id, "The initial turn is complete.");
+  await expect(status).toHaveAttribute("data-status", "idle");
+  frames.hold((frame) =>
+    frame.t === "inbox.patch" || frame.t === "inbox.snapshot"
+  );
+  const external = "Another client started work first.";
+  const held = await state.queue(["The other client's turn finished."], "held");
+  await state.native(`/session/${id}/prompt_async`, "POST", {
+    parts: [{ type: "text", text: external }],
+  });
+  await expect.poll(async () =>
+    (await providerRequests(state)).some((body) => body.includes(external))
+  ).toBe(true);
+  await expect(status).toHaveAttribute("data-status", "idle");
+  const text = "Keep this exact send when idle evidence races.";
+  const row = page.locator("[data-message][data-role=user]").filter({
+    hasText: text,
+  });
+  if (v2) await state.queue(["The same queued input ran once."]);
+  await prompt(page, text);
+  await expect(
+    row.getByText(v2 ? "Queued" : "Not sent: session busy", { exact: true }),
+  ).toBeVisible();
+  await expect(row.getByRole("button", { name: "Recall", exact: true }))
+    .toHaveCount(0);
+  const messageID = await row.getAttribute("data-message");
+  if (!v2) {
+    await expect(input(page)).toHaveValue(text);
+    await captureStates(state, page, info, "rejected");
+  }
+  frames.release();
+  await state.release(held.gate);
+  await settledNativeReply(
+    state,
+    id,
+    v2
+      ? "The same queued input ran once."
+      : "The other client's turn finished.",
+  );
+  await expect(status).toHaveAttribute("data-status", "idle");
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "session.prompt" && frame.params?.messageID === messageID
+    ),
+  ).toHaveLength(1);
+  expect(
+    (await messages(state, id)).filter(({ info }) => info.id === messageID),
+  ).toHaveLength(v2 ? 1 : 0);
+});
 
 test.describe("V2 native delivery options", () => {
   test.use({ profile: "composer-plan" });
@@ -353,6 +503,13 @@ test.describe("V2 native delivery options", () => {
     await settledNativeReply(state, id, "Plan queue item finished.");
     if (v2) expect((await native()).agent).toBe("plan");
     expect(changes()).toHaveLength(1);
+    if (v2) {
+      await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
+        "data-status",
+        "idle",
+      );
+      expect(await providerRequests(state, true)).toHaveLength(3);
+    }
   });
 });
 
@@ -416,7 +573,7 @@ for (const late of [false, true]) {
       ? "composer.late-send-observation-retires-failure"
       : "composer.send-loss-reported-once",
     tags,
-    async ({ isolatedState: state, page }) => {
+    async ({ isolatedState: state, page }, info) => {
       const { id } = await state.native<{ id: string }>("/session", "POST", {
         title: "Observe the original send",
       });
@@ -456,16 +613,16 @@ for (const late of [false, true]) {
         frames.received.filter((frame) => frame.ref?.key === request?.ref?.key);
       await expect.poll(() => sawNativeEffect().map((frame) => frame.progress))
         .toContainEqual(expect.objectContaining({ code: "prompt-attempted" }));
-      const notice = page.locator(".otk-toast").getByText(
-        "Checking whether sending prompt finished",
-        { exact: true },
-      );
+      const notice = page.getByRole("alert", {
+        name: /^Checking whether sending prompt finished\b/,
+      });
       const check = page.getByRole("button", {
         name: "Check send",
         exact: true,
       });
       await expect(notice).toHaveCount(1, { timeout: 20_000 });
       await expect(check).toHaveCount(1);
+      if (!late) await captureStates(state, page, info, "unconfirmed");
       if (late) {
         // Keep the transport result held. Native content alone must retire the notice.
         const results = frames.held.filter(({ frame, request }) =>
@@ -480,6 +637,8 @@ for (const late of [false, true]) {
         );
         await expect(notice).toHaveCount(0);
         await expect(check).toHaveCount(0);
+        await expect(page.getByText(answer, { exact: true })).toBeVisible();
+        await captureStates(state, page, info, "late-resolved");
         expect(results.length).toBeGreaterThan(0);
         for (const result of results) result.deliver();
       } else {

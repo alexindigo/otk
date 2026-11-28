@@ -48,13 +48,7 @@ for (const available of [true, false]) {
       await expect(record).toHaveCount(0);
       const editor = page.locator("textarea[name=prompt]");
       await editor.fill("Keep this draft when revealing the error");
-      // Trigger a failure from a different client. The active tab's exact send
-      // failures are now owned by its dismissible toast (D87), not this pointer.
-      await state.product("session.prompt", {
-        sessionID: "tstv1-core",
-        mode: "normal",
-        parts: [{ kind: "text", text: "External client send" }],
-      }).catch(() => {});
+      await editor.press("Enter");
       const notice = page.locator(".otk-composer-notice");
       const toast = page.locator(".otk-toast").filter({
         hasText: "Retained native failure",

@@ -45,7 +45,10 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
         variant: text(p, "variant", true),
       };
       if (p.delivery !== undefined) {
-        if (p.delivery !== "queue" && p.delivery !== "steer") {
+        if (
+          p.delivery !== "queue" && p.delivery !== "steer" &&
+          p.delivery !== "idle"
+        ) {
           throw new HarnessError("params", "Invalid prompt delivery mode");
         }
         input.delivery = p.delivery;

@@ -21,9 +21,9 @@ import {
   exactCount,
   type MergedEntry,
   NotificationHub,
+  type Operation,
   operationFailureNote,
   type OperationReportPort,
-  type Operation,
   type SessionDelivery,
   type SidecarState,
 } from "@otk/client";

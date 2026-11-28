@@ -50,14 +50,16 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
         hasText: "did not provide a way to confirm its message",
       });
       await expect(uncertainty).toHaveCount(1);
-      await expect(page.locator(".otk-composer-notice")).not.toContainText(
-        "did not provide a way to confirm its message",
-      );
+      await expect(
+        page.locator(".otk-composer-notice").filter({
+          hasText: "did not provide a way to confirm its message",
+        }),
+      ).toHaveCount(0);
       await uncertainty.getByRole("button", { name: "Dismiss notification" })
         .click();
       await expect(
         page.getByRole("button", { name: "Check send", exact: true }),
-      ).toBeVisible();
+      ).toHaveCount(0);
     } finally {
       const requests = frames.sent.map(({ frame }) => frame).filter((frame) =>
         ["session.command", "session.prompt", "projects.visit", "tasks.create"]
@@ -176,9 +178,11 @@ for (const origin of ["keyboard", "button"] as const) {
     let release: Promise<unknown> | undefined;
     const releaseReply = () => release ??= state.release(running.gate);
     frames.hold((frame, request) =>
-      frame.t === "request.result" && request?.method === "session.prompt" &&
-      request.params?.sessionID === target.id &&
-      (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      frame.t === "content" && frame.sessionID === target.id ||
+      frame.t === "load.chunk" &&
+        (frame.data as { kind?: string })?.kind === "message-page" ||
+      frame.t === "request.result" &&
+        ["session.prompt", "session.messages"].includes(request?.method ?? "")
     );
     await input.fill(first);
     await expect(send).toBeEnabled();
@@ -186,7 +190,11 @@ for (const origin of ["keyboard", "button"] as const) {
     try {
       if (origin === "keyboard") await input.press("Enter");
       else await send.click();
-      await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+      await expect.poll(() =>
+        frames.held.some(({ frame, request }) =>
+          frame.t === "request.result" && request?.method === "session.prompt"
+        )
+      ).toBe(true);
       await expect(send).toHaveAccessibleName("Stop");
       await expect(send).toBeEnabled();
       await expect(input).toHaveValue("");

@@ -80,7 +80,9 @@ function fixture(variant = "default") {
     model = { providerID: "fake", id: "scripted", variant },
     fail = "",
     busy = false,
-    queued = false;
+    queued = false,
+    race = false,
+    reads = 0;
   const submissions: { sessionID: string; messageID: string }[] = [];
   const operation: OperationContext = {
     signal: new AbortController().signal,
@@ -133,7 +135,9 @@ function fixture(variant = "default") {
             data: {
               id: "ses_root",
               location: { directory: "/repo" },
-              time: busy ? { busy: 2, idle: 1 } : { busy: 1, idle: 2 },
+              time: busy || race && ++reads > 1
+                ? { busy: 2, idle: 1 }
+                : { busy: 1, idle: 2 },
               agent,
               model,
             },
@@ -156,7 +160,9 @@ function fixture(variant = "default") {
       }
       return Promise.resolve(
         path.endsWith("/prompt")
-          ? Response.json({ data: {} })
+          ? Response.json({
+            data: race ? { id: body.id, delivery: body.delivery } : {},
+          })
           : new Response(null, { status: 204 }),
       );
     },
@@ -178,23 +184,43 @@ function fixture(variant = "default") {
     operation,
     busy: () => busy = true,
     queued: () => queued = true,
+    race: () => race = true,
     fail: (path: string) => {
       fail = path;
     },
   };
 }
-Deno.test("V2 queued selection never mutates a session with an active or queued predecessor", async () => {
+Deno.test("V2 idle handoff reports native queue admission when another client starts first", async () => {
+  const f = fixture();
+  f.race();
+  const messageID = "msg_0123456789abcdefghij";
+  const result = await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    messageID,
+    mode: "normal",
+    delivery: "idle",
+    parts: [{ kind: "text", text: "Do not replay this send" }],
+  }, f.operation);
+  assertEquals(result, { messageID, state: "queued", delivery: "queue" });
+  assertEquals(
+    f.calls.filter(({ path }) => path.endsWith("/prompt")).length,
+    1,
+  );
+});
+Deno.test("V2 idle handoff rejects a selection change before any effect if another client wins", async () => {
   for (const predecessor of ["busy", "queued"] as const) {
     const f = fixture();
     f[predecessor]();
-    await assertRejects(() =>
+    const failure = await assertRejects(() =>
       f.prompt.prompt({
         sessionID: "opcv2-ses_root",
         mode: "normal",
-        delivery: "queue",
+        delivery: "idle",
         agent: "plan",
         parts: [{ kind: "text", text: "Do not change the active turn" }],
       }, f.operation), OperationFailure);
+    assertEquals(failure.outcome, "rejected");
+    assertEquals(failure.code, "session.busy");
     assertEquals(f.calls.map(({ path }) => path.split("/").at(-1)), [
       "ses_root",
       "inbox",

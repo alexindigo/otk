@@ -39,7 +39,7 @@ test.describe("pre-message rejection", () => {
     const notice = page.locator(".otk-toast");
     await expect(notice).toHaveCount(1);
     await expect(notice.locator(".otk-toast-title")).toHaveText(
-      "Sending prompt failed",
+      /^Sending prompt failed\b/,
     );
     await expect(notice).toContainText("opencode.config.ts");
     await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
@@ -103,7 +103,7 @@ test.describe("pre-message rejection", () => {
     const notice = page.locator(".otk-toast");
     await expect(notice).toHaveCount(1);
     await expect(notice.locator(".otk-toast-title")).toHaveText(
-      "Sending prompt failed",
+      /^Sending prompt failed\b/,
     );
     await expect(notice.getByRole("button", { name: "Dismiss notification" }))
       .toBeVisible();

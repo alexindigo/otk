@@ -191,7 +191,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     const payload = frames.sent.find(({ frame }) =>
       frame.method === "session.prompt"
     )!.frame.params!;
-    expect(payload).toHaveProperty("delivery", "queue");
+    expect(payload).toHaveProperty("delivery", "idle");
 
     // Prevent reconnection while closing the actual product socket.
     await page.context().setOffline(true);

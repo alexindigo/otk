@@ -255,7 +255,10 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       const verdict = primary.verdict("steer");
       return verdict.available && props.deliveryHint?.()?.steer
         ? { available: true as const }
-        : { available: false as const, reason: verdict.reason ?? "No active turn to steer" };
+        : {
+          available: false as const,
+          reason: verdict.reason ?? "No active turn to steer",
+        };
     },
     async run() {
       await activate("steer");
