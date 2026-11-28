@@ -208,8 +208,10 @@ test.describe("pending input without transcript rows", () => {
   }, async ({ isolatedState: state, page }) => {
     await page.goto(`${state.url}/#/local/tstv1-core`);
     const pane = page.getByRole("region", { name: "Session", exact: true });
-    const question = pane.locator(".otk-composer-slot .otk-question-dock");
-    const field = pane.locator("textarea[name=prompt]");
+    const slot = pane.locator(".otk-composer-slot");
+    const composer = slot.locator(".otk-composer");
+    const question = slot.locator(".otk-question-dock");
+    const field = promptBox(page).and(composer.locator(".otk-prompt-input"));
     const gaps = () =>
       pane.evaluate((element) => {
         const paneBounds = element.getBoundingClientRect();
@@ -228,13 +230,21 @@ test.describe("pending input without transcript rows", () => {
       "data-message-count",
       "0",
     );
+    await expect(composer).toHaveAttribute("data-takeover", "true");
+    await expect(field).toBeAttached();
     await expect(field).toBeHidden();
+    const original = await field.elementHandle();
     await expect.poll(async () => Math.abs((await gaps()).below))
       .toBeLessThanOrEqual(1);
     expect((await gaps()).overlap).toBeLessThanOrEqual(.5);
     await question.getByRole("button", { name: "Skip", exact: true }).click();
     await expect(question).toHaveCount(0);
     await expect(field).toBeVisible();
+    await expect(composer).toHaveAttribute("data-takeover", "false");
+    expect(
+      await field.evaluate((element, before) => element === before, original),
+    )
+      .toBe(true);
     await expect.poll(async () => (await gaps()).below).toBeGreaterThan(1);
     await expect.poll(async () => {
       const { above, below } = await gaps();
