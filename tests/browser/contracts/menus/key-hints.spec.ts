@@ -97,6 +97,12 @@ test.describe("live hints", () => {
       ).toBe(1);
       await expect(lamp).toHaveAttribute("data-state", "none");
       await prompt(page).fill("Inspect reset shortcut hints");
+      await expect(button).toHaveAttribute("aria-description", reboundTitle);
+      await state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action: "hold",
+      });
+      await expect(lamp).toHaveAttribute("data-state", "working");
       await expect(button).toHaveAttribute(
         "aria-description",
         `${reboundTitle} Queues after current work`,
