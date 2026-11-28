@@ -11,7 +11,26 @@ import {
 } from "../features/context-menu.ts";
 import { contextTargets } from "./context-target.ts";
 import CommandMenu from "./CommandMenu.tsx";
-import type { PopoverControl, PopoverOpenReason } from "./surface/Popover.tsx";
+import {
+  anchorBounds,
+  type PopoverControl,
+  type PopoverOpenReason,
+} from "./surface/Popover.tsx";
+
+/** Translate a completed long press into the same mouse-context intent. */
+export function contextMenuAtCenter(origin: HTMLElement) {
+  const { left, top, width, height } = anchorBounds(origin);
+  origin.dispatchEvent(
+    new MouseEvent("contextmenu", {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      button: 2,
+      clientX: left + width / 2,
+      clientY: top + height / 2,
+    }),
+  );
+}
 
 /** One listener owner per shell. Targets declare data; commands own behavior. */
 export default function ContextMenu(
@@ -79,7 +98,7 @@ export default function ContextMenu(
       path.push(node);
       if (node === props.root) break;
     }
-    const rect = origin.getBoundingClientRect();
+    const rect = anchorBounds(origin);
     open(
       path,
       rect.left,

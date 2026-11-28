@@ -3,6 +3,7 @@ import { tooltip } from "./tooltip.ts";
 import {
   collectionState,
   createInlineRename,
+  createProjectOrderAnnouncement,
   type Disclosures,
   type DisclosureState,
   errorFeedback,
@@ -11,6 +12,9 @@ import {
   type ProjectBranch,
   projectBranchPresentation,
   projectGroup,
+  projectRepository as repository,
+  projectRepositoryKey as repositoryKey,
+  projectSections,
   projectTree,
   treePaths,
 } from "@otk/client";
@@ -82,8 +86,10 @@ import {
   useCommandPorts,
 } from "../keyboard/context.tsx";
 import CommandMenu from "./CommandMenu.tsx";
+import { contextMenuAtCenter } from "./ContextMenu.tsx";
 import SidebarRail from "./SidebarRail.tsx";
 import { contextTarget } from "./context-target.ts";
+import { afterFocusLayout } from "../keyboard/focus.ts";
 import { TreeNode } from "./Tree.tsx";
 import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
 import SidebarTimer from "./SidebarTimer.tsx";
@@ -165,7 +171,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       title: () =>
         inactiveOpen() ? "Hide inactive projects" : "Show inactive projects",
     },
-    enabled: () => !collapsed() && inactiveRows().length > 0,
+    enabled: () => !collapsed() && projectLists().inactiveCount > 0,
     run: () => inactiveDisclosure.set(!inactiveOpen()),
   });
   const hints = commandHints(ports);
@@ -290,16 +296,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         ),
     },
   );
-  const discovered = () =>
-    props.projects.filter((p) => projectGroup(p) === "discovered");
-  const rows = () => props.projects.filter((p) => projectGroup(p) === "active");
-  const inactiveRows = () =>
-    props.projects.filter((p) => projectGroup(p) === "inactive");
-  const repository = (p: ProjectRow) =>
-    p.topology?.canonicalRoot ?? p.directory;
-  const repositoryKey = (p: ProjectRow) =>
-    JSON.stringify([p.sidecarId, repository(p)]);
-  const liveRows = createMemo(() => projectTree(rows()));
+  const projectLists = createMemo(() => projectSections(props.projects));
+  const liveRows = () => projectLists().active;
   type ProgramSection = {
     key: string;
     sidecarId: string;
@@ -350,17 +348,17 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     section === "Active"
       ? liveRows()
       : section === "Inactive"
-      ? projectTree(inactiveRows())
-      : projectTree(
-        discovered().filter((p) => discoveredOpen() || p.status !== "none"),
-      );
+      ? projectLists().inactive
+      : discoveredOpen()
+      ? projectLists().discovered
+      : projectLists().discoveredAttention;
   const headings = new Map<string, HTMLDivElement>();
   const focusButtons = new Map<string, HTMLButtonElement>();
   const rowLifetimes = new Map<string, symbol>();
   const programHeadings = new Map<string, HTMLDivElement>();
   const programButtons = new Map<string, HTMLButtonElement>();
   const rowErrors = new Map<string, (cause: unknown) => void>();
-  const [orderStatus, setOrderStatus] = createSignal("");
+  const orderStatus = createProjectOrderAnnouncement(solidState);
   const [programError, setProgramError] = createSignal<FailureValue>("");
   const connectedProgram = (sidecar: string) =>
     props.ready && props.mutateProgram && props.programs?.(sidecar).ready &&
@@ -457,7 +455,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   ) => {
     const before = getProgram(target);
     if (!before || !props.mutateProgram) return;
-    setOrderStatus("");
+    orderStatus.begin();
     await props.mutateProgram(target.sidecarId, "programs.move", {
       id: target.id,
       ...position,
@@ -465,11 +463,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     const programs = currentPrograms(target.sidecarId);
     const index = programs.findIndex((program) => program.id === target.id);
     if (index >= 0) {
-      setOrderStatus(
-        `${programs[index].name} moved to position ${
-          index + 1
-        } of ${programs.length}`,
-      );
+      orderStatus.position(programs[index].name, index, programs.length);
     }
   };
   type ProgramStep = ProgramTarget & { delta: -1 | 1 };
@@ -563,7 +557,13 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       row.sidecarId === input.sidecarId && row.directory === input.directory &&
       assignable(row)
     );
-  const [pickerRow, setPickerRow] = createSignal<Assignable>();
+  // A transient menu holds its invoking identity, not a copy of the project.
+  const [pickerKey, setPickerKey] = createSignal<string>();
+  const pickerRow = () =>
+    props.projects.find((row): row is T & Assignable =>
+      assignable(row) &&
+      JSON.stringify([row.sidecarId, row.directory]) === pickerKey()
+    );
   let picker: ListPickerControl | undefined;
   const pickerLabel = "Move to program";
   const assign = async (
@@ -572,7 +572,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     position?: ProjectMoveTarget,
   ) => {
     if (!props.mutateProgram) return;
-    setOrderStatus("");
+    orderStatus.begin();
     await props.mutateProgram(row.sidecarId, "programs.assign", {
       project: row.otkProjectID,
       program: id,
@@ -582,10 +582,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       ? getProgram({ sidecarId: row.sidecarId, id })?.name
       : OTHER_PROGRAM;
     if (label) {
-      setOrderStatus(
-        `${
-          row.displayName ?? checkoutLabel(row.directory, row.summary)
-        } moved to ${label}`,
+      orderStatus.assigned(
+        row.displayName ?? checkoutLabel(row.directory, row.summary),
+        label,
       );
     }
   };
@@ -602,13 +601,11 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       const row = pickerProject(input);
       const key = selectionKey(input);
       const origin = key && focusButtons.get(key);
-      if (!row || !origin) return;
-      const { right, bottom } = (headings.get(key!) ?? origin)
-        .getBoundingClientRect();
-      setPickerRow(() => row);
+      if (!key || !row || !origin) return;
+      setPickerKey(key);
       setProgramError("");
       picker?.open(
-        { x: right, y: bottom, origin, returnTo: origin },
+        { bottomRight: headings.get(key) ?? origin, origin, returnTo: origin },
         ports.keyboard?.focusOwner.modality() === "pointer"
           ? "pointer"
           : "keyboard",
@@ -677,19 +674,18 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         !pointer && origin?.matches(":focus-visible"),
       )
       : undefined;
-    setOrderStatus("");
+    orderStatus.begin();
     await props.onMove(row.sidecarId, { id: row.otkProjectID, ...target });
-    queueMicrotask(() => {
+    afterFocusLayout(() => {
       restore?.(focusable(key), origin);
       const nodes = peers(section, row.sidecarId);
       const index = nodes.findIndex((node) => node.key === key);
-      if (index >= 0) {
-        setOrderStatus(
-          `${
-            row.displayName ?? checkoutLabel(row.directory, row.summary)
-          } moved to position ${index + 1} of ${nodes.length} in ${name}`,
-        );
-      }
+      orderStatus.position(
+        row.displayName ?? checkoutLabel(row.directory, row.summary),
+        index,
+        nodes.length,
+        name,
+      );
     });
   }
   type Step = { sidecarId?: string; directory?: string; delta: -1 | 1 };
@@ -860,24 +856,11 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       if (groupIn(over)?.sidecarId === sidecar) return over;
     },
     scroller: () => scroller,
-    scrollBy: (delta) => {
-      if (scroller) scrollLease?.owner.input(scroller.scrollTop + delta);
-    },
+    scrollBy: (delta) => scrollLease?.owner.input({ delta }),
     move: commitDrop,
     menu: (key) => {
       const origin = focusable(key) ?? programButtons.get(key);
-      if (!origin) return;
-      const { left, top, width, height } = origin.getBoundingClientRect();
-      origin.dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          composed: true,
-          cancelable: true,
-          button: 2,
-          clientX: left + width / 2,
-          clientY: top + height / 2,
-        }),
-      );
+      if (origin) contextMenuAtCenter(origin);
     },
     failure: (key, cause) => {
       const present = rowErrors.get(key);
@@ -887,21 +870,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         );}
     },
   });
-  const archiveOwners = createMemo(() => {
-    const owners = new Map<string, ProjectBranch<ProjectRow>>();
-    for (const node of liveRows()) {
-      const key = repositoryKey(node.project);
-      if (owners.get(key)?.project.directory !== repository(node.project)) {
-        owners.set(key, node);
-      }
-    }
-    return owners;
-  });
   const archivedRows = (repo: ProjectRow) =>
-    props.projects.filter((p) =>
-      projectGroup(p) === "archived" && p.sidecarId === repo.sidecarId &&
-      repository(p) === repository(repo)
-    );
+    projectLists().archives.get(repositoryKey(repo)) ?? [];
   type BranchRow =
     & {
       key: string;
@@ -1064,7 +1034,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                 root={node()}
                 section={scope()}
                 archive={section.name === "Active" &&
-                    archiveOwners().get(repositoryKey(node().project))?.key ===
+                    projectLists().archiveParents.get(
+                        repositoryKey(node().project),
+                      )?.key ===
                       node().key
                   ? node().project
                   : undefined}
@@ -1190,19 +1162,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       />
     );
   }
-  const orphanArchives = createMemo(() => {
-    const live = new Set(rows().map(repositoryKey));
-    const repos = new Map<string, ProjectRow>();
-    for (const project of props.projects) {
-      if (
-        projectGroup(project) === "archived" &&
-        !live.has(repositoryKey(project))
-      ) {
-        repos.set(repositoryKey(project), project);
-      }
-    }
-    return [...repos.values()];
-  });
+  const orphanArchives = () => projectLists().orphanArchives;
   function Archive(
     section: {
       repo: ProjectRow;
@@ -1321,7 +1281,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     createEffect(editing, (active, before) => {
       if (!active && before) {
         const returnFocus = restoreRename;
-        queueMicrotask(() => {
+        afterFocusLayout(() => {
           if (!editing()) returnFocus?.(openButton, root);
         });
       }
@@ -1696,7 +1656,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       }
     >
       <span role="status" aria-live="polite" class="otk-project-order-status">
-        {orderStatus()}
+        {orderStatus.text()}
       </span>
       <Show
         when={programSections().length}
@@ -1729,7 +1689,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       <For each={orphanArchives()} keyed={repositoryKey}>
         {(repo) => <ProjectGroup archive={repo()} />}
       </For>
-      <Show when={discovered().length}>
+      <Show when={projectLists().discoveredCount}>
         <SectionHeader
           sidebar
           path={[]}
@@ -1739,8 +1699,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           tooltip={`Discovered projects - ${
             discoveredOpen() ? "hide" : "show"
           } projects found on the server.`}
-          description={`Discovered projects, ${discovered().length}`}
-          count={discovered().length}
+          description={`Discovered projects, ${projectLists().discoveredCount}`}
+          count={projectLists().discoveredCount}
           compact={collapsed()}
           open={discoveredOpen()}
           onOpen={(value) =>
@@ -1762,7 +1722,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           <Branches name="Discovered" />
         </section>
       </Show>
-      <Show when={!collapsed() && inactiveRows().length}>
+      <Show when={!collapsed() && projectLists().inactiveCount}>
         <SectionHeader
           sidebar
           path={[]}
@@ -1770,7 +1730,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           headerClass="otk-inactive-toggle"
           label="Inactive"
           tooltip={hints.tooltip("projects.inactive")}
-          count={inactiveRows().length}
+          count={projectLists().inactiveCount}
           open={inactiveOpen()}
           onOpen={(value) =>
             void inactiveDisclosure.set(value).catch((error) =>
@@ -1809,7 +1769,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         count={(id) =>
           pickerRow() ? countProgram(pickerRow()!.sidecarId, id) : 0}
         control={(control) => picker = control}
-        onClose={() => setPickerRow(undefined)}
+        onClose={() => setPickerKey(undefined)}
         onPick={(id) => {
           const row = pickerRow();
           if (row) {
@@ -1827,10 +1787,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             name,
             projects: [row.otkProjectID],
           });
-          setOrderStatus(
-            `${
-              row.displayName ?? checkoutLabel(row.directory, row.summary)
-            } moved to ${name}`,
+          orderStatus.assigned(
+            row.displayName ?? checkoutLabel(row.directory, row.summary),
+            name,
           );
         }}
       />

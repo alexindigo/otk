@@ -11,7 +11,16 @@ import {
 } from "@otk/protocol";
 import { projectTabGroups } from "./tab-groups.ts";
 import { treePaths } from "./tree-paths.ts";
+import { type CollectionState, collectionState } from "./collection-state.ts";
 export type { SessionListRow } from "@otk/protocol";
+
+/** Readiness of an injected standalone snapshot, not of the live list resource. */
+export function snapshotSessionContents(
+  entries: readonly IndexMetadata[] | undefined,
+  rows: readonly SessionListRow[],
+): CollectionState {
+  return collectionState(entries !== undefined, rows.length);
+}
 
 type SessionTreeBranch = {
   key: string;

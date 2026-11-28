@@ -108,6 +108,9 @@ export interface ShellView {
 }
 export interface ShellNavigation {
   state: ShellNavigationState;
+  projectLanding():
+    | import("./collection-state.ts").CollectionState
+    | "unavailable";
   subscribe(listener: (state: ShellNavigationState) => void): () => void;
   navigate(selection: Selection): boolean;
   back(): boolean;
@@ -606,6 +609,14 @@ export function createShellNavigation(o: {
     return true;
   };
   return {
+    projectLanding() {
+      const { project, projectSelection } = store.state;
+      return projectSelection === "unavailable"
+        ? "unavailable"
+        : project
+        ? resources.projectContents(project)
+        : "loading";
+    },
     state: store.state,
     subscribe: store.subscribe,
     navigate: (target) => navigate(target, undefined, true),
