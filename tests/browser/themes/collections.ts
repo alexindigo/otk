@@ -931,16 +931,19 @@ export async function collections456(input: Inputs) {
               send: (method, params = {}) =>
                 cdp.send(method as Parameters<CDPSession["send"]>[0], params),
             },
-            ".otk-tabs-panel[data-active=true] [data-otk-selection],.otk-question-dock .otk-tabs-strip [data-otk-selection]",
+            ".otk-question-dock .otk-tabs-steps [role=tab]",
           );
-          expect(items.length).toBeGreaterThanOrEqual(5);
+          expect(items).toHaveLength(3);
           for (const item of items) {
             expect(item.shift).toBe(0);
-            if (item.orientation === "vertical") {
-              expect([item.w, item.h]).toEqual([3, 14]);
-              expect(item.centred).toBeLessThanOrEqual(.5);
-            } else expect(item.h).toBe(2);
+            expect(item.orientation).toBe("horizontal");
+            expect(item.h).toBe(2);
           }
+          const choices = panel.locator(".otk-choice-frame");
+          expect(await choices.count()).toBeGreaterThanOrEqual(2);
+          await expect(choices.locator(".otk-choice-mark")).toHaveCount(
+            await choices.count(),
+          );
           await panel.locator("textarea").fill("My own output");
           // V3's approved native field owns its focus paint, not the option row.
           await expect(panel.locator("textarea")).toHaveCSS(
@@ -952,6 +955,8 @@ export async function collections456(input: Inputs) {
               "outline-style",
               "none",
             );
+          await expect(panel.locator("[data-question-row]:has(textarea)"))
+            .toHaveCSS("box-shadow", /inset/);
           expect(
             await panel.locator("textarea").evaluate(
               (el) => {
@@ -1026,7 +1031,8 @@ export async function collections456(input: Inputs) {
         await dock.locator(".otk-permission-actions button").first().click();
       } else {
         await dock.getByRole("tab").last().click();
-        await dock.locator(".otk-question-submit").click();
+        await dock.getByRole("button", { name: "Send answers", exact: true })
+          .click();
       }
       await expect(page.locator(".otk-takeover-notice .is-pending"))
         .toBeVisible();

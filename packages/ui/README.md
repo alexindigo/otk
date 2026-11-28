@@ -644,10 +644,10 @@ agent/model, matching its wire projection. Unknown catalog metadata preserves
 and displays a restored variant rather than silently dropping it. Palette-native
 slash execution shares the same readiness and projection.
 
-`ChoiceFrame` in FormField owns the bordered label/detail frame for ordinary,
-custom-answer and typed-form choices. It imports its own paint, binds selection
-through the shared state class, and accepts an editor and a trailing accessory.
-QuestionDock supplies behaviour only; it no longer activates option styling.
+`FormChoices` owns the shared list border and row dividers. `ChoiceFrame`
+renders each option with a leading mark and inline label/detail or editor, binds
+selection through the shared state class and accepts a trailing accessory.
+QuestionDock supplies values and intents, not another choice presentation.
 
 `ListPicker` is the shared, data-injected interaction component inside
 `Popover`: typed groups/items/values, selected key, optional
@@ -757,17 +757,17 @@ completions never add a title count. Successful completion-only intervals borrow
 a footer junction instead of adding a status row; direct reveal opens the same
 retained interval. Read-only helper transcripts mount those same attention
 owners; only prompt submission is unavailable. With no active takeover, helpers
-mount no empty composer. That same owner provides composer availability to
-takeover headers, so draft-kept copy appears only when the open session offers a
-composer. Permission docks and notifications share RequestAge presentation and
-the client's requestIdle formatter/resumption threshold, using the asking
-session's activity clock rather than request age. Permission and question
-surfaces replace the composer with a raised, bordered, 20px-radius Takeover and
-a common blocked-light header. Consumer-supplied session location names the
-project/task; question tabs/options use shared underline/pointer primitives.
-Static keyboard hints are in titles, Keys and the palette, not the surface.
-Question step/collapse changes focus a visible option or review action; leaving
-an own-answer field focuses Answer. Arrival does not focus an answer action.
+mount no empty composer. That same owner supplies the open session's draft
+presence, so draft-kept copy appears only while an unsent draft is retained.
+Permission docks and notifications share RequestAge presentation and the
+client's requestIdle formatter/resumption threshold, using the asking session's
+activity clock rather than request age. Permission and question surfaces replace
+the composer with a raised, bordered, 20px-radius Takeover and a common
+blocked-light header. Consumer-supplied session location names the project/task;
+question tabs/options use shared underline/pointer primitives. Static keyboard
+hints are in titles, Keys and the palette, not the surface. Question
+step/collapse changes focus a visible option or review action; leaving an
+own-answer field focuses Answer. Arrival does not focus an answer action.
 Takeover layout sections are programmatic-only landmarks, not Tab stops. The
 prompt restores its own input when a takeover releases focus to the document,
 while preserving focus the reader moved elsewhere. Shared focus paint admits

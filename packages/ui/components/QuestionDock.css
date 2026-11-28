@@ -8,20 +8,41 @@
   width: 100%;
 }
 .otk-question-text {
+  margin: 0;
   font-size: var(--text-prose);
   line-height: var(--line-prose);
+  font-weight: 500;
+  color: var(--otk-fg);
+  overflow-wrap: anywhere;
+}
+.otk-question-text .otk-muted {
+  font-weight: 400;
 }
 .otk-question-peek {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  color: var(--otk-fg-2);
+  font-size: var(--text-ui);
+  line-height: var(--line-ui);
+  font-weight: 400;
 }
-.otk-question-submit {
-  margin-left: auto;
+.otk-question-topic {
+  color: var(--otk-fg-2);
 }
 .otk-question-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  gap: var(--space-1);
+}
+.otk-question-send {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.otk-question-send .otk-question-primary {
+  min-block-size: var(--send-button-size);
+  padding-inline: calc(14 * var(--otk-unit));
 }

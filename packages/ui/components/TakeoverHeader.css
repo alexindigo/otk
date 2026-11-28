@@ -1,23 +1,39 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
-.otk-takeover-header {
+.otk-takeover-heading {
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+.otk-takeover-header,
+.otk-takeover-end {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: var(--space-2);
+  min-inline-size: 0;
+}
+.otk-takeover-header {
+  min-block-size: var(--control-size);
 }
 .otk-takeover-header h2 {
   margin: 0;
   color: var(--otk-fg);
   font: 600 var(--text-ui)/var(--line-ui) var(--font-ui);
+  flex: 0 1 auto;
+}
+.otk-takeover-end {
+  margin-inline-start: auto;
+  gap: var(--space-1);
 }
 .otk-takeover-where,
 .otk-permission-child,
 .otk-draft-kept {
-  color: var(--otk-fg-3);
+  color: var(--otk-fg-2);
   font-size: var(--text-meta);
 }
-.otk-draft-kept {
-  margin-left: auto;
+@container takeover (inline-size < 34em) {
+  .otk-takeover-where,
+  .otk-draft-kept {
+    display: none;
+  }
 }
 .otk-takeover-chevron {
   transition: transform 0.15s;
@@ -28,4 +44,41 @@
 .otk-takeover-chevron {
   width: calc(16 * var(--otk-unit));
   height: calc(16 * var(--otk-unit));
+}
+.otk-takeover-signal {
+  --dot: calc(3 * var(--otk-unit));
+  --pitch: calc(8 * var(--otk-unit));
+  --light: calc(180 * var(--otk-unit));
+  block-size: var(--pitch);
+  margin-block: calc(2 * var(--otk-unit)) var(--space-1);
+  display: grid;
+  grid-template: 100% / var(--light);
+  overflow: clip;
+  container-type: inline-size;
+  background: color-mix(in srgb, var(--takeover-signal) 55%, transparent);
+  mask: radial-gradient(
+    circle calc(var(--dot) / 2 + .5px),
+    #000 calc(var(--dot) / 2 - .5px),
+    transparent
+  ) 0 50% / var(--pitch) var(--pitch) space no-repeat;
+}
+.otk-takeover-signal > i {
+  grid-area: 1 / 1;
+  background: linear-gradient(to right, transparent, var(--takeover-signal) 70%,
+    color-mix(in srgb, var(--takeover-signal) 30%, white) 92%, transparent);
+  translate: calc(-1 * var(--light)) 0;
+  animation: otk-takeover-sweep 1.6s ease-out 1 both;
+}
+@keyframes otk-takeover-sweep {
+  to {
+    translate: 100cqi 0;
+  }
+}
+:root[data-otk-animations-off] .otk-takeover-signal > i {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .otk-takeover-signal > i {
+    display: none;
+  }
 }
