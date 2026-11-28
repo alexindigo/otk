@@ -217,7 +217,7 @@ export default function SessionView(props: {
       hasRecord,
     );
   });
-  const rollbackState = () => rollbackPresentation().state;
+  const rollbackState = () => rollbackPresentation().recordState;
   const revertRecords = createRevertRecordProjection();
   const displayedRecords = createMemo(() =>
     revertRecords(projection(), rollbackState())
@@ -1169,18 +1169,9 @@ export default function SessionView(props: {
                                                     />
                                                     <Show
                                                       when={props.rollback &&
-                                                        rollbackState()
-                                                            .confirmation
-                                                            ?.messageID ===
-                                                          message().id &&
-                                                        (rollbackState()
-                                                              .phase ===
-                                                            "confirming" ||
-                                                          rollbackState()
-                                                                  .phase ===
-                                                                "failed" &&
-                                                            !rollbackState()
-                                                              .record)}
+                                                        rollbackPresentation()
+                                                            .confirmationMessageID ===
+                                                          message().id}
                                                     >
                                                       <RevertConfirmation
                                                         owner={props.rollback!}

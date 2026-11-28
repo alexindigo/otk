@@ -30,12 +30,15 @@ work or navigating through the owned Reload action.
 entry collection. Normal Send captures its request identity and native message
 ID together before preparation, publishes the ordinary user message immediately,
 then commits that entry on native identity evidence, including evidence
-preceding acknowledgement. Pending and failed entries survive reconnect and OTK
-process replacement in the open browser; no prompt payload is persisted in
-server request receipts. Cooling releases committed local bindings, while
-unresolved input stays owned by its entry. The ten-second observation bound
-starts at Send. Timeout Retry only reacquires existing source; definitive
-refusal offers an explicit send retry.
+preceding acknowledgement. A local rank places input after acquired source
+without setting native `sourceOrder`. The first native message header replaces
+that rank with source chronology, keeping the same request-keyed row. Native
+part evidence can commit delivery but does not supply header chronology. Pending
+and failed entries survive reconnect and OTK process replacement in the open
+browser; no prompt payload is persisted in server request receipts. Cooling
+releases committed local bindings, while unresolved input stays owned by its
+entry. The ten-second observation bound starts at Send. Timeout Retry only
+reacquires existing source; definitive refusal offers an explicit send retry.
 
 The delivery callback marks the native dispatch boundary. A refusal before that
 boundary retires only the unsubmitted local entry, retaining the draft and its
@@ -1140,20 +1143,21 @@ rewriting stored data.
 
 `revert(target, messageID)` and `restore(target)` use the same captured-target
 `act` owner. `createSessionRevert({session, actions, drafts, status, factory?})`
-owns a boundary-keyed flow per session: confirming, staging, staged, saving,
-saved, failed and restoring. Revert and Undo first publish the actual message
-identities for confirmation. Only Confirm starts a native mutation; Cancel sends
-nothing. A changed preview requires confirmation again. The authoritative native
-publication still settles the action, never its RPC result alone. The same owner
-ingests reverts staged by another client. Dismissal is a separate browser-stored
-choice per server, session and boundary, with no native effect; clear or commit
-retires the record. `dispose` releases its subscriptions. The owner's published
-phase gives an active native mutation priority over background archive outcomes
-until authoritative reconciliation settles. A late save success or failure
-cannot replace an ongoing Restore with saved/failed UI. Its target-bound `ready`
-port joins authoritative publication and draft settlement, not merely native RPC
-completion. SessionActions borrows that wait and joins its own in-flight native
-boundary changes before any committing submission or Compact.
+owns the current confirmation or native mutation separately from the staged
+record and its browser-copy status. Revert and Undo first publish the actual
+message identities for confirmation. Only Confirm starts a native mutation;
+Cancel sends nothing. A changed preview requires confirmation again. The
+authoritative native publication still settles the action, never its RPC result
+alone. The same owner ingests reverts staged by another client. Dismissal is a
+separate browser-stored choice per server, session and boundary, with no native
+effect; clear or commit retires the record. `dispose` releases its
+subscriptions. Archive observations and async capture outcomes update only the
+exact record that owns the copy. Its transcript projection keeps that record's
+messages while confirmation owns the preview and feedback and an active mutation
+owns progress. Its target-bound `ready` port joins authoritative publication and
+draft settlement, not merely native RPC completion. SessionActions borrows that
+wait and joins its own in-flight native boundary changes before any committing
+submission or Compact.
 
 After confirmation, Undo targets the last visible prompt, interrupts a working
 captured session, then remains pending until authoritative idle before

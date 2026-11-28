@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import {
+  type BranchHistoryState,
   createDrafts,
   createSessionRevert,
   createState,
   emptyContent,
+  revertPresentation,
   type SessionState,
 } from "@otk/client";
 import type { ContentSession, Message, RevertInfo } from "@otk/protocol";
@@ -35,7 +37,10 @@ const info = (revert?: RevertInfo): ContentSession => ({
   archived: false,
   revert,
 });
-function fixture(acquireBoundary = false) {
+function fixture(
+  acquireBoundary = false,
+  branchHistory?: Parameters<typeof createSessionRevert>[0]["branchHistory"],
+) {
   const session = createState<SessionState>({
     selection: { sidecarId: "local", sessionID: "a" },
     latestPrompt: { id: "p2" },
@@ -47,7 +52,9 @@ function fixture(acquireBoundary = false) {
     continuity: "ready",
   });
   const calls: string[] = [], drafts = createDrafts();
+  let refused: Error | undefined;
   const owner = createSessionRevert({
+    branchHistory,
     session: {
       ...session,
       ...(acquireBoundary && {
@@ -69,6 +76,7 @@ function fixture(acquireBoundary = false) {
       abort: () => Promise.resolve(),
       revert: (_target, id) => {
         calls.push(id);
+        if (refused) return Promise.reject(refused);
         return Promise.resolve(info(reverted(id)));
       },
       restore: () => {
@@ -77,11 +85,146 @@ function fixture(acquireBoundary = false) {
       },
     },
   });
-  return { session, calls, drafts, owner };
+  const stage = (boundary: string, remaining: string[]) => {
+    session.update((state) => {
+      state.content.revert = reverted(boundary);
+      state.content.messages = remaining.map(message);
+      const id = remaining.at(-1);
+      state.latestPrompt = id ? { id } : undefined;
+      state.clock = { epoch: `rollback-${boundary}`, seq: 0 };
+    });
+  };
+  return {
+    session,
+    calls,
+    drafts,
+    owner,
+    stage,
+    refuse: (error: Error) => {
+      refused = error;
+    },
+  };
 }
 const turn = async () => {
   for (let i = 0; i < 6; i++) await Promise.resolve();
 };
+function copies() {
+  const history = createState<BranchHistoryState>({
+    branches: [],
+    pending: false,
+  });
+  const save = (boundary: string) => {
+    const record = reverted(boundary);
+    history.update((state) => {
+      state.branches = [{
+        id: `copy-${boundary}`,
+        boundary,
+        created: 1,
+        session: info(record),
+        messages: record.messageIDs.map(message),
+        turns: {},
+        prompts: [],
+        drafts: [],
+        pending: true,
+        bytes: 1,
+      }];
+    });
+  };
+  return { history, save };
+}
+Deno.test("an unchanged first saved copy cannot replace the second Undo confirmation", async () => {
+  const { history, save } = copies();
+  const f = fixture(false, {
+    ...history,
+    prepare: (_target, boundary) => {
+      save(boundary);
+      return Promise.resolve();
+    },
+  });
+  try {
+    await f.owner.undo();
+    const first = f.owner.confirm();
+    f.stage("p2", ["p1"]);
+    await first;
+    await turn();
+    assertEquals(f.owner.state.phase, "saved");
+    assertEquals(f.drafts.current("local/a").input, "p2");
+
+    await f.owner.undo();
+    assertEquals(f.owner.state.phase, "confirming");
+    history.update(() => {}); // Same copy and same native boundary.
+    assertEquals(f.owner.state.phase, "confirming");
+    assertEquals(f.owner.state.confirmation, { kind: "undo", messageID: "p1" });
+    assertEquals(f.owner.state.messages?.map((m) => m.id), ["p1", "p2"]);
+    const view = () =>
+      revertPresentation(f.owner.state, undefined, history.state);
+    assertEquals(view().confirmationMessageID, "p1");
+    assertEquals(view().recordState.phase, "saved");
+    assertEquals(view().recordState.messages?.map((m) => m.id), ["p2"]);
+    history.update((state) => state.branches = []);
+    assertEquals(view().recordState.phase, "staged");
+    assertEquals(view().recordState.copyRemoved, true);
+    assertEquals(view().confirmationMessageID, "p1");
+    save("p2");
+    assertEquals(view().recordState.phase, "saved");
+    assertEquals(view().recordState.copyRemoved, undefined);
+    assertEquals(f.calls, ["p2"]);
+
+    const second = f.owner.confirm();
+    f.stage("p1", []);
+    await second;
+    await turn();
+    assertEquals(f.calls, ["p2", "p1"]);
+    assertEquals(f.owner.state.record?.boundaryID, "p1");
+    assertEquals(f.owner.state.phase, "saved");
+    assertEquals(f.drafts.current("local/a").input, "p1");
+  } finally {
+    f.owner.dispose();
+  }
+});
+for (const succeeds of [true, false]) {
+  Deno.test(`an earlier capture (${succeeds}) settles its record without overwriting the next Undo`, async () => {
+    const { history, save } = copies();
+    const capture = Promise.withResolvers<void>();
+    const f = fixture(false, {
+      ...history,
+      prepare: (_target, boundary) =>
+        capture.promise.then(() => {
+          save(boundary);
+        }),
+    });
+    try {
+      await f.owner.undo();
+      const first = f.owner.confirm();
+      f.stage("p2", ["p1"]);
+      await first;
+      await f.owner.undo();
+      assertEquals(f.owner.state.recordState?.phase, "saving");
+      const refusal = new Error("Native Undo refused");
+      f.refuse(refusal);
+      await f.owner.confirm();
+      assertEquals(f.owner.state.phase, "failed");
+      const intentError = f.owner.state.error;
+      assert(intentError);
+      if (succeeds) capture.resolve();
+      else capture.reject(new Error("Archive unavailable"));
+      await turn();
+
+      const view = revertPresentation(f.owner.state, undefined, history.state);
+      assertEquals(view.confirmationMessageID, "p1");
+      assertEquals(f.owner.state.phase, "failed");
+      assertEquals(f.owner.state.messages?.map((m) => m.id), ["p1", "p2"]);
+      assertEquals(f.owner.state.error, intentError);
+      assertEquals(view.recordState.record?.boundaryID, "p2");
+      assertEquals(view.recordState.phase, succeeds ? "saved" : "failed");
+      assertEquals(!!view.recordState.error, !succeeds);
+      assertEquals(!!view.recordFailure, !succeeds);
+      assertEquals(f.calls, ["p2", "p1"]);
+    } finally {
+      f.owner.dispose();
+    }
+  });
+}
 Deno.test("undo remains serialized until authoritative rollback publication and then targets the newly visible prompt", async () => {
   const f = fixture();
   try {
