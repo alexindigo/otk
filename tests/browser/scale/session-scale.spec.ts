@@ -206,21 +206,16 @@ test(
     const frames = scaleWire(page),
       runs: unknown[] = [],
       observations: Record<string, unknown> = {};
-    // Sessions supplies ListRow's session-title slot; the legacy Sidebar title
-    // is not part of this consumer's paint, rename or geometry contract.
     await page.addInitScript(`(()=>{
-    const Native=WebSocket,titles=new Set(${
-      JSON.stringify([
-        ...sessions.slice(0, 251).map((s) => s.title),
-        "Scale interactive outcome",
-      ])
-    });globalThis.scale={snapshots:[],calls:[],cancels:[],results:[],paints:[]};
+    const Native=WebSocket,titles=new Map(${
+      JSON.stringify(sessions.slice(0, 251).map(({ id, title }) => [id, title]))
+    }),added=new Map(JSON.parse(sessionStorage.getItem('scale-created-titles')??'[]'));globalThis.scale={snapshots:[],calls:[],cancels:[],results:[],paints:[]};
     globalThis.WebSocket=class extends Native{
       constructor(...args){super(...args);this.addEventListener('message',event=>{const f=JSON.parse(event.data),at=performance.now();if(f.t==='request.result')scale.results.push({at,wall:Date.now(),...f,id:f.ref.key,ok:f.outcome.ok});const entries=f.t==='index.snapshot'?f.entries:f.t==='index.patch'?f.ops.filter(op=>op.op==='upsert').map(op=>op.entry):[];if(!entries.some(e=>e.id==='${selected.id}')||!location.hash.endsWith('/${selected.id}'))return;
       const scoped=entries.filter(e=>e.directory===${
       JSON.stringify(selected.directory)
     }),snapshot={at,ready:scoped.every(e=>e.digest.state==='ready'),count:entries.length,ids:entries.map(e=>e.id),unready:scoped.filter(e=>e.digest.state!=='ready').slice(0,20).map(e=>({id:e.id,state:e.digest.state,revision:e.digest.revision}))};scale.snapshots.push(snapshot);
-      const paint=()=>{const rows=[...document.querySelectorAll('.otk-session-row')],v=document.querySelector('${viewport}'),chosen=document.querySelector('[data-session="${selected.id}"]'),boxes=rows.map(r=>r.getBoundingClientRect()),bound=v?Math.ceil(v.clientHeight/Math.min(...boxes.map(r=>r.height)))+12:0;const valid=rows.length>0&&rows.length<=bound&&v&&chosen?.getAttribute('aria-current')==='page'&&rows.every((row,i)=>boxes[i].width>0&&boxes[i].height>0&&row.querySelector('.otk-status-light')&&titles.has(row.querySelector('.otk-sidebar-title-text')?.textContent));if(valid)scale.paints.push({snapshot,at:performance.now(),elapsed:performance.now()-at,rows:rows.length,bound});else requestAnimationFrame(paint)};requestAnimationFrame(paint);});}
+      const paint=()=>{const rows=[...document.querySelectorAll('.otk-session-row')],v=document.querySelector('${viewport}'),chosen=document.querySelector('[data-session="${selected.id}"]'),boxes=rows.map(r=>r.getBoundingClientRect()),bound=v?Math.ceil(v.clientHeight/Math.min(...boxes.map(r=>r.height)))+12:0;const valid=rows.length>0&&rows.length<=bound&&v&&chosen?.getAttribute('aria-current')==='page'&&rows.every((row,i)=>{const title=row.querySelector('.otk-sidebar-title-text')?.textContent,id=row.dataset.session;return boxes[i].width>0&&boxes[i].height>0&&row.querySelector('.otk-status-light')&&typeof title==='string'&&(titles.get(id)??added.get(id))===title});if(valid)scale.paints.push({snapshot,at:performance.now(),elapsed:performance.now()-at,rows:rows.length,bound});else requestAnimationFrame(paint)};requestAnimationFrame(paint);});}
       send(data){const f=JSON.parse(data);if(f.t==='request')scale.calls.push({at:performance.now(),wall:Date.now(),...f,id:f.ref.key});if(f.t==='request.release')scale.cancels.push(...f.refs.map(ref=>({at:performance.now(),id:ref.key,ref})));super.send(data);}
     };
   })()`);
@@ -400,6 +395,12 @@ test(
         (await state.product("tasks.list", { directory: state.directory }))
           .find((t) => t.name === "Scale pending task");
       expect(actionTask).toBeTruthy();
+      // D86: creating a task also creates a native session in the foreground
+      // checkout. The paint oracle must witness its actual title and identity.
+      expect(actionTask!.sessions).toHaveLength(1);
+      const taskRoot = await state.product("session.get", {
+        sessionID: actionTask!.sessions[0],
+      });
       await page.locator(`[data-tab="${actionTask!.id}"]`).click({
         button: "right",
       });
@@ -420,6 +421,12 @@ test(
           title: "Scale interactive outcome",
         }),
         liveID = `${selected.id.split("-")[0]}-${live.id}`;
+      await page.evaluate((rows) => {
+        sessionStorage.setItem("scale-created-titles", JSON.stringify(rows));
+      }, [[taskRoot.id, taskRoot.title], [
+        liveID,
+        "Scale interactive outcome",
+      ]]);
       await page.locator(search).fill("Scale interactive outcome");
       await page.locator(`[data-session="${liveID}"]`).click();
       await expect(page.locator("textarea[name=prompt]")).toBeVisible();
@@ -640,7 +647,15 @@ test(
           fields: ["readyCount"],
         })).readyCount;
       let ready = await readyCount();
-      const target = 4619;
+      const expectedReady = [
+        ...sessions.map(({ id }) => id),
+        taskRoot.id,
+        liveID,
+        finished.id,
+        working.id,
+        blocked.id,
+      ].sort();
+      const target = expectedReady.length;
       while (ready < target) {
         const previous = ready;
         await expect.poll(readyCount, { timeout: 30_000 })
@@ -649,6 +664,9 @@ test(
         progress.push({ elapsed: performance.now() - readinessStart, ready });
       }
       expect(ready).toBe(target);
+      expect((await state.observe<Pick<Observation, "ready">>({
+        fields: ["ready"],
+      })).ready.sort()).toEqual(expectedReady);
       await status(working.id, "busy");
       observations.warmReadiness = { target, progress };
       runs.push(await page.evaluate("scale"));
@@ -666,7 +684,9 @@ test(
       expect(
         warm.snapshot.ids.filter((id) =>
           !sessions.slice(0, 251).some((session) => session.id === id) &&
-          ![liveID, finished.id, working.id, blocked.id].includes(id)
+          ![taskRoot.id, liveID, finished.id, working.id, blocked.id].includes(
+            id,
+          )
         ),
       ).toEqual([]);
       await status(working.id, "busy");
@@ -843,7 +863,11 @@ test(
       const renameBefore = await state.product("session.get", {
         sessionID: last.id,
       });
-      await page.locator(`[data-session="${last.id}"]`).click({
+      // The title owns the row's action. Clicking the full row's box can hit
+      // the overlaid scrollbar instead of the session at the panel edge.
+      await page.locator(
+        `[data-session="${last.id}"] .otk-sidebar-title-text`,
+      ).click({
         button: "right",
       });
       Object.assign(observations.anchors!, { menu: await anchor() });
