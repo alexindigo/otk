@@ -102,8 +102,11 @@ Deno.test("list interaction state is scoped by server directory and optional tas
   const { createListScopes } = await import("@otk/client");
   const scopes = createListScopes();
   const a = scopes.get({ sidecarId: "one", directory: "/p" });
-  a.query = "needle";
-  a.anchor = { key: "row", offset: 8 };
+  a.search("needle");
+  a.position({ anchor: { key: "row", offset: 8 }, scrollTop: 21 });
+  assertEquals(a.query, "needle");
+  assertEquals(a.anchor, { key: "row", offset: 8 });
+  assertEquals(a.scrollTop, 21);
   assertEquals(scopes.get({ sidecarId: "two", directory: "/p" }).query, "");
   assertEquals(
     scopes.get({ sidecarId: "one", directory: "/p" }, "task").query,

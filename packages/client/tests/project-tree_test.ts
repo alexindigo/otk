@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { projectTree, projectTreeKey } from "../project-tree.ts";
+import { projectGroup } from "../project-placement.ts";
+import {
+  projectRepositoryKey,
+  projectSections,
+  projectTree,
+  projectTreeKey,
+} from "../project-tree.ts";
 import type { ProjectProjectionRow } from "../project-projection.ts";
 import { treePaths } from "../tree-paths.ts";
 
@@ -14,6 +20,41 @@ const row = (directory: string, parent?: string, sidecarId = "local") => ({
     repoID: "repository",
   },
 } as ProjectProjectionRow & { sidecarId: string });
+
+Deno.test("sidebar sections honor activity lifting without reclassifying from the lamp or stored policy", () => {
+  const lifted = {
+    ...row("/repo"),
+    section: "live" as const,
+    inactivePolicy: true,
+    status: "working" as const,
+  };
+  const quiet = {
+    ...row("/quiet"),
+    section: "inactive" as const,
+    status: "none" as const,
+  };
+  const archived = { ...row("/tree", "/repo"), section: "archived" as const };
+  const foreign = { ...archived, sidecarId: "remote" };
+  const discovered = { ...row("/template"), section: "discovered" as const };
+  const sections = projectSections([
+    quiet,
+    foreign,
+    lifted,
+    archived,
+    discovered,
+  ]);
+  assertEquals(sections.active.map(({ project }) => project), [lifted]);
+  assertEquals(projectGroup(sections.active[0].project), "active");
+  assertEquals(sections.inactive.map(({ project }) => project), [quiet]);
+  assertEquals(sections.archives.get(projectRepositoryKey(lifted)), [archived]);
+  assertEquals(
+    sections.archiveParents.get(projectRepositoryKey(lifted))?.project,
+    lifted,
+  );
+  assertEquals(sections.orphanArchives, [foreign]);
+  assertEquals(sections.discovered.map(({ project }) => project), [discovered]);
+  assertEquals(sections.discoveredAttention, []);
+});
 
 Deno.test("project tree preserves topology and server identity independently of status", () => {
   const root = row("/repo"), child = row("/tree", "/repo");

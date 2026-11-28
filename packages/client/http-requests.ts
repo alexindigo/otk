@@ -9,6 +9,18 @@ import type {
 import { RequestTracker } from "./requests.ts";
 import type { Operation, RequestOptions } from "./requests.ts";
 import type { RequestTrackerOptions } from "./requests.ts";
+
+/** Check the serving HTTP endpoint before a browser reload, without reading its body. */
+export function serverReachable(
+  base: URL,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  return fetcher(new URL("health", base), {
+    cache: "no-store",
+    signal: AbortSignal.timeout(5000),
+  }).then((response) => response.ok, () => false);
+}
+
 export interface HttpRequestsOptions {
   base: URL;
   fetcher?: typeof fetch;
