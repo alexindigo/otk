@@ -36,7 +36,7 @@ export function workOpenAction(
   commands: CommandHub,
   work: ShellWork | undefined,
   target: WorkOpenTarget,
-  pause: () => void,
+  onReveal: () => void,
 ): ActionControl {
   const control = commands.control("work.show", target, {
     target,
@@ -47,7 +47,7 @@ export function workOpenAction(
   return {
     ...control,
     run: () => {
-      if (control.availability().available) pause();
+      if (control.availability().available) onReveal();
       return control.run();
     },
   };

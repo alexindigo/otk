@@ -163,6 +163,7 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
     }
     for (const direction of ["incoming", "outgoing"] as const) {
       test.describe(`transcript ${direction}`, () => {
+        const edgeScroll = zoom > 1 ? { overshootEdge: true } : undefined;
         test.use({
           profile: direction === "incoming"
             ? "contract-messages-running-layout"
@@ -220,7 +221,7 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
                 }).click();
                 await expect(record.locator(".otk-native-preview"))
                   .toBeVisible();
-                await scrollTranscript(page, true);
+                await scrollTranscript(page, true, edgeScroll);
                 await expect(span.locator("[data-role=context]")).toHaveCount(
                   3,
                 );
@@ -229,7 +230,11 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
                 // D74 / wl-5: use the seeded reply's measured strip even
                 // when a later interval fills the transcript at 200%.
                 const reply = '[data-message="answer"]';
-                await revealAcquired(page, `${reply} .otk-work-strip`);
+                await revealAcquired(
+                  page,
+                  `${reply} .otk-work-strip`,
+                  edgeScroll,
+                );
                 const work = await openWork(page.locator(reply));
                 const tool = work.locator('[data-tool="external"]');
                 const trigger = tool.locator(".otk-tool-toggle").first();
@@ -254,9 +259,9 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
                   page.locator('.otk-sidebar-rail[data-side="right"]'),
                 )
                   .toHaveAttribute("data-collapsed", "true");
-                await scrollTranscript(page, false);
+                await scrollTranscript(page, false, edgeScroll);
                 const selector = '[data-message="context"] .otk-tree-node';
-                await revealAcquired(page, selector);
+                await revealAcquired(page, selector, edgeScroll);
                 const record = page.locator('[data-message="context"]');
                 await record.getByRole("button", { name: "Outgoing context" })
                   .click();

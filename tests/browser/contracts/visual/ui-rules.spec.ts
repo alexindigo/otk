@@ -138,17 +138,27 @@ test.describe("panel content column", () => {
         const g = await page.locator(".otk-panel-content").evaluate((el) => {
           const left = (selector: string) =>
             el.querySelector(selector)!.getBoundingClientRect().left;
+          const body = el.querySelector(".otk-project-session-content")!;
+          const empty = body.querySelector("p")!;
           return {
             heading: left("h2"),
-            empty: left(".otk-project-session-content p"),
+            empty: empty.getBoundingClientRect().left,
             toolbar: left(".otk-project-session-heading"),
+            noticeStartsBody: Math.abs(
+              empty.getBoundingClientRect().top -
+                body.getBoundingClientRect().top -
+                parseFloat(getComputedStyle(body).paddingBlockStart) -
+                parseFloat(getComputedStyle(empty).marginBlockStart),
+            ),
           };
         });
         await record(info, "panel-filter-empty-" + theme, g);
+        await shot(page, info, "panel-filter-empty-" + theme);
         expect.soft(
           Math.max(g.heading, g.empty, g.toolbar) -
             Math.min(g.heading, g.empty, g.toolbar),
         ).toBeLessThanOrEqual(1);
+        expect.soft(g.noticeStartsBody).toBeLessThanOrEqual(1);
       }
     },
   );

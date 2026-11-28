@@ -13,7 +13,7 @@ import type { ContentSession, Message, RevertInfo } from "@otk/protocol";
 const message = (id: string): Message => ({
   id,
   sessionID: "a",
-  role: "user",
+  role: id.endsWith("-context") ? "context" : "user",
   time: { created: 1 },
   parts: [],
 });
@@ -40,6 +40,7 @@ const info = (revert?: RevertInfo): ContentSession => ({
 function fixture(
   acquireBoundary = false,
   branchHistory?: Parameters<typeof createSessionRevert>[0]["branchHistory"],
+  recordFor = reverted,
 ) {
   const session = createState<SessionState>({
     selection: { sidecarId: "local", sessionID: "a" },
@@ -77,7 +78,7 @@ function fixture(
       revert: (_target, id) => {
         calls.push(id);
         if (refused) return Promise.reject(refused);
-        return Promise.resolve(info(reverted(id)));
+        return Promise.resolve(info(recordFor(id)));
       },
       restore: () => {
         calls.push("restore");
@@ -87,9 +88,9 @@ function fixture(
   });
   const stage = (boundary: string, remaining: string[]) => {
     session.update((state) => {
-      state.content.revert = reverted(boundary);
+      state.content.revert = recordFor(boundary);
       state.content.messages = remaining.map(message);
-      const id = remaining.at(-1);
+      const id = state.content.messages.findLast((m) => m.role === "user")?.id;
       state.latestPrompt = id ? { id } : undefined;
       state.clock = { epoch: `rollback-${boundary}`, seq: 0 };
     });
@@ -108,20 +109,24 @@ function fixture(
 const turn = async () => {
   for (let i = 0; i < 6; i++) await Promise.resolve();
 };
-function copies() {
+function copies(recordFor = reverted) {
   const history = createState<BranchHistoryState>({
     branches: [],
     pending: false,
   });
-  const save = (boundary: string) => {
-    const record = reverted(boundary);
+  const save = (
+    boundary: string,
+    messages = recordFor(boundary).messageIDs.map(message),
+  ) => {
+    const record = recordFor(boundary);
     history.update((state) => {
       state.branches = [{
         id: `copy-${boundary}`,
         boundary,
         created: 1,
         session: info(record),
-        messages: record.messageIDs.map(message),
+        capturedIDs: record.messageIDs,
+        messages,
         turns: {},
         prompts: [],
         drafts: [],
@@ -177,6 +182,99 @@ Deno.test("an unchanged first saved copy cannot replace the second Undo confirma
     assertEquals(f.calls, ["p2", "p1"]);
     assertEquals(f.owner.state.record?.boundaryID, "p1");
     assertEquals(f.owner.state.phase, "saved");
+    assertEquals(f.drafts.current("local/a").input, "p1");
+  } finally {
+    f.owner.dispose();
+  }
+});
+Deno.test("second Undo review retains staged bodies when a saved manifest arrives before hydration", async () => {
+  const firstIDs = ["p1", "p1-context"];
+  const secondIDs = ["p2", "p2-context"];
+  const allIDs = [...firstIDs, ...secondIDs];
+  const recordFor = (id: string): RevertInfo => ({
+    ...reverted(id),
+    messageIDs: id === "p2" ? secondIDs : allIDs,
+  });
+  const { history, save } = copies(recordFor);
+  const capture = Promise.withResolvers<void>();
+  const f = fixture(
+    false,
+    {
+      ...history,
+      prepare: (_target, boundary) =>
+        boundary === "p2" ? capture.promise : Promise.resolve(),
+    },
+    recordFor,
+  );
+  try {
+    f.session.update((state) => state.content.messages = allIDs.map(message));
+    await f.owner.undo();
+    const first = f.owner.confirm();
+    f.stage("p2", firstIDs);
+    await first;
+    assertEquals(f.drafts.current("local/a").input, "p2");
+
+    await f.owner.undo();
+    assertEquals(f.owner.state.confirmation, { kind: "undo", messageID: "p1" });
+    assertEquals(f.owner.state.messages?.map((m) => m.id), allIDs);
+    assertEquals(f.calls, ["p2"]);
+
+    save("p2", []);
+    capture.resolve();
+    await turn();
+    assertEquals(f.owner.state.recordState?.phase, "saved");
+    assertEquals(
+      f.owner.state.recordState?.messages?.map((m) => m.id),
+      secondIDs,
+    );
+
+    const second = f.owner.confirm();
+    assertEquals(f.calls, ["p2", "p1"]);
+    assertEquals(f.drafts.current("local/a").input, "p2");
+
+    const hydrated = secondIDs.map((id) => ({
+      ...message(id),
+      time: { created: 2 },
+    }));
+    save("p2", hydrated);
+    assertEquals(f.owner.state.recordState?.messages, hydrated);
+
+    f.stage("p1", []);
+    await second;
+    assertEquals(f.owner.state.record?.boundaryID, "p1");
+    assertEquals(f.owner.state.messages?.map((m) => m.id), allIDs);
+    assertEquals(f.drafts.current("local/a").input, "p1");
+  } finally {
+    capture.resolve();
+    f.owner.dispose();
+  }
+});
+Deno.test("second Undo review requires another confirmation when native message IDs change", async () => {
+  const changed = ["p1", "p1-context", "p2"];
+  const recordFor = (id: string) =>
+    id === "p1" ? { ...reverted(id), messageIDs: changed } : reverted(id);
+  const f = fixture(false, undefined, recordFor);
+  try {
+    await f.owner.undo();
+    const first = f.owner.confirm();
+    f.stage("p2", ["p1"]);
+    await first;
+
+    await f.owner.undo();
+    assertEquals(f.owner.state.messages?.map((m) => m.id), ["p1", "p2"]);
+    f.session.update((state) => {
+      state.content.messages.push(message("p1-context"));
+    });
+    const review = f.owner.confirm();
+    assertEquals(f.calls, ["p2"]);
+    await review;
+    assertEquals(f.owner.state.confirmation, { kind: "undo", messageID: "p1" });
+    assertEquals(f.owner.state.messages?.map((m) => m.id), changed);
+
+    const second = f.owner.confirm();
+    assertEquals(f.calls, ["p2", "p1"]);
+    f.stage("p1", []);
+    await second;
     assertEquals(f.drafts.current("local/a").input, "p1");
   } finally {
     f.owner.dispose();

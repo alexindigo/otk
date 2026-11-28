@@ -122,7 +122,11 @@ export default function ScrollRegion<
     const lease = acquireViewport(viewport);
     owner = lease.owner;
     let width: number | undefined;
-    const update = () => {
+    const update = (horizontal = false) => {
+      if (horizontal) {
+        setMetrics((state) => ({ ...state, left: viewport.scrollLeft }));
+        return;
+      }
       const committed = owner!.snapshot();
       // Revision zero precedes the first measurement transaction. Do not paint
       // a provisional virtual estimate while descendant leases are still held.
@@ -140,12 +144,12 @@ export default function ScrollRegion<
         wide: viewport.scrollWidth,
       });
     };
-    const release = owner.subscribeSnapshot(update);
+    const release = owner.subscribeSnapshot(() => update());
     // Nonvirtual flow has no measurement transaction; the same position owner
     // commits its changing extents. Virtual descendants retain their barriers.
     const flow = owner.observe(viewport);
     const scroll = () => {
-      update();
+      update(true);
       wake();
     };
     viewport.addEventListener("scroll", scroll, { passive: true });
@@ -244,7 +248,9 @@ export default function ScrollRegion<
           wake();
         }}
         onPointerMove={(event: PointerEvent) => {
-          if (drag?.id === event.pointerId) {
+          if (
+            drag?.id === event.pointerId && coordinate(event) !== drag.start
+          ) {
             apply(
               drag.offset + coordinate(event) - drag.start,
             );

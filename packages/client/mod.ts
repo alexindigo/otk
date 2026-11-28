@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export type { TranscriptInsertion } from "./transcript-projection.ts";
 export {
   createReload,
   keyedReload,
