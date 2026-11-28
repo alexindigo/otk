@@ -109,21 +109,12 @@
     row-gap: var(--space-1);
   }
 }
-.otk-composer-takeover-layer {
-  position: absolute;
-  inset-inline: var(--lane-gutter);
-  inset-block-end: var(--composer-bottom-inset);
-  max-block-size: calc(100cqh - var(--composer-bottom-inset));
+.otk-composer-slot {
+  --takeover-block-limit: var(--takeover-max-share);
   display: flex;
   flex-direction: column;
-  z-index: var(--layer-content);
-  pointer-events: none;
-}
-.otk-composer-takeover-layer > * {
-  pointer-events: auto;
-}
-.otk-composer.is-suspended {
-  visibility: hidden;
+  min-block-size: 0;
+  flex: 0 1 auto;
 }
 .otk-composer-dock .otk-composer-feedback {
   border-inline: var(--composer-frame-stroke) solid transparent;

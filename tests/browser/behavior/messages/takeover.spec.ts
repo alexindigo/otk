@@ -33,10 +33,12 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
     parts: [{ type: "text", text: "Run a separate backend turn" }],
   });
   await expect(page.locator(".otk-permission-dock")).toBeVisible();
-  await expect(page.locator(".otk-composer")).toHaveAttribute(
+  const slot = page.locator(".otk-composer-slot");
+  await expect(slot.locator(".otk-composer")).toHaveAttribute(
     "data-takeover",
     "true",
   );
+  await expect(slot.locator(".otk-composer-frame")).toBeHidden();
   await expect(page.locator(".otk-permission-dock .otk-surface")).toHaveCSS(
     "border-top-width",
     "1px",
