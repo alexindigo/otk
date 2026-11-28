@@ -33,3 +33,15 @@
   gap: var(--space-2);
   margin-block-end: var(--space-5);
 }
+.otk-project-conflict {
+  display: grid;
+  gap: var(--space-2);
+  border-inline-start: 2px solid var(--otk-warning);
+  padding-inline: var(--space-3);
+}
+.otk-project-conflict strong {
+  color: var(--otk-warning);
+}
+.otk-project-availability {
+  margin-block: 0 var(--space-3);
+}

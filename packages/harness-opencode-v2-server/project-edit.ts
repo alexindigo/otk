@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  assertProjectEditBase,
   OperationFailure,
   type ProjectEditCapability,
   type ProjectEditSnapshot,
 } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 import type { V2Client } from "./client.ts";
-import { type NativeProject, projectColors } from "./project-presentation.ts";
+import {
+  type NativeProject,
+  projectColors,
+  readNativeProject,
+} from "./project-presentation.ts";
+const fields = ["name", "icon", "color", "startScript"] as const;
 function snapshot(
   project: NativeProject,
   directory: string,
@@ -21,7 +27,7 @@ function snapshot(
       color: project.icon?.color ?? "",
       startScript: project.commands?.start ?? "",
     },
-    fields: ["name", "icon", "color", "startScript"],
+    fields: [...fields],
     colors: Object.entries(projectColors).filter(([name]) =>
       !["mint", "lime"].includes(name)
     ).map(([value, color]) => ({
@@ -41,18 +47,7 @@ export function projectEditor(
 ): ProjectEditCapability {
   return {
     async read(directory, signal) {
-      const c = client();
-      const location = await c.read(
-        (api) => api.location.get({ location: { directory } }, { signal }),
-        signal,
-      );
-      const projects = await c.read(
-        (api) => api.project.list({ archived: true }, { signal }),
-        signal,
-      );
-      const project = projects.find((project) =>
-        project.id === location.project.id
-      );
+      const project = await readNativeProject(client(), directory, signal);
       if (!project) {
         throw new HarnessError(
           "project.missing",
@@ -61,27 +56,29 @@ export function projectEditor(
       }
       return snapshot(project, directory);
     },
-    async prepare(target, patch, signal) {
+    async prepare(target, patch, signal, expected) {
       const c = client();
-      const location = await c.read(
-        (api) =>
-          api.location.get({ location: { directory: target.directory } }, {
-            signal,
-          }),
-        signal,
-      );
-      if (location.project.id !== target.projectID) {
-        throw new OperationFailure(
-          "rejected",
-          "project.target",
-          new Error("Project changed"),
-          {
-            reason:
-              "The folder now belongs to another project. Reopen project settings.",
-          },
-        );
-      }
+      const directory = target.directory;
+      const project = expected
+        ? await readNativeProject(c, directory, signal)
+        : undefined;
+      const baseline = project ? snapshot(project, directory) : {
+        directory,
+        projectID: expected ? "" : (await c.read(
+          (api) => api.location.get({ location: { directory } }, { signal }),
+          signal,
+        )).project.id,
+        fields: [...fields],
+      };
+      assertProjectEditBase(target, baseline, patch, expected);
       return async (operation) => {
+        if (client() !== c) {
+          throw new OperationFailure(
+            "unavailable",
+            "native.unavailable",
+            new Error("Native connection changed"),
+          );
+        }
         const project = await c.effect((api) =>
           api.project.update({
             projectID: target.projectID,

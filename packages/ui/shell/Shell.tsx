@@ -876,6 +876,7 @@ export default function Shell(
             projectEntries: resources.projectEntries,
             projectLabel: resources.projectLabel,
             projectMetadata: resources.projectMetadata,
+            openProjectEditor: resources.openProjectEditor,
             metadataEntry: resources.metadataEntry,
             sessionCollection: resources.sessionCollection,
             holdTaskOrder: resources.holdTaskOrder,

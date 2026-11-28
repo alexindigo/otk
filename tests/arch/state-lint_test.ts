@@ -13,6 +13,32 @@ const path = "web/src/renamed/NewView.tsx";
 const on = (text: string, path = "web/src/renamed/NewView.tsx") =>
   inspect(new Map([[path, text]]));
 
+Deno.test("project settings views borrow the editor port instead of mirroring native reads", () => {
+  const raw = on(
+    `import {createSignal} from 'solid-js';
+import type {ProjectEditSnapshot} from '@otk/protocol';
+function Settings(props: {rpc: {call(key: string): Promise<ProjectEditSnapshot>}, saved: ProjectEditSnapshot}) {
+  const [mirror, setMirror] = createSignal(props.saved);
+  void props.rpc.call('project.settings').then(setMirror);
+  return <input value={mirror().values.name} />;
+}`,
+    "packages/ui/features/project-settings.tsx",
+  );
+  assert(raw.some(({ rule }) => rule === "S1"));
+  assert(raw.some(({ rule }) => rule === "S2"));
+  assertEquals(
+    on(
+      `import type {ProjectEditor} from '@otk/client';
+function Settings(props: {editor: ProjectEditor}) {
+  return <input value={props.editor.state.values.name}
+    onInput={(event) => props.editor.edit('name', event.currentTarget.value)} />;
+}`,
+      "packages/ui/features/project-settings.tsx",
+    ),
+    [],
+  );
+});
+
 Deno.test("S8 checks operation provenance through aliases, casts and spreads", () => {
   const findings = on(
     `import {operationFailure as failure, type OperationReport} from '@otk/client';

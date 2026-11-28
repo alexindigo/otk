@@ -41,6 +41,8 @@ export default function Form(
     feedback?: import("@otk/client").Feedback | null;
     /** The submitted operation publishes its own rejection. */
     submitFailure?: "feature-owned";
+    submitDisabled?: boolean;
+    submitAlign?: "start" | "end";
     onCancel?(): Promise<void>;
     children: Element;
     onSubmit(form: FormData): Promise<void>;
@@ -80,7 +82,7 @@ export default function Form(
   });
   const submit = async (event: SubmitEvent) => {
     event.preventDefault();
-    if (pending()) return;
+    if (pending() || props.submitDisabled) return;
     const form = event.currentTarget as HTMLFormElement;
     for (const field of form.elements) {
       if (
@@ -129,7 +131,7 @@ export default function Form(
         </fieldset>
         <ActionSlot
           class="otk-form-action"
-          align="end"
+          align={props.submitAlign === "start" ? undefined : "end"}
           pending={pending()}
           pendingLabel={props.pendingLabel ?? "Working..."}
           control={(control) => status = control}
@@ -141,6 +143,7 @@ export default function Form(
             class="otk-primary"
             ref={(element) => button = element}
             type="submit"
+            disabled={props.submitDisabled}
             {...tooltip(
               props.tooltip ?? `${props.submitLabel} - submit this form.`,
             )}
