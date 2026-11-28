@@ -35,8 +35,8 @@ test("menus.native-area-picker-approval-and-activity-consumers", {
       ], appActions]],
       [".otk-panel-content", [panelActions, appActions.slice(1)]],
       [".otk-messages", [[
-        "Pin as task",
         "Rename",
+        "Add to task...",
         "Fork session",
         "Turn auto-approve on",
         ...archive,
@@ -116,8 +116,8 @@ test("menus.native-background-auto-approve-target-and-real-reply-usage", {
   await rightClick(page, `[data-session="${other.id}"]`);
   expect(await menuLabels(page)).toEqual([
     "Open",
-    "Pin as task",
     "Rename",
+    "Add to task...",
     "Fork session",
     "Turn auto-approve on",
     ...archive,
@@ -149,6 +149,7 @@ test("menus.native-background-auto-approve-target-and-real-reply-usage", {
     "Fork from here",
     "Show usage breakdown",
     "Rename",
+    "Add to task...",
     "Fork session",
     "Turn auto-approve on",
     ...archive,

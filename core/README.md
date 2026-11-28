@@ -51,10 +51,15 @@ Index and bounded list pages publish the same neutral hierarchy nodes. Parent,
 task and topology changes reproject retained entries and demanded lists. Tabs,
 Sessions, family actions, approval coverage and project rollups use this
 contract; notification identity stays per session. Assigned sessions always
-select their owning task and keep their own native checkout. The legacy strip
-policy applies only to a proven unassigned root. Foreign parents remain
-breadcrumb links. The open session's name is independent of the root/task label
-and lamp. Child pagination is parent-scoped, not checkout-scoped, on V1 and V2.
+select their owning task and keep their own native checkout. A proven unassigned
+root contributes its subtree to Discovered, keyed by the root's checkout. The
+entity owner publishes root and member counts and the D78 lamp; pending ancestry
+does not contribute. Family supervision still uses the individual root's roster.
+Moving a root between tasks, to Discovered or to a new task changes its anchor
+in one local write, with source, ancestry and destination checked at commit.
+Foreign parents remain breadcrumb links. The open session's name is independent
+of the root/task label and lamp. Child pagination is parent-scoped, not
+checkout-scoped, on V1 and V2.
 
 Hierarchy node caches consume the ProjectIdentity revision even when no session
 field changes. Bounded ancestry reads retain acquisition-local admission sets:

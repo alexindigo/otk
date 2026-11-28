@@ -57,11 +57,11 @@ Deno.test("2.67 activity retains the human task group, never a helper tab", () =
   const { tabs } = fixture();
   try {
     assertEquals(tabs.tabs().map((tab) => [tab.id, tab.status]), [[
-      "root",
+      "discovered",
       "working",
     ]]);
-    assertEquals(tabs.belongsToTab("root", "helper"), true);
-    assertEquals(tabs.belongsToTab("root", "nested"), true);
+    assertEquals(tabs.belongsToTab("discovered", "helper"), true);
+    assertEquals(tabs.belongsToTab("discovered", "nested"), true);
   } finally {
     tabs.stop();
   }
@@ -82,9 +82,12 @@ for (
       // All accepted routes feed the shared preview/reconciliation boundary.
       tabs.observeSelection("helper");
       tabs.update(input);
-      assertEquals(tabs.state.selected, { kind: "legacy", id: "root" });
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: "helper",
+      });
       assertEquals(tabs.state.sessionID, "helper");
-      assertEquals(tabs.tabs().map((tab) => tab.id), ["root"]);
+      assertEquals(tabs.tabs().map((tab) => tab.id), ["discovered"]);
       assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["root", "helper"]);
     } finally {
       tabs.stop();
@@ -102,7 +105,7 @@ for (const action of ["pin", "send", "rename"] as const) {
         await tabs.ensureTask("helper");
       } else {await tabs.rename("helper", "Renamed helper", () =>
           Promise.resolve(1));}
-      assertEquals(promoted, action === "rename" ? [] : ["root"]);
+      assertEquals(promoted, ["root"]);
       assertEquals(tabs.state.sessionID, "helper");
     } finally {
       tabs.stop();
@@ -117,14 +120,14 @@ Deno.test("2.67 legacy helper task metadata cannot split a human group", () => {
   ]);
   try {
     tabs.observeSelection("helper");
-    assertEquals(tabs.tabs().map((tab) => tab.id), ["root-task"]);
+    assertEquals(tabs.tabs().map((tab) => tab.id), ["root-task", "discovered"]);
     assertEquals(tabs.taskFor("helper")?.id, "root-task");
     assertEquals(tabs.state.sessionID, "helper");
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["root", "helper"]);
     // A missing sibling's metadata is not evidence of a human task root.
     inbox.tasks[1].sessions.push("pending-metadata");
     tabs.update(input);
-    assertEquals(tabs.tabs().map((tab) => tab.id), ["root-task"]);
+    assertEquals(tabs.tabs().map((tab) => tab.id), ["root-task", "discovered"]);
     assertEquals(tabs.tasks(), inbox.tasks);
     assertEquals(tabs.sessionFor("helper-task"), undefined);
     entries.push(entry("pending-metadata"));
@@ -132,6 +135,7 @@ Deno.test("2.67 legacy helper task metadata cannot split a human group", () => {
     assertEquals(tabs.tabs().map((tab) => tab.id), [
       "root-task",
       "helper-task",
+      "discovered",
     ]);
     assertEquals(tabs.sessionFor("helper-task"), "pending-metadata");
     assertEquals(tabs.taskFor("helper")?.id, "root-task");
@@ -149,7 +153,10 @@ Deno.test("2.67 unresolved helpers cannot establish task identity before ancestr
     tabs.observeSelection("helper");
     assertEquals(tabs.tabs().some((tab) => tab.id === "helper"), false);
     tabs.update(input);
-    assertEquals(tabs.state.selected, { kind: "legacy", id: "root" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: "helper",
+    });
     assertEquals(tabs.state.sessionID, "helper");
   } finally {
     tabs.stop();

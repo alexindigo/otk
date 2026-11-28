@@ -595,7 +595,7 @@ Deno.test("UI convention: breadcrumb trails use one compact overflow row", async
   assertEquals(header.get("display"), "grid");
   assertEquals(
     header.get("grid-template-columns"),
-    "minmax(min-content,1fr) minmax(0,max-content)",
+    "minmax(0,1fr) minmax(0,max-content)",
   );
   assert(!component.includes("props.model.helpers"));
   const subagents = await Deno.readTextFile(

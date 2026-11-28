@@ -115,6 +115,7 @@ import { ShellProvider } from "./context.tsx";
 import ContextMenu from "../components/ContextMenu.tsx";
 import type { SessionContextTarget } from "../features/session-context.ts";
 import DeletedSession from "../components/DeletedSession.tsx";
+import DiscoveredPage from "../components/DiscoveredPage.tsx";
 import { deletedFacts, sessionEvidence, sessionRunning } from "@otk/client";
 import { entityKey } from "@otk/protocol";
 import { contextTarget } from "../components/context-target.ts";
@@ -297,7 +298,7 @@ export default function Shell(
         checkout?.directory,
         selected?.sidecarId,
         selected?.sessionID,
-        checkout && tabsFor(checkout).state.selected?.id,
+        checkout && tabsFor(checkout).state.selected,
       ]);
     },
     (current, previous) => {
@@ -667,9 +668,7 @@ export default function Shell(
     exists: (target) => !!entry(target.sidecarId, target.sessionID),
     connected: (target) => resources.connected(target.sidecarId),
     eligible: actions.eligibility,
-    inTask: actions.inTask,
     open: navigation.openSessionInTask,
-    pin: navigation.pin,
     close: navigation.close,
     closeNested: navigation.closeNested,
     hasNested: (target) =>
@@ -699,23 +698,6 @@ export default function Shell(
     },
     enabled: (_ctx, target?: SessionContextTarget) => !!target,
     run: (_ctx, target: SessionContextTarget) => copyText(target.title),
-  }));
-  onCleanup(commands.register({
-    id: "session.task.remove",
-    title: "Remove from task",
-    category: "Session",
-    arguments: {
-      type: "object",
-      properties: {
-        sidecarId: { type: "string" },
-        sessionID: { type: "string" },
-      },
-    },
-    context: { kind: "session", order: 45 },
-    enabled: (_ctx, target?: SessionContextTarget) =>
-      !!target && !actions.eligibility(target).live &&
-      actions.eligibility(target).member,
-    run: (_ctx, target: SessionContextTarget) => actions.removeFromTask(target),
   }));
   const projects = createMemo(() => resources.projects(now()));
   const originalTitle = document.title;
@@ -900,6 +882,7 @@ export default function Shell(
             openProjectEditor: resources.openProjectEditor,
             metadataEntry: resources.metadataEntry,
             sessionCollection: resources.sessionCollection,
+            discovered: (target) => resources.tabs(target).discovered(),
             holdTaskOrder: resources.holdTaskOrder,
             visibleRows: resources.visibleRows,
             projectProgress: resources.projectProgress,
@@ -1037,6 +1020,10 @@ export default function Shell(
                               <>
                                 <ProjectTabs
                                   project={owner}
+                                  projectTitle={resources.checkoutLabel(
+                                    owner.sidecarId,
+                                    owner.directory,
+                                  )}
                                   projectChip={
                                     <ProjectLocation
                                       directory={owner.directory}
@@ -1087,6 +1074,12 @@ export default function Shell(
                                   onEmpty={navigation.projectHome}
                                   onSelectTask={(id) =>
                                     navigation.selectTask(owner, id)}
+                                  onSelectDiscovered={(page) =>
+                                    navigation.selectDiscovered(owner, page)}
+                                  onFollow={navigation.followMembership}
+                                  onAdded={(task) =>
+                                    notifications.info(`Added to ${task.name}`)}
+                                  taskEdit={actions.taskEdit}
                                   onCreateSession={(task) =>
                                     navigation.createIn(
                                       owner.sidecarId,
@@ -1130,17 +1123,62 @@ export default function Shell(
                                 }
                               >
                                 {(owner) => (
-                                  <ProjectLanding
-                                    state={navigation.projectLanding()}
-                                    context={owner().directory}
-                                    progress={projectProgress(
-                                      owner().sidecarId,
-                                    )}
-                                    title={resources.checkoutLabel(
-                                      owner().sidecarId,
-                                      owner().directory,
-                                    )}
-                                  />
+                                  <Show
+                                    when={navigation.state.discoveredPage}
+                                    fallback={
+                                      <ProjectLanding
+                                        state={navigation.projectLanding()}
+                                        context={owner().directory}
+                                        progress={projectProgress(
+                                          owner().sidecarId,
+                                        )}
+                                        title={resources.checkoutLabel(
+                                          owner().sidecarId,
+                                          owner().directory,
+                                        )}
+                                      />
+                                    }
+                                  >
+                                    <DiscoveredPage
+                                      project={owner()}
+                                      now={now()}
+                                      disclosure={disclosures}
+                                      collection={(query) =>
+                                        resources.sessionCollection(
+                                          owner(),
+                                          query,
+                                        )}
+                                      metadata={(id) =>
+                                        resources.metadataEntry(
+                                          owner().sidecarId,
+                                          id,
+                                        )}
+                                      onRows={(keys, query) =>
+                                        resources.visibleRows(
+                                          owner(),
+                                          keys,
+                                          query,
+                                          "discovered",
+                                        )}
+                                      entry={(id) =>
+                                        resources.entry(owner().sidecarId, id)}
+                                      rename={rename}
+                                      inbox={(id) => inbox(id).state.inbox}
+                                      entities={resources.entities}
+                                      connected={resources.connected}
+                                      canAdd={(id) =>
+                                        actions.taskEdit({
+                                          sidecarId: owner().sidecarId,
+                                          sessionID: id,
+                                        })?.kind === "add"}
+                                      onOpen={(entry) =>
+                                        navigation.openSessionInTask({
+                                          sidecarId: entry.sidecarId,
+                                          sessionID: entry.id,
+                                        })}
+                                      onCreate={() => {}}
+                                    />
+                                  </Show>
                                 )}
                               </Show>
                             }
@@ -1192,14 +1230,6 @@ export default function Shell(
                                               directory: entry().directory,
                                             },
                                           ).catch(fail)}
-                                        remove={actions.eligibility(target)
-                                            .member
-                                          ? () =>
-                                            void commands.run(
-                                              "session.task.remove",
-                                              target,
-                                            ).catch(fail)
-                                          : undefined}
                                         close={() =>
                                           void commands.run("session.close")
                                             .catch(

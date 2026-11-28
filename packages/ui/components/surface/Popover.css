@@ -96,6 +96,7 @@
     --popover-gutter: var(--space-3);
     --popover-inline-start: var(--popover-bound-left);
     width: var(--popover-bound-width);
+    max-width: var(--popover-bound-width);
   }
 }
 .otk-tooltip-host {

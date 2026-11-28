@@ -488,7 +488,6 @@ function Consumer(): Element {
     sessionID: "session",
     directory: () => Promise.resolve(""),
     inbox: { visit: () => Promise.resolve() },
-    tabs: () => ({ ensureTask: () => Promise.withResolvers<never>().promise }),
     delivery: { send: deliverFixturePrompt },
   });
   const call = (): ExternalCall => ({

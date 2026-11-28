@@ -78,6 +78,7 @@ export default function SidebarRow(props: {
   label?: Element;
   meta?: Element;
   control?: Element;
+  controlSize?: "text";
   flat?: boolean;
   editing?: boolean;
   mainRef?(element: HTMLButtonElement): void;
@@ -162,7 +163,12 @@ export default function SidebarRow(props: {
             {props.meta}
           </MetaRow>
           <Show when={props.control}>
-            <span class="otk-sidebar-control">{props.control}</span>
+            <span
+              class="otk-sidebar-control"
+              data-control-size={props.controlSize}
+            >
+              {props.control}
+            </span>
           </Show>
         </span>
       </span>

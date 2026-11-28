@@ -92,9 +92,7 @@ Deno.test("session preview offers share self-target availability with entity car
     current: () => ({ sidecarId: "one", sessionID: "current" }),
     exists: () => true,
     connected: () => true,
-    inTask: () => false,
     open: () => true,
-    pin: () => Promise.resolve(true),
     close: () => Promise.resolve(true),
   });
   const current = {

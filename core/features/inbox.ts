@@ -43,7 +43,7 @@ import { ProjectOrder } from "./project-order.ts";
 import { ProjectPrograms } from "./programs.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
-import { sessionID, text } from "../ws/params.ts";
+import { object, sessionID, text } from "../ws/params.ts";
 import { pathTemplate, projectPath, scanProjects } from "./project-scan.ts";
 import {
   localExecution,
@@ -58,6 +58,7 @@ import {
 import {
   acknowledgeReceipt,
   closedReceipt,
+  movedTaskReceipt,
   openedReceipt,
   projectReceipt,
   projectSessionReceipt,
@@ -118,9 +119,14 @@ export class InboxFeature implements FrameSource {
     const directory = this.#directory(view);
     if (!directory) return;
     for (
-      const scope of this.summaries.values.get(directory)?.scopes ?? [directory]
+      const scope of new Set([
+        directory,
+        ...(this.summaries.values.get(directory)?.scopes ?? []),
+      ])
     ) {
-      yield* this.states.listed(this.summaries.leaf(scope));
+      const leaf = this.summaries.leaf(scope);
+      yield* this.states.listed(leaf);
+      yield taskEntityID("discovered", scope);
     }
   }
   #projectTasks(
@@ -792,6 +798,7 @@ export class InboxFeature implements FrameSource {
       },
       (id) => !!this.#opened.get(this.user)?.has(id),
       (id) => this.index.hierarchy.node(id)?.membership,
+      (id) => this.index.hierarchy.directory(id),
     );
     const identityOwner = new ProjectIdentity(stores.checkouts);
     const order = new ProjectOrderStore(stores.projects.db);
@@ -2048,6 +2055,62 @@ export class InboxFeature implements FrameSource {
           (tx) => s.tasks.removeSession(p.id, p.sessionID, tx),
           taskReceipt,
         ),
+    });
+    type Move = import("@otk/protocol").RpcParams<"tasks.moveSession">;
+    rpc.register("tasks.moveSession", {
+      execution: {
+        ...preparedLocalExecution(
+          (p: Move) => ({ sessionID: p.sessionID, resource: p.id }),
+          movedTaskReceipt,
+        ),
+        ordering: "target",
+      },
+      params(p): Move {
+        const target = object(p.destination);
+        const kind = target.kind;
+        if (kind !== "task" && kind !== "discovered" && kind !== "new") {
+          throw new HarnessError("params", "Expected a task destination");
+        }
+        return {
+          ...member(p),
+          destination: kind === "task"
+            ? { kind, id: text(target, "id")! }
+            : kind === "new"
+            ? { kind, name: text(target, "name")! }
+            : { kind },
+        };
+      },
+      handler: async (ctx, { id, sessionID, destination }) => {
+        const source = this.#taskMembershipEdit(id);
+        const target = destination.kind === "task"
+          ? this.#taskMembershipEdit(destination.id)
+          : undefined;
+        await this.#taskDestination(ctx, sessionID);
+        return localWrite(ctx, (tx) => {
+          const from = source(), to = target?.();
+          if (s.tasks.owner(sessionID) !== id) {
+            throw new HarnessError("params", "Task membership changed");
+          }
+          this.#checkTaskRoot(
+            sessionID,
+            to?.directory ?? from.directory,
+            sessionID,
+            id,
+          );
+          if (to?.id === id) return from;
+          s.tasks.removeSession(id, sessionID, tx);
+          if (to) return s.tasks.addSession(to.id, sessionID, tx);
+          if (destination.kind === "new") {
+            return s.tasks.create(
+              from.directory,
+              destination.name,
+              [sessionID],
+              tx,
+            );
+          }
+          return null;
+        }, movedTaskReceipt);
+      },
     });
     rpc.register("tasks.sessions", {
       execution: {

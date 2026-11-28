@@ -22,7 +22,7 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
   await expect(row(two)).toHaveAttribute("data-rollup", "none");
   await expect(row(one)).toHaveAttribute("data-project-parent", canonical);
   await row(one).locator(".otk-project-open").click();
-  await visibleOnScreen(page.locator("[data-kind=phantom]").first());
+  await visibleOnScreen(page.locator("[data-tab=discovered]"));
   await expect(row(one + "/src")).toHaveCount(0);
   await expect(row(one)).toHaveClass(/is-selected/);
   await expect(page.locator(".otk-tab-open").filter({ hasText: "Nested task" }))
@@ -49,11 +49,11 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
     (await state.product("tasks.list", { directory: one + "/src" }))[0]
       .directory,
   ).toBe(one + "/src");
-  await page.locator("[data-tab=tstv1-worktree-0]").click();
+  await page.locator("[data-tab=discovered]").click();
   await page.reload();
   await expect(row(one)).toHaveClass(/is-selected/);
   await expect(row(one + "/src")).toHaveCount(0);
-  await visibleOnScreen(page.locator("[data-tab=tstv1-worktree-0]"));
+  await visibleOnScreen(page.locator("[data-tab=discovered]"));
   await page.locator(".otk-inactive-toggle").click();
   await expect(row(archived)).toHaveAttribute("data-inactive", "true");
   // 6ca4d662: the checkout inherits the native project label, not its basename.
@@ -135,7 +135,7 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
     await visibleOnScreen(
       row(one).locator(".otk-status-light[data-state=working]"),
     );
-    await visibleOnScreen(page.locator("[data-kind=phantom]").first());
+    await visibleOnScreen(page.locator("[data-tab=discovered]"));
     expect(await centerInList()).toBe(centers);
     await page.screenshot({
       path: info.outputPath(`v6a-${name}-rail.png`),

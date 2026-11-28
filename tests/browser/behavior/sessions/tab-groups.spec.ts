@@ -20,10 +20,10 @@ test("sessions.tab-groups-disjoint-phantoms-ancestor-links-more-and-reload", {
   for (let pass = 0; pass < 2; pass++) {
     if (pass) await page.reload();
     await expect(page.locator(`[data-tab="${a}"]`)).toHaveCount(0);
-    await page.locator(`[data-tab="${b}"]`).click();
+    await page.locator(`[data-session="${b}"]`).click();
     await expect(page.locator(`[data-crumb="${b}"]`)).toBeVisible();
     await expect(page.locator(`[data-crumb="${a}"]`)).toHaveCount(0);
-    await page.locator(`[data-tab="${root}"]`).click();
+    await page.locator(`[data-session="${root}"]`).click();
     // D67: the ancestry stays separate from the composer's D66 inventory.
     await expect(page.locator(`[data-crumb="${a}"]`)).toHaveCount(0);
     await page.getByRole("button", { name: /^Subagents:/ }).click();
@@ -31,7 +31,7 @@ test("sessions.tab-groups-disjoint-phantoms-ancestor-links-more-and-reload", {
     await page.keyboard.press("Escape");
     await expect(page.locator(`[data-crumb="${b}"]`)).toHaveCount(0);
     await page.locator(`[data-session="${quiet}"]`).click();
-    await expect(page.locator(`[data-tab="${root}"]`)).toHaveAttribute(
+    await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -39,7 +39,7 @@ test("sessions.tab-groups-disjoint-phantoms-ancestor-links-more-and-reload", {
       "aria-current",
       "page",
     );
-    await page.locator(`[data-tab="${root}"]`).click();
+    await page.locator(`[data-session="${root}"]`).click();
     await expect(page.locator(`[data-crumb="${quiet}"]`)).toHaveCount(0);
   }
   await page.locator(`[data-session="${a}"]`).click();
@@ -110,6 +110,12 @@ test(
         "page",
       );
       await page.locator(`[data-tab="${first.id}"]`).click();
+      // Reload the route this click opened, not the one it is leaving.
+      await expect(page.locator(`[data-crumb="${a}"]`)).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      await expect(page).toHaveURL(new RegExp(`${a}$`));
     }
     await state.product("tasks.close", { id: second.id });
     await expect(page.locator(`[data-tab="${b}"]`)).toHaveCount(0);
@@ -144,11 +150,9 @@ test("sessions.tab-groups-dark-light-selected-child-trail", {
   ) {
     await state.product("prefs.set", { key: "theme", value: theme });
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
-    for (const id of [root, b]) {
-      await visibleOnScreen(page.locator(`[data-tab="${id}"]`));
-    }
+    await visibleOnScreen(page.locator('[data-tab="discovered"]'));
     await expect(page.locator(`[data-tab="${a}"]`)).toHaveCount(0);
-    await expect(page.locator(`[data-tab="${root}"]`)).toHaveAttribute(
+    await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
       "aria-selected",
       "true",
     );

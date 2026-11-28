@@ -34,14 +34,12 @@ test("menus.captured-session-task-and-project-effects", {
   });
   await expect(page.locator(`[data-tab="${task.id}"]`)).toBeVisible();
   const expected = [
-    "Pin as task",
-    "Add to task: Review",
-    "Add to task: Delivery",
+    "Add to task...",
     "Copy session title",
     "Close session",
   ];
   for (
-    const [name, selector] of [["tab", '[data-tab="tstv1-otk"]'], [
+    const [name, selector] of [[
       "chip",
       '[data-crumb="tstv1-otk"]',
     ], ["row", '[data-session="tstv1-otk"]']]
@@ -56,23 +54,23 @@ test("menus.captured-session-task-and-project-effects", {
     );
     expect(
       await contextMenu(page).getByRole("menuitem").filter({
-        hasText: "Add to task:",
+        hasText: "Add to task...",
       }).evaluateAll((items) =>
         items.map((el) => el.getAttribute("data-context-command"))
       ),
-    ).toEqual(["task.add", "task.add"]);
+    ).toEqual(["task.add"]);
     await expect(contextMenu(page)).toBeFocused();
     await expect(contextMenu(page)).toHaveCSS("outline-style", "none");
     await pick(page, "Copy session title");
     await copied(page, "Execution");
     await expect(contextMenu(page)).toHaveCount(0);
   }
-  await page.locator('[data-tab="tstv1-otk"]').focus();
+  await page.locator('[data-crumb="tstv1-otk"]').focus();
   for (const key of ["ContextMenu", "Shift+F10"]) {
     await page.keyboard.press(key);
     await expect(
       contextMenu(page).getByRole("menuitem", {
-        name: "Pin as task",
+        name: "Open link in new tab",
         exact: true,
       }),
     ).toBeFocused();
@@ -84,14 +82,15 @@ test("menus.captured-session-task-and-project-effects", {
       }),
     ).toBeFocused();
     await dismiss(page);
-    await expect(page.locator('[data-tab="tstv1-otk"]')).toBeFocused();
+    await expect(page.locator('[data-crumb="tstv1-otk"]')).toBeFocused();
   }
   await rightClick(page, '[data-session="tstv1-second"]');
   await pick(page, "Open");
   await expect(page).toHaveURL(/\/tstv1-second$/);
   await expect(page.locator('[data-message="second-message"]')).toBeVisible();
   await rightClick(page, '[data-session="tstv1-otk"]');
-  await pick(page, "Add to task: Delivery");
+  await pick(page, "Add to task...");
+  await page.getByRole("option", { name: "Delivery", exact: true }).click();
   await expect.poll(() =>
     page.locator('[data-session="tstv1-otk"]').evaluate((row) => {
       const items = Array.from(
@@ -107,12 +106,12 @@ test("menus.captured-session-task-and-project-effects", {
   await rightClick(page, '[data-session="tstv1-otk"]');
   expect(await menuLabels(page)).toEqual([
     "Open",
-    "Open as task",
+    "Move to task...",
     "Copy session title",
     "Close session",
     ...panelActions,
   ]);
-  await pick(page, "Open as task");
+  await pick(page, "Open");
   await expect(page).toHaveURL(/\/tstv1-otk$/);
   await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
     "aria-selected",
@@ -130,8 +129,10 @@ test("menus.captured-session-task-and-project-effects", {
     /agent service reconnecting/,
   );
   await rightClick(page, '[data-crumb="tstv1-second"]');
-  expect(await menuLabels(page)).toContain("Pin as task");
-  await pick(page, "Pin as task");
+  expect(await menuLabels(page)).toContain("Add to task...");
+  await pick(page, "Add to task...");
+  await page.getByRole("button", { name: "New task...", exact: true }).click();
+  await page.locator(".otk-tab input").press("Escape");
   await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(3);
   expect(
     (await state.product("tasks.list", { directory: state.directory })).some(
@@ -266,6 +267,11 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
     lease: state.lease.lease,
     action: "hold",
     sessionID: "tstv1-crumb-path",
+  });
+  await state.controller.call("scenario", {
+    lease: state.lease.lease,
+    action: "release",
+    sessionID: "tstv1-r2-session-2",
   });
   await page.goto(`${state.url}/#/local/tstv1-otk`);
   await expect(page.locator(".otk-breadcrumb-row")).toBeVisible();

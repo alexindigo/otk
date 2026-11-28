@@ -76,7 +76,7 @@ test("sessions.removed-checkouts-retain-repo-policy-and-mandatory-activity", {
   }
   await row(one).locator(".otk-project-open").click();
   await expect(row(one + "/src")).toHaveCount(0);
-  await expect(page.locator("[data-tab=tstv1-worktree-0]")).toBeVisible();
+  await expect(page.locator("[data-tab=discovered]")).toBeVisible();
   const summaries = (await state.product("inbox.get", {})).inbox.summaries!;
   expect(summaries[one].availability).toBe("removed");
   expect(summaries[one].scopes).toEqual([one, one + "/src"]);

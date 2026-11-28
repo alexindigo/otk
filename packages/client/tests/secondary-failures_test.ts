@@ -41,9 +41,6 @@ Deno.test("successful session actions and submissions retain their result when v
       directory: () => Promise.resolve("/p"),
       inbox,
       report: console.error,
-      tabs: () => ({
-        ensureTask: () => Promise.withResolvers<never>().promise,
-      }),
     });
     assertEquals(
       await submit(() => {

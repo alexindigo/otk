@@ -501,6 +501,13 @@ Import only `@otk/client` (the `mod.ts` entry).
 | 13 | `createInputGuard`, `InputGuard`                                                           | Owner-current draft release and dirty-input permission checks                                                        |
 | 14 | `createShellNavigation`, `ShellNavigation`, `shellTitle`                                   | Guarded routes, creation revisions, project/settings state and seen/visit bookkeeping                                |
 
+The tab owner keeps membership separate from the entity replica's display
+revision. Strip rows and the Discovered aggregate retain their identities while
+their rendered facts are unchanged. The selected trail borrows only its known
+ancestry links and path lamps, and keeps its identity across publications that
+change neither. The breadcrumb renderer measures geometry independently of lamp
+paint; a lamp update does not refit or reveal an otherwise unchanged trail.
+
 Models expose `state` and `subscribe(listener)`; subscriptions return an
 unsubscribe function and notify after updates, without an initial notification.
 Treat state as read-only outside model methods. A UI binding can supply a
@@ -1098,14 +1105,14 @@ task membership through `TaskActions.remove`. It releases the tab view without
 deleting backend metadata, returns helpers to their immediate parent, and keeps
 later navigation authoritative across an asynchronous mutation. Current input
 uses the same release guard; mandatory activity uses an injected confirmation.
-`ClientTabs.close` clears only preview/selection and remembered member state, so
-the ordinary activity projection still retains every mandatory phantom.
-`remove(target)` shares that same captured view-release owner, declares that the
-family's drafts will be dropped, then invokes SessionActions.remove. Only a
-successful native deletion drops those drafts and releases the affected view.
-Cancellation or failure preserves the draft; later navigation remains
-authoritative. Authoritative deletion retains task membership and a tombstone;
-`removeFromTask` is a separate user-metadata-only action.
+`ClientTabs.close` clears only selection and remembered member state. Closing a
+view changes neither task membership nor Discovered membership. `remove(target)`
+shares that same captured view-release owner, declares that the family's drafts
+will be dropped, then invokes SessionActions.remove. Only a successful native
+deletion drops those drafts and releases the affected view. Cancellation or
+failure preserves the draft; later navigation remains authoritative.
+Authoritative deletion retains task membership and a tombstone; `removeFromTask`
+is a separate user-metadata-only action.
 
 `createSessionActions({resources, session, current})` owns session-target
 directory resolution (index, matching selected info, then authoritative lookup),
@@ -1117,17 +1124,14 @@ with the UI.
 
 SessionActions `rename(target, title)` captures the target's server and performs
 the typed mutation inside `act`, preserving directory and successful-action
-bookkeeping. A phantom task's rename reserves the tab owner's existing promotion
-with the captured new name, commits it only after native rename succeeds, and
-does not select a late result. Pin and send share that same reservation; helpers
-and already-grouped sessions retain their membership. `createSessionRename` owns
-one identity-and-origin-scoped editor (`tab`, `chip` or `row`),
-trimmed/empty/unchanged admission, pending state and retryable errors.
-Replacement editors retire late results. With a title lookup, `observe()` keeps
-the typed editor mounted until the authoritative index catches up to a
-successful rename. `remove(target)` captures the same server identity, aborts a
-working session before the typed delete RPC and records one successful `act`
-without promotion.
+bookkeeping. Renaming and sending leave task membership alone.
+`createSessionRename` owns one identity-and-origin-scoped editor (`tab`, `chip`
+or `row`), trimmed/empty/unchanged admission, pending state and retryable
+errors. Replacement editors retire late results. With a title lookup,
+`observe()` keeps the typed editor mounted until the authoritative index catches
+up to a successful rename. `remove(target)` captures the same server identity,
+aborts a working session before the typed delete RPC and records one successful
+`act` without promotion.
 
 `fork(target, through?)` captures the same target and `act` bookkeeping. The
 navigation owner's fork intent preserves stored drafts, creates a
@@ -1423,10 +1427,10 @@ catalog. A missing verdict is pending. Stored anchors are not default
 destinations: only owner-proven assigned roots qualify. A record with no known
 anchors can still launch a task page, but unknown anchors do not make a proven
 helper-only record launchable. Closed tasks stay in the Sessions tree but are
-absent from the strip. Proven unassigned roots retain the legacy strip policy
-until a replacement is decided. The tab, tree, trail and session actions consume
-the same membership. Session lamps describe the individual session; the strip
-uses the corresponding server task aggregate.
+absent from the strip. Proven unassigned roots and their descendants share one
+Discovered tab outside the task scroller. Published per-directory entities
+provide the root count and aggregate lamp; neither depends on loading a session
+list. The tab, tree, trail and session actions consume the same membership.
 
 Task tab clicks pass only the task ID to `ShellNavigation.selectTask`. The
 server verifies a proposed remembered member against current membership and
@@ -1439,10 +1443,11 @@ can supply `inbox.entities` instead. Metadata, supervision and client operation
 overlays never manufacture tab state. State revision and grace expiry invalidate
 cached paint without borrowing the catalog.
 
-Directly selecting a validated phantom preserves that exact tab and viewed
-session across metadata updates. Preview and reconciliation share that same
-group selection. The trail owner supplies complete ancestry and a separate
-eligible in-task helper inventory to the two D67 views.
+Opening a Discovered member remembers that exact session, not its root. The
+Discovered page is a separate history entry; the page crumb returns without
+changing membership. Add to task and Move to task capture the chosen root and
+destination; only an explicit successful edit moves the family. The existing
+trail owner supplies ancestry and the separate eligible helper inventory.
 
 `task-breadcrumbs.ts/buildTrail` alone builds the D67/D66/D3 model. It borrows
 the disjoint partition and entity-state replica. `crumbs` and `path` contain
@@ -1462,10 +1467,11 @@ set in the composer header, using the shared Menu and duration formatter.
 signal settles only its own wait as false; the shared model and other waiters
 remain available.
 
-`selectedTitle()` borrows the selected task/phantom name from the same keyed
-task/session maps, without constructing or searching the tab population. Header
-presentation can share that scalar calculation across its rendered rows instead
-of repeating a population lookup per row during reconnect and settlement.
+`selectedTitle()` borrows the selected task or Discovered title from the same
+keyed task/session maps, without constructing or searching the tab population.
+Header presentation can share that scalar calculation across its rendered rows
+instead of repeating a population lookup per row during reconnect and
+settlement.
 
 An optional third `sources` argument supplies `input()` (owner-current tab
 inputs) and `session(sessionID)` (authoritative identity/title/directory
@@ -1517,11 +1523,13 @@ unrelated removals survive delayed metadata delivery and session creation.
 Repeating an intent is idempotent; adding a member owned by another task still
 rejects rather than moving it implicitly.
 
-`sessionTree(entries, tasks, directory, query?)` projects ordered task groups
-followed by “Not in a task”, with parent/child depth. Helpers inherit the same
-human-root task partition; helper membership never creates a new heading. Title
-search retains matching ancestor paths, while missing parents and malformed
-cycles cannot hide sessions. Keep each server's entries separate at the caller.
+`sessionTree(entries, tasks, directory, query?)` projects ordered task groups,
+then unavailable rows and a non-empty Discovered group, with parent/child depth.
+Discovered accepts only proven unassigned roots and their subtrees. Helpers
+inherit the same human-root task partition; helper membership never creates a
+new heading. Title search retains matching ancestor paths, while missing parents
+and malformed cycles cannot hide sessions. Keep each server's entries separate
+at the caller.
 
 Hierarchy construction indexes parents, explicit membership, inherited ownership
 and child adjacency once, then walks iteratively. Deep chains cannot overflow

@@ -94,11 +94,14 @@ Deno.test("tab groups row 1: sibling helpers share one human group and quiet vie
   try {
     tabs.update({ directory: "/p", entries: rows, inbox: inbox() });
     assertEquals(owned(tabs, rows.map((row) => row.id)), {
-      R: ["R", "A", "B", "C"],
+      discovered: ["R", "A", "B", "C"],
     });
     for (const id of ["R", "A", "B"]) {
       tabs.observeSelection(id);
-      assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: tabs.state.sessionID,
+      });
       assertEquals(tabs.trail().task, "task:session/R");
       assertEquals(
         tabs.crumbs().filter((crumb) => !crumb.external).map((crumb) =>
@@ -114,10 +117,13 @@ Deno.test("tab groups row 1: sibling helpers share one human group and quiet vie
       );
     }
     tabs.observeSelection("C");
-    assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
     assertEquals(tabs.trail().task, "task:session/R");
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R", "C"]);
-    tabs.select({ kind: "legacy", id: "R" });
+    tabs.select({ kind: "discovered", sessionID: "R" });
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R"]);
   } finally {
     tabs.stop();
@@ -155,12 +161,15 @@ Deno.test("2.67 helper-only saved groups render no task tab", () => {
     });
     tabs.observeSelection("H");
     assertEquals(tabs.tabs().map((tab) => [tab.kind, tab.id]), [[
-      "phantom",
-      "R",
+      "discovered",
+      "discovered",
     ]]);
     assertEquals(tabs.tasks(), [task("helper-only", ["H"])]);
     assertEquals(tabs.taskFor("H"), undefined);
-    assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
     assertEquals(tabs.trail().task, "task:session/R");
     assertEquals(tabs.state.sessionID, "H");
   } finally {
@@ -182,10 +191,13 @@ Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout tog
     tabs.observeSelection("A");
     rows[1].title = "Updated A";
     update();
-    assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
     assertEquals(tabs.trail().task, "task:session/R");
     assertEquals(owned(tabs, rows.map((row) => row.id)), {
-      R: ["R", "A", "B", "C"],
+      discovered: ["R", "A", "B", "C"],
     });
     const fresh = model();
     fresh.update({ directory: "/p", entries: rows, inbox: meta });
@@ -194,17 +206,23 @@ Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout tog
     fresh.stop();
     meta.tasks = [task("T", ["A"])];
     update();
-    assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
     assertEquals(tabs.trail().task, "task:session/R");
     assertEquals(owned(tabs, rows.map((row) => row.id)), {
-      R: ["R", "A", "B", "C"],
+      discovered: ["R", "A", "B", "C"],
     });
     meta.tasks = [];
     update();
-    assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
     assertEquals(tabs.trail().task, "task:session/R");
     assertEquals(owned(tabs, rows.map((row) => row.id)), {
-      R: ["R", "A", "B", "C"],
+      discovered: ["R", "A", "B", "C"],
     });
     const persisted = await tabs.pin("A");
     assertEquals(persisted, task("persisted", ["R"]));
@@ -246,7 +264,7 @@ Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout tog
         tabs.update(input);
         tabs.observeSelection("L", true);
         assertEquals(tabs.state.selected, undefined);
-        assertEquals(tabs.state.preview, undefined);
+        assertEquals(tabs.state.selected?.kind === "discovered", false);
         assertEquals(tabs.tabs(), []);
         tabs.update({ ...input, directory: "/other" });
         tabs.observeSelection("L", true);
@@ -258,7 +276,11 @@ Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout tog
           tabs.crumbs().map((crumb) => [crumb.id, !!crumb.external]),
           sparse ? [["L", false]] : [["P", true], ["L", false]],
         );
-        assertEquals(tabs.belongsToTab(tabs.state.selected!.id, "L"), true);
+        assertEquals(
+          tabs.state.selected?.kind === "task" &&
+            tabs.belongsToTab(tabs.state.selected.id, "L"),
+          true,
+        );
         assertEquals(tabs.belongsToTab("foreign", "P"), !sparse);
         assertEquals(tabs.state.sessionID, "L");
         assertEquals(tabs.entry("L")?.directory, "/p");
@@ -325,7 +347,9 @@ Deno.test("task records and independently arriving wire verdicts never override 
       assertEquals(tabs.state.sessionID, "A");
       assertEquals(
         tabs.state.selected,
-        wireFirst ? undefined : { kind: "legacy", id: "R" },
+        wireFirst
+          ? undefined
+          : { kind: "discovered", sessionID: tabs.state.sessionID },
       );
       update(assigned, saved);
       assertEquals(tabs.state.selected, { kind: "task", id: "T" });
@@ -338,15 +362,18 @@ Deno.test("task records and independently arriving wire verdicts never override 
       ]);
       update(assigned, []);
       assertEquals(tabs.state.selected, undefined);
-      assertEquals(tabs.state.preview, undefined);
+      assertEquals(tabs.state.selected?.kind === "discovered", false);
       assertEquals(tabs.state.sessionID, "A");
       assertEquals(tabs.tabs(), []);
       update(old, []);
-      assertEquals(tabs.state.selected, undefined);
+      assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "A" });
       tabs.observeSelection("A");
-      assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: tabs.state.sessionID,
+      });
       assertEquals(tabs.trail().task, "task:session/R");
-      assertEquals(tabs.tabs().map((tab) => tab.id), ["R"]);
+      assertEquals(tabs.tabs().map((tab) => tab.id), []); // No aggregate was published by this fake wire.
       assertEquals(
         tabs.crumbs().filter((crumb) => crumb.kind === "member").map((crumb) =>
           crumb.id
@@ -381,29 +408,35 @@ for (
     try {
       update();
       tabs.observeSelection("A");
-      assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: tabs.state.sessionID,
+      });
       assertEquals(tabs.trail().task, "task:session/R");
-      const phantom = tabs.tabs().find((tab) => tab.id === "R")!;
+      const discovered = tabs.discovered()!;
       assertEquals(
-        phantom.status,
+        discovered.status,
         state === "needsYou"
           ? "blocked"
           : state === "finishedUnseen"
           ? "finished"
           : state,
       );
-      assertEquals(tabs.belongsToTab("R", "C"), true);
+      assertEquals(tabs.belongsToTab("discovered", "C"), true);
       assertEquals(tabs.crumbs().map((crumb) => [crumb.id, crumb.kind]), [[
         "R",
         "member",
       ], ["A", "member"]]);
       meta.supervision = {};
       update();
-      assertEquals(tabs.state.selected, { kind: "legacy", id: "R" });
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: tabs.state.sessionID,
+      });
       assertEquals(tabs.trail().task, "task:session/R");
       tabs.observeSelection("R");
-      assertEquals(tabs.tabs().map((tab) => tab.id), ["R"]);
-      assertEquals(tabs.belongsToTab("R", "A"), true);
+      assertEquals(tabs.tabs().map((tab) => tab.id), ["discovered"]);
+      assertEquals(tabs.belongsToTab("discovered", "A"), true);
       assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R"]);
     } finally {
       tabs.stop();
@@ -439,7 +472,7 @@ Deno.test("review: task defaults in the owning checkout prefer remembered, reope
         tabs.observeSelection("L1", true);
         assertEquals(tabs.sessionFor("foreign"), undefined);
         assertEquals(tabs.tabs(), []);
-        assertEquals(tabs.state.preview, undefined);
+        assertEquals(tabs.state.selected?.kind === "discovered", false);
         update("/other");
         assertEquals(tabs.sessionFor("foreign"), "P");
         tabs.select({ kind: "task", id: "foreign" });
@@ -456,7 +489,7 @@ Deno.test("review: task defaults in the owning checkout prefer remembered, reope
         assertEquals(tabs.sessionFor("foreign"), "L2");
         tabs.select({ kind: "task", id: "foreign" });
         assertEquals(tabs.state.sessionID, "L2");
-        assertEquals(tabs.state.preview, undefined);
+        assertEquals(tabs.state.selected?.kind === "discovered", false);
       } finally {
         tabs.stop();
       }
@@ -653,7 +686,7 @@ Deno.test("D67/D3: quiet selection and every known ancestor are real breadcrumbs
     assertEquals(tabs.belongsToTab("R", "Q"), true);
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R", "Q", "C"]);
     assertEquals(tabs.path().map((crumb) => crumb.id), ["R", "Q", "C"]);
-    tabs.select({ kind: "legacy", id: "R" });
+    tabs.select({ kind: "discovered", sessionID: "R" });
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R"]);
   } finally {
     tabs.stop();

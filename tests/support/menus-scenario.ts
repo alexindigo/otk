@@ -203,6 +203,13 @@ export async function menusScenario(profile: Profile) {
             return null;
           }
           if (
+            "update" in f && frame.params.action === "release" &&
+            frame.params.sessionID === "tstv1-r2-session-2"
+          ) {
+            f.update(frame.params.sessionID, { status: "idle" });
+            return null;
+          }
+          if (
             profile === "contract-menus-hints" && frame.params.action === "hold"
           ) {
             work(["shortcut-held-run"]);

@@ -190,7 +190,6 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
   const commands = new CommandHub();
   const target = { sidecarId: "one", sessionID: "same" };
   let current: Selection | undefined = target,
-    inTask = false,
     exists = true,
     connected = true;
   const effects: unknown[] = [];
@@ -198,17 +197,10 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
     current: () => current,
     exists: () => exists,
     connected: () => connected,
-    inTask: () => inTask,
     open: (value) => {
       current = value;
       effects.push(["open", value]);
       return true;
-    },
-    pin: (value) => {
-      current = value;
-      inTask = true;
-      effects.push(["task", value]);
-      return Promise.resolve(true);
     },
     close: (value = current) => {
       effects.push(["close", value]);
@@ -223,7 +215,7 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
   const items = () =>
     commands.contextActions({ kind: "session", data: target });
   const titles = () => items().map((item) => item.title);
-  assertEquals(titles(), ["Pin as task", "Close session"]);
+  assertEquals(titles(), ["Close session"]);
   assertEquals(
     commands.contextActions({ kind: "session", data: undefined }),
     [],
@@ -233,22 +225,22 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
     "Close session",
   );
   await commands.runContext(items()[0]);
-  assertEquals(effects, [["task", target]]);
+  assertEquals(effects, [["close", target]]);
   assertEquals(titles(), ["Close session"]);
   current = { sidecarId: "one", sessionID: "other" };
-  assertEquals(titles(), ["Open", "Open as task", "Close session"]);
-  const [open, task] = items();
+  assertEquals(titles(), ["Open", "Close session"]);
+  const [open] = items();
   await commands.runContext(open);
   assertEquals(current, target);
   assertEquals(titles(), ["Close session"]);
   await assertRejects(
-    () => commands.runContext(task),
+    () => commands.runContext(open),
     Error,
     "no longer available",
   );
   // Same session ID on another sidecar is not the same place.
   current = { sidecarId: "two", sessionID: "same" };
-  assertEquals(titles(), ["Open", "Open as task", "Close session"]);
+  assertEquals(titles(), ["Open", "Close session"]);
   connected = false;
   assertEquals(titles(), ["Open"]);
   exists = false;

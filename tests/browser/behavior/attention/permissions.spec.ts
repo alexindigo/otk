@@ -193,13 +193,14 @@ test.describe("native helper lifecycle", () => {
     await state.native(`/session/${child.id}/prompt_async`, "POST", {
       parts: [{ type: "text", text: "Run the helper probe" }],
     });
-    const parentTab = page.locator(`[data-tab="${parent.id}"]`);
+    const parentTab = page.locator('[data-tab="discovered"]');
     const childTab = page.locator(`[data-tab="${child.id}"]`);
     // The human task rolls up activity; D66 retains the helper's own lamp.
     await expect(parentTab.locator(".otk-status-light"))
       .toHaveAttribute("data-state", "blocked");
     await expect(childTab).toHaveCount(0);
-    await parentTab.click();
+    await page.locator(`.otk-right-panel [data-session="${parent.id}"]`)
+      .click();
     const crumb = page.locator(`[data-crumb="${child.id}"]`);
     const helper = subagent(page, child.id);
     await expect(crumb).toHaveCount(0);
@@ -229,7 +230,7 @@ test.describe("native helper lifecycle", () => {
       "data-state",
       "blocked",
     );
-    await expect(parentTab).toHaveCount(0);
+    await expect(parentTab).toContainText(/Discovered\s*1/);
     await expect(childTab).toHaveCount(0);
     await restorePermissionDock(page);
     await page.getByRole("button", { name: "Allow once", exact: true }).click();
