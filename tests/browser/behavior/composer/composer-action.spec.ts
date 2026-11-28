@@ -113,7 +113,7 @@ for (const source of ["enter", "click"] as const) {
             hasText: "Second draft while receipt is held",
           }).getByText("Queued", { exact: true }),
         ).toBeVisible();
-        await expect(input).toHaveValue("");
+        await expectPrompt(input, "");
       } finally {
         frames.release();
       }
