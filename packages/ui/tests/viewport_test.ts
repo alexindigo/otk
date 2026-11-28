@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import type { TranscriptInsertion } from "@otk/client";
 import { acquireViewport, followViewport } from "../components/viewport.ts";
 
 Deno.test("viewport rejects an ineligible row at capture, remap and navigation", async () => {
@@ -382,18 +383,27 @@ for (const input of ["wheel", "keydown"]) {
         },
       });
       const move = (top: number) => {
-        const event = new Event(input);
-        Object.defineProperty(event, input === "wheel" ? "deltaY" : "key", {
-          value: input === "wheel" ? top - pane.scrollTop : "PageDown",
-        });
-        pane.dispatchEvent(event);
-        pane.scrollTop = top;
+        if (input === "wheel") {
+          const event = new Event("wheel");
+          Object.defineProperty(event, "deltaY", {
+            value: top - pane.scrollTop,
+          });
+          pane.dispatchEvent(event);
+        } else {
+          const steps = (top - pane.scrollTop) / pane.clientHeight;
+          for (let i = 0; i < steps; i++) {
+            const event = new Event("keydown");
+            Object.defineProperty(event, "key", { value: "PageDown" });
+            pane.dispatchEvent(event);
+          }
+        }
         pane.dispatchEvent(new Event("scroll"));
         pane.dispatchEvent(new Event("scrollend"));
       };
       try {
         for (let n = 0; n < 4; n++) flush();
         move(100);
+        flush();
         const first = lease.owner.hold(), last = lease.owner.hold();
         move(500);
         for (let n = 0; n < 4; n++) flush();
@@ -696,6 +706,7 @@ function viewportFixture(
     "ResizeObserver",
     "MutationObserver",
     "Element",
+    "getComputedStyle",
   ] as const;
   const saved = names.map((name) =>
     Object.getOwnPropertyDescriptor(globalThis, name)
@@ -709,9 +720,21 @@ function viewportFixture(
   }
   class Pane extends FixtureElement {
     writes = 0;
-    scrollHeight = 1000;
+    naturalHeight = 1000;
     clientHeight = 100;
+    track: FixtureTrack | undefined;
     #top = 0;
+    get scrollHeight() {
+      return Math.max(
+        this.clientHeight,
+        this.naturalHeight +
+          (parseFloat(this.track?.style.blockSize ?? "") || 0),
+      );
+    }
+    append(track: FixtureTrack) {
+      this.track = track;
+      track.remove = () => this.track = undefined;
+    }
     getBoundingClientRect() {
       return { left: 0 };
     }
@@ -729,9 +752,16 @@ function viewportFixture(
       );
     }
   }
+  class FixtureTrack {
+    style = { blockSize: "" };
+    setAttribute() {}
+    remove() {}
+  }
   const pane = new Pane() as unknown as HTMLElement;
   const values = [
-    new EventTarget(),
+    Object.assign(new EventTarget(), {
+      createElement: () => new FixtureTrack(),
+    }),
     (callback: FrameRequestCallback) => {
       const id = ++next;
       frames.set(id, callback);
@@ -745,6 +775,7 @@ function viewportFixture(
         resize = callback;
       }
       observe() {}
+      unobserve() {}
       disconnect() {}
     },
     class {
@@ -752,6 +783,7 @@ function viewportFixture(
       disconnect() {}
     },
     FixtureElement,
+    () => ({ lineHeight: "8px" }),
   ];
   names.forEach((name, i) =>
     Object.defineProperty(globalThis, name, {
@@ -778,7 +810,7 @@ function viewportFixture(
     const result = run({
       pane,
       height: (value) => {
-        (pane as unknown as Pane).scrollHeight = value;
+        (pane as unknown as Pane).naturalHeight = value;
       },
       resize: () => resize(),
       flush,
@@ -849,21 +881,28 @@ Deno.test("sibling window measurements publish one viewport revision", async () 
   }, { tail: false });
 });
 
-Deno.test("explicit transcript position supersedes queued follow before or after its scroll notification", () => {
+Deno.test("explicit transcript position supersedes queued follow before or after its scroll notification", async () => {
   for (const notify of [false, true]) {
-    viewportFixture(({ pane, height, resize, flush }) => {
+    await viewportFixture(async ({ pane, height, resize, flush }) => {
+      const lease = acquireViewport(pane);
       // A genuine final layout change queues follow, then reveal moves the reader.
       height(1100);
       resize();
-      pane.scrollTop = 200;
+      const reveal = lease.owner.navigate(() => ({
+        start: 200,
+        end: 220,
+        measured: true,
+      }), { align: "start" });
       if (notify) pane.dispatchEvent(new Event("scroll"));
       flush();
+      await reveal;
       assertEquals(pane.scrollTop, 200, `late scroll notification: ${!notify}`);
       // Programmatic movement preserves follow intent for subsequent new layout.
       height(1200);
       resize();
       flush();
       assertEquals(pane.scrollTop, 1100);
+      lease.release();
     });
   }
 });
@@ -880,6 +919,93 @@ Deno.test("native geometry clamping is not a newer explicit transcript position"
     flush();
     assertEquals(pane.scrollTop, 1000);
   });
+});
+
+Deno.test("reader intent: clamp notification after regrowth cannot replace the painted anchor", () => {
+  viewportFixture(({ pane, height, flush }) => {
+    const lease = acquireViewport(pane), owner = lease.owner;
+    let key = "reader";
+    const unregister = owner.register({
+      id: "rows",
+      depth: 1,
+      anchor: () => ({ key, offset: pane.scrollTop }),
+      resolve: (anchor) => anchor.offset,
+    });
+    try {
+      owner.input(600);
+      flush();
+      height(500);
+      assertEquals(pane.scrollTop, 400);
+      key = "clamp-neighbor";
+      height(1000);
+      pane.dispatchEvent(new Event("scroll"));
+      owner.layout();
+      flush();
+      assertEquals(pane.scrollTop, 600);
+    } finally {
+      unregister();
+      lease.release();
+    }
+  });
+});
+
+Deno.test("reader intent: only the measured live part of a mixed prepend earns range, until input", () => {
+  viewportFixture(({ pane, height, flush }) => {
+    const lease = acquireViewport(pane), owner = lease.owner;
+    let physicalEnd = 80, promptStart = 20;
+    const flow = {
+      isConnected: true,
+      getBoundingClientRect: () => ({ bottom: physicalEnd - pane.scrollTop }),
+    } as HTMLElement;
+    Object.defineProperty(pane, "getBoundingClientRect", {
+      value: () => ({ top: 0 }),
+    });
+    let insertion: TranscriptInsertion | undefined;
+    const unbind = owner.bindTranscript(flow, () => insertion);
+    const unregister = owner.register({
+      id: "transcript",
+      depth: 1,
+      anchor: () => ({ key: "prompt", offset: pane.scrollTop - promptStart }),
+      resolve: (anchor) => promptStart + anchor.offset,
+      prompt: () => ({ key: "prompt", offset: pane.scrollTop - promptStart }),
+      extent: (key) => key === "live" ? 30 : undefined,
+    });
+    const extent = (value: number) => {
+      physicalEnd = value;
+      height(value);
+    };
+    try {
+      extent(80);
+      owner.follow();
+      flush();
+      owner.keepAnchor();
+      flush();
+      owner.transaction(() => {
+        // 30 live + 25 page above the prompt, with concurrent tail shrink.
+        insertion = {
+          kind: "live-commit",
+          revision: 1,
+          prompt: "prompt",
+          rows: ["live"],
+        };
+        promptStart += 55;
+        extent(95);
+      });
+      assertEquals(pane.scrollHeight - pane.clientHeight, 30);
+      assertEquals(pane.scrollTop, 30);
+      owner.transaction(() => extent(130));
+      assertEquals(pane.scrollHeight - pane.clientHeight, 55);
+      assertEquals(pane.scrollTop, 55);
+      owner.input({ delta: -5 });
+      flush();
+      assertEquals(pane.scrollHeight - pane.clientHeight, 30);
+      assertEquals(owner.following(), false);
+    } finally {
+      unregister();
+      unbind();
+      lease.release();
+    }
+  }, { tail: false });
 });
 
 Deno.test("a pending reveal survives native clamping of the previous position", async () => {
@@ -990,13 +1116,14 @@ for (const input of ["wheel", "keydown"]) {
           });
           pane.dispatchEvent(event);
           lease.owner.layout();
-          if (!endBeforeMovement) pane.scrollTop = 892;
+          const wanted = input === "wheel" ? 892 : 884;
+          if (!endBeforeMovement) pane.scrollTop = wanted;
           pane.dispatchEvent(new Event("scrollend"));
-          if (endBeforeMovement) pane.scrollTop = 892;
+          if (endBeforeMovement) pane.scrollTop = wanted;
           pane.dispatchEvent(new Event("scroll"));
           pane.dispatchEvent(new Event("scrollend"));
           for (let n = 0; n < 4; n++) flush();
-          assertEquals(pane.scrollTop, 892);
+          assertEquals(pane.scrollTop, wanted);
         } finally {
           release();
           lease.release();
@@ -1006,7 +1133,7 @@ for (const input of ["wheel", "keydown"]) {
   }
 }
 
-Deno.test("animated input continues past a scroll ending caused by compensation", () => {
+Deno.test("new input continues past a scroll ending caused by compensation", () => {
   viewportFixture(({ pane, height, flush }) => {
     const lease = acquireViewport(pane);
     let prefix = 300;
@@ -1031,9 +1158,12 @@ Deno.test("animated input continues past a scroll ending caused by compensation"
       for (let n = 0; n < 4; n++) flush();
       assertEquals(pane.scrollTop, 900);
       pane.dispatchEvent(new Event("scrollend"));
-      // The browser keeps animating the same PageUp while geometry is pending.
+      // Input displaces the reader again while geometry is pending. The old
+      // scrollend is just a notification, not the lifetime of the new input.
       lease.owner.layout();
-      pane.scrollTop = 600;
+      const wheel = new Event("wheel");
+      Object.defineProperty(wheel, "deltaY", { value: -300 });
+      pane.dispatchEvent(wheel);
       pane.dispatchEvent(new Event("scroll"));
       for (let n = 0; n < 4; n++) flush();
       assertEquals(pane.scrollTop, 600);
@@ -1136,7 +1266,6 @@ Deno.test("upward input cancels pending latest without late readiness stealing t
     const event = new Event("wheel");
     Object.defineProperty(event, "deltaY", { value: -48 });
     pane.dispatchEvent(event);
-    pane.scrollTop -= 48;
     pane.dispatchEvent(new Event("scroll"));
     assertEquals(signal.aborted, true);
     ready.resolve();

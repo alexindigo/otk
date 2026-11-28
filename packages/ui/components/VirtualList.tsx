@@ -146,6 +146,7 @@ export default function VirtualList(props: {
   measurements?(path: string): Map<string, number>;
   measurementKey?(key: string): string;
   anchorable?(key: string): boolean;
+  livePrompt?(key: string): boolean;
   revision?: unknown;
   intrinsic?: boolean;
   overscan?: number;
@@ -292,7 +293,7 @@ export default function VirtualList(props: {
       // its settled callback joins the already-running reconciliation instead.
       flush();
       onSettled(() => {
-        if (!disposed) owner.transaction(() => {});
+        if (!disposed) owner.reconcileAfterDOM();
       });
     });
   };
@@ -383,7 +384,6 @@ export default function VirtualList(props: {
           reflow().length && !measuring.size &&
           reflow().every((key) => model.measured(key))
         ) setReflow([]);
-        sync();
         if (
           ready() && currentKeys && !measuring.size &&
           range().visibleKeys.every((key) =>
@@ -397,7 +397,6 @@ export default function VirtualList(props: {
           release?.();
           releaseGeometry?.();
         } else pending = true;
-        remember();
         if (pending) queueMeasurement();
       });
     };
@@ -431,7 +430,6 @@ export default function VirtualList(props: {
       }
       if (invalidated) {
         refresh();
-        sync();
       }
     }
     for (const key of elements.keys()) {
@@ -451,7 +449,6 @@ export default function VirtualList(props: {
         model.update(currentKeys, (key) =>
           estimates.get(props.role?.(key) ?? "row") ?? props.estimate ?? 1);
         refresh();
-        sync();
       }
       changing(true);
     }));
@@ -462,35 +459,13 @@ export default function VirtualList(props: {
       anchor: logicalAnchor(),
     });
   };
-  // A window places its range in its own model revision. Raw scroll position is
-  // a DOM coordinate: it lags a prefix update until the owner compensates and
-  // drifts from model offsets while unmeasured rows sit above the viewport. A
-  // visible mounted row whose extent equals its measurement ties both to one
-  // identity, so demand loading never retires the rows in view.
-  const rangePosition = () => {
-    const root = viewport();
-    const edge = windowGeometry.bounds(root).top + windowGeometry.inset(root);
-    let local: number | undefined, nearest = Infinity;
-    for (const [key, element] of elements) {
-      const start = model.offset(key);
-      if (start === undefined || !model.measured(key) || !element.isConnected) {
-        continue;
-      }
-      const rect = windowGeometry.bounds(element);
-      if (
-        !rect.height || rect.bottom <= edge ||
-        rect.top >= edge + windowGeometry.height(root) ||
-        Math.abs(rect.height - model.size(key)) > .01 ||
-        Math.abs(rect.top - edge) >= nearest
-      ) continue;
-      nearest = Math.abs(rect.top - edge);
-      local = start + edge - rect.top;
-    }
-    return local ?? position();
-  };
   const sync = () => {
     if (disposed || !container) return;
-    const local = rangePosition(), root = viewport();
+    const witness = logicalAnchor();
+    const local = witness
+      ? model.offset(witness.key)! + witness.offset
+      : position();
+    const root = viewport();
     const available = windowGeometry.height(root) + Math.min(0, local);
     const remaining = model.total() - Math.max(0, local);
     setTop(Math.max(0, local));
@@ -516,6 +491,7 @@ export default function VirtualList(props: {
       ...selected(),
       ...reveals(),
       ...attachmentLeases.keys(),
+      ...positionOwner?.insertionKeys(path) ?? [],
       ...reflow(),
       ...measuring.keys(),
       ...focus() ? [focus()!] : [],
@@ -553,6 +529,9 @@ export default function VirtualList(props: {
       const initialized = !!currentKeys;
       transaction(() => {
         const previous = currentKeys;
+        // Translate the last materialized window in the new key order before
+        // Solid can mount from a stale numeric top. This is not new demand.
+        const frontier = initialized ? model.anchor(top()) : undefined;
         positionOwner?.remap(path, (anchor) => {
           if (included.has(anchor.key) && anchorable(anchor.key)) return anchor;
           const at = previous?.indexOf(anchor.key) ?? -1;
@@ -586,8 +565,10 @@ export default function VirtualList(props: {
             estimates.get(props.role?.(key) ?? "row") ?? props.estimate ?? 1,
         );
         currentKeys = next;
+        const translated = model.restore(frontier);
+        if (translated !== undefined) setTop(Math.max(0, translated));
         refresh();
-        sync();
+        if (!initialized) sync();
         positionOwner?.layout();
       });
       if (!initialized && initialPosition) {
@@ -616,10 +597,6 @@ export default function VirtualList(props: {
       pins(),
     );
   });
-  createEffect(
-    () => ({ keys: range().visibleKeys, version: version() }),
-    ({ keys }) => props.onRange?.(keys),
-  );
   const items = createMemo(() => {
     void version();
     let end = 0;
@@ -702,7 +679,8 @@ export default function VirtualList(props: {
     }
   }
   props.control?.({
-    restore: (anchor) => navigateKey(anchor.key, { align: "start" }, anchor),
+    restore: (anchor) =>
+      navigateKey(anchor.key, { align: "start", intent: "user" }, anchor),
     anchor: logicalAnchor,
     reveal: (key, options) =>
       navigateKey(key, options ?? {}, undefined, options?.focus),
@@ -721,6 +699,15 @@ export default function VirtualList(props: {
       distance: () => Math.max(0, -(logicalAnchor()?.offset ?? -Infinity)),
       anchorable,
       anchor: logicalAnchor,
+      prompt: props.livePrompt
+        ? () => logicalAnchor(props.livePrompt)
+        : undefined,
+      extent: (key) => {
+        const element = elements.get(key);
+        return element?.isConnected
+          ? element.getBoundingClientRect().height
+          : undefined;
+      },
       resolve: (anchor) => {
         const element = elements.get(anchor.key);
         const base = element?.isConnected ? rowStart(anchor.key) : undefined;
@@ -731,7 +718,10 @@ export default function VirtualList(props: {
     const releasePosition = positionOwner.subscribe(() => {
       selection();
       sync();
+    });
+    const releaseSnapshot = positionOwner.subscribeSnapshot(() => {
       remember();
+      props.onRange?.(range().visibleKeys);
     });
     observer = new ResizeObserver((entries) => {
       // Observers only invalidate. Publishing inside each observer would scan
@@ -750,11 +740,6 @@ export default function VirtualList(props: {
     observer.observe(container);
     for (const element of samples.values()) observer.observe(element);
     for (const element of elements.values()) observer.observe(element);
-    const moved = () => {
-      selection();
-      sync();
-      remember();
-    };
     const revealElement = (event: Event) => {
       const element = event.target, key = keyFor(element);
       if (!key || !(element instanceof HTMLElement)) return;
@@ -852,7 +837,6 @@ export default function VirtualList(props: {
       selection?.addRange(range);
       selectingAll = false;
     };
-    root.addEventListener("scroll", moved, { passive: true });
     container.addEventListener("otk-context-retain", retain);
     container.addEventListener("otk-viewport-reveal", revealElement);
     container.addEventListener("keydown", selectAll);
@@ -865,18 +849,17 @@ export default function VirtualList(props: {
     setReady(true);
     queueMeasurement();
     return () => {
-      remember();
       observer?.disconnect();
       focusObserver.disconnect();
       focusMoves = undefined;
       focusedControl = undefined;
       unregister();
       releasePosition();
+      releaseSnapshot();
       cancelMeasurement?.();
       cancelMeasurement = undefined;
       lease.release();
       positionOwner = undefined;
-      root.removeEventListener("scroll", moved);
       container.removeEventListener("otk-context-retain", retain);
       container.removeEventListener("otk-viewport-reveal", revealElement);
       container.removeEventListener("keydown", selectAll);
@@ -900,7 +883,7 @@ export default function VirtualList(props: {
       elements.set(input.key, element);
       observer?.observe(element);
       releaseMeasurement();
-      positionOwner?.transaction(() => {});
+      positionOwner?.reconcileAfterDOM();
       return () => {
         observer?.unobserve(element);
         elements.delete(input.key);
