@@ -107,6 +107,7 @@ interface Job {
 export function createTranscripts(o: {
   disclosures?: import("./disclosure.ts").Disclosures;
   retireScope?(scope: string): void;
+  reportOperation?: import("./failure-features.ts").OperationReportPort;
   connection(id: string): SidecarConnection;
   entry(sidecar: string, session: string): IndexEntry | undefined;
   factory?: StateFactory;
@@ -218,6 +219,7 @@ export function createTranscripts(o: {
           o.entities?.(target.sidecarId),
           o.disclosures,
           o.retireScope,
+          o.reportOperation,
         ),
       };
       resources.set(key(target), value);

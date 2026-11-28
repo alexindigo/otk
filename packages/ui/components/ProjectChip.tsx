@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import { createSignal, type Element, Show } from "solid-js";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import type { CatalogProject, CatalogRepository } from "@otk/protocol";
 import { copyText } from "../clipboard.ts";
 import Menu from "./surface/Menu.tsx";
@@ -88,15 +88,15 @@ export default function ProjectChip(props: {
   repository?: CatalogRepository;
   onOpen?(): void;
   onEdit?(ready: () => void): void;
-  feedback?: FailureValue;
+  pending?: boolean;
 }): Element {
   const name = () => props.name;
-  const [error, setError] = createSignal<FailureValue>("");
+  const report = useOperationReporter();
   let menu!: PopoverControl;
   const copy = (text: string) => {
-    setError("");
+    const target = { directory: props.directory, label: props.name };
     void copyText(text).then(() => menu.close()).catch((cause) =>
-      setError(failureValue(cause))
+      report(cause, { actionLabel: "Copying project information", target })
     );
   };
   const avatar = () => (
@@ -154,10 +154,13 @@ export default function ProjectChip(props: {
         dismissOnAction={false}
         onOpen={props.onOpen}
         status={
-          <Show when={error() || props.feedback}>
+          <Show when={props.pending}>
             <FeedbackStatus
               compact
-              feedback={errorFeedback(error() || props.feedback)}
+              feedback={{
+                kind: "pending",
+                text: "Loading project settings...",
+              }}
             />
           </Show>
         }

@@ -12,8 +12,10 @@ import {
   type CommandArguments,
   type CommandDefinition,
   CommandHub,
+  operationFailure,
 } from "@otk/client";
 import { type CommandPorts, observeCommandHints } from "./command-hints.ts";
+import type { FailureFacts } from "@otk/protocol";
 import type { SelectionFocusGroup } from "./focus.ts";
 export { commandHints, type CommandPorts } from "./command-hints.ts";
 // Solid 2 throws for an unset context. Null explicitly marks isolated controls.
@@ -31,12 +33,30 @@ export function CommandProvider(
     get failureOwned() {
       return props.failureOwned;
     },
+    get reportOperation() {
+      return props.reportOperation;
+    },
   };
   observeCommandHints(ports);
   return <Context value={ports}>{props.children}</Context>;
 }
 export function useCommandPorts(): CommandPorts {
   return useContext(Context) ?? { commands: new CommandHub() };
+}
+
+/** Browser-owned intent adapters capture target and action before awaiting. */
+export function useOperationReporter(): (
+  cause: unknown,
+  facts?: FailureFacts,
+  options?: {
+    occurrence?: string;
+    severity?: "recovery" | "quiet";
+    taskID?: string;
+  },
+) => void {
+  const { reportOperation } = useCommandPorts();
+  return (cause, facts, options) =>
+    reportOperation?.(operationFailure(cause, { ...options, facts }));
 }
 
 /** Register this item's own selection and control; the shell decides when to move focus. */

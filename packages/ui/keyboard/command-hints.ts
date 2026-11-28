@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CommandHub } from "@otk/client";
+import type { CommandHub, OperationReportPort } from "@otk/client";
 import { createSignal, onSettled } from "solid-js";
 import type { Keyboard } from "./dispatcher.ts";
 import { formatShortcut } from "./keys.ts";
@@ -8,6 +8,7 @@ export interface CommandPorts {
   commands: CommandHub;
   keyboard?: Keyboard;
   failureOwned?(cause: unknown): boolean;
+  reportOperation?: OperationReportPort;
 }
 
 // Hint bookkeeping is private to this adapter, not part of the ports contract.

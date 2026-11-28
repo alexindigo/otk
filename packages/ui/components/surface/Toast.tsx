@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./Toast.css" with { type: "text" };
-import type { Element } from "solid-js";
+import { type Element, onCleanup } from "solid-js";
 import Surface from "./Surface.tsx";
 
 export default function Toast(props: {
   id: string;
   kind: string;
-  lead?: boolean;
   signal?: "error" | "info";
   onHold?(held: boolean): void;
   children: Element;
 }): Element {
+  onCleanup(() => props.onHold?.(false));
   return (
     <article
-      class={["otk-toast", { "has-lead": props.lead }]}
+      class="otk-toast"
       data-note={props.id}
       data-kind={props.kind}
       onMouseEnter={() => props.onHold?.(true)}

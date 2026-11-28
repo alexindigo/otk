@@ -97,8 +97,8 @@ export class RequestFailure extends Error {
   }
 }
 export class RequestReleased extends Error {
-  constructor() {
-    super("Request released");
+  constructor(message = "Request released") {
+    super(message);
     this.name = "RequestReleased";
   }
 }

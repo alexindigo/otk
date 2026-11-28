@@ -3,6 +3,7 @@ import {
   CommandHub,
   createEntityStateStore,
   globalAttention,
+  operationFailure,
   presentedEntity,
   RequestFailure,
 } from "@otk/client";
@@ -44,22 +45,25 @@ export default function Failures() {
   let sequence = 0;
   let burst = 0;
   const fail = (reason: string, id = `scene-${++sequence}`) =>
-    notifications.error(
-      new RequestFailure({
-        code: "consumer.unregistered-failure",
-        retry: "none",
-        diagnosticID: id,
-        facts: {
-          action: "permission.list",
-          target: {
-            sidecarId: "local",
-            sessionID: "opcv2-ses_scene",
-            label: "Failure fixture",
+    notifications.report(
+      operationFailure(
+        new RequestFailure({
+          code: "consumer.unregistered-failure",
+          retry: "none",
+          diagnosticID: id,
+          facts: {
+            action: "permission.list",
+            target: {
+              sidecarId: "local",
+              sessionID: "opcv2-ses_scene",
+              label: "Failure fixture",
+            },
+            reason,
+            recovery: "Open the session to review the pending request",
           },
-          reason,
-          recovery: "Open the session to review the pending request",
-        },
-      }),
+        }),
+        { group: true },
+      ),
     );
   return (
     <>

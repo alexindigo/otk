@@ -7,7 +7,6 @@ import { For, Show } from "solid-js";
 import {
   type DiscoveryState,
   elapsed,
-  errorFeedback,
   LOCAL_SIDECAR,
   type SidecarState,
 } from "@otk/client";
@@ -16,7 +15,6 @@ import TimeText from "./TimeText.tsx";
 import Login from "./Login.tsx";
 import Setup from "./Setup.tsx";
 import ConnectionBadge from "./ConnectionBadge.tsx";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 import { ownedAction } from "../keyboard/context.tsx";
 export default function Settings(props: {
   sidecars: SidecarState[];
@@ -195,13 +193,7 @@ export default function Settings(props: {
                           when={step().result?.kind === "error"}
                           fallback={<p>{step().result?.text}</p>}
                         >
-                          <FeedbackStatus
-                            feedback={step().result?.feedback ??
-                              errorFeedback(step().result?.text, {
-                                actionLabel: step().label,
-                                target: { label: props.discovery?.target },
-                              })}
-                          />
+                          <p>Unsuccessful</p>
                         </Show>
                       </Show>
                     </li>

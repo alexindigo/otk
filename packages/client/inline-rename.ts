@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { FailureValue } from "./failure-features.ts";
+import {
+  type FailureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 export interface InlineRenameState<T> {
@@ -34,6 +38,7 @@ export function createInlineRename<T extends { title: string }>(o: {
   current?(target: T): string | undefined;
   validate?(value: string): string | undefined;
   failure(error: unknown, target: T): FailureValue;
+  reportOperation?: OperationReportPort;
   factory?: StateFactory;
 }): InlineRename<T> {
   const store = (o.factory ?? createState)<InlineRenameState<T>>({});
@@ -64,7 +69,8 @@ export function createInlineRename<T extends { title: string }>(o: {
         state.error = undefined;
       }),
     snapshot: () =>
-      store.state.pendingTitle === undefined && !store.state.error
+      store.state.pendingTitle === undefined &&
+        !store.state.error
         ? { editing, input: store.state.input }
         : {},
     restore(value) {
@@ -126,10 +132,14 @@ export function createInlineRename<T extends { title: string }>(o: {
         if (!o.current || o.current(target) === value) cancel();
         else waitingTitle = value;
       } catch (error) {
+        const failure = o.failure(error, target);
+        if (failure) {
+          o.reportOperation?.(operationFailure(failure, { group: true }));
+        }
         if (generation !== current) return;
         store.update((state) => {
           state.pendingTitle = undefined;
-          state.error = o.failure(error, target);
+          state.error = failure;
         });
       }
     },

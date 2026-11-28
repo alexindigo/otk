@@ -244,3 +244,9 @@ export * from "./file-paths.ts";
 export * from "./file-facts.ts";
 export * from "./inline-images.ts";
 export * from "./collection-state.ts";
+export {
+  operationFailure,
+  operationFailureNote,
+  type OperationReport,
+  type OperationReportPort,
+} from "./failure-features.ts";

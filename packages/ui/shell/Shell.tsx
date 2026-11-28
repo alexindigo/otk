@@ -31,6 +31,8 @@ import {
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
+  type OperationReport,
+  type OperationReportPort,
   shellTitle,
 } from "@otk/client";
 
@@ -141,6 +143,18 @@ export default function Shell(
   const { parts, panels, tools } = useUiRegistries();
   const confirmCommand = (message: string): Promise<boolean> =>
     confirmAction(commands, message);
+  // Checkpoint restoration can settle a saved operation during construction.
+  const startupReports = new Map<OperationReport, { retire?: () => void }>();
+  const operationPort: { publish?: OperationReportPort } = {};
+  const reportOperation: OperationReportPort = (report) => {
+    if (operationPort.publish) return operationPort.publish(report);
+    const item: { retire?: () => void } = {};
+    startupReports.set(report, item);
+    return () => {
+      startupReports.delete(report);
+      item.retire?.();
+    };
+  };
   const {
     reload,
     resources,
@@ -167,6 +181,7 @@ export default function Shell(
     policy: props.policy,
     build: props.build,
     confirm: confirmCommand,
+    reportOperation,
     promptCommitted: (message) => recentModel(message),
   });
   const {
@@ -192,7 +207,6 @@ export default function Shell(
     fail: (cause) => navigation.fail(cause),
   });
   const settings = () => navigation.state.settings;
-  const error = () => navigation.state.error;
   const project = () => navigation.state.project;
   const { fail, navigate, openProject } = navigation;
   const target = (direction: "back" | "forward") =>
@@ -223,6 +237,7 @@ export default function Shell(
   const forwardTarget = createMemo(() => target("forward"));
   const [dialog, setDialog] = createSignal("");
   const now = sidebarTime(30_000);
+  const [modalLayer, setModalLayer] = createSignal<HTMLDialogElement>();
   const [root, setRoot] = createSignal<HTMLDivElement>();
   const [leftRail, setLeftRail] = createSignal<HTMLElement>();
   const layout = () => toggles.state.prefs.shellLayout;
@@ -253,6 +268,7 @@ export default function Shell(
         row.key
       ),
     confirmCommand,
+    (report) => notifications.report(report),
   );
   const keyboard = createKeyboard(commands, fail, isMacKeyboard());
   const leaveSheet = async () => {
@@ -319,6 +335,11 @@ export default function Shell(
     locate: resources.notificationLocation,
     observeEntries: resources.observeEntries,
   });
+  operationPort.publish = notifications.report;
+  for (const [report, item] of startupReports) {
+    item.retire = notifications.report(report) || undefined;
+  }
+  startupReports.clear();
   createEffect(
     () =>
       toggles.state.prefs["notify.badge"]
@@ -371,9 +392,6 @@ export default function Shell(
       ] as const,
     () => notifications.update(),
   );
-  createEffect(() => error(), (text) => {
-    if (text) notifications.error(text);
-  });
   for (
     const command of [
       {
@@ -760,6 +778,7 @@ export default function Shell(
       <CommandProvider
         commands={commands}
         keyboard={keyboard}
+        reportOperation={notifications.report}
         failureOwned={(cause) =>
           resources.ownsFailure?.(cause) || terminalRunFailureOwned(cause)}
       >
@@ -1341,9 +1360,14 @@ export default function Shell(
               />
             </div>
             <Show when={root()}>
-              <Portal mount={transcriptLayer() ?? root()}>
+              <Portal
+                mount={modalLayer() ??
+                  (sheet() ? root() : transcriptLayer() ?? root())}
+              >
                 <Toasts
-                  layout={transcriptLayer() ? "layer" : undefined}
+                  layout={!modalLayer() && !sheet() && transcriptLayer()
+                    ? "layer"
+                    : undefined}
                   model={notifications.toast}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
@@ -1355,7 +1379,7 @@ export default function Shell(
                 />
               </Portal>
             </Show>
-            <DialogHost onChange={setDialog} />
+            <DialogHost onChange={setDialog} onModal={setModalLayer} />
             <ContextMenu
               root={root()!}
               control={(openFor) => openFileMenu = openFor}

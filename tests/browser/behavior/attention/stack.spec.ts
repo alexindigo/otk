@@ -98,14 +98,26 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
   const path = page.locator(
     `${toast(sessions[7].id)} .otk-permission-compact .otk-path`,
   );
+  const details = page.locator(toast(sessions[7].id)).getByRole("button", {
+    name: "Details",
+    exact: true,
+  });
+  await details.click();
   await expect(path).toHaveAttribute("title", longCommand);
   expect(await path.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
     true,
   );
+  await details.click();
   const measurements = [];
   const stage = page.locator(".otk-transcript-stage");
   for (const width of [600, 1280]) {
     await page.setViewportSize({ width, height: 800 });
+    const back = page.getByRole("button", {
+      name: "Back to conversation",
+      exact: true,
+    });
+    if (await back.isVisible()) await back.click();
+    await expect(page.locator(".otk-main")).not.toHaveAttribute("inert");
     await expect(page.locator(".otk-toast")).toHaveCount(3);
     const newestCard = page.locator(toast(sessions[7].id));
     const allowOnce = newestCard.getByRole("button", {
@@ -167,7 +179,8 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
       .toBeLessThanOrEqual(1);
     expect(geometry.actionRight).toBeLessThanOrEqual(1);
     for (const delta of geometry.actionCenters) {
-      expect(delta).toBeLessThanOrEqual(1);
+      expect(delta, `${width}px: ${JSON.stringify(geometry)}`)
+        .toBeLessThanOrEqual(1);
     }
     measurements.push({ width, ...geometry });
   }

@@ -53,14 +53,15 @@ for (const mode of ["prompt", "command"] as const) {
         else await chmod(path, 0);
         try {
           await send(page).click();
-          const notice = page.locator(".otk-composer-notice [role=alert]");
+          const notice = page.locator(".otk-toast");
           await expect(notice).toHaveCount(1);
-          await expect(notice.getByRole("button", { name: "Show error" }))
+          await expect(
+            notice.getByRole("button", { name: "Dismiss notification" }),
+          )
             .toBeVisible();
-          const label = notice.locator(".otk-record-row-label");
-          if (mode === "prompt") await expect(label).toContainText("Not sent.");
-          else await expect(label).not.toContainText("Not sent.");
-          await expect(label.locator(".otk-failure-heading")).toContainText(
+          await expect(page.locator(".otk-composer-notice [role=alert]"))
+            .toHaveCount(0);
+          await expect(notice.locator(".otk-toast-title")).toContainText(
             "failed",
           );
           const failure = page.getByRole("region", {
@@ -104,9 +105,15 @@ for (const mode of ["prompt", "command"] as const) {
           ) {
             await expect(prompt(page)).toHaveValue("");
             await expect(chips(page)).toHaveCount(0);
-            await expect(page.locator(".otk-composer-notice")).toContainText(
-              "did not provide a way to confirm its message",
-            );
+            await expect(
+              page.locator(".otk-toast").filter({
+                hasText: "did not provide a way to confirm its message",
+              }),
+            ).toHaveCount(1);
+            await expect(page.locator(".otk-composer-notice")).not
+              .toContainText(
+                "did not provide a way to confirm its message",
+              );
             await expect(page.getByRole("button", { name: "Check send" }))
               .toBeVisible();
           } else {

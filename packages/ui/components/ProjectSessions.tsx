@@ -4,12 +4,10 @@ import { TreeNode } from "./Tree.tsx";
 import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
 import { solidState } from "../state/binding.ts";
 import { sessionSummary } from "@otk/client";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import "./ProjectSessions.css" with { type: "text" };
 import { type ServerResources, snapshotSessionContents } from "@otk/client";
 import SidebarRow, { SidebarFeedback, SidebarFrame } from "./SidebarRow.tsx";
-import DisclosureFeedback from "./DisclosureFeedback.tsx";
 import { ControlIcon } from "./ControlValue.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
 import {
@@ -118,7 +116,7 @@ export default function ProjectSessions(props: {
     },
   );
   const orderInput = orderInteraction(() => props.holdOrder?.() ?? (() => {}));
-  const [error, setError] = createSignal<FailureValue>("");
+  const report = useOperationReporter();
   let visibleKeys: readonly string[] = [];
   onCleanup(() => props.onRows?.([], query()));
   let search!: HTMLInputElement;
@@ -157,10 +155,12 @@ export default function ProjectSessions(props: {
       },
     },
   });
-  const run = (promise: Promise<unknown>) =>
-    void promise.catch((e) =>
-      setError(failureValue(e, { actionLabel: "Opening session" }))
+  const run = (promise: Promise<unknown>) => {
+    const target = props.project;
+    void promise.catch((cause) =>
+      report(cause, { actionLabel: "Opening session", target })
     );
+  };
   const hierarchy = createSessionTree();
   const collection = createMemo(() => props.collection?.(query()));
   const state = () =>
@@ -447,12 +447,6 @@ export default function ProjectSessions(props: {
           {progress().announcement}
         </span>
       </Show>
-      <Show when={error()}>
-        <FeedbackStatus
-          class="otk-project-session-error"
-          feedback={errorFeedback(error())}
-        />
-      </Show>
       <Show
         when={props.project}
         fallback={
@@ -493,11 +487,6 @@ export default function ProjectSessions(props: {
             </button>
           </Show>
         </div>
-        <DisclosureFeedback
-          disclosure={tree().failure}
-          actionLabel="Saving session tree"
-          class="otk-project-session-disclosure"
-        />
         <div class="otk-project-session-content">
           <Show when={state() !== "loading"}>
             <VirtualList

@@ -638,7 +638,9 @@ Deno.test("UI convention: informational connection actions keep the shared feedb
   const source = await Deno.readTextFile(
     "packages/ui/components/ConnectionStatus.tsx",
   );
-  assert(source.includes("subgrid={props.subgrid && !!feedback().failure}"));
+  assert(source.includes("<FeedbackStatus"));
+  assert(source.includes("subgrid={props.subgrid}"));
+  assert(!source.includes(".failure"));
 });
 
 Deno.test("UI convention: transcript rhythm supplies the tail gap without a second inset", async () => {

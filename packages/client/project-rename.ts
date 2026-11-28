@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { failureValue } from "./failure-features.ts";
+import { failureValue, type OperationReportPort } from "./failure-features.ts";
 import { createInlineRename, type InlineRename } from "./inline-rename.ts";
 import type { StateFactory } from "./state.ts";
 
@@ -18,6 +18,7 @@ export function createProjectRename(o: {
   update(target: ProjectRenameTarget, name: string): Promise<unknown>;
   label(target: ProjectRenameTarget): string | undefined;
   factory?: StateFactory;
+  reportOperation?: OperationReportPort;
 }): ProjectRename {
   const owner = createInlineRename<ProjectRenameTarget>({
     same: (a, b) =>
@@ -26,6 +27,7 @@ export function createProjectRename(o: {
     rename: o.update,
     current: o.label,
     factory: o.factory,
+    reportOperation: o.reportOperation,
     validate: (name) =>
       name
         ? undefined

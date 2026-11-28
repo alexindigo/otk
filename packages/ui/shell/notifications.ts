@@ -5,16 +5,19 @@ import {
   type Disclosures,
   type EntityStateStore,
   type EntryChanges,
-  failureNote,
   LOCAL_SIDECAR,
   type Note,
-  notificationFailure,
   NotificationHub,
   notificationPolicy,
   NotificationTriggers,
   oldestPermission,
+  operationFailure,
+  operationFailureNote,
+  type OperationReport,
+  type OperationReportPort,
   permissionNoteDetail,
   permissionVisible,
+  RequestFailure,
   requestIdle,
   type Selection,
   serverNote,
@@ -108,10 +111,72 @@ export function applicationNotifications(input: {
       title,
       actions: [],
     });
-  const fail = (error: unknown, facts?: FailureFacts) => {
-    const note = failureNote(error, facts);
-    if (note) hub.publish(note);
+  const receiptsByOccurrence = new Map<string, Note>();
+  const recovery = new Map<string, NonNullable<OperationReport["recover"]>>();
+  const localReceipts = new WeakSet<object>();
+  const report: OperationReportPort = (value) => {
+    const { cause } = value;
+    const object = cause !== null && typeof cause === "object"
+      ? cause
+      : undefined;
+    if (object && localReceipts.has(object)) return;
+    const note = operationFailureNote(value);
+    if (!note) return;
+    const previous = receiptsByOccurrence.get(note.id);
+    if (previous?.dismissalKey === note.dismissalKey) return;
+    if (object) localReceipts.add(object);
+    const target = note.operation;
+    const location = target && input.locate?.({
+      sidecar: target.sidecarId ?? LOCAL_SIDECAR,
+      session: target.sessionID ?? "",
+    }, target);
+    if (value.recover) recovery.set(note.id, value.recover);
+    const next = {
+      ...note,
+      location,
+      actions: value.recover
+        ? [...note.actions, {
+          label: value.recover.label,
+          command: "notification.recover-operation",
+          args: note.id,
+        }]
+        : note.actions,
+    };
+    const published = (previous && hub.replace(previous, next)) ??
+      hub.publish(next);
+    receiptsByOccurrence.set(note.id, published);
+    return () => {
+      recovery.delete(note.id);
+      if (receiptsByOccurrence.has(note.id)) hub.retract(note.id);
+    };
   };
+  const enrich = (sidecar: string) => {
+    for (const [key, previous] of receiptsByOccurrence) {
+      const target = previous.operation;
+      if (!target || target.sidecarId !== sidecar || !hub.current(previous)) {
+        continue;
+      }
+      const location = input.locate?.({
+        sidecar,
+        session: target.sessionID ?? "",
+      }, target);
+      if (
+        !location || previous.location?.task && previous.location.session ||
+        JSON.stringify(location) === JSON.stringify(previous.location)
+      ) continue;
+      const next = hub.replace(previous, {
+        ...previous,
+        location: {
+          project: previous.location?.project ?? location.project,
+          task: previous.location?.task ?? location.task,
+          session: previous.location?.session ?? location.session,
+        },
+      });
+      if (next) receiptsByOccurrence.set(key, next);
+    }
+  };
+  const fail = (error: unknown, facts?: FailureFacts) =>
+    report(operationFailure(error, { facts }));
   const target = (sidecarId: string, sessionID: string) => ({
     sidecarId,
     sessionID,
@@ -119,7 +184,10 @@ export function applicationNotifications(input: {
   });
   const hub = new NotificationHub(
     notificationPolicy(context),
-    (id, args) => input.commands.run(id, args),
+    (id, args) =>
+      id === "notification.recover-operation" && typeof args === "string"
+        ? Promise.resolve(recovery.get(args)?.run())
+        : input.commands.run(id, args),
     (error, note, action) =>
       fail(error, {
         // The hub froze this originating action before invocation; never look
@@ -135,7 +203,7 @@ export function applicationNotifications(input: {
     input.locate,
   );
   const toast = registerToastChannel(hub, input.disclosures),
-    os = registerOsChannel(hub),
+    os = registerOsChannel(hub, report),
     sound = registerSoundChannel(hub),
     badge = attentionBadge();
   const candidates = new Map<string, Note>();
@@ -311,23 +379,40 @@ export function applicationNotifications(input: {
     os,
     update,
     info: (text: string) => message(text),
+    report,
     error: fail,
     servers: servers.update,
     receive(sidecar: string, frame: ServerFrame) {
       if (!observed.has(sidecar)) {
-        observed.set(
+        const offEntries = input.observeEntries(
           sidecar,
-          input.observeEntries(
-            sidecar,
-            (changes) => triggers.entriesChanged(sidecar, changes),
-          ),
+          (changes) => {
+            triggers.entriesChanged(sidecar, changes);
+            enrich(sidecar);
+          },
         );
+        const offRequests = input.connection(sidecar).requests
+          .observeOperations((state) => {
+            if (state.phase === "failed" && state.error) {
+              report(operationFailure(new RequestFailure(state.error), {
+                facts: {
+                  ...state.facts,
+                  action: state.facts?.action ?? state.method,
+                  target: { ...state.facts?.target, sidecarId: sidecar },
+                },
+                group: state.method === "session.rename" ? true : undefined,
+              }));
+            }
+          });
+        observed.set(sidecar, () => {
+          offEntries();
+          offRequests();
+        });
       }
       if (frame.t === "welcome") {
         triggers.reset(sidecar);
-        hub.removeSidecar(sidecar, (note) => !!notificationFailure(note));
       }
-      if (frame.t === "error") {
+      if (frame.t === "error" && frame.reason !== "client-outdated") {
         fail(frame, {
           actionLabel: "Receiving server update",
           target: { sidecarId: sidecar },
@@ -341,6 +426,12 @@ export function applicationNotifications(input: {
       }
     },
     remove(sidecar: string) {
+      for (const [key, receipt] of receiptsByOccurrence) {
+        if (receipt.operation?.sidecarId === sidecar) {
+          recovery.delete(key);
+          receiptsByOccurrence.delete(key);
+        }
+      }
       servers.remove(sidecar);
       hub.retract(`storage/${sidecar}`);
       observed.get(sidecar)?.();
@@ -362,6 +453,8 @@ export function applicationNotifications(input: {
       };
     },
     stop() {
+      receiptsByOccurrence.clear();
+      recovery.clear();
       triggers.stop();
       for (const stop of observed.values()) stop();
       observed.clear();

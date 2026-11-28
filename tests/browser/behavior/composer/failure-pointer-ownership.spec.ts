@@ -91,19 +91,14 @@ test("messages.definitive-independent-rejection-has-one-session-pointer", {
   await expect(record).toHaveCount(1);
   await expect(record).toContainText("opencode.config.ts");
   const pointer = page.locator(".otk-session-error");
-  await expect(pointer).toHaveCount(1);
-  await expect(pointer).toHaveText("See the session error");
+  await expect(pointer).toHaveCount(0);
   await expect(page.locator(".otk-operation-feedback")).toHaveCount(0);
-  await expect(pointer).not.toContainText("opencode.config.ts");
+  await expect(page.locator(".otk-toast")).toHaveCount(0);
   await info.attach("independent-rejection-session-pointer", {
     body: await page.screenshot({ fullPage: true }),
     contentType: "image/png",
   });
-  await pointer.getByRole("button", {
-    name: "See the session error",
-    exact: true,
-  }).click();
-  await expect(record.locator("xpath=ancestor::article")).toBeFocused();
+  await expect(record).toBeVisible();
 });
 
 test(
@@ -126,28 +121,23 @@ test(
     await expect(record).toHaveCount(1);
     await expect(record).toContainText("opencode.config.ts");
     await expect(input).toHaveValue(draft);
-    const pointer = page.locator(".otk-operation-feedback");
-    await expect(pointer).toHaveCount(1);
-    await expect(pointer.locator(".otk-record-row-label")).toHaveText(
-      "Not sent. Sending prompt failed",
-    );
+    const toast = remote.locator(".otk-toast");
+    await expect(toast).toHaveCount(1);
+    await expect(toast).toContainText("Sending prompt failed");
+    await expect(page.locator(".otk-operation-feedback")).toHaveCount(0);
+    await expect(page.locator(".otk-toast")).toHaveCount(0);
     await expect(page.locator(".otk-session-error")).toHaveCount(0);
     await info.attach("remote-composer-displayed-pointer", {
       body: await page.screenshot({ fullPage: true }),
       contentType: "image/png",
     });
-    await pointer.getByRole("button", {
-      name: "Show error",
-      exact: true,
-    }).click();
-    await expect(record.locator("xpath=ancestor::article")).toBeFocused();
+    await toast.getByRole("button", { name: "Dismiss notification" }).click();
+    await expect(toast).toHaveCount(0);
+    await expect(input).toHaveValue(draft);
     await page.reload();
     await expect(record).toHaveCount(1);
-    await expect(pointer.locator(".otk-record-row-label")).toHaveText(
-      "Not sent. Sending prompt failed",
-    );
-    await expect(pointer.getByRole("button", { name: "Show error" }))
-      .toBeVisible();
+    await expect(record).toContainText("opencode.config.ts");
+    await expect(page.locator(".otk-toast")).toHaveCount(0);
     await expect(page.locator(".otk-session-error")).toHaveCount(0);
   },
 );

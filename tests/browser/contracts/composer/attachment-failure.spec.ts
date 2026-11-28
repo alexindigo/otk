@@ -35,15 +35,26 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
         },
       ]);
     const attachments = page.locator(".otk-prompt-attachments");
-    await expect(attachments.locator(".otk-failure-target")).toHaveText(
-      "unreadable-style5.txt",
-    );
-    await expect(attachments.locator(".otk-prompt-chip.has-error")).toHaveCount(
-      1,
-    );
-    await expect(attachments.locator(".otk-prompt-chip:not(.has-error)"))
-      .toHaveCount(1);
-    await expect(attachments.locator(".otk-failure-heading")).toHaveCount(1);
+    const notice = page.locator(".otk-toast").filter({
+      hasText: "unreadable-style5.txt",
+    });
+    await expect(notice).toHaveCount(1);
+    await expect(notice).toContainText("Reading attachment failed");
+    await expect(
+      attachments.getByRole("button", {
+        name: "Remove [File 1]",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      attachments.getByRole("button", {
+        name: "Remove [File 2]",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(attachments.locator(".otk-prompt-chip")).toHaveCount(2);
+    await expect(attachments.locator(".otk-failure-heading, .has-error"))
+      .toHaveCount(0);
     await expect(prompt(page)).toHaveValue(
       /Keep this draft after the file read fails/,
     );

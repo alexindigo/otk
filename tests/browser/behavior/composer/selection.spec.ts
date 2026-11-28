@@ -262,7 +262,12 @@ test.describe("native picker choices", () => {
       await expect(
         page.getByRole("button", { name: "Check send", exact: true }),
       ).toBeVisible();
-      await expect(page.locator(".otk-composer-notice")).toContainText(
+      await expect(
+        page.locator(".otk-toast").filter({
+          hasText: "did not provide a way to confirm its message",
+        }),
+      ).toHaveCount(1);
+      await expect(page.locator(".otk-composer-notice")).not.toContainText(
         "did not provide a way to confirm its message",
       );
     } else await expect(prompt(page)).toHaveValue("");

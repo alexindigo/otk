@@ -56,6 +56,7 @@ export interface Chip {
   part: PromptPart;
   pending?: boolean;
   error?: import("./failure-features.ts").FailureValue;
+  validation?: "upload-size";
 }
 export interface Draft {
   input: string;

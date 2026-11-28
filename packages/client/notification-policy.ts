@@ -45,7 +45,9 @@ export function notificationPolicy(
 ): NotificationPolicy {
   return (note, available, fresh, dismissed) => {
     const ctx = context(), prefs = ctx.prefs;
-    if (!note.sessionRef) return { channels: ["toast"] };
+    if (note.operation || !note.sessionRef) {
+      return { channels: dismissed ? [] : ["toast"] };
+    }
     if (presentedOnScreen(note, ctx)) return { channels: [] };
     const channels: string[] = [];
     const os = !dismissed && !(ctx.focused && ctx.visible) &&

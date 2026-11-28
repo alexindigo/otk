@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { commandHints } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
-import {
-  commandFailureFacts,
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-} from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 import "./Palette.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { selection } from "./selection.ts";
@@ -21,8 +14,7 @@ export default function Palette(
   const { commands } = ports;
   const hints = commandHints(ports);
   const [query, setQuery] = createSignal(""),
-    [revision, setRevision] = createSignal(0),
-    [error, setError] = createSignal<FailureValue>("");
+    [revision, setRevision] = createSignal(0);
   let active = true;
   onSettled(() => {
     const release = commands.subscribe(() => setRevision((n) => n + 1));
@@ -43,26 +35,14 @@ export default function Palette(
     );
   });
   const invoke = async (id: string) => {
-    const facts = commandFailureFacts({
-      id,
-      title: commands.metadata(id)?.title,
-    });
     try {
       await commands.run(id, undefined, {
         ...commands.context(),
         origin: "palette",
       });
       if (active) props.onClose();
-    } catch (error) {
-      if (ports.failureOwned?.(error)) {
-        if (active) props.onClose();
-        return;
-      }
-      if (active) {
-        setError(
-          failureValue(error, facts),
-        );
-      }
+    } catch {
+      // The command owner reports against its captured invocation.
     }
   };
   return (
@@ -114,9 +94,6 @@ export default function Palette(
       </ScrollRegion>
       <Show when={!rows().length}>
         <p class="otk-muted">No matching commands.</p>
-      </Show>
-      <Show when={error()}>
-        <FeedbackStatus feedback={errorFeedback(error())} />
       </Show>
     </>
   );

@@ -137,7 +137,7 @@ export function createSkillPicker(
               <PickerStatus role="status">Loading skills...</PickerStatus>
             </Show>
             <Show when={values()?.skills?.state === "unavailable"}>
-              <PickerStatus role="alert">
+              <PickerStatus role="status">
                 Skills are unavailable
               </PickerStatus>
             </Show>

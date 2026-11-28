@@ -22,7 +22,7 @@ import {
 import type { InlineImageFact } from "@otk/protocol";
 import type { FileTarget } from "../features/file-paths.tsx";
 import { useContentIdentity } from "../features/transcript-context.tsx";
-import { useCommandPorts } from "../keyboard/context.tsx";
+import { useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
 import ActionButton from "./ActionButton.tsx";
 import PathLink, { FilePathServices, PathContext } from "./PathLink.tsx";
 import { contextTarget } from "./context-target.ts";
@@ -44,7 +44,10 @@ const unsupported: ClientImageFailure = {
 function Unavailable(
   props: { alt: string; source: string; local?: LocalSource; fact: Failed },
 ) {
-  const reason = () => imageReason(props.fact);
+  const reason = () =>
+    props.fact.reason === "load-failed"
+      ? "Image unavailable"
+      : imageReason(props.fact);
   return (
     <span class="otk-inline-image-unavailable" title={props.source}>
       <span
@@ -123,6 +126,7 @@ export default function InlineImage(
   const paths = useContext(PathContext);
   const services = useContext(FilePathServices);
   const { commands } = useCommandPorts();
+  const report = useOperationReporter();
   const source = createMemo(() => imageSource(props.src, paths?.style));
   const sidecarId = () => identity.sidecarId ?? "local";
   const [lease, setLease] = createSignal<ImageFactLease>();
@@ -189,6 +193,13 @@ export default function InlineImage(
     );
   const fail = () => {
     const value = local();
+    report(new Error("Image could not be displayed"), {
+      actionLabel: "Displaying images",
+      target: { sidecarId: sidecarId(), sessionID: identity.sessionID },
+    }, {
+      severity: "quiet",
+      occurrence: `inline-image/${sidecarId()}/${identity.sessionID ?? "view"}`,
+    });
     if (value && identity.sessionID) {
       services?.facts(sidecarId()).imageFailed(
         identity.sessionID,

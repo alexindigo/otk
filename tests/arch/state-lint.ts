@@ -21,6 +21,7 @@ const rules = {
   S5: "no-view-layout-behaviour",
   S6: "no-view-scheduler",
   S7: "no-imperative-notice",
+  S8: "no-operation-error-sink",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -143,6 +144,131 @@ function scan(s: ViewSource): Diagnostic[] {
       ? s.binding(ref.node.name, ref.node)?.declaration
       : undefined;
   };
+  const operationTypes = /^(?:OperationReport|RequestFailure|FeedbackFailure)$/;
+  const methods = new Set([
+    "operationFailure",
+    "operationFailureNote",
+    "failureNote",
+    "failureText",
+  ]);
+  const rawError = (node: t.Node) => {
+    if (node.type === "NewExpression" || call(node)) {
+      return /^(?:Error|TypeError|RangeError|AggregateError|DOMException)$/
+        .test(
+          s.global(node.callee) ?? "",
+        );
+    }
+    if (node.type !== "Identifier") return false;
+    const declaration = s.binding(node.name, node)?.declaration;
+    return !!declaration && s.parent.get(declaration)?.type === "CatchClause";
+  };
+  const operationInput = (source: t.Node | null | undefined) => {
+    const seen = new Set<t.Node>();
+    const carriesFailure = (node: t.Node | null | undefined): boolean => {
+      if (!node || seen.has(node)) return false;
+      seen.add(node);
+      // Follow the value being rendered, not every expression that its
+      // enclosing JSX or callback happens to execute. The children of a
+      // nested component are checked at their own sinks.
+      if (
+        node.type === "JSXElement" || node.type === "JSXFragment" ||
+        node.type === "FunctionExpression" ||
+        node.type === "ArrowFunctionExpression"
+      ) return false;
+      const type = s.typeOf(node);
+      if (
+        type?.type === "TSTypeReference" && ownsType(s, node, operationTypes)
+      ) return true;
+      if (
+        rawError(node) || type?.type === "TSTypeReference" &&
+          /^(?:Error|TypeError|RangeError|AggregateError|DOMException)$/.test(
+            s.global(type.typeName) ?? "",
+          )
+      ) return true;
+      const ref = s.ref(node);
+      if (member(node)) return carriesFailure(node.object);
+      if (call(node)) {
+        const origin = s.importOrigin(node.callee);
+        if (
+          origin?.module === "@otk/client" && !origin.keys.length &&
+          methods.has(origin.name)
+        ) return true;
+        const fn = s.localFunction(node.callee);
+        return (!!fn && s.output(fn).some(carriesFailure)) ||
+          node.arguments.some(carriesFailure);
+      }
+      if (node.type === "Identifier") {
+        const origin = s.origin(node);
+        return carriesFailure(origin?.value) ||
+          ref?.node !== node && carriesFailure(ref?.node);
+      }
+      if (node.type === "ConditionalExpression") {
+        return carriesFailure(node.consequent) ||
+          carriesFailure(node.alternate);
+      }
+      if (node.type === "LogicalExpression" && node.operator === "&&") {
+        return carriesFailure(node.right);
+      }
+      if (node.type === "UnaryExpression" && node.operator === "!") {
+        return false;
+      }
+      if (node.type === "BinaryExpression" && node.operator !== "+") {
+        return false;
+      }
+      switch (node.type) {
+        case "LogicalExpression":
+        case "BinaryExpression":
+          return carriesFailure(node.left) || carriesFailure(node.right);
+        case "ObjectExpression":
+          return node.properties.some(carriesFailure);
+        case "ObjectProperty":
+          return carriesFailure(node.value);
+        case "ArrayExpression":
+          return node.elements.some(carriesFailure);
+        case "TemplateLiteral":
+          return node.expressions.some(carriesFailure);
+        case "SpreadElement":
+          return carriesFailure(node.argument);
+        case "ParenthesizedExpression":
+        case "TSAsExpression":
+        case "TSSatisfiesExpression":
+        case "TSNonNullExpression":
+        case "TSTypeAssertion":
+          return carriesFailure(node.expression);
+        case "AwaitExpression":
+          return carriesFailure(node.argument);
+        default:
+          return false;
+      }
+    };
+    return carriesFailure(source);
+  };
+  const checkOperationSink = (
+    node: t.Node,
+    source: t.Node | null | undefined,
+    operation: string,
+  ) => {
+    if (operationInput(source)) {
+      emit(
+        "S8",
+        node,
+        "Operation failures belong in the application notification owner.",
+        operation,
+        "operation publication port",
+      );
+    }
+  };
+  const notificationBoundary = (node: t.Node, operation: string) =>
+    emit(
+      "S8",
+      node,
+      "Only the application notification owner can host or register a delivery.",
+      operation,
+      "applicationNotifications",
+    );
+  const inOwner = (node: t.Node, module: string, name: string) =>
+    s.path === module &&
+    [...s.functions(node)].some((fn) => s.functionName(fn) === name);
   const callbacks = (n: t.Node | null | undefined) => {
     const ref = s.ref(n);
     const fn = s.localFunction(
@@ -151,6 +277,105 @@ function scan(s: ViewSource): Diagnostic[] {
     if (fn) handlers.add(fn);
   };
   for (const n of s.all) {
+    if (
+      n.type === "NewExpression" && s.global(n.callee) === "Notification" &&
+      !inOwner(n, "packages/ui/features/notify/os.ts", "registerOsChannel")
+    ) {
+      notificationBoundary(n, "Notification");
+    }
+    if (
+      call(n) && member(n.callee) && s.key(n.callee) === "registerChannel" &&
+      ownsType(s, n.callee.object, /^NotificationHub$/)
+    ) {
+      const descriptor = s.ref(n.arguments[0])?.node;
+      const id = descriptor?.type === "ObjectExpression" &&
+        descriptor.properties.find(
+          (part) =>
+            part.type === "ObjectProperty" && !part.computed &&
+            (part.key.type === "Identifier" && part.key.name === "id" ||
+              s.staticKey(part.key) === "id"),
+        );
+      const channel = id && id.type === "ObjectProperty" &&
+        s.staticKey(id.value);
+      const adapter = channel === "toast"
+        ? "registerToastChannel"
+        : channel === "sound"
+        ? "registerSoundChannel"
+        : channel === "os"
+        ? "registerOsChannel"
+        : undefined;
+      if (
+        !adapter ||
+        !inOwner(n, `packages/ui/features/notify/${channel}.ts`, adapter)
+      ) {
+        notificationBoundary(n, "registerChannel");
+      }
+    }
+    if (n.type === "JSXOpeningElement") {
+      const source = s.importOrigin(n.name);
+      if (
+        source?.module.endsWith("/surface/Toast.tsx") &&
+        !inOwner(n, "packages/ui/components/Toasts.tsx", "Toasts")
+      ) {
+        notificationBoundary(n, "Toast");
+      }
+      if (source?.module.endsWith("/components/Toasts.tsx")) {
+        const model = n.attributes.find((attr) =>
+          attr.type === "JSXAttribute" && jsxKey(attr) === "model"
+        );
+        const value = model?.type === "JSXAttribute" &&
+          model.value?.type === "JSXExpressionContainer" &&
+          model.value.expression;
+        if (
+          !inOwner(n, "packages/ui/shell/Shell.tsx", "Shell") ||
+          !value || ![...s.flow(value)].some((part) =>
+            call(part) &&
+            s.importOrigin(part.callee)?.module ===
+              "packages/ui/shell/notifications.ts" &&
+            s.importOrigin(part.callee)?.name === "applicationNotifications"
+          )
+        ) {
+          notificationBoundary(n, "Toasts");
+        }
+      }
+    }
+    if (n.type === "JSXSpreadAttribute") {
+      checkOperationSink(n, n.argument, "JSX spread");
+    }
+    if (
+      n.type === "JSXExpressionContainer" &&
+      n.expression.type !== "JSXEmptyExpression"
+    ) {
+      const parent = s.parent.get(n);
+      if (parent?.type === "JSXAttribute" && !event.test(jsxKey(parent))) {
+        checkOperationSink(parent, n.expression, jsxKey(parent));
+      } else if (
+        parent?.type === "JSXElement" || parent?.type === "JSXFragment"
+      ) {
+        checkOperationSink(n, n.expression, "JSX content");
+      }
+    }
+    if (n.type === "AssignmentExpression" && member(n.left)) {
+      const key = s.key(n.left);
+      if (
+        key &&
+        /^(?:textContent|innerText|innerHTML|outerHTML|title|aria\w+)$/.test(
+          key,
+        )
+      ) {
+        checkOperationSink(n, n.right, key);
+      }
+    }
+    if (call(n) && member(n.callee)) {
+      const key = s.key(n.callee);
+      if (
+        key &&
+        /^(?:setAttribute|append|prepend|replaceChildren|insertAdjacentHTML)$/
+          .test(key)
+      ) {
+        for (const value of n.arguments) checkOperationSink(n, value, key);
+      }
+    }
     if (n.type === "VariableDeclarator" && call(n.init)) {
       const primitive = solid(s, n.init.callee);
       if (
@@ -482,7 +707,16 @@ export function report(
   files: number,
   current: Mode = mode,
 ) {
-  const counts = () => ({ S1: 0, S2: 0, S3: 0, S4: 0, S5: 0, S6: 0, S7: 0 });
+  const counts = () => ({
+    S1: 0,
+    S2: 0,
+    S3: 0,
+    S4: 0,
+    S5: 0,
+    S6: 0,
+    S7: 0,
+    S8: 0,
+  });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
     [
@@ -527,8 +761,11 @@ export function render(
   output(
     `state-lint (${current}): ${diagnostics.length} findings in ${files} files`,
   );
-  return current === "fail" && diagnostics.length ? 1 : 0;
+  return verdict(diagnostics, current);
 }
+
+export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
+  diagnostics.some(({ rule }) => rule === "S8" || current === "fail") ? 1 : 0;
 
 if (import.meta.main) {
   if (
@@ -542,5 +779,5 @@ if (import.meta.main) {
   if (Deno.args.includes("--json")) {
     console.log(JSON.stringify(report(diagnostics, files.size), null, 2));
   } else render(diagnostics, files.size);
-  Deno.exit((mode as Mode) === "fail" && diagnostics.length ? 1 : 0);
+  Deno.exit(verdict(diagnostics));
 }

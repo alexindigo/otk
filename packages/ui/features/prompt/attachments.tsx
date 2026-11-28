@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { attachmentFailure } from "@otk/client";
+import { attachmentFailure, RequestFailure } from "@otk/client";
 import { onSettled } from "solid-js";
 import type { PromptRegistry } from "../../registries/prompt.ts";
 import {
@@ -144,10 +144,19 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
               const part = await upload(file);
               patch({ part, pending: false });
             } catch (error) {
+              if (
+                error instanceof RequestFailure &&
+                error.failure.code === "attachment.upload-size"
+              ) {
+                patch({ pending: false, validation: "upload-size" });
+                continue;
+              }
+              const failure = attachmentFailure(error, file.name);
               patch({
                 pending: false,
-                error: attachmentFailure(error, file.name),
+                error: failure,
               });
+              if (failure) ctx.fail(failure);
             }
           }
         },

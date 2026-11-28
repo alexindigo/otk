@@ -4,6 +4,8 @@ import {
   type FailureValue,
   failureValue,
   FeedbackFailure,
+  operationFailure,
+  type OperationReportPort,
   SessionTerminals,
   type SidecarConnection,
   type StateFactory,
@@ -13,7 +15,7 @@ import {
   type TerminalRunTarget,
   TERMINALS_UNAVAILABLE,
 } from "@otk/client";
-import type { TerminalInfo } from "@otk/protocol";
+import type { FailureTarget, TerminalInfo } from "@otk/protocol";
 import type { ThemeEngine } from "../../theme/engine.ts";
 import {
   createTerminalRenderer,
@@ -58,12 +60,14 @@ export function createTerminalPanel(
   factory: StateFactory = createState,
   box?: TerminalBox,
   rendererFactory = createTerminalRenderer,
+  operations?: { target: FailureTarget; report: OperationReportPort },
 ) {
   const terminals = new SessionTerminals(
     terminalSocketFor(connection),
     connection,
     sessionID,
     factory,
+    operations,
   );
   const store = factory({
     preparing: "",
@@ -81,8 +85,10 @@ export function createTerminalPanel(
     creating: Promise<void> | undefined;
   const fail = (cause: unknown, actionLabel: string) => {
     if (!alive) return;
-    const failure = failureValue(cause, { actionLabel, target: { sessionID } });
+    const facts = { actionLabel, target: operations?.target ?? { sessionID } };
+    const failure = failureValue(cause, facts);
     if (!failure) return;
+    operations?.report(operationFailure(cause, { facts }));
     const code = failure.failure?.value.code;
     if (code === "terminal-unavailable" || code === "method") {
       box?.markUnavailable(TERMINALS_UNAVAILABLE);

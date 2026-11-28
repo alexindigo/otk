@@ -3,13 +3,7 @@ import { commandHints } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import { bindFeedback } from "../state/feedback.ts";
-import {
-  createPrimaryAction,
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-  requestIdle,
-} from "@otk/client";
+import { createPrimaryAction, requestIdle } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import "./PermissionDock.css" with { type: "text" };
@@ -34,7 +28,11 @@ import {
 } from "solid-js";
 import type { PermissionRequest } from "@otk/protocol";
 import type { PermissionReply } from "@otk/protocol";
-import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
+import {
+  ownedCommand,
+  useCommandPorts,
+  useOperationReporter,
+} from "../keyboard/context.tsx";
 import { type SessionPorts, useSessionPorts } from "../registries/session.tsx";
 import { oldestPermission } from "@otk/client";
 import TakeoverHeader from "./TakeoverHeader.tsx";
@@ -132,8 +130,8 @@ function RequestDock(
         | string
         | undefined) ?? "",
     ),
-    [pending, setPending] = createSignal(false),
-    [error, setError] = createSignal<FailureValue>("");
+    [pending, setPending] = createSignal(false);
+  const report = useOperationReporter();
   let active = true, card!: HTMLElement, pendingStatus!: HTMLDivElement;
   bindDirtyInput(
     () => ({ dirty: !!message(), text: message() }),
@@ -173,7 +171,6 @@ function RequestDock(
     };
     setPending(true);
     feedback?.clear();
-    setError("");
     const settled = session?.requests?.settlement(
       "permission",
       props.request.id,
@@ -184,11 +181,10 @@ function RequestDock(
       if (active) props.onDirty(false);
     } catch (error) {
       if (feedback) feedback.fail(error);
-      else if (active) {
-        setError(
-          failureValue(error, { actionLabel: "Sending permission response" }),
-        );
-      }
+      report(error, {
+        actionLabel: "Sending permission response",
+        target: session?.failureTarget?.(),
+      });
     } finally {
       if (active) setPending(false);
     }
@@ -413,9 +409,6 @@ function RequestDock(
             else props.focusNotice?.();
           }}
         />
-        <Show when={error()}>
-          <FeedbackStatus feedback={errorFeedback(error())} />
-        </Show>
         <Show when={mode() === "always"}>
           <div class="otk-permission-confirm">
             <p>Allow these patterns for future requests?</p>

@@ -11,16 +11,16 @@ import {
 
 Deno.test("the footer offers the same Reload for update, outage and refusal", () => {
   let reloads = 0;
-  const cases: [ServerContinuity, string][] = [
-    [{ kind: "updated" }, "OTK was updated"],
-    [{ kind: "unreachable", since: 1 }, "Can't reach OTK"],
-    [{
+  const cases: ServerContinuity[] = [
+    { kind: "updated" },
+    { kind: "unreachable", since: 1 },
+    {
       kind: "away",
       since: 1,
       refused: "Still unreachable. Page not reloaded.",
-    }, "Still unreachable. Page not reloaded."],
+    },
   ];
-  for (const [continuity, text] of cases) {
+  for (const continuity of cases) {
     const state = {
       label: "This server",
       id: "local",
@@ -29,7 +29,8 @@ Deno.test("the footer offers the same Reload for update, outage and refusal", ()
       continuity,
     } as const;
     const feedback = connectionFeedback(state, () => reloads++);
-    assertEquals(feedback?.text, text);
+    assertEquals(feedback?.text, "Reload available");
+    assertEquals(feedback?.failure, undefined);
     assertEquals(feedback?.action?.label, "Reload");
     feedback?.action?.run();
   }
@@ -52,9 +53,8 @@ Deno.test("connection notice presents reconnecting as information and clears whe
     status: "reconnecting",
     error: "Invalid OTK request reference",
   });
-  assertEquals(invalid?.kind, "error");
-  assertEquals(invalid?.failure?.reason, "Invalid OTK request reference");
-  assertEquals(invalid?.failure?.target.label, "This server");
+  assertEquals(invalid?.kind, "info");
+  assertEquals(invalid?.failure, undefined);
 });
 Deno.test("connection health requires both links and gives failures precedence over a stale connected status", () => {
   assertEquals(connectionState(healthy), "connected");
@@ -88,14 +88,14 @@ Deno.test("connection health requires both links and gives failures precedence o
     "reconnecting",
   );
 });
-Deno.test("connection descriptions retain transport, agent link and error details independently of session labels", () => {
+Deno.test("connection descriptions retain both links without repeating operation failure copy", () => {
   assertEquals(
     connectionLabel(healthy),
     "This server: connected; agent service connected",
   );
   assertEquals(
     connectionLabel({ ...healthy, harness: "reconnecting", error: "Closed" }),
-    "This server: connected; agent service reconnecting; Closed",
+    "This server: connected; agent service reconnecting",
   );
   assertEquals(connectionLabel(), "Disconnected");
   assertEquals(Object.values(CONNECTION_STATES).map((s) => s.shape), [

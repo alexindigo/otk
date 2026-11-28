@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import { sessionSummary } from "@otk/client";
-import {
-  errorFeedback,
-  exactCount,
-  type FailureValue,
-  failureValue,
-  folderName,
-} from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import { exactCount, folderName } from "@otk/client";
 import "./ProjectTabs.css" with { type: "text" };
 import { selection, sessionState } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
@@ -55,6 +48,7 @@ import {
   ownedCommand,
   selectionFocus,
   useCommandPorts,
+  useOperationReporter,
 } from "../keyboard/context.tsx";
 import { createTaskControls } from "../features/task-controls.ts";
 import { countLabel } from "./tools/count.ts";
@@ -100,7 +94,7 @@ export default function ProjectTabs(props: {
     () => props.model.holdOrder(),
     () => props.model,
   );
-  const [error, setError] = createSignal<FailureValue>("");
+  const reportOperation = useOperationReporter();
   const crumbFeedbackID = createUniqueId();
   const tasks = () => props.model.tasks();
   const active = () =>
@@ -109,11 +103,16 @@ export default function ProjectTabs(props: {
       t.id === props.model.state.selected.id
     );
   const entry = (id: string) => props.model.entry(id);
-  const fail = (error: unknown) => {
-    setError(failureValue(error, { actionLabel: "Changing session tabs" }));
-  };
-  const run = (action: Promise<unknown>) => {
-    void action.catch(fail);
+  const run = (
+    action: Promise<unknown>,
+    actionLabel: string,
+    taskID?: string,
+    sessionID?: string,
+  ) => {
+    const target = { ...props.project, sessionID };
+    void action.catch((cause) =>
+      reportOperation(cause, { actionLabel, target }, { taskID })
+    );
   };
   const select = ownedAction("tabs.select", (tab: InboxTab) => {
     if (tab.kind === "phantom") {
@@ -401,9 +400,6 @@ export default function ProjectTabs(props: {
       class="otk-project-tabs"
       aria-label="Project tabs"
     >
-      <Show when={error()}>
-        <FeedbackStatus feedback={errorFeedback(error())} />
-      </Show>
       <div class="otk-task-strip">
         {props.projectChip ?? (
           <ProjectChip
@@ -457,11 +453,27 @@ export default function ProjectTabs(props: {
               const native = nativeAttributes(() => ({
                 onClick: () => {
                   if (!editing()) {
-                    run(select(tab()));
+                    const value = tab();
+                    const taskID = value.kind === "task" ? value.id : undefined;
+                    const sessionID = taskID
+                      ? props.model.sessionFor(taskID)
+                      : value.id;
+                    run(
+                      select(value),
+                      "Changing session tabs",
+                      taskID,
+                      sessionID,
+                    );
                   }
                 },
                 onDblClick: () =>
-                  !editing() && tab().kind === "phantom" && run(pin(tab().id)),
+                  !editing() && tab().kind === "phantom" &&
+                  run(
+                    pin(tab().id),
+                    "Pinning session as task",
+                    undefined,
+                    tab().id,
+                  ),
               }));
               return (
                 <div
@@ -594,7 +606,7 @@ export default function ProjectTabs(props: {
             {...tooltip(
               "New task - open the form to name a task in this project.",
             )}
-            onClick={() => run(rename(undefined))}
+            onClick={() => run(rename(undefined), "Opening New task")}
           >
             <PlusIcon />
           </button>
@@ -625,7 +637,8 @@ export default function ProjectTabs(props: {
                 {...tooltip(
                   "New session - start a conversation in the current project.",
                 )}
-                onClick={() => run(createSession())}
+                onClick={() =>
+                  run(createSession(), "Creating session", active()?.id)}
               >
                 <PlusIcon /> Session
               </button>

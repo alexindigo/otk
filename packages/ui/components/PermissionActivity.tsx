@@ -33,7 +33,8 @@ export default function PermissionActivity(props: {
       <FeedbackStatus
         feedback={props.value.error
           ? {
-            ...errorFeedback(props.value.error)!,
+            kind: "info",
+            text: "Activity unavailable",
             action: {
               label: "Retry activity",
               description: "Permission activity - retry loading these events.",

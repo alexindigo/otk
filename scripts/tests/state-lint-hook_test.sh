@@ -62,6 +62,17 @@ for mode in report fail; do
   grep -Fq "state-lint ($mode): 0 findings" result.log
 done
 
+operation_view=web/src/new-operation.tsx
+printf 'export const neutral = true;\n' > "$operation_view"
+git add "$operation_view"
+printf 'import { operationFailure as fail } from "@otk/client"; export const output = <div>{fail(new Error())}</div>;\n' > "$operation_view"
+hook 0
+git add "$operation_view"
+printf 'export const neutral = true;\n' > "$operation_view"
+hook 1
+grep -Eq "^$operation_view:1:[0-9]+: \[S8\]" result.log
+git add "$operation_view"
+
 printf 'const broken = ;\n' > "$timer"
 git add "$timer"
 hook 1

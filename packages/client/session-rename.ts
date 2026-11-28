@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { failureValue } from "./failure-features.ts";
+import { failureValue, type OperationReportPort } from "./failure-features.ts";
 import {
   createInlineRename,
   type InlineRename,
@@ -23,6 +23,7 @@ export interface SessionRename
 export function createSessionRename(o: {
   rename(target: Selection, title: string): Promise<unknown>;
   factory?: StateFactory;
+  reportOperation?: OperationReportPort;
   title?(target: Selection): string | undefined;
 }): SessionRename {
   const owner = createInlineRename<ActiveRename>({
@@ -32,6 +33,7 @@ export function createSessionRename(o: {
     rename: o.rename,
     current: o.title,
     factory: o.factory,
+    reportOperation: o.reportOperation,
     failure: (error, target) =>
       failureValue(error, {
         action: "session.rename",

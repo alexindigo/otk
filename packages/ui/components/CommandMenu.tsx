@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import {
-  commandFailureFacts,
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-} from "@otk/client";
-import {
   createEffect,
   createMemo,
   createSignal,
-  createUniqueId,
   type Element,
   For,
   onSettled,
@@ -26,7 +19,6 @@ import { focusControl } from "../keyboard/focus.ts";
 import Menu from "./surface/Menu.tsx";
 import type { PopoverControl } from "./surface/Popover.tsx";
 import { commandRows } from "./list-presentation.ts";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 import ActionSlot from "./ActionSlot.tsx";
 import "./CommandMenu.css" with { type: "text" };
 
@@ -41,9 +33,6 @@ export default function CommandMenu(props: {
   control?(control: PopoverControl): void;
   beforeRun?(): void;
   onClose?(): void;
-  onError?(value: FailureValue): void;
-  /** Description owned by an injected error sink instead of the menu's track. */
-  feedbackID?: string;
 }): Element {
   const ports = useCommandPorts(), { commands } = ports;
   const hints = commandHints(ports);
@@ -51,29 +40,23 @@ export default function CommandMenu(props: {
   const [revision, setRevision] = createSignal(0);
   const [groups, setGroups] = createSignal<ContextAction[][]>([]);
   const rows = createMemo(() => groups().map(commandRows));
-  const [error, setError] = createSignal<
-    { key: string; value: FailureValue }
-  >();
   const [armed, setArmed] = createSignal<{
     key: string;
     title: string;
     action: ContextAction;
   }>();
   const [pending, setPending] = createSignal<string>();
-  const errorId = `context-error-${createUniqueId()}`;
   let menu!: PopoverControl, generation = 0;
   const clear = () => {
     generation++;
     setCaptured(undefined);
     setGroups([]);
-    setError(undefined);
     setArmed(undefined);
     setPending(undefined);
     props.onClose?.();
   };
   const capture = () => {
     generation++;
-    setError(undefined);
     setArmed(undefined);
     setPending(undefined);
     const targets = props.targets();
@@ -113,7 +96,6 @@ export default function CommandMenu(props: {
   ) => {
     if (pending()) return;
     const current = generation;
-    setError(undefined);
     const next = contextGroups(commands, captured() ?? []);
     setGroups(next);
     const item = next.flat().find((item) => item.key === action.key);
@@ -131,7 +113,6 @@ export default function CommandMenu(props: {
     }
     setArmed(undefined);
     setPending(item.key);
-    const facts = commandFailureFacts(action);
     props.beforeRun?.();
     menu.activateOrigin?.();
     const origin = document.activeElement;
@@ -147,15 +128,8 @@ export default function CommandMenu(props: {
     try {
       await commands.runContext(action);
       if (current === generation) menu.close(false);
-    } catch (cause) {
-      if (current !== generation) return;
-      if (ports.failureOwned?.(cause)) {
-        menu.close();
-        return;
-      }
-      const value = failureValue(cause, facts);
-      setError({ key: action.key, value });
-      props.onError?.(value);
+    } catch {
+      // The command owner retains the occurrence even if its menu has closed.
     } finally {
       if (current === generation) {
         setPending(undefined);
@@ -193,16 +167,6 @@ export default function CommandMenu(props: {
       }}
       onClose={clear}
       onItemChange={() => setArmed(undefined)}
-      status={
-        <Show when={error() && !props.onError}>
-          <FeedbackStatus
-            class="otk-command-menu-feedback"
-            id={errorId}
-            compact
-            feedback={errorFeedback(error()!.value)}
-          />
-        </Show>
-      }
     >
       <For each={rows()} keyed={false}>
         {(group, index) => (
@@ -252,10 +216,6 @@ export default function CommandMenu(props: {
                             action().id,
                           )
                             ?.name}
-                          aria-describedby={error()?.key === action().key
-                            ? props.feedbackID ??
-                              (props.onError ? undefined : errorId)
-                            : undefined}
                           aria-busy={pending() === action().key
                             ? "true"
                             : undefined}

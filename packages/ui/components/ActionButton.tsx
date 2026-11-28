@@ -7,8 +7,8 @@ import {
   Show,
 } from "solid-js";
 import { dynamic } from "@solidjs/web";
-import type { ActionControl, ActionOutcome, Feedback } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import type { ActionControl, ActionOutcome } from "@otk/client";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
 import type { location, selection } from "./selection.ts";
@@ -50,7 +50,7 @@ export default function ActionButton(props: {
       ? hints.tooltip(props.action.command)
       : props.tooltip ?? props.inline?.description ?? props.title;
   const [pending, setPending] = createSignal(false);
-  const [feedback, setFeedback] = createSignal<Feedback>();
+  const report = useOperationReporter();
   const [revision, setRevision] = createSignal(0);
   createEffect(() => props.action, (action) => {
     const update = () => setRevision((value) => value + 1);
@@ -71,8 +71,7 @@ export default function ActionButton(props: {
   // the action opens a panel or dialog that needs to remember focus.
   const unavailableOrBusy = () => !!props.busy || !availability().available;
   const disabled = () => pending() || unavailableOrBusy();
-  const described = () =>
-    !props.onFeedback && (!!unavailable() || busy() || !!feedback());
+  const described = () => !props.onFeedback && (!!unavailable() || busy());
   const activate = (event: MouseEvent | KeyboardEvent) => {
     if (disabled()) {
       event.preventDefault();
@@ -92,14 +91,13 @@ export default function ActionButton(props: {
     }
     event.stopPropagation();
     setPending(true);
-    setFeedback(undefined);
     const action = props.hitAction?.(event);
     const result = action ? action.run() : props.action.run();
     void result.then((result) => {
       if (result.kind === "shown") props.onShown?.();
       else if (props.onFeedback) props.onFeedback(result);
-      else setFeedback(result.feedback);
-    }).finally(() => setPending(false));
+      else report(result.feedback);
+    }, report).finally(() => setPending(false));
   };
   const native = nativeAttributes(() => ({
     ...props.attributes,
@@ -122,7 +120,7 @@ export default function ActionButton(props: {
   );
   return (
     <Show
-      when={!unavailable()?.hidden || busy() || !!feedback()}
+      when={!unavailable()?.hidden || busy()}
       fallback={props.unoffered}
     >
       <Control
@@ -167,9 +165,6 @@ export default function ActionButton(props: {
           </Show>
           <Show when={busy()}>
             <span role="status">{props.pendingLabel ?? "Working..."}</span>
-          </Show>
-          <Show when={feedback()}>
-            {(value) => <FeedbackStatus feedback={value()} />}
           </Show>
         </span>
       </Show>
