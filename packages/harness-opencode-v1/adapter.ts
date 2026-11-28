@@ -2473,13 +2473,16 @@ export class OpencodeV1Adapter implements Harness {
     const raw = p.part as RawPart | undefined;
     const sessionID = typeof nativeID === "string" ? ids.encode(nativeID) : "";
     if (
+      sessionID && type === "message.part.updated" && raw &&
+      (raw.tool === "task" && raw.state?.status === "completed" ||
+        raw.type === "text" && raw.synthetic)
+    ) this.#deliveries?.record(sessionID, { id: raw.id });
+    if (
       sessionID &&
-      (type === "message.part.updated" && raw &&
-          (raw.tool === "task" && raw.state?.status === "completed" ||
-            raw.type === "text" && raw.synthetic) ||
-        type === "message.part.removed" || type === "message.removed" ||
-        type === "session.updated")
-    ) this.#deliveries?.request(sessionID, true);
+      (type === "message.part.removed" || type === "message.removed")
+    ) {
+      this.#deliveries?.request(sessionID, true);
+    }
     if (sessionID) {
       const turn = this.#failureTurns.get(sessionID) ?? {};
       if (info?.time?.created !== undefined) {
