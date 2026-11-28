@@ -111,7 +111,7 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
     .toContainText("1.");
   await expect(
     page.getByRole("button", { name: "Skip question", exact: true }),
-  ).toHaveAttribute("title", "Reject this question without answering");
+  ).toHaveAccessibleDescription("Question - skip it without answering.");
   await expect(
     page.getByRole("button", { name: "Dismiss locally", exact: true }),
   )

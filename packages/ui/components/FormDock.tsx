@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import {
   createSignal,
   type Element as SolidElement,
@@ -58,6 +59,9 @@ export function registerGlobalForms(
                 >
                   {(request) => (
                     <button
+                      {...tooltip(
+                        "Pending form - reopen it to review or send answers.",
+                      )}
                       type="button"
                       class="otk-pill"
                       onClick={() =>
@@ -292,6 +296,9 @@ export default function FormDock(
           <div class="otk-question-actions">
             <PrimaryAction
               state={primaryState()}
+              tooltip={form.state.review
+                ? "Form answers - send the reviewed answers to the requester."
+                : "Form answers - review your entries before sending."}
               class="otk-primary otk-pill"
               onInvoke={() => void answer()}
             />
@@ -305,6 +312,9 @@ export default function FormDock(
             >
               <Show when={form.state.review}>
                 <button
+                  {...tooltip(
+                    "Form answers - return to editing without sending them.",
+                  )}
                   type="button"
                   class="otk-pill"
                   onClick={() => form.review(false)}
@@ -313,6 +323,11 @@ export default function FormDock(
                 </button>
               </Show>
               <button
+                {...tooltip(
+                  decline()
+                    ? "Form decline - hide the explanation field."
+                    : "Form decline - show a field to explain why you are declining.",
+                )}
                 type="button"
                 class="otk-pill"
                 onClick={() => setDecline(!decline())}
@@ -320,6 +335,9 @@ export default function FormDock(
                 Decline with feedback
               </button>
               <button
+                {...tooltip(
+                  "Agent request - decline and cancel the requested execution without feedback.",
+                )}
                 type="button"
                 class="otk-pill"
                 onClick={() => void send(true)}
@@ -417,6 +435,11 @@ export default function FormDock(
                       {JSON.stringify(derived().answer[field().key])}
                     </span>
                     <button
+                      {...tooltip(
+                        `Suggested value - reveal the editor for ${
+                          field().title || field().key
+                        }.`,
+                      )}
                       type="button"
                       class="otk-pill"
                       onClick={() => form.reveal(field().key)}
@@ -437,6 +460,9 @@ export default function FormDock(
               />
               <Show when={message().trim()}>
                 <button
+                  {...tooltip(
+                    "Form decline - send your explanation and decline the request.",
+                  )}
                   type="button"
                   class="otk-pill"
                   onClick={() => void send(true, message())}

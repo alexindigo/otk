@@ -83,11 +83,6 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
     /^Session idle 12d(?: \d+(?:\.\d+)?[hms])*$/,
   );
   await expect(note.getByRole("button", { name: "Allow once", exact: true }))
-    .toHaveAttribute(
-      "title",
-      /^Resumes work paused 12d(?: \d+(?:\.\d+)?[hms])* ago$/,
-    );
-  await expect(note.getByRole("button", { name: "Allow once", exact: true }))
     .toHaveAccessibleDescription(
       /^Resumes work paused 12d(?: \d+(?:\.\d+)?[hms])* ago$/,
     );
