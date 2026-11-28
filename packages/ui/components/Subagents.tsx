@@ -138,6 +138,7 @@ export default function Subagents(
       ref={bind}
       class="otk-subagents-clear"
       action={clear}
+      tooltip="Finished subagents - mark the finished entries as seen and clear them from this list."
       pendingLabel="Clearing..."
     >
       <CheckAllIcon />
@@ -147,6 +148,7 @@ export default function Subagents(
   return (
     <Show when={presence.mounted}>
       <Menu
+        tooltip="Subagents - open the list of running helpers and those needing your attention."
         class="otk-subagents"
         place="bounds-end"
         triggerClass={`${LIVE_COUNT_TRIGGER} otk-subagents-trigger`}

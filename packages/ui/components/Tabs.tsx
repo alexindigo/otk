@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./Tabs.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { type Element, For, Show } from "solid-js";
@@ -19,6 +20,7 @@ interface TabPanelsProps {
 }
 
 interface TabStripProps extends TabPanelsProps {
+  tooltip?(tab: TabPanelsProps["tabs"][number]): string;
   label: string;
   onSelect(index: number): void;
   closeAction?(id: string): ActionControl;
@@ -52,7 +54,9 @@ export function TabStrip(props: TabStripProps): Element {
                   selected: props.selected === i(),
                 })}
                 onClick={() => props.onSelect(i())}
-                title={tab().label}
+                {...tooltip(
+                  props.tooltip?.(tab()) ?? `${tab().label} - show this tab.`,
+                )}
               >
                 <SelectionContent>
                   <span class="otk-control-label">{tab().label}</span>
@@ -110,6 +114,7 @@ export default function Tabs(props: TabStripProps): Element {
     <div class="otk-tabs">
       <TabStrip
         label={props.label}
+        tooltip={props.tooltip}
         tabs={props.tabs}
         selected={props.selected}
         onSelect={props.onSelect}

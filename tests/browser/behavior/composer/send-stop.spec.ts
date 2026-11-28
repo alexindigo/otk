@@ -261,7 +261,7 @@ test(
     await page.context().setOffline(true);
     frames.close();
     await expect(stop).toBeDisabled();
-    await expect(stop).toHaveAccessibleDescription("Reconnect to stop");
+    await expect(stop).toHaveAccessibleDescription(/Reconnect to stop$/);
     frames.held.splice(0); // Do not replay frames into the closed socket.
     frames.release();
     await page.context().setOffline(false);

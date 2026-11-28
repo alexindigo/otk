@@ -9,7 +9,7 @@ import type { Page } from "@playwright/test";
 test.use({ profile: "composer-history" });
 async function connect(page: Page, url: string) {
   await expect(page.locator(".otk-server-status[data-connection=local]"))
-    .toHaveAttribute("title", /: connected;/);
+    .toHaveAttribute("aria-label", /: connected;/);
   await page.locator(".otk-settings-entry").click();
   await page.locator("input[name=url]").fill(url);
   await page.locator("input[name=label]").fill("History remote sidecar");
@@ -122,10 +122,10 @@ test("composer.remote-image-recall-resolves-origin-bytes-only-on-send", {
   await prompt(page).press("ArrowUp");
   await expect(chips(page)).toHaveCount(1);
   await expect(chips(page).locator("button").first()).toHaveText("[Image 1]");
-  await expect(chips(page).locator("button").first()).toHaveAttribute(
-    "title",
-    "pixel.png",
-  );
+  await expect(chips(page).locator("button").first())
+    .toHaveAccessibleDescription(
+      /pixel\.png$/,
+    );
   expect(
     frames.sent.filter(({ frame }) => frame.method === "history.attachments"),
   ).toHaveLength(0);

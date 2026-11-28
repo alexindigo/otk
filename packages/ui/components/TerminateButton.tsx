@@ -20,6 +20,8 @@ export function bindWorkTermination(
   ownedCommand(ports, {
     id: command,
     title: `Terminate ${noun}`,
+    description:
+      `Running ${noun} - stop it, asking for confirmation when required.`,
     category: "Session",
     scope: "control",
     arguments: { type: "string" },

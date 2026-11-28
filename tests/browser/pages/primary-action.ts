@@ -81,7 +81,9 @@ export async function expectPrimaryBlocked(
 ): Promise<void> {
   await expect(control).toBeVisible();
   await expect(control).toBeDisabled();
-  await expect(control).toHaveAttribute("aria-description", reason);
+  await expect(control).toHaveAccessibleDescription(
+    new RegExp(`${reason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+  );
 }
 /** The composer's primary control, whether it currently offers Send or Stop. */
 export const send = (page: Page): Locator =>
