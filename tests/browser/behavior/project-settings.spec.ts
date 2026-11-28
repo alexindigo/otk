@@ -3,12 +3,20 @@ import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { openSession } from "../fixtures/wire.ts";
+import { openSession, wire } from "../fixtures/wire.ts";
 
 test.use({ profile: "isolated" });
 test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
   tag: ["@projects", "@visual"],
 }, async ({ isolatedState: state, page }, info) => {
+  let refuseSave = false;
+  const traffic = await wire(
+    page,
+    (frame) =>
+      refuseSave && frame.method === "project.update"
+        ? { ...frame, params: {} }
+        : frame,
+  );
   // The ordinary fixture's empty Git repository is native-global. A real root
   // commit and fixture-only restart establish independent native ownership.
   await promisify(execFile)("git", [
@@ -63,6 +71,28 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
     name: "Worktree startup script",
     exact: true,
   }).fill("echo fixture-start");
+  refuseSave = true;
+  await settings.getByRole("button", { name: "Save changes", exact: true })
+    .click();
+  const failure = page.locator('.otk-toast[data-kind="error"]');
+  await expect(failure).toHaveCount(1);
+  await expect(failure).toContainText("Expected object");
+  // The one app toast host follows an open dialog above its backdrop.
+  await expect(settings.locator("form").getByRole("alert")).toHaveCount(0);
+  await expect(
+    settings.getByRole("textbox", { name: "Project name", exact: true }),
+  )
+    .toHaveValue("WP9 Native Project");
+  await expect(chip).not.toContainText("WP9 Native Project");
+  expect(traffic.sent.filter(({ frame }) => frame.method === "project.update"))
+    .toHaveLength(1);
+  await failure.getByRole("button", {
+    name: "Dismiss notification",
+    exact: true,
+  })
+    .click();
+  await expect(failure).toHaveCount(0);
+  refuseSave = false;
   await settings.getByRole("button", { name: "Save changes", exact: true })
     .click();
   await expect.poll(async () =>

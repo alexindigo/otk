@@ -252,6 +252,7 @@ for (const kind of ["project", "session"] as const) {
     `projects.sidebar-rename-${kind}-failure`,
     { tag },
     async ({ isolatedState: state, page }) => {
+      await page.clock.install();
       const method = kind === "project" ? "project.update" : "session.rename";
       const transport = await wire(
         page,
@@ -289,7 +290,28 @@ for (const kind of ["project", "session"] as const) {
       }
       await expect(label).toHaveText(confirmed);
       await expect(label.locator(".otk-rename-pending")).toHaveCount(0);
-      await expect(page.locator(item).getByRole("alert")).toBeVisible();
+      await expect(page.locator(item).getByRole("alert")).toHaveCount(0);
+      expect(transport.sent.filter(({ frame }) => frame.method === method))
+        .toHaveLength(1);
+      const failure = page.locator('.otk-toast[data-kind="error"]');
+      await expect(failure).toHaveCount(1);
+      await expect(failure.getByRole("alert")).toHaveAccessibleName(
+        kind === "project"
+          ? /^(Renaming project|Saving project settings) failed/
+          : /^Renaming session failed/,
+      );
+      await expect(failure).toContainText(
+        kind === "project" ? "Expected object" : "Expected sessionID string",
+      );
+      await expect(failure).toHaveAttribute("data-note", /operation\//);
+      await page.clock.fastForward(7000);
+      await expect(failure).toHaveCount(1);
+      await expect(failure).toBeVisible();
+      await failure.getByRole("button", {
+        name: "Dismiss notification",
+        exact: true,
+      }).click();
+      await expect(failure).toHaveCount(0);
     },
   );
 }
@@ -355,6 +377,15 @@ test(
   "projects.sidebar-rename-reset",
   { tag },
   async ({ isolatedState: state, page }) => {
+    let refuseReset = false;
+    const traffic = await wire(
+      page,
+      (frame) =>
+        refuseReset && frame.method === "project.update"
+          ? { ...frame, params: {} }
+          : frame,
+    );
+    await page.reload();
     await begin(state, page);
     await editor(page).fill("Fixture app");
     // Departure commits through the same editor as Enter.
@@ -369,6 +400,24 @@ test(
     await row(state, page).locator(".otk-project-open").click({
       button: "right",
     });
+    refuseReset = true;
+    await reset(page).click();
+    const failure = page.locator('.otk-toast[data-kind="error"]');
+    await expect(failure).toHaveCount(1);
+    await expect(failure).toContainText("Expected object");
+    expect((await settings(state)).values.name).toBe("Fixture app");
+    expect(
+      traffic.sent.filter(({ frame }) => frame.method === "project.update"),
+    )
+      .toHaveLength(2);
+    await failure.getByRole("button", {
+      name: "Dismiss notification",
+      exact: true,
+    })
+      .click();
+    await expect(failure).toHaveCount(0);
+    refuseReset = false;
+    await openMenu(state, page);
     await reset(page).click();
     await expect.poll(async () => (await settings(state)).values.name, {
       message: "Reset name applies to the native project",

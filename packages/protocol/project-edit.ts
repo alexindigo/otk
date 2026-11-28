@@ -48,5 +48,9 @@ export const projectEditRequestMetadata: Readonly<
   Record<string, RequestMetadata>
 > = {
   "project.settings": { kind: "read", pending: "Loading project settings" },
-  "project.update": { kind: "mutation", pending: "Saving project settings" },
+  "project.update": {
+    kind: "mutation",
+    pending: "Saving project settings",
+    presentation: "feature-owned",
+  },
 };

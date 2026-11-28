@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertObjectMatch } from "@std/assert";
+import { assertEquals, assertObjectMatch, assertRejects } from "@std/assert";
+import { operationFailureNote } from "../failure-features.ts";
+import { RequestFailure } from "../failures.ts";
 import { createProjectRename } from "../project-rename.ts";
 
 const project = {
@@ -85,4 +87,35 @@ Deno.test("an admitted project rename retains the edit until native confirmation
   await saving;
   assertEquals(owner.state.editing, undefined);
   assertEquals(owner.state.pendingTitle, undefined);
+});
+
+Deno.test("project rename and reset report each rejected operation under its diagnostic ID", async () => {
+  const reported: (string | undefined)[] = [];
+  let attempts = 0;
+  const owner = createProjectRename({
+    update() {
+      const failure = new RequestFailure({
+        code: "project.readback",
+        diagnosticID: `attempt-${++attempts}`,
+        retry: "new-intent",
+      });
+      return Promise.reject(failure);
+    },
+    label: () => project.title,
+    reportOperation: (report) => {
+      reported.push(operationFailureNote(report)?.id);
+    },
+  });
+  owner.start(project);
+  await owner.commit("Denied");
+  await owner.commit("Denied", "blur");
+  await owner.commit("Denied");
+  await assertRejects(() => owner.reset(project), RequestFailure);
+  assertEquals(attempts, 3);
+  assertEquals(reported, [
+    "operation/one/attempt-1",
+    "operation/one/attempt-2",
+    "operation/one/attempt-3",
+  ]);
+  assertEquals(owner.state.input, "Denied");
 });
