@@ -30,6 +30,7 @@ async function setup() {
   const c = order.create("u", "/c");
   return {
     db,
+    path,
     order,
     store,
     programs,
@@ -43,6 +44,57 @@ async function setup() {
     },
   };
 }
+
+test("auto grouping survives reopening without overriding choices or reviving a dismissed owner", async () => {
+  const { programs, path, owners, a, b, c, close } = await setup();
+  try {
+    assertEquals(programs.frame("u").auto, false);
+    const manual = programs.create("u", { name: "Manual", projects: [a] });
+    programs.setAuto("u", true);
+    const frame = programs.frame("u");
+    const zeta = frame.programs.find((p) => p.owner === "zeta")!;
+    const alpha = frame.programs.find((p) => p.owner === "alpha")!;
+    assertEquals(frame.members, {
+      [a]: { program: manual, by: "user" },
+      [b]: { program: alpha.id, by: "auto" },
+      [c]: { program: zeta.id, by: "auto" },
+    });
+    programs.delete("u", zeta.id);
+  } finally {
+    close();
+  }
+  const db = new OtkDb(path, [projectsMigrations, programsMigrations], {
+    busyms: 5000,
+  });
+  const reopened = new ProjectPrograms(
+    new ProgramStore(db),
+    new ProjectOrderStore(db),
+    { owner: (dir) => owners.get(dir) },
+  );
+  try {
+    const frame = () => reopened.frame("u");
+    assertEquals(frame().auto, true);
+    assertEquals(reopened.frame("other").auto, false);
+    assertEquals(frame().programs.map((p) => p.name), ["Manual", "alpha"]);
+    const [manual, alpha] = frame().programs.map((p) => p.id);
+    assertEquals(frame().members, {
+      [a]: { program: manual, by: "user" },
+      [b]: { program: alpha, by: "auto" },
+    });
+    reopened.setAuto("u", false);
+    assertEquals(frame().programs.map((p) => p.name), ["Manual"]);
+    assertEquals(frame().members, { [a]: { program: manual, by: "user" } });
+    reopened.setAuto("u", true);
+    assertEquals(frame().programs.map((p) => p.name), ["Manual", "alpha"]);
+    assertEquals(frame().members, {
+      [a]: { program: manual, by: "user" },
+      [b]: { program: alpha, by: "auto" },
+    });
+  } finally {
+    reopened.close();
+    db.close();
+  }
+});
 
 test("programs honor explicit choices and stable automatic admission", async () => {
   const { programs, order, owners, a, b, c, close } = await setup();
