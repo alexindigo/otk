@@ -665,6 +665,7 @@ export class RequestCoordinator {
   }
   #execution(entry: Entry, queue?: string): RequestExecution {
     return {
+      principal: entry.record.principal,
       key: {
         clientID: entry.ref.clientID,
         key: entry.ref.key,

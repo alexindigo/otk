@@ -30,9 +30,22 @@ export function keyedReload<T extends { id: string }>(options: {
   };
 }
 type Encoded = [string, unknown?];
+export type ReloadFile = {
+  draft: string;
+  attachment: string;
+  name: string;
+  mime: string;
+};
+export interface ReloadFiles {
+  lookup(part: { name: string; mime: string; dataBase64: string }): ReloadFile;
+  load(files: readonly ReloadFile[]): Promise<void>;
+  read(file: ReloadFile): string | undefined;
+  flush(): Promise<void>;
+  retained(): boolean;
+}
 // Tag every node, not user objects, so own-undefined Default and Sets round-trip
 // without colliding with arbitrary user text or plugin field names.
-function encode(value: unknown): Encoded {
+function encode(value: unknown, files?: ReloadFiles): Encoded {
   if (value === undefined) return ["undefined"];
   if (value === null || typeof value !== "object") {
     if (typeof value === "function" || typeof value === "symbol") {
@@ -40,28 +53,79 @@ function encode(value: unknown): Encoded {
     }
     return ["value", value];
   }
-  if (value instanceof Set) return ["set", [...value].map(encode)];
-  if (Array.isArray(value)) return ["array", value.map(encode)];
+  const pack = (value: unknown) => encode(value, files);
+  if (value instanceof Set) return ["set", [...value].map(pack)];
+  if (Array.isArray(value)) return ["array", value.map(pack)];
+  const row = value as Record<string, unknown>;
+  const { mime, name, dataBase64, source, kind, url } = row;
+  if (
+    files && kind === "file" && typeof name === "string" &&
+    typeof mime === "string"
+  ) {
+    if (source === "upload" && typeof dataBase64 === "string") {
+      return ["upload", files.lookup({ name, mime, dataBase64 })];
+    }
+    const prefix = `data:${mime};base64,`;
+    if (typeof url === "string" && url.startsWith(prefix)) {
+      const { url: _url, ...metadata } = row;
+      return ["file-url", [
+        pack(metadata),
+        files.lookup({
+          name,
+          mime,
+          dataBase64: url.slice(prefix.length),
+        }),
+      ]];
+    }
+  }
   return [
     "object",
-    Object.entries(value).map(([key, item]) => [key, encode(item)]),
+    Object.entries(value).map(([key, item]) => [key, pack(item)]),
   ];
 }
-function decode(node: Encoded): unknown {
+function decode(
+  node: Encoded,
+  files?: ReloadFiles,
+  refs?: ReloadFile[],
+): unknown {
   const [kind, value] = node;
+  const unpack = (node: Encoded) => decode(node, files, refs);
   if (kind === "undefined") return undefined;
   if (kind === "value") return value;
+  if (kind === "upload") {
+    const file = value as ReloadFile;
+    refs?.push(file);
+    return {
+      kind: "file",
+      source: "upload",
+      name: file.name,
+      mime: file.mime,
+      dataBase64: files?.read(file),
+    };
+  }
+  if (kind === "file-url") {
+    const [metadata, file] = value as [Encoded, ReloadFile];
+    refs?.push(file);
+    const bytes = files?.read(file);
+    return {
+      ...unpack(metadata) as object,
+      ...(bytes === undefined ? {} : {
+        url: `data:${file.mime};base64,${bytes}`,
+      }),
+    };
+  }
   if (kind === "array" || kind === "set") {
-    const items = (value as Encoded[]).map(decode);
+    const items = (value as Encoded[]).map(unpack);
     return kind === "set" ? new Set(items) : items;
   }
   if (kind !== "object") throw new Error("Invalid reload checkpoint");
   return Object.fromEntries(
-    (value as [string, Encoded][]).map(([key, item]) => [key, decode(item)]),
+    (value as [string, Encoded][]).map(([key, item]) => [key, unpack(item)]),
   );
 }
 export interface Reload {
   register(key: string, owner: ReloadOwner): () => void;
+  readonly ready: Promise<void>;
   checkpoint(): void;
   run(): Promise<void>;
 }
@@ -73,23 +137,29 @@ export function createReload(options: {
   navigate(): void;
   reachable?(): Promise<boolean>;
   owners?: Record<string, ReloadOwner>;
+  files?: ReloadFiles;
 }): Reload {
   const key = options.key ?? "otk.reload.v1";
   const owners = new Map<string, ReloadOwner>();
   let saved: string | null | undefined;
   let unreadable = false;
   let pending = new Map<string, unknown>();
+  let encoded: Encoded | undefined;
+  const refs: ReloadFile[] = [];
   try {
     saved = options.storage?.getItem(key);
-    pending = new Map(
-      saved ? decode(JSON.parse(saved)) as [string, unknown][] : [],
-    );
+    if (saved) {
+      encoded = JSON.parse(saved);
+      pending = new Map(
+        decode(encoded!, undefined, refs) as [string, unknown][],
+      );
+    }
   } catch (cause) {
     unreadable = true;
     console.error("Reload storage diagnostic", cause);
   }
-  const register = (key: string, owner: ReloadOwner) => {
-    if (owners.has(key)) throw new Error("Duplicate reload owner");
+  let hydrating = refs.length > 0 && !!options.files;
+  const restore = (key: string, owner: ReloadOwner) => {
     if (pending.has(key)) {
       try {
         owner.restore(pending.get(key));
@@ -99,6 +169,10 @@ export function createReload(options: {
         console.error("Reload restore diagnostic", key, cause);
       }
     }
+  };
+  const register = (key: string, owner: ReloadOwner) => {
+    if (owners.has(key)) throw new Error("Duplicate reload owner");
+    if (!hydrating) restore(key, owner);
     owners.set(key, owner);
     return () => {
       if (owners.get(key) !== owner) return;
@@ -108,7 +182,19 @@ export function createReload(options: {
   for (const [key, owner] of Object.entries(options.owners ?? {})) {
     register(key, owner);
   }
+  const ready = options.files?.load(refs).then(() => {
+    if (!hydrating) return;
+    pending = new Map(decode(encoded!, options.files) as [string, unknown][]);
+    hydrating = false;
+    for (const [key, owner] of owners) restore(key, owner);
+  }, (cause) => {
+    hydrating = false;
+    unreadable = true;
+    console.error("Reload attachment diagnostic", cause);
+    for (const [key, owner] of owners) restore(key, owner);
+  }) ?? Promise.resolve();
   const checkpoint = () => {
+    if (hydrating) throw new ReloadRefused("Still restoring this tab's work");
     if (unreadable) {
       throw new Error(
         "Saved tab work could not be restored; it has not been overwritten",
@@ -121,16 +207,24 @@ export function createReload(options: {
     }
     const values = new Map(pending);
     for (const [key, owner] of owners) values.set(key, owner.snapshot());
-    const bytes = JSON.stringify(encode([...values]));
+    const bytes = JSON.stringify(encode([...values], options.files));
     options.storage.setItem(key, bytes);
     if (options.storage.getItem(key) !== bytes) {
       throw new Error("Tab storage did not retain your work");
     }
+    if (options.files?.retained() === false) {
+      throw new ReloadRefused(
+        "Draft attachments are still in this page. Page not reloaded.",
+      );
+    }
   };
   return {
     register,
+    ready,
     checkpoint,
     async run() {
+      await ready;
+      await options.files?.flush();
       checkpoint();
       if (options.reachable && !(await options.reachable())) {
         throw new ReloadRefused("Still unreachable. Page not reloaded.");

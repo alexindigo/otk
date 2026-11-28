@@ -297,7 +297,7 @@ Deno.test("background archive: quota failure is FP1-visible before a committing 
       });
     });
     const canceled = sending.then((outcome) =>
-      assertEquals(outcome.kind, "refused")
+      assertEquals(outcome, { kind: "canceled" })
     );
     await turns();
     assertEquals(sent, false);
@@ -438,7 +438,7 @@ Deno.test("background archive: background failure follows its target across sele
       });
     });
     const canceled = sending.then((outcome) =>
-      assertEquals(outcome.kind, "refused")
+      assertEquals(outcome, { kind: "canceled" })
     );
     await waitForPermanence(f.history);
     assertEquals(sent, false);

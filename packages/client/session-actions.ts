@@ -452,7 +452,8 @@ export function createSessionActions(o: {
       await act(
         target,
         async () => {
-          await o.branchHistory?.beforeCommit(target);
+          const permit = await o.branchHistory?.beforeSend?.(target);
+          await o.branchHistory?.beforeCommit(target, undefined, permit);
           return await rpc.call("session.compact", {
             sessionID: target.sessionID,
             model,

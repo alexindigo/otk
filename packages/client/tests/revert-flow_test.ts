@@ -321,3 +321,28 @@ Deno.test("external reverts share persistent dismissal; a new boundary shows nor
   assertEquals(f.events.includes("restore"), false);
   reloaded.dispose();
 });
+
+Deno.test("a failed post-Restore capture does not block another client's same-boundary stage", async () => {
+  const f = fixture(), owner = f.create();
+  try {
+    f.saved.resolve();
+    f.publish(record());
+    await settle();
+    const restoring = owner.restore();
+    f.publish();
+    await restoring;
+    assertEquals(owner.state.record, undefined);
+
+    // The optional capture after Restore lost its unstaged transcript when
+    // another client staged the same boundary before the next head arrived.
+    f.copies.branches = [];
+    f.copies.recovery = { boundaryID: "p", restored: true };
+    f.publish(record());
+    await settle();
+    assertEquals(owner.state.record?.boundaryID, "p");
+    assertEquals(f.events, ["capture", "restore", "capture"]);
+    assertEquals(owner.state.phase, "saved");
+  } finally {
+    owner.dispose();
+  }
+});

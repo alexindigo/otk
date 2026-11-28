@@ -17,6 +17,8 @@ import {
   projectTemplatesMigrations,
   Requests,
   requestsMigrations,
+  SavedBranches,
+  savedBranchesMigrations,
   Seen,
   seenMigrations,
   Tasks,
@@ -49,6 +51,7 @@ import * as Core from "../../../core/mod.ts";
 import { PermissionFeature } from "../../../core/features/approvals.ts";
 import { registerDigests } from "../../../core/features/digests.ts";
 import { registerProjectEdit } from "../../../core/features/project-edit.ts";
+import { registerSavedBranches } from "../../../core/features/saved-branches.ts";
 import { permissionMigrations, PermissionStore } from "@otk/store";
 import { cfg, fixture } from "./support.ts";
 import { registerTerminals } from "../../../core/features/terminals.ts";
@@ -82,6 +85,7 @@ async function composition() {
     finishesMigrations,
     projectTemplatesMigrations,
     requestsMigrations,
+    savedBranchesMigrations,
     prefsMigrations,
     frecencyMigrations,
     permissionMigrations,
@@ -270,6 +274,12 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   const f = await composition();
   const harness = {
     ...f.registry.context.harness,
+    core: {
+      ...f.registry.context.harness.core,
+      snapshotMessages: () => {
+        throw new Error("Inventory does not read history");
+      },
+    },
     capabilities: Object.fromEntries([
       "prompt",
       "sessionActions",
@@ -336,6 +346,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       registerProjectEdit,
     ]
   ) register(rpc, harness);
+  registerSavedBranches(rpc, harness, new SavedBranches(f.db));
   const terminalRoot = await fixture();
   const terminals = await TerminalHost.start({
     statePath: terminalRoot,
@@ -411,6 +422,19 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "history.prompt",
     "history.messages",
     "history.attachments",
+    "savedBranches.list",
+    "savedBranches.summary",
+    "savedBranches.read",
+    "savedBranches.begin",
+    "savedBranches.draftChunk",
+    "savedBranches.capture",
+    "savedBranches.delete",
+    "savedBranches.cancel",
+    "savedBranches.settle",
+    "savedBranches.importStatus",
+    "savedBranches.importBegin",
+    "savedBranches.importChunk",
+    "savedBranches.importFinish",
     "catalogs.watch",
     "catalogs.demand",
     "catalogs.refresh",
@@ -469,10 +493,10 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 35,
+      read: 39,
       native: 24,
-      local: 19,
-      "prepared-local": 8,
+      local: 25,
+      "prepared-local": 11,
       lease: 2,
     });
   } finally {

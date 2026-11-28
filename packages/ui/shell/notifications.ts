@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type BranchHistory,
   commandFailureFacts,
   type CommandHub,
   type Disclosures,
@@ -114,6 +115,7 @@ export function applicationNotifications(input: {
   entities(sidecar: string): EntityStateStore;
   locate?: ServerResources["notificationLocation"];
   revealRecord?(target: Selection, messageID: string): Promise<void>;
+  branches?: BranchHistory;
 }) {
   const context = () => {
     const selected = input.selection();
@@ -423,6 +425,74 @@ export function applicationNotifications(input: {
   };
   const observed = new Map<string, () => void>();
   const servers = serverNotifications(hub);
+  const held = new Map<string, Note>();
+  const stopCommands = [
+    {
+      key: "retry",
+      label: "Retry",
+      invoke: (target: Selection) => input.branches?.saveCopy(target),
+    },
+    {
+      key: "send",
+      label: "Send anyway",
+      invoke: (target: Selection) => input.branches?.sendAnyway(target),
+    },
+    {
+      key: "cancel",
+      label: "Cancel",
+      invoke: (target: Selection) => input.branches?.cancelSend(target),
+    },
+  ].map(({ key, label, invoke }) =>
+    input.commands.register<string>({
+      id: `branch.held.${key}`,
+      title: label,
+      category: "Conversation",
+      arguments: { type: "string" },
+      enabled: (_context, id) =>
+        !!input.branches?.heldChoices().some((attempt) => attempt.id === id),
+      run(_context, args) {
+        const attempt = input.branches?.heldChoices().find(({ id }) =>
+          id === args
+        );
+        if (attempt) return invoke(attempt.target);
+      },
+    })
+  );
+  const updateBranches = () => {
+    const choices = input.branches?.heldChoices() ?? [];
+    const active = new Set(choices.map(({ id }) => id));
+    for (const id of held.keys()) {
+      if (active.has(id)) continue;
+      hub.retract(`saved-branch/hold/${id}`);
+      held.delete(id);
+    }
+    for (const { id, target, feedback } of choices) {
+      if (held.has(id)) continue;
+      const note = operationFailureNote(operationFailure(feedback, {
+        occurrence: id,
+      }));
+      if (!note) continue;
+      const delivered = hub.publish({
+        ...note,
+        id: `saved-branch/hold/${id}`,
+        title: "Earlier conversation not saved",
+        body: "Replacement not sent; your draft is still here.",
+        sessionRef: { sidecar: target.sidecarId, session: target.sessionID },
+        actions: [
+          { label: "Retry", command: "branch.held.retry", args: id },
+          { label: "Send anyway", command: "branch.held.send", args: id },
+          { label: "Cancel", command: "branch.held.cancel", args: id },
+        ],
+        dismissAction: {
+          label: "Cancel",
+          command: "branch.held.cancel",
+          args: id,
+        },
+      });
+      if (delivered) held.set(id, delivered);
+    }
+  };
+  const stopBranches = input.branches?.subscribe(updateBranches);
   return {
     hub,
     toast: toast.model,
@@ -442,9 +512,14 @@ export function applicationNotifications(input: {
             enrich(sidecar);
           },
         );
-        const offRequests = input.connection(sidecar).requests
+        const connection = input.connection(sidecar);
+        const offRequests = connection.requests
           .observeOperations((state) => {
-            if (state.phase === "failed" && state.error) {
+            if (
+              state.phase === "failed" && state.error &&
+              connection.rpc.metadata.get(state.method)?.presentation !==
+                "feature-owned"
+            ) {
               report(operationFailure(new RequestFailure(state.error), {
                 facts: {
                   ...state.facts,
@@ -506,6 +581,8 @@ export function applicationNotifications(input: {
     stop() {
       receiptsByOccurrence.clear();
       recovery.clear();
+      stopBranches?.();
+      for (const stop of stopCommands) stop();
       triggers.stop();
       for (const stop of observed.values()) stop();
       observed.clear();

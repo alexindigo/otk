@@ -20,6 +20,7 @@ import type { DigestsRpcMethods } from "./capabilities/digests.ts";
 import type { RequestMetadata } from "./request-metadata.ts";
 import type { CatalogRpcMethods } from "./catalogs.ts";
 import type { FormsRpcMethods } from "./forms.ts";
+import type { SavedBranchesRpcMethods } from "./saved-branches.ts";
 import type { ProjectEditRpcMethods } from "./project-edit.ts";
 import type { TerminalRpcMethods } from "./terminals.ts";
 import type { LocalFileRpcMethods } from "./local-files.ts";
@@ -46,6 +47,58 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "history.list": { kind: "read", pending: "Loading prompt history" },
   "history.prompt": { kind: "read", pending: "Saving an earlier prompt" },
   "history.messages": { kind: "read", pending: "Saving an earlier branch" },
+  "savedBranches.list": { kind: "read", pending: "Listing saved branches" },
+  "savedBranches.summary": { kind: "read", pending: "Checking saved branch" },
+  "savedBranches.read": { kind: "read", pending: "Reading saved branch" },
+  "savedBranches.importStatus": {
+    kind: "read",
+    pending: "Checking saved branch import",
+  },
+  "savedBranches.begin": {
+    kind: "mutation",
+    pending: "Preparing saved branch",
+    presentation: "feature-owned",
+  },
+  "savedBranches.draftChunk": {
+    kind: "mutation",
+    pending: "Saving branch draft",
+    presentation: "feature-owned",
+  },
+  "savedBranches.capture": {
+    kind: "mutation",
+    pending: "Saving earlier conversation",
+    presentation: "feature-owned",
+  },
+  "savedBranches.delete": {
+    kind: "mutation",
+    pending: "Deleting saved branch",
+    presentation: "feature-owned",
+  },
+  "savedBranches.cancel": {
+    kind: "mutation",
+    pending: "Cancelling copy",
+    presentation: "feature-owned",
+  },
+  "savedBranches.settle": {
+    kind: "mutation",
+    pending: "Updating saved branch",
+    presentation: "feature-owned",
+  },
+  "savedBranches.importBegin": {
+    kind: "mutation",
+    pending: "Preparing saved branch import",
+    presentation: "feature-owned",
+  },
+  "savedBranches.importChunk": {
+    kind: "mutation",
+    pending: "Importing saved branch",
+    presentation: "feature-owned",
+  },
+  "savedBranches.importFinish": {
+    kind: "mutation",
+    pending: "Confirming saved branch import",
+    presentation: "feature-owned",
+  },
   "history.attachments": { kind: "read", pending: "Preparing attachments" },
   "find.files": { kind: "read", pending: "Finding files" },
   "agents.list": { kind: "read", pending: "Loading agents" },
@@ -228,7 +281,8 @@ export interface RpcMethods
     CatalogRpcMethods,
     TerminalRpcMethods,
     LocalFileRpcMethods,
-    FormsRpcMethods {
+    FormsRpcMethods,
+    SavedBranchesRpcMethods {
   "session.get": {
     params: { sessionID: string; purpose?: "send" };
     result: ContentSession & { load: import("./session-list.ts").LoadCoverage };

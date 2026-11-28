@@ -8,6 +8,7 @@ import type { RequestRecord, StoreWrite } from "@otk/store";
 import type { RpcContext } from "../ws/registry.ts";
 
 export interface RequestExecution extends OperationContext {
+  readonly principal?: string;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;
 }
 export type RequestRecovery<R> =

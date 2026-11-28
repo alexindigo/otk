@@ -58,6 +58,15 @@ export interface SessionRevertState {
   failure?: PublicFailure;
 }
 type RevertFlow = SessionRevertState & { preview?: Message[] };
+// A post-Restore archival failure belongs to the retired stage, even when
+// another client stages the same message boundary before capture finishes.
+const ownsStageRecovery = (
+  record: RevertInfo | undefined,
+  recovery: BranchHistoryState["recovery"],
+) =>
+  !!recovery && !recovery.restored &&
+  recovery.boundaryID === record?.boundaryID;
+
 /** One projection for the rollback owner and its borrowed request feedback. */
 export function revertPresentation(
   state: SessionRevertState,
@@ -77,7 +86,7 @@ export function revertPresentation(
   const ownsRecord = !!state.record && !state.dismissed;
   const copyRecovery = history?.recovery;
   const recordRecovery = ownsRecord &&
-    copyRecovery?.boundaryID === state.record?.boundaryID;
+    ownsStageRecovery(state.record, copyRecovery);
   const failure = (recordRecovery ? branch : undefined) ??
     errorFeedback(state.error);
   const recordFailure = ownsRecord && failure?.failure
@@ -174,6 +183,9 @@ export function createSessionRevert(options: {
         | "committed"
         | "preservationWarning"
         | "retryCopy"
+        | "hydrateRollback"
+        | "fail"
+        | "ownsFailure"
       >
     >;
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
@@ -286,6 +298,21 @@ export function createSessionRevert(options: {
     ) return;
     return state?.branches.find((branch) => savedBranchMatches(branch, record));
   };
+  // A manifest can prove preservation without a body projection. Only replace
+  // the rollback's native preview when the archive owner has all exact records.
+  const applySavedCopy = (
+    state: SessionRevertState,
+    record: RevertInfo,
+    copy: NonNullable<ReturnType<typeof savedCopy>>,
+  ) => {
+    state.phase = "saved";
+    const messages = new Map(
+      copy.messages.map((message) => [message.id, message]),
+    );
+    if (record.messageIDs.every((id) => messages.has(id))) {
+      state.messages = record.messageIDs.map((id) => messages.get(id)!);
+    }
+  };
   const save = (target: Selection, record: RevertInfo): Promise<void> => {
     const capturedKey = `${target.sidecarId}/${target.sessionID}`;
     const captureKey = JSON.stringify([capturedKey, record.boundaryID]);
@@ -303,7 +330,19 @@ export function createSessionRevert(options: {
     });
     void Promise.resolve().then(() =>
       options.branchHistory!.prepare(target, record.boundaryID, record)
-    ).then(() => {
+    ).then(async () => {
+      const copy = savedCopy(record, target);
+      if (
+        copy && key === capturedKey &&
+        flow().record?.boundaryID === record.boundaryID &&
+        !flow().messages?.some((message) => message.id === record.boundaryID)
+      ) {
+        try {
+          await options.branchHistory?.hydrateRollback?.(target, copy.id);
+        } catch (cause) {
+          options.branchHistory?.fail?.(cause);
+        }
+      }
       updateAt(capturedKey, (state) => {
         if (state.record?.boundaryID !== record.boundaryID) return;
         if (key !== capturedKey) {
@@ -327,11 +366,7 @@ export function createSessionRevert(options: {
             }),
           );
         }
-        if (copy) {
-          state.messages = record.messageIDs.map((id) =>
-            copy.messages.find((m) => m.id === id)!
-          );
-        }
+        if (copy) applySavedCopy(state, record, copy);
       });
       completion.resolve();
     }, (cause) => {
@@ -339,7 +374,7 @@ export function createSessionRevert(options: {
         if (state.record?.boundaryID !== record.boundaryID) return;
         state.phase = "failed";
         state.error = failureValue(cause);
-        if (state.error) {
+        if (state.error && !options.branchHistory?.ownsFailure?.(cause)) {
           options.reportOperation?.(
             operationFailure(state.error, { facts: { target } }),
           );
@@ -418,7 +453,7 @@ export function createSessionRevert(options: {
       });
     }
     const copy = savedCopy(record);
-    if (history?.recovery?.boundaryID === record.boundaryID && !copy) {
+    if (history && ownsStageRecovery(record, history.recovery) && !copy) {
       update((state) => {
         state.phase = history.pending ? "saving" : "failed";
         state.error = history.error;
@@ -438,12 +473,7 @@ export function createSessionRevert(options: {
       });
     }
     if (copy && flow().phase !== "restoring") {
-      update((state) => {
-        state.phase = "saved";
-        state.messages = record.messageIDs.map((id) =>
-          copy.messages.find((m) => m.id === id)!
-        );
-      });
+      update((state) => applySavedCopy(state, record, copy));
     } else if (flow().phase === "saved") {
       update((state) => {
         state.phase = "staged";

@@ -147,6 +147,7 @@ Deno.test("all exported submission entry contracts are closed outcomes", async (
     outcomeKinds(await Deno.readTextFile("packages/client/send-outcome.ts")),
     [
       "accepted",
+      "canceled",
       "committed",
       "failed",
       "refused",

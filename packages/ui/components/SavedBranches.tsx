@@ -255,7 +255,7 @@ export default function SavedBranches(
                   restored.
                 </p>
                 <p>
-                  Saved in this browser {clockTitle(saved().created)}{" "}
+                  Saved on this server {clockTitle(saved().created)}{" "}
                   ({saved().bytes.toLocaleString()}{" "}
                   bytes). Kept until you delete it.
                 </p>

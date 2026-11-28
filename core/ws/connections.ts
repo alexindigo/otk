@@ -495,7 +495,12 @@ export class Connections {
                 kind: this.backend.core.kind,
                 version: this.backend.core.version,
                 url: this.url,
-                capabilities: capabilityNames(this.backend.capabilities),
+                capabilities: [
+                  ...new Set([
+                    ...capabilityNames(this.backend.capabilities),
+                    ...this.rpc.capabilities,
+                  ]),
+                ],
               },
             },
           });

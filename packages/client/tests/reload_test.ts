@@ -9,6 +9,28 @@ import { pendingMessage } from "../pending-send.ts";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { RequestFailure } from "../failures.ts";
 
+function attachmentDB() {
+  const rows = new Map<string, string>();
+  const key = (draft: string, file: string) => JSON.stringify([draft, file]);
+  return {
+    rows,
+    put: (draft: string, file: string, value: string) => {
+      rows.set(key(draft, file), value);
+      return Promise.resolve();
+    },
+    get: (draft: string, file: string) =>
+      Promise.resolve(rows.get(key(draft, file))),
+    remove: (draft: string, file: string) => {
+      rows.delete(key(draft, file));
+      return Promise.resolve();
+    },
+    sweep: (keep: ReadonlySet<string>) => {
+      for (const key of rows.keys()) if (!keep.has(key)) rows.delete(key);
+      return Promise.resolve();
+    },
+  };
+}
+
 Deno.test("Reload checkpoints before probing and stays put when unreachable", async () => {
   const steps: string[] = [];
   let saved: string | null = null;
@@ -167,6 +189,134 @@ Deno.test("Reload retains pending-send payload and its original custody identity
   next.stop();
 });
 
+Deno.test("Reload hands off a large pending upload by reference, without repeating Send", async () => {
+  let saved: string | null = null;
+  const storage = {
+    getItem: () => saved,
+    setItem(key: string, value: string) {
+      if (2 * (key.length + value.length) > 5 * 1024 * 1024) {
+        throw new DOMException("Tab storage is full", "QuotaExceededError");
+      }
+      saved = value;
+    },
+  };
+  const sessionID = "opcv2-session";
+  const key = `local/${sessionID}`;
+  const messageID = "msg-upload";
+  const bytes = "AAAA".repeat(349_525) + "AA=="; // One MiB raw.
+  const parts: import("@otk/protocol").PromptPart[] = [{
+    kind: "file",
+    source: "upload",
+    name: "pending.bin",
+    mime: "application/octet-stream",
+    dataBase64: bytes,
+  }];
+  const db = attachmentDB();
+  const newDrafts = () =>
+    createDrafts(undefined, {
+      scope: db,
+      unavailable: () => {
+        throw new Error("Expected retained attachment");
+      },
+    });
+  const drafts = newDrafts();
+  const write = drafts.writer(key);
+  const draft = write({
+    input: "Original draft",
+    mode: "normal",
+    chips: [{ id: "upload", label: "pending.bin", part: parts[0] }],
+  });
+  const sent: { t: string }[] = [];
+  const requests = new RequestTracker({
+    clientID: "tab",
+    send: (frame) => sent.push(frame),
+  });
+  requests.connect(fixtureRequests().window, 10);
+  const operation = requests.start("session.prompt", {
+    mode: "normal",
+    sessionID,
+    parts,
+  });
+  const intent = { clientID: "tab", key: operation.state.ref.key };
+  drafts.captureSend(key, draft).take(messageID, () => {}, intent);
+  write({ input: "Newer edit", mode: "normal", chips: [] });
+  const projection = createTranscriptProjection();
+  projection.send({
+    intent,
+    message: pendingMessage(messageID, sessionID, parts),
+    phase: "pending",
+  });
+  let navigations = 0;
+  const reload = createReload({
+    storage,
+    files: drafts.reloadFiles,
+    navigate: () => navigations++,
+    owners: {
+      drafts,
+      requests,
+      sends: { snapshot: () => projection.pendingSends(), restore() {} },
+    },
+  });
+  try {
+    assertEquals(sent.map(({ t }) => t), ["request"]);
+    await reload.run();
+    assertEquals(navigations, 1);
+    const checkpoint = storage.getItem();
+    assertEquals(checkpoint?.includes(bytes.slice(0, 64)), false);
+    requests.disconnect();
+
+    const restoredDrafts = newDrafts();
+    const resumed: { t: string }[] = [];
+    const restoredRequests = new RequestTracker({
+      send: (frame) => resumed.push(frame),
+    });
+    const restoredProjection = createTranscriptProjection();
+    try {
+      const restored = createReload({
+        storage,
+        files: restoredDrafts.reloadFiles,
+        navigate() {},
+        owners: {
+          drafts: restoredDrafts,
+          requests: restoredRequests,
+          sends: {
+            snapshot() {},
+            restore(value) {
+              for (
+                const send of value as ReturnType<
+                  typeof projection.pendingSends
+                >
+              ) restoredProjection.send(send);
+            },
+          },
+        },
+      });
+      await restored.ready;
+      assertEquals(restoredDrafts.current(key).input, "Newer edit");
+      assertEquals(restoredDrafts.pendingSends(), [{ key, messageID, intent }]);
+      assertEquals(restoredRequests.snapshot(), requests.snapshot());
+      assertEquals(
+        restoredProjection.pendingSends(),
+        projection.pendingSends(),
+      );
+      restoredRequests.connect(fixtureRequests().window, 10);
+      assertEquals(resumed.map(({ t }) => t), ["request.resume"]);
+      const settle = restoredDrafts.resumeSend(key, messageID, () => {});
+      settle?.({
+        kind: "failed",
+        certainty: "definite",
+        reason: "Fixture refusal",
+      });
+      assertEquals(restoredDrafts.current(key).input, "Newer edit");
+      assertEquals(restoredDrafts.recoveries(key)[0]?.draft, draft);
+    } finally {
+      restoredRequests.stop();
+    }
+  } finally {
+    requests.stop();
+  }
+});
+
 Deno.test("Reload checkpoints all drafts, editor bytes and explicit Default before navigation", async () => {
   const data = new Map<string, string>();
   const storage = {
@@ -203,6 +353,113 @@ Deno.test("Reload checkpoints all drafts, editor bytes and explicit Default befo
     Object.hasOwn(restored.current("local/session"), "variant"),
     true,
   );
+});
+
+Deno.test("Draft attachment cleanup follows receipt, discard, removal and startup reachability", async () => {
+  const db = attachmentDB();
+  const key = "local/cleanup";
+  const drafts = createDrafts(undefined, { scope: db, unavailable() {} });
+  const write = drafts.writer(key);
+  const put = (id: string) =>
+    write({
+      input: id,
+      mode: "normal",
+      chips: [{
+        id,
+        label: `${id}.bin`,
+        part: {
+          kind: "file",
+          source: "upload",
+          name: `${id}.bin`,
+          mime: "application/octet-stream",
+          dataBase64: "AQID",
+        },
+      }],
+    });
+  const keys = () => [...db.rows.keys()].map((key) => JSON.parse(key)[1]);
+  const first = put("sent");
+  const sent = drafts.captureSend(key, first).take("msg-sent", () => {});
+  await drafts.reloadFiles!.flush();
+  assertEquals(keys(), ["sent"]);
+  sent?.({ kind: "started", messageID: "msg-sent" });
+  await drafts.reloadFiles!.flush();
+  assertEquals(keys(), []);
+  const second = put("discarded");
+  const failed = drafts.captureSend(key, second).take("msg-failed", () => {});
+  write({ input: "new draft", mode: "normal", chips: [] });
+  failed?.({ kind: "failed", certainty: "definite", reason: "refused" });
+  assertEquals(keys(), ["discarded"]);
+  drafts.recoveries(key)[0].discard();
+  await drafts.reloadFiles!.flush();
+  assertEquals(keys(), []);
+  put("removed");
+  drafts.drop(key);
+  await drafts.reloadFiles!.flush();
+  assertEquals(keys(), []);
+  await db.put(key, "orph", "AQID");
+  const reopened = createDrafts(undefined, { scope: db, unavailable() {} });
+  const reload = createReload({
+    files: reopened.reloadFiles,
+    storage: null,
+    navigate() {},
+  });
+  await reload.ready;
+  assertEquals(keys(), []);
+});
+
+Deno.test("Attachment quota refusal preserves the exact live draft and checkpoints its text", async () => {
+  const db = attachmentDB();
+  const unavailable: string[] = [];
+  const drafts = createDrafts(undefined, {
+    scope: {
+      ...db,
+      put: () => Promise.reject(new DOMException("full", "QuotaExceededError")),
+    },
+    unavailable: (file) => unavailable.push(file.name),
+  });
+  let saved: string | null = null;
+  const storage = {
+    getItem: () => saved,
+    setItem: (_: string, value: string) => saved = value,
+  };
+  const reload = createReload({
+    storage,
+    files: drafts.reloadFiles,
+    owners: { drafts },
+    navigate: () => {
+      throw new Error("Must not navigate past unretained data");
+    },
+  });
+  await reload.ready;
+  const key = "local/kept";
+  const part = {
+    kind: "file",
+    source: "upload",
+    mime: "image/png",
+    name: "keep.png",
+    dataBase64: "AQID",
+  } as const;
+  const draft = drafts.writer(key)({
+    input: "Keep exact text",
+    mode: "normal",
+    chips: [{ id: "png", label: part.name, part }],
+  });
+  await assertRejects(() => reload.run(), ReloadRefused);
+  assertEquals(unavailable, [part.name]);
+  assertEquals(drafts.captureSend(key, draft).draft.chips[0].part, part);
+  const fresh = createDrafts(undefined, {
+    scope: db,
+    unavailable: (file) => unavailable.push(file.name),
+  });
+  await createReload({
+    storage,
+    navigate() {},
+    owners: { drafts: fresh },
+    files: fresh.reloadFiles,
+  }).ready;
+  assertEquals(fresh.current(key).input, draft.input);
+  assertEquals(!!fresh.current(key).chips[0].error, true);
+  assertEquals(unavailable, [part.name, part.name]);
 });
 
 Deno.test("storage refusal prevents Reload and retains input", async () => {

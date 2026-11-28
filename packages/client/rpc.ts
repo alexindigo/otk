@@ -163,8 +163,8 @@ export class Rpc {
     const clearFailure = () => {
       if (owner && this.metadata.get(method)?.kind === "mutation") {
         this.requests.forgetFailures(owner, method);
-        // Secondary bookkeeping cannot spend the originating Send's outcome.
-        if (this.metadata.get(method)?.presentation !== "bookkeeping") {
+        // Secondary work cannot spend the originating action's outcome.
+        if (this.metadata.get(method)?.presentation === undefined) {
           this.#feedback.get(owner)?.clear();
         }
       }
