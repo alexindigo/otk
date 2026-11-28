@@ -42,7 +42,7 @@ Deno.test("@load @sessions digest-only and unrelated-project patches do zero tab
     },
   });
   const tabs = f.resources.tabs(project);
-  tabs.preview("a");
+  tabs.observeSelection("a");
   const initial = {
     tabs: tabs.tabs(),
     crumbs: tabs.crumbs(),

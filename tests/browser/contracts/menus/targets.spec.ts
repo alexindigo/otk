@@ -108,7 +108,6 @@ test("menus.captured-session-task-and-project-effects", {
   expect(await menuLabels(page)).toEqual([
     "Open",
     "Open as task",
-    "Add to task: Review",
     "Copy session title",
     "Close session",
     ...panelActions,
@@ -167,10 +166,10 @@ test("menus.captured-session-task-and-project-effects", {
   await pick(page, "Close task");
   await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveCount(0);
   expect(
-    (await state.product("tasks.list", { directory: state.directory })).some(
+    (await state.product("tasks.list", { directory: state.directory })).find(
       (t) => t.id === task.id,
-    ),
-  ).toBe(false);
+    )?.closed,
+  ).toBe(true);
   await expect(page).toHaveURL(/\/tstv1-second$/);
   const project = '[data-project$="/projects/otk"] .otk-project-open';
   await rightClick(page, project);
@@ -269,12 +268,8 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
   const task = await state.product("tasks.create", {
     directory: state.directory,
     name: "Compact menus",
+    sessions: ["tstv1-r2-session-1"],
   });
-  const ids = [
-    "tstv1-otk",
-    ...Array.from({ length: 9 }, (_, n) => `tstv1-r2-session-${n + 1}`),
-  ];
-  await state.product("tasks.sessions", { id: task.id, sessions: ids });
   await page.locator(`[data-tab="${task.id}"]`).click();
   await expect(page.locator(".otk-subagents > button")).toBeVisible();
   await page.locator('[data-crumb="tstv1-otk"]').click();

@@ -24,14 +24,22 @@ export function createTaskActions(
       rpc.intents
         ? rpc.intents.run(
           JSON.stringify(["create-task", directory, name]),
-          (group) =>
-            rpc.call(
+          async (group) => {
+            const first = await rpc.call(
+              "session.create",
+              { directory },
+              group.options("session", directory),
+            );
+            return await rpc.call(
               "tasks.create",
-              { directory, name },
+              { directory, name, sessions: [first.id] },
               group.options("create", directory),
-            ),
+            );
+          },
         )
-        : rpc.call("tasks.create", { directory, name }),
+        : rpc.call("session.create", { directory }).then((first) =>
+          rpc.call("tasks.create", { directory, name, sessions: [first.id] })
+        ),
     async rename(id, name) {
       await rpc.call("tasks.rename", { id, name }, { owner: id });
     },

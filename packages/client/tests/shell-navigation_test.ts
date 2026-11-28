@@ -6,7 +6,11 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import * as client from "@otk/client";
-import { DEFAULT_PREFS } from "@otk/protocol";
+import {
+  DEFAULT_PREFS,
+  projectSessionHierarchy,
+  type TaskDestination,
+} from "@otk/protocol";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import {
@@ -64,6 +68,7 @@ for (
           sessionID: "tstv1-helper",
         });
         if (path === "sticky restore") {
+          await settled(); // Accept the destination before leaving it.
           f.navigation.projectHome();
           f.navigation.openProject(project);
         }
@@ -77,7 +82,7 @@ for (
       const tabs = f.resources.tabs(project);
       assertEquals(f.session.state.selection?.sessionID, "tstv1-helper");
       assertEquals(tabs.state.selected, {
-        kind: "session",
+        kind: "legacy",
         id: "tstv1-selected",
       });
       assertEquals(tabs.tabs().map((tab) => tab.id), ["tstv1-selected"]);
@@ -136,6 +141,7 @@ for (
     try {
       f.entries("local", [selected, shellEntry("tstv1-selected")]);
       f.navigation.navigate({ sidecarId: "local", sessionID: selected.id });
+      await settled();
       // No observeView: acceptance must persist before transcript hydration.
       assert(f.calls.some((c) =>
         c[1] === "layout.location" &&
@@ -234,6 +240,7 @@ Deno.test("missing remembered sessions use a visible default and persist the acc
       'The remembered session is no longer available. Selected "tstv1-selected".',
     );
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
+    await settled();
     assertEquals(f.navigation.state.selectionNotice, undefined);
     f.navigation.observeView({
       selected: { sidecarId: "local", sessionID: "tstv1-selected" },
@@ -282,6 +289,7 @@ Deno.test("explicit session navigation reads the target task without changing me
         ]]
       ) {
         assert(f.navigation.navigate({ sidecarId: "local", sessionID }));
+        await settled();
         // The same reconciliation used by the Shell is the sole tab selection owner.
         f.resources.syncTabs(
           project,
@@ -302,12 +310,11 @@ Deno.test("explicit session navigation reads the target task without changing me
       }
     }
     await settled();
-    assertEquals(
-      f.calls.filter((call) =>
-        String(call[1]).startsWith("tasks.") && call[1] !== "tasks.list"
-      ),
-      [],
+    const taskCalls = f.calls.filter((call) =>
+      String(call[1]).startsWith("tasks.") && call[1] !== "tasks.list"
     );
+    assert(taskCalls.some((call) => call[1] === "tasks.destination"));
+    assert(taskCalls.every((call) => call[1] === "tasks.destination"));
   } finally {
     f.stop();
   }
@@ -614,12 +621,16 @@ Deno.test("project defaults replace the pending entry even on traversal, preserv
   }
 });
 
-Deno.test("explicit Home remains a project page on traversal without resolving a default", () => {
+Deno.test("explicit Home remains a project page on traversal without resolving a default", async () => {
   const f = fixture();
   try {
+    await settled();
     const before = f.calls.filter((c) => c[1] === "navigation.default").length;
     assert(f.navigation.projectHome());
-    f.navigation.preview({ sidecarId: "local", sessionID: "tstv1-other" });
+    f.navigation.openSessionInTask({
+      sidecarId: "local",
+      sessionID: "tstv1-other",
+    });
     assert(f.navigation.back());
     assertEquals(f.session.state.selection, undefined);
     assertEquals(f.location.hash, "#project/local/%2Fp");
@@ -981,11 +992,22 @@ Deno.test("nested routes and immediate remembered leaf navigation keep exact per
   }
 });
 
-Deno.test("a late catalog establishes the selected project while its transcript is still loading", () => {
-  const f = fixture("#/remote/tstv1-loading");
+Deno.test("a late catalog establishes the selected project while its transcript is still loading", async () => {
+  const f = fixture("");
+  const target = { sidecarId: "remote", sessionID: "tstv1-loading" };
+  const row = shellEntry(target.sessionID, "/late");
+  const destination = Promise.withResolvers<TaskDestination>();
+  const rpc = f.resources.sidecars.connection(target.sidecarId).rpc;
+  const call = rpc.call.bind(rpc);
+  rpc.call = (method, params, options) => {
+    if (method !== "tasks.destination") return call(method, params, options);
+    f.calls.push([target.sidecarId, method, params]);
+    return destination.promise as never;
+  };
   try {
+    f.external("#/remote/tstv1-loading");
     const view = {
-      selected: { sidecarId: "remote", sessionID: "tstv1-loading" },
+      selected: target,
       directory: undefined,
       loading: true,
       settings: false,
@@ -995,8 +1017,17 @@ Deno.test("a late catalog establishes the selected project while its transcript 
     f.session.state.info = undefined;
     f.navigation.observeView(view);
     assertEquals(f.navigation.state.project, undefined);
-    f.entries("remote", [shellEntry("tstv1-loading", "/late")]);
-    f.navigation.observeView(view);
+    assertEquals(f.navigation.state.pendingSelection, target);
+    f.entries("remote", [row]);
+    assertEquals(f.navigation.state.project, undefined);
+    destination.resolve({
+      directory: row.directory,
+      hierarchy: projectSessionHierarchy([row], []).get(row.id)!,
+    });
+    await settled();
+    assertEquals(f.session.state.selection, target);
+    assertEquals(f.navigation.state.pendingSelection, undefined);
+    f.navigation.observeView({ ...view, selected: f.session.state.selection });
     assertEquals(f.navigation.state.project, {
       sidecarId: "remote",
       directory: "/late",
@@ -1007,14 +1038,124 @@ Deno.test("a late catalog establishes the selected project while its transcript 
     );
     assertEquals(
       f.calls,
-      [["local", "layout.location", {
-        sidecarId: "remote",
-        directory: "/late",
-        sessionID: "tstv1-loading",
-      }]],
+      [
+        ["remote", "tasks.destination", { sessionID: target.sessionID }],
+        ["open", target],
+        ["local", "layout.location", { ...target, directory: "/late" }],
+      ],
       "Metadata readiness persists the accepted destination, never marks content seen or requests bodies",
     );
     assertEquals(f.location.hash, "#/remote/tstv1-loading");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("task selection with no owner destination lands on task home, not a cached member", async () => {
+  const f = fixture();
+  const project = { sidecarId: "local", directory: "/p" };
+  const task = shellTask("saved", ["tstv1-selected"]);
+  try {
+    await settled();
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "task-home",
+      revision: 0,
+      summaryRevision: 0,
+      inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+    });
+    const tabs = f.resources.tabs(project);
+    tabs.observeSelection("tstv1-selected");
+    assertEquals(tabs.rememberedFor(task.id), "tstv1-selected");
+    f.reply((_server, method) =>
+      Promise.resolve(method === "tasks.select" ? { task } : null)
+    );
+    f.calls.length = 0;
+    await f.navigation.selectTask(project, task.id);
+    assertEquals(f.calls.filter((call) => call[1] === "tasks.select"), [[
+      "local",
+      "tasks.select",
+      { id: task.id, preferred: "tstv1-selected" },
+    ]]);
+    assertEquals(f.location.hash, "#project/local/%2Fp");
+    assertEquals(f.session.state.selection, undefined);
+    assertEquals(tabs.state.selected, { kind: "task", id: task.id });
+    assertEquals(tabs.state.sessionID, undefined);
+    assertEquals(tabs.crumbs(), []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("an accepted helper route selects the owning task without changing its native checkout", async () => {
+  const f = fixture("");
+  const root = shellEntry("tstv1-root", "/foreign");
+  const helper = shellEntry("tstv1-helper", "/p", root.id);
+  const task = shellTask("foreign", [root.id], root.directory);
+  try {
+    f.entries("local", [root, helper]);
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "foreign-task",
+      revision: 0,
+      summaryRevision: 0,
+      inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+    });
+    const target = { sidecarId: "local", sessionID: helper.id };
+    assert(await f.navigation.openSessionInTask(target));
+    await settled();
+    const project = { sidecarId: "local", directory: root.directory };
+    const selection = f.session.state.selection;
+    assertEquals(f.navigation.state.project, project);
+    assertEquals(selection?.sessionID, target.sessionID);
+    assertEquals(selection?.taskMember, true);
+    assertEquals(f.location.hash, "#/local/tstv1-root/tstv1-helper");
+    assertEquals(await f.actions.directory(target), helper.directory);
+    f.resources.syncTabs(project, f.resources.tabSnapshot(project), selection);
+    const tabs = f.resources.tabs(project);
+    assertEquals(tabs.state.selected, { kind: "task", id: task.id });
+    assertEquals(tabs.rememberedFor(task.id), helper.id);
+    assertEquals(tabs.crumbs().map(({ id, external }) => [id, !!external]), [
+      [root.id, true],
+      [helper.id, false],
+    ]);
+    assertEquals(f.resources.tabs({ ...project, directory: "/p" }).tabs(), []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("open commands settle on the accepted view or on supersession, never on the URL alone", async () => {
+  const f = fixture("");
+  const row = shellEntry("tstv1-other");
+  const target = { sidecarId: "local", sessionID: row.id };
+  const held = Promise.withResolvers<TaskDestination>();
+  const rpc = f.resources.sidecars.connection(target.sidecarId).rpc;
+  const call = rpc.call.bind(rpc);
+  rpc.call = (method, params, options) =>
+    method === "tasks.destination"
+      ? held.promise as never
+      : call(method, params, options);
+  let observed: boolean | undefined;
+  try {
+    f.entries("local", [row]);
+    const opening = f.navigation.openSessionInTask(target).then((value) => {
+      observed = value;
+      return value;
+    });
+    await settled();
+    assertEquals(f.location.hash, "#/local/tstv1-other");
+    assertEquals(observed, undefined);
+    assertEquals(f.session.state.selection, undefined);
+    f.navigation.showSettings();
+    assertEquals(await opening, false);
+    held.resolve({
+      directory: row.directory,
+      hierarchy: projectSessionHierarchy([row], []).get(row.id)!,
+    });
+    await settled();
+    assertEquals(f.session.state.selection, undefined);
+    assertEquals(f.navigation.state.pendingSelection, undefined);
   } finally {
     f.stop();
   }
@@ -1166,7 +1307,7 @@ Deno.test("shell navigation clears transient view marks, not draft custody, on s
   assertEquals(f.messages, []);
   f.stop();
 });
-Deno.test("child navigation accepts the route without prompting for kept input", () => {
+Deno.test("child navigation accepts the route without prompting for kept input", async () => {
   const f = fixture();
   f.entries("local", [shellEntry("tstv1-selected"), shellEntry("tstv1-other")]);
   assert(
@@ -1174,7 +1315,7 @@ Deno.test("child navigation accepts the route without prompting for kept input",
   );
   f.guard.mark("permissions", true);
   f.consent(false);
-  assertEquals(f.navigation.openChild("tstv1-other"), true);
+  assertEquals(await f.navigation.openChild("tstv1-other"), true);
   assertEquals(f.location.hash, "#/local/tstv1-other");
   assertEquals(f.messages, []);
   f.stop();
@@ -1194,6 +1335,7 @@ Deno.test("shell navigation normalizes roots and same-session reselection visits
     }),
   );
   assertEquals(f.location.hash, "#/local/tstv1-root/tstv1-leaf");
+  await settled();
   const count = f.pushes.length;
   assert(
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-leaf" }),
@@ -1285,6 +1427,7 @@ Deno.test("pending location writes bridge fast switches without accepting older 
       method === "layout.location" ? held.promise : Promise.resolve(null)
     );
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
+    await settled();
     f.navigation.observeView({
       selected: f.session.state.selection,
       directory: "/p",
@@ -1306,6 +1449,7 @@ Deno.test("pending location writes bridge fast switches without accepting older 
 });
 Deno.test("creating preserves the previous draft; removing its server asks first", async () => {
   const f = fixture();
+  await settled();
   f.drafts.writer(f.actions.key())({
     ...client.emptyDraft(),
     editor: { text: "keep" },
@@ -1322,6 +1466,7 @@ Deno.test("creating preserves the previous draft; removing its server asks first
   assertEquals(f.drafts.current(key).editor, { text: "keep" });
   assertEquals(f.messages, []);
   f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-selected" });
+  await settled();
   assertEquals(await f.navigation.removeServer("local"), false);
   assertEquals(f.drafts.current(key).editor, { text: "keep" });
   f.consent(true);
@@ -1401,6 +1546,13 @@ Deno.test("shell navigation create resolves current directory but drops on setti
 Deno.test("shell navigation first-view and finish seen rules observe readiness, presence and deselection", async () => {
   const f = fixture(),
     selected = { sidecarId: "local", sessionID: "tstv1-selected" };
+  await settled();
+  assertEquals(f.calls.filter((c) => c[1] === "layout.location"), [[
+    "local",
+    "layout.location",
+    { ...selected, directory: "/p" },
+  ]]);
+  f.calls.length = 0;
   const view = {
     selected,
     directory: "/p",
@@ -1498,7 +1650,10 @@ Deno.test("shell navigation preview and pin share guarded target transitions and
     shellTask("existing", ["tstv1-selected"]),
   ];
   assertEquals(
-    f.navigation.preview({ sidecarId: "local", sessionID: "tstv1-helper" }),
+    await f.navigation.openSessionInTask({
+      sidecarId: "local",
+      sessionID: "tstv1-helper",
+    }),
     true,
   );
   assertEquals(
@@ -1514,23 +1669,51 @@ Deno.test("shell navigation preview and pin share guarded target transitions and
   f.stop();
 });
 
-Deno.test("close session removes only captured membership, clears its view and retains backend metadata", async () => {
+Deno.test("close session clears only its view and retains its task membership and backend metadata", async () => {
   const f = fixture();
   try {
-    const inbox = f.resources.inbox("local").state.inbox;
-    inbox.tasks = [shellTask("task", ["tstv1-selected", "tstv1-other"])];
+    const inbox = f.resources.inbox("local");
+    const task = shellTask("task", [
+      "tstv1-selected",
+      "tstv1-unpublished",
+      "tstv1-other",
+    ]);
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "close-member",
+      revision: 0,
+      summaryRevision: 0,
+      inbox: { ...inbox.state.inbox, tasks: [task] },
+    });
+    await settled();
     const tabs = f.resources.tabs({ sidecarId: "local", directory: "/p" });
-    tabs.preview("tstv1-selected");
+    tabs.observeSelection("tstv1-selected");
+    f.calls.length = 0;
     await f.navigation.close({
       sidecarId: "local",
       sessionID: "tstv1-selected",
     });
-    assertEquals(f.calls.filter((c) => String(c[1]).startsWith("tasks.")), [[
-      "local",
-      "tasks.removeSession",
-      { id: "task", sessionID: "tstv1-selected" },
-    ]]);
+    assertEquals(
+      f.calls.filter((c) =>
+        c[1] === "sessions.opened" &&
+        !(c[2] as { opened: boolean }).opened
+      ),
+      [[
+        "local",
+        "sessions.opened",
+        { opened: false, sessionID: "tstv1-selected" },
+      ]],
+    );
+    assertEquals(f.calls.some((c) => c[1] === "tasks.removeSession"), false);
+    assertEquals(inbox.state.inbox.tasks, [task]);
     assertEquals(f.location.hash, "#/local/tstv1-other");
+    assertEquals(
+      f.calls.some((c) =>
+        c[1] === "tasks.destination" &&
+        (c[2] as { sessionID: string }).sessionID === "tstv1-unpublished"
+      ),
+      false,
+    );
     assertEquals(tabs.state.sessionID, undefined);
     assertEquals(
       f.navigation.state.history.at,
@@ -1565,13 +1748,15 @@ Deno.test("deleting the visible last session replaces it with a deliberate proje
   }
 });
 
-Deno.test("deleted Close parks input only after successful membership and while still selected", async () => {
+Deno.test("deleted Close parks input only on the accepted current view release", async () => {
   const f = fixture();
   const id = "tstv1-selected", key = `local/${id}`;
   const requests = f.resources.sidecars.connection("local").attention;
   const entry = shellEntry(id);
+  const target = { sidecarId: "local", sessionID: id };
   const text = "Retain exactly\n  the request input";
   try {
+    await settled();
     requests.receive({
       op: "permission.upsert",
       request: {
@@ -1586,37 +1771,59 @@ Deno.test("deleted Close parks input only after successful membership and while 
       },
     });
     requests.draft("permission", "p", text);
-    f.entries("local", [
-      { ...entry, deleted: { at: 3, how: "provider" } },
-      shellEntry("tstv1-other"),
-    ]);
-    f.resources.inbox("local").state.inbox.tasks = [shellTask("task", [id])];
+    const task = shellTask("task", [id]);
+    const inbox = f.resources.inbox("local");
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "close-tombstone",
+      revision: 0,
+      summaryRevision: 0,
+      inbox: { ...inbox.state.inbox, tasks: [task] },
+    });
     f.guard.mark("permissions", true, text);
     f.consent(false);
-    f.reply((_sidecar, method) =>
-      method === "tasks.removeSession"
-        ? Promise.reject(new Error("membership failed"))
+    f.reply((_sidecar, method, params) =>
+      method === "sessions.opened" && !(params as { opened: boolean }).opened
+        ? Promise.reject(new Error("view release failed"))
         : Promise.resolve(null)
     );
-    await assertRejects(() => f.navigation.close(), Error, "membership failed");
+    await assertRejects(
+      () => f.navigation.close(),
+      Error,
+      "view release failed",
+    );
     assertEquals(f.location.hash, `#/local/${id}`);
     assertEquals(requests.draft("permission", "p"), text);
     assertEquals(f.drafts.recoveries(key), []);
 
-    const held = Promise.withResolvers<null>();
-    f.reply((_sidecar, method) =>
-      method === "tasks.removeSession" ? held.promise : Promise.resolve(null)
-    );
+    f.entries("local", [
+      { ...entry, deleted: { at: 3, how: "provider" } },
+      shellEntry("tstv1-other"),
+    ]);
+    f.reply(() => Promise.resolve(null));
+    const directory = f.actions.directory;
+    const held = Promise.withResolvers<string>();
+    f.actions.directory = (selection) =>
+      selection.sessionID === id ? held.promise : directory(selection);
     const superseded = f.navigation.close();
-    await settled();
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
-    held.resolve(null);
-    assertEquals(await superseded, true);
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, "tstv1-other");
+    held.resolve("/p");
+    assertEquals(await superseded, false);
+    f.actions.directory = directory;
+    assertEquals(await f.navigation.close(target), true);
     assertEquals(requests.draft("permission", "p"), text);
     assertEquals(f.drafts.recoveries(key), []);
     assertEquals(f.location.hash, "#/local/tstv1-other");
 
-    f.navigation.navigate({ sidecarId: "local", sessionID: id });
+    f.navigation.navigate(target);
+    await settled();
+    assertEquals(f.session.state.selection, {
+      ...target,
+      metadataOnly: true,
+      taskMember: true,
+    });
     assertEquals(await f.navigation.close(), true);
     assertEquals(f.location.hash, "#project/local/%2Fp");
     assertEquals(requests.draft("permission", "p"), undefined);
@@ -1624,7 +1831,14 @@ Deno.test("deleted Close parks input only after successful membership and while 
       text,
     ]);
     assertEquals(f.messages, []);
-    assertEquals(f.calls.some((call) => call[1] === "session.delete"), false);
+    assertEquals(inbox.state.inbox.tasks, [task]);
+    assertEquals(
+      f.calls.some((call) =>
+        call[1] === "session.delete" ||
+        call[1] === "tasks.removeSession"
+      ),
+      false,
+    );
   } finally {
     f.stop();
   }
@@ -1633,12 +1847,14 @@ Deno.test("deleted Close parks input only after successful membership and while 
 Deno.test("close keeps an unsent draft without asking, while delete cancel preserves session and draft", async () => {
   const f = fixture();
   try {
+    await settled();
     const draft = { ...client.emptyDraft(), input: "Keep this draft" };
     f.drafts.writer("local/tstv1-selected")(draft);
     assertEquals(await f.navigation.close(), true);
     assertEquals(f.messages, []);
     assertEquals(f.drafts.get("local/tstv1-selected"), draft);
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-selected" });
+    await settled();
     f.calls.length = 0;
     f.consent(false);
     assertEquals(
@@ -1746,11 +1962,19 @@ Deno.test("close helper returns to its immediate parent without removing inherit
       shellEntry("tstv1-selected"),
       shellEntry("tstv1-helper", "/p", "tstv1-selected"),
     ]);
-    f.resources.inbox("local").state.inbox.tasks = [
-      shellTask("task", ["tstv1-selected"]),
-    ];
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "close-helper",
+      revision: 0,
+      summaryRevision: 0,
+      inbox: {
+        ...f.resources.inbox("local").state.inbox,
+        tasks: [shellTask("task", ["tstv1-selected"])],
+      },
+    });
+    await settled();
     const tabs = f.resources.tabs({ sidecarId: "local", directory: "/p" });
-    tabs.preview("tstv1-helper");
+    tabs.observeSelection("tstv1-helper");
     await f.navigation.close({ sidecarId: "local", sessionID: "tstv1-helper" });
     assertEquals(f.location.hash, "#/local/tstv1-selected");
     assertEquals(f.calls.some((c) => c[1] === "tasks.removeSession"), false);
@@ -1764,8 +1988,8 @@ Deno.test("close helper returns to its immediate parent without removing inherit
       ).map((c) => c.id),
       ["tstv1-selected"],
     );
-    tabs.preview("tstv1-helper");
-    assertEquals(tabs.state.closed, []);
+    tabs.observeSelection("tstv1-helper");
+    assertEquals(tabs.state.sessionID, "tstv1-helper");
   } finally {
     f.stop();
   }
@@ -1798,7 +2022,7 @@ for (const status of ["working", "blocked", "finished"] as const) {
         inbox,
       });
       const tabs = f.resources.tabs({ sidecarId: "local", directory: "/p" });
-      tabs.preview("tstv1-selected");
+      tabs.observeSelection("tstv1-selected");
       f.consent(false);
       assertEquals(await f.navigation.close(), false);
       assertEquals(f.location.hash, "#/local/tstv1-selected");

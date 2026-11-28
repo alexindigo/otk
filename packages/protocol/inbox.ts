@@ -27,7 +27,19 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "projects.scan": { kind: "read", pending: "Finding projects" },
   "projects.templates": { kind: "mutation", pending: "Saving paths" },
   "tasks.list": { kind: "read", pending: "Loading tasks" },
+  "tasks.destination": { kind: "read", pending: "Finding session task" },
+  "tasks.select": { kind: "read", pending: "Selecting task" },
+  "tasks.open": {
+    kind: "mutation",
+    pending: "Opening task",
+    presentation: "bookkeeping",
+  },
   "tasks.create": { kind: "mutation", pending: "Creating task" },
+  "tasks.promote": {
+    kind: "mutation",
+    pending: "Saving session as a task",
+    presentation: "bookkeeping",
+  },
   "tasks.rename": { kind: "mutation", pending: "Renaming task" },
   "tasks.reorder": { kind: "mutation", pending: "Saving task order" },
   "tasks.close": { kind: "mutation", pending: "Closing task" },
@@ -69,6 +81,15 @@ export interface TaskRecord {
   name: string;
   order: number;
   sessions: string[];
+  closeRevision?: number;
+  closed?: true;
+  reopenSession?: string;
+}
+export interface TaskDestination {
+  directory: string;
+  hierarchy: import("./session-hierarchy.ts").SessionHierarchyNode;
+  task?: TaskRecord;
+  deleted?: boolean;
 }
 /** D78: one order for aggregate lamps. D7 navigation uses the same ranks. */
 export const ROLLUP_PRIORITY = [
@@ -291,8 +312,33 @@ export interface InboxRpcMethods {
   "projects.scan": { params: Record<string, never>; result: string[] };
   "projects.templates": { params: { templates: string[] }; result: string[] };
   "tasks.list": { params: { directory?: string }; result: TaskRecord[] };
+  "tasks.destination": {
+    params: { sessionID: string };
+    result: TaskDestination | null;
+  };
+  "tasks.select": {
+    params: { id: string; preferred?: string };
+    result: {
+      task: TaskRecord;
+      sessionID?: string;
+      destination?: TaskDestination;
+    } | null;
+  };
+  "tasks.open": {
+    params: {
+      id: string;
+      sessionID: string;
+      closeRevision: number;
+      explicit?: boolean;
+    };
+    result: TaskRecord;
+  };
   "tasks.create": {
     params: { directory: string; name: string; sessions?: string[] };
+    result: TaskRecord;
+  };
+  "tasks.promote": {
+    params: { sessionID: string; name?: string };
     result: TaskRecord;
   };
   "tasks.rename": { params: { id: string; name: string }; result: TaskRecord };

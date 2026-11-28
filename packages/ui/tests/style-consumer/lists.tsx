@@ -71,7 +71,7 @@ export default function Scene() {
       entries: rows,
       inbox: snapshot,
     });
-    tabs.select({ kind: "task", id: task.id }, selected);
+    tabs.observeSelection(selected);
     setSession(
       selected
         ? {
@@ -143,6 +143,8 @@ export default function Scene() {
         rename={rename}
         onOpen={() => true}
         onEmpty={() => true}
+        onSelectTask={(id) =>
+          Promise.resolve(tabs.select({ kind: "task", id }))}
         onCreateSession={() => {
           createdSessions++;
           return Promise.resolve();

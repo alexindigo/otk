@@ -647,6 +647,7 @@ export function createShellState(
   createEffect(() => ({
     project: navigation.state.project,
     selected: session.state.selection,
+    pendingSelection: navigation.state.pendingSelection,
     screen: visible() && !navigation.state.settings,
   }), (value) => transcriptScopes.update(value));
   createEffect(() => {

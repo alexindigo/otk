@@ -11,6 +11,7 @@ import {
   entityKey,
   type InboxSnapshot,
   type IndexEntry,
+  projectSessionHierarchy,
   taskEntityID,
 } from "@otk/protocol";
 
@@ -37,7 +38,12 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
     },
     digest: { state: "digesting", revision: 0, turns: {} },
   };
-  index.receive("local", { t: "index.snapshot", rev: 0, entries: [entry] });
+  const hierarchy = projectSessionHierarchy([entry], []).get(entry.id)!;
+  index.receive("local", {
+    t: "index.snapshot",
+    rev: 0,
+    entries: [{ ...entry, hierarchy }],
+  });
   const state = createState<{ list: SidecarState[] }>({
     list: [{
       id: "local",

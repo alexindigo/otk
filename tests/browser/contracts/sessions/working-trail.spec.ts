@@ -100,6 +100,9 @@ test("sessions.working-inventory-ends-but-undelivered-trail-retains-helpers", {
   }
   await agent(nested).locator(".otk-subagent-name").click();
   await expect(page).toHaveURL(new RegExp(`${nested}$`));
+  await expect(crumb(nested)).toHaveAttribute("aria-current", "page");
+  await expect(page.getByText("Open session failed", { exact: true }))
+    .toHaveCount(0);
   await activity(state, helper, "release");
   await activity(state, nested, "release");
   // D76: the explicitly opened nested finish stays without an unseen lamp.
@@ -114,6 +117,8 @@ test("sessions.working-inventory-ends-but-undelivered-trail-retains-helpers", {
   await expect(inventory).toHaveAccessibleName(
     "Subagents: 1 finished, 1 opened",
   );
+  await expect(page.getByText("Open session failed", { exact: true }))
+    .toHaveCount(0);
   await inventory.click();
   await visibleOnScreen(agent(helper));
   const opened = page.getByRole("group", { name: "Opened 1" });

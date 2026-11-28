@@ -442,12 +442,12 @@ export class SidecarConnection {
         const attachment = this.#attachment;
         if (!current() || socket !== this.#socket || !attachment) return;
         const frame: ServerFrame = JSON.parse(data);
-        // Inbox patches and settlement edges have their own revision fences
-        // across view changes. In particular an in-flight settlement must not
-        // be lost when a new view replaces the one that observed the work.
+        // List invalidations belong to their directory, not the selection
+        // that observed the change. Inbox patches and settlement edges have
+        // their own revision fences across view changes.
         if (
           frame.t !== "load.chunk" && frame.t !== "inbox.patch" &&
-          frame.t !== "inbox.settlement" &&
+          frame.t !== "inbox.settlement" && frame.t !== "sessions.changed" &&
           frame.epoch !== undefined &&
           frame.epoch < this.#view.epoch
         ) return;

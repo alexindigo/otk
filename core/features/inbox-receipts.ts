@@ -29,6 +29,13 @@ function task(value: unknown): TaskRecord {
     name: text(row, "name")!,
     order: number(row.order),
     sessions,
+    ...(row.closeRevision === undefined
+      ? {}
+      : { closeRevision: number(row.closeRevision) }),
+    ...(row.closed === true ? { closed: true } : {}),
+    ...(row.reopenSession === undefined ? {} : {
+      reopenSession: sessionID({ sessionID: row.reopenSession })!,
+    }),
   };
 }
 function project(value: unknown): ProjectRecord {

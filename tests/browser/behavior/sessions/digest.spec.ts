@@ -14,7 +14,7 @@ test(
       "POST",
       { title: "Digest supervision" },
     );
-    await state.product("tasks.create", {
+    const task = await state.product("tasks.create", {
       directory: state.directory,
       name: "Retained work",
       sessions: [s.id],
@@ -81,7 +81,7 @@ test(
         "permission.auto",
         "task.add",
         "session.pin",
-        "session.preview",
+        "session.open-target",
       ].includes(id)
     )).toEqual([]);
     expect(commands).toContain("session.task.remove");
@@ -110,9 +110,12 @@ test(
       exact: true,
     })
       .click();
-    await expect(
-      page.locator(`.otk-tab[data-preview="true"] [data-tab="${s.id}"]`),
-    ).toBeVisible();
+    await expect.poll(async () =>
+      (await state.product("tasks.list", { directory: state.directory }))
+        .find(({ id }) => id === task.id)?.sessions
+    ).toEqual([]);
+    await expect(page.locator(`[data-tab="${s.id}"]`)).toHaveCount(0);
+    await expect(page.locator(".otk-deleted-session")).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`${s.id}$`));
     expect(
       frames.sent.slice(removal).filter(({ frame }) =>

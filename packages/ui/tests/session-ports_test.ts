@@ -11,7 +11,7 @@ import {
   SidecarConnection,
   type SidecarsState,
 } from "@otk/client";
-import { DEFAULT_PREFS } from "@otk/protocol";
+import { DEFAULT_PREFS, projectSessionHierarchy } from "@otk/protocol";
 import { sessionPorts } from "../shell/session-ports.ts";
 
 Deno.test("session ports capture target once while capability and resource getters stay live", async () => {
@@ -111,6 +111,13 @@ Deno.test("session ports capture target once while capability and resource gette
   session.state.selection = { sidecarId: "remote", sessionID: "newer" };
   assertEquals(ports.sessionID(), "original");
   assertEquals(ports.composerTarget!(), { task: undefined, session: "Title" });
+  const task = {
+    id: "task",
+    name: "Selected task",
+    directory: "/original",
+    sessions: ["original"],
+    order: 0,
+  };
   resources.receive("local", {
     t: "inbox.snapshot",
     generation: "target",
@@ -118,17 +125,24 @@ Deno.test("session ports capture target once while capability and resource gette
     summaryRevision: 0,
     inbox: {
       projects: [],
-      tasks: [{
-        id: "task",
-        name: "Selected task",
-        directory: "/original",
-        sessions: ["original"],
-        order: 0,
-      }],
+      tasks: [task],
       seen: {},
       finishes: {},
       pathTemplates: [],
     },
+  });
+  assertEquals(ports.composerTarget!(), { task: undefined, session: "Title" });
+  const original = index.get("local", "original")!;
+  resources.receive("local", {
+    t: "index.patch",
+    rev: 1,
+    ops: [{
+      op: "upsert",
+      entry: {
+        ...original,
+        hierarchy: projectSessionHierarchy([original], [task]).get(original.id),
+      },
+    }],
   });
   assertEquals(ports.composerTarget!(), {
     task: "Selected task",

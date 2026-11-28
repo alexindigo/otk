@@ -69,6 +69,7 @@ export default function Scene() {
           }
           onOpen={() => true}
           onEmpty={() => true}
+          onSelectTask={() => Promise.resolve()}
           onCreateSession={() => Promise.resolve()}
           actions={{
             create: () => Promise.reject(new Error("unused")),

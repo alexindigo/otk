@@ -24,7 +24,7 @@ test("sessions.clear-attention-reviews-a-subtree-and-keeps-live-input", {
     await state.product("prefs.set", { key: "animationsOff", value: true });
   }
   const main = "tstv1-otk";
-  await state.product("tasks.create", {
+  const task = await state.product("tasks.create", {
     directory: state.directory,
     name: "Review helpers",
     sessions: [main],
@@ -52,10 +52,14 @@ test("sessions.clear-attention-reviews-a-subtree-and-keeps-live-input", {
   // helper (which would acknowledge it independently of the command).
   const checkout = await page.context().newPage();
   await checkout.goto(`${state.url}/#/local/tstv1-disp-1`);
-  await expect(
-    checkout.getByRole("button", { name: "Project: helper-checkout" }),
-  )
-    .toBeVisible();
+  await expect(checkout.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(checkout.locator('[data-crumb="tstv1-disp-1"]')).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
   await page.bringToFront();
   await expect(lamp(1, checkout)).toHaveAttribute("data-state", "working");
   await expect(lamp(8, checkout)).toHaveAttribute("data-state", "finished");
