@@ -73,6 +73,31 @@ and `--keep-going` to run every tier and fail at the end. PRs to `master` run
 the full house: every `test:full` tier on both versions, through
 `.github/workflows/pr-checks.yml`.
 
+### Install the state ownership hook
+
+On Ark or a Linux laptop, from a checkout that contains the hook, run
+`scripts/install-hooks.sh` once with Git 2.43+ and rootless Podman (no `sudo`).
+Setup pulls the digest-pinned Deno 2.9.6 image if missing, seeds its isolated
+lockfile-pinned cache, verifies the offline command, then sets `core.hooksPath`
+in this repository only. It refuses to replace a different existing hook path or
+executable default hooks; integrate them deliberately if you use those. Git's
+repository-local setting is shared across linked worktrees. Each worktree uses
+its own `.githooks` and staged tree. Repeat setup on a different machine or when
+the image/lockfile has new dependencies. An older branch without the tracked
+hook still requires G0.
+
+On commit, the hook scans all production browser sources from a private archive
+of the index, not the working copy. It rejects archive omissions and
+substitutions. Podman mounts the archived source read-only and runs offline,
+without the host home directory, credentials or on-demand image pulls. Keep
+`TMPDIR` on disk (otherwise the hook uses the user's cache directory). Only this
+pre-commit workload may run locally; other tests remain in the project guest. G0
+runs the same scanner with or without a local hook.
+
+During rollout, findings are informational. Parse, read, or setup errors still
+stop the commit. In the test guest, `deno task lint:state` prints diagnostics;
+append `--json` for the same findings grouped by rule and area.
+
 ## First attempts and quarantine
 
 The four smoke IDs are native metadata tags, retained in each outcome row:

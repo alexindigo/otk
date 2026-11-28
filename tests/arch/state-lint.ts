@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { sourceInventory } from "./analysis.ts";
+import { component, derivations, tail } from "./state-lint-derivation.ts";
+import {
+  layoutEffect,
+  listener,
+  nodeReceiver,
+  rawEvidence,
+  schedulerEffect,
+} from "./state-lint-effects.ts";
+import { call, jsxKey, member, ViewSource } from "./state-lint-source.ts";
+import { nodes, type t } from "./syntax.ts";
+
+export type Mode = "report" | "fail";
+export const mode: Mode = "report";
+const rules = {
+  S1: "no-view-domain-state",
+  S2: "no-raw-view-evidence",
+  S3: "no-handler-ui-mutation",
+  S4: "no-side-derivation",
+  S5: "no-view-layout-behaviour",
+  S6: "no-view-scheduler",
+  S7: "no-imperative-notice",
+} as const;
+type Rule = keyof typeof rules;
+export type Diagnostic = {
+  path: string;
+  line: number;
+  column: number;
+  rule: Rule;
+  message: string;
+  operation: string;
+  owner: string;
+};
+
+const uiRoots = ["packages/ui/", "web/src/"];
+export const isViewSource = (path: string) =>
+  uiRoots.some((root) => path.startsWith(root)) &&
+  /\.[cm]?[jt]sx?$/.test(path) &&
+  !/\/(?:tests|node_modules|dist|vendor|generated|\.test-state|tmp)\//.test(
+    path,
+  ) &&
+  !/(?:[._-](?:test|spec|generated)|\.d)\.[cm]?[jt]sx?$/.test(path);
+export const viewSources = (root?: URL) =>
+  sourceInventory({ root, directories: uiRoots, include: isViewSource });
+
+const protectedFact =
+  /^(?:active(?:Project|Session|Task)|(?:selected(?:Project|Session|Task|Model|Agent)|selection)|(?:project|session|task)(?:Status|State|Rows|Count|Order)|unseenCount|draft(?:s|Text|Recovery|Recoveries)?|attachments|queued(?:Send|Input|Prompt)|(?:send|request|answer|submission|delivery)(?:State|Status|Pending|Error|Outcome|Ready)|work(?:Runs|Segments|State|Status|Selection|Timing)|(?:preferences?|disclosure))$/i;
+const protectedType =
+  /^(?:EntityState|EntityStateStore|ProjectStatus|SessionSelection|ProjectSelection|BrowserDraft|DraftState|RequestState|DeliveryState|ComposerAction|LayoutPrefs|DisclosureIntent)$/;
+const noticeType =
+  /^(?:Feedback|FeedbackFailure|Notification|NoticeState|NotificationState|ComposerFeedback)$/;
+const noticeName =
+  /^(?:ComposerNotice|FeedbackStatus|NotificationCenter|SessionError|Toast|Toasts)$/;
+const noticeBinding = /(?:notice|toast|banner|feedback)$/i;
+const event = /^(?:on[A-Z]|on:)/;
+const writesDOM =
+  /^(?:hidden|disabled|innerHTML|outerHTML|innerText|textContent|className|aria\w+|inert|checked|value|open|display)$/;
+const mutatesDOM =
+  /^(?:setAttribute|removeAttribute|toggleAttribute|appendChild|removeChild|insertBefore|replaceChild|replaceChildren|insertAdjacentHTML|prepend|append|remove|showModal|showPopover|hidePopover|close|click)$/;
+const storeMutators =
+  /^(?:push|pop|shift|unshift|splice|sort|reverse|set|add|delete|clear)$/;
+
+function ownsType(s: ViewSource, n: t.Node, names: RegExp): boolean {
+  const type = s.typeOf(n);
+  return !!type && [...nodes(type)].some((part) => {
+    if (part.type !== "TSTypeReference") return false;
+    const origin = s.importOrigin(part.typeName);
+    return !!origin && /^@otk\/(?:client|protocol)$/.test(origin.module) &&
+      names.test(origin.name);
+  });
+}
+
+function readsDomain(s: ViewSource, n: t.Node | null | undefined): boolean {
+  return [...s.flow(n)].some((part) => {
+    if (!member(part) && part.type !== "Identifier" && !call(part)) {
+      return false;
+    }
+    if (ownsType(s, part, protectedType)) return true;
+    const ref = s.ref(call(part) ? part.callee : part);
+    if (!ref || !ref.keys.some((key) => protectedFact.test(key))) return false;
+    if (ref.node.type === "Identifier") {
+      const origin = s.binding(ref.node.name, ref.node);
+      return !!origin && !origin.value && "params" in origin.scope &&
+        origin.scope.params.some((p) => p === origin.declaration) &&
+        !!origin.declaration.typeAnnotation;
+    }
+    return false;
+  });
+}
+
+const solid = (s: ViewSource, n: t.Node | undefined | null) => {
+  const origin = s.importOrigin(n);
+  return origin &&
+      /^(?:solid-js(?:\/store)?|@solidjs\/(?:signals|store))$/.test(
+        origin.module,
+      ) && !origin.keys.length
+    ? origin.name
+    : undefined;
+};
+type Cell = {
+  call: t.CallExpression | t.OptionalCallExpression;
+  node: t.VariableDeclarator;
+  name: string;
+  primitive: string;
+  fact: boolean;
+  notice: boolean;
+};
+
+function scan(s: ViewSource): Diagnostic[] {
+  const found = new Map<string, Diagnostic>();
+  const emit = (
+    rule: Rule,
+    node: t.Node,
+    message: string,
+    operation: string,
+    owner: string,
+  ) => {
+    const pos = node.loc!.start;
+    found.set(`${rule}:${pos.line}:${pos.column}`, {
+      path: s.path,
+      line: pos.line,
+      column: pos.column + 1,
+      rule,
+      message,
+      operation,
+      owner,
+    });
+  };
+  const cells = new Map<t.Node, Cell>();
+  const handlers = new Set<t.Node>();
+  const refs = new Set<t.Identifier>();
+  const noticeRefs = new Set<t.Identifier>();
+  const sinks: {
+    node: t.Node;
+    element?: t.JSXOpeningElement;
+    key: string;
+    notice: boolean;
+  }[] = [];
+  const binding = (n: t.Node | undefined | null) => {
+    const ref = s.ref(n);
+    return ref?.node.type === "Identifier"
+      ? s.binding(ref.node.name, ref.node)?.declaration
+      : undefined;
+  };
+  const callbacks = (n: t.Node | null | undefined) => {
+    const ref = s.ref(n);
+    const fn = s.localFunction(
+      ref?.node.type === "ArrayExpression" ? ref.node.elements[0] : n,
+    );
+    if (fn) handlers.add(fn);
+  };
+  for (const n of s.all) {
+    if (n.type === "VariableDeclarator" && call(n.init)) {
+      const primitive = solid(s, n.init.callee);
+      if (
+        primitive &&
+        /^(?:createSignal|createStore|createMutable|createMemo|createComputed)$/
+          .test(primitive)
+      ) {
+        const id = n.id.type === "ArrayPattern" ? n.id.elements[0] : n.id;
+        if (id?.type === "Identifier") {
+          const notice = ownsType(s, id, noticeType) ||
+            !!n.init.typeParameters?.params.some((type) => {
+              const origin = type.type === "TSTypeReference" &&
+                s.importOrigin(type.typeName);
+              return origin &&
+                /^@otk\/(?:client|protocol)$/.test(origin.module) &&
+                noticeType.test(origin.name);
+            });
+          cells.set(n.init, {
+            call: n.init,
+            node: n,
+            primitive,
+            name: id.name,
+            fact: readsDomain(s, n.init.arguments[0]),
+            notice,
+          });
+        }
+      }
+    }
+    if (call(n) && listener(s, n)) callbacks(n.arguments[1]);
+    if (n.type === "JSXOpeningElement") {
+      const notice = noticeName.test(component(s, n)) ||
+        n.attributes.some((a) =>
+          a.type === "JSXAttribute" &&
+          (jsxKey(a) === "role" &&
+              /^(?:alert|status)$/.test(
+                a.value ? s.staticKey(a.value) ?? "" : "",
+              ) ||
+            /^data-(?:[\w-]+-)?notice$/.test(jsxKey(a)))
+        );
+      for (const a of n.attributes) {
+        if (a.type !== "JSXAttribute") continue;
+        const key = jsxKey(a);
+        const expression = a.value?.type === "JSXExpressionContainer"
+          ? a.value.expression
+          : undefined;
+        if (!expression) continue;
+        if (event.test(key)) callbacks(expression);
+        if (key === "ref") {
+          const id = binding(expression);
+          if (id) {
+            refs.add(id);
+            if (notice) noticeRefs.add(id);
+          }
+        } else if (!event.test(key)) {
+          sinks.push({ node: expression, element: n, key, notice });
+        }
+      }
+    }
+    if (n.type === "JSXExpressionContainer") {
+      const parent = s.parent.get(n);
+      if (parent?.type === "JSXElement") {
+        const name = component(s, parent.openingElement);
+        sinks.push({
+          node: n.expression,
+          key: "children",
+          notice: noticeName.test(name),
+        });
+      }
+    }
+  }
+  const cellAt = (n: t.Node | undefined | null) => {
+    const ref = s.ref(n);
+    return { cell: ref && cells.get(ref.node), keys: ref?.keys ?? [] };
+  };
+  for (const { node, element, key, notice } of sinks) {
+    for (const n of s.flow(node)) {
+      // Look through both the accessor invocation and immutable aliases.
+      const { cell, keys } = cellAt(call(n) ? n.callee : n);
+      if (!cell || keys[0] === "1") continue;
+      if (
+        !/^(?:createMemo|createComputed)$/.test(cell.primitive) && (
+          notice &&
+            /^(?:children|when|notice|feedback|hidden|failure|error|value)$/
+              .test(key) ||
+          noticeBinding.test(cell.name) &&
+            /^(?:when|notice|feedback|hidden)$/.test(key)
+        )
+      ) cell.notice = true;
+      if (
+        protectedFact.test(cell.name) &&
+          /^(?:when|each|state|items|rows|enabled|active|selected|disabled|value|\w+State|\w+Count|\w+Selection|\w+Rows|\w+Order)$/
+            .test(key) ||
+        protectedFact.test(key)
+      ) cell.fact = true;
+    }
+    if (element) {
+      for (const issue of derivations(s, { node, element, key })) {
+        emit(
+          "S4",
+          issue.node,
+          `${issue.fact} is already owned by ${issue.owner}. Render its projection, not a second derivation.`,
+          issue.operation,
+          issue.owner,
+        );
+      }
+    }
+  }
+  const notice = (n: t.Node) => {
+    const id = binding(n);
+    return !!id && noticeRefs.has(id) || ownsType(s, n, noticeType);
+  };
+  const noticeWrite = (n: t.Node, operation: string) => {
+    emit(
+      "S7",
+      n,
+      "Notice visibility must follow owner state. Dispatch a retry/dismiss/discard intent instead of showing or hiding it.",
+      operation,
+      "feedback / notification owner",
+    );
+  };
+  const mutate = (n: t.Node, operation: string) => {
+    emit(
+      "S3",
+      n,
+      "Handler changes state or DOM directly. Dispatch the owning command/intent; bind DOM to its resulting state.",
+      operation,
+      "command / intent owner",
+    );
+  };
+  // Include helpers called directly by the registered callback, not arbitrary
+  // methods merely named like an intent. Do not infer interprocedural order.
+  const pending = [...handlers];
+  for (let idx = 0; idx < pending.length; idx++) {
+    for (const n of nodes(pending[idx])) {
+      if (!call(n) || !s.live(n)) continue;
+      const fn = s.localFunction(n.callee);
+      if (fn && !handlers.has(fn)) {
+        handlers.add(fn);
+        pending.push(fn);
+      }
+    }
+  }
+  for (const n of s.all) {
+    const raw = rawEvidence(s, n);
+    if (raw) {
+      emit(
+        "S2",
+        n,
+        "Do not read native or transport evidence in a view. Consume published state or use its typed intent port.",
+        raw,
+        "client publication / transport owner",
+      );
+    }
+    const measure = layoutEffect(s, n);
+    if (measure) {
+      emit(
+        "S5",
+        n,
+        "Measurement drives behaviour outside its layout owner. Use intrinsic CSS or the existing layout port.",
+        measure,
+        "viewport / overflow / overlay positioning",
+      );
+    }
+    const effect = schedulerEffect(s, n);
+    if (effect) {
+      emit(
+        "S6",
+        n,
+        "A browser effect starts in a view. Use an owned clock/browser effect with cleanup and bind to its published result.",
+        effect,
+        "clock / browser lifetime owner",
+      );
+    }
+    if (call(n)) {
+      const { cell, keys } = cellAt(n.callee);
+      if (cell && keys[0] === "1" && readsDomain(s, n.arguments[0])) {
+        cell.fact = true;
+      }
+    }
+  }
+  for (const n of s.all) {
+    if (
+      (call(n) || n.type === "AssignmentExpression" ||
+        n.type === "UpdateExpression") && !s.live(n)
+    ) continue;
+    if (call(n)) {
+      const { cell, keys } = cellAt(n.callee);
+      const inHandler = [...s.functions(n)].some((fn) => handlers.has(fn));
+      if (cell && keys[0] === "1") {
+        if (cell.notice) noticeWrite(n, `setter for ${cell.name}`);
+        else if (cell.fact && inHandler) mutate(n, `setter for ${cell.name}`);
+      }
+      for (const arg of n.arguments) {
+        const forwarded = cellAt(arg);
+        if (forwarded.cell?.notice && forwarded.keys[0] === "1") {
+          noticeWrite(n, `forwarded setter for ${forwarded.cell.name}`);
+        }
+      }
+      if (!member(n.callee)) continue;
+      const field = s.key(n.callee) ?? "";
+      const object = n.callee.object;
+      if (
+        notice(object) &&
+        /^(?:show|hide|showPopover|hidePopover|push|clear|setAttribute|removeAttribute|toggleAttribute)$/
+          .test(field)
+      ) noticeWrite(n, field);
+      else if (inHandler) {
+        const target = s.ref(object);
+        if (
+          mutatesDOM.test(field) &&
+            (nodeReceiver(s, object) || field === "showModal" ||
+              field === "showPopover" || field === "hidePopover") ||
+          target?.keys.at(-1) === "classList" &&
+            /^(?:add|remove|toggle|replace)$/.test(field) ||
+          storeMutators.test(field) &&
+            (readsDomain(s, object) || cellAt(object).cell?.fact)
+        ) mutate(n, field);
+      }
+    } else if (
+      n.type === "AssignmentExpression" || n.type === "UpdateExpression"
+    ) {
+      const target = n.type === "AssignmentExpression" ? n.left : n.argument;
+      if (!member(target)) continue;
+      const path = s.ref(target);
+      const key = s.key(target) ?? "";
+      const root = path?.node ?? target.object;
+      if (notice(root) && /^(?:hidden|display|open|aria\w+)$/.test(key)) {
+        noticeWrite(n, key);
+      } else if ([...s.functions(n)].some((fn) => handlers.has(fn))) {
+        const id = binding(root);
+        const dom = nodeReceiver(s, target.object) || !!id && refs.has(id);
+        const nativeInputReset =
+          s.path === "packages/ui/features/prompt/attachments.tsx" &&
+          key === "value" &&
+          n.type === "AssignmentExpression" && s.staticKey(n.right) === "" &&
+          path?.keys.includes("currentTarget");
+        if (
+          !nativeInputReset &&
+          (dom && (writesDOM.test(key) || path?.keys.includes("style")) ||
+            readsDomain(s, target) || cellAt(target).cell?.fact)
+        ) mutate(n, key);
+      }
+    } else if (
+      n.type === "JSXAttribute" && n.value?.type === "JSXExpressionContainer"
+    ) {
+      const { cell, keys } = cellAt(n.value.expression);
+      if (cell?.notice && keys[0] === "1") {
+        noticeWrite(n, `forwarded setter for ${cell.name}`);
+      }
+    }
+  }
+  for (const cell of cells.values()) {
+    const { node, primitive, name } = cell;
+    if (cell.notice) noticeWrite(node, `${primitive} for ${name}`);
+    else if (cell.fact) {
+      if (/^(?:createMemo|createComputed)$/.test(primitive)) {
+        const callback = s.localFunction(cell.call.arguments[0]);
+        if (
+          !callback ||
+          !s.output(callback).some((out) =>
+            [...s.flow(out)].some((n) =>
+              n.type === "ConditionalExpression" &&
+                [n.consequent, n.alternate].every((v) =>
+                  v.type === "StringLiteral"
+                ) ||
+              n.type === "ObjectExpression" &&
+                n.properties.some((p) => p.type === "SpreadElement") ||
+              call(n) && tail(s, n.callee) === "structuredClone"
+            )
+          )
+        ) continue;
+      }
+      emit(
+        "S1",
+        node,
+        `This view owns a copy of ${name}. Read the published fact and send changes back as intents.`,
+        primitive,
+        "owner of the copied publication",
+      );
+    }
+  }
+  return [...found.values()];
+}
+
+/** Pure entry used by the architecture tier and the offline CLI. */
+export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
+  const files = new Map<string, ViewSource>();
+  for (const [path, text] of sources) {
+    if (isViewSource(path)) {
+      files.set(path, new ViewSource(path, text, files));
+    }
+  }
+  return [...files.values()].flatMap(scan).sort((a, b) =>
+    a.path < b.path
+      ? -1
+      : a.path > b.path
+      ? 1
+      : a.line - b.line || a.column - b.column || a.rule.localeCompare(b.rule)
+  );
+}
+
+export function areaOf(path: string): string {
+  if (/^packages\/ui\/(?:terminal|features\/terminal)\//.test(path)) {
+    return "Terminal";
+  }
+  if (/(?:\/notify\/|notification|\/Toasts\.|\/toast\.)/i.test(path)) {
+    return "Notifications";
+  }
+  if (
+    /(?:\/Work|\/work[-.]|\/Tool|\/tools\/|\/Message|\/Transcript|\/Turn|\/Code|\/Diff|\/Markdown|highlight\/)/
+      .test(path)
+  ) return "Work/transcript";
+  if (
+    /(?:\/Project|\/Sidebar|\/Session(?:s|Tree|Row)|\/Task|\/Timeline|\/sessions\.|\/timeline\.|\/programs\.)/
+      .test(path)
+  ) return "Sidebar/navigation";
+  if (
+    /(?:\/Prompt|\/prompt[-./]|\/Question|\/Permission|\/SessionView|\/Composer|\/Draft|\/Editor|\/Subagents|\/LiveWork)/
+      .test(path)
+  ) return "Composer/attention";
+  if (/^(?:web\/src\/|packages\/ui\/(?:state|shell)\/)/.test(path)) {
+    return "Shell/bootstrap";
+  }
+  return "Shared UI";
+}
+
+export function report(
+  diagnostics: Diagnostic[],
+  files: number,
+  current: Mode = mode,
+) {
+  const counts = () => ({ S1: 0, S2: 0, S3: 0, S4: 0, S5: 0, S6: 0, S7: 0 });
+  const byRule = counts();
+  const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
+    [
+      "Composer/attention",
+      "Work/transcript",
+      "Sidebar/navigation",
+      "Shell/bootstrap",
+      "Shared UI",
+      "Terminal",
+      "Notifications",
+    ].map((name) => [name, counts()]),
+  );
+  for (const d of diagnostics) {
+    byRule[d.rule]++;
+    byArea[areaOf(d.path)][d.rule]++;
+  }
+  return {
+    mode: current,
+    files,
+    total: diagnostics.length,
+    byRule,
+    byArea,
+    diagnostics: diagnostics.map((d) => ({
+      ...d,
+      name: rules[d.rule],
+      area: areaOf(d.path),
+    })),
+  };
+}
+
+export function render(
+  diagnostics: Diagnostic[],
+  files: number,
+  output = console.log,
+  current: Mode = mode,
+): number {
+  for (const d of diagnostics) {
+    output(
+      `${d.path}:${d.line}:${d.column}: [${d.rule}] ${d.message} (${d.operation}; ${d.owner})`,
+    );
+  }
+  output(
+    `state-lint (${current}): ${diagnostics.length} findings in ${files} files`,
+  );
+  return current === "fail" && diagnostics.length ? 1 : 0;
+}
+
+if (import.meta.main) {
+  if (
+    Deno.args.length && (Deno.args.length !== 1 || Deno.args[0] !== "--json")
+  ) {
+    console.error("Usage: deno task lint:state [--json]");
+    Deno.exit(2);
+  }
+  const files = await viewSources();
+  const diagnostics = inspect(files);
+  if (Deno.args.includes("--json")) {
+    console.log(JSON.stringify(report(diagnostics, files.size), null, 2));
+  } else render(diagnostics, files.size);
+  Deno.exit((mode as Mode) === "fail" && diagnostics.length ? 1 : 0);
+}
