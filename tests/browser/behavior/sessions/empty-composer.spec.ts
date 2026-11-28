@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  expectPrompt,
+  promptBox,
+  selectionOffsets,
+} from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { prompt, sendPrompt } from "../../pages/composer.ts";
+import { sendPrompt } from "../../pages/composer.ts";
 import { newSessionInTask } from "../../pages/crumbs.ts";
 
 test("sessions.empty-composer-centres-and-docks-without-remounting", {
@@ -21,7 +26,7 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
     rightCollapsed: true,
   });
   const pane = page.locator("section.otk-session-view");
-  const input = prompt(page);
+  const input = promptBox(page);
   const old = await input.elementHandle();
   const holdPage = () =>
     traffic.hold((frame, request) =>
@@ -36,7 +41,7 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
       const frame = () => {
         const pane = document.querySelector("section.otk-session-view");
         const dock = pane?.querySelector(".otk-composer-dock");
-        const field = dock?.querySelector("textarea[name=prompt]");
+        const field = dock?.querySelector(".otk-prompt-input");
         if (!pane || !dock || !field || field === old) {
           requestAnimationFrame(frame);
           return;
@@ -119,7 +124,7 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
   await page.goForward();
   await expect(page).toHaveURL(emptyURL);
   await expect(pane).toHaveClass(/\bis-empty\b/);
-  await expect(input).toHaveValue("Draft kept across sessions");
+  await expectPrompt(input, "Draft kept across sessions");
 
   // A new tab lifetime has no create receipt. Its real page is the only
   // evidence for emptiness, even if the session's title is known immediately.
@@ -182,7 +187,7 @@ test("sessions.empty-composer-yields-to-a-visible-terminal-and-recentres", {
   await openSession(state, page, session.id);
 
   const pane = page.getByRole("region", { name: "Session", exact: true });
-  const input = prompt(page);
+  const input = promptBox(page);
   const composer = pane.locator(".otk-composer-dock");
   const terminal = pane.getByRole("region", { name: "Terminal", exact: true });
   const canvas = terminal.locator("canvas");
@@ -205,19 +210,16 @@ test("sessions.empty-composer-yields-to-a-visible-terminal-and-recentres", {
   for (const draft of ["", "Keep this draft and caret"]) {
     await input.fill(draft);
     const caret = draft ? 5 : 0;
-    await input.evaluate(
-      (field, caret) =>
-        (field as HTMLTextAreaElement).setSelectionRange(caret, caret),
-      caret,
-    );
+    await page.keyboard.press("Home");
+    for (let offset = 0; offset < caret; offset++) {
+      await page.keyboard.press("ArrowRight");
+    }
+    expect(await selectionOffsets(input)).toEqual([caret, caret]);
     const sameComposer = async () => {
-      await expect(input).toHaveValue(draft);
-      expect(
-        await input.evaluate((field, original) => {
-          const { selectionStart, selectionEnd } = field as HTMLTextAreaElement;
-          return { same: field === original, selectionStart, selectionEnd };
-        }, original),
-      ).toEqual({ same: true, selectionStart: caret, selectionEnd: caret });
+      await expectPrompt(input, draft);
+      expect(await input.evaluate((now, before) => now === before, original))
+        .toBe(true);
+      expect(await selectionOffsets(input)).toEqual([caret, caret]);
       await expect(input).toBeFocused();
       expect(await focus.jsonValue()).toEqual({ blurred: false });
     };
