@@ -124,7 +124,7 @@ test.describe("reconnecting capabilities", () => {
       action: "stop",
     });
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /: reconnecting;/);
+      .toHaveAttribute("aria-label", /: reconnecting;/);
     await expect(page.locator("textarea[name=rejection]")).toHaveValue(
       "Keep permission feedback",
     );

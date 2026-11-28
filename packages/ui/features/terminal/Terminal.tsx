@@ -81,6 +81,7 @@ function Pane(props: { model: TerminalPanelModel; id: string }) {
   ownedCommand(ports, {
     id: command,
     title: "Reconnect terminal",
+    description: "Terminal connection - reconnect to this terminal.",
     category: "Terminal",
     scope: "control",
     run: () => props.model.select(props.id),
@@ -176,6 +177,8 @@ function TerminalContent(
   ownedCommand(commands, {
     id: "terminal.add-to-prompt",
     title: "Add to prompt",
+    description:
+      "Terminal selection - insert the selected text into the draft.",
     category: "Terminal",
     context: { kind: "terminal", order: 10 },
     enabled: () => !!model.state.selection,
@@ -185,6 +188,7 @@ function TerminalContent(
   const control = (
     id: string,
     title: string,
+    description: string,
     run: () => unknown | Promise<unknown>,
     enabled?: () => boolean,
   ) => {
@@ -192,6 +196,7 @@ function TerminalContent(
     ownedCommand(commands, {
       id: command,
       title,
+      description,
       category: "Terminal",
       scope: "control",
       enabled,
@@ -210,28 +215,37 @@ function TerminalContent(
     unshown: "The terminal selection was not added to the prompt.",
     recovery: "Select the text and try again",
   });
-  const create = control("terminal.create", "New terminal", model.create);
+  const create = control(
+    "terminal.create",
+    "New terminal",
+    "New terminal - open another shell in the current session directory.",
+    model.create,
+  );
   const runPending = control(
     "terminal.run-pending",
     "Run",
+    "Staged command - submit the pasted command in this terminal.",
     model.confirmRun,
     model.runReady,
   );
   const cancelPending = control(
     "terminal.cancel-pending",
     "Cancel",
+    "Staged command - remove the pasted text without running it.",
     model.cancelRun,
     model.runReady,
   );
   const resize = control(
     "terminal.resize",
     "Resize terminal",
+    "Terminal size - expand the dock or restore its previous height.",
     () =>
       props.box.mode === "expanded" ? props.box.collapse() : props.box.expand(),
   );
   const hide = control(
     "terminal.hide",
     "Hide terminal",
+    "Terminal dock - hide the panel without closing the shell.",
     () => props.box.close(),
   );
   let resizeButton: HTMLElement | undefined;
@@ -239,6 +253,7 @@ function TerminalContent(
   ownedCommand(commands, {
     id: closeID,
     title: "Close terminal",
+    description: "Terminal - close this shell.",
     category: "Terminal",
     scope: "control",
     arguments: { type: "string" },
@@ -297,6 +312,7 @@ function TerminalContent(
             </Show>
             <TabStrip
               label="Terminals"
+              tooltip={(tab) => `Terminal ${tab.label} - switch to this shell.`}
               compact
               tabs={tabs()}
               selected={model.selectedIndex()}

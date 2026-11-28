@@ -60,6 +60,7 @@ export default function LiveWork(
   return (
     <Show when={presence.mounted}>
       <Popover
+        tooltip="Running shells - open the list of active shell commands."
         class="otk-live-work"
         triggerClass={`${LIVE_COUNT_TRIGGER} otk-live-work-trigger`}
         label="Running shells"

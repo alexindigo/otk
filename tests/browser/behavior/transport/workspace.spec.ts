@@ -248,7 +248,7 @@ isolatedTest.describe("native stream recovery", () => {
     ).toBe(true);
     await expect(page.locator(".otk-text pre")).toHaveCount(0);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /agent service reconnecting/, {
+      .toHaveAttribute("aria-label", /agent service reconnecting/, {
         timeout: info.project.name === "oc-2.2.6" ? 55_000 : 10_000,
       });
     await state.controller.call("scenario", {

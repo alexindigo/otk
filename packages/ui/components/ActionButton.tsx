@@ -12,6 +12,8 @@ import FeedbackStatus from "./FeedbackStatus.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
 import type { location, selection } from "./selection.ts";
+import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
+import { tooltip } from "./tooltip.ts";
 
 /** Availability and execution are one input; callers cannot replace the handler. */
 export default function ActionButton(props: {
@@ -22,6 +24,7 @@ export default function ActionButton(props: {
   label?: string;
   title?: string;
   autofocus?: boolean;
+  tooltip?: string;
   id?: string;
   inline?: { popup?: "dialog" | "menu"; description?: string };
   expanded?: boolean;
@@ -41,6 +44,11 @@ export default function ActionButton(props: {
   /** Compact surfaces can place feedback in their existing feedback region. */
   onFeedback?(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
 }): Element {
+  const hints = commandHints(useCommandPorts());
+  const help = () =>
+    props.action.command
+      ? hints.tooltip(props.action.command)
+      : props.tooltip ?? props.inline?.description ?? props.title;
   const [pending, setPending] = createSignal(false);
   const [feedback, setFeedback] = createSignal<Feedback>();
   const [revision, setRevision] = createSignal(0);
@@ -125,7 +133,7 @@ export default function ActionButton(props: {
         tabindex={props.inline ? 0 : undefined}
         data-inline-action={props.inline ? "true" : undefined}
         aria-haspopup={props.inline?.popup}
-        aria-description={props.inline?.description}
+        {...tooltip(help())}
         ref={(element: HTMLElement) => {
           native.ref(element);
           props.ref?.(element);
@@ -138,7 +146,6 @@ export default function ActionButton(props: {
           : props.expanded
           ? "true"
           : "false"}
-        title={unavailable()?.reason ?? props.title}
         disabled={!props.inline && props.href === undefined
           ? unavailableOrBusy()
           : undefined}
@@ -154,6 +161,7 @@ export default function ActionButton(props: {
       </Control>
       <Show when={described()}>
         <span id={description}>
+          <span hidden>{help()}</span>
           <Show when={!availability().available}>
             <ChromeMeta>{unavailable()?.reason}</ChromeMeta>
           </Show>

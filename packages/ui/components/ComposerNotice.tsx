@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./ComposerNotice.css" with { type: "text" };
 import { type Element, Show } from "solid-js";
 import { dynamic } from "@solidjs/web";
@@ -8,7 +9,13 @@ import type { FittedAction } from "./FittedActions.tsx";
 import { ActivityIcon, CloseIcon } from "./ChromeIcons.tsx";
 
 export function noticeDismiss(label: string, run: () => void): FittedAction {
-  return { key: "dismiss", label, title: label, icon: CloseIcon, run };
+  return {
+    key: "dismiss",
+    label,
+    title: "Composer notice - hide this notice without changing the draft.",
+    icon: CloseIcon,
+    run,
+  };
 }
 
 /** Shared joined notice frame; content and actions belong to its consumer. */
@@ -36,11 +43,13 @@ export function ComposerNoticeRow(props: {
   focusable?: boolean;
   control?(control: { focus(): void }): void;
   onClick?(): void;
+  tooltip?: string;
 }): Element {
   const Control = dynamic(() => props.onClick ? "button" : "div");
   const native = nativeAttributes(() => ({ onClick: props.onClick }));
   return (
     <Control
+      {...tooltip(props.onClick ? props.tooltip : undefined)}
       ref={(element: HTMLElement) => {
         native.ref(element);
         props.control?.({

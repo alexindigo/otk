@@ -199,9 +199,8 @@ for (const origin of ["keyboard", "button"] as const) {
       await expectPrimaryBlocked(send, "Previous message still sending");
       await input.press("Enter");
       await expect(input).toHaveValue(newer);
-      await expect(send).toHaveAttribute(
-        "aria-description",
-        "Previous message still sending",
+      await expect(send).toHaveAccessibleDescription(
+        /Previous message still sending$/,
       );
       expect(
         await send.evaluate((node, original) => node === original, original),

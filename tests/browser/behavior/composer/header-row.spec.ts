@@ -547,12 +547,10 @@ test(
         expect.soft(measured.titleWidth, context).toBeGreaterThanOrEqual(
           measured.titleMinimum - .5,
         );
-        await expect(helpers(page)).toHaveAttribute(
-          "title",
+        await expect(helpers(page)).toHaveAccessibleName(
           "Subagents: 1 running",
         );
-        await expect(shells(page)).toHaveAttribute(
-          "title",
+        await expect(shells(page)).toHaveAccessibleName(
           "Running work: 2 shells",
         );
       }

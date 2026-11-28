@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { commandHints } from "../../keyboard/context.tsx";
+import { tooltip } from "../../components/tooltip.ts";
 import "./pickers.css" with { type: "text" };
 import { agentColor } from "../../theme/agent-color.ts";
 import { onSettled, Show } from "solid-js";
@@ -35,6 +37,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
   prompt.register({
     id: "composer-pickers",
     create(ctx) {
+      const hints = commandHints(ctx);
       const owner = bindComposerSelection(ctx), selection = owner.selection;
       let agentPicker!: ListPickerControl,
         modelPicker!: ListPickerControl,
@@ -59,6 +62,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
       ownedCommand(ctx, {
         id: "agent.choose",
         title: "Choose agent",
+        description: "Agent - choose which agent will answer this prompt.",
         category: "Prompt",
         context: { kind: "composer", order: 0 },
         enabled: () => enabled() && owner.state.agents.available,
@@ -67,6 +71,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
       ownedCommand(ctx, {
         id: "model.choose",
         title: "Choose model",
+        description: "Model - choose which model the agent uses.",
         category: "Prompt",
         context: { kind: "composer", order: 10 },
         enabled: () => enabled() && owner.state.models.available,
@@ -75,6 +80,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
       ownedCommand(ctx, {
         id: "variant.choose",
         title: "Choose variant",
+        description: "Model variant - choose how the selected model runs.",
         category: "Prompt",
         enabled: () =>
           enabled() && selection().variantSelectable && !!variantPicker,
@@ -144,7 +150,13 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
           </Show>
           <Show when={!catalog.loading && !catalog.error}>
             <PickerStatus>
-              <button type="button" onClick={() => void retry()}>
+              <button
+                {...tooltip(
+                  "Agent and model list - fetch a fresh copy of the catalog.",
+                )}
+                type="button"
+                onClick={() => void retry()}
+              >
                 Refresh
               </button>
             </PickerStatus>
@@ -198,6 +210,9 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
               : (
                 <ListPicker
                   label="Choose agent"
+                  tooltip={hints.tooltip("agent.choose")}
+                  optionTooltip={(item) =>
+                    `Agent ${item.label} - use this agent for the next prompt.`}
                   triggerLabel={`Agent: ${agentLabel()}`}
                   {...agentFace}
                   applied={applied(selection().agent)}
@@ -242,6 +257,9 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
               : (
                 <ListPicker<ModelRef>
                   label="Choose model"
+                  tooltip={hints.tooltip("model.choose")}
+                  optionTooltip={(item) =>
+                    `Model ${item.label} - use this model for the next prompt.`}
                   triggerLabel={`Model: ${
                     selection().model.providerName
                       ? `${selection().model.providerName} `
@@ -266,6 +284,11 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                         } ${item.name} ${
                           item.favourite ? "from" : "to"
                         } favourites`,
+                        tooltip: `Model favorite - ${
+                          item.favourite ? "remove" : "add"
+                        } ${item.name} ${
+                          item.favourite ? "from" : "to"
+                        } Favorites.`,
                         content: <StarIcon filled={item.favourite} />,
                         run: () => {
                           void owner.toggleFavourite(item.ref).catch(ctx.fail);
@@ -309,6 +332,15 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                 : (
                   <ListPicker<string | undefined>
                     label="Choose variant"
+                    tooltip={[
+                      hints.tooltip("variant.choose"),
+                      hints.keys("variant.cycle") &&
+                      `${
+                        hints.keys("variant.cycle")
+                      } cycles choices without opening the picker.`,
+                    ].filter(Boolean).join(" ")}
+                    optionTooltip={(item) =>
+                      `Variant ${item.label} - use this variant for the next prompt.`}
                     triggerLabel={`Variant: ${variantLabel()}`}
                     {...variantFace}
                     applied={applied(selection().variant)}
