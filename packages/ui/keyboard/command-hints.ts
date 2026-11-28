@@ -45,10 +45,10 @@ export function commandHints(ports: CommandPorts): {
   const keys = (id: string) => {
     revision();
     const keymap = ports.keyboard?.keymap;
-    const values = keymap
-      ? keymap.list().filter((row) => row.command === id).map((row) => row.key)
-      : ports.commands.keys(id);
-    return [...new Set(values.filter(Boolean))].map(format).join(" or ");
+    return keymap?.shortcut(id) ??
+      [...new Set(ports.commands.keys(id).filter(Boolean))].map(format).join(
+        " or ",
+      );
   };
   const title = (id: string, label: string) => {
     const hint = keys(id);
