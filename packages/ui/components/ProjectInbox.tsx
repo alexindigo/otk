@@ -92,7 +92,6 @@ import { TreeNode } from "./Tree.tsx";
 import { BoundDisclosure } from "./Disclosure.tsx";
 import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
 import SidebarTimer from "./SidebarTimer.tsx";
-import { connectionFeedback } from "./connection-light.ts";
 import TitleEditor, { TitleFeedback } from "./TitleEditor.tsx";
 import SectionLabel, { OTHER_PROGRAM } from "./SectionLabel.tsx";
 import ProgramPicker, {
@@ -1575,10 +1574,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             <KeyboardIcon />
           </button>
           <div
-            class={["otk-server-connections", {
-              "has-status": !collapsed() &&
-                props.servers.some((server) => !!connectionFeedback(server)),
-            }]}
+            class="otk-server-connections"
             aria-label="Server connections"
           >
             <For each={props.servers} keyed={(s) => s.id}>
@@ -1587,8 +1583,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                   <ConnectionBadge
                     sidecar={s()}
                     label={!collapsed()}
-                    status={!collapsed()}
-                    compact
                     onSettings={() => void commands.run("settings.open")}
                   />
                 </section>

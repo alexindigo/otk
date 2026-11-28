@@ -14,7 +14,7 @@ const themes = {
 };
 const nextBuild = "next-build";
 const serverToast = '[data-note="server/local"]';
-const footer = ".otk-connection-status";
+const footer = ".otk-server-connections";
 
 test(
   "transport.server-change-toast Reload retains one pending send and a newer draft",
@@ -146,7 +146,7 @@ async function bootstrapNextDocument(page: Page) {
 async function shot(page: Page, info: TestInfo, state: string, theme: string) {
   const name = `server-${state}-${theme}.png`;
   const path = info.outputPath(name);
-  await page.screenshot({ path, fullPage: true, animations: "disabled" });
+  await page.screenshot({ path, fullPage: true, animations: "allow" });
   await info.attach(name, { path, contentType: "image/png" });
 }
 
@@ -231,8 +231,15 @@ for (const [theme, preference] of Object.entries(themes)) {
       await expect(toast).toHaveCount(1, { timeout: 20_000 });
       await expect(toast).toContainText("OTK was updated");
       await expect(toast).toContainText("Drafts are kept");
-      await expect(page.locator(footer)).toContainText("Reload available");
-      await expect(page.locator(footer)).not.toContainText("OTK was updated");
+      await expect(
+        page.locator(footer).getByRole("button", {
+          name: "Reload",
+          exact: true,
+        }),
+      ).toHaveAttribute(
+        "aria-description",
+        /OTK was updated.*reload this page/,
+      );
       expect(welcomes.at(-1)?.instance).not.toBe(instance);
       await expect(page.locator("html")).toHaveAttribute(
         "data-otk-theme",
@@ -312,16 +319,35 @@ for (const [theme, preference] of Object.entries(themes)) {
           "POST",
           { title: "Retry keeps work" },
         );
-        await openSession(isolatedState, page, session.id);
+        await openSession(isolatedState, page, session.id, {
+          leftCollapsed: viewport === "narrow",
+          rightCollapsed: viewport === "narrow",
+        });
+        await expect(page.locator("[data-left-collapsed]").first())
+          .toHaveAttribute(
+            "data-left-collapsed",
+            String(viewport === "narrow"),
+          );
         const prompt = page.locator("textarea[name=prompt]");
         await prompt.fill("Draft stays while offline");
         await page.evaluate(() => document.body.dataset.mark = "same-page");
         const documents = state.documents;
+        const server = page.locator(footer);
+        const settings = page.locator(".otk-inbox-footer .otk-settings-entry");
+        const lamp = server.locator(".otk-connection-light");
+        const name = server.locator(".otk-server-label");
+        const beforeLamp = await lamp.boundingBox();
+        const beforeName = viewport === "wide"
+          ? await name.boundingBox()
+          : null;
+        if (viewport === "narrow") await expect(name).toHaveCount(0);
+        const beforeSettings = await settings.boundingBox();
         state.down = true;
         await disconnect();
         const toast = page.locator(serverToast);
-        await expect(page.locator(footer)).toContainText(
-          "Reconnecting to OTK...",
+        await expect(lamp).toHaveAttribute(
+          "data-connection-state",
+          "reconnecting",
         );
         await throughDuration(
           8000,
@@ -338,14 +364,41 @@ for (const [theme, preference] of Object.entries(themes)) {
           .toBeGreaterThanOrEqual(attempts + 2);
         await expect(toast).toHaveCount(1);
         await expect(toast).toHaveAttribute("data-mark", "same-toast");
-        await expect(page.locator(footer)).toContainText(
-          "Checking connection...",
+        const icon = server.getByRole("button", {
+          name: "Check now",
+          exact: true,
+        });
+        await expect(icon).toHaveAttribute(
+          "aria-description",
+          /Can't reach OTK.*check now/,
         );
+        expect(await settings.boundingBox()).toEqual(beforeSettings);
+        if (viewport === "wide") {
+          expect(await lamp.boundingBox()).toEqual(beforeLamp);
+          expect(await name.boundingBox()).toEqual(beforeName);
+        } else {
+          await expect(lamp).toHaveCount(0);
+          const box = (await icon.boundingBox())!;
+          expect(
+            Math.abs(
+              box.x + box.width / 2 - beforeLamp!.x - beforeLamp!.width / 2,
+            ),
+          ).toBeLessThanOrEqual(1);
+          expect(
+            Math.abs(
+              box.y + box.height / 2 - beforeLamp!.y - beforeLamp!.height / 2,
+            ),
+          ).toBeLessThanOrEqual(1);
+        }
         await expect(toast).toContainText(
           /Next check in (?:[4-9]|10)\s*s/,
         );
         const geometry = () => toast.boundingBox();
         const initial = await geometry();
+        const charge = toast.locator(".otk-dot-rail-charge");
+        await expect.poll(() =>
+          charge.evaluate((el) => el.getAnimations().length)
+        ).toBe(1);
         await shot(page, info, `${viewport}-unreachable`, theme);
         const probes = state.probes;
         let release!: () => void;
@@ -359,7 +412,35 @@ for (const [theme, preference] of Object.entries(themes)) {
           toast.getByRole("button", { name: "Checking...", exact: true }),
         ).toHaveAttribute("aria-disabled", "true");
         expect(await geometry()).toEqual(initial);
+        const comet = toast.locator(".otk-dot-rail-light");
+        await expect.poll(() =>
+          comet.evaluate((el) =>
+            el.getAnimations().some((animation) =>
+              animation.playState === "running"
+            )
+          )
+        ).toBe(true);
         await shot(page, info, `${viewport}-checking`, theme);
+        if (theme === "stone" && viewport === "narrow") {
+          await page.emulateMedia({ reducedMotion: "reduce" });
+          expect(
+            await toast.evaluate((el) =>
+              el.getAnimations({ subtree: true }).length
+            ),
+          ).toBe(0);
+          await page.emulateMedia({ reducedMotion: "no-preference" });
+          await page.evaluate(() =>
+            document.documentElement.setAttribute("data-otk-animations-off", "")
+          );
+          expect(
+            await toast.evaluate((el) =>
+              el.getAnimations({ subtree: true }).length
+            ),
+          ).toBe(0);
+          await page.evaluate(() =>
+            document.documentElement.removeAttribute("data-otk-animations-off")
+          );
+        }
         expect(state.probes).toBe(probes + 1);
         state.holdProbe = undefined;
         release();
@@ -375,6 +456,17 @@ for (const [theme, preference] of Object.entries(themes)) {
           .toHaveClass(/\botk-primary\b/);
         await expect(toast.locator("[data-connection-state=connected]"))
           .toBeVisible();
+        await expect(server.locator("[data-connection-state=connected]"))
+          .toBeVisible();
+        const ready = server.getByRole("button", {
+          name: "Reload",
+          exact: true,
+        });
+        await expect(ready).toHaveAttribute(
+          "aria-description",
+          /OTK is back.*reload this page/,
+        );
+        await expect(page.locator(".otk-connection-status")).toHaveCount(0);
         expect(await geometry()).toEqual(initial);
         await expect(page.locator("body")).toHaveAttribute(
           "data-mark",
@@ -384,6 +476,15 @@ for (const [theme, preference] of Object.entries(themes)) {
         expect(state.documents).toBe(documents);
         await shot(page, info, `${viewport}-back`, theme);
         state.down = false;
+        if (viewport === "narrow") {
+          await Promise.all([
+            page.waitForEvent("load"),
+            toast.getByRole("button", { name: "Reload", exact: true }).click(),
+          ]);
+          await expect(prompt).toHaveValue("Draft stays while offline");
+          expect(state.documents).toBe(documents + 1);
+          return;
+        }
         state.next = true;
         // The production backoff can already have reached its 30-second cap.
         await expect(toast).toContainText("OTK was updated", {

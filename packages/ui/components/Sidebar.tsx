@@ -88,7 +88,6 @@ export default function Sidebar(
               <ConnectionBadge
                 sidecar={sidecar()}
                 label={false}
-                compact
                 onSettings={props.onSettings}
               />
               <Show
