@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -53,8 +54,13 @@ test.describe("unknown summary", () => {
     await expect(trigger).toContainText("Tokens unavailable");
     await expect(trigger).toContainText("Cost unavailable");
     await trigger.hover();
-    await expect(page.locator(".otk-turn-usage :popover-open [role=alert]"))
-      .toHaveText(/OTK has no further details/);
+    await expectOtkNotice(page, {
+      title: "Loading usage failed",
+      kind: "error",
+      lifetime: "timed",
+      reason: /OTK has no further details/,
+    });
+    await expect(page.locator(".otk-turn-usage [role=alert]")).toHaveCount(0);
     await expect(page.locator(".otk-usage-breakdown")).toHaveCount(0);
     await expect(page.locator("[data-role=assistant] .otk-message-footer")).not
       .toContainText(
