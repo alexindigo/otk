@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { call, member, modulePath, ViewSource } from "./state-lint-source.ts";
+import {
+  terminalAsset,
+  terminalLayout,
+  terminalListener,
+  terminalSchedule,
+} from "./state-lint-terminal.ts";
 import { type t } from "./syntax.ts";
 
 type Port = readonly [
@@ -240,7 +246,10 @@ export function layoutEffect(s: ViewSource, n: t.Node): string | undefined {
     : n.type === "ObjectProperty" && s.parent.get(n)?.type === "ObjectPattern"
     ? s.patternProperty(n)
     : undefined;
-  if (key && geometry.test(key) && !owns(layout, s, n, key)) {
+  if (
+    key && geometry.test(key) && !owns(layout, s, n, key) &&
+    !terminalLayout(s, n, key)
+  ) {
     // Avoid protocol/app fields with an ordinary size or client prefix. In a
     // feature view geometry-looking reads are report candidates even when the
     // ref was injected through an untyped parameter or an external library.
@@ -255,7 +264,10 @@ export function layoutEffect(s: ViewSource, n: t.Node): string | undefined {
       : rect.test(field)
       ? field
       : undefined;
-  if (operation && !owns(layout, s, n, operation)) return operation;
+  if (
+    operation && !owns(layout, s, n, operation) &&
+    !terminalLayout(s, n, operation)
+  ) return operation;
 }
 
 export function schedulerEffect(s: ViewSource, n: t.Node): string | undefined {
@@ -271,7 +283,10 @@ export function schedulerEffect(s: ViewSource, n: t.Node): string | undefined {
     : browser === "MutationObserver"
     ? browser
     : undefined;
-  if (operation && !owns(lifetime, s, n, operation)) return operation;
+  if (
+    operation && !owns(lifetime, s, n, operation) &&
+    !terminalSchedule(s, n, operation) && !terminalListener(s, n, operation)
+  ) return operation;
 }
 
 const nativeModule =
@@ -319,7 +334,10 @@ export function rawEvidence(s: ViewSource, n: t.Node): string | undefined {
       /^(?:fetch|WebSocket|EventSource|XMLHttpRequest)(?:\.(?:call|apply|bind))?$/
         .test(browser)
     ) {
-      if (browser === "fetch" && call(n) && highlighterAsset(s, n)) return;
+      if (
+        browser === "fetch" && call(n) &&
+        (highlighterAsset(s, n) || terminalAsset(s, n))
+      ) return;
       return browser;
     }
     const ref = s.ref(n.callee);

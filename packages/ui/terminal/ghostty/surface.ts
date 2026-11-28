@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
 import { copyText, readText } from "../../clipboard.ts";
+import { terminalFrame, terminalRepeat, terminalTimeout } from "../effects.ts";
 import {
   createTerminalLayout,
   isMacPlatform,
   observeTerminalLayout,
-  terminalFrame,
   terminalListeners,
-  terminalRepeat,
-  terminalTimeout,
   terminalTypography,
 } from "./platform.ts";
 import {

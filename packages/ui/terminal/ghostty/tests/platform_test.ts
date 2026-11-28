@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { assertEquals, assertThrows } from "@std/assert";
-import {
-  createTerminalLayout,
-  terminalListeners,
-  terminalRepeat,
-  terminalTimeout,
-} from "../platform.ts";
+import { terminalRepeat, terminalTimeout } from "../../effects.ts";
+import { createTerminalLayout, terminalListeners } from "../platform.ts";
 
 Deno.test("Ghostty layout owns current CSS and hit-test geometry", () => {
   let size = { clientWidth: 640, clientHeight: 320 };
