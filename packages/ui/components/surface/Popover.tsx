@@ -20,11 +20,19 @@ import { tooltip } from "../tooltip.ts";
 
 export type PopoverOpenReason = "pointer" | "keyboard";
 export interface PopoverControl {
-  open(anchor?: PointAnchor, reason?: PopoverOpenReason): void;
+  open(
+    anchor?: PointAnchor | ElementCornerAnchor,
+    reason?: PopoverOpenReason,
+  ): void;
   close(restore?: false | (() => void), reason?: PopoverOpenReason): void;
   contains(target: Node): boolean;
   /** Notify the retained origin that its captured action was activated. */
   activateOrigin?(): void;
+}
+export interface ElementCornerAnchor {
+  origin: HTMLElement;
+  returnTo?: HTMLElement;
+  bottomRight: HTMLElement;
 }
 export interface PointAnchor {
   x: number;
@@ -34,6 +42,11 @@ export interface PointAnchor {
   origin: HTMLElement;
   returnTo?: HTMLElement | null;
   focus?(): void;
+}
+
+/** Snapshot a native element once for element-anchored menus. */
+export function anchorBounds(origin: HTMLElement): DOMRect {
+  return origin.getBoundingClientRect();
 }
 
 export const POPOVER_BOUNDS = "otk-popover-bounds";
@@ -176,7 +189,21 @@ export default function Popover(props: {
     }
     show(undefined, reason);
   };
-  const show = (at?: PointAnchor, reason: PopoverOpenReason = "keyboard") => {
+  const show = (
+    anchor?: PointAnchor | ElementCornerAnchor,
+    reason: PopoverOpenReason = "keyboard",
+  ) => {
+    const at = anchor && "bottomRight" in anchor
+      ? (() => {
+        const { right, bottom } = anchorBounds(anchor.bottomRight);
+        return {
+          x: right,
+          y: bottom,
+          origin: anchor.origin,
+          returnTo: anchor.returnTo,
+        };
+      })()
+      : anchor;
     hover?.cancel();
     openedBy = reason;
     const origin = at?.origin ?? trigger;

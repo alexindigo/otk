@@ -7,7 +7,7 @@ import { sessionSummary } from "@otk/client";
 import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import "./ProjectSessions.css" with { type: "text" };
-import { collectionState, type ServerResources } from "@otk/client";
+import { type ServerResources, snapshotSessionContents } from "@otk/client";
 import SidebarRow, { SidebarFeedback, SidebarFrame } from "./SidebarRow.tsx";
 import DisclosureFeedback from "./DisclosureFeedback.tsx";
 import { ControlIcon } from "./ControlValue.tsx";
@@ -29,6 +29,7 @@ import type {
 } from "@otk/protocol";
 import {
   createEntityStateStore,
+  createListInteraction,
   createSessionTree,
   type Disclosures,
   type DisclosureState,
@@ -60,7 +61,7 @@ import {
   selectionFocus,
   useCommandPorts,
 } from "../keyboard/context.tsx";
-import { focusControl } from "../keyboard/focus.ts";
+import { canFocus, focusControl } from "../keyboard/focus.ts";
 import { contextTarget } from "./context-target.ts";
 import { sessionState } from "./selection.ts";
 import { digestLabel, digestProgress } from "@otk/client";
@@ -91,7 +92,9 @@ export default function ProjectSessions(props: {
   onPin?(entry: MergedEntry): void | Promise<unknown>;
   onCreate(project: ProjectSelection): void | Promise<unknown>;
 }): import("solid-js").Element {
-  const [query, setQuery] = createSignal(props.interaction?.query ?? "");
+  const local = createListInteraction(solidState);
+  const interaction = () => props.interaction ?? local;
+  const query = () => interaction().query;
   const standalone = createEntityStateStore({
     read: () =>
       props.project ? props.inbox(props.project.sidecarId).entities : undefined,
@@ -124,9 +127,7 @@ export default function ProjectSessions(props: {
     title: "Find a session",
     category: "Session",
     context: { kind: "panel", order: 10 },
-    enabled: () =>
-      !!props.project && search?.isConnected &&
-      !!search.getClientRects().length,
+    enabled: () => !!props.project && canFocus(search),
     run: () => {
       focusControl(search);
     },
@@ -164,7 +165,7 @@ export default function ProjectSessions(props: {
   const collection = createMemo(() => props.collection?.(query()));
   const state = () =>
     collection()?.state ??
-      collectionState(props.entries !== undefined, allRows().length);
+      snapshotSessionContents(props.entries, allRows());
   const busy = () => state() === "loading" || !!collection()?.progress.busy;
   const bind = ({ kind, sidecarId: scope, id }: SessionTreeTarget) =>
     props.disclosure.bind(SESSION_TREE_DISCLOSURES[kind], { scope, id });
@@ -473,8 +474,7 @@ export default function ProjectSessions(props: {
               value={query()}
               onInput={(event) => {
                 const value = event.currentTarget.value;
-                if (props.interaction) props.interaction.query = value;
-                setQuery(value);
+                interaction().search(value);
                 props.onRows?.(visibleKeys, value);
               }}
             />
@@ -521,9 +521,7 @@ export default function ProjectSessions(props: {
                   : { role: "presentation" };
               }}
               onPosition={(position) => {
-                if (props.interaction) {
-                  Object.assign(props.interaction, position);
-                }
+                props.interaction?.position(position);
               }}
               pinned={props.rename?.state.editing?.origin === "row" &&
                   props.rename.state.editing.sidecarId ===

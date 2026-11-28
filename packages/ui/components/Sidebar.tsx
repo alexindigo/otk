@@ -5,7 +5,8 @@ import "./Sidebar.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { For, Show } from "solid-js";
+import { sidebarTime } from "../state/sidebar-time.ts";
 import {
   age,
   createEntityStateStore,
@@ -42,7 +43,7 @@ export default function Sidebar(
     actions?: import("solid-js").Element;
   },
 ): import("solid-js").Element {
-  const [now, setNow] = createSignal(Date.now());
+  const now = sidebarTime(60_000);
   const absent = createEntityStateStore({ read: () => undefined });
   onCleanup(() => absent.stop());
   const entities = (server: string) => props.entities?.(server) ?? absent;
@@ -68,10 +69,6 @@ export default function Sidebar(
     },
   );
   const settings = ownedAction("sidebar.settings", () => props.onSettings());
-  onSettled(() => {
-    const timer = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  });
   return (
     <aside class="otk-sidebar" aria-label="Sessions">
       <header class="otk-brand">
