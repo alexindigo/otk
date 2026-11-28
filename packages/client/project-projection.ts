@@ -22,7 +22,7 @@ import {
 } from "./inbox.ts";
 import { createState, type StateFactory } from "./state.ts";
 import { checkoutLabel, projectLabel } from "./project-names.ts";
-import { projectPlacement } from "./project-placement.ts";
+import { placeProjectRow } from "./project-placement.ts";
 import { sidebarTimer } from "./sidebar-timer.ts";
 
 export interface ProjectProjectionRow extends InboxProject {
@@ -439,12 +439,11 @@ export function createProjectProjection(o: {
       const unread = store ? emphasis(store, key) : false;
       const record = p.record;
       const archived = summary?.archived === true;
-      const inactive = !!record?.inactive && status === "none";
       const hasSessions = summary?.hasSessions ??
         (summary?.sessionCount != null
           ? summary.sessionCount > 0
           : p.members.size > 0 || summaryReady);
-      const placement = projectPlacement({
+      const placement = placeProjectRow({
         lifecycle: summary,
         status,
         dependencies,
@@ -476,8 +475,6 @@ export function createProjectProjection(o: {
             ? "index"
             : "template",
           ...placement,
-          group: placement.section === "live" ? "active" : placement.section,
-          inactive,
           archived,
           status,
           dependencies,
