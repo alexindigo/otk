@@ -4,6 +4,14 @@ import { createState, type StateFactory } from "./state.ts";
 import { createDraftReverts, type DraftReverts } from "./draft-revert.ts";
 import type { SendOutcome } from "./send-outcome.ts";
 import type { ClientIntent } from "./requests.ts";
+import {
+  type DraftAttachmentDB,
+  draftAttachmentDB,
+  draftAttachmentKey,
+} from "./draft-attachment-db.ts";
+import type { ReloadFile, ReloadFiles } from "./reload.ts";
+import { failureValue } from "./failure-features.ts";
+import { RequestFailure } from "./failures.ts";
 
 export interface DraftSendCapture {
   readonly draft: Draft;
@@ -126,6 +134,7 @@ export interface Drafts {
   snapshot(): unknown;
   restore(value: unknown): void;
   readonly reverts: DraftReverts;
+  readonly reloadFiles?: ReloadFiles;
   get(key: string): Draft;
   /** Invocation-current, non-creating read without framework publication tracking. */
   current(key: string): Draft;
@@ -145,8 +154,31 @@ export interface Drafts {
   drop(key: string): void;
   subscribe(listener: () => void): () => void;
 }
-export function createDrafts(factory: StateFactory = createState): Drafts {
+export function createDrafts(
+  factory: StateFactory = createState,
+  attachments?: {
+    scope: string | DraftAttachmentDB;
+    unavailable(file: ReloadFile): void;
+  },
+): Drafts {
   const values = new Map<string, DraftOwner>();
+  const database = typeof attachments?.scope === "string"
+    ? draftAttachmentDB(attachments.scope)
+    : attachments?.scope;
+  type StoredFile = { ref: ReloadFile; bytes: string; persisted: boolean };
+  const files = new Map<string, StoredFile>();
+  const notices = new Set<string>();
+  const operations = new Set<Promise<void>>();
+  const missing = (file: ReloadFile) => {
+    const id = draftAttachmentKey(file.draft, file.attachment);
+    if (notices.has(id)) return;
+    notices.add(id);
+    attachments?.unavailable(file);
+  };
+  const queue = (work: Promise<void>) => {
+    operations.add(work);
+    void work.finally(() => operations.delete(work));
+  };
   const newOwner = (draft: Draft): DraftOwner => ({
     draft,
     revision: 0,
@@ -159,10 +191,12 @@ export function createDrafts(factory: StateFactory = createState): Drafts {
     void store.state.revision;
     return current(key);
   };
-  const changed = () =>
+  const changed = () => {
+    syncFiles();
     store.update((state) => {
       state.revision++;
     });
+  };
   const assign = (key: string, owner: DraftOwner, draft: Draft) => {
     owner.draft = draft;
     owner.revision++;
@@ -222,6 +256,97 @@ export function createDrafts(factory: StateFactory = createState): Drafts {
     current,
     writer: (key) => writer(key, true),
   });
+  function syncFiles() {
+    if (!database) return;
+    const live = new Set<string>();
+    const retain = (key: string, draft?: Draft) => {
+      for (const chip of draft?.chips ?? []) {
+        const p = chip.part;
+        if (
+          p.kind !== "file" || p.source !== "upload" || chip.pending ||
+          chip.error || typeof p.dataBase64 !== "string"
+        ) continue;
+        let file = [...files.values()].find(({ ref, bytes }) =>
+          ref.draft === key && bytes === p.dataBase64 && ref.name === p.name &&
+          ref.mime === p.mime
+        );
+        if (!file) {
+          const attachment = files.has(draftAttachmentKey(key, chip.id))
+            ? randomID()
+            : chip.id;
+          const ref = { draft: key, attachment, name: p.name, mime: p.mime };
+          const owned: StoredFile = {
+            ref,
+            bytes: p.dataBase64,
+            persisted: false,
+          };
+          file = owned;
+          files.set(draftAttachmentKey(key, attachment), owned);
+          queue(
+            database.put(key, attachment, owned.bytes).then(() => {
+              owned.persisted = true;
+            }, () => {
+              if (
+                files.get(draftAttachmentKey(key, attachment)) === owned
+              ) missing(ref);
+            }),
+          );
+        }
+        live.add(draftAttachmentKey(file.ref.draft, file.ref.attachment));
+      }
+    };
+    for (const [key, owner] of values) {
+      retain(key, owner.draft);
+      for (const { saved } of owner.captures.values()) retain(key, saved.draft);
+      retain(key, reverts.get(key)?.before);
+    }
+    for (const [id, file] of files) {
+      if (live.has(id)) continue;
+      files.delete(id);
+      queue(
+        database.remove(file.ref.draft, file.ref.attachment).catch(() => {}),
+      );
+    }
+  }
+  const reloadFiles: ReloadFiles | undefined = database && {
+    lookup(part) {
+      const file = [...files.values()].find(({ ref, bytes }) =>
+        ref.name === part.name && ref.mime === part.mime &&
+        bytes === part.dataBase64
+      );
+      if (file) return file.ref;
+      // Projections can outlive the draft (e.g. after the native start receipt).
+      // Their local preview is optional and cannot become another byte owner.
+      return { draft: "", attachment: "", name: part.name, mime: part.mime };
+    },
+    async load(refs) {
+      const unique = new Map(
+        refs.filter((ref) => ref.draft && ref.attachment).map((ref) => [
+          draftAttachmentKey(ref.draft, ref.attachment),
+          ref,
+        ]),
+      );
+      for (const [id, ref] of unique) {
+        const bytes = await database.get(ref.draft, ref.attachment).catch(() =>
+          undefined
+        );
+        if (typeof bytes === "string") {
+          files.set(id, { ref, bytes, persisted: true });
+        } else missing(ref);
+      }
+      // Never sweep another tab's keyspace. Unreferenced writes in this tab can
+      // remain after a stopped process or an interrupted discard.
+      await database.sweep(new Set([...unique.keys(), ...files.keys()])).catch(
+        () => {},
+      );
+    },
+    read: (ref) =>
+      files.get(draftAttachmentKey(ref.draft, ref.attachment))?.bytes,
+    async flush() {
+      while (operations.size) await Promise.all(operations);
+    },
+    retained: () => [...files.values()].every((file) => file.persisted),
+  };
   const active = (key: string, owner: DraftOwner, id: string, value: Capture) =>
     values.get(key) === owner && owner.captures.get(id) === value;
   const offer = (
@@ -339,6 +464,7 @@ export function createDrafts(factory: StateFactory = createState): Drafts {
     };
   };
   return {
+    reloadFiles,
     snapshot: () => {
       if (
         [...values.values()].some(({ draft, captures }) =>
@@ -368,6 +494,29 @@ export function createDrafts(factory: StateFactory = createState): Drafts {
       };
     },
     restore(value) {
+      const recover = (draft: Draft) => ({
+        ...draft,
+        chips: draft.chips.map((chip) => {
+          const part = chip.part;
+          return part.kind === "file" && part.source === "upload" &&
+              typeof part.dataBase64 !== "string"
+            ? {
+              ...chip,
+              error: failureValue(
+                new RequestFailure({
+                  code: "attachment.unavailable",
+                  diagnosticID: randomID(),
+                  retry: "new-intent",
+                  facts: {
+                    reason: `Attach ${part.name} again before sending.`,
+                  },
+                }),
+              ),
+              part: { ...part, dataBase64: "" },
+            }
+            : chip;
+        }),
+      });
       const snapshot = value as {
         drafts: [string, Draft][];
         sends?: {
@@ -378,14 +527,16 @@ export function createDrafts(factory: StateFactory = createState): Drafts {
         reverts: unknown;
       };
       for (const [key, draft] of snapshot.drafts) {
-        values.set(key, newOwner(draft));
+        values.set(key, newOwner(recover(draft)));
       }
       for (const { key, revision, items } of snapshot.sends ?? []) {
         const owner = values.get(key);
         if (!owner) throw new Error("Captured send has no draft owner");
         owner.revision = revision;
         for (const [id, saved] of items) {
-          const value = { saved: { ...saved } };
+          const value = {
+            saved: { ...saved, draft: saved.draft && recover(saved.draft) },
+          };
           owner.captures.set(id, value);
           if (saved.offer) {
             offer(
