@@ -36,13 +36,21 @@ export function workOpenAction(
   commands: CommandHub,
   work: ShellWork | undefined,
   target: WorkOpenTarget,
+  onReveal: () => void,
 ): ActionControl {
-  return commands.control("work.show", target, {
+  const control = commands.control("work.show", target, {
     target,
     shown: () => work?.shows(target, target.turn) ?? false,
     unshown: "The Work log did not open.",
     recovery: "Try opening the Work log again.",
   });
+  return {
+    ...control,
+    run: () => {
+      if (control.availability().available) onReveal();
+      return control.run();
+    },
+  };
 }
 const scopeOf = ({ sidecarId, sessionID }: Selection) =>
   sessionKey(sidecarId, sessionID);
