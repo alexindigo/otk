@@ -9,7 +9,11 @@ export interface ServerIdentity {
 export type ServerCheck =
   & { readonly attempts: number }
   & (
-    | { readonly kind: "waiting"; readonly nextCheckAt: number }
+    | {
+      readonly kind: "waiting";
+      readonly nextCheckAt: number;
+      readonly waitMs: number;
+    }
     | { readonly kind: "checking" }
     | { readonly kind: "back" }
   );

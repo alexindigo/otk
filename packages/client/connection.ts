@@ -65,6 +65,10 @@ export function connectionState(
     connection.status === "client outdated" ||
     connection.status === "protocol mismatch"
   ) return "updated";
+  const outage = connection.continuity?.outage;
+  if (outage) {
+    return outage.check.kind === "back" ? "connected" : "reconnecting";
+  }
   if (
     connection.error || connection.status === "login required" ||
     connection.status === "setup required"
@@ -654,7 +658,12 @@ export class SidecarConnection {
       ...state,
       outage: {
         since,
-        check: { kind: "waiting", nextCheckAt: Date.now() + delay, attempts },
+        check: {
+          kind: "waiting",
+          nextCheckAt: Date.now() + delay,
+          waitMs: delay,
+          attempts,
+        },
       },
     });
   }

@@ -11,14 +11,14 @@ Deno.test("server notes are selected from continuity and use one action and dism
     since: 12,
     outage: {
       since: 12,
-      check: { kind: "waiting", nextCheckAt: 1000, attempts: 0 },
+      check: { kind: "waiting", nextCheckAt: 1000, waitMs: 1000, attempts: 0 },
     },
   } as const;
   assertEquals(note(offline), {
     id: "server/x",
     kind: "server",
     title: "Can't reach OTK",
-    body: "Checking connection",
+    body: "Your drafts stay in this page.",
     detail: offline.outage.check,
     dismissAction: {
       label: "Dismiss notification",
@@ -29,11 +29,11 @@ Deno.test("server notes are selected from continuity and use one action and dism
     lifetime: "sticky",
     operation: { sidecarId: "x", label: "OTK" },
     actions: [{
-      label: "Reload",
+      label: "Check now",
       command: "server.reload",
       args: { sidecarId: "x" },
       default: true,
-      description: "Check the connection now without reloading.",
+      description: "Check the connection now. Your drafts stay.",
     }],
   });
   assertEquals(note({ kind: "away", since: 12 }), undefined);
@@ -48,7 +48,7 @@ Deno.test("server notes are selected from continuity and use one action and dism
   assertEquals(back.dismissalKey, note(offline)?.dismissalKey);
   assertEquals(
     back.actions[0].description,
-    "Reload this page and keep your drafts.",
+    "Reload this page. Your drafts stay.",
   );
   const refusal = note(
     { kind: "away", since: 12, refused: "Still offline" },

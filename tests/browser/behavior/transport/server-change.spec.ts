@@ -293,86 +293,106 @@ for (const [theme, preference] of Object.entries(themes)) {
     },
   );
 
-  test(
-    `transport.server-change-unreachable-single-toast ${theme}`,
-    { tag },
-    async ({ isolatedState, page }, info) => {
-      test.setTimeout(90_000);
-      await isolatedState.product("prefs.set", {
-        key: "theme",
-        value: preference,
-      });
-      const { state, disconnect } = await scenario(page);
-      const session = await isolatedState.native<{ id: string }>(
-        "/session",
-        "POST",
-        { title: "Retry keeps work" },
-      );
-      await openSession(isolatedState, page, session.id);
-      const prompt = page.locator("textarea[name=prompt]");
-      await prompt.fill("Draft stays while offline");
-      await page.evaluate(() => document.body.dataset.mark = "same-page");
-      const documents = state.documents;
-      state.down = true;
-      await disconnect();
-      const toast = page.locator(serverToast);
-      await expect(page.locator(footer)).toContainText(
-        "Reconnecting to OTK...",
-      );
-      await throughDuration(
-        8000,
-        async () => expect(await toast.count()).toBe(0),
-      );
-      await expect(toast).toHaveCount(1);
-      await expect(toast).toContainText("Can't reach OTK");
-      await expect(toast).toContainText(/Checking again in \d+s/);
-      await toast.evaluate((el) => el.dataset.mark = "same-toast");
-      const attempts = state.attempts;
-      await expect.poll(() => state.attempts, { timeout: 25_000 })
-        .toBeGreaterThanOrEqual(attempts + 2);
-      await expect(toast).toHaveCount(1);
-      await expect(toast).toHaveAttribute("data-mark", "same-toast");
-      await expect(page.locator(footer)).toContainText(
-        "Checking connection...",
-      );
-      await expect(toast).toContainText(
-        /Checking again in [4-9]s|Checking again in 10s/,
-      );
-      await shot(page, info, "unreachable", theme);
-      const probes = state.probes;
-      let release!: () => void;
-      state.holdProbe = new Promise<void>((resolve) => release = resolve);
-      const probe = page.waitForRequest("**/api/health", { timeout: 1500 });
-      await toast.getByRole("button", { name: "Reload", exact: true }).click();
-      await probe;
-      await expect(toast).toContainText("Checking now");
-      expect(state.probes).toBe(probes + 1);
-      state.holdProbe = undefined;
-      release();
-      await expect(toast).toContainText(/Checking again in \d+s/);
-      await expect(prompt).toHaveValue("Draft stays while offline");
-      expect(state.documents).toBe(documents);
-      // Restore HTTP health only. A socket welcome must not be necessary to
-      // signal that the document is reachable again.
-      state.healthUp = true;
-      await expect(toast).toContainText("OTK is back", { timeout: 12_000 });
-      await expect(toast).toHaveAttribute("data-mark", "same-toast");
-      await expect(toast.getByRole("button", { name: "Reload", exact: true }))
-        .toBeVisible();
-      await expect(page.locator("body")).toHaveAttribute(
-        "data-mark",
-        "same-page",
-      );
-      await expect(prompt).toHaveValue("Draft stays while offline");
-      expect(state.documents).toBe(documents);
-      await shot(page, info, "back", theme);
-      state.down = false;
-      state.next = true;
-      // The production backoff can already have reached its 30-second cap.
-      await expect(toast).toContainText("OTK was updated", { timeout: 35_000 });
-      await expect(toast).toHaveAttribute("data-mark", "same-toast");
-    },
-  );
+  for (const [viewport, width] of [["wide", 1280], ["narrow", 600]] as const) {
+    test(
+      `transport.server-change-unreachable-single-toast ${theme}${
+        viewport === "wide" ? "" : " narrow"
+      }`,
+      { tag },
+      async ({ isolatedState, page }, info) => {
+        test.setTimeout(90_000);
+        await page.setViewportSize({ width, height: 800 });
+        await isolatedState.product("prefs.set", {
+          key: "theme",
+          value: preference,
+        });
+        const { state, disconnect } = await scenario(page);
+        const session = await isolatedState.native<{ id: string }>(
+          "/session",
+          "POST",
+          { title: "Retry keeps work" },
+        );
+        await openSession(isolatedState, page, session.id);
+        const prompt = page.locator("textarea[name=prompt]");
+        await prompt.fill("Draft stays while offline");
+        await page.evaluate(() => document.body.dataset.mark = "same-page");
+        const documents = state.documents;
+        state.down = true;
+        await disconnect();
+        const toast = page.locator(serverToast);
+        await expect(page.locator(footer)).toContainText(
+          "Reconnecting to OTK...",
+        );
+        await throughDuration(
+          8000,
+          async () => expect(await toast.count()).toBe(0),
+        );
+        await expect(toast).toHaveCount(1);
+        await expect(toast).toContainText("Can't reach OTK");
+        await expect(toast).toHaveAttribute("data-variant", "system");
+        await expect(toast).toContainText(/Next check in \d+\s*s/);
+        await expect(toast).toContainText(/Checked (?:\d+ times|once)/);
+        await toast.evaluate((el) => el.dataset.mark = "same-toast");
+        const attempts = state.attempts;
+        await expect.poll(() => state.attempts, { timeout: 25_000 })
+          .toBeGreaterThanOrEqual(attempts + 2);
+        await expect(toast).toHaveCount(1);
+        await expect(toast).toHaveAttribute("data-mark", "same-toast");
+        await expect(page.locator(footer)).toContainText(
+          "Checking connection...",
+        );
+        await expect(toast).toContainText(
+          /Next check in (?:[4-9]|10)\s*s/,
+        );
+        const geometry = () => toast.boundingBox();
+        const initial = await geometry();
+        await shot(page, info, `${viewport}-unreachable`, theme);
+        const probes = state.probes;
+        let release!: () => void;
+        state.holdProbe = new Promise<void>((resolve) => release = resolve);
+        const probe = page.waitForRequest("**/api/health", { timeout: 1500 });
+        await toast.getByRole("button", { name: "Check now", exact: true })
+          .click();
+        await probe;
+        await expect(toast).toContainText("Checking now");
+        await expect(
+          toast.getByRole("button", { name: "Checking...", exact: true }),
+        ).toHaveAttribute("aria-disabled", "true");
+        expect(await geometry()).toEqual(initial);
+        await shot(page, info, `${viewport}-checking`, theme);
+        expect(state.probes).toBe(probes + 1);
+        state.holdProbe = undefined;
+        release();
+        await expect(toast).toContainText(/Next check in \d+\s*s/);
+        await expect(prompt).toHaveValue("Draft stays while offline");
+        expect(state.documents).toBe(documents);
+        // Restore HTTP health only. A socket welcome must not be necessary to
+        // signal that the document is reachable again.
+        state.healthUp = true;
+        await expect(toast).toContainText("OTK is back", { timeout: 12_000 });
+        await expect(toast).toHaveAttribute("data-mark", "same-toast");
+        await expect(toast.getByRole("button", { name: "Reload", exact: true }))
+          .toHaveClass(/\botk-primary\b/);
+        await expect(toast.locator("[data-connection-state=connected]"))
+          .toBeVisible();
+        expect(await geometry()).toEqual(initial);
+        await expect(page.locator("body")).toHaveAttribute(
+          "data-mark",
+          "same-page",
+        );
+        await expect(prompt).toHaveValue("Draft stays while offline");
+        expect(state.documents).toBe(documents);
+        await shot(page, info, `${viewport}-back`, theme);
+        state.down = false;
+        state.next = true;
+        // The production backoff can already have reached its 30-second cap.
+        await expect(toast).toContainText("OTK was updated", {
+          timeout: 35_000,
+        });
+        await expect(toast).toHaveAttribute("data-mark", "same-toast");
+      },
+    );
+  }
 }
 
 test(
@@ -391,7 +411,7 @@ test(
     const toast = page.locator(serverToast);
     await expect(toast).toBeVisible({ timeout: 15_000 });
     await expect.poll(() => state.probes).toBeGreaterThan(0);
-    await expect(toast).toContainText(/Checking again in \d+s/);
+    await expect(toast).toContainText(/Next check in \d+\s*s/);
     await toast.getByRole("button", { name: "Dismiss notification" }).click();
     const probes = state.probes;
     state.healthUp = true;

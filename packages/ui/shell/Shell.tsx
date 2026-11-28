@@ -1420,6 +1420,8 @@ export default function Shell(
               <Portal mount={modalLayer() ?? root()}>
                 <Toasts
                   model={notifications.toast}
+                  server={(id) =>
+                    sidecars.state.list.find((entry) => entry.id === id)}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
                   onMore={() => void saveLayout({

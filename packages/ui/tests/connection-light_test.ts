@@ -47,7 +47,12 @@ Deno.test("the footer offers the same Reload for update, outage and refusal", ()
         ...outage,
         outage: {
           since: 1,
-          check: { kind: "waiting", nextCheckAt: 1000, attempts: 0 },
+          check: {
+            kind: "waiting",
+            nextCheckAt: 1000,
+            waitMs: 1000,
+            attempts: 0,
+          },
         },
       },
     })?.text,

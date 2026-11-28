@@ -33,6 +33,7 @@
   --connection-light-connecting: var(--otk-connection-connecting);
   --connection-light-disconnected: var(--otk-connection-disconnected);
   --connection-light-error: var(--otk-connection-error);
+  --toast-system-width: calc(360 * var(--otk-unit));
   --font-ui: "IBM Plex Sans", sans-serif;
   --font-mono: "IBM Plex Mono", monospace;
   --radius-control: calc(8 * var(--otk-unit));

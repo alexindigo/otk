@@ -47,7 +47,12 @@ Deno.test("persistent server delivery dedupes retries and honors dismissal until
       since: 10,
       outage: {
         since: 10,
-        check: { kind: "waiting", nextCheckAt: 1000, attempts: 0 },
+        check: {
+          kind: "waiting",
+          nextCheckAt: 1000,
+          waitMs: 1000,
+          attempts: 0,
+        },
       },
     } as const;
     const offline = { ...sidecar, continuity: outage };
