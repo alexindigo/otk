@@ -60,6 +60,314 @@ function C(p: {value: OperationReport, label: string}) {
   );
 });
 
+const disclosureRule = (
+  source: string,
+  path = "packages/ui/components/Fixture.tsx",
+) => on(source, path).filter(({ rule }) => rule === "S9");
+
+Deno.test("S9 rejects native and generic disclosure triggers, glyphs and imperative writes", () => {
+  for (
+    const [source, operation] of [
+      [`<details><summary>Details</summary></details>;`, "details"],
+      [
+        `const key = 'aria-expanded'; const attrs = {[key]: props.value}; const f = () => ({ ...attrs }); <button {...(f() as any)} />;`,
+        "aria-expanded",
+      ],
+      [
+        `function Button(p) { return <button {...p} />; } <Button aria-controls="region" />;`,
+        "aria-controls",
+      ],
+      [
+        `import {ActionButton as Run} from '@otk/ui'; const args = {expanded: true}; <Run {...args} />;`,
+        "expanded",
+      ],
+      [
+        `import Run from './ActionButton.tsx'; const params = { onToggle() {} }; <Run {...params} />;`,
+        "onToggle",
+      ],
+      [
+        `import Run from './ActionButton.tsx'; function W(p) {return <Run {...p} />;} <W expanded={true} />;`,
+        "expanded",
+      ],
+      [
+        `const glyph = () => props.open ? '[-]' : '[+]'; <span>{glyph()}</span>;`,
+        "custom [+]/[-] glyph",
+      ],
+      [
+        `const klass = ['other', {'otk-disclosure-icon': true}]; <span class={klass} />;`,
+        "disclosure box class",
+      ],
+      [
+        `export { local as DisclosureToggle }; function local() {return <span/>;}`,
+        "retired disclosure export",
+      ],
+      [
+        `const key = 'aria-expanded'; el?.setAttribute?.(key, 'true');`,
+        "aria-expanded",
+      ],
+      [
+        `const name = 'removeAttribute'; const remove = el[name]; remove?.('aria-expanded');`,
+        "aria-expanded",
+      ],
+      [`const field = 'ariaExpanded'; el[field] = 'true';`, "ariaExpanded"],
+      [
+        `const attrs = { ariaExpanded: 'false' }; Object.assign(el, attrs);`,
+        "ariaExpanded",
+      ],
+      [
+        `const attrs = { popovertarget: 'menu' }; <button {...attrs} />;`,
+        "popovertarget",
+      ],
+      [`const { togglePopover: toggle } = panel; toggle?.();`, "togglePopover"],
+      [`<section popover="auto" id="x" />;`, "popover"],
+      [`<button attr:aria-expanded="true" />;`, "aria-expanded"],
+      [
+        `import {Dynamic as Html} from '@solidjs/web'; <Html component="details" />;`,
+        "Html",
+      ],
+    ]
+  ) {
+    assert(
+      disclosureRule(source).some((d) => d.operation === operation),
+      source,
+    );
+  }
+});
+
+Deno.test("S9 follows a text-only fold's write to the same visibility state", () => {
+  const cases = [
+    `import {createSignal as signal, Show as Region} from 'solid-js';
+     function Form() {
+       const [extra, write] = signal(false);
+       const paint = () => extra();
+       function update() { write((last) => !last); }
+       const wiring = { onClick: () => update() };
+       return <><button {...wiring}>Decline with feedback</button>
+         <Region when={paint()}><textarea /></Region></>;
+     }`,
+    `import * as Solid from 'solid-js'; import * as Stores from 'solid-js/store';
+     const {createStore: make} = Stores;
+     const [local, update] = make({note: false});
+     const key = 'note';
+     const flip = () => update(key, !local[key]);
+     <><button on:click={flip}>Details</button><div inert={!local.note} /></>;`,
+    `let next = false;
+     function flip() { next = !next; }
+     <><button onClick={flip}>Extra</button>{next && <p>More</p>}</>;`,
+    `import {createSignal} from 'solid-js';
+     const [x, set] = createSignal(false);
+     <><button onClick={() => set(true)}>Open</button>
+       <section hidden={!x()}><button onClick={() => set(false)}>Close</button></section></>;`,
+    `import {createSignal} from 'solid-js';
+     function Button(p) {return <button onClick={() => p.change()}>More</button>;}
+     const [x, write] = createSignal(false);
+     const face = { change: () => write(!x()) };
+     <><Button {...face} /><div hidden={!x()}/></>;`,
+  ];
+  for (const source of cases) {
+    assert(
+      disclosureRule(source).some((d) =>
+        d.operation.startsWith("local reversible")
+      ),
+      source,
+    );
+  }
+  assertEquals(
+    disclosureRule(`import {createSignal} from 'solid-js';
+    const [value, choose] = createSignal(false);
+    const [hover, setHover] = createSignal(false);
+    return <><button onClick={() => choose(!value())} onPointerEnter={() => setHover(true)}
+      aria-pressed={value()} />
+      <span hidden={!hover()}><output>{value()}</output></span></>;`),
+    [],
+  );
+  assertEquals(
+    disclosureRule(`import {createSignal, Show} from 'solid-js';
+    const [pending, publish] = createSignal(false);
+    async function send() {
+      publish(true);
+      try { await submit(); } finally { publish(false); }
+    }
+    return <><button onClick={() => void send()}>Send</button>
+      <Show when={!pending()}><input /></Show></>;`),
+    [],
+  );
+});
+
+Deno.test("S9 follows direct re-exports, rejects fabricated ports and reports the staged operation", () => {
+  const file = "packages/ui/components/Renamed.tsx";
+  const barrel = "packages/ui/components/barrel.ts";
+  const source = `import * as Ports from './barrel.ts';
+    const {Fold, bind} = Ports;
+    function Good() {
+      const owner = bind('failureDetails', {id: 'x'});
+      const attrs = {binding: owner};
+      return <Fold {...attrs} hasContent={() => true} />;
+    }
+    function Bad(bind) {
+      const owner = bind('failureDetails', {id: 'x'});
+      return <Fold binding={owner as DisclosureState} />;
+    }`;
+  const findings = inspect(
+    new Map([[file, source], [
+      barrel,
+      `export {BoundDisclosure as Fold, useDisclosure as bind} from './Disclosure.tsx';`,
+    ]]),
+  )
+    .filter(({ rule }) => rule === "S9");
+  assertEquals(
+    findings.map((
+      { path, line, column, operation },
+    ) => [path, line, column, operation]),
+    [[file, 10, 20, "unowned fold binding"]],
+  );
+  assertEquals(render(findings, 2, () => {}, "report"), 1);
+  assertEquals(
+    report(findings, 2).diagnostics[0].name,
+    "no-hand-rolled-disclosure",
+  );
+  assertEquals(report(findings, 2).byRule.S9, 1);
+  assertEquals(
+    disclosureRule(
+      `import {SurfaceDisclosure as Trigger} from './Disclosure.tsx';
+    import type {TerminalBox} from '@otk/client';
+    function Control(box: TerminalBox) {
+      const port = {get expanded() {return box.mode === 'expanded'}, target: 'dock',
+        setExpanded(next) {next ? box.expand() : box.collapse()} };
+      return <Trigger mode="terminal" face="size" port={port} />;
+    }`,
+    ),
+    [],
+  );
+  assertEquals(
+    disclosureRule(`import {BoundDisclosure} from './Disclosure.tsx';
+    import type {DisclosureState} from '@otk/client';
+    function Tree() {
+      type Row = { port: DisclosureState } & ({ kind: 'branch' } | {kind: 'root'});
+      function RowTrigger(row: { item: Extract<Row, { kind: 'branch' }> & {depth: number} }) {
+        return <BoundDisclosure binding={row.item.port} />;
+      }
+    }`),
+    [],
+  );
+  for (
+    const source of [
+      `import {SurfaceDisclosure as Trigger} from './Disclosure.tsx';
+     import {createSignal} from 'solid-js'; const [x, set] = createSignal(false);
+     const port = { get expanded() { return x(); }, target: 'body', setExpanded: set };
+     <Trigger {...({mode: 'terminal', port} as any)} />;`,
+      `import {BoundDisclosure} from './Disclosure.tsx';
+     import type {DisclosureState} from '@otk/client';
+     const binding: DisclosureState = {open: () => true, set: () => {}};
+     <BoundDisclosure binding={binding} />;`,
+    ]
+  ) {
+    assert(
+      disclosureRule(source).some((d) => d.operation.startsWith("unowned")),
+      source,
+    );
+  }
+});
+
+Deno.test("S9 admits non-fold relationships and the one real Popover publication", () => {
+  const picker = `import Popover from './surface/Popover.tsx';
+    import {createSignal} from 'solid-js';
+    function Lookup() {
+      const [handle, attach] = createSignal();
+      const open = () => handle()?.expanded() ?? false;
+      return <Popover control={attach}>
+        <input role="combobox" aria-expanded={open() ? 'true' : 'false'} aria-controls="results" />
+        <div id="results" role="listbox" />
+      </Popover>;
+    }`;
+  assertEquals(disclosureRule(picker), []);
+  assert(
+    disclosureRule(
+      picker.replace("control={attach}", "onOpen={() => attach(true)}"),
+    ).length > 0,
+  );
+  assert(
+    disclosureRule(picker.replace("'./surface/Popover.tsx'", "'./fake.tsx'"))
+      .length > 0,
+  );
+  assertEquals(
+    disclosureRule(`
+    <><button role="tab" aria-controls="panel" aria-selected={active()} onClick={select} />
+      <div role="scrollbar" aria-controls="viewport" aria-valuenow={position()} />
+      <a href="/resource" aria-describedby="help">Resource</a>
+      <span role="tooltip" id="help">Help</span><dialog open={modal()} /></>;
+    const bar = document.createElement('div');
+    bar.setAttribute('role', 'scrollbar'); bar.setAttribute('aria-controls', 'output');`),
+    [],
+  );
+  assertEquals(
+    disclosureRule(
+      `function DisclosureButton() {
+    return <button aria-expanded="true" popovertarget="panel" />;
+  }`,
+      "packages/ui/components/Disclosure.tsx",
+    ),
+    [],
+  );
+  assert(
+    disclosureRule(
+      `function NotDisclosureButton() {
+    return <button aria-expanded="true" />;
+  }`,
+      "packages/ui/components/Disclosure.tsx",
+    ).length > 0,
+  );
+  assertEquals(
+    disclosureRule(
+      `function useDisclosure() { return registry.bind(); }
+    export default function Disclosure() { const binding = useDisclosure();
+      return <BoundDisclosure binding={binding} />; }
+    function BoundDisclosure(props) { return props.children; }
+  `,
+      "packages/ui/components/Disclosure.tsx",
+    ),
+    [],
+  );
+});
+
+Deno.test("S9 rejects a second body choice even alongside a genuine surface owner", () => {
+  const terminal =
+    `import {SurfaceDisclosure as Trigger} from './Disclosure.tsx';
+    import {createSignal} from 'solid-js';
+    import type {TerminalBox} from '@otk/client';
+    function C(box: TerminalBox, other: TerminalBox) {
+      const [copy] = createSignal(box.mode === 'expanded');
+      return <Trigger mode="terminal" port={{target: 'dock',
+        get expanded() { return READ; }, setExpanded(next) { RECEIVER.setVisible(next); }}} />;
+    }`;
+  for (
+    const source of [
+      terminal.replace("READ", "copy() || box.mode === 'expanded'").replace(
+        "RECEIVER",
+        "box",
+      ),
+      terminal.replace("READ", "box.mode === 'expanded'").replace(
+        "RECEIVER",
+        "other",
+      ),
+    ]
+  ) {
+    assert(
+      disclosureRule(source).some((d) =>
+        d.operation === "unowned surface port"
+      ),
+      source,
+    );
+  }
+  const popup = `import Popover from './surface/Popover.tsx';
+    import {createSignal, Show} from 'solid-js';
+    const [ready, publish] = createSignal(false);
+    <Popover onOpen={() => publish(true)} onClose={() => publish(false)}>
+      <Show when={ready()}><div /></Show>
+    </Popover>;`;
+  assertEquals(disclosureRule(popup).length, 2);
+});
+
 Deno.test("S8 blocks raw exceptions in labels and imperative writes", () => {
   const findings = on(`function C(element: HTMLElement) {
   try { run(); } catch (cause) {
