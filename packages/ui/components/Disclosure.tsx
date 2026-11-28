@@ -118,7 +118,7 @@ export function useDisclosureOwner() {
 }
 
 function DisclosureIcon(
-  props: { open?: boolean; continuation?: boolean },
+  props: { open?: boolean; continuation?: boolean; chevron?: boolean },
 ): Element {
   return (
     <span
@@ -127,13 +127,22 @@ function DisclosureIcon(
       }]}
       aria-hidden="true"
     >
-      <svg viewBox="0 0 9 9" fill="none">
-        <rect x=".5" y=".5" width="8" height="8" />
-        <path d="M2.5 4.5h4" />
-        <Show when={!props.open}>
-          <path d="M4.5 2.5v4" />
-        </Show>
-      </svg>
+      <Show
+        when={props.chevron}
+        fallback={
+          <svg viewBox="0 0 9 9" fill="none">
+            <rect x=".5" y=".5" width="8" height="8" />
+            <path d="M2.5 4.5h4" />
+            <Show when={!props.open}>
+              <path d="M4.5 2.5v4" />
+            </Show>
+          </svg>
+        }
+      >
+        <svg viewBox="0 0 9 9" fill="none">
+          <path d={props.open ? "m1.5 6 3-3 3 3" : "m1.5 3 3 3 3-3"} />
+        </svg>
+      </Show>
     </span>
   );
 }
@@ -352,6 +361,9 @@ function arrowIntent(event: KeyboardEvent, target: EventTarget | undefined) {
 interface FoldProps {
   kind: DisclosureKind;
   variant: "label" | "meta" | "compact" | "pill";
+  /** A preview's More/Less control extends already-visible content. */
+  indicator?: "chevron";
+  framed?: boolean;
   tone?: "danger";
   label: string;
   accessibleLabel?: string;
@@ -494,6 +506,7 @@ export function BoundDisclosure(
           "is-outgoing": !slot && props.outgoing,
           "is-track-aligned": props.trackAligned,
           "is-meta": props.variant === "meta",
+          "is-framed": props.framed,
           "is-compact": props.variant === "compact",
           "is-pill": props.variant === "pill",
           "has-compact-meta": inCompactTrack(),
@@ -516,6 +529,7 @@ export function BoundDisclosure(
       >
         <DisclosureIcon
           open={visible()}
+          chevron={props.indicator === "chevron"}
           continuation={!slot && (props.kind === "activity" ||
             props.kind === "silent" || props.kind === "recordKinds" ||
             props.kind === "failureDetails")}

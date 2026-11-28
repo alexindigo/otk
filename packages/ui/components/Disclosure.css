@@ -165,3 +165,11 @@
   max-block-size: 100%;
   border-inline-start: 1px dotted var(--otk-fg-3);
 }
+
+.otk-disclosure-button.is-framed {
+  --disclosure-gutter: var(--tree-box-size);
+  padding-inline: var(--space-2);
+}
+.otk-disclosure-button.is-framed > .otk-disclosure-icon svg {
+  color: inherit;
+}

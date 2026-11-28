@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createContext, type Element, useContext } from "solid-js";
+import type { LiveClock } from "../components/live-clock.ts";
 import type {
   ApprovalModel,
   DirectoryCatalogLease,
@@ -60,6 +61,7 @@ export interface SessionPorts {
   shells?(): RunningShells | undefined;
   trail?(): TrailModel | undefined;
   liveWork?: LiveWorkOwner;
+  liveClock?: LiveClock;
   delivery?: SessionDelivery;
   stopHelper?(id: string): Promise<void>;
   clearFinished?(task: string): Promise<void>;

@@ -36,39 +36,7 @@
   }
 }
 .otk-takeover-signal {
-  --dot: calc(3 * var(--otk-unit));
-  --pitch: calc(8 * var(--otk-unit));
-  --light: calc(180 * var(--otk-unit));
-  block-size: var(--pitch);
+  --rail-ink: color-mix(in srgb, var(--takeover-signal) 55%, transparent);
+  --rail-sweep-ink: var(--takeover-signal);
   margin-block: calc(2 * var(--otk-unit)) var(--space-1);
-  display: grid;
-  grid-template: 100% / var(--light);
-  overflow: clip;
-  container-type: inline-size;
-  background: color-mix(in srgb, var(--takeover-signal) 55%, transparent);
-  mask: radial-gradient(
-    circle calc(var(--dot) / 2 + .5px),
-    #000 calc(var(--dot) / 2 - .5px),
-    transparent
-  ) 0 50% / var(--pitch) var(--pitch) space no-repeat;
-}
-.otk-takeover-signal > i {
-  grid-area: 1 / 1;
-  background: linear-gradient(to right, transparent, var(--takeover-signal) 70%,
-    color-mix(in srgb, var(--takeover-signal) 30%, white) 92%, transparent);
-  translate: calc(-1 * var(--light)) 0;
-  animation: otk-takeover-sweep 1.6s ease-out 1 both;
-}
-@keyframes otk-takeover-sweep {
-  to {
-    translate: 100cqi 0;
-  }
-}
-:root[data-otk-animations-off] .otk-takeover-signal > i {
-  display: none;
-}
-@media (prefers-reduced-motion: reduce) {
-  .otk-takeover-signal > i {
-    display: none;
-  }
 }

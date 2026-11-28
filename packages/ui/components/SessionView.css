@@ -98,6 +98,7 @@
   /* A live transcript's demand comes from its viewport. Its rows cannot
      size that viewport, even when no notification layer is mounted. */
   contain: size;
+  container: transcript-viewport / size;
 }
 
 /* The content pane excludes the composer. A visible dock fills one half;

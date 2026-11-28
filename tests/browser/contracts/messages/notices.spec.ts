@@ -231,7 +231,7 @@ test.describe("V2 records", () => {
     );
     await expect(compaction).toContainText("Context compacted");
     await expect(compaction).toContainText("439.7K to 2.9K tokens");
-    await compaction.locator(".otk-tool-toggle").click();
+    await compaction.locator(".otk-boundary-plate").click();
     await expect(compaction.locator("strong")).toHaveText("Compaction summary");
     await expect(page.locator('[data-native-record="opencode-v2/retry"]'))
       .toContainText("Retry scheduled - attempt 2");

@@ -30,7 +30,7 @@ const semanticLengths: Record<string, RegExp> = {
   "packages/ui/components/ActivityIndicator.css": /^--activity-size$/,
   "packages/ui/components/ConnectionLight.css": /^--connection-size$/,
   "packages/ui/components/StatusLight.css": /^--lamp-size$/,
-  "packages/ui/components/LiveLink.css": /^--live-link-light$/,
+  "packages/ui/components/DotRail.css": /^--live-link-light$/,
 };
 
 // Individual artwork dimensions, not layout exceptions. Match the declaration

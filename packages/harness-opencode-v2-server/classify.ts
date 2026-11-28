@@ -157,6 +157,8 @@ function nativeOutcomeTime(raw: NativeMessage) {
   });
 }
 /** Total native-record classifier. Snapshot, live, inbox and recovery use it. */
+export const interruptionRecord = "opencode-v2/interrupted";
+
 export function mapMessage(
   raw: NativeMessage,
   sessionID: string,
@@ -268,7 +270,7 @@ function deriveMessage(
       parts.push({
         kind: "external",
         id: `${raw.id}:interrupted`,
-        name: "opencode-v2/interrupted",
+        name: interruptionRecord,
         source: nativeSource("interrupted", raw.error),
         activity: {
           kindLabel: "Interruption",
