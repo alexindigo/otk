@@ -68,8 +68,8 @@ import {
   registerGenericTool,
   registerPatchTool,
   registerTaskDialogs,
-  registerToastChannel,
   registerTextPart,
+  registerToastChannel,
   registerToolPart,
   registerUnknownPart,
   RightPanel,
@@ -79,10 +79,10 @@ import {
   Sidebar,
   solidState,
   TimeText,
+  Toasts,
   ToolLine,
   ToolOutput,
   ToolPath,
-  Toasts,
   TranscriptContext,
   UiProvider,
   VisualSettings,
@@ -244,7 +244,11 @@ export function PickerLifetime(): Element {
 
 export function LayoutTabs(props: { onTheme(id: string): void }): Element {
   const commands = new CommandHub();
-  const hub = new NotificationHub(() => ({ channels: ["toast"] }), () => Promise.resolve(), () => {});
+  const hub = new NotificationHub(
+    () => ({ channels: ["toast"] }),
+    () => Promise.resolve(),
+    () => {},
+  );
   const toast = registerToastChannel(hub);
   const reportOperation: OperationReportPort = (report) => {
     const note = operationFailureNote(report);

@@ -144,7 +144,10 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
               const part = await upload(file);
               patch({ part, pending: false });
             } catch (error) {
-              if (error instanceof RequestFailure && error.failure.code === "attachment.upload-size") {
+              if (
+                error instanceof RequestFailure &&
+                error.failure.code === "attachment.upload-size"
+              ) {
                 patch({ pending: false, validation: "upload-size" });
                 continue;
               }

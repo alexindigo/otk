@@ -406,18 +406,7 @@ export default function Message(
             </Show>
           </MessageFooter>
           <Show when={props.send?.phase === "failed"}>
-            <Show
-              when={failedSend().feedback}
-              fallback={<ChromeMeta>Not sent</ChromeMeta>}
-            >
-              {(feedback) => (
-                <FeedbackStatus
-                  class="otk-send-failure"
-                  intrinsic
-                  feedback={feedback()}
-                />
-              )}
-            </Show>
+            <ChromeMeta>Not sent</ChromeMeta>
           </Show>
         </Show>
         <Show when={assistant()}>

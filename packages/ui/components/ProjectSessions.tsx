@@ -157,7 +157,9 @@ export default function ProjectSessions(props: {
   });
   const run = (promise: Promise<unknown>) => {
     const target = props.project;
-    void promise.catch((cause) => report(cause, { actionLabel: "Opening session", target }));
+    void promise.catch((cause) =>
+      report(cause, { actionLabel: "Opening session", target })
+    );
   };
   const hierarchy = createSessionTree();
   const collection = createMemo(() => props.collection?.(query()));

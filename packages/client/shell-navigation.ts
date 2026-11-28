@@ -537,7 +537,10 @@ export function createShellNavigation(o: {
         } catch (error) {
           if (o.reportOperation) {
             o.reportOperation(operationFailure(error, {
-              facts: { actionLabel: "Creating session", target: { sidecarId, directory } },
+              facts: {
+                actionLabel: "Creating session",
+                target: { sidecarId, directory },
+              },
               taskID: task?.id,
             }));
           } else if (intent === revision) fail(error);

@@ -3,10 +3,7 @@ import { commandHints } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import { bindFeedback } from "../state/feedback.ts";
-import {
-  createPrimaryAction,
-  requestIdle,
-} from "@otk/client";
+import { createPrimaryAction, requestIdle } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import "./PermissionDock.css" with { type: "text" };
@@ -31,7 +28,11 @@ import {
 } from "solid-js";
 import type { PermissionRequest } from "@otk/protocol";
 import type { PermissionReply } from "@otk/protocol";
-import { ownedCommand, useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
+import {
+  ownedCommand,
+  useCommandPorts,
+  useOperationReporter,
+} from "../keyboard/context.tsx";
 import { type SessionPorts, useSessionPorts } from "../registries/session.tsx";
 import { oldestPermission } from "@otk/client";
 import TakeoverHeader from "./TakeoverHeader.tsx";
@@ -180,7 +181,10 @@ function RequestDock(
       if (active) props.onDirty(false);
     } catch (error) {
       if (feedback) feedback.fail(error);
-      report(error, { actionLabel: "Sending permission response", target: session?.failureTarget?.() });
+      report(error, {
+        actionLabel: "Sending permission response",
+        target: session?.failureTarget?.(),
+      });
     } finally {
       if (active) setPending(false);
     }

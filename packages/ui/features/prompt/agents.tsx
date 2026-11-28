@@ -18,6 +18,7 @@ import ListPicker, {
   PickerStatus,
 } from "../../components/ListPicker.tsx";
 import { StarIcon } from "../../components/ChromeIcons.tsx";
+import ActionButton from "../../components/ActionButton.tsx";
 import { bindComposerSelection } from "./catalog.ts";
 import {
   ModelLabel,
@@ -138,13 +139,19 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
           <Show when={catalog.error}>
             <PickerStatus>
               <span>Choices unavailable</span>
-              <button
-                type="button"
-                {...tooltip("Agent/model list - fetch a fresh copy of the catalog.")}
-                onClick={() => void retry().catch(ctx.fail)}
+              <ActionButton
+                tooltip="Agent/model list - fetch a fresh copy of the catalog."
+                action={{
+                  availability: () => ({ available: true }),
+                  subscribe: () => () => {},
+                  run: async () => {
+                    await retry();
+                    return { kind: "shown" };
+                  },
+                }}
               >
                 Retry
-              </button>
+              </ActionButton>
             </PickerStatus>
           </Show>
           <Show when={!catalog.loading && !catalog.error}>

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import { sessionSummary } from "@otk/client";
-import {
-  exactCount,
-  folderName,
-} from "@otk/client";
+import { exactCount, folderName } from "@otk/client";
 import "./ProjectTabs.css" with { type: "text" };
 import { selection, sessionState } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
@@ -113,7 +110,9 @@ export default function ProjectTabs(props: {
     sessionID?: string,
   ) => {
     const target = { ...props.project, sessionID };
-    void action.catch((cause) => reportOperation(cause, { actionLabel, target }, { taskID }));
+    void action.catch((cause) =>
+      reportOperation(cause, { actionLabel, target }, { taskID })
+    );
   };
   const select = ownedAction("tabs.select", (tab: InboxTab) => {
     if (tab.kind === "phantom") {
@@ -456,13 +455,25 @@ export default function ProjectTabs(props: {
                   if (!editing()) {
                     const value = tab();
                     const taskID = value.kind === "task" ? value.id : undefined;
-                    const sessionID = taskID ? props.model.sessionFor(taskID) : value.id;
-                    run(select(value), "Changing session tabs", taskID, sessionID);
+                    const sessionID = taskID
+                      ? props.model.sessionFor(taskID)
+                      : value.id;
+                    run(
+                      select(value),
+                      "Changing session tabs",
+                      taskID,
+                      sessionID,
+                    );
                   }
                 },
                 onDblClick: () =>
                   !editing() && tab().kind === "phantom" &&
-                  run(pin(tab().id), "Pinning session as task", undefined, tab().id),
+                  run(
+                    pin(tab().id),
+                    "Pinning session as task",
+                    undefined,
+                    tab().id,
+                  ),
               }));
               return (
                 <div
@@ -626,7 +637,8 @@ export default function ProjectTabs(props: {
                 {...tooltip(
                   "New session - start a conversation in the current project.",
                 )}
-                onClick={() => run(createSession(), "Creating session", active()?.id)}
+                onClick={() =>
+                  run(createSession(), "Creating session", active()?.id)}
               >
                 <PlusIcon /> Session
               </button>

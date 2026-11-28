@@ -1341,9 +1341,14 @@ export default function Shell(
               />
             </div>
             <Show when={root()}>
-              <Portal mount={modalLayer() ?? transcriptLayer() ?? root()}>
+              <Portal
+                mount={modalLayer() ??
+                  (sheet() ? root() : transcriptLayer() ?? root())}
+              >
                 <Toasts
-                  layout={!modalLayer() && transcriptLayer() ? "layer" : undefined}
+                  layout={!modalLayer() && !sheet() && transcriptLayer()
+                    ? "layer"
+                    : undefined}
                   model={notifications.toast}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}

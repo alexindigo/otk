@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import {
-  createFailurePresenter,
-  createFormIntent,
-} from "@otk/client";
+import { createFailurePresenter, createFormIntent } from "@otk/client";
 import "./Form.css" with { type: "text" };
 import {
   createContext,
@@ -22,7 +19,11 @@ import ActionSlot from "./ActionSlot.tsx";
 import Select, { type SelectProps } from "./Select.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 const FormContext = createContext<
-  | { pending(): boolean; invalid(): { name: string; text: string } | undefined; feedbackID: string }
+  | {
+    pending(): boolean;
+    invalid(): { name: string; text: string } | undefined;
+    feedbackID: string;
+  }
   | null
 >(null);
 export default function Form(
@@ -80,9 +81,17 @@ export default function Form(
     if (pending()) return;
     const form = event.currentTarget as HTMLFormElement;
     for (const field of form.elements) {
-      if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement) || !field.willValidate || field.validity.valid) continue;
-      const reason = field.validity.valueMissing ? "Fill in this field."
-        : field.validity.typeMismatch && field instanceof HTMLInputElement && field.type === "url" ? "Enter a complete URL, including http:// or https://."
+      if (
+        !(field instanceof HTMLInputElement ||
+          field instanceof HTMLTextAreaElement ||
+          field instanceof HTMLSelectElement) ||
+        !field.willValidate || field.validity.valid
+      ) continue;
+      const reason = field.validity.valueMissing
+        ? "Fill in this field."
+        : field.validity.typeMismatch && field instanceof HTMLInputElement &&
+            field.type === "url"
+        ? "Enter a complete URL, including http:// or https://."
         : field.validationMessage;
       setInvalid({ name: field.name, text: reason });
       field.focus();

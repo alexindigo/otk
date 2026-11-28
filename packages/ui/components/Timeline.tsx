@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import "./Timeline.css" with { type: "text" };
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  Show,
-} from "solid-js";
+import { createEffect, createMemo, createSignal, Show } from "solid-js";
 import type { CollectionState, Selection, TimelinePrompt } from "@otk/client";
 import { useOperationReporter } from "../keyboard/context.tsx";
 import { contextTarget } from "./context-target.ts";
@@ -92,7 +87,10 @@ export default function Timeline(props: {
     try {
       await action();
     } catch (error) {
-      report(error, { actionLabel: "Revealing prompt in conversation", target });
+      report(error, {
+        actionLabel: "Revealing prompt in conversation",
+        target,
+      });
     }
   };
   return (

@@ -108,17 +108,20 @@ function Request(
   const pending = () => response()?.state === "sending";
   const feedback = () => {
     const state = response();
-    if (!state?.feedback) return;
+    if (!state) return;
     return state.state === "failed" && state.canResend
       ? {
-        ...state.feedback,
+        kind: "info" as const,
+        text: "Answer kept",
         action: {
           label: "Retry response",
           description: "Question response - send these answers again.",
           run: () => void reply(state.answers?.map((answer) => [...answer])),
         },
       }
-      : state.feedback;
+      : state.state === "sending"
+      ? { kind: "pending" as const, text: "Sending answer..." }
+      : undefined;
   };
   let card!: HTMLElement,
     advance!: HTMLButtonElement,

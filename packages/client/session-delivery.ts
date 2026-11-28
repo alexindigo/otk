@@ -11,6 +11,8 @@ import type { Selection } from "./session.ts";
 import {
   errorFeedback,
   failureValue,
+  operationFailure,
+  type OperationReportPort,
   presentFailure,
 } from "./failure-features.ts";
 import type { Feedback } from "./failures.ts";
@@ -73,6 +75,7 @@ export interface SessionDelivery {
 /** Source-free submission receipts borrow the canonical projection and read owner. */
 export function createSessionDelivery(input: {
   target: Selection;
+  reportOperation?: OperationReportPort;
   title(): string | undefined;
   transcript(): TranscriptOwner | undefined;
   withdraw?(messageID: string): Promise<WithdrawReceipt>;
@@ -141,6 +144,32 @@ export function createSessionDelivery(input: {
     const restored = observe(id, outcome);
     const pending = outcomes.get(id);
     if (!pending) return restored;
+    if (
+      outcome.kind === "unconfirmed" ||
+      outcome.kind === "failed" && outcome.certainty === "uncertain"
+    ) {
+      const facts = {
+        actionLabel: "Sending message",
+        reason: outcome.reason,
+        target: { ...input.target, label: input.title() },
+        outcome: "unknown" as const,
+        recovery:
+          "Check the session's latest messages before sending it again.",
+      };
+      input.reportOperation?.(
+        operationFailure(
+          new RequestFailure(
+            outcome.failure ?? {
+              code: "send.unconfirmed",
+              diagnosticID: id,
+              retry: "none",
+              facts,
+            },
+          ),
+          { facts, occurrence: id },
+        ),
+      );
+    }
     outcomes.delete(id);
     pending.resolve(outcome);
     update(id, (receipt) => receipt.outcome = outcome);

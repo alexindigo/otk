@@ -30,6 +30,7 @@ import {
   type InputGuard,
   keyedReload,
   type ListInteraction,
+  operationFailure,
   permissionTool,
   type ProjectSelection,
   route,
@@ -153,6 +154,20 @@ export function createShellState(
     `otk.disclosure.program:${JSON.stringify([scope, id])}`;
   const disclosures = createDisclosures({
     factory: solidState,
+    onSaveFailure: (kind, { scope, id }, cause) =>
+      o.reportOperation(operationFailure(cause, {
+        facts: {
+          actionLabel: "Saving tree layout",
+          target: kind === "projectBranch"
+            ? { sidecarId: scope, directory: id }
+            : kind === SESSION_TREE_DISCLOSURES.session
+            ? { sidecarId: scope, sessionID: id }
+            : kind === SESSION_TREE_DISCLOSURES.task
+            ? { sidecarId: scope }
+            : undefined,
+        },
+        taskID: kind === SESSION_TREE_DISCLOSURES.task ? id : undefined,
+      })),
     durable: {
       [SESSION_TREE_DISCLOSURES.session]: treeStore("session"),
       [SESSION_TREE_DISCLOSURES.task]: treeStore("task"),
@@ -420,6 +435,7 @@ export function createShellState(
   });
   const actions = createSessionActions({
     promptCommitted: o.promptCommitted,
+    reportOperation: o.reportOperation,
     resources,
     session,
     current,

@@ -4,7 +4,11 @@ import "./KeysHelp.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { createSignal, For, onSettled, Show } from "solid-js";
 import { comboFromEvent, type Keymap } from "../keyboard/keys.ts";
-import { ownedCommand, useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
+import {
+  ownedCommand,
+  useCommandPorts,
+  useOperationReporter,
+} from "../keyboard/context.tsx";
 import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
 export default function KeysHelp(props: {

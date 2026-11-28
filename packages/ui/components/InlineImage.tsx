@@ -44,7 +44,10 @@ const unsupported: ClientImageFailure = {
 function Unavailable(
   props: { alt: string; source: string; local?: LocalSource; fact: Failed },
 ) {
-  const reason = () => props.fact.reason === "load-failed" ? "Image unavailable" : imageReason(props.fact);
+  const reason = () =>
+    props.fact.reason === "load-failed"
+      ? "Image unavailable"
+      : imageReason(props.fact);
   return (
     <span class="otk-inline-image-unavailable" title={props.source}>
       <span

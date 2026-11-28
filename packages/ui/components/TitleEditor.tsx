@@ -68,9 +68,7 @@ export default function TitleEditor(
         placeholder={props.placeholder}
         readonly={props.owner.state.pendingTitle !== undefined}
         aria-describedby={errorID}
-        aria-invalid={props.owner.state.invalid
-          ? "true"
-          : undefined}
+        aria-invalid={props.owner.state.invalid ? "true" : undefined}
         maxlength={props.maxLength}
         value={title()}
         onInput={(event) => props.owner.edit(event.currentTarget.value)}

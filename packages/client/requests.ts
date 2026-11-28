@@ -784,7 +784,9 @@ export class RequestTracker {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
-  observeOperations(listener: (state: Readonly<OperationState>) => void): () => void {
+  observeOperations(
+    listener: (state: Readonly<OperationState>) => void,
+  ): () => void {
     this.#operationListeners.add(listener);
     return () => this.#operationListeners.delete(listener);
   }

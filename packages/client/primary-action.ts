@@ -99,7 +99,11 @@ export interface ComposerFacts extends SessionActivity {
   supported: boolean;
   stopSupported: boolean;
   content: boolean;
-  chips: readonly { pending?: boolean; error?: unknown }[];
+  chips: readonly {
+    pending?: boolean;
+    error?: unknown;
+    validation?: "upload-size";
+  }[];
   sending: boolean;
   /** Explicit local commands are input, not a native submission. */
   local?: boolean;

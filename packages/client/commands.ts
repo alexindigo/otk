@@ -237,13 +237,35 @@ export class CommandHub {
     args?: unknown,
     context: CommandContext = this.context(),
   ): Promise<R> {
-    return await this.#invoke<R>(id, args, context, false, this.#commands.get(id)?.title);
+    return await this.#invoke<R>(
+      id,
+      args,
+      context,
+      false,
+      this.#commands.get(id)?.title,
+    );
   }
-  async #invoke<R>(id: string, args: unknown, context: CommandContext, confirmed: boolean, title?: string): Promise<R> {
-    const fields = args && typeof args === "object" ? args as Record<string, unknown> : {};
-    const sidecar = typeof fields.sidecarId === "string" ? fields.sidecarId : context.sidecar;
+  async #invoke<R>(
+    id: string,
+    args: unknown,
+    context: CommandContext,
+    confirmed: boolean,
+    title?: string,
+  ): Promise<R> {
+    const fields = args && typeof args === "object"
+      ? args as Record<string, unknown>
+      : {};
+    const sidecar = typeof fields.sidecarId === "string"
+      ? fields.sidecarId
+      : context.sidecar;
     const facts = requestFailureFacts(id, args, sidecar);
-    const target = { ...facts.target, sessionID: facts.target?.sessionID ?? (sidecar === context.sidecar && !facts.target?.directory ? context.session : undefined) };
+    const target = {
+      ...facts.target,
+      sessionID: facts.target?.sessionID ??
+        (sidecar === context.sidecar && !facts.target?.directory
+          ? context.session
+          : undefined),
+    };
     const report = this.#commands.get(id)?.scope !== "control";
     try {
       return await this.#run<R>(id, args, context, confirmed);
@@ -362,7 +384,13 @@ export class CommandHub {
       item.key === action.key
     );
     if (!current) throw new Error("This action is no longer available.");
-    return await this.#invoke<R>(current.id, current.args, this.context(), true, current.title);
+    return await this.#invoke<R>(
+      current.id,
+      current.args,
+      this.context(),
+      true,
+      current.title,
+    );
   }
   /** Data-only menu projection; execution always rechecks the ordinary command. */
   contextActions(

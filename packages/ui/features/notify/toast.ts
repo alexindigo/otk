@@ -83,9 +83,11 @@ export function registerToastChannel(
       }
       const next = { note, delivery };
       const items = store.state.items;
-      setItems(items.some((item) => item.note.id === note.id)
-        ? items.map((item) => item.note.id === note.id ? next : item)
-        : [next, ...items]);
+      setItems(
+        items.some((item) => item.note.id === note.id)
+          ? items.map((item) => item.note.id === note.id ? next : item)
+          : [next, ...items],
+      );
     },
   });
   return {

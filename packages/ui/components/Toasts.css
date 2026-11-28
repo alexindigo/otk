@@ -67,6 +67,9 @@
 }
 .otk-toast-action {
   font-size: var(--text-meta);
+  display: grid;
+  place-items: center;
+  line-height: var(--line-meta);
 }
 .otk-toasts-pager {
   /* The paging control borrows the cards' width; it never widens the cards. */

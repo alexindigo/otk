@@ -92,6 +92,7 @@ export function createSessionActions(o: {
     & Pick<ClientSession, "state">
     & Partial<Pick<ClientSession, "transcripts">>;
   factory?: StateFactory;
+  reportOperation?: import("./failure-features.ts").OperationReportPort;
   promptCommitted?(message: import("@otk/protocol").UserMessage): void;
   current: CurrentClient;
   revertReady?(target: Selection): Promise<void> | undefined;
@@ -134,6 +135,7 @@ export function createSessionActions(o: {
     if (!value) {
       value = createSessionDelivery({
         target: { ...target },
+        reportOperation: o.reportOperation,
         factory: o.factory,
         title: () => resources.entry(target.sidecarId, target.sessionID)?.title,
         transcript: () => session.transcripts?.get(target),

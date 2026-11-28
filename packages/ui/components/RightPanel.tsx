@@ -35,7 +35,8 @@ export default function RightPanel(props: {
     views().find((v) => v.id === props.layout.rightView) ?? views()[0]
   );
   const report = useOperationReporter();
-  const fail = (cause: unknown) => report(cause, { actionLabel: "Saving panel layout" });
+  const fail = (cause: unknown) =>
+    report(cause, { actionLabel: "Saving panel layout" });
   const bounds = SHELL_WIDTHS.right;
   const collapsed = () => props.layout.rightCollapsed;
   const sheet = () => props.presentation === "sheet";

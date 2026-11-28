@@ -17,7 +17,8 @@ export default function ProjectLocation(props: {
   catalog?: DirectoryCatalogLease;
 }) {
   const lease = props.catalog;
-  const shell = useShellPorts(), { commands, reportOperation } = useCommandPorts();
+  const shell = useShellPorts(),
+    { commands, reportOperation } = useCommandPorts();
   const report = useOperationReporter();
   const name = () =>
     props.sidecarId && shell
@@ -44,12 +45,18 @@ export default function ProjectLocation(props: {
       name={name()}
       project={project?.state.value?.[0]}
       repository={repository?.state.value?.[0]}
-      feedback={loading() ? { kind: "pending", text: "Loading project settings..." } : undefined}
+      feedback={loading()
+        ? { kind: "pending", text: "Loading project settings..." }
+        : undefined}
       onEdit={shell?.servers().find((server) => server.id === props.sidecarId)
           ?.capabilities.includes("projectEdit")
         ? (ready) => {
           const rpc = connection()!.rpc, directory = props.directory;
-          const target = { sidecarId: props.sidecarId, directory, label: name() };
+          const target = {
+            sidecarId: props.sidecarId,
+            directory,
+            label: name(),
+          };
           setLoading(true);
           void rpc.call("project.settings", { directory }, controller.signal)
             .then((snapshot) => {
@@ -88,9 +95,9 @@ export default function ProjectLocation(props: {
               if (controller.signal.aborted) return;
               setLoading(false);
               report(cause, {
-                  actionLabel: "Opening project settings",
-                  target,
-                  recovery: "Reopen the project menu and try again.",
+                actionLabel: "Opening project settings",
+                target,
+                recovery: "Reopen the project menu and try again.",
               });
             });
         }
