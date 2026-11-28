@@ -100,6 +100,9 @@
 .otk-surface[data-signal=info] {
   --surface-signal: var(--otk-fg-3);
 }
+.otk-surface[data-signal=warning] {
+  --surface-signal: var(--otk-warning);
+}
 .otk-surface.has-static-children .otk-surface-body > * {
   flex-shrink: 0;
 }

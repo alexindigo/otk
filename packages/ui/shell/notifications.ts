@@ -15,6 +15,7 @@ import {
   oldestPermission,
   operationFailure,
   operationFailureNote,
+  operationNotice,
   type OperationReport,
   type OperationReportPort,
   permissionNoteDetail,
@@ -132,14 +133,6 @@ export function applicationNotifications(input: {
       lookup: input.entry,
     };
   };
-  let sequence = 0;
-  const message = (title: string) =>
-    hub.publish({
-      id: `message/info/${++sequence}`,
-      kind: "info",
-      title,
-      actions: [],
-    });
   const receiptsByOccurrence = new Map<string, Note>();
   const recovery = new Map<string, NonNullable<OperationReport["recover"]>>();
   const localReceipts = new WeakSet<object>();
@@ -504,7 +497,7 @@ export function applicationNotifications(input: {
     badge: badge.update,
     os,
     update,
-    info: (text: string) => message(text),
+    info: (text: string) => report(operationNotice("info", text)),
     report,
     error: fail,
     servers: servers.update,

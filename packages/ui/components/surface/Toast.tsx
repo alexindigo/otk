@@ -7,7 +7,7 @@ import { bindToastHold } from "../../features/notify/hold.ts";
 export default function Toast(props: {
   id: string;
   kind: string;
-  signal?: "error" | "info";
+  signal?: "error" | "warning" | "info";
   anchorName?: string;
   vacant?: boolean;
   onHold?(held: boolean): void;

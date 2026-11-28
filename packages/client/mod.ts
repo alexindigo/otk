@@ -246,6 +246,7 @@ export * from "./collection-state.ts";
 export {
   operationFailure,
   operationFailureNote,
+  operationNotice,
   type OperationReport,
   type OperationReportPort,
 } from "./failure-features.ts";

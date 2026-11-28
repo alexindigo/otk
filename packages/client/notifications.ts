@@ -24,6 +24,8 @@ export interface Note {
     | "permission"
     | "question"
     | "error"
+    | "conflict"
+    | "warning"
     | "info"
     | "server";
   readonly sessionRef?: NoteSession;

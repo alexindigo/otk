@@ -16,6 +16,7 @@ import {
   GENERIC_FAILURE_REASON,
   inheritFailureOccurrence,
   sameView,
+  unconfirmedHeading,
 } from "./failures.ts";
 import type {
   FailureFacts,
@@ -84,8 +85,7 @@ export function createFailurePresenter(): FailurePresenter {
     "storage.recovered",
     () => ({
       kind: "info",
-      text:
-        "Storage is available again. Observation was interrupted; current state is being refreshed.",
+      text: "Observation was interrupted; current state is being refreshed.",
     }),
   );
   const contribute = (codes: string[], text: string, field?: string) => {
@@ -228,47 +228,127 @@ export function isFeedback(value: unknown): value is Feedback {
     "text" in value;
 }
 declare const operationReport: unique symbol;
-/** A producer submits facts, not a delivery. Only the notification owner
- * converts this capability to a card. */
-export type OperationReport = {
-  readonly [operationReport]: true;
-  readonly cause: unknown;
+type OperationReportOptions = {
   readonly facts?: FailureFacts;
   readonly occurrence?: string;
   readonly taskID?: string;
   readonly severity?: "recovery" | "quiet";
-  /** A producer reporting a burst of equivalent independent failures opts in. */
-  readonly group?: true;
   readonly recover?: { readonly label: string; run(): void | Promise<void> };
 };
+type OperationNoticeKind = "conflict" | "warning" | "info";
+/** A producer submits facts, not a delivery. Only the notification owner
+ * converts this capability to a card. */
+export type OperationReport =
+  & OperationReportOptions
+  & {
+    readonly [operationReport]: true;
+    readonly cause: unknown;
+    readonly group?: true;
+  }
+  & (
+    | { readonly kind: "failure"; readonly title?: never }
+    | { readonly kind: OperationNoticeKind; readonly title: string }
+    | { readonly kind: "warning"; readonly title?: never }
+  );
 export type OperationReportPort = (
   report: OperationReport,
 ) => void | (() => void);
 
+export function operationNotice(
+  kind: OperationNoticeKind,
+  title: string,
+  input: OperationReportOptions & { cause?: unknown } = {},
+): OperationReport {
+  const { cause, occurrence, ...options } = input;
+  return {
+    ...options,
+    cause,
+    occurrence: occurrence ?? (cause === undefined ? randomID() : undefined),
+    kind,
+    title,
+  } as OperationReport;
+}
+
+/** Shared catches also receive classified refusals and indeterminate receipts. */
 export function operationFailure(
   cause: unknown,
-  input: Omit<OperationReport, "cause" | typeof operationReport> = {},
+  input: OperationReportOptions & { group?: true } = {},
 ): OperationReport {
-  return { cause, ...input } as OperationReport;
+  const feedback = cause instanceof FeedbackFailure ? cause.feedback : cause;
+  const failure = cause instanceof RequestFailure
+    ? cause.failure
+    : isFeedback(feedback)
+    ? feedback.failure?.value
+    : undefined;
+  if (failure?.code === "project.conflict") {
+    return operationNotice("conflict", "Project settings changed elsewhere", {
+      ...input,
+      cause,
+      occurrence: input.occurrence ?? failure.diagnosticID,
+    });
+  }
+  if (failure?.code === "request.conflict") {
+    return operationNotice("conflict", "Request conflict", {
+      ...input,
+      cause,
+      occurrence: input.occurrence ?? failure.diagnosticID,
+    });
+  }
+  const outcome = failure?.facts?.outcome ?? input.facts?.outcome;
+  if (
+    outcome === "unknown" || outcome === "unavailable" ||
+    failure?.code === "native.unknown"
+  ) return { ...input, cause, kind: "warning" } as OperationReport;
+  return { ...input, cause, kind: "failure" } as OperationReport;
 }
 
 export function operationFailureNote(
   report: OperationReport,
 ): Note | undefined {
-  const grouped = report.group && !report.recover && !report.occurrence;
+  const kind = report.kind === "failure" ? "error" : report.kind;
+  const lifetime = kind === "info" ||
+      (kind !== "conflict" && report.severity === "quiet")
+    ? "timed"
+    : "sticky";
+  if (report.cause === undefined && report.title !== undefined) {
+    const target = report.facts?.target;
+    return {
+      id: `operation/${target?.sidecarId ?? "local"}/${report.occurrence}`,
+      dismissalKey: report.occurrence,
+      kind,
+      lifetime,
+      title: report.title,
+      body: report.facts?.reason,
+      operation: { ...target, taskID: report.taskID },
+      actions: [],
+    };
+  }
+  const grouped = report.kind === "failure" && report.group &&
+    !report.recover &&
+    !report.occurrence;
   const note = failureNote(report.cause, report.facts, !grouped);
   if (!note) return;
   const failure = notificationFailure(note)!;
+  // Explicit notices describe what happened. Only failures borrow the failure
+  // heading; an indeterminate receipt borrows the pending heading.
+  const title = report.title ??
+    (report.kind === "warning"
+      ? unconfirmedHeading(failure.action)
+      : failure.heading);
+  const { occurrence: _occurrence, ...details } = failure;
   const target = failure.value.facts?.target;
   const occurrence = report.occurrence ?? failure.value.diagnosticID;
   return {
     ...note,
+    kind,
+    title,
+    detail: { kind: "failure", value: { ...details, heading: title } },
     id: grouped
       ? `operation/${note.id}`
       : `operation/${target?.sidecarId ?? "local"}/${occurrence}`,
     operation: { ...target, taskID: report.taskID },
     dismissalKey: grouped ? note.dismissalKey : occurrence,
-    lifetime: report.severity === "quiet" ? "timed" : "sticky",
+    lifetime,
   };
 }
 /** Notification surfaces borrow the same owner and rule as inline feedback. */
@@ -344,10 +424,15 @@ export function storageFailureNote(
     : undefined;
   if (!failure) return;
   const note = operationFailureNote(
-    operationFailure(new RequestFailure(failure), {
-      facts: { target: { sidecarId } },
-      severity: state.degraded ? "recovery" : "quiet",
-    }),
+    state.degraded
+      ? operationFailure(new RequestFailure(failure), {
+        facts: { target: { sidecarId } },
+      })
+      : operationNotice("info", "Storage is available again", {
+        cause: new RequestFailure(failure),
+        occurrence: failure.diagnosticID,
+        facts: { target: { sidecarId } },
+      }),
   );
   return note &&
     {

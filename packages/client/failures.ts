@@ -108,6 +108,11 @@ export class FeedbackFailure extends Error {
     super(feedback.text);
   }
 }
+export function unconfirmedHeading(action: string): string {
+  return `Checking whether ${action.charAt(0).toLowerCase()}${
+    action.slice(1)
+  } finished`;
+}
 export class FailurePresenter {
   #contributions = new Map<string, (failure: PublicFailure) => Feedback>();
   #groups = new Map<string, { identity: string; occurrences: Set<string> }>();
@@ -171,9 +176,7 @@ export class FailurePresenter {
       facts.outcome === "unavailable" || enrichment?.kind === "pending";
     const informational = !pending && enrichment?.kind === "info";
     const heading = pending
-      ? `Checking whether ${action.charAt(0).toLowerCase()}${
-        action.slice(1)
-      } finished`
+      ? unconfirmedHeading(action)
       : informational || /(?:^|\s)failed[.!]?$/i.test(action)
       ? action
       : `${action} failed`;
