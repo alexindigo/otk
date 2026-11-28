@@ -111,7 +111,7 @@ for (const theme of themes) {
           await expect(controls[1]).not.toHaveAccessibleDescription(
             /END OF REASON/,
           );
-          await expect(controls[1]).not.toHaveAttribute("aria-invalid", "true");
+          await expect(controls[1]).toHaveAttribute("aria-invalid", "true");
           await info.attach(`stable-dialog-${theme}`, {
             body: await page.screenshot({ fullPage: true }),
             contentType: "image/png",
@@ -201,6 +201,7 @@ for (const theme of themes) {
           ".otk-revert-group .otk-record-group-toggle",
         );
         await expect(disclosure).toBeVisible();
+        await expect(disclosure).toHaveAttribute("aria-expanded", "false");
         await disclosure.click();
         await expect(disclosure).toHaveAttribute("aria-expanded", "true");
       }
@@ -212,10 +213,6 @@ for (const theme of themes) {
           await expect(
             group.getByRole("button", { name: "Retry", exact: true }),
           ).toBeVisible();
-          const disclosure = group.locator(".otk-record-group-toggle");
-          await expect(disclosure).toHaveAttribute("aria-expanded", "false");
-          await disclosure.click();
-          await expect(disclosure).toHaveAttribute("aria-expanded", "true");
           await expect(group.locator(".otk-revert-records")).toContainText(
             "Captured prompt",
           );
@@ -263,6 +260,9 @@ for (const theme of themes) {
     unchanged(idle, await boxes(controls));
     await expect(controls[1]).toHaveValue("Retained task name");
     await expect(controls[2]).toHaveValue("Retained description");
+    await expect(controls[1]).toHaveAttribute("aria-invalid", "true");
+    await expect(controls[1]).not.toHaveAccessibleDescription(/END OF REASON/);
+    await controls[1].fill("Corrected task name");
     await expect(controls[1]).not.toHaveAttribute("aria-invalid", "true");
   });
 }
