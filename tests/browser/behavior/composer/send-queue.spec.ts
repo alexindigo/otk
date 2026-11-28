@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
+import { expectPrompt } from "../../support/prompt.ts";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -143,7 +144,7 @@ for (const surface of ["bubble", "menu"] as const) {
         frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
       )
         .toHaveLength(1);
-      await expect(input(page)).toHaveValue("");
+      await expectPrompt(input(page), "");
       if (surface === "menu") {
         await input(page).fill("Also check the rollback instructions.");
         await bubble.locator(".otk-user-bubble").click({ button: "right" });
@@ -177,7 +178,8 @@ for (const surface of ["bubble", "menu"] as const) {
         await captureStates(state, page, info, "queued-recall", recall);
         await recall.click();
       }
-      await expect(input(page)).toHaveValue(
+      await expectPrompt(
+        input(page),
         surface === "menu"
           ? `${text}\n\nAlso check the rollback instructions.`
           : text,
@@ -387,9 +389,7 @@ test(
     expect(saved.storage).not.toContain(bytes);
     await input(page).fill("Draft typed after reload");
     await recall.click();
-    await expect(input(page)).toHaveValue(
-      `${text}\n\nDraft typed after reload`,
-    );
+    await expectPrompt(input(page), `${text}\n\nDraft typed after reload`);
     await expect(readyChips(page)).toHaveCount(1);
     await expect(readyChips(page).locator("img")).toHaveAttribute("src", image);
     await expect(status).toHaveAttribute("data-status", "busy");
@@ -556,7 +556,7 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
     .toHaveCount(0);
   const messageID = await row.getAttribute("data-message");
   if (!v2) {
-    await expect(input(page)).toHaveValue(text);
+    await expectPrompt(input(page), text);
     await captureStates(state, page, info, "rejected");
   }
   frames.release();
@@ -681,7 +681,7 @@ test("composer.explicit-steer-enters-next-step-after-held-tool", tags, async ({
       .toHaveCount(0);
     await state.release(held.gate);
     await settledNativeReply(state, id, "Steer reached the next step.");
-    await expect(input(page)).toHaveValue(next);
+    await expectPrompt(input(page), next);
     expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
       .toHaveLength(1);
     return;
