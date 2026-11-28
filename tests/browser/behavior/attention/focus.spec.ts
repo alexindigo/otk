@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   openLatestWork,
   revealAcquired,
@@ -25,6 +25,7 @@ test(
   async ({ isolatedState: state, page }, info) => {
     await page.setViewportSize({ width: 1600, height: 900 });
     const session = await seed(state, "Focus ownership");
+    const frames = await wire(page);
     await openSession(state, page, session.id);
     await tool(state, "question", { questions });
     await state.queue(["Answers recorded."]);
@@ -100,6 +101,10 @@ test(
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
     await expect(page.locator("textarea[name=prompt]")).toBeFocused();
     await reply(page, session.id, "Answers recorded.");
+    expect(
+      frames.sent.find(({ frame }) => frame.method === "question.reply")
+        ?.frame.params?.answers,
+    ).toEqual([["My own output"], ["My own details"]]);
     await openLatestWork(page);
     await page.locator("[data-tool=question] .otk-tool-toggle").click();
     await expect(page.locator(".otk-questions")).toContainText(
@@ -125,7 +130,7 @@ test(
     await tool(state, "question", { questions: [questions[0]] });
     await prompt(page, "Ask to skip");
     await expect(page.locator(".otk-question-dock")).toBeVisible();
-    await page.locator(".otk-question-actions button").nth(1).click();
+    await page.getByRole("button", { name: "Skip", exact: true }).click();
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
     await expect(page.locator("textarea[name=prompt]")).toBeFocused();
     await sessionStatus(page, session.id, "idle");

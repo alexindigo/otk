@@ -13,6 +13,7 @@ export default function Surface(props: {
   signal?: "error" | "info";
   staticChildren?: boolean;
   scrollable?: boolean;
+  hideBody?: boolean;
   title?: Element;
   titleAction?: Element;
   description?: Element;
@@ -47,6 +48,7 @@ export default function Surface(props: {
         )}
       </Show>
       <ScrollRegion
+        hidden={props.hideBody}
         borrowed={props.scrollable === false}
         frameClass="otk-surface-scroll"
         class="otk-surface-body"

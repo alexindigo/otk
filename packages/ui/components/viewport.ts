@@ -158,6 +158,8 @@ export interface ViewportPosition {
   history(value: ViewportHistory): void;
   /** Acquire the authoritative live tail, then follow measured root geometry. */
   latest(ready: (signal: AbortSignal) => Promise<void>): Promise<void>;
+  /** Route plain End on this scrollport to its transcript's live-tail command. */
+  bindEnd(action: () => boolean): () => void;
   /** Acquire a return source only while this remains the current navigation. */
   restore(
     ready: (signal: AbortSignal) => Promise<void>,
@@ -244,6 +246,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   let readerCapturePending = false;
   let history: ViewportHistory = Object.freeze({ exhausted: false });
   let newMessages = false;
+  let onEnd: (() => boolean) | undefined;
   let snapshot: ViewportSnapshot = Object.freeze({
     newMessages: false,
     revision: 0,
@@ -633,6 +636,17 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (geometryPending) schedule();
   };
   const key = (event: KeyboardEvent) => {
+    if (event.defaultPrevented) return;
+    // An explicit End targets the live transcript, not a native animation's
+    // snapshot of the range before an in-flow dock resizes this scrollport.
+    if (
+      event.key === "End" && event.target === viewport && !event.isComposing &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      onEnd?.()
+    ) {
+      event.preventDefault();
+      return;
+    }
     if (
       event.target instanceof Element &&
       event.target.closest(
@@ -760,6 +774,12 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         pending.reject(error);
       });
       return pending.promise;
+    },
+    bindEnd(action) {
+      onEnd = action;
+      return () => {
+        if (onEnd === action) onEnd = undefined;
+      };
     },
     async restore(ready, apply) {
       if (disposed) return;
@@ -959,10 +979,12 @@ export function followViewport(
   viewport: HTMLElement,
   flow: HTMLElement,
   range?: () => void,
+  endAction?: () => boolean,
 ) {
   const lease = acquireViewport(viewport), owner = lease.owner;
   const releaseFlow = owner.observe(flow),
     releaseRange = range ? owner.subscribe(range) : () => {};
+  const releaseEnd = endAction && owner.bindEnd(endAction);
   owner.follow();
   return {
     following: owner.following,
@@ -977,6 +999,7 @@ export function followViewport(
       owner.layout();
     },
     dispose() {
+      releaseEnd?.();
       releaseRange();
       releaseFlow();
       lease.release();

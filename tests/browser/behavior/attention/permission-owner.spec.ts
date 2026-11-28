@@ -165,8 +165,13 @@ for (
         .toBeVisible();
     }
     // D17: the takeover suspends the composer even in a child session.
+    const composer = page.locator(".otk-composer");
+    await expect(composer).toHaveAttribute("data-takeover", "true");
+    await expect(composer).toHaveAttribute("inert", "");
+    await expect(composer).toBeHidden();
+    // This fixture has no draft in the open session.
     await expect(page.locator(".otk-permission-dock .otk-draft-kept"))
-      .toHaveText("Your draft is kept");
+      .toHaveCount(0);
     if (view === "direct") {
       // Permission age must not depend on unfinished session indexing.
       await expect.poll(() => {

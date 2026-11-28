@@ -35,7 +35,8 @@ export async function coreBackendFixture(
       NonNullable<Parameters<typeof startApplication>[3]>,
       "diagnostics" | "sources"
     >
-    & Pick<Harness["core"], "snapshotMessages"> = {},
+    & Pick<Harness["core"], "snapshotMessages">
+    & { emptyTranscript?: boolean } = {},
 ) {
   const scope = resources();
   const settings = cfg();
@@ -57,7 +58,7 @@ export async function coreBackendFixture(
   });
   const page = (messages: import("@otk/protocol").Message[], before?: string) =>
     fixturePage(identity, messages, before, session, replay.clock(identity));
-  const { snapshotMessages, ...applicationOptions } = options;
+  const { snapshotMessages, emptyTranscript, ...applicationOptions } = options;
   const backend: Harness = {
     core: {
       kind: "external",
@@ -114,21 +115,23 @@ export async function coreBackendFixture(
         });
       },
       listMessages: () =>
-        Promise.resolve(page([{
-          id: "message",
-          sessionID: identity,
-          role: "user",
-          time: { created: 1 },
-          parts: [{
-            id: "text",
-            kind: "text",
-            synthetic: false,
-            blocks: [{
-              b: "paragraph",
-              inline: [{ i: "text", text: "Core transcript" }],
+        Promise.resolve(page(
+          emptyTranscript ? [] : [{
+            id: "message",
+            sessionID: identity,
+            role: "user",
+            time: { created: 1 },
+            parts: [{
+              id: "text",
+              kind: "text",
+              synthetic: false,
+              blocks: [{
+                b: "paragraph",
+                inline: [{ i: "text", text: "Core transcript" }],
+              }],
             }],
           }],
-        }])),
+        )),
       snapshotMessages,
     },
     capabilities,

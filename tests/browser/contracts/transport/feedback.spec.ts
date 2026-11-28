@@ -28,7 +28,7 @@ for (const kind of ["permission", "question"] as const) {
       }
       const submit = kind === "permission"
         ? page.locator(".otk-permission-actions button").first()
-        : page.locator(".otk-question-submit");
+        : dock.getByRole("button", { name: "Send answer", exact: true });
       await submit.click();
       const pending = page.locator(
         ".otk-takeover-notice .otk-operation-feedback.is-pending",

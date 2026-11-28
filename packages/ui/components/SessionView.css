@@ -1,19 +1,20 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-session-view {
+  container: session-view / size;
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
 }
-/* The transcript track above and spacer below share the free space. The
-   composer stays mounted in its own track as the spacer closes on send. */
+/* The transcript and spacer share free space only around the empty prompt.
+   The composer stays mounted in its own track as the spacer closes on send. */
 .otk-session-view::after {
   content: "";
   flex: 0 1 0;
   transition: flex-grow 160ms ease-out;
 }
-.otk-session-view.is-empty::after {
+.otk-session-view.is-empty:has(> [data-composer-layout="prompt"])::after {
   flex-grow: 1;
 }
 .otk-messages {
@@ -130,8 +131,8 @@
   min-block-size: 0;
   margin-inline: auto;
 }
-/* Give a mounting dock its full split immediately, rather than resizing it
-   with the spacer. The is-empty class alone controls spacer growth. */
-.otk-session-view:has(> .otk-session-content > .otk-session-docks:not([hidden]))::after {
+/* A new dock or takeover gets the noncentered layout from its first frame. */
+.otk-session-view:has(> .otk-session-content > .otk-session-docks:not([hidden]))::after,
+.otk-session-view:has(> [data-composer-layout="takeover"])::after {
   transition: none;
 }

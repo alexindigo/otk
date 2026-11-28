@@ -17,6 +17,7 @@ interface TabPanelsProps {
     closeable?: boolean;
   }[];
   selected: number;
+  borrowed?: boolean;
 }
 
 interface TabStripProps extends TabPanelsProps {
@@ -25,12 +26,18 @@ interface TabStripProps extends TabPanelsProps {
   onSelect(index: number): void;
   closeAction?(id: string): ActionControl;
   compact?: boolean;
+  variant?: "steps";
 }
 
 /** Item navigation and per-item close controls; the frame owns its actions. */
 export function TabStrip(props: TabStripProps): Element {
   return (
-    <div class={["otk-tabs-header", { "is-compact": props.compact }]}>
+    <div
+      class={["otk-tabs-header", {
+        "is-compact": props.compact,
+        "otk-tabs-steps": props.variant === "steps",
+      }]}
+    >
       <ScrollRegion
         class="otk-tabs-strip"
         frameClass="otk-tabs-strip-frame"
@@ -48,19 +55,35 @@ export function TabStrip(props: TabStripProps): Element {
               <button
                 type="button"
                 role="tab"
+                aria-label={props.variant === "steps" ? tab().label : undefined}
                 data-otk-selection="horizontal"
                 {...selection({
                   kind: "selected",
                   selected: props.selected === i(),
+                  class: props.variant === "steps" && i() < props.selected
+                    ? "is-past"
+                    : undefined,
                 })}
                 onClick={() => props.onSelect(i())}
                 {...tooltip(
                   props.tooltip?.(tab()) ?? `${tab().label} - show this tab.`,
                 )}
               >
-                <SelectionContent>
-                  <span class="otk-control-label">{tab().label}</span>
-                </SelectionContent>
+                <Show
+                  when={props.variant === "steps"}
+                  fallback={
+                    <SelectionContent>
+                      <span class="otk-control-label">{tab().label}</span>
+                    </SelectionContent>
+                  }
+                >
+                  <SelectionContent class="otk-step-content">
+                    <span class="otk-step-dot" aria-hidden="true" />
+                    <span class="otk-step-label otk-control-label">
+                      {tab().label}
+                    </span>
+                  </SelectionContent>
+                </Show>
               </button>
               <Show
                 when={props.closeAction && tab().closeable !== false &&
@@ -88,7 +111,13 @@ export function TabStrip(props: TabStripProps): Element {
 /** Panels share one grid cell, so natural height follows the tallest tab. */
 export function TabPanels(props: TabPanelsProps): Element {
   return (
-    <ScrollRegion class="otk-tabs-panels">
+    <ScrollRegion
+      borrowed={props.borrowed}
+      class={[
+        "otk-tabs-panels",
+        { "otk-tabs-borrowed": props.borrowed },
+      ]}
+    >
       <For
         each={props.tabs}
         keyed={(tab) => tab.id ?? props.tabs.indexOf(tab)}
@@ -98,6 +127,7 @@ export function TabPanels(props: TabPanelsProps): Element {
             class="otk-tabs-panel"
             role="tabpanel"
             data-active={props.selected === i() ? "true" : "false"}
+            hidden={props.borrowed && props.selected !== i()}
             inert={props.selected !== i()}
           >
             {tab().panel()}
@@ -120,6 +150,7 @@ export default function Tabs(props: TabStripProps): Element {
         onSelect={props.onSelect}
         closeAction={props.closeAction}
         compact={props.compact}
+        variant={props.variant}
       />
       <TabPanels tabs={props.tabs} selected={props.selected} />
     </div>

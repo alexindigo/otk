@@ -33,10 +33,12 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
     parts: [{ type: "text", text: "Run a separate backend turn" }],
   });
   await expect(page.locator(".otk-permission-dock")).toBeVisible();
-  await expect(page.locator(".otk-composer")).toHaveAttribute(
+  const slot = page.locator(".otk-composer-slot");
+  await expect(slot.locator(".otk-composer")).toHaveAttribute(
     "data-takeover",
     "true",
   );
+  await expect(slot.locator(".otk-composer-frame")).toBeHidden();
   await expect(page.locator(".otk-permission-dock .otk-surface")).toHaveCSS(
     "border-top-width",
     "1px",
@@ -91,11 +93,9 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
   await expect(page.locator(".otk-prompt")).toBeHidden();
   await page.locator(".otk-question-options button").click();
   await expect(page.locator(".otk-question-actions .otk-primary")).toHaveText(
-    "Answer",
+    "Send answer",
   );
-  await page.locator(".otk-question-actions .otk-primary").click();
-  await expect(page.locator(".otk-question-dock [role=tab]").last())
-    .toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".otk-question-dock [role=tab]")).toHaveCount(0);
   await page.locator(".otk-question-actions .otk-primary").click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);
   await sessionStatus(page, a.id, "idle");

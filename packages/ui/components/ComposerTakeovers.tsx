@@ -21,6 +21,7 @@ export default function ComposerTakeovers(
     children?: (active: () => boolean) => Element;
     notice?: () => Element;
     focusNotice?(): void;
+    hasDraft?: boolean;
   },
 ): Element {
   const { takeovers } = useUiRegistries(), session = useSessionPorts();
@@ -45,6 +46,10 @@ export default function ComposerTakeovers(
   const first = () =>
     available().find((item) => item.active?.(session) ?? true)?.id;
   const hasComposer = () => !!props.children;
+  // Public layout state: the session pane may center its empty prompt, but
+  // an active takeover is session content and occupies the docked slot.
+  const layout = () =>
+    active() ? "takeover" : hasComposer() ? "prompt" : "activity";
   const target = () =>
     session.composerTarget?.() ??
       {
@@ -52,11 +57,11 @@ export default function ComposerTakeovers(
           session.sessionID(),
       };
   return (
-    <ComposerProvider available={hasComposer}>
+    <ComposerProvider draftKept={() => hasComposer() && !!props.hasDraft}>
       <Show
         when={hasComposer() || active() || link() !== "none"}
       >
-        <div class="otk-composer-dock">
+        <div class="otk-composer-dock" data-composer-layout={layout()}>
           <div class="otk-composer-activity-slot">
             <div
               class="otk-composer-activity"
@@ -126,21 +131,19 @@ export default function ComposerTakeovers(
           <div class="otk-composer-reopen">
             <RequestReopen />
           </div>
-          <div class="otk-composer-frame" hidden={!hasComposer()}>
-            <ScrollRegion
-              class={["otk-composer", {
-                "is-suspended": active(),
-              }]}
-              data-takeover={active() ? "true" : "false"}
-              inert={active()}
-              hidden={!hasComposer()}
-            >
-              <div class="otk-composer-body">
-                {hasComposer() && props.children?.(active)}
-              </div>
-            </ScrollRegion>
-          </div>
-          <div class="otk-composer-takeover-layer">
+          <div class="otk-composer-slot">
+            <div class="otk-composer-frame" hidden={layout() !== "prompt"}>
+              <ScrollRegion
+                class="otk-composer"
+                data-takeover={active() ? "true" : "false"}
+                inert={active()}
+                hidden={!hasComposer()}
+              >
+                <div class="otk-composer-body">
+                  {hasComposer() && props.children?.(active)}
+                </div>
+              </ScrollRegion>
+            </div>
             <For each={available()} keyed={(item) => item.id}>
               {(item) =>
                 item().component({
