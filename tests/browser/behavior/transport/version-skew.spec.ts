@@ -30,9 +30,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
         build: "next-test-build",
       }),
     );
-    const status = page.locator(".otk-connection-status").filter({
-      hasText: "Reload available",
-    });
+    const status = page.locator(".otk-server-connections");
     await expect(status).toBeVisible();
     await expect(page.locator('.otk-toast[data-kind="server"]')).toContainText(
       "OTK was updated",
@@ -43,10 +41,15 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     );
     const reload = status.getByRole("button", { name: "Reload", exact: true });
     await expect(reload).toBeVisible();
+    await expect(reload).toHaveAttribute(
+      "aria-description",
+      /OTK was updated.*reload this page/,
+    );
     const centers = await status.evaluate((element) => {
-      const text = element.querySelector(".otk-feedback-text")!
+      const text = element.querySelector(".otk-connection-light")!
         .getBoundingClientRect();
-      const action = element.querySelector("button")!.getBoundingClientRect();
+      const action = element.querySelector(".otk-connection-reload")!
+        .getBoundingClientRect();
       return Math.abs(text.y + text.height / 2 - action.y - action.height / 2);
     });
     expect(centers).toBeLessThan(1);
@@ -232,7 +235,7 @@ test(
       build: "next-build",
     });
     frames.held.splice(0);
-    await page.locator(".otk-connection-status").getByRole("button", {
+    await page.locator(".otk-server-connections").getByRole("button", {
       name: "Reload",
       exact: true,
     }).click();
