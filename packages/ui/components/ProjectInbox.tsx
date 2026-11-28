@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   collectionState,
+  createInlineRename,
   type Disclosures,
   type DisclosureState,
   errorFeedback,
@@ -16,6 +17,7 @@ import {
   archiveEntityID,
   entityKey,
   OTHER_PROGRAM_ID,
+  type Program,
   UNKNOWN_REPOSITORY,
 } from "@otk/protocol";
 import { type EntityStateStore, label as stateLabel, lamp } from "@otk/client";
@@ -66,6 +68,7 @@ import { acquireViewport } from "./viewport.ts";
 import { nativeAttributes } from "./native-attributes.ts";
 import {
   KeyboardIcon,
+  MoreIcon,
   PlusIcon,
   SearchIcon,
   SettingsIcon,
@@ -91,6 +94,12 @@ import DisclosureFeedback from "./DisclosureFeedback.tsx";
 import { connectionFeedback } from "./connection-light.ts";
 import TitleEditor, { TitleFeedback } from "./TitleEditor.tsx";
 import SectionLabel, { OTHER_PROGRAM } from "./SectionLabel.tsx";
+import ProgramPicker, {
+  MOVE_TO_PROGRAM,
+  NEW_PROGRAM,
+} from "./ProgramPicker.tsx";
+import type { ListPickerControl } from "./ListPicker.tsx";
+import { solidState } from "../state/binding.ts";
 export interface ProjectRow extends ProjectProjectionRow {
   sidecarId: string;
   label: string;
@@ -101,6 +110,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   disclosure: Disclosures;
   projects: T[];
   programs?: ServerResources["programs"];
+  mutateProgram?: ServerResources["mutateProgram"];
+  confirmProgramDelete?(
+    title: string,
+    message: string,
+    action: string,
+  ): Promise<boolean>;
   duplicateName(name: string): boolean;
   projectLabel?(sidecarId: string, directory: string): string;
   projectRename?: ProjectRename;
@@ -338,8 +353,263 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       );
   const headings = new Map<string, HTMLDivElement>();
   const focusButtons = new Map<string, HTMLButtonElement>();
+  const rowLifetimes = new Map<string, symbol>();
   const rowErrors = new Map<string, (cause: unknown) => void>();
   const [orderStatus, setOrderStatus] = createSignal("");
+  const [programError, setProgramError] = createSignal<FailureValue>("");
+  const connectedProgram = (sidecar: string) =>
+    props.ready && props.mutateProgram && props.programs?.(sidecar).ready &&
+    props.servers.some((s) => s.id === sidecar && s.status === "connected");
+  const currentPrograms = (sidecar: string): readonly Program[] =>
+    props.programs?.(sidecar).programs ?? [];
+  const programCounts = createMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of props.projects) {
+      if (!row.otkProjectID || row.level === "worktree" || row.archived) {
+        continue;
+      }
+      const key = programKey(
+        row.sidecarId,
+        row.program?.id ?? OTHER_PROGRAM_ID,
+      );
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  });
+  const countProgram = (sidecar: string, id: string) =>
+    programCounts().get(programKey(sidecar, id)) ?? 0;
+  type ProgramTarget = { sidecarId: string; id: string };
+  const getProgram = ({ sidecarId, id }: ProgramTarget) =>
+    currentPrograms(sidecarId).find((p) => p.id === id);
+  const programArgs = {
+    type: "object" as const,
+    properties: {
+      sidecarId: { type: "string" as const },
+      id: { type: "string" as const },
+    },
+  };
+  const programEditor = createInlineRename<
+    { sidecarId: string; id?: string; title: string }
+  >({
+    factory: solidState,
+    same: (a, b) => a.sidecarId === b.sidecarId && a.id === b.id,
+    rename: async (target, name) => {
+      if (target.id) {
+        await props.mutateProgram!(target.sidecarId, "programs.rename", {
+          id: target.id,
+          name,
+        });
+      } else {await props.mutateProgram!(target.sidecarId, "programs.create", {
+          name,
+        });}
+    },
+    failure: (cause, target) =>
+      failureValue(cause, {
+        actionLabel: target.id ? "Renaming program" : "Creating program",
+      }),
+  });
+  const creating = () =>
+    !!programEditor.state.editing && !programEditor.state.editing.id;
+  const newProgramServer = (sidecar?: string) =>
+    sidecar ?? props.selected?.sidecarId ?? props.servers[0]?.id;
+  const createProgramCommand = {
+    id: "program.create",
+    title: NEW_PROGRAM,
+    category: "Programs",
+    context: { kind: "projects", order: 1 },
+    enabled: (ctx: import("@otk/client").CommandContext) => {
+      const sidecar = newProgramServer(ctx.sidecar);
+      return !!sidecar && !collapsed() && !!connectedProgram(sidecar) &&
+        programEditor.state.pendingTitle === undefined;
+    },
+    run: (ctx: import("@otk/client").CommandContext) => {
+      const sidecarId = newProgramServer(ctx.sidecar);
+      if (sidecarId) {
+        programEditor.start({ sidecarId, title: "" });
+        programEditor.edit(NEW_PROGRAM);
+      }
+    },
+  };
+  ownedCommand(ports, createProgramCommand);
+  const renameProgramTitle = "Rename program";
+  ownedCommand<ProgramTarget>(ports, {
+    id: "program.rename",
+    category: "Programs",
+    title: renameProgramTitle,
+    arguments: programArgs,
+    context: { kind: "program", order: 0, title: () => "Rename" },
+    enabled: (_ctx, target) =>
+      !!target && !!connectedProgram(target.sidecarId) &&
+      !!getProgram(target) && programEditor.state.pendingTitle === undefined,
+    run: (_ctx, target) => {
+      const program = getProgram(target);
+      if (program) programEditor.start({ ...target, title: program.name });
+    },
+  });
+  const moveProgram = async (
+    target: ProgramTarget,
+    position: ProjectMoveTarget,
+  ) => {
+    const before = getProgram(target);
+    if (!before || !props.mutateProgram) return;
+    setOrderStatus("");
+    await props.mutateProgram(target.sidecarId, "programs.move", {
+      id: target.id,
+      ...position,
+    });
+    const programs = currentPrograms(target.sidecarId);
+    const index = programs.findIndex((program) => program.id === target.id);
+    if (index >= 0) {
+      setOrderStatus(
+        `${programs[index].name} moved to position ${
+          index + 1
+        } of ${programs.length}`,
+      );
+    }
+  };
+  type ProgramStep = ProgramTarget & { delta: -1 | 1 };
+  const programNeighbor = (target: ProgramStep) => {
+    if (!connectedProgram(target.sidecarId)) return;
+    const programs = currentPrograms(target.sidecarId);
+    const index = programs.findIndex((p) => p.id === target.id);
+    return index === -1 ? undefined : programs[index + target.delta];
+  };
+  const programMoveCommand = "program.move";
+  ownedCommand<ProgramStep>(ports, {
+    id: programMoveCommand,
+    title: "Move program",
+    category: "Programs",
+    arguments: {
+      ...programArgs,
+      properties: {
+        ...programArgs.properties,
+        delta: { type: "number", enum: [-1, 1] },
+      },
+    },
+    context: {
+      kind: "program",
+      order: 10,
+      group: "position",
+      showUnavailable: true,
+      arguments: programArgs,
+      items(target) {
+        return ([-1, 1] as const).map((delta) => ({
+          key: String(delta),
+          title: delta < 0 ? "Move up" : "Move down",
+          args: { ...target, delta },
+        }));
+      },
+    },
+    availability: (_ctx, target) =>
+      target && programNeighbor(target)
+        ? { available: true }
+        : { available: false, reason: "No program in that direction" },
+    run: async (_ctx, target) => {
+      const next = programNeighbor(target);
+      if (next) {
+        await moveProgram(
+          target,
+          target.delta < 0 ? { before: next.id } : { after: next.id },
+        );
+      }
+    },
+  });
+  const deleteTitle = "Delete program";
+  ownedCommand<ProgramTarget>(ports, {
+    id: "program.delete",
+    title: `${deleteTitle}...`,
+    category: "Programs",
+    arguments: programArgs,
+    context: { kind: "program", order: 20, group: "delete", destructive: true },
+    enabled: (_ctx, target) =>
+      !!target && !!props.confirmProgramDelete &&
+      !!connectedProgram(target.sidecarId) && !!getProgram(target),
+    run: async (_ctx, target) => {
+      const program = getProgram(target);
+      if (!program || !props.confirmProgramDelete) return;
+      const count = countProgram(target.sidecarId, target.id);
+      const projects = count === 1 ? "1 project" : `${count} projects`;
+      const goes = count === 1 ? "moves" : "move";
+      const destination =
+        program.origin === "user" && props.programs?.(target.sidecarId).auto
+          ? `their automatic programs, or ${OTHER_PROGRAM} if they have none`
+          : OTHER_PROGRAM;
+      const note = program.origin === "auto"
+        ? " This automatic program will not come back."
+        : "";
+      if (
+        await props.confirmProgramDelete(
+          `${deleteTitle} "${program.name}"?`,
+          `Its ${projects} ${goes} to ${destination}. Projects, tasks and sessions are not changed.${note}`,
+          deleteTitle,
+        )
+      ) {
+        await props.mutateProgram?.(target.sidecarId, "programs.delete", {
+          id: target.id,
+        });
+      }
+    },
+  });
+  type Assignable = ProjectRow & { otkProjectID: string };
+  const assignable = (row: ProjectRow): row is Assignable =>
+    !!row.otkProjectID && row.level !== "worktree" && !row.archived;
+  const pickerProject = (input: ProjectSelection) =>
+    props.projects.find((row): row is T & Assignable =>
+      row.sidecarId === input.sidecarId && row.directory === input.directory &&
+      assignable(row)
+    );
+  const [pickerRow, setPickerRow] = createSignal<Assignable>();
+  let picker: ListPickerControl | undefined;
+  const pickerLabel = "Move to program";
+  const assign = async (
+    row: Assignable,
+    id: string | null,
+    position?: ProjectMoveTarget,
+  ) => {
+    if (!props.mutateProgram) return;
+    setOrderStatus("");
+    await props.mutateProgram(row.sidecarId, "programs.assign", {
+      project: row.otkProjectID,
+      program: id,
+      ...position,
+    });
+    const label = id
+      ? getProgram({ sidecarId: row.sidecarId, id })?.name
+      : OTHER_PROGRAM;
+    if (label) {
+      setOrderStatus(
+        `${
+          row.displayName ?? checkoutLabel(row.directory, row.summary)
+        } moved to ${label}`,
+      );
+    }
+  };
+  ownedCommand<ProjectSelection>(ports, {
+    id: "project.moveToProgram",
+    title: MOVE_TO_PROGRAM,
+    category: "Programs",
+    arguments: renameArgs,
+    context: { kind: "project", order: -4, group: "position" },
+    enabled: (_ctx, input) =>
+      !!input && !collapsed() && !!connectedProgram(input.sidecarId) &&
+      !!pickerProject(input),
+    run: (_ctx, input) => {
+      const row = pickerProject(input);
+      const key = selectionKey(input);
+      const origin = key && focusButtons.get(key);
+      if (!row || !origin) return;
+      const { right, bottom } = (headings.get(key!) ?? origin)
+        .getBoundingClientRect();
+      setPickerRow(() => row);
+      setProgramError("");
+      picker?.open(
+        { x: right, y: bottom, origin, returnTo: origin },
+        ports.keyboard?.focusOwner.modality() === "pointer"
+          ? "pointer"
+          : "keyboard",
+      );
+    },
+  });
   let scroller: HTMLElement | undefined;
   let scrollLease: ReturnType<typeof acquireViewport> | undefined;
   onCleanup(() => scrollLease?.release());
@@ -709,6 +979,13 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     });
     const state = () =>
       lamp(props.entities?.(sidecarId), entityKey("program", program));
+    const target = { sidecarId, id: program };
+    const context = () => ({ kind: "program", data: target });
+    const editing = () =>
+      programEditor.state.editing?.sidecarId === sidecarId &&
+      programEditor.state.editing?.id === program;
+    const editable = () =>
+      program !== OTHER_PROGRAM_ID && !!props.mutateProgram && !collapsed();
     return (
       <section class="otk-program-group">
         <SectionLabel
@@ -725,6 +1002,28 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           status={state()}
           light={() => <StatusLight state={state()} />}
           auto={section.value.auto}
+          ref={(element) => {
+            if (program !== OTHER_PROGRAM_ID) contextTarget(context)(element);
+          }}
+          control={editable() && !editing()
+            ? (
+              <CommandMenu
+                label={`Program menu for ${section.value.name}`}
+                trigger={<MoreIcon />}
+                triggerClass="otk-program-menu-trigger"
+                targets={() => [context()]}
+              />
+            )
+            : undefined}
+          editor={editable() && editing()
+            ? (
+              <TitleEditor
+                owner={programEditor}
+                label={renameProgramTitle}
+                maxLength={80}
+              />
+            )
+            : undefined}
           onToggle={() => intent.set(!intent.open())}
         />
         <DisclosureFeedback
@@ -737,6 +1036,27 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           </Show>
         </div>
       </section>
+    );
+  }
+  function NewProgram() {
+    return (
+      <SectionLabel
+        label={NEW_PROGRAM}
+        open
+        compact={false}
+        controls=""
+        status="none"
+        editor={
+          <TitleEditor
+            owner={programEditor}
+            label={createProgramCommand.title}
+            placeholder={NEW_PROGRAM}
+            maxLength={80}
+            cancelOnBlur
+          />
+        }
+        onToggle={() => Promise.resolve()}
+      />
     );
   }
   const orphanArchives = createMemo(() => {
@@ -847,7 +1167,11 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     const project = () => node().project;
     const reorderKey = node().key;
     const movable = () => !!row.section && reorderable(node());
+    const lifetime = Symbol();
+    if (movable()) rowLifetimes.set(reorderKey, lifetime);
     onCleanup(() => {
+      if (rowLifetimes.get(reorderKey) !== lifetime) return;
+      rowLifetimes.delete(reorderKey);
       headings.delete(reorderKey);
       focusButtons.delete(reorderKey);
       rowErrors.delete(reorderKey);
@@ -1242,11 +1566,29 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       </span>
       <Show
         when={programSections().length}
-        fallback={<Branches name="Active" />}
+        fallback={
+          <>
+            <Show when={creating() && !collapsed()}>
+              <NewProgram />
+            </Show>
+            <Branches name="Active" />
+          </>
+        }
       >
         <div class="otk-program-groups">
           <For each={programSections()} keyed={(p) => p.key}>
-            {(p) => <ProgramGroup value={p()} />}
+            {(p) => (
+              <>
+                <Show
+                  when={p().id === OTHER_PROGRAM_ID &&
+                    p().sidecarId === programEditor.state.editing?.sidecarId &&
+                    creating() && !collapsed()}
+                >
+                  <NewProgram />
+                </Show>
+                <ProgramGroup value={p()} />
+              </>
+            )}
           </For>
         </div>
       </Show>
@@ -1321,6 +1663,41 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             <EmptyState>Add a project to get started.</EmptyState>
           </Match>
         </Switch>
+      </Show>
+      <ProgramPicker
+        label={pickerLabel}
+        programs={pickerRow() ? currentPrograms(pickerRow()!.sidecarId) : []}
+        selected={pickerRow()?.program?.id}
+        count={(id) =>
+          pickerRow() ? countProgram(pickerRow()!.sidecarId, id) : 0}
+        control={(control) => picker = control}
+        onClose={() => setPickerRow(undefined)}
+        onPick={(id) => {
+          const row = pickerRow();
+          if (row) {
+            void assign(row, id).catch((error) =>
+              setProgramError(
+                failureValue(error, { actionLabel: "Moving project" }),
+              )
+            );
+          }
+        }}
+        onCreate={async (name) => {
+          const row = pickerRow();
+          if (!row || !props.mutateProgram) return;
+          await props.mutateProgram(row.sidecarId, "programs.create", {
+            name,
+            projects: [row.otkProjectID],
+          });
+          setOrderStatus(
+            `${
+              row.displayName ?? checkoutLabel(row.directory, row.summary)
+            } moved to ${name}`,
+          );
+        }}
+      />
+      <Show when={programError()}>
+        <FeedbackStatus compact feedback={errorFeedback(programError())} />
       </Show>
     </SidebarRail>
   );

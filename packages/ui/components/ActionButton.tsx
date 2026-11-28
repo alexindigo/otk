@@ -21,6 +21,7 @@ export default function ActionButton(props: {
   class?: string;
   label?: string;
   title?: string;
+  autofocus?: boolean;
   id?: string;
   inline?: { popup?: "dialog" | "menu"; description?: string };
   expanded?: boolean;
@@ -97,6 +98,7 @@ export default function ActionButton(props: {
     ...props.selection,
     ...props.location,
     class: props.location?.class ?? props.selection?.class ?? props.class,
+    autofocus: props.autofocus || undefined,
     onClick: activate,
     onKeyDown: props.inline
       ? (event: KeyboardEvent) => {

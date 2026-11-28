@@ -859,6 +859,13 @@ export default function Shell(
                 )}
               entities={resources.entities}
               programs={resources.programs}
+              mutateProgram={resources.mutateProgram}
+              confirmProgramDelete={(title, message, action) =>
+                confirmAction(commands, message, {
+                  title,
+                  action,
+                  destructive: true,
+                })}
               servers={sidecars.state.list}
               selected={project()}
               prefs={toggles.state.prefs}
