@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { render } from "@solidjs/web";
-import { CommandHub, createDisclosures, SidecarConnection } from "@otk/client";
+import { Portal, render } from "@solidjs/web";
+import { createSignal, onCleanup, Show } from "solid-js";
+import {
+  CommandHub,
+  createDisclosures,
+  type OperationReportPort,
+  SidecarConnection,
+} from "@otk/client";
 import { DisclosuresProvider } from "../../components/Disclosure.tsx";
-import type { InboxSnapshot, IndexEntry } from "@otk/protocol";
+import {
+  DEFAULT_PREFS,
+  type InboxSnapshot,
+  type IndexEntry,
+} from "@otk/protocol";
 import { CommandProvider } from "../../keyboard/context.tsx";
 import { createUiRegistries, UiProvider } from "../../registries/context.tsx";
 import { ThemeRegistry } from "../../theme/registry.ts";
 import { browserThemeEnvironment, ThemeEngine } from "../../theme/engine.ts";
 import { registerOtkThemes } from "../../features/theme/otk.ts";
 import { paintVisualPreferences } from "../../features/visual.ts";
+import Toasts from "../../components/Toasts.tsx";
+import { applicationNotifications } from "../../shell/notifications.ts";
 import "@fontsource/ibm-plex-sans/400.css";
 import "@fontsource/ibm-plex-sans/500.css";
 import "@fontsource/ibm-plex-sans/600.css";
@@ -60,6 +72,7 @@ const driver = {
   settleNotice: () => {},
   refreshNotice: () => {},
   failRollback: () => {},
+  modal: (_element?: HTMLDialogElement) => {},
 };
 declare global {
   var styleTest: typeof driver;
@@ -92,17 +105,63 @@ const name = new URL(location.href).searchParams.get(
 ) as keyof typeof scenes;
 const { default: Scene } = await scenes[name]();
 const disclosures = createDisclosures({});
-render(() => (
-  <CommandProvider commands={new CommandHub()}>
-    <UiProvider registries={createUiRegistries()}>
-      <DisclosuresProvider owner={disclosures}>
-        <main class="style-scene">
-          <h1>Component style boundaries</h1>
-          <Scene />
-        </main>
-      </DisclosuresProvider>
-    </UiProvider>
-  </CommandProvider>
-), document.getElementById("app")!);
+render(() => {
+  const operation: { report?: OperationReportPort } = {};
+  const commands = new CommandHub(
+    undefined,
+    undefined,
+    undefined,
+    (notice) => operation.report?.(notice),
+  );
+  const notifications = [
+      "forms",
+      "preference-feedback",
+      "lists",
+      "feedback-stability",
+      "notice-lifetime",
+    ].includes(name)
+    ? applicationNotifications({
+      commands,
+      prefs: () => DEFAULT_PREFS,
+      selection: () => undefined,
+      viewing: () => false,
+      entry: () => undefined,
+      observeEntries: () => () => {},
+      connection: () => {
+        throw new Error("No fixture connection");
+      },
+      entities: () => {
+        throw new Error("No fixture attention");
+      },
+      disclosures,
+    })
+    : undefined;
+  operation.report = notifications?.report;
+  const [modal, setModal] = createSignal<HTMLDialogElement>();
+  styleTest.modal = setModal;
+  onCleanup(() => notifications?.stop());
+  return (
+    <CommandProvider
+      commands={commands}
+      reportOperation={notifications?.report}
+    >
+      <UiProvider registries={createUiRegistries()}>
+        <DisclosuresProvider owner={disclosures}>
+          <main class="style-scene">
+            <h1>Component style boundaries</h1>
+            <Scene />
+          </main>
+          <Show when={notifications}>
+            {(owner) => (
+              <Portal mount={modal() ?? document.body}>
+                <Toasts model={owner().toast} onMore={() => {}} />
+              </Portal>
+            )}
+          </Show>
+        </DisclosuresProvider>
+      </UiProvider>
+    </CommandProvider>
+  );
+}, document.getElementById("app")!);
 await document.fonts.ready;
 document.documentElement.dataset.ready = "true";

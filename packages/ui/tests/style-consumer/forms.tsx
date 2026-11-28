@@ -17,7 +17,7 @@ export default function Forms() {
         code: "request.params",
         field: name,
         retry: "new-intent",
-        diagnosticID: "field-proof",
+        diagnosticID: `field-proof-${name}`,
       }),
     );
   styleTest.feedback = (state) => {

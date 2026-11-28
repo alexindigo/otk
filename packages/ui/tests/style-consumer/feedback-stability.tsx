@@ -17,6 +17,7 @@ import TitleEditor, { TitleFeedback } from "../../components/TitleEditor.tsx";
 import Prompt from "../../components/Prompt.tsx";
 import AuthColumn from "../../components/AuthColumn.tsx";
 import { solidState } from "../../state/binding.ts";
+import { useCommandPorts } from "../../keyboard/context.tsx";
 import NoticeLifetime from "./notice-lifetime.tsx";
 import "./feedback-stability.css" with { type: "text" };
 import "../../shell/Shell.css" with { type: "text" };
@@ -77,6 +78,7 @@ function FormScene(props: { auth?: boolean }) {
           title="New task"
           size="form"
           onClose={() => setOpen(false)}
+          onModal={styleTest.modal}
         >
           {form()}
         </Dialog>
@@ -87,8 +89,10 @@ function FormScene(props: { auth?: boolean }) {
 
 function InlineScene() {
   let settled: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  const { reportOperation } = useCommandPorts();
   const owner = createSessionRename({
     factory: solidState,
+    reportOperation,
     rename() {
       settled = Promise.withResolvers<void>();
       return settled.promise;
