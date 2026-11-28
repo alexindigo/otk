@@ -206,7 +206,8 @@ test.describe("question widget keys", () => {
     tag: ["@menus", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
     await page.goto(`${state.url}/#/local/tstv1-core`);
-    await expect(page.locator(".otk-question-actions button").nth(1))
+    const skip = page.getByRole("button", { name: "Skip", exact: true });
+    await expect(skip)
       .toHaveAccessibleDescription("Question - skip it without answering."); // WP7a: Escape is local dismissal.
     const answer = page.locator("textarea[name=question-answer]");
     await answer.fill("Keep my answer");
@@ -223,8 +224,7 @@ test.describe("question widget keys", () => {
       exact: true,
     }).click();
     await expect(answer).toHaveValue("Keep my answer");
-    await page.getByRole("button", { name: "Skip question", exact: true })
-      .click();
+    await skip.click();
     await expect.poll(async () =>
       (await state.observe<{ answers: unknown[] }>()).answers
     ).toEqual([null]);

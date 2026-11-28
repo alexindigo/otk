@@ -148,21 +148,25 @@ export async function contractScenario(profile: Profile) {
       answerQuestion: reply,
     };
   }
-  if (profile === "contract-initial-question") {
+  const emptyQuestion = profile === "contract-empty-question";
+  if (profile === "contract-initial-question" || emptyQuestion) {
     capabilities.questions = {
       listQuestions: () =>
-        Promise.resolve([{
-          id: "initial-question",
-          sessionID,
-          questions: [{
-            text: "Initial question",
-            options: [],
-            multiple: false,
-            custom: true,
+        Promise.resolve(
+          done ? [] : [{
+            id: "initial-question",
+            sessionID,
+            questions: [{
+              text: "Initial question",
+              options: [],
+              multiple: false,
+              custom: true,
+            }],
           }],
-        }]),
+        ),
       answerQuestion: (requestID) => {
         calls++;
+        done = emptyQuestion;
         f.app.connections.content(sessionID, {
           op: "question.remove",
           requestID,
@@ -180,7 +184,9 @@ export async function contractScenario(profile: Profile) {
     profile === "contract-rpc";
   const f = inbox
     ? await inboxBrowserFixture(root)
-    : await coreBackendFixture(root, capabilities);
+    : await coreBackendFixture(root, capabilities, sessionID, {
+      emptyTranscript: emptyQuestion,
+    });
   if (capabilities.permissions) {
     publishFixturePermissions(f.app, sessionID, pendingPermissions());
   }

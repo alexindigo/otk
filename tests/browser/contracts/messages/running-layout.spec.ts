@@ -31,8 +31,7 @@ async function geometry(page: Page, responsiveHeader = false) {
       // Style7 finding 7: required breadcrumb controls reflow instead of clipping
       // (notes/2026-11-21-style7fix.md:72-74; decision 3, AXIOMS section 1).
       // Keep the exact rectangle relative to that independently measured header;
-      // Only an in-flow composer notice may reallocate the bottom track;
-      // helpers and the remaining takeovers keep their existing allocation.
+      // The dock may reallocate the bottom track; helpers do not.
       const header = responsiveHeader
         ? document.querySelector(".otk-project-tabs")!.getBoundingClientRect()
           .height
@@ -64,9 +63,9 @@ async function geometry(page: Page, responsiveHeader = false) {
 async function frameProbe(
   page: Page,
   responsiveHeader = false,
-  noticeFlow = false,
+  dockFlow = false,
 ) {
-  await page.evaluate(({ responsiveHeader, noticeFlow }) => {
+  await page.evaluate(({ responsiveHeader, dockFlow }) => {
     const g = globalThis as typeof globalThis & {
       wp1Frames: number[][];
       wp1Sampling: boolean;
@@ -81,22 +80,20 @@ async function frameProbe(
         ? document.querySelector(".otk-project-tabs")!.getBoundingClientRect()
           .height
         : 0;
+      const dock = dockFlow
+        ? document.querySelector(".otk-composer-dock")!.getBoundingClientRect()
+        : undefined;
       g.wp1Frames.push([
         b.x,
         b.y - header,
         b.width,
         b.height + header,
-        ...(noticeFlow
-          ? [
-            document.querySelector(".otk-composer-feedback")
-              ?.getBoundingClientRect().height ?? 0,
-          ]
-          : []),
+        ...(dock ? [dock.height, dock.top - b.bottom] : []),
       ]);
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
-  }, { responsiveHeader, noticeFlow });
+  }, { responsiveHeader, dockFlow });
   return async () =>
     await page.evaluate(() => {
       const g = globalThis as typeof globalThis & {
@@ -166,6 +163,8 @@ test(
     await page.evaluate(() => document.fonts.ready);
     await expect(page.locator(".otk-response-progress")).toBeVisible();
     await throughDuration(300, async () => {});
+    const dock = page.locator(".otk-composer-dock");
+    const initialHeight = (await dock.boundingBox())!.height;
     const before = await geometry(page, true),
       stop = await frameProbe(page, true, true);
     const inventory = subagents(page);
@@ -177,17 +176,29 @@ test(
           .getBoundingClientRect().height;
         const notice = document.querySelector(".otk-composer-feedback")
           ?.getBoundingClientRect();
+        const dock = document.querySelector(".otk-composer-dock")!
+          .getBoundingClientRect();
+        const takeover = document.querySelector(
+          ".otk-composer-slot .otk-takeover",
+        )
+          ?.getBoundingClientRect();
         return {
           viewport: [b.x, b.y - header, b.width, b.height + header],
+          dockHeight: dock.height,
+          dockAfterTranscript: dock.top >= b.bottom - .5,
           noticeHeight: notice?.height ?? 0,
           noticeAfterTranscript: !notice?.height || notice.top >= b.bottom - .5,
+          takeoverAfterTranscript: !takeover || takeover.top >= b.bottom - .5,
         };
       });
       expect(result.viewport.slice(0, 3)).toEqual(before.viewport.slice(0, 3));
       expect(Math.abs(
-        result.viewport[3] + result.noticeHeight - before.viewport[3],
+        result.viewport[3] + result.dockHeight -
+          (before.viewport[3] + initialHeight),
       )).toBeLessThanOrEqual(.5);
+      expect(result.dockAfterTranscript).toBe(true);
       expect(result.noticeAfterTranscript).toBe(true);
+      expect(result.takeoverAfterTranscript).toBe(true);
       return result;
     };
     for (let n = 0; n < 3; n++) {
@@ -291,8 +302,11 @@ test(
     const frames = await stop();
     for (const frame of frames) {
       expect(frame.slice(0, 3)).toEqual(before.viewport.slice(0, 3));
-      expect(Math.abs(frame[3] + frame[4] - before.viewport[3]))
+      expect(
+        Math.abs(frame[3] + frame[4] - (before.viewport[3] + initialHeight)),
+      )
         .toBeLessThanOrEqual(.5);
+      expect(frame[5]).toBeGreaterThanOrEqual(-.5);
     }
     await info.attach("running-runtime-chrome-frames", {
       body: JSON.stringify(frames),

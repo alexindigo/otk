@@ -27,6 +27,7 @@ import ActivityGroup from "./ActivityGroup.tsx";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import {
+  draftHasInput,
   recordKindDisclosure,
   remaining,
   sessionComposerFeedback,
@@ -484,6 +485,9 @@ export default function SessionView(props: {
         props.transcript?.latest(signal) ?? Promise.resolve()
       ),
   });
+  const jumpToLatest = () => {
+    void latest().catch(revealFailure);
+  };
   const publishHistory = () =>
     following?.history({
       appendRevision: props.transcript?.state.appendRevision ??
@@ -677,7 +681,11 @@ export default function SessionView(props: {
       const clock = setInterval(() => {
         if (props.retryState) setNow(Date.now());
       }, 1000);
-      following = followViewport(list, flow);
+      following = followViewport(list, flow, undefined, () => {
+        if (!count()) return false;
+        jumpToLatest();
+        return true;
+      });
       let sendRevision = sessionPorts?.delivery?.state.follow;
       const releaseSends = sessionPorts?.delivery?.subscribe(() => {
         const next = sessionPorts.delivery?.state.follow;
@@ -779,6 +787,7 @@ export default function SessionView(props: {
                         <ScrollRegion
                           role="region"
                           aria-label="Transcript"
+                          tabindex={0}
                           aria-busy={transcriptBusy() ? "true" : "false"}
                           class={[
                             "otk-messages",
@@ -1225,9 +1234,7 @@ export default function SessionView(props: {
                             "transcript.latest",
                             "Jump to latest",
                           )}
-                          onJump={() => {
-                            void latest().catch(revealFailure);
-                          }}
+                          onJump={jumpToLatest}
                         />
                       </div>
                     );
@@ -1244,6 +1251,7 @@ export default function SessionView(props: {
               </div>
             </div>
             <ComposerTakeovers
+              hasDraft={draftHasInput(props.draft)}
               focusNotice={() => noticeControl?.focus()}
               notice={noticed() ? notice : undefined}
             >

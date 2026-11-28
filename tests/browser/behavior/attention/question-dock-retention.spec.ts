@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { expect } from "../../fixtures/evidence.ts";
+import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { openSession } from "../../fixtures/wire.ts";
+import { questions, seed, tool } from "../../pages/attention.ts";
+
+test.use({ profile: "contract-attention-native" });
+
+test("attention.question-dock-collapse-and-input-survive-return", {
+  tag: ["@attention", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const other = await seed(state, "Another session");
+  const asking = await seed(state, "Question session");
+  await openSession(state, page, other.id);
+  await openSession(state, page, asking.id);
+  const prompt = page.locator("textarea[name=prompt]");
+  await prompt.fill("Keep my unrelated draft");
+  await tool(state, "question", { questions });
+  await state.native(`/session/${asking.id}/prompt_async`, "POST", {
+    parts: [{ type: "text", text: "Ask about rendering" }],
+  });
+  const dock = page.getByRole("region", { name: "Pending question" });
+  await dock.getByRole("button", { name: /Typed/ }).click();
+  await dock.getByRole("button", { name: "Hide the question" }).click();
+  await expect(dock.getByRole("button", { name: "Show the question" }))
+    .toBeVisible();
+  await openSession(state, page, other.id);
+  await expect(dock).toHaveCount(0);
+  await openSession(state, page, asking.id);
+  await expect(prompt).toHaveValue("Keep my unrelated draft");
+  await expect(dock.locator(".otk-takeover")).toHaveAttribute(
+    "data-collapsed",
+    "true",
+  );
+  await expect(dock.getByRole("button", { name: /Typed/ })).toHaveCount(0);
+  await dock.getByRole("button", { name: "Show the question" }).click();
+  await expect(dock.getByRole("button", { name: /Typed/ })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+});

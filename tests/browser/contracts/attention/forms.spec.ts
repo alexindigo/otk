@@ -21,33 +21,36 @@ test(
     await dock.getByRole("textbox", { name: "Traffic fraction" }).fill("0.25");
     await dock.getByRole("textbox", { name: "Instances" }).fill("2");
     const mode = dock.locator('[data-field="mode"]');
-    await mode.getByPlaceholder("Your answer...").fill("my custom schedule");
+    const own = mode.getByRole("textbox", { name: "Custom answer" });
+    await own.fill("my custom schedule");
     await mode.getByRole("button", { name: "Deploy now", exact: true }).click();
-    await expect(mode.getByPlaceholder("Your answer...")).toHaveValue(
-      "my custom schedule",
-    );
-    await mode.getByText("Type your own answer", { exact: true }).click();
-    await expect(mode.getByRole("button", { name: "Type your own answer" }))
-      .toHaveAttribute("aria-pressed", "true");
+    await expect(own).toHaveValue("my custom schedule");
+    const ownChoice = mode.getByRole("button", {
+      name: "Type your own answer",
+    });
+    await ownChoice.locator(".otk-choice-mark").click();
+    await expect(ownChoice).toHaveAttribute("aria-pressed", "true");
     await expect(mode.locator(".otk-choice-frame.is-selected")).toHaveCount(1);
     const choiceGeometry = await mode.locator(".otk-choice-frame").evaluateAll(
       (elements) =>
         elements.map((element) => {
           const frame = element.getBoundingClientRect();
-          const label = element.querySelector(".otk-choice-label")!
-            .getBoundingClientRect();
+          const label = element.querySelector(".otk-choice-label")
+            ?.getBoundingClientRect();
           const detail = element.querySelector(".otk-choice-detail")
             ?.getBoundingClientRect();
           return {
             left: frame.left,
             right: frame.right,
-            below: !detail || detail.top >= label.bottom,
+            inline: !detail || !!label && Math.abs(detail.top - label.top) < .5,
+            radio: !!element.querySelector(".otk-choice-mark > circle"),
           };
         }),
     );
     expect(choiceGeometry.length).toBeGreaterThan(1);
     for (const choice of choiceGeometry) {
-      expect(choice.below).toBe(true);
+      expect(choice.inline).toBe(true);
+      expect(choice.radio).toBe(true);
       expect(Math.abs(choice.left - choiceGeometry[0].left)).toBeLessThan(.5);
       expect(Math.abs(choice.right - choiceGeometry[0].right)).toBeLessThan(.5);
     }
@@ -109,9 +112,11 @@ test(
       exact: true,
     }).check();
     await expect(
-      dock.locator('[data-field="regions"] .otk-task-marker.is-done'),
+      dock.locator(
+        '[data-field="regions"] .otk-choice-frame.is-selected svg > path',
+      ),
     ).toHaveCount(2);
-    await expect(mode.locator(".otk-task-marker")).toHaveCount(0);
+    await expect(mode.locator(".otk-choice-mark > rect")).toHaveCount(0);
     const geometry = await dock.evaluate((element) => {
       const fields = Array.from(
         element.querySelectorAll<HTMLElement>(".otk-form-control"),
@@ -177,7 +182,9 @@ test(
             footerBottom: footer.bottom,
             contentBottom: content.bottom,
             overflow: body.scrollHeight - body.clientHeight,
-            clientHeight: body.clientHeight,
+            viewHeight:
+              element.closest(".otk-session-view")!.getBoundingClientRect()
+                .height,
             scroll: body.scrollTop,
             documentHeight: document.documentElement.scrollHeight,
           };
@@ -186,8 +193,9 @@ test(
         expect(bounds.bottom).toBeLessThanOrEqual(800);
         expect(bounds.documentHeight).toBeLessThanOrEqual(800);
         expect(bounds.overflow).toBeGreaterThan(0);
-        // Top and bottom viewport captures must together cover every field.
-        expect(bounds.overflow).toBeLessThanOrEqual(bounds.clientHeight);
+        expect(bounds.bottom - bounds.top).toBeLessThanOrEqual(
+          bounds.viewHeight / 2 + 1,
+        );
         expect(bounds.footerBottom).toBeLessThanOrEqual(bounds.bottom);
         expect(bounds.contentBottom).toBeLessThanOrEqual(bounds.footerTop + 1);
         if (edge === "top") {

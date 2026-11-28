@@ -449,6 +449,7 @@ function fixture(
   hash = "#/local/tstv1-selected",
   factory?: client.StateFactory,
   preferencesReady = true,
+  autoStart = true,
 ) {
   const f = shellFixture({
       selected: "tstv1-selected",
@@ -530,7 +531,7 @@ function fixture(
   if (preferencesReady) {
     f.resources.receive("local", { t: "prefs", prefs: DEFAULT_PREFS });
   }
-  navigation.start();
+  if (autoStart) navigation.start();
   f.calls.length = 0;
   return {
     ...f,
@@ -924,6 +925,160 @@ Deno.test("removing a direct-route server detaches even while its project metada
     f.stop();
   }
 });
+
+Deno.test("removing a loading server in Settings replaces its accepted route and fences late results", async () => {
+  const hash = "#/remote/tstv1-loading";
+  const f = fixture(hash, undefined, true, false);
+  const target = { sidecarId: "remote", sessionID: "tstv1-loading" };
+  const row = shellEntry(target.sessionID, "/remote");
+  const destination = Promise.withResolvers<TaskDestination>();
+  const rpc = f.resources.sidecars.connection(target.sidecarId).rpc;
+  const call = rpc.call.bind(rpc);
+  rpc.call = (method, params, options) => {
+    if (method !== "tasks.destination") return call(method, params, options);
+    f.calls.push([target.sidecarId, method, params]);
+    return destination.promise as never;
+  };
+  try {
+    f.session.state.selection = undefined;
+    f.navigation.start();
+    assertEquals(f.navigation.state.pendingSelection, target);
+    f.navigation.showSettings();
+    assertEquals(f.navigation.state.pendingSelection, undefined);
+    assertEquals(f.navigation.state.settings, true);
+    assertEquals(f.location.hash, hash);
+
+    assertEquals(await f.navigation.removeServer(target.sidecarId), true);
+    assertEquals(f.location.hash, "");
+    destination.resolve({
+      directory: row.directory,
+      hierarchy: projectSessionHierarchy([row], []).get(row.id)!,
+    });
+    await settled();
+    assertEquals(f.location.hash, "");
+    assertEquals(f.navigation.state.history.at, 0);
+    assertEquals(f.navigation.state.settings, false);
+    assertEquals(f.navigation.state.error, "");
+    assertEquals(f.navigation.state.project, undefined);
+    assertEquals(f.session.state.selection, undefined);
+    assertEquals(f.calls, [
+      ["remote", "tasks.destination", { sessionID: target.sessionID }],
+      ["open", undefined],
+      ["remove", "remote"],
+    ]);
+  } finally {
+    f.stop();
+  }
+});
+
+for (
+  const scenario of [
+    "root",
+    "helper",
+    "unresolved",
+    "different root",
+    "closed task",
+    "tombstone",
+    "index gap",
+    "old connection",
+  ] as const
+) {
+  Deno.test(`direct restore uses only confirmed unassigned index destinations: ${scenario}`, async () => {
+    const id = "remote", sessionID = "tstv1-opening", rootID = "tstv1-root";
+    const parent = ["helper", "unresolved", "different root"].includes(scenario)
+      ? rootID
+      : undefined;
+    const target = {
+      sidecarId: id,
+      sessionID,
+      ...(parent
+        ? { rootID: scenario === "different root" ? "tstv1-other" : parent }
+        : {}),
+    };
+    const f = fixture(client.hashFor(target), undefined, true, false);
+    const row = shellEntry(sessionID, "/leaf", parent);
+    if (scenario === "tombstone") row.deleted = { at: 3, how: "provider" };
+    const rows = parent && scenario !== "unresolved"
+      ? [shellEntry(rootID, "/root"), row]
+      : [row];
+    const task = {
+      ...shellTask("closed", [sessionID], "/task"),
+      closed: true as const,
+      closeRevision: 7,
+    };
+    try {
+      if (scenario === "old connection") f.entries(id, rows);
+      f.session.state.selection = undefined;
+      f.servers.update((draft) => {
+        const server = draft.list.find((entry) => entry.id === id)!;
+        server.status = "connecting";
+        server.attaching = true;
+      });
+      f.navigation.start();
+      assertEquals(f.navigation.state.pendingSelection, target);
+      f.welcome(id, false);
+      if (scenario !== "old connection") f.entries(id, rows);
+      if (scenario === "closed task") {
+        const inbox = f.resources.inbox(id).state.inbox;
+        f.resources.receive(id, {
+          t: "inbox.snapshot",
+          generation: "restore",
+          revision: 0,
+          inbox: { ...inbox, tasks: [task] },
+        });
+      }
+      if (scenario === "index gap") {
+        let resnapshot = false;
+        f.resources.sidecars.connection(id).send = (frame) => {
+          assertEquals(frame, { t: "resnapshot" });
+          resnapshot = true;
+        };
+        f.resources.receive(id, {
+          t: "index.patch",
+          rev: 2,
+          ops: [],
+        });
+        assertEquals(resnapshot, true);
+      }
+      f.servers.update((draft) => {
+        const server = draft.list.find((entry) => entry.id === id)!;
+        delete server.attaching;
+        server.status = "connected";
+        server.connectionVersion = (server.connectionVersion ?? 0) + 1;
+      });
+      await settled();
+      const calls = f.calls.filter((row) =>
+        String(row[1]).startsWith("tasks.") || row[1] === "sessions.opened"
+      );
+      assertEquals(
+        calls,
+        scenario === "root" || scenario === "helper" ? [] : [
+          [id, "tasks.destination", { sessionID }],
+          ...(scenario === "closed task"
+            ? [[id, "tasks.open", {
+              id: task.id,
+              sessionID,
+              closeRevision: task.closeRevision,
+              explicit: false,
+            }]]
+            : []),
+        ],
+      );
+      assertEquals(f.session.state.selection, {
+        ...target,
+        ...(scenario === "closed task" ? { taskMember: true } : {}),
+        ...(scenario === "tombstone" ? { metadataOnly: true } : {}),
+      });
+      assertEquals(f.navigation.state.project, {
+        sidecarId: id,
+        directory: scenario === "closed task" ? task.directory : row.directory,
+      });
+      assertEquals(f.navigation.state.pendingSelection, undefined);
+    } finally {
+      f.stop();
+    }
+  });
+}
 
 Deno.test("nested routes and immediate remembered leaf navigation keep exact persisted location directories", async () => {
   const f = fixture(), saved: unknown[] = [];
