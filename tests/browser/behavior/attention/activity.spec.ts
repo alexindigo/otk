@@ -2,6 +2,10 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
+import {
+  controlledRegion,
+  disclosureArrows,
+} from "../../contracts/disclosure-contract.ts";
 
 test.use({ profile: "contract-attention-demand" });
 test(
@@ -13,7 +17,12 @@ test(
       frames.sent.filter(({ frame }) => frame.method === "permission.activity")
         .length;
     await page.goto(`${state.url}/#/local/tstv1-core`);
-    await expect(page.locator(".otk-permission-dock")).toBeVisible();
+    const dock = page.locator(".otk-permission-dock");
+    const liveScope = dock.getByRole("button", { name: /^Requested scope/ });
+    await disclosureArrows(liveScope, false);
+    const liveRegion = await controlledRegion(liveScope);
+    await liveScope.press("ArrowRight");
+    await expect(liveRegion.getByRole("listitem")).toHaveText("printf item-0");
     // Select and join authoritative layout state before observing the empty journal.
     await state.product("layout.patch", {
       rightCollapsed: false,
@@ -64,5 +73,24 @@ test(
     await expect(titles).toHaveCount(100);
     await expect(titles).toHaveText(Array(100).fill("Current Activity title"));
     expect(reads()).toBe(2);
+    const archived = activity.locator("[data-activity]").filter({
+      has: page.locator(".otk-permission-command").filter({
+        hasText: /^printf item-0$/,
+      }),
+    }).getByRole("button", { name: /^Requested scope/ });
+    await disclosureArrows(archived, false);
+    await archived.press("ArrowRight");
+    const archivedRegion = await controlledRegion(archived);
+    await expect(archivedRegion.getByRole("listitem")).toHaveText(
+      "printf item-0",
+    );
+    await page.getByRole("button", {
+      name: "Collapse right panel",
+      exact: true,
+    }).click();
+    await expect(activity).toHaveCount(0);
+    await page.getByRole("button", { name: "Open right panel", exact: true })
+      .click();
+    await expect(archived).toHaveAttribute("aria-expanded", "true");
   },
 );

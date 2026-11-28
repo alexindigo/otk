@@ -17,7 +17,6 @@ export interface QuestionFormState {
   /** Question index, or `questions.length` for review in a multi-step request. */
   step: number;
   drafts: QuestionDraft[];
-  collapsed: boolean;
 }
 /**
  * A pending question request as a form: steps, per-question drafts and the
@@ -30,7 +29,6 @@ export interface QuestionForm {
   readonly review: number;
   readonly hasReview: boolean;
   primary(): "next" | "review" | "send";
-  setCollapsed(value: boolean): void;
   /** Go to a step (clamped). */
   goTo(step: number): void;
   /** The next step; from the last question that is the review step. */
@@ -86,9 +84,6 @@ export function createQuestionForm(
     get drafts() {
       return questions.map((_, index) => draft(index));
     },
-    get collapsed() {
-      return form.state.collapsed ?? false;
-    },
   };
   const edit = (question: number, change: (draft: QuestionDraft) => void) => {
     if (!questions[question]) return;
@@ -113,7 +108,6 @@ export function createQuestionForm(
         : state.step === review - 1
         ? "review"
         : "next",
-    setCollapsed: form.setCollapsed,
     goTo,
     next: () => goTo(form.state.step + 1),
     pick(question, option) {

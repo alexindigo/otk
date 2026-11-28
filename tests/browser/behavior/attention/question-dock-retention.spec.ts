@@ -3,6 +3,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { questions, seed, tool } from "../../pages/attention.ts";
+import { controlledRegion } from "../../contracts/disclosure-contract.ts";
 
 test.use({ profile: "contract-attention-native" });
 
@@ -20,10 +21,23 @@ test("attention.question-dock-collapse-and-input-survive-return", {
     parts: [{ type: "text", text: "Ask about rendering" }],
   });
   const dock = page.getByRole("region", { name: "Pending question" });
+  const toggle = dock.getByRole("button", {
+    name: /^(Hide|Show) the question$/,
+  });
+  await toggle.press("ArrowLeft");
+  await expect.soft(toggle).toHaveAttribute("aria-expanded", "false", {
+    timeout: 1000,
+  });
+  await toggle.press("ArrowRight");
+  await expect(toggle).toBeFocused();
+  const region = await controlledRegion(toggle);
+  await expect(region).toHaveAttribute("role", "group");
+  await expect(region.getByRole("button", { name: "Skip" })).toBeVisible();
   await dock.getByRole("button", { name: /Typed/ }).click();
   await dock.getByRole("button", { name: "Hide the question" }).click();
   await expect(dock.getByRole("button", { name: "Show the question" }))
     .toBeVisible();
+  await expect(region).toHaveAttribute("hidden", "");
   await openSession(state, page, other.id);
   await expect(dock).toHaveCount(0);
   await openSession(state, page, asking.id);

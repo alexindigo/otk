@@ -26,7 +26,9 @@ export type DisclosureKind =
   | "inactive"
   | "failureDetails"
   | "permissionScope"
-  | "takeover";
+  | "permissionActivityScope"
+  | "takeover"
+  | "formDecline";
 export type DisclosureLifetime = "durable" | "tab" | "occurrence" | "request";
 export interface DisclosurePolicy {
   lifetime: DisclosureLifetime;
@@ -54,7 +56,13 @@ export const DISCLOSURE_KINDS = {
   inactive: { default: false, lifetime: "tab", empty: "hide" },
   failureDetails: { default: false, lifetime: "occurrence", empty: "hide" },
   permissionScope: { default: false, lifetime: "request", empty: "hide" },
+  permissionActivityScope: {
+    default: false,
+    lifetime: "occurrence",
+    empty: "hide",
+  },
   takeover: { default: true, lifetime: "request", empty: "leaf" },
+  formDecline: { default: false, lifetime: "request", empty: "hide" },
 } as const satisfies Readonly<Record<DisclosureKind, DisclosurePolicy>>;
 
 export type DurableKind = {
@@ -78,6 +86,8 @@ export interface DisclosureIdentity {
   /** Where the item is read, without changing its retirement scope. */
   placement?: "transcript" | "workPanel";
 }
+export const permissionActivityDisclosureScope = (server?: string): string =>
+  JSON.stringify(["permission-activity", server]);
 export interface DurableStore {
   read(identity: DisclosureIdentity): boolean | undefined;
   save(identity: DisclosureIdentity, open: boolean): Promise<void>;

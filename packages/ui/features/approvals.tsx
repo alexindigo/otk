@@ -40,6 +40,7 @@ export function registerActivityPanel(
           }
         >
           <PermissionActivity
+            server={target()!.sidecarId}
             value={owner()!.activityFor(target()!.sessionID)}
             title={(id) => shell.entry(target()!.sidecarId, id)?.title ?? id}
             onMore={() => owner()!.loadActivity(target()!.sessionID, true)}

@@ -344,7 +344,7 @@ function arrowIntent(event: KeyboardEvent, target: EventTarget | undefined) {
 
 interface FoldProps {
   kind: DisclosureKind;
-  variant: "label" | "meta" | "compact";
+  variant: "label" | "meta" | "compact" | "pill";
   tone?: "danger";
   label: string;
   accessibleLabel?: string;
@@ -366,6 +366,7 @@ interface FoldProps {
   flat?: boolean;
   regionId?: string;
   regionLabel?: string;
+  regionLayout?: "flow";
   data?: { "data-rollup"?: string; "data-unseen-count"?: number | null };
   triggerRef?(element: HTMLButtonElement): void;
   /** Containers arrange these slots without borrowing disclosure behavior. */
@@ -487,6 +488,7 @@ export function BoundDisclosure(
           "is-track-aligned": props.trackAligned,
           "is-meta": props.variant === "meta",
           "is-compact": props.variant === "compact",
+          "is-pill": props.variant === "pill",
           "has-compact-meta": inCompactTrack(),
           "is-danger": props.tone === "danger",
         }]}
@@ -545,7 +547,9 @@ export function BoundDisclosure(
   );
   const regionSlot = () => (
     <div
-      class="otk-disclosure-region"
+      class={["otk-disclosure-region", {
+        "is-flow": props.regionLayout === "flow",
+      }]}
       id={props.regionId ?? id}
       role="group"
       aria-label={props.regionLabel}
