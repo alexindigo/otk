@@ -4,7 +4,7 @@ import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import { prompt, wheelViewport } from "../../pages/transcript.ts";
+import { prompt, revealSaved, wheelViewport } from "../../pages/transcript.ts";
 
 test.use({ profile: "revert-native" });
 test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
@@ -91,15 +91,16 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
     .toBeNull();
   const scroll = saved.locator(".otk-saved-messages");
   const messages = saved.getByRole("list", { name: "Saved branch messages" });
-  const archivedMessage = (id: string) =>
-    messages.locator(`[data-message=${JSON.stringify(id)}]`);
+  const messageSelector = (id: string) =>
+    `[data-message=${JSON.stringify(id)}]`;
+  const archivedMessage = (id: string) => messages.locator(messageSelector(id));
   const reuse = messages.getByRole("button", {
     name: "Reuse prompt",
     exact: true,
   });
   const imported = boundary.id + "-other";
-  // A summary can paint before its saved body materializes. Join each body
-  // by exact identity; wheel back to exit tail-following before each switch.
+  // Wheel back to the picker, then read the exact saved paragraph. Wheeling to
+  // the tail can unmount the body while leaving its article timestamp visible.
   for (const index of [0, 1, 0]) {
     await wheelViewport(scroll, -2_000);
     await expect(picker).toBeInViewport({ ratio: 1 });
@@ -107,17 +108,22 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
     await expect(branches.nth(index)).toHaveAttribute("aria-current", "page");
     await expect(branches.and(saved.locator('[aria-current="page"]')))
       .toHaveCount(1);
-    await wheelViewport(scroll, 2_000);
-    const row = archivedMessage(index === 0 ? boundary.id : imported);
+    const messageID = index === 0 ? boundary.id : imported;
+    const paragraph = ".otk-user-bubble p";
+    await revealSaved(scroll, `${messageSelector(messageID)} ${paragraph}`);
+    const row = archivedMessage(messageID);
     await expect(row).toBeVisible();
-    await expect(row).toContainText("Original archive prompt");
+    await expect(row.locator(paragraph)).toHaveText("Original archive prompt");
+    await expect(row.locator(paragraph)).toBeInViewport({ ratio: 1 });
     await expect(archivedMessage(index === 0 ? imported : boundary.id))
       .toHaveCount(0);
     await expect(reuse).toHaveCount(1);
-    await expect(row.locator("..").getByRole("button", {
-      name: "Reuse prompt",
-      exact: true,
-    })).toBeVisible();
+    await expect(
+      row.locator("..").getByRole("button", {
+        name: "Reuse prompt",
+        exact: true,
+      }),
+    ).toBeVisible();
   }
   expect(errors).toEqual([]);
 });
