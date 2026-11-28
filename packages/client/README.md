@@ -1640,17 +1640,19 @@ Native names and version rules never enter this owner.
 `session.command` can carry an explicit skill identity independently of a
 same-named server command.
 
-`list(context?)` returns every registered descriptor, its availability/reason
-and injected key labels. `metadata(id)` returns a frozen, serializable snapshot
-including the argument schema, never a closure. `run(id, args)` captures current
-context and rechecks the same schema and availability before invoking the owner.
-The existing `enabled` predicate remains supported with a generic refusal
-reason; owners can supply `availability` for a specific reason. A context action
-requiring confirmation uses the hub's injected third constructor port for
-ordinary invocation; an already-confirmed context-menu action does not ask
-again. `subscribe` observes registration changes; release/unregister retire the
-owner identity. There is no surface-wide hidden flag or slash opt-in.
-IPC/API/MCP exposure is not implemented by descriptor serialization.
+`discover()` returns the ordered, frozen descriptors until registrations change.
+`metadata(id)` indexes that same data, including the argument schema, never a
+closure. `availableCommands(context?)` applies live admission on demand;
+`list(context?)` also returns refusal reasons and injected key labels.
+`run(id, args)` captures current context and rechecks the same schema and
+availability before invoking the owner. The existing `enabled` predicate remains
+supported with a generic refusal reason; owners can supply `availability` for a
+specific reason. A context action requiring confirmation uses the hub's injected
+third constructor port for ordinary invocation; an already-confirmed
+context-menu action does not ask again. `subscribe` observes registration
+changes; release/unregister retire the owner identity. There is no surface-wide
+hidden flag or slash opt-in. IPC/API/MCP exposure is not implemented by
+descriptor serialization.
 
 `kind: "submission"` denotes an operation using the prompt's captured-send and
 successful-clear lifecycle; ordinary actions default to `"action"`. Provenance

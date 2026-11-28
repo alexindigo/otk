@@ -242,10 +242,7 @@ export default function Shell(
       dialog: dialog() || (draft().editor ? "editor" : ""),
       focus: keyboard.focus(),
     }),
-    (id) =>
-      keyboard.keymap.list().filter((row) => row.command === id).map((row) =>
-        row.key
-      ),
+    (id) => keyboard.keymap.keys(id),
     confirmCommand,
     (report) => notifications.report(report),
   );
