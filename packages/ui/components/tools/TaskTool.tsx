@@ -4,7 +4,7 @@ import "./TaskTool.css" with { type: "text" };
 import { createMemo, Show } from "solid-js";
 import type { TaskCall } from "@otk/protocol";
 import { derivedValue } from "@otk/protocol";
-import { type ActionControl, elapsed } from "@otk/client";
+import { type ActionControl, segmentTime } from "@otk/client";
 import { MetaText } from "../ChromeMeta.tsx";
 import type { ToolRegistry } from "../../registries/renderers.ts";
 import { useCommandPorts } from "../../keyboard/context.tsx";
@@ -61,7 +61,7 @@ export default function TaskTool(
       <MetaText
         items={[
           countLabel(value.toolCount!, "tool call"),
-          time?.end !== undefined && elapsed(time.end - time.start),
+          time && segmentTime(time),
         ]}
       />
     );

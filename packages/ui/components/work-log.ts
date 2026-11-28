@@ -7,6 +7,7 @@ import {
   elapsed,
   metaList,
   passiveRecord,
+  segmentDuration,
   type TimeText,
   type TranscriptReply,
   UNKNOWN_TIME,
@@ -374,7 +375,7 @@ function deriveWorkRuns(
       if (thinking.length) {
         run.thinkingIDs = thinking.map((thought) => thought.key);
         run.thinkingMs = thinking.reduce(
-          (sum, thought) => sum + (workDuration(thought) ?? 0),
+          (sum, thought) => sum + (segmentDuration(thought) ?? 0),
           0,
         );
         for (const thought of thinking) runByPart.set(thought.key, run.key);
@@ -491,10 +492,6 @@ function deriveWorkRuns(
   };
 }
 
-function workDuration({ start, end }: WorkTime): number | undefined {
-  if (start !== undefined && end !== undefined) return Math.max(0, end - start);
-}
-
 /** Clock projection is independent of reply identity, admission and selection. */
 function workTiming(
   runs: readonly WorkRun[],
@@ -512,7 +509,7 @@ function workTiming(
   return {
     liveElapsed: () =>
       live
-        ? elapsed(workDuration({ start: live.start, end: now() }) ?? 0)
+        ? elapsed(segmentDuration({ start: live.start, end: now() }) ?? 0)
         : undefined,
     rowTime(id: string): WorkRowTime | undefined {
       const run = byID.get(id);
@@ -520,7 +517,7 @@ function workTiming(
       const at = live ? now() : undefined;
       const end = at === undefined ? knownEnd : Math.max(knownEnd, at);
       const finish = run.live ? at : run.end;
-      const duration = workDuration({ start: run.start, end: finish });
+      const duration = segmentDuration({ start: run.start, end: finish });
       if (run.start === undefined || finish === undefined || !(start < end)) {
         return {
           duration: duration === undefined ? undefined : elapsed(duration),
@@ -561,7 +558,7 @@ function workSegment(
   const title = (weight: number | undefined) =>
     `${label}, ${weight === undefined ? UNKNOWN_TIME : elapsed(weight).text}`;
   if (live) {
-    const duration = () => workDuration({ start, end: now() });
+    const duration = () => segmentDuration({ start, end: now() });
     return {
       ...value,
       get weightMs() {
@@ -572,7 +569,7 @@ function workSegment(
       },
     };
   }
-  const duration = workDuration({ start, end });
+  const duration = segmentDuration({ start, end });
   return { ...value, weightMs: duration ?? 0, title: title(duration) };
 }
 

@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import {
   messagePresentation,
   replyAgents,
+  replyAgentSummary,
   turnUsageLabel,
 } from "../message-presentation.ts";
 import {
@@ -96,6 +97,14 @@ Deno.test("reply metadata carries one fact per agent, including tool-only calls"
       ["plan", "call-20"],
     ],
   );
+  const expected = { leading: facts[0], additional: [facts[1]] };
+  for (const mode of ["live", "saved"] as const) {
+    const view = messagePresentation(reply, undefined, mode, false, {
+      segments: calls,
+    });
+    assertEquals(view.agentSummary, expected);
+  }
+  assertEquals(replyAgentSummary(reply, calls), expected);
 });
 
 Deno.test("live usage and a saved footer share reported facts, not placeholders", () => {

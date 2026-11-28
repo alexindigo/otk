@@ -14,13 +14,13 @@ import type { ContentTarget } from "../features/transcript-context.tsx";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { CheckIcon, CopyIcon, ForkIcon, RevertIcon } from "./ChromeIcons.tsx";
 import { RunIcon } from "./tools/ToolIcons.tsx";
+import { copyConfirmation } from "../clipboard.ts";
 
 const actions = {
   prompt: ["prompt.revert", "prompt.copy", "prompt.recall"],
   reply: ["reply.fork", "reply.copy"],
   code: ["code.copy", "code.run"],
 };
-const COPY_FEEDBACK_MS = 1500;
 /** Data-only command consumer; availability never depends on pointer state. */
 export default function MessageActions(props: {
   kind: keyof typeof actions;
@@ -32,11 +32,11 @@ export default function MessageActions(props: {
   const [revision, setRevision] = createSignal(0);
   const [pending, setPending] = createSignal("");
   const [copied, setCopied] = createSignal("");
-  let stopConfirmation: (() => void) | undefined;
+  const confirmation = copyConfirmation(setCopied);
   let active = true;
   onCleanup(() => {
     active = false;
-    stopConfirmation?.();
+    confirmation.stop();
   });
   onSettled(() => {
     const release = ports.commands.subscribe(() =>
@@ -62,9 +62,7 @@ export default function MessageActions(props: {
     try {
       await ports.commands.run(id, props.target);
       if (active && id.endsWith(".copy")) {
-        stopConfirmation?.();
-        setCopied(id);
-        stopConfirmation = clearCopied(() => setCopied(""));
+        confirmation.copied(id);
       }
     } catch {
       // The command owner delivers failure independently of this row.
@@ -124,10 +122,4 @@ export default function MessageActions(props: {
       </span>
     </span>
   );
-}
-
-/** Confirmation lifetime is independent of pointer and button visibility. */
-function clearCopied(clear: () => void): () => void {
-  const timer = setTimeout(clear, COPY_FEEDBACK_MS);
-  return () => clearTimeout(timer);
 }
