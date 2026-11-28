@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { failureValue, type OperationReportPort } from "./failure-features.ts";
+import {
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 import { createInlineRename, type InlineRename } from "./inline-rename.ts";
 import type { StateFactory } from "./state.ts";
 
@@ -20,6 +24,20 @@ export function createProjectRename(o: {
   factory?: StateFactory;
   reportOperation?: OperationReportPort;
 }): ProjectRename {
+  const reportFailure = (error: unknown, target: ProjectRenameTarget) => {
+    const failure = failureValue(error, {
+      action: "project.rename",
+      actionLabel: "Renaming project",
+      target: {
+        directory: target.directory,
+        label: target.title,
+        sidecarId: target.sidecarId,
+      },
+      reason: "Couldn't rename the project.",
+    });
+    if (failure) o.reportOperation?.(operationFailure(failure));
+    return failure;
+  };
   const owner = createInlineRename<ProjectRenameTarget>({
     same: (a, b) =>
       a.sidecarId === b.sidecarId && a.directory === b.directory &&
@@ -27,22 +45,11 @@ export function createProjectRename(o: {
     rename: o.update,
     current: o.label,
     factory: o.factory,
-    reportOperation: o.reportOperation,
     validate: (name) =>
       name
         ? undefined
         : "Enter a name. Reset name in the row menu restores the folder name.",
-    failure: (error, target) =>
-      failureValue(error, {
-        action: "project.rename",
-        actionLabel: "Renaming project",
-        target: {
-          directory: target.directory,
-          label: target.title,
-          sidecarId: target.sidecarId,
-        },
-        reason: "Couldn't rename the project.",
-      }),
+    failure: reportFailure,
   });
   return {
     ...owner,
@@ -58,7 +65,12 @@ export function createProjectRename(o: {
       if (owner.state.pendingTitle === undefined) owner.cancel();
     },
     async reset(target) {
-      await o.update(target, "");
+      try {
+        await o.update(target, "");
+      } catch (cause) {
+        reportFailure(cause, target);
+        throw cause;
+      }
     },
   };
 }

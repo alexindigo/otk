@@ -191,6 +191,7 @@ test.describe("measured Sessions", () => {
     { tag: ["@sessions", "@contracts", "@isolated"] },
     async ({ isolatedState: state, page }, info) => {
       test.setTimeout(90_000);
+      await page.clock.install();
       const task = await state.product("tasks.create", {
         directory: state.directory,
         name: "Windowed execution",
@@ -314,22 +315,28 @@ test.describe("measured Sessions", () => {
       await input.fill("Retained editor");
       await scroll(page, 3000);
       const editing = await anchor(page);
-      await input.press("Enter");
-      // 2.122: the row renders its confirmed title again after rejection.
-      const rejected = page.locator(
+      const renameRow = page.locator(
         '.otk-session-row[data-session="tstv1-w-50"]',
       );
-      const failure = rejected.locator(
-        ".otk-sidebar-row-feedback [role=alert]",
-      );
+      const original = await renameRow.elementHandle();
+      const sameRow = () =>
+        renameRow.evaluate((row, first) => row === first, original);
+      await input.press("Enter");
+      // 2.122: the row renders its confirmed title again after rejection.
+      const rejected = renameRow;
+      const announcement = page.getByRole("alert", {
+        name: /^Renaming session failed/,
+      });
+      const failure = page.locator('.otk-toast[data-kind="error"]').filter({
+        has: announcement,
+      });
       await expect(failure).toHaveCount(1);
       await expect(failure).toBeVisible();
-      await expect(failure).toHaveAttribute("aria-atomic", "true");
-      await expect(failure).not.toHaveAttribute("aria-hidden", "true");
-      const failureID = await failure.getAttribute("id");
-      expect(failureID).toBeTruthy();
+      await expect(announcement).toHaveAttribute("aria-atomic", "true");
+      await expect(failure).toHaveAttribute("data-note", /operation\//);
+      await expect(rejected.getByRole("alert")).toHaveCount(0);
       await expect(input).toHaveCount(0);
-      await expect(failure.locator(".otk-failure-heading strong")).toHaveText(
+      await expect(failure.locator(".otk-toast-title")).toHaveText(
         "Renaming session failed",
       );
       await expect(rejected)
@@ -338,10 +345,10 @@ test.describe("measured Sessions", () => {
         .toHaveAttribute("title", "Window session 050");
       await expect(
         failure.getByRole("link", { name: "Window session 050", exact: true }),
-      )
-        .toHaveCount(0);
+      ).toHaveAttribute("href", /tstv1-w-50$/);
       await expect(failure).toContainText("OTK has no further details");
-      await expect(failure.locator(".otk-failure-recovery")).toHaveCount(0);
+      await expect(failure.getByRole("button", { name: "Retry", exact: true }))
+        .toHaveCount(0);
       await expect(rejected.locator(".otk-sidebar-title-text")).toHaveText(
         "Window session 050",
       );
@@ -387,9 +394,34 @@ test.describe("measured Sessions", () => {
           contentType: "image/png",
         });
       }
-      await search.fill("No matching sessions while editing");
+      const query = "No matching sessions while editing";
+      frames.hold((frame, request) =>
+        request?.method === "sessions.list" &&
+        request.params?.query === query &&
+        ["load.chunk", "request.result"].includes(frame.t)
+      );
+      try {
+        await search.fill(query);
+        await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+        await expect(page.locator(".otk-session-row")).toHaveCount(1);
+        expect(await sameRow()).toBe(true);
+      } finally {
+        frames.release();
+      }
+      await expect(page.getByText("No matching sessions", { exact: true }))
+        .toBeVisible();
       await expect(page.locator(".otk-session-row")).toHaveCount(1);
+      expect(await sameRow()).toBe(true);
+      await page.clock.fastForward(7000);
       await expect(failure).toBeVisible();
+      await failure.getByRole("button", {
+        name: "Dismiss notification",
+        exact: true,
+      }).click();
+      await expect(failure).toHaveCount(0);
+      await expect(rejected).toHaveCount(1);
+      expect(await sameRow()).toBe(true);
+      await original.dispose();
       await state.controller.call("scenario", {
         lease: state.lease.lease,
         action: "succeed",
@@ -405,6 +437,7 @@ test.describe("measured Sessions", () => {
       expect(
         (await state.product("session.get", { sessionID: "tstv1-w-50" })).title,
       ).toBe("Retained editor");
+      await expect(rejected).toHaveCount(0);
       await search.fill("");
       for (const width of [280, 480]) {
         await state.product("layout.patch", { rightWidth: width });
