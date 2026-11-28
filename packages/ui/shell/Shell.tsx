@@ -533,7 +533,8 @@ export default function Shell(
   );
   const info = createMemo(actions.info);
   let priorSavedCount = 0;
-  onCleanup(branchHistory.subscribe(({ target }) => {
+  onCleanup(branchHistory.subscribe(() => {
+    const { target } = branchHistory.state;
     const count = target ? branchHistory.finished(target).length : 0;
     if (priorSavedCount === count) return;
     priorSavedCount = count;

@@ -20,6 +20,7 @@ import type { DigestsRpcMethods } from "./capabilities/digests.ts";
 import type { RequestMetadata } from "./request-metadata.ts";
 import type { CatalogRpcMethods } from "./catalogs.ts";
 import type { FormsRpcMethods } from "./forms.ts";
+import type { SavedBranchesRpcMethods } from "./saved-branches.ts";
 import type { ProjectEditRpcMethods } from "./project-edit.ts";
 import type { TerminalRpcMethods } from "./terminals.ts";
 import type { LocalFileRpcMethods } from "./local-files.ts";
@@ -52,6 +53,51 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "savedBranches.importStatus": {
     kind: "read",
     pending: "Checking saved branch import",
+  },
+  "savedBranches.begin": {
+    kind: "mutation",
+    pending: "Preparing saved branch",
+    presentation: "bookkeeping",
+  },
+  "savedBranches.draftChunk": {
+    kind: "mutation",
+    pending: "Saving branch draft",
+    presentation: "bookkeeping",
+  },
+  "savedBranches.capture": {
+    kind: "mutation",
+    pending: "Saving earlier conversation",
+    presentation: "bookkeeping",
+  },
+  "savedBranches.delete": {
+    kind: "mutation",
+    pending: "Deleting saved branch",
+    presentation: "bookkeeping",
+  },
+  "savedBranches.cancel": {
+    kind: "mutation",
+    pending: "Cancelling copy",
+    presentation: "bookkeeping",
+  },
+  "savedBranches.settle": {
+    kind: "mutation",
+    pending: "Updating saved branch",
+    presentation: "bookkeeping",
+  },
+  "savedBranches.importBegin": {
+    kind: "mutation",
+    pending: "Preparing saved branch import",
+    presentation: "bookkeeping",
+  },
+  "savedBranches.importChunk": {
+    kind: "mutation",
+    pending: "Importing saved branch",
+    presentation: "bookkeeping",
+  },
+  "savedBranches.importFinish": {
+    kind: "mutation",
+    pending: "Confirming saved branch import",
+    presentation: "bookkeeping",
   },
   "history.attachments": { kind: "read", pending: "Preparing attachments" },
   "find.files": { kind: "read", pending: "Finding files" },
@@ -235,7 +281,8 @@ export interface RpcMethods
     CatalogRpcMethods,
     TerminalRpcMethods,
     LocalFileRpcMethods,
-    FormsRpcMethods {
+    FormsRpcMethods,
+    SavedBranchesRpcMethods {
   "session.get": {
     params: { sessionID: string; purpose?: "send" };
     result: ContentSession & { load: import("./session-list.ts").LoadCoverage };

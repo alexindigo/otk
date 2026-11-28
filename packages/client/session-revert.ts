@@ -174,6 +174,8 @@ export function createSessionRevert(options: {
         | "committed"
         | "preservationWarning"
         | "retryCopy"
+        | "hydrateRollback"
+        | "fail"
       >
     >;
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
@@ -318,7 +320,19 @@ export function createSessionRevert(options: {
     });
     void Promise.resolve().then(() =>
       options.branchHistory!.prepare(target, record.boundaryID, record)
-    ).then(() => {
+    ).then(async () => {
+      const copy = savedCopy(record, target);
+      if (
+        copy && key === capturedKey &&
+        flow().record?.boundaryID === record.boundaryID &&
+        !flow().messages?.some((message) => message.id === record.boundaryID)
+      ) {
+        try {
+          await options.branchHistory?.hydrateRollback?.(target, copy.id);
+        } catch (cause) {
+          options.branchHistory?.fail?.(cause);
+        }
+      }
       updateAt(capturedKey, (state) => {
         if (state.record?.boundaryID !== record.boundaryID) return;
         if (key !== capturedKey) {
