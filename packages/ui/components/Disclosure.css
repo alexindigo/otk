@@ -136,3 +136,18 @@
 :is(.otk-disclosure-button, .otk-disclosure-leaf).is-danger {
   color: var(--otk-danger);
 }
+.otk-disclosure-region.is-flow:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  gap: inherit;
+}
+.otk-disclosure-button.is-pill {
+  --disclosure-gutter: var(--tree-box-size);
+  min-block-size: var(--row-compact);
+  justify-content: center;
+  padding: var(--pill-block-inset) var(--pill-inset);
+  border-radius: var(--radius-pill);
+  color: inherit;
+  font: var(--text-ui)/1 var(--font-ui);
+}

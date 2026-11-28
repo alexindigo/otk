@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, onCleanup } from "solid-js";
 import { CommandHub, RequestLifetimes } from "@otk/client";
+import { useDisclosures } from "../../components/Disclosure.tsx";
 import {
   DEFAULT_PREFS,
   type FormRequest,
@@ -27,7 +28,12 @@ export default function RequestLifetimeScene() {
     [connected, setConnected] = createSignal(true),
     [sent, setSent] = createSignal(0),
     [inventoryFailed, failInventory] = createSignal(false);
-  const owner = new RequestLifetimes();
+  const disclosures = useDisclosures();
+  const owner = new RequestLifetimes(
+    undefined,
+    (scope) => disclosures?.retire({ scope }),
+    "fixture",
+  );
   onCleanup(owner.subscribe(() => setRevision((value) => value + 1)));
   const q: QuestionRequest = {
     id: "input",

@@ -19,6 +19,7 @@ const action = (entry: Activity) =>
     ? "Allow always"
     : "Allow once";
 export default function PermissionActivity(props: {
+  server?: string;
   value: PermissionActivityPage & { loading: boolean; error?: FailureValue };
   title(sessionID: string): string;
   onMore(): Promise<void>;
@@ -68,7 +69,8 @@ export default function PermissionActivity(props: {
               <p class="otk-muted">{props.title(entry().request.sessionID)}</p>
               <PermissionSummary
                 request={entry().request}
-                placement={`activity/${entry().id}`}
+                server={props.server}
+                occurrence={entry().id}
               />
               <Show
                 when={entry().outcome === "failed"}

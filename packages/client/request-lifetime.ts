@@ -11,8 +11,27 @@ import {
 } from "@otk/protocol";
 import { type EntryChanges, permissionRouting } from "./entry-observations.ts";
 import type { ParkDeletedInput } from "./input-guard.ts";
+import type { DisclosureIdentity } from "./disclosure.ts";
 
 export type RequestKind = "permission" | "question" | "form";
+type Request = PermissionRequest | QuestionRequest | FormRequest;
+
+/** The request owner, not the viewing tab (which may be its ancestor). */
+export function requestDisclosureIdentity(
+  server: string | undefined,
+  kind: RequestKind,
+  request: Request,
+): DisclosureIdentity {
+  const owner = "sessionID" in request
+    ? ["session", request.sessionID]
+    : request.owner.kind === "session"
+    ? ["session", request.owner.sessionID]
+    : ["location", request.owner.directory];
+  return {
+    scope: JSON.stringify(["live-request", server, kind, ...owner, request.id]),
+    id: request.id,
+  };
+}
 export interface RequestLifetime extends InputPhase {
   id: string;
   kind: "permission" | "input";
@@ -37,10 +56,11 @@ type DeletionLookup = (
 function retainedText(draft: unknown): string {
   if (typeof draft === "string") return draft;
   const form = draft as import("./forms.ts").FormState | undefined;
-  return form?.drafts &&
-      Object.values(form.drafts).some((draft) => draft.touched)
-    ? JSON.stringify(form.drafts) ?? ""
+  if (!form?.drafts) return "";
+  const answers = Object.values(form.drafts).some((draft) => draft.touched)
+    ? JSON.stringify(form.drafts)
     : "";
+  return [answers, form.declineFeedback].filter(Boolean).join("\n");
 }
 
 type PermissionOp = Extract<ContentOp, {
@@ -73,7 +93,20 @@ export class RequestLifetimes {
   constructor(
     readonly now: () => number = () => performance.now(),
     readonly retireDisclosures?: (scope: string) => void,
+    readonly server?: string,
   ) {}
+  #retireDisclosure(kind: RequestKind, request: Request | undefined): void {
+    if (request) {
+      this.retireDisclosures?.(
+        requestDisclosureIdentity(this.server, kind, request).scope,
+      );
+    }
+  }
+  #retireFolds(row: RequestLifetime): void {
+    this.#retireDisclosure("permission", row.permission);
+    this.#retireDisclosure("question", row.question);
+    this.#retireDisclosure("form", row.form);
+  }
   snapshot(): unknown {
     return [...this.#records].filter(([, row]) =>
       row.draft !== undefined || row.dismissed
@@ -282,6 +315,7 @@ export class RequestLifetimes {
       if (
         kind === "question" && row?.form && row.form.presentation !== "question"
       ) {
+        this.#retireDisclosure("question", row.question);
         row.question = undefined;
         this.#changed();
         return;
@@ -309,6 +343,16 @@ export class RequestLifetimes {
         ...phase,
         arrivedAt: this.now(),
       };
+    const preceding = kind === "permission"
+      ? row.permission
+      : kind === "question"
+      ? row.question
+      : row.form;
+    if (
+      preceding &&
+      requestDisclosureIdentity(this.server, kind, preceding).scope !==
+        requestDisclosureIdentity(this.server, kind, op.request).scope
+    ) this.#retireDisclosure(kind, preceding);
     if (op.op === "permission.upsert") {
       row.permission = op.request;
       row.sessionID = op.request.sessionID;
@@ -318,6 +362,7 @@ export class RequestLifetimes {
       row.sessionID = op.request.sessionID;
     }
     if (op.op === "form.upsert") {
+      const question = row.question;
       row.form = op.request;
       row.sessionID = op.request.owner.kind === "session"
         ? op.request.owner.sessionID
@@ -342,6 +387,9 @@ export class RequestLifetimes {
           })),
         };
       }
+      if (question && row.question?.sessionID !== question.sessionID) {
+        this.#retireDisclosure("question", question);
+      }
     }
     if (row.sessionID && this.#deleted(row.sessionID)) {
       Object.assign(
@@ -349,6 +397,7 @@ export class RequestLifetimes {
         inputTransition(row, { type: "settle", state: "retired" }).phase,
       );
       row.reason = "session deleted";
+      this.#retireFolds(row);
     }
     this.#records.set(key(kind, row.id), row);
     this.#changed();
@@ -392,7 +441,7 @@ export class RequestLifetimes {
     Object.assign(row, phase);
     row.reason = reason;
     this.#records.set(key(kind, id), row);
-    if (row.kind === "permission") this.retireDisclosures?.(id);
+    this.#retireFolds(row);
     this.#changed();
   }
   dismiss(kind: RequestKind, id: string): void {
@@ -505,7 +554,7 @@ export class RequestLifetimes {
       if (row.state === "pending" && row.sessionID && deleted(row.sessionID)) {
         row.state = "retired";
         row.reason = "session deleted";
-        if (row.kind === "permission") this.retireDisclosures?.(row.id);
+        this.#retireFolds(row);
         changed = true;
       }
     }

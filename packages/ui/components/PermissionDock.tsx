@@ -297,7 +297,7 @@ function RequestDock(
     >
       <Takeover
         notice={props.notice}
-        title={
+        title={() => (
           <TakeoverHeader
             entityKey={`session:${props.request.sessionID}`}
             title={props.request.detail.kind === "bash"
@@ -307,7 +307,7 @@ function RequestDock(
             where={props.where ?? props.request.kind}
             childTitle={props.childTitle}
           />
-        }
+        )}
         actions={() => (
           <div class="otk-permission-actions">
             <PrimaryAction
@@ -404,6 +404,7 @@ function RequestDock(
         <RequestAge value={props.activity?.lead ? props.activity : undefined} />
         <PermissionSummary
           request={props.request}
+          server={session.requests?.server}
           focusHome={() => {
             if (card.isConnected) card.focus({ preventScroll: true });
             else props.focusNotice?.();
