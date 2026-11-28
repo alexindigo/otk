@@ -133,7 +133,8 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
     "packages/ui/components/Subagents.tsx",
   );
   assert(subagents.includes("props.helpers"));
-  assert(subagents.includes("helperDisposition("));
+  assert(subagents.includes("helperRoster(helpers())"));
+  assert(!subagents.includes("helperDisposition("));
   const composer = await Deno.readTextFile(
     "packages/ui/components/ComposerTakeovers.tsx",
   );

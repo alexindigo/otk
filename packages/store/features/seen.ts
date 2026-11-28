@@ -123,25 +123,6 @@ export class Seen extends MetadataChanges<SeenChange> {
     ).get(key(user), key(session));
     return row ? Number(row.open_generation) : undefined;
   }
-  releaseOpened(
-    user: string,
-    session: string,
-    generation: number,
-    tx?: StoreWrite,
-  ): boolean {
-    return this.db.write((scope) => {
-      const row = this.db.connection.prepare(
-        "UPDATE session_seen SET opened=0,open_generation=open_generation+1 WHERE user=? AND session=? AND opened=1 AND open_generation=? RETURNING terminal",
-      ).get(key(user), key(session), generation);
-      if (!row) return false;
-      const terminal = Number(row.terminal);
-      this.changed(
-        { user, session, time: terminal, terminal, opened: false },
-        scope,
-      );
-      return true;
-    }, tx);
-  }
   acknowledgeMany(
     user: string,
     entries: readonly { session: string; terminal: number; runID?: string }[],

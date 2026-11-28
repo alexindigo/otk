@@ -13,19 +13,14 @@ import {
   ActivityPresence,
   type EntityStateStore,
   helperClock,
-  helperCountParts,
   helperCountsLabel,
-  helperDisposition,
+  helperRoster,
   lamp,
   type LiveWorkOwner,
   taskHelpersState,
   unknownTime,
 } from "@otk/client";
-import {
-  entityKey,
-  type HelperDisposition,
-  type TaskHelpers,
-} from "@otk/protocol";
+import { entityKey, type TaskHelpers } from "@otk/protocol";
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import { useOptionalSessionPorts } from "../registries/session.tsx";
@@ -78,25 +73,7 @@ export default function Subagents(
     if (retiring) menu?.close(props.focusHome);
   });
   const entities = () => props.entities;
-  const grouped = createMemo(() => {
-    const byState: Record<HelperDisposition, string[]> = {
-      running: [],
-      needsYou: [],
-      finished: [],
-      opened: [],
-    };
-    const store = entities();
-    if (store) {
-      for (const id of helpers()?.ids ?? []) {
-        const disposition = helperDisposition(store, entityKey("session", id));
-        if (disposition) byState[disposition].push(id);
-      }
-    }
-    return helperCountParts(counts()).map((group) => ({
-      ...group,
-      ids: byState[group.kind],
-    }));
-  });
+  const grouped = createMemo(() => helperRoster(helpers()));
   const headingID = createUniqueId();
   const [now, setNow] = createSignal(Date.now());
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -112,7 +89,7 @@ export default function Subagents(
   const task = () => props.task ? entities()?.get(props.task)?.id : undefined;
   const canClear = () =>
     !!task() && !!session?.clearFinished &&
-    ((counts()?.finished ?? 0) > 0 || (counts()?.opened ?? 0) > 0);
+    (counts()?.finished ?? 0) > 0;
   ownedCommand(ports, {
     id: clearCommand,
     title: "Clear finished subagents",
@@ -138,7 +115,7 @@ export default function Subagents(
       ref={bind}
       class="otk-subagents-clear"
       action={clear}
-      tooltip="Finished subagents - mark the finished entries as seen and clear them from this list."
+      tooltip="Mark finished subagents as seen. Opened subagents stay listed until closed."
       pendingLabel="Clearing..."
     >
       <CheckAllIcon />
@@ -148,7 +125,7 @@ export default function Subagents(
   return (
     <Show when={presence.mounted}>
       <Menu
-        tooltip="Subagents - open the list of running helpers and those needing your attention."
+        tooltip="Subagents - open the list of active, unseen, and explicitly opened helpers."
         class="otk-subagents"
         place="bounds-end"
         triggerClass={`${LIVE_COUNT_TRIGGER} otk-subagents-trigger`}
@@ -178,10 +155,10 @@ export default function Subagents(
           >
             <LiveCount
               icon={RobotIcon}
-              parts={helperCountParts(counts()).map((part) => ({
+              parts={grouped().map((part) => ({
                 id: part.kind,
                 count: part.count,
-                lamp: helpers()?.lamps?.groups[part.kind],
+                lamp: part.lamp,
               }))}
             />
           </Show>
@@ -202,7 +179,7 @@ export default function Subagents(
                   <ChromeMeta id={`${headingID}-${group().kind}`}>
                     <StatusLight
                       small
-                      state={lamp(helpers()?.lamps?.groups[group().kind])}
+                      state={lamp(group().lamp)}
                     />
                     {group().title} {group().count}
                   </ChromeMeta>
@@ -237,7 +214,7 @@ export default function Subagents(
                             <SelectionContent>
                               <StatusLight
                                 small
-                                state={lamp(entities(), key)}
+                                state={lamp(group().lamp)}
                               />
                               <span
                                 class="otk-control-label"

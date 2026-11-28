@@ -934,7 +934,7 @@ export class EntityStates {
       (value.helpers?.ids ?? []).filter((id) => {
         const disposition = this.get(entityKey("session", id))?.evidence
           ?.helper;
-        return disposition === "finished" || disposition === "opened";
+        return disposition === "finished";
       });
   }
   /** The full family, not the checkout's view of it (D70). */

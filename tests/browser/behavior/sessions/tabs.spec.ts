@@ -202,9 +202,11 @@ test.describe("task tabs", () => {
         .toHaveCount(0);
       await expect(pill).toHaveAccessibleName("Subagents: 2 opened");
       await expect(agent(nested)).toBeVisible();
-      await page.getByRole("button", { name: "Clear finished" }).click();
-      await expect(pill).toHaveCount(0);
-      await expect(menu.locator("[data-subagent]")).toHaveCount(0);
+      // D91: neither parent delivery nor Clear closes an explicitly opened helper.
+      await expect(page.getByRole("button", { name: "Clear finished" }))
+        .toHaveCount(0);
+      await expect(menu.locator("[data-subagent]")).toHaveCount(2);
+      await page.keyboard.press("Escape");
       await expect(
         page.locator("[data-tab=tstv1-helper], [data-tab=tstv1-nested]"),
       )
