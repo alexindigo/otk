@@ -241,7 +241,9 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         await expect(
           pills.filter({ hasText: "oversize-attachment.txt" }),
         ).toHaveClass(/\bhas-error\b/);
-        await expect(prompt.locator(".otk-prompt-pill.has-error")).toHaveCount(2);
+        await expect(prompt.locator(".otk-prompt-pill.has-error")).toHaveCount(
+          2,
+        );
         await expect(
           page.locator(".otk-prompt-pill:not(.has-error)").filter({
             hasText: "readable-notes.txt",
@@ -474,13 +476,12 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
           ).toHaveCount(0);
         }
         const edge = await rejected.evaluate((el) => ({
-            bubble:
-              el.querySelector(".otk-user-bubble")!.getBoundingClientRect()
-                .right,
-            status: el.querySelector(".otk-send-meta")!
-              .getBoundingClientRect().right,
-          }));
-          expect(Math.abs(edge.bubble - edge.status)).toBeLessThanOrEqual(1);
+          bubble: el.querySelector(".otk-user-bubble")!.getBoundingClientRect()
+            .right,
+          status: el.querySelector(".otk-send-meta")!
+            .getBoundingClientRect().right,
+        }));
+        expect(Math.abs(edge.bubble - edge.status)).toBeLessThanOrEqual(1);
       }
       if (surface === "icons") {
         await expect(

@@ -96,14 +96,26 @@ const attached = ["readable-notes.txt", unreadable].reduce(
   { ...emptyDraft(), input: "Keep this draft while the failure is shown. " },
 );
 const oversize = "oversize-attachment.txt";
-const withUpload = insertChip(attached, attached.input.length, attached.input.length, oversize, {
-  kind: "file", source: "upload", name: oversize, mime: "text/plain", dataBase64: "",
-});
+const withUpload = insertChip(
+  attached,
+  attached.input.length,
+  attached.input.length,
+  oversize,
+  {
+    kind: "file",
+    source: "upload",
+    name: oversize,
+    mime: "text/plain",
+    dataBase64: "",
+  },
+);
 const draft = {
   ...withUpload,
   chips: withUpload.chips.map((chip) =>
-    chip.label === unreadable ? { ...chip, error: attachment }
-      : chip.label === oversize ? { ...chip, validation: "upload-size" as const }
+    chip.label === unreadable
+      ? { ...chip, error: attachment }
+      : chip.label === oversize
+      ? { ...chip, validation: "upload-size" as const }
       : chip
   ),
 };
