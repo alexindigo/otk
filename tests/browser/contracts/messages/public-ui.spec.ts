@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -359,27 +360,23 @@ test("messages.public-ui-external-tools-callbacks-isolation", {
     "Unsupported part: future.card",
   );
   await page.getByRole("button", { name: "Inject draft" }).click();
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Injected draft",
-  );
+  await expectPrompt(promptBox(page), "Injected draft");
   await expect(
     page.locator(".otk-prompt-context:not([inert] *) > span").first(),
   ).toHaveText(
     "External-Agent",
   );
-  await page.locator("textarea[name=prompt]").click();
-  await expect(page.locator("textarea[name=prompt]")).toBeFocused();
+  await promptBox(page).click();
+  await expect(promptBox(page)).toBeFocused();
   expect(
-    await page.locator("textarea[name=prompt]").evaluate((e) =>
-      e.closest(".otk-composer") === null
-    ),
+    await promptBox(page).evaluate((e) => e.closest(".otk-composer") === null),
   ).toBe(true);
-  await expect(page.locator("textarea[name=prompt]")).toHaveCSS(
+  await expect(promptBox(page)).toHaveCSS(
     "outline-style",
     "solid",
   );
   await send(page).click();
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+  await expectPrompt(promptBox(page), "");
   await expect.poll(() =>
     page.locator("#submitted").textContent().then((s) => JSON.parse(s!))
   ).toEqual([{ kind: "text", text: "Injected draft" }, {

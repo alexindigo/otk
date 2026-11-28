@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  caretGeometry,
+  expectPrompt,
+  promptValue,
+} from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -15,60 +20,47 @@ import type { Page } from "@playwright/test";
 const lines = (count: number) =>
   Array.from({ length: count }, (_, i) => `Draft line ${i + 1}`).join("\n");
 const measure = (page: Page) =>
-  prompt(page).evaluate((element) => {
-    const input = element as HTMLTextAreaElement,
-      style = getComputedStyle(input),
-      rect = input.getBoundingClientRect();
-    const footer = document.querySelector(".otk-prompt-actions")!
-        .getBoundingClientRect(),
-      composer = document.querySelector(".otk-composer")!,
-      box = composer.getBoundingClientRect();
-    const dock = composer.closest(".otk-composer-dock")!,
-      dockBounds = dock.getBoundingClientRect(),
-      pane = dock.parentElement!.getBoundingClientRect();
-    const mirror = document.createElement("div"),
-      caret = document.createElement("span");
-    Object.assign(mirror.style, {
-      width: rect.width + "px",
-      font: style.font,
-      letterSpacing: style.letterSpacing,
-      whiteSpace: "pre-wrap",
-      overflowWrap: style.overflowWrap,
-      wordBreak: style.wordBreak,
-    });
-    mirror.textContent = input.value.slice(0, input.selectionEnd);
-    caret.textContent = "\u200b";
-    mirror.append(caret);
-    document.body.append(mirror);
-    const mr = mirror.getBoundingClientRect(),
-      cr = caret.getBoundingClientRect();
-    const caretTop = cr.top - mr.top - input.scrollTop,
-      caretBottom = cr.bottom - mr.top - input.scrollTop;
-    mirror.remove();
-    return {
-      height: input.clientHeight,
-      scrollHeight: input.scrollHeight,
-      scrollTop: input.scrollTop,
-      caretTop,
-      caretBottom,
-      lineHeight: parseFloat(style.lineHeight),
-      resize: style.resize,
-      bottom: rect.bottom,
-      footerTop: footer.top,
-      footerBottom: footer.bottom,
-      composerTop: box.top,
-      // WP1: the fixed runtime-status slot belongs to the dock, not the input.
-      dockTop: dockBounds.top,
-      above: dockBounds.top - pane.top,
-      below: pane.bottom - dockBounds.bottom,
-      composerBottom: box.bottom,
-      transcriptBottom:
-        document.querySelector(".otk-messages")!.getBoundingClientRect().bottom,
-      composerScroll: composer.scrollTop,
-      documentScroll: document.scrollingElement!.scrollTop,
-      viewport: innerHeight,
-    };
-  });
+  Promise.all([
+    prompt(page).evaluate(caretGeometry),
+    prompt(page).evaluate((element) => {
+      const input = element,
+        style = getComputedStyle(input),
+        rect = input.getBoundingClientRect();
+      const footer = document.querySelector(".otk-prompt-actions")!
+          .getBoundingClientRect(),
+        composer = document.querySelector(".otk-composer")!,
+        box = composer.getBoundingClientRect();
+      const dock = composer.closest(".otk-composer-dock")!,
+        dockBounds = dock.getBoundingClientRect(),
+        pane = dock.parentElement!.getBoundingClientRect();
+      return {
+        height: input.clientHeight,
+        scrollHeight: input.scrollHeight,
+        scrollTop: input.scrollTop,
+        lineHeight: parseFloat(style.lineHeight),
+        resize: style.resize,
+        bottom: rect.bottom,
+        footerTop: footer.top,
+        footerBottom: footer.bottom,
+        composerTop: box.top,
+        // WP1: the fixed runtime-status slot belongs to the dock, not the input.
+        dockTop: dockBounds.top,
+        above: dockBounds.top - pane.top,
+        below: pane.bottom - dockBounds.bottom,
+        composerBottom: box.bottom,
+        transcriptBottom:
+          document.querySelector(".otk-messages")!.getBoundingClientRect()
+            .bottom,
+        composerScroll: composer.scrollTop,
+        documentScroll: document.scrollingElement!.scrollTop,
+        viewport: innerHeight,
+      };
+    }),
+  ]).then(([[caretTop, caretBottom], geometry]) => ({
+    ...geometry,
+    caretTop,
+    caretBottom,
+  }));
 test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   tag: "@composer",
 }, async ({ state, page }, info) => {
@@ -93,7 +85,7 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
       await page.keyboard.press("Shift+Enter");
       await page.keyboard.insertText(`Draft line ${n}`);
     }
-    await expect(prompt(page)).toHaveValue(lines(n));
+    await expectPrompt(prompt(page), lines(n));
     await expect.poll(async () => {
       const state = await measure(page);
       return state.height === Math.min(240, Math.max(48, n * 24)) &&
@@ -124,7 +116,7 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   }
   await page.keyboard.press("Control+a");
   await page.keyboard.press("Backspace");
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect.poll(async () => (await measure(page)).height).toBe(
     empty.height,
   );
@@ -148,11 +140,11 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   await page.locator("textarea[name=editor]").fill(lines(4));
   await page.locator(".otk-editor footer button").last().click();
   await expect(page.locator("dialog[open]")).toHaveCount(0);
-  await expect(prompt(page)).toHaveValue(lines(4));
+  await expectPrompt(prompt(page), lines(4));
   await expect.poll(async () => (await measure(page)).height).toBe(96);
   await state.queue(["Growing draft received."]);
   await send(page).click();
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect.poll(async () => (await measure(page)).height).toBe(48);
   await reply(state, page, session.id, "Growing draft received.");
   const docked = await measure(page);
@@ -167,7 +159,7 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   await prompt(page).press("Control+End");
   await pasteText(page, lines(200));
   await expect(chips(page)).toContainText("200 lines");
-  const retained = await prompt(page).inputValue();
+  const retained = await promptValue(prompt(page));
   await expect.poll(async () => (await measure(page)).height).toBe(240);
   const dockedGrowing = await measure(page);
   expect(dockedGrowing.composerBottom).toBe(docked.composerBottom);
@@ -203,7 +195,7 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   await page.locator(".otk-permission-actions > button").first().click();
   await reply(state, page, session.id, "Takeover completed.");
   await expect(page.locator(".otk-composer")).toBeVisible();
-  await expect(prompt(page)).toHaveValue(retained);
+  await expectPrompt(prompt(page), retained);
   await expect.poll(async () => (await measure(page)).height).toBe(240);
   await expect(chips(page)).toContainText("200 lines");
   await chips(page).getByRole("button", { name: /^Remove/ }).click();
@@ -211,7 +203,7 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   await expect.poll(async () => (await measure(page)).height).toBe(240);
   await state.queue(["Expanded draft received."]);
   await send(page).click();
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect.poll(async () => (await measure(page)).height).toBe(48);
   await reply(state, page, session.id, "Expanded draft received.");
 });

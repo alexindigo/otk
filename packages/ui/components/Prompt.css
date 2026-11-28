@@ -8,27 +8,6 @@
   block-size: 0;
   overflow: hidden;
 }
-textarea.otk-prompt-input {
-  --prompt-input-min-height: calc(48 * var(--otk-unit));
-  --prompt-input-max-height: calc(240 * var(--otk-unit));
-  inline-size: 100%;
-  min-height: var(--prompt-input-min-height);
-  max-height: var(--prompt-input-max-height);
-  line-height: var(--line-prose);
-  font: 400 var(--text-prose)/var(--line-prose) var(--font-ui);
-  background: transparent;
-  border: 0;
-  padding: 0;
-  border-radius: 0;
-  box-shadow: none;
-}
-/* Only the draft, not wrapped placeholder text, can grow the composer. */
-textarea.otk-prompt-input:placeholder-shown {
-  height: var(--prompt-input-min-height);
-}
-textarea.otk-prompt-input:focus-visible {
-  outline: var(--prompt-input-outline, 2px solid var(--control-focus));
-}
 .otk-prompt-actions {
   display: grid;
   grid-template-columns: [lead] minmax(0, 1fr) [send] auto;

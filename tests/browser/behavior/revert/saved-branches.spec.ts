@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -129,7 +130,7 @@ test("revert.saved-branch-survives-send-and-reload", {
   const oldPrompt = (await messages(state, source.id)).find((m) =>
     m.info.role === "user"
   )!;
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   await input.fill("Original unsent draft");
   await page.locator(".otk-user-bubble").focus();
   await page.locator('[data-message-command="prompt.revert"]').click();
@@ -215,11 +216,11 @@ test("revert.saved-branch-survives-send-and-reload", {
   await input.fill("New draft to keep");
   await saved.getByRole("button", { name: "Reuse prompt", exact: true })
     .click();
-  await expect(input).toHaveValue("New draft to keep");
+  await expectPrompt(input, "New draft to keep");
   await capture("choice");
   await page.getByRole("button", { name: "Use saved prompt", exact: true })
     .click();
-  await expect(input).toHaveValue(exact);
+  await expectPrompt(input, exact);
   await expect(chips(page)).toHaveCount(1);
   await capture("saved");
   await expect(saved).toContainText("Saved prompt: Keep this exact prompt");
@@ -244,7 +245,7 @@ test("revert.saved-branch-survives-send-and-reload", {
   );
   await saved.getByRole("button", { name: "Reuse prompt", exact: true })
     .click();
-  await expect(input).toHaveValue(exact);
+  await expectPrompt(input, exact);
   await expect(chips(page)).toHaveCount(1);
   await saved.getByRole("button", { name: "Delete saved branch", exact: true })
     .click();
@@ -291,7 +292,7 @@ test("revert.restore-retains-both-edited-drafts-across-reload", {
     "data-status",
     "idle",
   );
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   await input.fill("Original draft before revert");
   await page.locator(".otk-user-bubble").focus();
   await page.locator('[data-message-command="prompt.revert"]').click();
@@ -307,13 +308,13 @@ test("revert.restore-retains-both-edited-drafts-across-reload", {
   await expect(page.locator(".otk-messages")).toContainText(
     "Restored native reply.",
   );
-  await expect(input).toHaveValue("Current edited draft");
+  await expectPrompt(input, "Current edited draft");
   await expect(
     page.getByRole("button", { name: "Use saved draft", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Keep current draft", exact: true })
     .click();
-  await expect(input).toHaveValue("Current edited draft");
+  await expectPrompt(input, "Current edited draft");
   await page.reload();
   await expect(page.locator(".otk-messages")).toContainText(
     "Restored native reply.",
@@ -330,10 +331,10 @@ test("revert.restore-retains-both-edited-drafts-across-reload", {
     name: "Use draft: Before revert",
     exact: true,
   }).click();
-  await expect(input).toHaveValue("Current edited draft");
+  await expectPrompt(input, "Current edited draft");
   await page.getByRole("button", { name: "Use saved draft", exact: true })
     .click();
-  await expect(input).toHaveValue("Original draft before revert");
+  await expectPrompt(input, "Original draft before revert");
 });
 
 test(
@@ -384,7 +385,7 @@ test(
       (await state.product("session.get", { sessionID: source.id })).revert,
     ).toBeTruthy();
     // Preservation gates destructive Send, not reversible Revert dispatch.
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Replacement blocked by quota");
     await input.press("Enter");
     const choice = heldSend(page);
@@ -420,7 +421,7 @@ test(
       .toBeVisible();
     await expect(page.getByRole("button", { name: "Send anyway", exact: true }))
       .toBeVisible();
-    await expect(input).toHaveValue("Replacement blocked by quota");
+    await expectPrompt(input, "Replacement blocked by quota");
     expect(
       (await state.product("session.get", { sessionID: source.id })).revert,
     ).toBeTruthy();
@@ -466,7 +467,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
   const group = page.locator(".otk-revert-group");
   await expect(group).toHaveAttribute("data-phase", "failed");
   await expect(group).not.toContainText("replacement was not sent");
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   await input.fill("Keep this edited replacement");
   await page.getByRole("button", { name: "Restore conversation", exact: true })
     .click();
@@ -487,7 +488,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
   await expect(toast).not.toContainText(
     "replacement was not sent",
   );
-  await expect(input).toHaveValue("Keep this edited replacement");
+  await expectPrompt(input, "Keep this edited replacement");
   await expect(page.locator(".otk-composer-notice")).not.toContainText(
     /\bRestore\b/,
   );
@@ -556,7 +557,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
       exact: true,
     }),
   ).toHaveCount(0);
-  await expect(input).toHaveValue("Keep this edited replacement");
+  await expectPrompt(input, "Keep this edited replacement");
   await expect(page.locator(".otk-messages")).toContainText(
     "Retained native reply.",
   );
@@ -585,7 +586,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
       exact: true,
     }),
   ).toHaveCount(0);
-  await expect(input).toHaveValue("Keep this edited replacement");
+  await expectPrompt(input, "Keep this edited replacement");
   await expect(page.locator(".otk-messages")).toContainText(
     "Retained native reply.",
   );
@@ -640,14 +641,14 @@ test("revert.dismissed-background-failure-keeps-recovery-and-send-consent", {
   }).click();
   expect((await state.product("session.get", { sessionID: source.id })).revert)
     .toBeTruthy();
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   await input.fill("Explicit consent is still required");
   await input.press("Enter");
   const choice = heldSend(page);
   await expect(choice.getByRole("button", { name: "Send anyway", exact: true }))
     .toBeVisible();
   await choice.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(input).toHaveValue("Explicit consent is still required");
+  await expectPrompt(input, "Explicit consent is still required");
 });
 
 test(
@@ -683,7 +684,7 @@ test(
     await expect(
       group.getByRole("button", { name: "Restore conversation", exact: true }),
     ).toBeVisible();
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Keep this narrow draft");
     await page.setViewportSize({ width: 760, height: 1000 });
     // D74 / WL3: leave the foreground sheet before using conversation actions.
@@ -715,7 +716,7 @@ test(
     await expect(page.locator(".otk-messages")).toContainText(
       "Earlier conversation retained.",
     );
-    await expect(input).toHaveValue("Keep this narrow draft");
+    await expectPrompt(input, "Keep this narrow draft");
     // D74 / WL3: a closed sheet returns the conversation's width. Shrink the
     // exposed lane further to force the recovery action into the overflow.
     await dismissArchiveFailure(page);
@@ -743,6 +744,6 @@ test(
       exact: true,
     }).click();
     await expect(notice).toHaveCount(0);
-    await expect(input).toHaveValue("Keep this narrow draft");
+    await expectPrompt(input, "Keep this narrow draft");
   },
 );

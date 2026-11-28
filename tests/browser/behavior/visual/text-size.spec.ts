@@ -46,7 +46,7 @@ test("visual.text-size-live-geometry-broadcast-and-reload", {
       )!;
       const thumb = track.firstElementChild!.getBoundingClientRect();
       const input = document.querySelector<HTMLTextAreaElement>(
-        "textarea[name=prompt]",
+        ".otk-prompt-input",
       )!;
       return {
         distance: Math.abs(

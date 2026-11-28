@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { seed } from "../../pages/attention.ts";
@@ -26,7 +27,7 @@ test("composer.send-admission-independent-of-phantom-promotion", {
       .click();
     await expect.poll(() => wireState.held.length).toBe(1);
     await state.queue(["Independent Send reached native"]);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Send while the task result is held");
     await input.press("Enter");
     await expect.poll(() => wireState.held.length).toBe(1);

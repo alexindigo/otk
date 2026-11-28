@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -37,7 +38,7 @@ test(
     )
       .toBe(1);
     await prompt(page).pressSequentially(" surrounding edits ");
-    await expect(prompt(page)).toHaveValue(/surrounding edits/);
+    await expectPrompt(prompt(page), /surrounding edits/);
     await page.getByRole("button", { name: "Remove [File 1]", exact: true })
       .click();
     await completeUpload(page, 0);
@@ -94,7 +95,7 @@ test(
     await expect(chips(page)).toHaveCount(0);
     await prompt(page).fill("replacement draft");
     await completeUpload(page, 3);
-    await expect(prompt(page)).toHaveValue("replacement draft");
+    await expectPrompt(prompt(page), "replacement draft");
     await expect(chips(page)).toHaveCount(0);
     await openSession(state, page, session.id);
     await expect(chips(page)).toContainText("[File 1]");
@@ -149,7 +150,7 @@ test("composer.drop-paste-reference-and-exact-native-file", {
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF9sAAAAASUVORK5CYII=",
   }], "paste");
   await expect(chips(page)).toHaveCount(2);
-  await expect(readyChips(page).filter({ hasText: "[Image 1]" })).toHaveCount(
+  await expect(readyChips(page).filter({ hasText: "Image 1" })).toHaveCount(
     1,
   );
   await expect(send(page)).toBeEnabled();

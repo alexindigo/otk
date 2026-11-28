@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -103,7 +104,7 @@ test("sessions.real-task-progress-helper-parent-history-and-draft", {
   const children = raw.map((c) => ({ ...c, id: state.sessionID(c.id) }));
   const first = children.find((c) => c.title.includes("First inspection"))!,
     second = children.find((c) => c.title.includes("Second inspection"))!;
-  await page.locator("textarea[name=prompt]").fill("Unsent parent work");
+  await promptBox(page).fill("Unsent parent work");
   await expect(send(page)).toBeEnabled();
   const card =
     '[data-tool=task]:has(.otk-disclosure-label[title="First inspection"]) .otk-task-card';
@@ -125,22 +126,18 @@ test("sessions.real-task-progress-helper-parent-history-and-draft", {
   await expect(current).toContainText("First inspection");
   // D17: opening or revisiting a child does not reveal its input or parent's draft.
   await expect(join).toBeVisible();
-  await expect(page.locator("textarea[name=prompt]")).toBeHidden();
+  await expect(promptBox(page)).toBeHidden();
   await parent.click();
   await expect(page).toHaveURL(new RegExp(`#\/local/${root.id}$`));
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Unsent parent work",
-  );
+  await expectPrompt(promptBox(page), "Unsent parent work");
   await page.evaluate(() => history.back());
   await expect(page).toHaveURL(new RegExp(`${first.id}$`));
   await expect(current).toContainText("First inspection");
   await expect(join).toBeVisible();
-  await expect(page.locator("textarea[name=prompt]")).toBeHidden();
+  await expect(promptBox(page)).toBeHidden();
   await page.evaluate(() => history.forward());
   await expect(page).toHaveURL(new RegExp(`#\/local/${root.id}$`));
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Unsent parent work",
-  );
+  await expectPrompt(promptBox(page), "Unsent parent work");
   await openWork(
     page.locator('.otk-messages [data-role="assistant"]').filter({
       hasText: "First parent completed.",
@@ -174,7 +171,5 @@ test("sessions.real-task-progress-helper-parent-history-and-draft", {
     "Second child completed.",
   );
   await parent.click();
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Unsent parent work",
-  );
+  await expectPrompt(promptBox(page), "Unsent parent work");
 });

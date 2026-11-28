@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { prompt } from "../../pages/composer.ts";
@@ -34,7 +35,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
           buffer: Buffer.from("readable"),
         },
       ]);
-    const attachments = page.locator(".otk-prompt-attachments");
+    const attachments = page.locator(".otk-prompt");
     const notice = page.locator(".otk-toast").filter({
       hasText: "unreadable-style5.txt",
     });
@@ -52,10 +53,13 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
         exact: true,
       }),
     ).toBeVisible();
-    await expect(attachments.locator(".otk-prompt-chip")).toHaveCount(2);
-    await expect(attachments.locator(".otk-failure-heading, .has-error"))
+    await expect(attachments.locator(".otk-prompt-pill")).toHaveCount(2);
+    await expect(
+      attachments.locator(".otk-failure-heading, .otk-prompt-tray .has-error"),
+    )
       .toHaveCount(0);
-    await expect(prompt(page)).toHaveValue(
+    await expectPrompt(
+      prompt(page),
       /Keep this draft after the file read fails/,
     );
   });

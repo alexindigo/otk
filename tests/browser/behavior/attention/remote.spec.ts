@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -60,7 +61,7 @@ test(
       .click();
     await page.locator(".otk-panel-collapse").click();
     await collapsed(page);
-    await page.locator("textarea[name=prompt]").fill("Retain local draft");
+    await promptBox(page).fill("Retain local draft");
     await tool(state, "task", {
       subagent_type: "general",
       description: "Notification child",
@@ -133,9 +134,7 @@ test(
         frame.params?.sessionID === child.id
       ),
     ).toBe(true);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Retain local draft",
-    );
+    await expectPrompt(promptBox(page), "Retain local draft");
     await expect(page).toHaveURL(new RegExp(`${a.id}$`));
   },
 );

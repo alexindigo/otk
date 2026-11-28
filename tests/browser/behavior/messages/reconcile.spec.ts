@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
@@ -224,7 +225,7 @@ for (
       const prompt = "During recovery prompt";
       const reply = "During recovery reply";
       const draft = "Keep this draft through reconnect";
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       const sendButton = page.getByRole("button", {
         name: "Send",
         exact: true,
@@ -313,7 +314,7 @@ for (
         } else if (trigger === "pending-send") {
           await input.fill(draft);
           await expect(sendButton).toBeDisabled();
-          await expect(input).toHaveValue(draft);
+          await expectPrompt(input, draft);
           await state.release(pendingGate!);
           await waitReply(reply);
         } else await send(prompt, reply);
@@ -338,7 +339,7 @@ for (
       if (trigger === "pending-send") {
         await waitReply(reply);
         await expect(sendButton).toBeEnabled();
-        await expect(input).toHaveValue(draft);
+        await expectPrompt(input, draft);
       }
       const after = await sample();
       console.log(

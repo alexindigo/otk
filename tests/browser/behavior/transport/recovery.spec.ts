@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
@@ -29,8 +30,8 @@ test(
       delay: 700,
       gate: "held",
     });
-    await page.locator("textarea[name=prompt]").fill("Keep this live reply");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).fill("Keep this live reply");
+    await promptBox(page).press("Enter");
     const text = page.locator("[data-role=assistant] .otk-text");
     await expect(text).toContainText("chunk03");
     const prefix = (await text.textContent())!.trim();
@@ -143,7 +144,7 @@ test(
     });
     await openSession(state, page, a.id);
     await openSession(state, page, b.id);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Unsent work");
     await expect(send(page)).toBeEnabled();
     await page.goBack();
@@ -151,13 +152,13 @@ test(
     await expect(
       page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
     ).toHaveText("Draft A");
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await page.goForward();
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
     await expect(
       page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
     ).toHaveText("Draft B");
-    await expect(input).toHaveValue("Unsent work");
+    await expectPrompt(input, "Unsent work");
     await page.getByRole("button", { name: "Edit prompt", exact: true })
       .click();
     const editor = page.locator("textarea[name=editor]");
@@ -171,7 +172,7 @@ test(
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${a.id}$`));
     await expect(editor).toHaveCount(0);
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await page.goForward();
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
     await expect(editor).toHaveValue("Unsaved editor bytes");
@@ -180,13 +181,13 @@ test(
       exact: true,
     }).click();
     await expect(editor).toHaveCount(0);
-    await expect(input).toHaveValue("Unsaved editor bytes");
+    await expectPrompt(input, "Unsaved editor bytes");
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${a.id}$`));
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await page.goForward();
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
-    await expect(input).toHaveValue("Unsaved editor bytes");
+    await expectPrompt(input, "Unsaved editor bytes");
     expect(dialogs).toEqual([]);
   },
 );
@@ -210,10 +211,10 @@ isolatedTest.describe("missed terminal recovery", () => {
       "```ts\nconst otk = 1;\n```\n",
     ];
     const gate = await state.queue(chunks, "stepped");
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Keep the session across reconnection",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     await state.release(gate.gate);
     await expect(page.locator("[data-role=assistant] .otk-text")).toContainText(
       "Streaming",

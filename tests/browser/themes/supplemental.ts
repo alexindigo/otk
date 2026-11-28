@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import type { CDPSession, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import { accessoryGeometry } from "../../support/control-geometry.ts";
@@ -311,7 +312,7 @@ export async function supplemental(
     await expect(answer).toHaveCount(0);
     await page.locator("[data-remount]").click();
     await expect(answer).toHaveValue(text);
-    await page.locator("textarea[name=prompt]").fill("@");
+    await promptBox(page).fill("@");
     await expect(page.locator(".otk-autocomplete button")).toHaveCount(2);
     for (const theme of themes) {
       await paint(theme);

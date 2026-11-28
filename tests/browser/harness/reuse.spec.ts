@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "../fixtures/evidence.ts";
@@ -28,8 +29,8 @@ async function observer(state: TestState, page: Page) {
     "otk-dark",
   );
   await state.queue(["Pristine observer reply"]);
-  await page.locator("textarea[name=prompt]").fill("Observer trusted prompt");
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await promptBox(page).fill("Observer trusted prompt");
+  await promptBox(page).press("Enter");
   await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
     "Pristine observer reply",
   );
@@ -141,10 +142,10 @@ for (const order of ["forward", "reverse"]) {
             `${state.url}/#/local/${session.id}`,
           );
           await state.queue(["Held contaminator"], "held");
-          await second.locator("textarea[name=prompt]").fill(
+          await promptBox(second).fill(
             "Held contamination prompt",
           );
-          await second.locator("textarea[name=prompt]").press("Enter");
+          await promptBox(second).press("Enter");
           // Expanded native selection records may virtualize the reply. Acquire
           // its canonical identity before asserting the same rendered stream.
           let identities: string[] = [];

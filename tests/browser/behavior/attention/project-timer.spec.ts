@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { writeFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -147,7 +148,7 @@ test.describe("native sidebar shell clock", () => {
     const clock = row.locator('.otk-project-visit time[data-tone="muted"]');
     await openSession(state, page, owner.id);
     await expect(row).toHaveAttribute("data-rollup", "none");
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.press("!");
     await input.fill("bash ./hold-sidebar-shell.sh");
     const native = () =>

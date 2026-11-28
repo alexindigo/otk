@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -15,7 +16,7 @@ test.describe("digest lifetime", () => {
       await expect(page.locator(".otk-messages")).toContainText(
         "Core transcript",
       );
-      await page.locator("textarea[name=prompt]").fill(
+      await promptBox(page).fill(
         "A retained unsent draft",
       );
       await state.controller.call("scenario", {
@@ -34,9 +35,7 @@ test.describe("digest lifetime", () => {
       await expect(page.locator(".otk-messages")).toContainText(
         "Core transcript",
       );
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "A retained unsent draft",
-      );
+      await expectPrompt(promptBox(page), "A retained unsent draft");
       expect(
         frames.sent.filter(({ frame }) => frame.method === "session.messages"),
       ).toHaveLength(count + 1);

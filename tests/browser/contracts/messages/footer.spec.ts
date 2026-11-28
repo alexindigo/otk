@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -93,7 +94,7 @@ test.describe("shared message footer", () => {
       await check();
       await footers.last().locator("button").first().focus();
       await check();
-      await page.locator("textarea[name=prompt]").focus();
+      await promptBox(page).focus();
       await page.mouse.move(5, 5);
       await check();
       expect(

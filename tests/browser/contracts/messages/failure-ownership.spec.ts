@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -46,7 +47,7 @@ for (const available of [true, false]) {
       const record = page.locator('[data-message="failure-old"]');
       await expect(page.locator('[data-message="history-49"]')).toBeVisible();
       await expect(record).toHaveCount(0);
-      const editor = page.locator("textarea[name=prompt]");
+      const editor = promptBox(page);
       await editor.fill("Keep this draft when revealing the error");
       await editor.press("Enter");
       const notice = page.locator(".otk-composer-notice");
@@ -93,9 +94,7 @@ for (const available of [true, false]) {
       }).click();
       await expect(toast).toHaveCount(0);
       await expect(record).toHaveCount(available ? 1 : 0);
-      await expect(editor).toHaveValue(
-        "Keep this draft when revealing the error",
-      );
+      await expectPrompt(editor, "Keep this draft when revealing the error");
       await expect(page.locator(".otk-session-error")).toHaveCount(0);
     },
   );

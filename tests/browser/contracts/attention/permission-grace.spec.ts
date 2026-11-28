@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -71,7 +72,7 @@ for (const motion of ["on", "system", "preference"] as const) {
         }
         const row = page.locator(`[data-session="${session.id}"]`);
         await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
-        await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+        await expect(promptBox(page)).toBeVisible();
         if (motion === "on" && !settle) {
           await page.screenshot({
             path: info.outputPath("sv3-during-grace.png"),
@@ -121,7 +122,7 @@ for (const motion of ["on", "system", "preference"] as const) {
           for (const lamp of lamps) {
             await expect(lamp).toHaveAttribute("data-state", "blocked");
           }
-          await expect(page.locator("textarea[name=prompt]")).toBeHidden();
+          await expect(promptBox(page)).toBeHidden();
           if (motion === "on") {
             for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
               await state.product("prefs.set", { key: "theme", value: theme });

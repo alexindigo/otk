@@ -107,7 +107,6 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/Toasts.tsx": 3,
   "packages/ui/components/parts/FilePart.tsx": 1,
   "packages/ui/components/prompt/Autocomplete.tsx": 1,
-  "packages/ui/components/prompt/Chips.tsx": 2,
   "packages/ui/components/prompt/Editor.tsx": 2,
   "packages/ui/components/surface/Dialog.tsx": 1,
   "packages/ui/features/project-settings.tsx": 6,

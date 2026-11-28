@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -71,15 +72,13 @@ test("sessions.task-hierarchy-filter-preview-draft-promotion-and-reload", {
   await expect(page.locator(".otk-messages")).toContainText(
     "Transcript for preview",
   );
-  await page.locator("textarea[name=prompt]").fill("Keep this draft");
+  await promptBox(page).fill("Keep this draft");
   await page.locator("[data-session=tstv1-blocked]").click();
   await expect(page).toHaveURL(/tstv1-blocked$/);
   await page.locator("[data-session=tstv1-preview]").click();
   await expect(page).toHaveURL(/#\/local\/tstv1-preview$/);
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this draft",
-  );
-  await page.locator("textarea[name=prompt]").fill("");
+  await expectPrompt(promptBox(page), "Keep this draft");
+  await promptBox(page).fill("");
   await page.getByRole("button", { name: "Add to task", exact: true }).click();
   await page.getByRole("button", { name: "New task...", exact: true }).click();
   await page.locator(".otk-tab input").press("Enter");

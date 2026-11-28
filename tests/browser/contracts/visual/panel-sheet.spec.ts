@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { type Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -54,7 +55,7 @@ test(
       exact: true,
     });
     const origin = page.locator(".otk-display-menu > button");
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     const scroll = () =>
       page.locator(".otk-messages").evaluate((el) => el.scrollTop);
 
@@ -150,7 +151,7 @@ test(
     const { sent } = await wire(page);
     await openSession(state, page, "tstv1-otk");
     const before = (await state.product("prefs.get", {})).shellLayout;
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await prompt.focus();
     await page.setViewportSize(narrow);
     await expect(stage(page)).toHaveClass(/\bis-sheet\b/);

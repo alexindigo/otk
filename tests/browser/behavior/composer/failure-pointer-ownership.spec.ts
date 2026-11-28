@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -27,7 +28,7 @@ test.describe("accepted send", () => {
           : frame,
     );
     await openSession(state, page, source.id);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Revert from this failed prompt");
     await input.press("Enter");
     const notice = page.locator(".otk-composer-notice");
@@ -113,14 +114,14 @@ test(
     await openSession(state, page, source.id);
     const remote = await (await state.newContext(browser)).newPage();
     await openSession(state, remote, source.id);
-    const input = remote.locator("textarea[name=prompt]");
+    const input = promptBox(remote);
     const draft = "Keep the exact draft from this other client";
     await input.fill(draft);
     await input.press("Enter");
     const record = page.locator('[data-native-record$="/request-failure"]');
     await expect(record).toHaveCount(1);
     await expect(record).toContainText("opencode.config.ts");
-    await expect(input).toHaveValue(draft);
+    await expectPrompt(input, draft);
     const toast = remote.locator(".otk-toast");
     await expect(toast).toHaveCount(1);
     await expect(toast).toContainText("Sending prompt failed");
@@ -133,7 +134,7 @@ test(
     });
     await toast.getByRole("button", { name: "Dismiss notification" }).click();
     await expect(toast).toHaveCount(0);
-    await expect(input).toHaveValue(draft);
+    await expectPrompt(input, draft);
     await page.reload();
     await expect(record).toHaveCount(1);
     await expect(record).toContainText("opencode.config.ts");

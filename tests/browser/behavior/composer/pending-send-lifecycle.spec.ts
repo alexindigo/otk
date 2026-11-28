@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -28,7 +29,7 @@ test("composer.pending-send-survives-reconnect-and-sidecar-restart", {
   await page.getByRole("button", { name: "Send", exact: true }).click();
   const pending = page.locator('[data-send-state="pending"]');
   await expect(pending).toBeInViewport();
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   const id = await pending.getAttribute("data-message");
   const entry = page.locator(`[data-message="${id}"]`);
   const key = await entry.getAttribute("data-send-key");
@@ -78,7 +79,7 @@ test("composer.pending-native-message-commits-before-send-acknowledgement", {
   await expect.poll(() =>
     frames.sent.some(({ frame }) => frame.method === "session.prompt")
   ).toBe(true);
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect(entry).toHaveAttribute("data-send-state", "committed");
   await expect(entry).toHaveCount(1);
   const key = await entry.getAttribute("data-send-key");
@@ -87,7 +88,7 @@ test("composer.pending-native-message-commits-before-send-acknowledgement", {
       .ref!.key,
   ).toBe(key);
   frames.release();
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await reply(state, page, session.id, "Native identity arrived first.");
   await expect(entry).toHaveCount(1);
 });

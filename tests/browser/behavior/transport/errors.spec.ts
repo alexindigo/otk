@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -145,7 +146,7 @@ for (const kind of ["http", "event", "late-http"] as const) {
         const frames = await wire(page);
         await openSession(state, page, session.id);
         const draft = `${kind} failure keeps this draft`;
-        await page.locator("textarea[name=prompt]").fill(draft);
+        await promptBox(page).fill(draft);
         if (kind === "event") {
           if (info.project.name === "oc-2.2.6") {
             // V2 admits the prompt, then reports execution failure on the feed.
@@ -222,7 +223,7 @@ for (const kind of ["http", "event", "late-http"] as const) {
           expect(http.failure).toBeDefined();
           snapshot = enriched;
         }
-        await expect(page.locator("textarea[name=prompt]")).toHaveValue(draft);
+        await expectPrompt(promptBox(page), draft);
         expect((await state.observe<{ requests: unknown[] }>()).requests)
           .toEqual([]);
         await reload(state, page, frames, session.id, snapshot);

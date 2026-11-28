@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { notificationTest as test } from "../../fixtures/notifications.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -66,7 +67,7 @@ test(
     await expect(page.locator('input[name="notify.os"]')).toBeChecked();
     await expect.poll(() => notes(page, "permissionRequests")).toBe(1);
     await closeSettings(page);
-    await page.locator("textarea[name=prompt]").fill("Keep OS draft");
+    await promptBox(page).fill("Keep OS draft");
     const restore = await hideNotifications(page);
     await finish(state, b.id);
     await expect.poll(() => notes(page, "notes.length")).toBe(1);
@@ -95,9 +96,7 @@ test(
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
     await badge(page, 1);
     await openSession(state, page, a.id);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Keep OS draft",
-    );
+    await expectPrompt(promptBox(page), "Keep OS draft");
     await openSession(state, page, b.id);
     await reply(page, b.id, "Replacement completed");
     await expect.poll(() => notes(page, "notes.every(n=>n.closed)")).toBe(true);

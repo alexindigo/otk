@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import type { Page, TestInfo, WebSocketRoute } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -39,7 +40,7 @@ test(
     );
     const answer = "Accepted only once.";
     await state.queue([answer]);
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await prompt.fill("Keep this pending submission");
     await page.getByRole("button", { name: "Send", exact: true }).click();
     const pending = page.locator('[data-send-state="pending"]');
@@ -63,7 +64,7 @@ test(
       name: "Reload",
       exact: true,
     }).click();
-    await expect(prompt).toHaveValue("Keep this newer draft too");
+    await expectPrompt(prompt, "Keep this newer draft too");
     const entry = page.locator(`[data-message="${id}"]`);
     await expect(entry).toHaveAttribute("data-send-key", key!);
     await expect(entry).toContainText("Keep this pending submission");
@@ -71,7 +72,7 @@ test(
     await reply(state, page, session.id, answer);
     await expect(entry).toHaveAttribute("data-send-state", "committed");
     await expect(entry).toHaveCount(1);
-    await expect(prompt).toHaveValue("Keep this newer draft too");
+    await expectPrompt(prompt, "Keep this newer draft too");
     expect(
       new Set(
         frames.sent.filter(({ frame }) => frame.method === "session.prompt")
@@ -283,7 +284,7 @@ for (const [theme, preference] of Object.entries(themes)) {
         { title: "Deploy keeps work" },
       );
       await openSession(isolatedState, page, session.id);
-      const prompt = page.locator("textarea[name=prompt]");
+      const prompt = promptBox(page);
       await prompt.fill("Draft survives the deploy");
       const { instance } = welcomes[0];
       state.next = true;
@@ -324,7 +325,7 @@ for (const [theme, preference] of Object.entries(themes)) {
       expect(
         JSON.parse((await page.locator("#otk-bootstrap").textContent())!).build,
       ).toBe(nextBuild);
-      await expect(prompt).toHaveValue("Draft survives the deploy");
+      await expectPrompt(prompt, "Draft survives the deploy");
       await expect(page.locator('[data-connection-state="connected"]').first())
         .toBeVisible();
       await expect(page.locator('[data-note^="server/"]')).toHaveCount(0);
@@ -396,7 +397,7 @@ for (const [theme, preference] of Object.entries(themes)) {
             "data-left-collapsed",
             String(viewport === "narrow"),
           );
-        const prompt = page.locator("textarea[name=prompt]");
+        const prompt = promptBox(page);
         await prompt.fill("Draft stays while offline");
         await page.evaluate(() => document.body.dataset.mark = "same-page");
         const documents = state.documents;
@@ -521,7 +522,7 @@ for (const [theme, preference] of Object.entries(themes)) {
         state.holdProbe = undefined;
         release();
         await expect(toast).toContainText(/Next check in \d+\s*s/);
-        await expect(prompt).toHaveValue("Draft stays while offline");
+        await expectPrompt(prompt, "Draft stays while offline");
         expect(state.documents).toBe(documents);
         // Restore HTTP health only. A socket welcome must not be necessary to
         // signal that the document is reachable again.
@@ -548,7 +549,7 @@ for (const [theme, preference] of Object.entries(themes)) {
           "data-mark",
           "same-page",
         );
-        await expect(prompt).toHaveValue("Draft stays while offline");
+        await expectPrompt(prompt, "Draft stays while offline");
         expect(state.documents).toBe(documents);
         await shot(page, info, `${viewport}-back`, theme);
         state.down = false;
@@ -557,7 +558,7 @@ for (const [theme, preference] of Object.entries(themes)) {
             page.waitForEvent("load"),
             toast.getByRole("button", { name: "Reload", exact: true }).click(),
           ]);
-          await expect(prompt).toHaveValue("Draft stays while offline");
+          await expectPrompt(prompt, "Draft stays while offline");
           expect(state.documents).toBe(documents + 1);
           return;
         }

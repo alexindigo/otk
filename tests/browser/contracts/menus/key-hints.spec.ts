@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expectPrimaryBlocked, send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -60,12 +61,12 @@ test.describe("live hints", () => {
       await page.keyboard.press("Escape");
       await prompt(page).fill("First line");
       await page.keyboard.press("Alt+Enter");
-      await expect(prompt(page)).toHaveValue("First line\n");
+      await expectPrompt(prompt(page), "First line\n");
       expect((await state.observe<{ sends: unknown[] }>()).sends).toHaveLength(
         0,
       );
       await page.keyboard.press("Control+Enter");
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
       await expect.poll(async () =>
         (await state.observe<{ sends: { parts: unknown[] }[] }>()).sends.map(
           (send) => send.parts,
@@ -150,7 +151,7 @@ test.describe("live hints", () => {
     await editor.fill("Saved prompt");
     await page.locator(".otk-editor footer button").last().click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
-    await expect(prompt(page)).toHaveValue("Saved prompt");
+    await expectPrompt(prompt(page), "Saved prompt");
     await expect(edit).toBeFocused();
     await page.locator(".otk-keys-entry").click();
     await expect(page.locator('[data-binding="session.interrupt"]'))
@@ -161,7 +162,7 @@ test.describe("live hints", () => {
     await editor.fill("Cancel this edit");
     await page.keyboard.press("Escape");
     await expect(page.locator("dialog[open]")).toHaveCount(0);
-    await expect(prompt(page)).toHaveValue("Saved prompt");
+    await expectPrompt(prompt(page), "Saved prompt");
     await expect(edit).toBeFocused();
   });
 });

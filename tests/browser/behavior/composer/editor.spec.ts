@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -27,14 +28,14 @@ test(
       "\n",
     );
     await pasteText(page, source);
-    await expect(chips(page)).toContainText("[Pasted ~200 lines]");
+    await expect(chips(page)).toContainText("Pasted 200 lines");
     await chips(page).locator("button").first().click();
     const editor = page.locator("textarea[name=editor]");
     await expect(editor).toHaveValue(source);
     await editor.fill(source + "\nedited line");
     await page.locator(".otk-editor footer button").last().click();
     await expect(page.locator("dialog[open]")).toHaveCount(0);
-    await expect(chips(page)).toContainText("~201 lines");
+    await expect(chips(page)).toContainText("Pasted 201 lines");
     await chips(page).locator("button").first().click();
     await editor.fill("cancel this");
     await page.keyboard.press("Escape");
@@ -57,13 +58,13 @@ test(
     await prompt(page).press("Enter");
     await expect(editor).toHaveValue(verbatim);
     await page.keyboard.press("Escape");
-    await expect(prompt(page)).toHaveValue(verbatim);
+    await expectPrompt(prompt(page), verbatim);
     await prompt(page).fill("/editor surrounding [Pasted ~201 lines]");
     await prompt(page).press("Enter");
     await expect(editor).toHaveValue("surrounding [Pasted ~201 lines]");
     await editor.fill("edited whole prompt");
     await page.locator(".otk-editor footer button").last().click();
-    await expect(prompt(page)).toHaveValue("edited whole prompt");
+    await expectPrompt(prompt(page), "edited whole prompt");
     await expect(page.locator("dialog[open]")).toHaveCount(0);
     await state.queue(["Whole editor prompt received."]);
     await prompt(page).press("Enter");
@@ -118,9 +119,7 @@ test(
     await expect(pendingChips(page)).toHaveCount(0);
     await expect(editor).toHaveValue("editor before [File 1] editor after");
     await page.locator(".otk-editor footer button").last().click();
-    await expect(prompt(page)).toHaveValue(
-      "editor before [File 1] editor after",
-    );
+    await expectPrompt(prompt(page), "editor before [File 1] editor after");
     await state.queue(["Editor attachment received."]);
     await send(page).click();
     await expect.poll(async () =>

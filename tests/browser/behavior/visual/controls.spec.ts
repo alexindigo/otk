@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
@@ -107,7 +108,7 @@ test(
         (item as HTMLElement).style.removeProperty("line-height");
       }
     });
-    await page.locator("textarea[name=prompt]").fill("Retain this draft");
+    await promptBox(page).fill("Retain this draft");
     await page.locator(".otk-display-menu > button").click();
     await expect(page.locator(".otk-display-menu fieldset")).toBeEnabled();
     const g = await page.evaluate<NativeGeometry>(
@@ -159,9 +160,7 @@ test(
     await expect(page.locator("input[name=timestamps]")).toHaveCount(0);
     await page.locator("input[name=thinking]").click();
     await expect(page.locator("input[name=thinking]")).toBeChecked();
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Retain this draft",
-    );
+    await expectPrompt(promptBox(page), "Retain this draft");
     await page.keyboard.press("Escape");
     await expect(
       page.locator(

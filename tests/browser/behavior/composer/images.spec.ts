@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
@@ -106,7 +107,7 @@ test(
     await add("paste", "sample.png");
     await expect(chips(page)).toHaveCount(1);
     await expect(pendingChips(page)).toHaveCount(0);
-    await expect(prompt(page)).toHaveValue("What is in this image?");
+    await expectPrompt(prompt(page), "What is in this image?");
     await expect.poll(() =>
       chips(page).locator("img").evaluate((img) =>
         (img as HTMLImageElement).naturalWidth
@@ -123,7 +124,7 @@ test(
     await openSession(state, page, other.id);
     await expect(chips(page)).toHaveCount(0);
     await openSession(state, page, session.id);
-    await expect(prompt(page)).toHaveValue("Describe these shapes.");
+    await expectPrompt(prompt(page), "Describe these shapes.");
     await expect(chips(page).locator("img")).toHaveCount(1);
     await state.queue(["The image contains a square and a circle."]);
     await composerSend(page).click();
@@ -176,7 +177,7 @@ test(
     await add("drop", "second.png");
     await expect(chips(page).locator("img")).toHaveCount(1);
     await expect(composerSend(page)).toBeEnabled();
-    await expect(prompt(page)).toHaveValue("");
+    await expectPrompt(prompt(page), "");
     await state.queue(["Second image received."]);
     await composerSend(page).click();
     await expect(chips(page)).toHaveCount(0);
@@ -199,7 +200,7 @@ test(
       .toHaveAccessibleDescription(
         /second\.png$/,
       );
-    await expect(prompt(page)).toHaveValue("");
+    await expectPrompt(prompt(page), "");
     expect(
       frames.sent.filter(({ frame }) => frame.method === "history.attachments"),
     ).toHaveLength(0);
@@ -253,12 +254,12 @@ test("composer.pending-image-session-owner-and-removal-fence", {
   )
     .toBe(1);
   await expect(pendingChips(page)).toHaveCount(1);
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await openSession(state, page, z.id);
   await prompt(page).fill("Keep this draft");
   await completeUpload(page, 0);
   await expect(chips(page)).toHaveCount(0);
-  await expect(prompt(page)).toHaveValue("Keep this draft");
+  await expectPrompt(prompt(page), "Keep this draft");
   await openSession(state, page, a.id);
   await expect.poll(() =>
     chips(page).locator("img").evaluate((img) =>
@@ -275,7 +276,7 @@ test("composer.pending-image-session-owner-and-removal-fence", {
   await chips(page).getByRole("button", { name: /^Remove/ }).click();
   await completeUpload(page, 1);
   await expect(chips(page)).toHaveCount(0);
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expectPrimaryBlocked(composerSend(page), "Write a message");
   expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
     .toHaveLength(0);
