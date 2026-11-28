@@ -68,7 +68,7 @@ for (const race of [false, true]) {
     assertEquals(order, ["dispatch", "inbox", "cancel", "inbox", "message"]);
   });
 }
-function fixture(variant = "default") {
+function fixture(variant = "default", staleBusy = false) {
   const calls: {
       path: string;
       body: Record<string, unknown> | undefined;
@@ -81,8 +81,7 @@ function fixture(variant = "default") {
     fail = "",
     busy = false,
     queued = false,
-    race = false,
-    reads = 0;
+    race = false;
   const submissions: { sessionID: string; messageID: string }[] = [];
   const operation: OperationContext = {
     signal: new AbortController().signal,
@@ -114,6 +113,11 @@ function fixture(variant = "default") {
         return Promise.reject(new TypeError("transport lost"));
       }
       if (init?.method === "GET") {
+        if (path === "/api/session/active") {
+          return Promise.resolve(Response.json({
+            data: busy || race ? { ses_root: { type: "running" } } : {},
+          }));
+        }
         if (path.endsWith("/inbox")) {
           return Promise.resolve(
             Response.json({ data: queued ? [{ id: "msg_queued" }] : [] }),
@@ -135,9 +139,7 @@ function fixture(variant = "default") {
             data: {
               id: "ses_root",
               location: { directory: "/repo" },
-              time: busy || race && ++reads > 1
-                ? { busy: 2, idle: 1 }
-                : { busy: 1, idle: 2 },
+              time: staleBusy ? { busy: 2 } : { busy: 1, idle: 2 },
               agent,
               model,
             },
@@ -221,13 +223,30 @@ Deno.test("V2 idle handoff rejects a selection change before any effect if anoth
       }, f.operation), OperationFailure);
     assertEquals(failure.outcome, "rejected");
     assertEquals(failure.code, "session.busy");
-    assertEquals(f.calls.map(({ path }) => path.split("/").at(-1)), [
-      "ses_root",
-      "inbox",
-      "ses_root",
-    ]);
+    assertEquals(
+      f.calls.map(({ path }) => path.split("/").at(-1)),
+      predecessor === "busy"
+        ? ["ses_root", "inbox", "active"]
+        : ["ses_root", "inbox"],
+    );
     assertEquals(f.receipts, []);
   }
+});
+Deno.test("V2 idle handoff uses the live roster after an interrupted turn leaves a busy timestamp", async () => {
+  const f = fixture("default", true);
+  await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    mode: "normal",
+    delivery: "idle",
+    agent: "plan",
+    parts: [{ kind: "text", text: "Send after the previous turn stopped" }],
+  }, f.operation);
+  const effects = f.calls.filter(({ body }) => body);
+  assertEquals(effects.map(({ path }) => path.split("/").at(-1)), [
+    "agent",
+    "prompt",
+  ]);
+  assertEquals(effects[1].body?.delivery, undefined);
 });
 Deno.test("V2 prepares then separately fences changed agent/model/variant and sends exact prompt without selection fields", async () => {
   const f = fixture();

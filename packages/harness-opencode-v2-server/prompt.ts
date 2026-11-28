@@ -18,7 +18,6 @@ import type { OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import { Messages } from "./messages.ts";
-import { millis } from "./metadata.ts";
 import { applySelection } from "./selection.ts";
 import { promptPost } from "@otk/protocol";
 import { submissionID } from "./submission-id.ts";
@@ -280,14 +279,17 @@ export class V2Prompt implements PromptCapability {
         this.policy,
         operation?.signal,
       );
-      const readSession = () =>
-        client.read(
-          (api) => api.session.get({ sessionID: native }),
-          operation?.signal,
-          "control",
+      // An interrupted V2 turn can retain its busy timestamp indefinitely.
+      // Only the live roster can fence a selection change or choose delivery.
+      const busy = async () =>
+        Object.hasOwn(
+          await client.read(
+            (api) => api.session.active({ signal: operation?.signal }),
+            operation?.signal,
+            "control",
+          ),
+          native,
         );
-      const busy = (live: typeof session) =>
-        millis(live.time?.busy) > millis(live.time?.idle);
       // A drain is an immediate handoff when idle, not a second FIFO. A native
       // run racing it may accept a same-selection prompt in its own inbox.
       const effective = input.delivery === "idle" ? undefined : input.delivery;
@@ -320,11 +322,10 @@ export class V2Prompt implements PromptCapability {
               input.sessionID,
               operation?.signal ?? client.signal,
             );
-            const live = await readSession();
             if (
               inbox.state !== "available" || inbox.items.some((item) =>
                 item.type !== "synthetic"
-              ) || busy(live)
+              ) || await busy()
             ) {
               throw new OperationFailure(
                 "rejected",
@@ -342,7 +343,7 @@ export class V2Prompt implements PromptCapability {
       if (this.submitted && origin) {
         await this.submitted(input.sessionID, id, origin);
       }
-      const delivery = input.delivery === "idle" && busy(await readSession())
+      const delivery = input.delivery === "idle" && await busy()
         ? "queue"
         : effective;
       const response = await client.effect(
