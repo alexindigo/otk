@@ -299,6 +299,12 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
     await page.setViewportSize({ ...viewport, width: viewport.width + 1 });
     await page.setViewportSize(viewport);
   }
+  // Return to the session-list surface used by the lamp proof without visiting
+  // a notification target. At 125%, Back closes that panel deliberately.
+  await state.product("layout.patch", {
+    rightCollapsed: false,
+    rightView: "sessions",
+  });
   for (
     const [note, session, state] of [[done, b, "finished"], [
       permission,

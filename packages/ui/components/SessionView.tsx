@@ -212,9 +212,7 @@ export default function SessionView(props: {
     const state = props.diagnostics;
     const native = state?.observations.filter((observation) => {
       const source = observation.failure?.facts?.record?.messageID;
-      // A report can refer to a real record. Borrow that navigation only after
-      // acquisition; the operation's explanation always belongs to its toast.
-      if (observation.source === "http") return !!source && hasRecord(source);
+      if (observation.source === "http") return false;
       return observation.failure?.code === "native.execution" ||
         observation.source === "event" && !!source;
     });

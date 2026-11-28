@@ -231,6 +231,12 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
     await expect.poll(visible).toEqual(notes(...remaining));
   }
   await expect(page.locator(".otk-toast")).toHaveCount(0);
+  // The narrow geometry proof returned from the full-width panel sheet.
+  // Reopen the session list to check its canonical lamps, without visiting a row.
+  await state.product("layout.patch", {
+    rightCollapsed: false,
+    rightView: "sessions",
+  });
   for (const session of sessions) {
     await expect(
       page.locator(
