@@ -587,8 +587,8 @@ export function createTranscript(
   let recoveryAttempted = false;
   let hasBaseline = false;
   // A create receipt proves emptiness until the first authoritative page.
-  // It is neither a page nor a content clock and never bypasses acquisition.
-  let creation: ContentSession | undefined;
+  // It is not a metadata read, page or content clock.
+  let creation = false;
   let creationHasMessage = false;
   let initialResync = false;
   let authority: TranscriptVersion | undefined,
@@ -678,7 +678,7 @@ export function createTranscript(
   };
   const invalidate = () => {
     sources.invalidate();
-    creation = undefined;
+    creation = false;
     missing = true;
     buffer = [];
     bufferBytes = 0;
@@ -803,7 +803,7 @@ export function createTranscript(
     bufferBytes = 0;
     fetching = false;
     hasBaseline = true;
-    creation = undefined;
+    creation = false;
     initialResync = false;
     setState((draft) => {
       const { deleted } = acquired.head(page, held, { same });
@@ -1030,8 +1030,8 @@ export function createTranscript(
       draft.catalogReady = true;
       draft.view = nextView;
       draft.deleted = deleted?.deleted ? deleted : undefined;
-      if (!selection || force || deleted?.deleted) creation = undefined;
-      draft.info = creation;
+      if (!selection || force || deleted?.deleted) creation = false;
+      draft.info = undefined;
       draft.load = undefined;
       draft.clock = undefined;
       draft.version = undefined;
@@ -1112,12 +1112,12 @@ export function createTranscript(
   );
   const owner: TranscriptOwner = {
     created(receipt) {
-      if (receipt.id !== target.sessionID || hasBaseline || state.info) return;
-      creation = receipt;
+      if (
+        receipt.id !== target.sessionID || hasBaseline || state.info || creation
+      ) return;
+      creation = true;
       creationHasMessage = false;
-      setState((draft) => {
-        draft.info = receipt;
-      });
+      setState(() => {});
     },
     deliveryDiagnostics,
     progress: () => {

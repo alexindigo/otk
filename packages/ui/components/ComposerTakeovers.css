@@ -12,17 +12,14 @@
   max-height: 100%;
   box-sizing: border-box;
 }
-.otk-composer-dock .otk-composer {
-  position: relative;
-  --prompt-input-outline: none;
-}
-.otk-composer-dock .otk-composer {
-  width: 100%;
-  max-width: var(--lane-width);
+/* The dock's padding supplies the pane gutters in both positions. */
+.otk-composer-dock > :is(.otk-composer-activity-slot, .otk-composer-feedback, .otk-composer-reopen, .otk-composer-frame) {
+  inline-size: min(100%, var(--lane-width));
   margin-inline: auto;
   box-sizing: border-box;
 }
 .otk-composer-dock .otk-composer {
+  position: relative;
   --prompt-input-outline: none;
   flex: 0 0 auto;
   min-height: 0;
@@ -38,10 +35,6 @@
   border-color: var(--otk-action-focus);
 }
 .otk-composer-activity {
-  inline-size: 100%;
-  max-inline-size: var(--lane-width);
-  margin-inline: auto;
-  box-sizing: border-box;
   border-inline: var(--composer-frame-stroke) solid transparent;
   padding-inline: var(--composer-content-inset);
   padding-block-end: var(--space-2);
@@ -133,29 +126,18 @@
   visibility: hidden;
 }
 .otk-composer-dock .otk-composer-feedback {
-  box-sizing: border-box;
   border-inline: var(--composer-frame-stroke) solid transparent;
   position: relative;
-  max-inline-size: var(--lane-width);
-  margin-inline: auto;
-  inline-size: 100%;
   min-block-size: 0;
   flex: 0 1 auto;
 }
 .otk-composer-frame {
   position: relative;
-  inline-size: 100%;
-  max-inline-size: var(--lane-width);
-  margin-inline: auto;
 }
 .otk-composer-reopen:not(:empty) {
-  box-sizing: border-box;
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-1);
-  inline-size: 100%;
-  max-inline-size: var(--lane-width);
-  margin-inline: auto;
   padding-inline: var(--composer-content-inset);
   padding-block-end: var(--space-2);
 }
