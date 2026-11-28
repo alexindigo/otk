@@ -116,6 +116,7 @@ test(
     await clipboard(page);
     const projects = [
       "Add project",
+      "New program",
       "Show inactive projects",
       "Collapse projects",
     ];
@@ -130,6 +131,7 @@ test(
     await rightClick(page, ".otk-inbox-scroll", true);
     expect(await groups(page)).toEqual([[
       "Add project",
+      "New program",
       "Hide inactive projects",
       "Collapse projects",
     ], appActions]);
@@ -140,7 +142,7 @@ test(
       '[data-project$="/projects/otk"] .otk-project-open',
     );
     expect(await groups(page)).toEqual([
-      ["Move up", "Move down", "Mark inactive"],
+      ["Move up", "Move down", "Move to program...", "Mark inactive"],
       projects,
     ]);
     const projectMenu = contextMenu(page);
