@@ -16,12 +16,24 @@ export function serverReachable(
   fetcher: typeof fetch = fetch,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  return serverHealthResponse(base, fetcher, signal).then((r) => !!r?.ok);
+}
+
+function serverHealthResponse(
+  base: URL,
+  fetcher: typeof fetch,
+  signal?: AbortSignal,
+): Promise<Response | undefined> {
   const timeout = AbortSignal.timeout(5000);
   return fetcher(new URL("health", base), {
     cache: "no-store",
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  }).then((response) => response.ok, () => false);
+  }).catch(() => undefined);
 }
+
+export type ServerHealth =
+  | { kind: "unreachable" }
+  | { kind: "reachable"; identity?: { build: string; protocol: number } };
 
 export interface HttpRequestsOptions {
   base: URL;
@@ -167,8 +179,26 @@ export class HttpRequests {
   policy(value: NonNullable<HttpRequestsOptions["policy"]>): void {
     this.#policy = value;
   }
-  reachable(signal: AbortSignal): Promise<boolean> {
-    return serverReachable(this.options.base, this.options.fetcher, signal);
+  async health(signal: AbortSignal, identify: boolean): Promise<ServerHealth> {
+    const response = await serverHealthResponse(
+      this.options.base,
+      this.options.fetcher ?? fetch,
+      signal,
+    );
+    if (!response?.ok) return { kind: "unreachable" };
+    if (identify) {
+      const value = await response.json().catch(() => undefined);
+      if (
+        value?.ok === true && typeof value.build === "string" && value.build &&
+        Number.isSafeInteger(value.protocol) && value.protocol > 0
+      ) {
+        return {
+          kind: "reachable",
+          identity: { build: value.build, protocol: value.protocol },
+        };
+      }
+    }
+    return { kind: "reachable" };
   }
   /** Read-only bootstrap observation ends on a reported transport failure.
    * Mutations keep their existing receipt/recovery semantics and never use this. */

@@ -4,14 +4,14 @@ import {
   SERVER_DISMISS_OUTAGE,
   SERVER_RELOAD,
   SERVER_RELOAD_LABEL,
-  type ServerCheck,
+  type ServerCardCheck,
   serverProblem,
 } from "./server-continuity.ts";
 import type { SidecarState } from "./sidecars.ts";
 
-export function noteServerCheck(note: Note): ServerCheck | undefined {
+export function noteServerCheck(note: Note): ServerCardCheck | undefined {
   return note.kind === "server"
-    ? note.detail as ServerCheck | undefined
+    ? note.detail as ServerCardCheck | undefined
     : undefined;
 }
 
@@ -22,7 +22,7 @@ export function serverNote(
   const owner = local ? "OTK" : label;
   const problem = serverProblem(continuity, owner);
   if (problem) {
-    const check = problem.outage?.check;
+    const check = problem.check;
     const action = check?.kind === "waiting"
       ? {
         label: "Check now",
@@ -41,10 +41,10 @@ export function serverNote(
       lifetime: "sticky",
       title: problem.title,
       body: problem.refusal ??
-        (check ? "Your drafts stay in this page." : problem.body),
+        (problem.outage ? "Your drafts stay in this page." : problem.body),
+      // Sidecar state may be a reactive proxy; publish a plain data snapshot.
+      ...(check && { detail: { ...check } }),
       ...(problem.outage && {
-        // Sidecar state may be a reactive proxy; publish a plain data snapshot.
-        detail: { ...problem.outage.check },
         dismissAction: {
           label: "Dismiss notification",
           command: SERVER_DISMISS_OUTAGE,

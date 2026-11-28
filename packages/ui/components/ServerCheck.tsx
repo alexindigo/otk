@@ -4,7 +4,7 @@ import {
   type NoteAction,
   observeTime,
   remaining,
-  type ServerCheck as ServerCheckState,
+  type ServerCardCheck,
 } from "@otk/client";
 import {
   createMemo,
@@ -34,7 +34,7 @@ function Countdown(props: { at: number }): Element {
 export default function ServerCheck(props: {
   titleId: string;
   title: string;
-  check: ServerCheckState;
+  check: ServerCardCheck;
   note: string;
   connection?: ConnectionInput;
   action: NoteAction;
@@ -43,6 +43,23 @@ export default function ServerCheck(props: {
 }): Element {
   const back = () => props.check.kind === "back";
   const checking = () => props.check.kind === "checking";
+  const updated = () => props.check.kind === "updated";
+  const reloadReady = () => back() || updated();
+  const status = () => {
+    const check = props.check;
+    switch (check.kind) {
+      case "updated":
+        return check.reason === "assets"
+          ? "Reload when you're ready"
+          : "Reload to continue";
+      case "back":
+        return "Reachable again";
+      case "checking":
+        return "Checking now...";
+      case "waiting":
+        return "Waiting for next check";
+    }
+  };
   const waiting = createMemo(() => {
     const check = props.check;
     if (check.kind !== "waiting") return;
@@ -56,7 +73,9 @@ export default function ServerCheck(props: {
     };
   });
   const count = () => {
-    const { attempts } = props.check;
+    const check = props.check;
+    if (check.kind === "updated") return;
+    const { attempts } = check;
     return back()
       ? attempts ? `Answered check ${attempts}` : "Connection restored"
       : checking()
@@ -77,25 +96,19 @@ export default function ServerCheck(props: {
       <div class="otk-server-check-screen">
         <DotRail
           variant="check"
-          state={waiting() ? "idle" : "running"}
+          state={checking() || back() ? "running" : "idle"}
           sweep={back()}
           charge={waiting()}
         />
         <p
           class="otk-server-check-readout"
           role="status"
-          aria-label={`${props.title}. ${
-            back()
-              ? "Reachable again"
-              : checking()
-              ? "Checking now"
-              : "Waiting for next check"
-          }`}
+          aria-label={`${props.title}. ${status()}`}
         >
           <span class="otk-control-label">
             <Show
               when={waiting()}
-              fallback={back() ? "Reachable again" : "Checking now..."}
+              fallback={status()}
             >
               {(value) => <Countdown at={value().at} />}
             </Show>
@@ -106,7 +119,7 @@ export default function ServerCheck(props: {
       <div class="otk-server-check-foot">
         <span class="otk-control-label" title={props.note}>{props.note}</span>
         <PrimaryAction
-          class={back()
+          class={reloadReady()
             ? "otk-server-check-action otk-primary"
             : "otk-server-check-action"}
           state={{
@@ -118,7 +131,7 @@ export default function ServerCheck(props: {
           tooltip={props.action.description}
           onInvoke={props.onAction}
         >
-          <Show when={back()}>
+          <Show when={reloadReady()}>
             <ReloadIcon />
           </Show>
           <span class="otk-control-label">{props.action.label}</span>
