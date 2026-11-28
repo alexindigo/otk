@@ -13,6 +13,7 @@ export interface ProjectProgram {
 export interface ProgramsReplica {
   readonly ready: boolean;
   readonly auto: boolean;
+  readonly containerSettings: ProgramsFrame["containerSettings"];
   readonly programs: readonly Readonly<ProgramsFrame["programs"][number]>[];
   member(id: string): ProjectProgram | undefined;
   receive(frame: ServerFrame): void;
@@ -47,6 +48,10 @@ export function createPrograms(
     },
     get auto() {
       return clock.state.revision > 0 && !!frame?.auto;
+    },
+    get containerSettings() {
+      void clock.state.revision;
+      return frame?.containerSettings;
     },
     get programs(): ReadonlyArray<Readonly<ProgramsFrame["programs"][number]>> {
       void clock.state.revision;

@@ -51,6 +51,7 @@ import * as Core from "../../../core/mod.ts";
 import { PermissionFeature } from "../../../core/features/approvals.ts";
 import { registerDigests } from "../../../core/features/digests.ts";
 import { registerProjectEdit } from "../../../core/features/project-edit.ts";
+import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
 import { registerSavedBranches } from "../../../core/features/saved-branches.ts";
 import { permissionMigrations, PermissionStore } from "@otk/store";
 import { cfg, fixture } from "./support.ts";
@@ -64,6 +65,7 @@ const programMethods = [
   "programs.move",
   "programs.assign",
   "programs.auto",
+  "programs.container",
 ] as const;
 
 function navigation(inbox: InboxFeature): NavigationDefault {
@@ -113,6 +115,13 @@ async function composition() {
     new IndexStore(),
     "local",
     () => Promise.resolve([]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    new ProgramContainerRuntime("opencode-debian", []),
   );
   inbox.register(registry);
   const prefs = new Prefs(db, prefsOptions),
@@ -505,7 +514,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     assertEquals(counts, {
       read: 42,
       native: 24,
-      local: 26,
+      local: 27,
       "prepared-local": 13,
       lease: 2,
     });

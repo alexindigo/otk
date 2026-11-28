@@ -41,6 +41,7 @@ import { EntityStates } from "../index/entity-states.ts";
 import { ProjectIdentity } from "../index/project-identity.ts";
 import { ProjectOrder } from "./project-order.ts";
 import { ProjectPrograms } from "./programs.ts";
+import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
@@ -778,6 +779,7 @@ export class InboxFeature implements FrameSource {
     ) => Promise<void>,
     readonly discoveryProject?: (directory: string, active: boolean) => void,
     entityClock?: EntityStates["clock"],
+    programContainers?: ProgramContainerRuntime,
   ) {
     this.states = new EntityStates(
       this.supervision,
@@ -801,6 +803,7 @@ export class InboxFeature implements FrameSource {
         stores.programs,
         order,
         identityOwner,
+        programContainers,
       );
       this.#stops.push(programs.listen((user) => {
         if (user === this.#user) this.states.programs(programs.groups(user));

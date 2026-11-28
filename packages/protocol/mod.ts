@@ -62,10 +62,13 @@ export {
   type Program,
   type ProgramAssign,
   type ProgramContainer,
+  type ProgramContainerSettings,
+  type ProgramContainerStatus,
   type ProgramCreate,
   type ProgramMembership,
   type ProgramMove,
   type ProgramsFrame,
+  type ProgramTemplate,
 } from "./programs.ts";
 export * from "./saved-branches.ts";
 export * from "./branch-archive-codec.ts";

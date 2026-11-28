@@ -32,9 +32,11 @@ import {
   createDockerHarness,
   dockerPaths,
   loadContainerTemplates,
+  SHIPPED_TEMPLATE,
 } from "@otk/harness-opencode-docker";
 import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
 import { selectStartupHarness } from "./harness-selection.ts";
+import { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 let memo: ServiceConfig | undefined;
 export function config(): ServiceConfig {
   return memo ??= loadConfig({
@@ -73,6 +75,22 @@ export async function start(
     templates,
     setting,
     signal,
+  );
+  const programContainers = new ProgramContainerRuntime(
+    SHIPPED_TEMPLATE.name,
+    templates.map((entry) => {
+      if ("error" in entry) return entry;
+      const { name, label, opencode, claude, network, mounts } = entry.config;
+      return {
+        name,
+        label,
+        opencode: opencode.version,
+        claude: claude?.version,
+        network,
+        mounts,
+      };
+    }),
+    selected.kind === "opencode-in-docker" ? selected.config.name : undefined,
   );
   if ("templateError" in selected && selected.templateError) {
     diagnostic("warn", selected.templateError);
@@ -186,6 +204,7 @@ export async function start(
         statePath: cfg.state.path,
         makeInner,
         log: (level, message) => diagnostic(level, message),
+        status: (status) => programContainers.setStatus(status),
       })
       : makeInner();
     return await startApplication(
@@ -194,6 +213,7 @@ export async function start(
       fromFileUrl(new URL("./web/dist/", import.meta.url)),
       {
         diagnostic,
+        programContainers,
         signal,
         index,
         interactive: (owner, active) => digest.interactive(owner, active),
@@ -305,6 +325,7 @@ export async function start(
     backend,
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
+      programContainers,
       upgrade: createSessionReferenceUpgrade(opencodeV1SessionID.legacy),
       index,
       interactive: (owner, active) => digest.interactive(owner, active),

@@ -133,7 +133,7 @@ export interface ServerResources {
   ): Readonly<
     Pick<
       ReturnType<typeof createPrograms>,
-      "ready" | "auto" | "programs" | "settled"
+      "ready" | "auto" | "programs" | "settled" | "containerSettings"
     >
   >;
   taskActions(project: ProjectSelection): TaskActions;
@@ -209,6 +209,9 @@ export interface ServerResources {
   treeCollapse(target: SessionTreeTarget, collapsed: boolean): Promise<void>;
   rememberLocation(location: ProjectLocation): Promise<void>;
   inactive(project: ProjectSelection, inactive: boolean): Promise<void>;
+  setProgramContainer(
+    setting: import("@otk/protocol").ProgramContainer,
+  ): Promise<void>;
   setPreference(key: keyof Preferences, value: unknown): Promise<void>;
   stop(): void;
 }
@@ -1477,6 +1480,14 @@ export function createServerResources(o: {
         directory: p.directory,
         inactive,
       });
+    },
+    async setProgramContainer(setting) {
+      const replica = programs(LOCAL_SIDECAR);
+      const result = await sidecars.connection(LOCAL_SIDECAR).rpc.call(
+        "programs.container",
+        setting,
+      );
+      await replica.settled(result.revision);
     },
     async setPreference(key, value) {
       await sidecars.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {
