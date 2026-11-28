@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import {
+  type ContentSession,
+  type HistoryEntry,
+  type MessagePage,
+} from "@otk/protocol";
+import { opencodeV2SessionID as ids } from "@otk/harness-opencode-v2-server";
+import { SHIPPED_TEMPLATE } from "@otk/harness-opencode-docker";
+import { DatabaseSync } from "node:sqlite";
+import { dirname, join } from "@std/path";
+import { stringify } from "@std/toml";
+import { FakeLlm } from "../support/fake-llm.ts";
+import {
+  dockerPodman,
+  dockerSidecar,
+  storeContainer,
+} from "../support/opencode-docker.ts";
+import { waitFor } from "../support/opencode.ts";
+import { resources, withResources } from "../support/resources.ts";
+import { WsClient } from "../support/ws-client.ts";
+
+async function assertOwner(path: string, uid: number) {
+  const stat = await Deno.lstat(path);
+  assertEquals(stat.uid, uid, `Unexpected owner of ${path}`);
+  if (stat.isDirectory) {
+    for await (const entry of Deno.readDir(path)) {
+      await assertOwner(join(path, entry.name), uid);
+    }
+  }
+}
+
+Deno.test("Other starts the container on restart with live shared config and private retained history", () =>
+  withResources("rootless Docker sidecar", async () => {
+    assertEquals(
+      await dockerPodman("info", "--format", "{{.Host.Security.Rootless}}"),
+      "true",
+    );
+    const workspaces = join(Deno.env.get("HOME")!, "Projects");
+    await Deno.mkdir(workspaces, { recursive: true });
+    const project = await Deno.makeTempDir({
+      dir: workspaces,
+      prefix: "otk-docker-",
+    });
+    resources().defer(
+      "remove fixture project",
+      () => Deno.remove(project, { recursive: true }),
+    );
+    const fake = new FakeLlm();
+    const a = await dockerSidecar(fake, project, false);
+    const home = Deno.env.get("HOME")!;
+    const sharedDirs = [];
+    for (const base of [".local/state", ".local/share"]) {
+      const parent = join(home, base);
+      await Deno.mkdir(parent, { recursive: true });
+      const dir = await Deno.makeTempDir({
+        dir: parent,
+        prefix: "otk-docker-",
+      });
+      sharedDirs.push(dir);
+      resources().defer(
+        "remove guest-only shared directory",
+        () => Deno.remove(dir, { recursive: true }),
+      );
+    }
+    const templateName = "opencode-docker-fixture";
+    const templateDir = join(
+      Deno.env.get("XDG_CONFIG_HOME") || join(home, ".config"),
+      "otk/templates",
+    );
+    await Deno.mkdir(templateDir, { recursive: true });
+    const template = join(templateDir, `${templateName}.toml`);
+    await Deno.writeTextFile(
+      template,
+      stringify({
+        ...SHIPPED_TEMPLATE,
+        name: templateName,
+        shared: [...SHIPPED_TEMPLATE.shared, ...sharedDirs],
+      }),
+      { createNew: true },
+    );
+    resources().defer(
+      "remove guest-only container template",
+      () => Deno.remove(template),
+    );
+    const health = async () => (await fetch(a.app.url + "/api/health")).json();
+    const set = (
+      enabled: boolean,
+      template = templateName,
+    ) =>
+      a.app.restart(async () => {
+        assertEquals(await a.list(), "");
+        storeContainer(a.app.statePath, enabled, template);
+      });
+    assertEquals((await health()).harness.kind, "opencode-v1");
+    assertEquals(await a.list(), "");
+    const service = join(a.config, "service.json");
+    const sentinel = '{"port":1,"password":"fixture-host-sentinel"}\n';
+    await Deno.writeTextFile(service, sentinel, { createNew: true });
+    resources().defer(
+      "remove guest-only shared service sentinel",
+      () => Deno.remove(service),
+    );
+    await set(true);
+    await verifyWrapper(a.name, service, sentinel);
+    async function connect(url: string) {
+      const client = new WsClient(url);
+      await client.connect(project);
+      await client.wait((value) =>
+        value.t === "harness" && value.state === "connected"
+      );
+      return client;
+    }
+    let left = await connect(a.app.url);
+    async function create(client: WsClient, title: string) {
+      return await client.rpc<ContentSession>("session.create", {
+        directory: project,
+        title,
+      });
+    }
+    async function prompt(
+      client: WsClient,
+      sessionID: string,
+      input: string,
+      output: string,
+    ) {
+      client.lease({
+        directory: project,
+        selected: sessionID,
+        crumbs: [],
+        rows: [],
+      });
+      fake.queue({ chunks: [output] });
+      await client.rpc("session.prompt", {
+        sessionID,
+        mode: "normal",
+        parts: [{ kind: "text", text: input }],
+        model: { provider: "fake", model: "scripted" },
+      });
+      await transcript(client, sessionID, output);
+    }
+    async function transcript(
+      client: WsClient,
+      sessionID: string,
+      output: string,
+    ) {
+      return await waitFor(
+        () => client.rpc<MessagePage>("session.messages", { sessionID }),
+        (value) => JSON.stringify(value.items).includes(output),
+        60_000,
+      );
+    }
+    assertEquals((await health()).harness, {
+      kind: "opencode-in-docker",
+      version: "2.2.6",
+    });
+    const original = await (async () => {
+      using db = new DatabaseSync(a.db, { readOnly: true });
+      assertEquals(
+        db.prepare("PRAGMA journal_mode").get()?.journal_mode,
+        "wal",
+      );
+      assert((await Deno.stat(`${a.db}-wal`)).size > 32);
+      assert((await Deno.stat(`${a.db}-shm`)).size > 0);
+      const session = await create(left, "Private container session");
+      const row = db.prepare("SELECT title FROM session_v2 WHERE id = ?").get(
+        ids.decode(session.id),
+      );
+      assertEquals(row?.title, session.title);
+      return session;
+    })();
+    await prompt(left, original.id, "dock-test prompt A", "dock-test output A");
+    assert(fake.requests.length > 0);
+    const history = await waitFor(
+      () => left.rpc<HistoryEntry[]>("history.list", {}),
+      (rows) => rows.some((row) => row.input === "dock-test prompt A"),
+      60_000,
+    );
+    assert(history.some((row) => row.input === "dock-test prompt A"));
+    const shared = join(a.config, `shared-${crypto.randomUUID()}`);
+    await dockerPodman(
+      "exec",
+      a.name,
+      "bash",
+      "-c",
+      'printf "container write\\n" > "$1"',
+      "_",
+      shared,
+    );
+    resources().defer(
+      "remove guest-only shared test file",
+      () => Deno.remove(shared),
+    );
+    assertEquals(await Deno.readTextFile(shared), "container write\n");
+    await Deno.writeTextFile(`${shared}.next`, "host replacement\n");
+    await Deno.rename(`${shared}.next`, shared);
+    assertEquals(
+      await dockerPodman("exec", a.name, "cat", shared),
+      "host replacement",
+    );
+    assertEquals(await Deno.readTextFile(service), sentinel);
+
+    const releaseFiles = [join(a.cache, "opencode"), join(a.cache, "claude")];
+    const cacheState = () =>
+      Promise.all(releaseFiles.map(async (file) => {
+        const { mode, size, ino, mtime } = await Deno.stat(file);
+        assertEquals(mode! & 0o777, 0o555);
+        assert(size > 1_000_000);
+        return { ino, mtime };
+      }));
+    const cacheBefore = await cacheState();
+    assertStringIncludes(
+      await dockerPodman("exec", a.name, "claude", "--version"),
+      SHIPPED_TEMPLATE.claude.version,
+    );
+
+    await left.close();
+    await set(true);
+    left = await connect(a.app.url);
+    assertEquals(await cacheState(), cacheBefore);
+    await transcript(left, original.id, "dock-test output A");
+
+    const aID = await a.list();
+    assert(aID);
+    const leftOffset = left.frames.length;
+    await dockerPodman("kill", a.name);
+    await waitFor(
+      () => left.frames.slice(leftOffset),
+      (frames) =>
+        frames.some((frame) =>
+          frame.t === "harness" && frame.state === "reconnecting"
+        ) &&
+        frames.some((frame) =>
+          frame.t === "harness" && frame.state === "connected"
+        ),
+      60_000,
+    );
+    assert((await a.list()) && (await a.list()) !== aID);
+    await prompt(
+      left,
+      original.id,
+      "dock-test recovery A",
+      "dock-test after restart",
+    );
+    await left.close();
+    await set(false);
+    assertEquals((await health()).harness.kind, "opencode-v1");
+    assertEquals(await a.list(), "");
+    await set(true, "missing-template");
+    assertEquals((await health()).harness.kind, "opencode-v1");
+    assertStringIncludes(
+      a.app.log,
+      'Container template "missing-template" not found',
+    );
+    assertEquals(await Deno.readTextFile(service), sentinel);
+    await a.app.stop();
+    await assertOwner(a.privateHome, a.uid);
+    assertEquals(
+      await dockerPodman(
+        "ps",
+        "-a",
+        "--filter",
+        "label=otk.instance",
+        "--format",
+        "{{.ID}}",
+      ),
+      "",
+    );
+  }));
+
+async function verifyWrapper(name: string, policy: string, original: string) {
+  const state = async () => {
+    try {
+      return new Uint8Array(
+        await crypto.subtle.digest("SHA-256", await Deno.readFile(policy)),
+      ).toHex();
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return undefined;
+      throw error;
+    }
+  };
+  const entrypoint = await dockerPodman(
+    "inspect",
+    "--format",
+    "{{json .Path}}",
+    name,
+  );
+  const processes = async () =>
+    (await dockerPodman("top", name, "pid", "args")).split("\n").flatMap(
+      (line) => {
+        const [pid, path, command] = line.trim().split(/\s+/);
+        return JSON.stringify(path) === entrypoint && command === "serve"
+          ? [Number(pid)]
+          : [];
+      },
+    );
+  const [foreground] = await processes();
+  assert(foreground > 0);
+  try {
+    for (
+      const fixture of [
+        original,
+        '{"remote":false}',
+        '{"disabled":true}',
+        undefined,
+      ]
+    ) {
+      if (fixture === undefined) await Deno.remove(policy);
+      else await Deno.writeTextFile(policy, fixture);
+      const before = await state();
+      assertStringIncludes(
+        await dockerPodman("exec", name, "opencode", "auth", "list"),
+        "authenticated integrations",
+      );
+      const info = JSON.parse(
+        await dockerPodman("exec", name, "opencode", "api", "get", "/api/info"),
+      );
+      assertEquals(info.pid, foreground);
+      const cmdline = await dockerPodman("top", name, "args");
+      const match = cmdline.match(/opencode serve .*--port (\d+)/);
+      assert(match);
+      const tui = await new Deno.Command("python3", {
+        args: [
+          new URL("./wrapper-tui.py", import.meta.url).pathname,
+          name,
+          match[1],
+        ],
+      }).output();
+      assert(tui.success, new TextDecoder().decode(tui.stderr));
+      assertEquals(await processes(), [foreground]);
+      assertEquals(await state(), before);
+    }
+  } finally {
+    await Deno.writeTextFile(policy, original);
+  }
+}
+
+Deno.test("OTK exits cleanly when its container is removed before shutdown", () =>
+  withResources("Externally removed Docker sidecar", async () => {
+    const workspaces = join(Deno.env.get("HOME")!, "Projects");
+    await Deno.mkdir(workspaces, { recursive: true });
+    const project = await Deno.makeTempDir({
+      dir: workspaces,
+      prefix: "otk-docker-",
+    });
+    resources().defer(
+      "remove fixture project",
+      () => Deno.remove(project, { recursive: true }),
+    );
+    const a = await dockerSidecar(new FakeLlm(), project);
+    const control = join(dirname(a.privateHome), "otk");
+    for (const file of ["service.json", "env"]) {
+      assert((await Deno.stat(join(control, file))).isFile);
+    }
+    const id = await a.list();
+    assert(/^[0-9a-f]{64}$/.test(id), `Expected one container ID, got ${id}`);
+    await dockerPodman("rm", "-f", id);
+    // Stop immediately, even if the watcher has already launched a replacement.
+    const current = await a.list();
+    await a.app.stop();
+    assert(current !== id, "The original container was not removed");
+    assertEquals(a.app.process.exitCode, 0, a.app.log);
+    assertEquals(await a.list(), "");
+    for (const file of ["service.json", "env"]) {
+      await assertRejects(
+        () => Deno.stat(join(control, file)),
+        Deno.errors.NotFound,
+      );
+    }
+  }));

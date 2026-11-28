@@ -8,16 +8,45 @@ import {
   serviceFile,
 } from "@otk/harness-opencode-v2-server";
 import { HarnessError } from "@otk/harness";
+import {
+  type DockerConfig,
+  type LoadedContainerTemplate,
+} from "@otk/harness-opencode-docker";
 
-export type HarnessSelection =
+type StockHarnessSelection =
   | { kind: "opencode-v1"; version: string }
   | { kind: "opencode-v2-server"; service: DiscoveredService; file: string };
+export type HarnessSelection =
+  | (StockHarnessSelection & { templateError?: string })
+  | { kind: "opencode-in-docker"; config: DockerConfig };
+
+export async function selectStartupHarness(
+  config: ServiceConfig["harness"],
+  env: Record<string, string | undefined>,
+  templates: readonly LoadedContainerTemplate[],
+  setting?: { container: boolean; template: string },
+  signal?: AbortSignal,
+): Promise<HarnessSelection> {
+  if (!setting?.container) return await selectHarness(config, env, signal);
+  const choice = templates.find(({ name }) => name === setting.template);
+  if (choice && "config" in choice) {
+    signal?.throwIfAborted();
+    return { kind: "opencode-in-docker", config: choice.config };
+  }
+  return {
+    ...await selectHarness(config, env, signal),
+    templateError: choice
+      ? `Container template "${setting.template}": ${choice.error}`
+      : `Container template "${setting.template}" not found`,
+  };
+}
+
 /** Application boundary owns paths/config; no adapter reads process env. */
 export async function selectHarness(
   config: ServiceConfig["harness"],
   env: Record<string, string | undefined>,
   signal?: AbortSignal,
-): Promise<HarnessSelection> {
+): Promise<StockHarnessSelection> {
   const type = config.type === "opencode1" ? "opencode-v1" : config.type;
   let missingRegistration: string | undefined;
   if (!["auto", "opencode-v1", "opencode-v2-server"].includes(type)) {

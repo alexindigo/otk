@@ -83,6 +83,16 @@ import { ImageRoots } from "./core/files/image-roots.ts";
 import { terminalDataDirectory } from "./core/terminals/env.ts";
 import { registerTerminals } from "./core/features/terminals.ts";
 
+/** Read startup policy before selecting a backend; release before serving opens storage. */
+export function readProgramContainer(cfg: ServiceConfig, program: string) {
+  const store = new OtkDb(cfg.state.path, [programsMigrations], cfg.storage);
+  try {
+    return new ProgramStore(store).container(program);
+  } finally {
+    store.close();
+  }
+}
+
 /** Shipped application features, independent of the selected native backend. */
 export async function startApplication(
   cfg: ServiceConfig,

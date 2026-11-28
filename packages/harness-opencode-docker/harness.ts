@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness, HarnessSink } from "@otk/harness";
+import { OperationFailure } from "@otk/protocol";
 import type { DockerConfig } from "./config.ts";
 import { OPENCODE_VERSION } from "./templates.ts";
 import { DockerInstance, dockerPaths, type InstancePorts } from "./instance.ts";
@@ -67,9 +68,44 @@ export function createDockerHarness(
       await startup?.catch(() => {});
       await release();
     })();
+  const prompt = inner.capabilities.prompt;
+  const capabilities = prompt
+    ? Object.freeze({
+      ...inner.capabilities,
+      prompt: {
+        ...prompt,
+        prompt: async (...args: Parameters<typeof prompt.prompt>) => {
+          try {
+            return await prompt.prompt(...args);
+          } catch (error) {
+            const commands = instance.loginCommands;
+            if (
+              commands.length && error instanceof OperationFailure &&
+              error.outcome === "rejected" && providerAuth(error.cause)
+            ) {
+              const reason = `${
+                error.facts?.reason ?? "Provider authentication failed"
+              }\nLog in: ${commands.join("; ")}`;
+              throw new OperationFailure(
+                error.outcome,
+                error.code,
+                error.cause,
+                {
+                  ...error.facts,
+                  reason,
+                },
+                error.diagnosticID,
+              );
+            }
+            throw error;
+          }
+        },
+      },
+    })
+    : inner.capabilities;
   return {
     storage: inner.storage?.bind(inner),
-    capabilities: inner.capabilities,
+    capabilities,
     core: {
       ...inner.core,
       kind: "opencode-in-docker",
@@ -82,4 +118,13 @@ export function createDockerHarness(
       stop,
     },
   };
+}
+
+// V2's public rejection carries structured provider metadata on its cause.
+// Do not infer authentication from prose or an arbitrary 401.
+function providerAuth(cause: unknown): boolean {
+  if (!cause || typeof cause !== "object") return false;
+  const value = cause as { _tag?: string; detail?: { kind?: string } };
+  return value.detail?.kind === "ProviderAuthError" ||
+    value._tag === "ProviderAuthError";
 }
