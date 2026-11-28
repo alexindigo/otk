@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { serverNote } from "../server-notes.ts";
+import { noteServerCheck, serverNote } from "../server-notes.ts";
 import type { ServerContinuity } from "../server-continuity.ts";
 
 Deno.test("server notes are selected from continuity and use one action and dismissal key", () => {
   const note = (continuity: ServerContinuity, local = true) =>
     serverNote({ id: "x", label: "Lab", continuity }, local);
-  const offline = { kind: "unreachable", since: 12 } as const;
+  const offline = {
+    kind: "unreachable",
+    since: 12,
+    outage: {
+      since: 12,
+      check: { kind: "waiting", nextCheckAt: 1000, attempts: 0 },
+    },
+  } as const;
   assertEquals(note(offline), {
     id: "server/x",
     kind: "server",
     title: "Can't reach OTK",
-    body: "Retrying. Drafts are kept.",
+    body: "Checking connection",
+    detail: offline.outage.check,
+    dismissAction: {
+      label: "Dismiss notification",
+      command: "server.dismiss-outage",
+      args: { sidecarId: "x", since: 12 },
+    },
     dismissalKey: "unreachable:12",
     lifetime: "sticky",
     operation: { sidecarId: "x", label: "OTK" },
@@ -20,25 +33,30 @@ Deno.test("server notes are selected from continuity and use one action and dism
       command: "server.reload",
       args: { sidecarId: "x" },
       default: true,
+      description: "Check the connection now without reloading.",
     }],
   });
   assertEquals(note({ kind: "away", since: 12 }), undefined);
+  assertEquals(note({ kind: "unreachable", since: 12 }), undefined);
   assertEquals(note({ kind: "live" }), undefined);
+  const back = note({
+    kind: "live",
+    outage: { since: 12, check: { kind: "back", attempts: 1 } },
+  })!;
+  assertEquals(back.title, "OTK is back");
+  assertEquals(noteServerCheck(back), { kind: "back", attempts: 1 });
+  assertEquals(back.dismissalKey, note(offline)?.dismissalKey);
   assertEquals(
-    note({ kind: "away", since: 12, refused: "Still offline" }, false),
-    {
-      ...note(offline)!,
-      title: "Can't reach Lab",
-      body: "Still offline",
-      operation: { sidecarId: "x", label: "Lab" },
-    },
+    back.actions[0].description,
+    "Reload this page and keep your drafts.",
   );
-  assertEquals(note({ kind: "updated", build: "b" }), {
-    ...note(offline)!,
-    title: "OTK was updated",
-    body: "Drafts are kept",
-    dismissalKey: "updated:b",
-  });
+  const refusal = note(
+    { kind: "away", since: 12, refused: "Still offline" },
+    false,
+  )!;
+  assertEquals(refusal.title, "Can't reach Lab");
+  assertEquals(refusal.body, "Still offline");
+  assertEquals(note({ kind: "updated", build: "b" })?.title, "OTK was updated");
   assertEquals(
     note({ kind: "updated", protocol: 999 }, false)?.dismissalKey,
     "updated:protocol-999",

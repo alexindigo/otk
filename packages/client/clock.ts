@@ -6,6 +6,12 @@ const clocks = new Map<
   { listeners: Set<(now: number) => void>; stop(): void }
 >();
 
+/** A one-shot effect with an explicit release for its owner's lifetime. */
+export function afterDelay(ms: number, run: () => void): () => void {
+  const timer = setTimeout(run, ms);
+  return () => clearTimeout(timer);
+}
+
 export function observeTime(
   cadence: number,
   observe: (now: number) => void,

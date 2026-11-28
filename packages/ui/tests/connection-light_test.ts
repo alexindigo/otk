@@ -13,7 +13,10 @@ Deno.test("the footer offers the same Reload for update, outage and refusal", ()
   let reloads = 0;
   const cases: ServerContinuity[] = [
     { kind: "updated" },
-    { kind: "unreachable", since: 1 },
+    {
+      kind: "live",
+      outage: { since: 1, check: { kind: "back", attempts: 1 } },
+    },
     {
       kind: "away",
       since: 1,
@@ -35,6 +38,29 @@ Deno.test("the footer offers the same Reload for update, outage and refusal", ()
     feedback?.action?.run();
   }
   assertEquals(reloads, cases.length);
+  const outage = { kind: "unreachable", since: 1 } as const;
+  assertEquals(
+    connectionFeedback({
+      ...healthy,
+      status: "reconnecting",
+      continuity: {
+        ...outage,
+        outage: {
+          since: 1,
+          check: { kind: "waiting", nextCheckAt: 1000, attempts: 0 },
+        },
+      },
+    })?.text,
+    "Checking connection...",
+  );
+  assertEquals(
+    connectionFeedback({
+      ...healthy,
+      status: "reconnecting",
+      continuity: outage,
+    })?.text,
+    "Reconnecting to OTK...",
+  );
 });
 
 const healthy: ConnectionInput = {

@@ -31,6 +31,7 @@ import { actionFeedback } from "./failure-features.ts";
 import { RequestLifetimes } from "./request-lifetime.ts";
 import type { SidecarState } from "./sidecars.ts";
 import { ReloadRefused } from "./reload.ts";
+import { afterDelay } from "./clock.ts";
 import {
   type ContinuityMemory,
   graceElapsed,
@@ -165,7 +166,10 @@ export class SidecarConnection {
   #controller?: AbortController;
   #retry?: ReturnType<typeof setTimeout>;
   #silence?: ReturnType<typeof setTimeout>;
-  #grace?: ReturnType<typeof setTimeout>;
+  #grace?: () => void;
+  #cancelCheck?: () => void;
+  #checking?: AbortController;
+  #stopCheckEvents?: () => void;
   #continuity: ServerContinuity = { kind: "away", since: Date.now() };
   #memory: ContinuityMemory;
   #attempt = 0;
@@ -280,7 +284,7 @@ export class SidecarConnection {
     this.#clearGrace();
     this.#attempt = 0;
     this.#memory = welcome.memory;
-    this.#publish(welcome.state);
+    this.#publishReached(welcome.state);
     if (this.#attachment !== attachment) return;
     this.sink.status("connected");
     for (const listener of this.#recoveredListeners) {
@@ -407,7 +411,7 @@ export class SidecarConnection {
       this.http.policy(this.#policy);
       if (auth.setupRequired || !auth.authenticated) {
         this.#clearGrace();
-        this.#publish(reached(this.#continuity));
+        this.#publishReached(reached(this.#continuity));
         this.requests.authenticationRequired();
         this.sink.status(
           auth.setupRequired ? "setup required" : "login required",
@@ -496,7 +500,9 @@ export class SidecarConnection {
             },
           };
           attachment.confirmsViews = frame.viewAcknowledgements;
-          if (result.state.kind === "updated") this.#publish(result.state);
+          if (result.state.kind === "updated") {
+            this.#publishReached(result.state);
+          }
           if (!current()) return;
           this.#welcomed = true;
           this.#capabilities = new Set(welcomeCapabilities(frame));
@@ -618,13 +624,87 @@ export class SidecarConnection {
   }
   #startGrace(): void {
     if (this.#continuity.kind !== "away" || this.#grace !== undefined) return;
-    this.#grace = setTimeout(() => {
-      this.#grace = undefined;
-      this.#publish(graceElapsed(this.#continuity));
-    }, this.options.graceMs ?? UNREACHABLE_GRACE_MS);
+    this.#grace = afterDelay(
+      this.options.graceMs ?? UNREACHABLE_GRACE_MS,
+      () => {
+        this.#grace = undefined;
+        const next = graceElapsed(this.#continuity);
+        if (next.kind !== "unreachable") return;
+        const online = () => void this.#checkNow();
+        const visible = () => {
+          if (globalThis.document?.visibilityState === "visible") online();
+        };
+        globalThis.addEventListener("online", online);
+        globalThis.document?.addEventListener("visibilitychange", visible);
+        this.#stopCheckEvents = () => {
+          globalThis.removeEventListener("online", online);
+          globalThis.document?.removeEventListener("visibilitychange", visible);
+        };
+        this.#scheduleCheck(next, next.since);
+      },
+    );
+  }
+  #scheduleCheck(state: ServerContinuity, since: number, attempts = 0): void {
+    const delay = Math.min(
+      10_000,
+      1000 * 2 ** Math.min(attempts, 4),
+    );
+    this.#cancelCheck = afterDelay(delay, () => void this.#checkNow());
+    this.#publish({
+      ...state,
+      outage: {
+        since,
+        check: { kind: "waiting", nextCheckAt: Date.now() + delay, attempts },
+      },
+    });
+  }
+  async #checkNow(): Promise<void> {
+    const { outage } = this.#continuity;
+    if (!outage || outage.check.kind === "back" || this.#checking) return;
+    this.#cancelCheck?.();
+    this.#cancelCheck = undefined;
+    const check = this.#checking = new AbortController();
+    const attempts = outage.check.attempts + 1;
+    this.#publish({
+      ...this.#continuity,
+      outage: { since: outage.since, check: { kind: "checking", attempts } },
+    });
+    const ok = await this.http.reachable(check.signal);
+    if (this.#checking !== check) return;
+    this.#checking = undefined;
+    if (ok) this.#publishReached(this.#continuity);
+    else this.#scheduleCheck(this.#continuity, outage.since, attempts);
+  }
+  #stopChecks(): void {
+    this.#cancelCheck?.();
+    this.#cancelCheck = undefined;
+    this.#checking?.abort();
+    this.#checking = undefined;
+    this.#stopCheckEvents?.();
+    this.#stopCheckEvents = undefined;
+  }
+  #publishReached(next: ServerContinuity): void {
+    const { outage } = this.#continuity;
+    this.#stopChecks();
+    this.#publish(
+      outage && next.kind !== "updated"
+        ? {
+          ...next,
+          outage: outage.check.kind === "back" ? outage : {
+            since: outage.since,
+            check: { kind: "back", attempts: outage.check.attempts },
+          },
+        }
+        : next,
+    );
+  }
+  dismissOutage(since: number): void {
+    if (this.#continuity.outage?.since !== since) return;
+    this.#stopChecks();
+    this.#publish({ ...this.#continuity, outage: undefined });
   }
   #clearGrace(): void {
-    clearTimeout(this.#grace);
+    this.#grace?.();
     this.#grace = undefined;
   }
   #retire(): void {
@@ -652,10 +732,15 @@ export class SidecarConnection {
     this.#retire();
     this.requests.clientOutdated();
     this.#clearGrace();
-    this.#publish(outdated(this.#continuity, facts));
+    this.#publishReached(outdated(this.#continuity, facts));
     this.sink.status("client outdated");
   }
   async reload(): Promise<void> {
+    const { outage } = this.#continuity;
+    if (outage && outage.check.kind !== "back") {
+      await this.#checkNow();
+      return;
+    }
     if (!this.options.reload) return;
     this.#publish(refused(this.#continuity));
     try {
@@ -700,6 +785,7 @@ export class SidecarConnection {
   }
   stop(): void {
     this.#stopped = true;
+    this.#stopChecks();
     this.#clearGrace();
     this.#retire();
     this.#subscriptions.clear();
