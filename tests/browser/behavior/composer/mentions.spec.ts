@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -66,7 +67,7 @@ test("composer.empty-completion-preserves-enter-native-up-and-escape", {
   await ready();
   await prompt(page).press("Enter");
   await expect(page.locator("[data-role=user] .otk-text")).toContainText(query);
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
     "data-status",
     "busy",
@@ -120,7 +121,7 @@ test("composer.native-file-range-agent-mcp-directory-frecency", {
   await expect(page.locator("[data-role=user] .otk-chip")).toContainText(
     "README.md",
   );
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await reply(state, page, session.id, "README received.");
   await openSession(state, page, other.id);
   await prompt(page).fill("@");
@@ -136,12 +137,12 @@ test("composer.native-file-range-agent-mcp-directory-frecency", {
   await expect(page.locator("[data-role=user] .otk-chip")).toContainText(
     "#10-20",
   );
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await reply(state, page, other.id, "Range received.");
   await prompt(page).fill("@docs");
   await expect(page.locator(".otk-autocomplete")).toContainText("docs/");
   await prompt(page).press("Tab");
-  await expect(prompt(page)).toHaveValue("@docs/");
+  await expectPrompt(prompt(page), "@docs/");
   await expect(page.locator(".otk-autocomplete")).toContainText("guide.md");
   await prompt(page).press("Escape");
   await prompt(page).fill("@explore");
@@ -181,7 +182,7 @@ test("composer.native-file-range-agent-mcp-directory-frecency", {
         hasText: "@specification",
       }),
     ).toBeVisible();
-    await expect(prompt(page)).toHaveValue("");
+    await expectPrompt(prompt(page), "");
     await reply(state, page, other.id, "MCP resource received.");
     const observation = await state.observe<
       { requests: { messages: unknown }[]; mcpRequests: { method: string }[] }

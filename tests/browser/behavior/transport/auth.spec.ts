@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expectPublicSession } from "../../pages/auth.ts";
@@ -205,8 +206,8 @@ test(
       chunks: ["Reply from the second sidecar"],
       target: "remote",
     });
-    await page.locator("textarea[name=prompt]").fill("Remote prompt");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).fill("Remote prompt");
+    await promptBox(page).press("Enter");
     await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
       "Reply from the second sidecar",
     );

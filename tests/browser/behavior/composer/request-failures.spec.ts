@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  expectPrompt,
+  promptBox as composerBox,
+} from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -13,7 +17,7 @@ test.describe("pre-message rejection", () => {
       title: "Configuration rejected before send",
     });
     await openSession(state, page, session.id);
-    const editor = page.locator("textarea[name=prompt]");
+    const editor = composerBox(page);
     await editor.fill("Keep this unsent draft intact");
     await editor.press("Enter");
     const failure = page.getByRole("region", {
@@ -45,12 +49,12 @@ test.describe("pre-message rejection", () => {
     await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
       0,
     );
-    await expect(editor).toHaveValue("Keep this unsent draft intact");
+    await expectPrompt(editor, "Keep this unsent draft intact");
     await notice.getByRole("button", { name: "Dismiss notification" })
       .click();
     await expect(notice).toHaveCount(0);
     await expect(failure).toHaveCount(1);
-    await expect(editor).toHaveValue("Keep this unsent draft intact");
+    await expectPrompt(editor, "Keep this unsent draft intact");
     // 2.39: rejected input remains one failed local transcript entry, not a
     // native prompt. Refusal must retain both its input and the editable draft.
     const local = page.locator('[data-role="user"][data-send-state="failed"]');
@@ -92,7 +96,7 @@ test.describe("pre-message rejection", () => {
       action: "fail",
     });
     await openSession(state, page, session.id);
-    const editor = page.locator("textarea[name=prompt]");
+    const editor = composerBox(page);
     await editor.fill("Keep the model draft");
     await editor.press("Enter");
     const record = page.locator('[data-native-record$="/request-failure"]');
@@ -107,7 +111,7 @@ test.describe("pre-message rejection", () => {
     );
     await expect(notice.getByRole("button", { name: "Dismiss notification" }))
       .toBeVisible();
-    await expect(editor).toHaveValue("Keep the model draft");
+    await expectPrompt(editor, "Keep the model draft");
   });
 });
 
@@ -133,7 +137,7 @@ test.describe("native accepted failure", () => {
           : frame,
     );
     await openSession(state, page, session.id);
-    const editor = page.locator("textarea[name=prompt]");
+    const editor = composerBox(page);
     await editor.fill("This prompt was accepted by the native");
     await editor.press("Enter");
     const transcript = page.getByRole("region", {
@@ -153,7 +157,7 @@ test.describe("native accepted failure", () => {
     await expect(transcript.locator('[data-role="user"]')).toContainText(
       "This prompt was accepted by the native",
     );
-    await expect(editor).toHaveValue("");
+    await expectPrompt(editor, "");
     await expect(page.locator(".otk-session-error")).toHaveCount(0);
     const promptBox = await transcript.locator('[data-role="user"]')
       .boundingBox();

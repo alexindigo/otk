@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import type { WebSocketRoute } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -19,7 +20,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       title: "Deploy keeps work",
     });
     await openSession(state, page, session.id);
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await prompt.fill("This draft must survive the deployment and Reload");
     client!.send(
       JSON.stringify({
@@ -60,7 +61,8 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       contentType: "image/png",
     });
     await reload.click();
-    await expect(prompt).toHaveValue(
+    await expectPrompt(
+      prompt,
       "This draft must survive the deployment and Reload",
     );
     await expect(page.locator('[data-connection-state="connected"]').first())
@@ -75,7 +77,7 @@ test("transport.reload restores the unsaved prompt editor buffer", {
     title: "Editor custody",
   });
   await openSession(state, page, session.id);
-  await page.locator("textarea[name=prompt]").fill("Original prompt");
+  await promptBox(page).fill("Original prompt");
   await page.getByRole("button", { name: "Edit prompt", exact: true }).click();
   const editor = page.getByRole("dialog").locator("textarea");
   await editor.fill("Unsaved editor bytes, not yet applied to the prompt");
@@ -123,10 +125,10 @@ for (const outcome of ["rejected", "preparing"] as const) {
           request?.method === "session.prompt"
     );
     if (outcome === "rejected") await state.queue(["Held native send"]);
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     if (outcome === "preparing") {
       await prompt.press("ArrowUp");
-      await expect(prompt).toHaveValue(`${original} [PDF 1]`);
+      await expectPrompt(prompt, `${original} [PDF 1]`);
       await expect(chips(page)).toHaveCount(1);
     } else await prompt.fill(original);
     await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -156,7 +158,7 @@ for (const outcome of ["rejected", "preparing"] as const) {
     await page.reload();
     const entry = page.locator(`[data-message="${id}"]`);
     await expect(entry).toContainText(original);
-    await expect(prompt).toHaveValue("Newer draft stays independent");
+    await expectPrompt(prompt, "Newer draft stays independent");
     await expect(page.locator('[data-connection-state="connected"]').first())
       .toBeVisible();
     if (outcome === "rejected") {
@@ -191,7 +193,7 @@ for (const outcome of ["rejected", "preparing"] as const) {
       ).toHaveLength(0);
     }
     await expect(entry).toHaveAttribute("data-send-state", "failed");
-    await expect(prompt).toHaveValue("Newer draft stays independent");
+    await expectPrompt(prompt, "Newer draft stays independent");
   });
 }
 
@@ -214,7 +216,7 @@ test(
       request?.method === "session.prompt" && frame.t === "request.result"
     );
     await state.queue(["One native send survived Reload."]);
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await prompt.fill("Original pending send, preserve its identity and bytes");
     await page.getByRole("button", { name: "Send", exact: true }).click();
     const pending = page.locator('[data-send-state="pending"]');
@@ -239,7 +241,7 @@ test(
       name: "Reload",
       exact: true,
     }).click();
-    await expect(prompt).toHaveValue("Newer unsent draft must survive too");
+    await expectPrompt(prompt, "Newer unsent draft must survive too");
     const entry = page.locator(`[data-message="${id}"]`);
     await expect(entry).toHaveAttribute("data-send-key", key!);
     await expect(entry).toContainText("Original pending send");
@@ -247,7 +249,7 @@ test(
     await reply(state, page, session.id, "One native send survived Reload.");
     await expect(entry).toHaveAttribute("data-send-state", "committed");
     await expect(entry).toHaveCount(1);
-    await expect(prompt).toHaveValue("Newer unsent draft must survive too");
+    await expectPrompt(prompt, "Newer unsent draft must survive too");
     expect(
       new Set(
         frames.sent.filter(({ frame }) => frame.method === "session.prompt")

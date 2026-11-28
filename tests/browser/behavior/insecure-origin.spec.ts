@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../support/prompt.ts";
 import { send } from "../pages/primary-action.ts";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
@@ -168,7 +169,7 @@ test("browser.insecure-origin-renders-opens-sends-and-copies", {
   );
   await expect(page.getByRole("button", { name: "Copy reply", exact: true }))
     .toBeVisible();
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   // Observe the native copy event without replacing execCommand or its result.
   await page.evaluate(() => {
     document.addEventListener("copy", () => {

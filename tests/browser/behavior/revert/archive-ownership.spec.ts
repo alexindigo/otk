@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomUUID } from "node:crypto";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -151,7 +152,7 @@ test("revert.blocked-storage-getter-keeps-shell-and-live-history-usable", {
     exact: true,
   });
   await expect(restore).toBeVisible();
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   await input.fill("Do not discard my replacement");
   await input.press("Enter");
   const hold = page.locator(".otk-toast").filter({
@@ -160,7 +161,7 @@ test("revert.blocked-storage-getter-keeps-shell-and-live-history-usable", {
   await expect(hold).toHaveCount(1);
   await expect(hold.getByRole("button", { name: "Dismiss notification" }))
     .toBeVisible();
-  await expect(input).toHaveValue("Do not discard my replacement");
+  await expectPrompt(input, "Do not discard my replacement");
   expect((await state.product("session.get", { sessionID: source.id })).revert)
     .toBeTruthy();
   await restore.click();

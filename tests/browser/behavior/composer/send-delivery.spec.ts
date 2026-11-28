@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -96,7 +97,7 @@ test(
         "Busy image prompt must remain in the live stream.",
       );
       await send(page).click();
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
       const row = page.locator("[data-role=user]").filter({
         hasText: "Busy image prompt must remain in the live stream.",
       });
@@ -459,7 +460,7 @@ test(
     await state.queue(["Gap recovery preserves the complete final prose."]);
     await prompt(page).fill("Recover exactly this native prompt.");
     await send(page).click();
-    await expect(prompt(page)).toHaveValue("");
+    await expectPrompt(prompt(page), "");
     await reply(
       state,
       page,

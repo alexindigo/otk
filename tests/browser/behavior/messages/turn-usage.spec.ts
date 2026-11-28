@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import type { AssistantMessage, Message } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -198,7 +199,7 @@ test("messages.priced-native-multistep-usage-display-persistence", {
   ).toBe(true);
   await page.keyboard.press("Escape");
   await expect(page.locator(".otk-turn-usage :popover-open")).toHaveCount(0);
-  await expect(page.locator("textarea[name=prompt]")).toBeFocused();
+  await expect(promptBox(page)).toBeFocused();
   await page.mouse.move(1, 1);
   await hoverCompletedUsage(page);
   await expect(page.locator(".otk-turn-usage :popover-open")).toBeAttached();

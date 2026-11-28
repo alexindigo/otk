@@ -578,12 +578,12 @@ disposes it. History/editor/clear content replacement shares
 explicit Default. Prompt model and history compatibility modules re-export the
 plain client transforms/projections.
 
-The prompt textarea uses native content sizing, retaining its 48px minimum and
-growing in 24px prose lines to the component's named 240px cap. It then scrolls
-internally with the caret; deleting text or clearing a sent draft shrinks it.
-The footer stays in flow beneath the input as the dock gives space back to the
-transcript above. Editor/history replacements use the same textarea value path,
-and automatic sizing has no manual resize grip or per-caller sizing logic. The
+PromptText displays the draft as prose runs and atomic inline pills. It owns the
+browser selection, not draft text. Cancellable native edits become draft-writer
+intents; IME commits the composition event data once and redraws the surface.
+Draft edit history never restores browser markup. The editable text grows from
+48px to 240px in 24px prose lines and scrolls internally above the in-flow
+footer. Editor, history and Recall all re-render the draft owner's value. The
 Send control stays mounted in its shared geometry for empty, pending, offline,
 unsupported and attachment-blocked drafts. It is disabled with its actual reason
 in its tooltip and accessible description. This primary-action exception does
@@ -598,11 +598,11 @@ blocked or pending draft. Native request replies are additionally admitted once
 per request by the connection, whatever the view lifetime. Running turns keep
 Send and today's native delivery.
 
-Image uploads contribute independent chips: one contained thumbnail beside the
-label and explicit remove button, without inserting a textarea token. Shared
-draft transforms preserve them across text/editor changes; normal image-only
-drafts are sendable. New history image entries do not manufacture text markers,
-and history bytes retain their lazy send-time resolution.
+Image uploads contribute independent pills in the tray: one contained thumbnail
+beside the label and explicit remove button, without inserting a text token.
+Shared draft transforms preserve them across text/editor changes; normal
+image-only drafts are sendable. New history image entries do not manufacture
+text markers, and history bytes retain their lazy send-time resolution.
 
 `registerFilePart` renders source-bearing image parts as contained thumbnail
 buttons; other files keep the existing chip. Consumers also select
@@ -1377,7 +1377,7 @@ invoke commands.
 The shell enables the keyboard owner's window/tab focus recovery only with an
 open session. It leaves existing focus, overlay focus and selections alone;
 otherwise it returns to the last live text target or the mounted prompt's
-registered textarea. The composer fallback places the caret at the end without
+registered editor. The composer fallback places the caret at the end without
 scrolling or modifying the draft. Views install no reactivation listeners.
 
 The keyboard's browser focus owner resolves returns and accepted navigation with

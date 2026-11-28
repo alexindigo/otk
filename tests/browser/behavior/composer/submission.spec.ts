@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -74,7 +75,7 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
         if (unconfirmed) {
           // WP1.9: uncertainty keeps the submitted input in custody, not in
           // the fresh composer. Recovery only checks the existing send.
-          await expect(prompt(page)).toHaveValue("");
+          await expectPrompt(prompt(page), "");
           await expect(
             page.getByRole("button", { name: "Check send", exact: true }),
           ).toHaveCount(turn + 1);
@@ -88,7 +89,7 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
               hasText: "did not provide a way to confirm its message",
             }),
           ).toHaveCount(0);
-        } else await expect(prompt(page)).toHaveValue("");
+        } else await expectPrompt(prompt(page), "");
       }
       if (path === "shell") {
         const shellRecord = `${

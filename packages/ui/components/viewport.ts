@@ -167,6 +167,7 @@ export interface ViewportPosition {
   following(): boolean;
   acceptsVerticalInput(): boolean;
   input(top: number | { delta: number }): void;
+  revealCaret(rect: Pick<DOMRectReadOnly, "top" | "bottom" | "height">): void;
   snapshot(): ViewportSnapshot;
   subscribeSnapshot(change: (snapshot: ViewportSnapshot) => void): () => void;
   history(value: ViewportHistory): void;
@@ -940,6 +941,14 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       intent.kind === "Navigate" && intent.command.kind === "latest" &&
         intent.command.ready,
     input: (top) => input(top),
+    revealCaret(rect) {
+      if (!rect.height) return;
+      const { top, height } = capture();
+      const start = viewport.getBoundingClientRect().top + viewport.clientTop;
+      const end = start + height;
+      if (rect.top < start) input(top + rect.top - start, false);
+      else if (rect.bottom > end) input(top + rect.bottom - end, false);
+    },
     snapshot: () => snapshot,
     subscribeSnapshot(change) {
       snapshotListeners.add(change);

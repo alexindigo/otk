@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -142,10 +143,10 @@ test.describe("independent enrichment", () => {
     });
     const v2 = info.project.name === "oc-2.2.6";
     await state.queue(["A terminal source stays complete."]);
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Complete A before its optional clock",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     if (v2) {
       // V2 carries the persisted output clock on step.streamed: no optional
       // point-message enrichment should be acquired at all.
@@ -171,7 +172,7 @@ test.describe("independent enrichment", () => {
     });
     await state.queue(["B finished."]);
     const sentAt = performance.now();
-    await second.locator("textarea[name=prompt]").fill(
+    await promptBox(second).fill(
       "Show B and ask for its permission",
     );
     await second.getByRole("button", { name: "Send", exact: true }).click();

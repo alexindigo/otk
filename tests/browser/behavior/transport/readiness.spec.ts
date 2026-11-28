@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
@@ -13,7 +14,7 @@ test("transport.created-before-index", {
   await seedSessionTask(state, seed.id, "Existing task");
   const frames = await wire(page);
   await openSession(state, page, seed.id);
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   const seedDraft = "Keep this draft in the existing session";
   await input.fill(seedDraft);
   let holdDestination = true;
@@ -32,7 +33,7 @@ test("transport.created-before-index", {
       request.params?.sessionID === id
     );
   await expect.poll(heldDestination).toBeDefined();
-  await expect(input).toHaveValue(seedDraft);
+  await expectPrompt(input, seedDraft);
   await expect(input).not.toBeEditable();
 
   // Replay only the destination's original frame; index delivery stays held.
@@ -40,7 +41,7 @@ test("transport.created-before-index", {
   const destination = heldDestination()!;
   frames.held.splice(frames.held.indexOf(destination), 1);
   destination.deliver();
-  await expect(input).toHaveValue("");
+  await expectPrompt(input, "");
 
   const prompt = "Show the scripted markdown before index delivery";
   await state.queue([
@@ -85,7 +86,7 @@ test("transport.created-before-index", {
   );
   await expect(page.locator(".otk-text pre")).toContainText("const otk = 1;");
   await openSession(state, page, seed.id);
-  await expect(input).toHaveValue(seedDraft);
+  await expectPrompt(input, seedDraft);
 });
 
 test("transport.new-session-held-loads", {
@@ -127,7 +128,7 @@ test("transport.new-session-held-loads", {
         request.params?.sessionID === pendingID
       )
     ).toBe(true);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     if (mode === "slash") {
       await input.fill("/new");
       await expect(page.locator(".otk-autocomplete")).toContainText("/new");
@@ -169,27 +170,25 @@ test("transport.new-session-held-loads", {
   await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(previous);
   await expect.poll(() => frames.held.length).toBeGreaterThanOrEqual(2);
-  await page.locator("textarea[name=prompt]").fill("/new");
+  await promptBox(page).fill("/new");
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
   directory = true;
   const gets =
     frames.sent.filter(({ frame }) => frame.method === "session.get").length;
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await promptBox(page).press("Enter");
   await expect.poll(() =>
     frames.sent.filter(({ frame }) => frame.method === "session.get").length
   ).toBeGreaterThan(gets);
   // The later route belongs to a fresh document; replaying the old socket cannot steal it.
   await page.goto(`${state.url}/#/local/${seed.id}`);
-  await expect(page.locator("textarea[name=prompt]")).toBeAttached();
-  await page.locator("textarea[name=prompt]").fill(
+  await expect(promptBox(page)).toBeAttached();
+  await promptBox(page).fill(
     "Keep the newer session draft",
   );
   directory = false;
   frames.release();
   await expect(page).toHaveURL(new RegExp(`${seed.id}$`));
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep the newer session draft",
-  );
+  await expectPrompt(promptBox(page), "Keep the newer session draft");
   expect(frames.sent.filter(({ frame }) => frame.method === "session.create"))
     .toHaveLength(before + 1);
   expect(await state.native<unknown[]>("/session")).toHaveLength(8);

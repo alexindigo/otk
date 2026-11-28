@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expectCurrentSessionStatus } from "../../pages/crumbs.ts";
@@ -29,7 +30,7 @@ for (const kind of ["held", "stepped"] as const) {
     );
     if (kind === "stepped") await state.release(gate.gate);
     const prompt = "Wait for the fixture consumer";
-    const composer = page.locator("textarea[name=prompt]");
+    const composer = promptBox(page);
     await composer.fill(prompt);
     await composer.press("Enter");
     const output = page.locator("[data-role=assistant] .otk-text");

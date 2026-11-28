@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -208,7 +209,7 @@ test(
       page.evaluate(
         `(()=>{const root=document.documentElement,css=getComputedStyle(root),work=document.querySelector('#otk-panel-content[aria-label="Work log"]');return {id:root.dataset.otkTheme,bg:css.getPropertyValue('--otk-bg'),scheme:css.colorScheme,meta:document.querySelector('meta[name="theme-color"]').content,text:getComputedStyle(document.querySelector('.otk-messages .otk-text')).color,code:[...document.querySelectorAll('.otk-messages .otk-code .otk-token')].map(el=>({text:el.textContent,color:getComputedStyle(el).color,style:el.getAttribute('style')})),add:getComputedStyle(work.querySelector('.otk-work-add')).color,del:getComputedStyle(work.querySelector('.otk-work-del')).color,wordmark:getComputedStyle(document.querySelector('.otk-inbox-brand strong')).color,work:themeWorkerEvidence};})()`,
       ) as Promise<Record<string, unknown>>;
-    await page.locator("textarea[name=prompt]").fill("Preserve this draft");
+    await promptBox(page).fill("Preserve this draft");
     const dark = await paint();
     expect(dark.bg).toBe("#1a1c1e");
     expect(dark.scheme).toBe("dark");
@@ -248,9 +249,7 @@ test(
     await choose(page, "otk-light");
     await page.keyboard.press("Escape");
     await painted(page, "otk-dark", "#1a1c1e");
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Preserve this draft",
-    );
+    await expectPrompt(promptBox(page), "Preserve this draft");
     const { page: other, errors } = await independentPage(state, browser);
     await other.emulateMedia({ colorScheme: "dark" });
     await openSession(state, other, session.id);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -46,7 +47,7 @@ test.describe("creation ownership", () => {
           await expect(page.locator(`[data-session="${b.id}"]`))
             .toHaveAttribute("aria-current", "page");
         }
-        await page.locator("textarea[name=prompt]").fill(
+        await promptBox(page).fill(
           b ? "Belongs to B" : "Work typed during creation",
         );
         await state.controller.call("scenario", {
@@ -59,16 +60,12 @@ test.describe("creation ownership", () => {
             page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
           ).toHaveText("Newer selection B");
           await expect(page).toHaveURL(`${state.url}/#/local/${b.id}`);
-          await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-            "Belongs to B",
-          );
+          await expectPrompt(promptBox(page), "Belongs to B");
         } else {
           await expect(page).not.toHaveURL(new RegExp(`${a.id}$`));
-          await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+          await expectPrompt(promptBox(page), "");
           await openSession(state, page, a.id);
-          await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-            "Work typed during creation",
-          );
+          await expectPrompt(promptBox(page), "Work typed during creation");
           await expect(
             page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
           ).toHaveText("Original A");

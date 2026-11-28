@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import { type ScaleFrame, scaleWire } from "../fixtures/scale-wire.ts";
@@ -430,9 +431,9 @@ test(
       ]]);
       await page.locator(search).fill("Scale interactive outcome");
       await page.locator(`[data-session="${liveID}"]`).click();
-      await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+      await expect(promptBox(page)).toBeVisible();
       const held = await state.queue(["Scale accepted reply"], "held");
-      await page.locator("textarea[name=prompt]").fill(
+      await promptBox(page).fill(
         "Scale interactive prompt",
       );
       await sendPrompt(page);
@@ -456,7 +457,7 @@ test(
         },
       });
       await state.queue(["Scale approval confirmed"]);
-      await page.locator("textarea[name=prompt]").fill(
+      await promptBox(page).fill(
         "Approval during scale backfill",
       );
       await sendPrompt(page);
@@ -841,7 +842,7 @@ test(
       // owns the panel. Retire that interaction, then reveal the target in the
       // settled complete projection before measuring mutation retention.
       await page.locator(".otk-project-tabs").hover();
-      await page.locator("textarea[name=prompt]").focus();
+      await promptBox(page).focus();
       await page.evaluate(framesAhead);
       await wheel(100000);
       const before = await anchor();

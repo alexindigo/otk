@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
@@ -114,9 +115,7 @@ test("messages.native-newest10-offpage-undo-cursors-live-reload", {
   await prompt(page, "/undo");
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Boundary prompt outside newest ten",
-  );
+  await expectPrompt(promptBox(page), "Boundary prompt outside newest ten");
   await expect(page.locator(".otk-revert-group")).toHaveAttribute(
     "data-boundary",
     newest.prompt!.id,

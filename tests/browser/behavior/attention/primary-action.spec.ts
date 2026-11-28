@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -12,7 +13,7 @@ for (const kind of ["question", "permission"] as const) {
     const target = await seed(state, "Primary takeover action");
     const frames = await wire(page);
     await openSession(state, page, target.id);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("An unsent draft survives the takeover");
     await tool(
       state,
@@ -126,7 +127,7 @@ for (const kind of ["question", "permission"] as const) {
     await expect(dock).toHaveCount(0);
     expect(replies()).toHaveLength(1);
     await expect(input).toBeVisible();
-    await expect(input).toHaveValue("An unsent draft survives the takeover");
+    await expectPrompt(input, "An unsent draft survives the takeover");
     await expect(page.getByRole("button", { name: "Send", exact: true }))
       .toBeEnabled();
     // The native turn continues after the reply; let it settle before teardown.

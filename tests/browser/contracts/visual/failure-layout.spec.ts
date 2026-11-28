@@ -218,18 +218,18 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
       if (surface === "main") {
         await expect(page.locator('[data-tool="bash"] .otk-failure-heading'))
           .toHaveCount(0);
-        await expect(page.locator(".otk-prompt-chip .otk-failure-content"))
+        await expect(page.locator(".otk-prompt-pill .otk-failure-content"))
           .toHaveCount(0);
         await expect(
           page.locator(".otk-prompt-attachments .otk-field-feedback"),
         ).toHaveCount(1);
         await expect(
-          page.locator(".otk-prompt-chip.has-error .otk-control-label"),
-        )
+          page.locator(".otk-prompt-pill.has-error .otk-prompt-pill-label"),
+          )
           .toHaveText("oversize-attachment.txt");
-        await expect(page.locator(".otk-prompt-chip.has-error")).toHaveCount(1);
+        await expect(page.locator(".otk-prompt-pill.has-error")).toHaveCount(1);
         await expect(
-          page.locator(".otk-prompt-chip:not(.has-error)").filter({
+          page.locator(".otk-prompt-pill:not(.has-error)").filter({
             hasText: "readable-notes.txt",
           }),
         )

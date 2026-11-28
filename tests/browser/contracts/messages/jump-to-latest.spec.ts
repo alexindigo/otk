@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
 import { cssLength } from "../../pages/css-length.ts";
@@ -247,7 +248,7 @@ test(
     await page.locator('[data-command="transcript.latest"]').click();
     await bottom();
     await up();
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await prompt.fill("/latest");
     await expect(page.locator(".otk-autocomplete")).toContainText("/latest");
     await prompt.press("Enter");
@@ -340,7 +341,7 @@ test("messages.jump-overlay-remains-at-bottom-without-a-composer", {
     name: "Join the conversation",
     exact: true,
   })).toBeVisible();
-  await expect(page.locator("textarea[name=prompt]")).toBeHidden();
+  await expect(promptBox(page)).toBeHidden();
   const pane = page.getByRole("region", { name: "Transcript", exact: true });
   await expect(pane).toHaveAttribute("aria-busy", "false");
   await expect(pane).toContainText("Child source.");

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import type { Locator } from "@playwright/test";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
@@ -134,7 +135,7 @@ for (const theme of themes) {
           'styleTest.settleNotice(); styleTest.feedback("clear")',
         );
       }
-      const input = page.locator('textarea[name="prompt"]'),
+      const input = promptBox(page),
         primary = page.locator("[data-primary-action]");
       await input.fill("Retained prompt draft");
       const controls = [input, primary];
@@ -175,7 +176,7 @@ for (const theme of themes) {
         await expect(disclosure).toHaveAttribute("aria-expanded", "true");
       }
       unchanged(idle, await boxes(controls));
-      await expect(input).toHaveValue("Retained prompt draft");
+      await expectPrompt(input, "Retained prompt draft");
       if (surface !== "standalone") {
         await expect(
           page.getByRole("button", {

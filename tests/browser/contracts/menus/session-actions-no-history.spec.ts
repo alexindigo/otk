@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { send } from "../../pages/primary-action.ts";
@@ -57,7 +58,7 @@ for (
         "Keep session actions reversible",
       );
       await revert();
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       await input.fill("Continue without a saved earlier branch");
       await page.screenshot({
         path: info.outputPath(`rv2-no-history-${name}.png`),

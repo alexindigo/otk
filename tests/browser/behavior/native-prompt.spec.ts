@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, test } from "../fixtures/evidence.ts";
 import { receivedPrompt } from "../fixtures/provider.ts";
 import {
@@ -23,7 +24,7 @@ test(
     await page.locator(
       `[data-project=${JSON.stringify(state.directory)}] .otk-project-open`,
     ).click();
-    await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+    await expect(promptBox(page)).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`${seed.id}$`));
     await newSessionInTask(page).click();
     await expect(page).toHaveURL(new RegExp(`#/local/${state.sessionID("")}`));
@@ -36,7 +37,7 @@ test(
       [prefix, " and its final suffix."],
       "stepped",
     );
-    const composer = page.locator("textarea[name=prompt]");
+    const composer = promptBox(page);
     await composer.fill(prompt);
     await composer.press("Enter");
     await expect.poll(async () => {
@@ -54,6 +55,6 @@ test(
     await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
       final,
     );
-    await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+    await expect(promptBox(page)).toBeVisible();
   },
 );

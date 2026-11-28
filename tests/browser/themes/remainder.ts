@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
@@ -416,7 +417,7 @@ export async function remainder(
         ".otk-sidebar-title-text",
         replyMessage + " .otk-text p",
         replyMessage + " .otk-code pre",
-        ".otk-prompt textarea",
+        ".otk-prompt-input",
         // The visit label borrows ChromeMeta; connection frames aren't metadata.
         ".otk-project-visit",
       ];
@@ -560,7 +561,7 @@ export async function remainder(
           );
         }
         if (action === "blur") {
-          await page.locator("textarea[name=prompt]").evaluate((el) =>
+          await promptBox(page).evaluate((el) =>
             (el as HTMLElement).focus({ preventScroll: true })
           );
         }

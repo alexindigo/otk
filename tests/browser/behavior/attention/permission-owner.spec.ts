@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
@@ -258,7 +259,7 @@ for (
       await expect(page.locator("[data-tool=bash]")).toContainText(
         "Awaiting permission",
       );
-      await expect(page.locator("textarea[name=prompt]")).toBeHidden();
+      await expect(promptBox(page)).toBeHidden();
     }
     // Replies go through the visible existing dock, to the asking helper.
     await page.getByRole("button", { name: "Allow once", exact: true }).click();
@@ -269,7 +270,7 @@ for (
         name: "Join the conversation",
         exact: true,
       })).toBeVisible();
-      await expect(page.locator("textarea[name=prompt]")).toBeHidden();
+      await expect(promptBox(page)).toBeHidden();
     }
     await showSessions(page);
     await expect(parentRow).not.toContainText("P 1");

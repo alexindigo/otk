@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 // Real-app coverage of the complete revert journey, with spatial evidence.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { expect } from "../../fixtures/evidence.ts";
@@ -61,7 +62,7 @@ test("revert.review-flow", {
       m.info.role === "user" &&
       m.parts.some((p: { text?: string }) => p.text?.startsWith(start))
     )!.info.id;
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   const group = page.locator(".otk-revert-group");
   const confirmRegion = page.getByRole("region", {
     name: "Confirm revert",
@@ -155,9 +156,8 @@ test("revert.review-flow", {
             ".otk-permanence-choice button, .otk-permanence-choice strong, .otk-permanence-choice p",
           ),
         ).map(describe),
-        input: (document.querySelector("textarea[name=prompt]") as
-          | HTMLTextAreaElement
-          | null)?.value,
+        input: document.querySelector(".otk-prompt-input")?.textContent
+          ?.replaceAll("\u200b", ""),
       };
     });
   const capture = async (name: string) => {

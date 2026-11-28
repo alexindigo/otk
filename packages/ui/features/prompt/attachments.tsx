@@ -6,10 +6,8 @@ import {
   attachChip,
   type Chip,
   insertChip,
-  removeChip,
 } from "../../components/prompt/model.ts";
 import { upload } from "../../components/prompt/attachments.ts";
-import Chips from "../../components/prompt/Chips.tsx";
 import { AttachIcon } from "../../components/ChromeIcons.tsx";
 import { ownedCommand } from "../../keyboard/context.tsx";
 export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
@@ -59,27 +57,19 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
             }}
           />
         ),
-        beforeInput: () => (
-          <Chips
-            chips={ctx.props.value.chips}
-            onOpen={(chip) =>
-              chip.part.kind === "text"
-                ? ctx.change((current) => {
-                  const found = current.chips.find((value) =>
-                    value.id === chip.id
-                  );
-                  return found?.part.kind === "text"
-                    ? {
-                      ...current,
-                      editor: { chipID: found.id, text: found.part.text },
-                    }
-                    : current;
-                })
-                : ctx.focus()}
-            onRemove={(chip) =>
-              ctx.change((current) => removeChip(current, chip.id))}
-          />
-        ),
+        openChip: (chip) => {
+          if (chip.part.kind === "text") {
+            ctx.change((current) => {
+              const found = current.chips.find((value) => value.id === chip.id);
+              return found?.part.kind === "text"
+                ? {
+                  ...current,
+                  editor: { chipID: found.id, text: found.part.text },
+                }
+                : current;
+            });
+          } else ctx.focus();
+        },
         async drop(items) {
           if (!items.length) return;
           const uploads: { file: File; id: string }[] = [];
@@ -94,11 +84,12 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
                 ? "Image"
                 : "File";
               const count = draft.chips.filter((chip) =>
-                chip.label.startsWith(`[${label} `)
+                chip.label.startsWith(
+                  label === "Image" ? "Image " : `[${label} `,
+                ) ||
+                label === "Image" && chip.label.startsWith("[Image ")
               ).length + 1;
-              const before = new Set(draft.chips.map((chip) =>
-                chip.id
-              ));
+              const before = new Set(draft.chips.map((chip) => chip.id));
               const part = {
                 kind: "file",
                 source: "upload",
@@ -107,7 +98,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
                 dataBase64: "",
               } as const;
               draft = label === "Image"
-                ? attachChip(draft, `[${label} ${count}]`, part)
+                ? attachChip(draft, `Image ${count}`, part)
                 : insertChip(
                   draft,
                   caret,
@@ -126,8 +117,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
               if (chip.end !== undefined) caret = chip.end + 1;
             }
             return draft;
-          });
-          ctx.change((current) => current, caret);
+          }, () => caret);
           for (const { file, id } of uploads) {
             const patch = (value: Partial<Chip>) =>
               ctx.settleDraft((current) =>

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expectPrimaryBlocked, send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -14,7 +15,7 @@ test.describe("core capabilities", () => {
     await expect(page.locator(".otk-messages")).toContainText(
       "Core transcript",
     );
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Keep my draft");
     await expectPrimaryBlocked(
       send(page),
@@ -28,10 +29,10 @@ test.describe("core capabilities", () => {
     await input.press("Escape");
     // D65: Enter consults the same unavailable activation as the button;
     // the refusal preserves the draft and admits no native send.
-    await expect(input).toHaveValue("Keep my draft");
+    await expectPrompt(input, "Keep my draft");
     await input.fill("");
     await input.press("!");
-    await expect(input).toHaveValue("!");
+    await expectPrompt(input, "!");
     await expect(page.locator(".otk-prompt label")).toHaveText("Prompt");
     const allowed = [
       "session.get",
@@ -93,12 +94,12 @@ test.describe("core capabilities", () => {
     expect(new URL(page.url()).hash).toBe("");
     // Removing the selected server replaces the route and closes Settings.
     // Its delayed replies cannot reopen either Settings or the removed view.
-    await expect(page.locator(".otk-settings,textarea[name=prompt]"))
+    await expect(page.locator(".otk-settings,.otk-prompt-input"))
       .toHaveCount(0);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     await page.getByRole("button", { name: "Close settings", exact: true })
       .click();
-    await expect(page.locator(".otk-settings,textarea[name=prompt]"))
+    await expect(page.locator(".otk-settings,.otk-prompt-input"))
       .toHaveCount(0);
     expect(new URL(page.url()).hash).toBe("");
   });
@@ -159,7 +160,7 @@ test.describe("initial capabilities", () => {
         frame.t === "request.result" && request?.method === "question.list"
       );
       await expect.poll(() => frames.held.length).toBeGreaterThan(0);
-      await page.locator("textarea[name=prompt]").fill("Keep initial draft");
+      await promptBox(page).fill("Keep initial draft");
       await expect(page.locator(".otk-question-dock")).toHaveCount(0);
       frames.release();
       await expect(page.locator(".otk-messages")).toContainText(
@@ -173,9 +174,7 @@ test.describe("initial capabilities", () => {
       await expect(
         page.locator(".otk-question-dock [data-primary-action]"),
       ).toBeVisible();
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "Keep initial draft",
-      );
+      await expectPrompt(promptBox(page), "Keep initial draft");
       await expect(page).toHaveURL(`${state.url}/#/local/tstv1-core`);
       await page.getByRole("button", { name: "Skip", exact: true })
         .click();
@@ -190,9 +189,7 @@ test.describe("initial capabilities", () => {
         frames.sent.filter(({ frame }) => frame.method === "question.reject")
           .at(-1)!.frame.params?.requestID,
       ).toBe("initial-question");
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "Keep initial draft",
-      );
+      await expectPrompt(promptBox(page), "Keep initial draft");
       await expect(page).toHaveURL(`${state.url}/#/local/tstv1-core`);
     }
   });

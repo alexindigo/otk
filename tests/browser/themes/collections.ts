@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { caretGeometry, expectPrompt, promptBox } from "../support/prompt.ts";
 import type { CDPSession, Locator, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { Preferences } from "@otk/protocol";
@@ -183,49 +184,19 @@ async function token(page: Page, name: string) {
 }
 async function nativeInput(page: Page) {
   await frames(page);
-  return await page.locator("textarea[name=prompt]").evaluate((el) => {
-    const t = el as HTMLTextAreaElement,
+  const [caretTop, caretBottom] = await promptBox(page).evaluate(caretGeometry);
+  const geometry = await promptBox(page).evaluate((el) => {
+    const t = el,
       s = getComputedStyle(t),
       r = t.getBoundingClientRect(),
       footer = document.querySelector(".otk-prompt-actions")!
         .getBoundingClientRect(),
       composer = document.querySelector(".otk-composer")!
-        .getBoundingClientRect(),
-      mirror = document.createElement("div"),
-      caret = document.createElement("span");
-    Object.assign(mirror.style, {
-      position: "fixed",
-      left: "0",
-      top: "0",
-      visibility: "hidden",
-      pointerEvents: "none",
-      width: r.width + "px",
-      font: s.font,
-      letterSpacing: s.letterSpacing,
-      whiteSpace: "pre-wrap",
-      overflowWrap: s.overflowWrap,
-      wordBreak: s.wordBreak,
-    });
-    mirror.textContent = t.value.slice(0, t.selectionEnd);
-    caret.textContent = String.fromCharCode(0x200b);
-    mirror.append(caret);
-    document.body.append(mirror);
-    const m = mirror.getBoundingClientRect(), c = caret.getBoundingClientRect();
-    const during = t.getBoundingClientRect();
-    if (
-      [r.x, r.y, r.width, r.height].some((value, i) =>
-        value !== [during.x, during.y, during.width, during.height][i]
-      )
-    ) throw new Error("Caret probe changed native input geometry");
-    const caretTop = c.top - m.top - t.scrollTop,
-      caretBottom = c.bottom - m.top - t.scrollTop;
-    mirror.remove();
+        .getBoundingClientRect();
     const result = {
       height: t.clientHeight,
       scrollHeight: t.scrollHeight,
       scrollTop: t.scrollTop,
-      caretTop,
-      caretBottom,
       line: s.lineHeight,
       resize: s.resize,
       bottom: composer.bottom,
@@ -245,6 +216,7 @@ async function nativeInput(page: Page) {
     };
     return result;
   });
+  return { ...geometry, caretTop, caretBottom };
 }
 type ComposerSettings = Awaited<ReturnType<typeof composerSettings>>;
 const settingOrder = ["Auto-approve", "Agent", "Model", "Variant"];
@@ -436,7 +408,7 @@ export async function collections456(input: Inputs) {
     });
     await page.setViewportSize({ width: 1280, height: 657 });
     await nativePage(native.emptyID);
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await expect(page.locator(".otk-variant-picker > button")).toHaveAttribute(
       "aria-label",
       "Variant: High, agent default",
@@ -497,7 +469,7 @@ export async function collections456(input: Inputs) {
         for (let n = 1; n <= 14; n++) {
           if (n > 1) await page.keyboard.press("Shift+Enter");
           await page.keyboard.insertText(`Draft line ${n}`);
-          await expect(prompt).toHaveValue(lines(n));
+          await expectPrompt(prompt, lines(n));
           const g = await nativeInput(page);
           expect(g.height).toBe(Math.min(240, Math.max(48, n * 24)));
           expect([g.line, g.resize]).toEqual(["24px", "none"]);
@@ -539,7 +511,7 @@ export async function collections456(input: Inputs) {
         await page.locator("textarea[name=editor]").fill(lines(4));
         await shot(`composer-editor-${theme.id}-1280`);
         await page.locator(".otk-editor footer button:last-child").click();
-        await expect(prompt).toHaveValue(lines(4));
+        await expectPrompt(prompt, lines(4));
         expect((await nativeInput(page)).height).toBe(96);
         await prompt.fill("");
         await nativePage(composer.id);
@@ -972,20 +944,20 @@ export async function collections456(input: Inputs) {
               { type: "image/png" },
             ),
           );
-          document.querySelector("textarea[name=prompt]")!.dispatchEvent(
+          document.querySelector(".otk-prompt-input")!.dispatchEvent(
             new ClipboardEvent("paste", { bubbles: true, clipboardData: data }),
           );
         }, image);
-        await expect(page.locator(".otk-prompt-chip")).toHaveCount(1);
+        await expect(page.locator(".otk-prompt-pill")).toHaveCount(1);
         await expect.poll(() =>
-          page.locator(".otk-prompt-chip img").evaluate((el) =>
+          page.locator(".otk-prompt-pill img").evaluate((el) =>
             (el as HTMLImageElement).naturalWidth
           )
         ).toBe(640);
-        expect(await page.locator(".otk-prompt-chip img").getAttribute("src"))
+        expect(await page.locator(".otk-prompt-pill img").getAttribute("src"))
           .toBe(image);
         expect(
-          await page.locator(".otk-prompt-chip").evaluate((el) => {
+          await page.locator(".otk-prompt-pill").evaluate((el) => {
             const a = el.querySelector("img")!.getBoundingClientRect(),
               b = el.querySelector("button:last-child")!
                 .getBoundingClientRect();
@@ -993,7 +965,7 @@ export async function collections456(input: Inputs) {
           }),
         ).toBeLessThanOrEqual(.5);
         await shot(`composer-image-${theme.id}-1280`);
-        await page.locator(".otk-prompt-chip button:last-child").click();
+        await page.locator(".otk-prompt-pill button:last-child").click();
         await loadedImage({
           state,
           page,
