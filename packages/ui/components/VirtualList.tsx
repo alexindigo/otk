@@ -242,48 +242,76 @@ export default function VirtualList(props: {
     (ready() && (all() ?? props.keys).every((key) => elements.has(key)));
   materializers.add(materializedReady);
   const viewport = () => props.viewport?.() ?? parent?.element() ?? container;
-  const origin = () => {
-    if (!borrowed) return 0;
-    const top = windowGeometry.bounds(container).top, root = viewport();
-    return top - windowGeometry.bounds(root).top +
-      windowGeometry.position(root) - windowGeometry.inset(root);
+  const rootOffset = (
+    top: number,
+    root: HTMLElement,
+    rootTop = windowGeometry.bounds(root).top,
+    border = windowGeometry.inset(root),
+    scrollTop = windowGeometry.position(root),
+  ) => top - rootTop + scrollTop - border;
+  const origin = (root = viewport(), bounds?: DOMRect) =>
+    borrowed
+      ? rootOffset((bounds ?? windowGeometry.bounds(container)).top, root)
+      : 0;
+  const position = (root: HTMLElement, rootTop: number, border: number) => {
+    const top = windowGeometry.position(root);
+    return borrowed
+      ? top - rootOffset(
+        windowGeometry.bounds(container).top,
+        root,
+        rootTop,
+        border,
+        top,
+      )
+      : top;
   };
-  const position = () => viewport().scrollTop - origin();
   const rowStart = (key: string) => {
     const element = elements.get(key);
     if (element?.isConnected) {
-      const root = viewport();
-      return windowGeometry.bounds(element).top -
-        windowGeometry.bounds(root).top +
-        windowGeometry.position(root) - windowGeometry.inset(root);
+      return rootOffset(windowGeometry.bounds(element).top, viewport());
     }
     const offset = model.offset(key);
     return offset === undefined ? undefined : origin() + offset;
   };
   const anchorable = (key: string) => props.anchorable?.(key) !== false;
-  const logicalAnchor = (eligible = anchorable, settling = false) => {
-    const root = viewport(), bounds = windowGeometry.bounds(root);
-    const candidates = [...elements].flatMap(([key, element]) => {
+  const anchorDistance = (offset: number) => Math.max(0, -offset);
+  const scanAnchor = (
+    eligible: (key: string) => boolean,
+    settling: boolean,
+    start: number,
+    height: number,
+  ): WindowAnchor | undefined => {
+    const end = start + height;
+    let nearest: string | undefined, offset = 0, distance = Infinity;
+    for (const [key, element] of elements) {
       if (
         !eligible(key) || !element.isConnected ||
         (!settling && measuring.has(key)) ||
         !model.measured(key)
-      ) {
-        return [];
-      }
+      ) continue;
       const rect = windowGeometry.bounds(element);
       if (
-        !rect.height ||
-        rect.bottom <= bounds.top + windowGeometry.inset(root) ||
-        rect.top >=
-          bounds.top + windowGeometry.inset(root) +
-            windowGeometry.height(root) ||
+        !rect.height || rect.bottom <= start || rect.top >= end ||
         Math.abs(rect.height - model.size(key)) > .01
-      ) return [];
-      const offset = bounds.top + windowGeometry.inset(root) - rect.top;
-      return [{ key, offset }];
-    }).sort((a, b) => Math.max(0, -a.offset) - Math.max(0, -b.offset));
-    return candidates[0];
+      ) continue;
+      const nextOffset = start - rect.top;
+      const nextDistance = anchorDistance(nextOffset);
+      if (nearest === undefined || nextDistance < distance) {
+        nearest = key;
+        offset = nextOffset;
+        distance = nextDistance;
+      }
+    }
+    return nearest === undefined ? undefined : { key: nearest, offset };
+  };
+  const logicalAnchor = (eligible = anchorable) => {
+    const root = viewport();
+    return scanAnchor(
+      eligible,
+      false,
+      windowGeometry.bounds(root).top + windowGeometry.inset(root),
+      windowGeometry.height(root),
+    );
   };
   const transaction = (change: () => void) => {
     if (!positionOwner) return change();
@@ -330,7 +358,8 @@ export default function VirtualList(props: {
     const measure = () => {
       cancelMeasurement = undefined;
       if (disposed) return;
-      transaction(() => {
+      // The shared owner drains all sibling DOM updates after measuring.
+      {
         if (metricsDirty) {
           metricsDirty = false;
           const nextMetrics = windowMetrics(
@@ -409,9 +438,9 @@ export default function VirtualList(props: {
           releaseGeometry?.();
         } else pending = true;
         if (pending) queueMeasurement();
-      });
+      }
     };
-    cancelMeasurement = positionOwner.measure(measure);
+    cancelMeasurement = positionOwner.measure(measure, flush);
   }
   function holdMeasurement(key: string): () => void {
     beginMeasurement();
@@ -465,29 +494,51 @@ export default function VirtualList(props: {
     }));
   const remember = () => {
     if (!currentKeys || restoring || disposed || !container.isConnected) return;
-    props.onPosition?.({
-      scrollTop: position(),
-      anchor: logicalAnchor(),
-    });
+    props.onPosition?.(readPosition());
+  };
+  const readPosition = () => {
+    const root = viewport(), rootTop = windowGeometry.bounds(root).top;
+    const border = windowGeometry.inset(root);
+    return {
+      scrollTop: position(root, rootTop, border),
+      anchor: scanAnchor(
+        anchorable,
+        false,
+        rootTop + border,
+        windowGeometry.height(root),
+      ),
+    };
   };
   const sync = (demandTop?: number) => {
     if (disposed || !container) return;
-    // Connected rows whose bounds still match this window's measurements are
-    // valid range witnesses while unrelated descendants hold geometry leases.
-    const witness = demandTop === undefined && logicalAnchor(anchorable, true);
-    const local = demandTop !== undefined
+    const root = viewport(), viewportHeight = windowGeometry.height(root);
+    let local: number;
+    if (demandTop !== undefined) {
       // At the tail a mounted descendant can be taller than its pending
       // measurement. Translate from the bottom; using a DOM top in the
       // estimated prefix can place the entire window past its last row.
-      ? model.total() + demandTop - origin() -
-        container.getBoundingClientRect().height
-      : witness
-      ? model.offset(witness.key)! + witness.offset
-      : position();
-    const viewportHeight = windowGeometry.height(viewport());
-    tailDemand = demandTop === undefined
-      ? undefined
-      : { local, viewportHeight };
+      const bounds = windowGeometry.bounds(container);
+      local = model.total() + demandTop - origin(root, bounds) - bounds.height;
+      if (tailDemand) {
+        tailDemand.local = local;
+        tailDemand.viewportHeight = viewportHeight;
+      } else tailDemand = { local, viewportHeight };
+    } else {
+      // Connected rows whose bounds still match this window's measurements are
+      // valid range witnesses while unrelated descendants hold geometry leases.
+      const rootTop = windowGeometry.bounds(root).top;
+      const border = windowGeometry.inset(root);
+      const witness = scanAnchor(
+        anchorable,
+        true,
+        rootTop + border,
+        viewportHeight,
+      );
+      local = witness
+        ? model.offset(witness.key)! + witness.offset
+        : position(root, rootTop, border);
+      tailDemand = undefined;
+    }
     fitDemand(local, viewportHeight);
   };
   const fitDemand = (local: number, viewportHeight: number) => {
@@ -626,6 +677,16 @@ export default function VirtualList(props: {
       pins(),
     );
   });
+  createEffect(
+    () => ready() && !!(props.onPosition || props.onRange),
+    (reports) => {
+      if (!reports || !positionOwner) return;
+      return positionOwner.subscribeSnapshot(() => {
+        remember();
+        props.onRange?.(range().visibleKeys);
+      });
+    },
+  );
   const items = createMemo(() => {
     void version();
     let end = 0;
@@ -725,11 +786,22 @@ export default function VirtualList(props: {
     const unregister = positionOwner.register({
       id: path,
       depth: path.split("/").length,
-      distance: () => Math.max(0, -(logicalAnchor()?.offset ?? -Infinity)),
+      distance: (anchor) => anchorDistance(anchor.offset),
       anchorable,
       anchor: logicalAnchor,
       prompt: props.livePrompt
         ? () => logicalAnchor(props.livePrompt)
+        : undefined,
+      trailingRow: props.livePrompt
+        ? () => {
+          const key = untrack(() => props.keys.at(-1));
+          // A retained old node is not the tail after the source advances.
+          if (key === undefined || key !== currentKeys?.at(-1)) return;
+          const element = elements.get(key);
+          if (element?.isConnected && container.contains(element)) {
+            return element;
+          }
+        }
         : undefined,
       extent: (key) => {
         const element = elements.get(key);
@@ -744,14 +816,7 @@ export default function VirtualList(props: {
       },
       retain: (anchor) => pin(anchor.key),
     });
-    const releasePosition = positionOwner.subscribe((demandTop) => {
-      selection();
-      sync(demandTop);
-    });
-    const releaseSnapshot = positionOwner.subscribeSnapshot(() => {
-      remember();
-      props.onRange?.(range().visibleKeys);
-    });
+    const releasePosition = positionOwner.subscribe(sync);
     observer = new ResizeObserver((entries) => {
       // Observers only invalidate. Publishing inside each observer would scan
       // every sibling window once per child when a whole range mounts.
@@ -884,7 +949,6 @@ export default function VirtualList(props: {
       focusedControl = undefined;
       unregister();
       releasePosition();
-      releaseSnapshot();
       cancelMeasurement?.();
       cancelMeasurement = undefined;
       lease.release();

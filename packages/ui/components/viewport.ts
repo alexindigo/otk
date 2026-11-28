@@ -115,7 +115,8 @@ export function sourceViewport(
 export interface ViewportGeometry {
   id: string;
   depth: number;
-  distance?(): number;
+  /** Rank the captured anchor without measuring the window again. */
+  distance?(anchor: WindowAnchor): number;
   anchorable?(key: string): boolean;
   anchor(anchorable?: (key: string) => boolean): WindowAnchor | undefined;
   resolve(anchor: WindowAnchor): number | undefined;
@@ -123,6 +124,8 @@ export interface ViewportGeometry {
   /** Connected, actual extent, never a virtual estimate. */
   extent?(key: string): number | undefined;
   prompt?(): WindowAnchor | undefined;
+  /** The keyed node of the current trailing row, not a virtual spacer. */
+  trailingRow?(): HTMLElement | undefined;
 }
 export interface ViewportTarget {
   start: number;
@@ -176,7 +179,7 @@ export interface ViewportPosition {
   layout(): void;
   reconcileAfterDOM(): void;
   transaction(change: () => void): void;
-  measure(change: () => void): () => void;
+  measure(change: () => void, settle?: () => void): () => void;
   hold(): () => void;
   register(geometry: ViewportGeometry): () => void;
   remap(
@@ -258,18 +261,22 @@ function createRangeTrack(viewport: HTMLElement) {
     },
     fit(size: number) {
       if (!size) {
-        element?.remove();
+        if (!element) return false;
+        element.remove();
         element = undefined;
-        return;
+        return true;
       }
+      const block = `${size}px`;
       if (!element) {
         element = document.createElement("div");
         element.className = "otk-viewport-range";
         element.setAttribute("aria-hidden", "true");
         viewport.append(element);
+      } else if (element.style.blockSize === block) {
+        return false;
       }
-      const block = `${size}px`;
-      if (element.style.blockSize !== block) element.style.blockSize = block;
+      element.style.blockSize = block;
+      return true;
     },
   };
 }
@@ -279,7 +286,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const listeners = new Set<(demandTop?: number) => void>();
   const snapshotListeners = new Set<(snapshot: ViewportSnapshot) => void>();
   const flows = new Map<HTMLElement, number>();
-  let measurements = new Set<() => void>();
+  let measurements = new Map<() => void, (() => void) | undefined>();
   let measurementFrame: number | undefined, frame: number | undefined;
   let intent: ReaderIntent = { kind: "Read" };
   let disposed = false, applying = false, pending = true, publishing = false;
@@ -292,6 +299,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     flow: HTMLElement;
     insertion?: () => TranscriptInsertion | undefined;
   } | undefined;
+  let committedTail:
+    | { geometry: ViewportGeometry; row: HTMLElement }
+    | undefined;
   let bridge: Bridge | undefined;
   const track = createRangeTrack(viewport);
   let consumed = 0;
@@ -301,28 +311,42 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   let history: ViewportHistory = Object.freeze({ exhausted: false });
   let newMessages = false;
   let onEnd: (() => boolean) | undefined;
+  const initial = capture();
   let snapshot: ViewportSnapshot = Object.freeze({
     revision: 0,
     newMessages,
     history,
     following: false,
-    scrollTop: viewport.scrollTop,
-    contentHeight: viewport.scrollHeight,
-    viewportHeight: viewport.clientHeight,
+    scrollTop: initial.top,
+    contentHeight: initial.content,
+    viewportHeight: initial.height,
     distanceFromBottom: Math.max(
       0,
-      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop,
+      initial.content - initial.height - initial.top,
     ),
   });
 
   const reading = () => intent.kind === "Navigate" ? intent.origin : intent;
   const same = (a: Attachment | undefined, b: Attachment | undefined) =>
     !!a && !!b && a.id === b.id && a.anchor.key === b.anchor.key;
-  const root = () =>
-    [...geometries.values()].find((geometry) => geometry.prompt);
-  function capture(flow?: HTMLElement) {
-    const top = viewport.scrollTop, height = viewport.clientHeight;
-    const content = viewport.scrollHeight;
+  const root = () => {
+    for (const geometry of geometries.values()) {
+      if (geometry.prompt) return geometry;
+    }
+  };
+  const trailingRow = (geometry?: ViewportGeometry) => {
+    const flow = transcript?.flow;
+    if (!flow?.isConnected) return;
+    const row = geometry?.trailingRow?.();
+    if (row?.isConnected && flow.contains(row)) return row;
+  };
+  function capture(
+    flow?: HTMLElement,
+    sampled?: { top: number; height: number; content: number },
+  ) {
+    const top = sampled?.top ?? viewport.scrollTop;
+    const height = sampled?.height ?? viewport.clientHeight;
+    const content = sampled?.content ?? viewport.scrollHeight;
     const end = flow?.isConnected
       ? flow.getBoundingClientRect().bottom -
         viewport.getBoundingClientRect().top + top
@@ -364,19 +388,29 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     };
     previous?.release?.();
   };
+  const hasDescendant = (prefix: string) => {
+    for (const id of geometries.keys()) {
+      if (id.startsWith(prefix)) return true;
+    }
+    return false;
+  };
   const captureAnchor = (): Attachment | undefined => {
-    const candidates = [...geometries.values()].flatMap((geometry) => {
+    let best: Attachment | undefined, nearest = 0, depth = 0;
+    for (const geometry of geometries.values()) {
       const anchor = geometry.anchor(geometry.anchorable);
-      if (!anchor || geometry.anchorable?.(anchor.key) === false) return [];
+      if (!anchor || geometry.anchorable?.(anchor.key) === false) continue;
       const prefix = `${geometry.id}/${encodeURIComponent(anchor.key)}/`;
-      if ([...geometries.keys()].some((id) => id.startsWith(prefix))) return [];
-      return [{ geometry, anchor }];
-    }).sort((a, b) =>
-      (a.geometry.distance?.() ?? 0) - (b.geometry.distance?.() ?? 0) ||
-      b.geometry.depth - a.geometry.depth
-    );
-    const first = candidates[0];
-    if (first) return { id: first.geometry.id, anchor: first.anchor };
+      if (hasDescendant(prefix)) continue;
+      const distance = geometry.distance?.(anchor) ?? 0;
+      // Prefer the nearest row, then the deepest window. Equal candidates
+      // keep registration order, as with the previous stable sort.
+      if (!best || (distance - nearest || depth - geometry.depth) < 0) {
+        best = { id: geometry.id, anchor };
+        nearest = distance;
+        depth = geometry.depth;
+      }
+    }
+    return best;
   };
   const cancel = (reason = "Viewport intent superseded") => {
     if (intent.kind !== "Navigate") return;
@@ -386,9 +420,11 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (command.kind !== "reveal") command.abort.abort(error);
     if (command.kind !== "restore") command.reject(error);
   };
-  function applyPosition(top: number) {
-    const value = Math.round(Math.max(0, Math.min(top, capture().maximum)));
-    if (viewport.scrollTop !== value) viewport.scrollTop = value;
+  function applyPosition(top: number, facts: ReturnType<typeof capture>) {
+    const value = Math.round(Math.max(0, Math.min(top, facts.maximum)));
+    if (facts.top === value) return false;
+    viewport.scrollTop = value;
+    return true;
   }
   const releaseBridge = () => {
     bridge = undefined;
@@ -419,7 +455,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         // Measure the natural tail before moving there. Using the clamped DOM
         // top for this demand can retire the tail descendants that must settle.
         const demandTop = owner.following() && !bridge && !insertion()
-          ? capture().maximum
+          ? Math.max(0, viewport.scrollHeight - viewport.clientHeight)
           : undefined;
         for (const change of listeners) change(demandTop);
       }
@@ -465,8 +501,8 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const targetTop = (
     target: ViewportTarget,
     align: ViewportNavigation["align"],
+    { top, height }: ReturnType<typeof capture>,
   ) => {
-    const { top, height } = capture();
     return align === "center"
       ? (target.start + target.end - height) / 2
       : align === "start"
@@ -482,7 +518,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
     if (disposed || applying || changing) return;
-    const facts = capture();
+    let facts = capture();
     if (!facts.height) return;
     applying = true;
     try {
@@ -519,36 +555,54 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         (command?.kind === "latest" && command.ready);
       const source = bridge?.source ?? (earned ? prompt : undefined);
       const credit = (bridge?.credit ?? 0) + earned;
-      const attached = resolve(state.kind === "Read" ? state.source : source);
+      const attachment = state.kind === "Read" ? state.source : source;
+      let sampledAt = at;
+      const attached = resolve(attachment);
+      // A geometry callback that joins a synchronous DOM revision invalidates
+      // the root sample; ordinary geometry probes only read it.
+      if (sampledAt !== revision) {
+        facts = capture();
+        sampledAt = revision;
+      }
+      const row = follow || committedTail ? trailingRow(geometry) : undefined;
+      const sameTail = committedTail && committedTail.geometry === geometry &&
+        committedTail.row === row;
+      if (!sameTail) committedTail = undefined;
+      // Leases still gate settlement. Only the same committed root row can
+      // vouch for a new native tail offset before those leases finish.
+      const compensateTail = sameTail && at === revision && !source &&
+        !track.present && !insertion();
       let wanted = command?.kind === "latest" && command.ready
         ? facts.maximum
         : target
         ? targetTop(
           target,
           command?.kind === "reveal" ? command.align : undefined,
+          facts,
         )
         : attached ??
-          // Unlike an attached row, the natural tail is not a position
-          // witness while a descendant's measured extent is provisional.
-          (follow && !leases
+          (follow && (!leases || compensateTail)
             ? facts.maximum
             : state.kind === "Read"
             ? state.top
             : undefined);
+      let trackChanged = false;
       if (source && credit) {
-        const { end } = capture(transcript?.flow);
+        const { end } = capture(transcript?.flow, facts);
         const maximum = Math.max(0, Math.round(end) - facts.height);
-        const top = resolve(source);
+        const top = source === attachment && at === revision
+          ? attached
+          : resolve(source);
         const shortfall = top === undefined
           ? undefined
           : Math.round(top) - maximum;
         if (shortfall !== undefined && shortfall <= 0 && !leases) {
           releaseBridge();
-          track.fit(0);
+          trackChanged = track.fit(0);
           if (follow) wanted = maximum;
         } else if (shortfall !== undefined) {
           const extra = Math.min(credit, Math.max(0, shortfall));
-          track.fit(
+          trackChanged = track.fit(
             extra ? Math.max(0, facts.height + maximum + extra - end) : 0,
           );
         }
@@ -556,9 +610,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
           consumed = live.revision;
           if (shortfall > 0) bridge = { source, credit };
         }
-      } else if (track.present && !admitted) track.fit(0);
-      if (wanted !== undefined) applyPosition(wanted);
-      const top = capture().top;
+      } else if (track.present && !admitted) trackChanged = track.fit(0);
+      // Fitting the track can change the native range and clamp the prior top.
+      if (trackChanged || sampledAt !== revision) facts = capture();
+      const wrote = wanted !== undefined && applyPosition(wanted, facts);
       // This is the single materialization notification. It follows the position
       // write and can open measurement leases, but not another intent.
       materializing = true;
@@ -568,8 +623,14 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         return;
       }
       pending = false;
+      if (
+        follow && !target && wanted === facts.maximum && !bridge &&
+        !track.present && !insertion() && geometry && row &&
+        (wrote ? viewport.scrollTop : facts.top) === facts.maximum
+      ) committedTail = { geometry, row };
       if (command?.kind === "reveal" && target?.measured) {
         const anchor = target.anchor;
+        const top = command.explicit && wrote ? viewport.scrollTop : facts.top;
         intent = !command.explicit ? state : {
           kind: "Read",
           source: anchor &&
@@ -603,8 +664,11 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   }
 
   const input = (target: number | { delta: number }, canFollow = true) => {
-    const facts = capture(track.present ? transcript?.flow : undefined),
-      old = reading();
+    const facts = capture();
+    const end = track.present
+      ? capture(transcript?.flow, facts).end
+      : facts.content;
+    const old = reading();
     const before = old.kind === "Read" ? old.top ?? facts.top : facts.top;
     const source = old.kind === "Read"
       ? (pending ? old.source : captureAnchor() ?? old.source)
@@ -615,7 +679,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     cancel();
     supersedeRange();
     const maximum = track.present
-      ? Math.max(0, Math.round(facts.end) - facts.height)
+      ? Math.max(0, Math.round(end) - facts.height)
       : facts.maximum;
     if (canFollow && tail && requested >= maximum && requested >= before) {
       intent = { kind: "Follow" };
@@ -710,6 +774,12 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     gesture = { id, x, y, active: false };
   };
   const touchMove = (event: TouchEvent) => {
+    // A capture-phase touch owner can claim the move after our touchstart
+    // (for example, when a long press becomes a reorder). Yield the gesture.
+    if (event.defaultPrevented) {
+      gesture = undefined;
+      return;
+    }
     if (!gesture || event.touches.length !== 1 || !event.cancelable) return;
     const touch = event.touches[0], delta = gesture.y - touch.clientY;
     if (
@@ -865,11 +935,15 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     bindTranscript(flow, readInsertion) {
       const binding = { flow, insertion: readInsertion };
       transcript = binding;
+      committedTail = undefined;
       consumed = readInsertion?.()?.revision ?? 0;
       const release = owner.observe(flow);
       return () => {
         release();
-        if (transcript === binding) transcript = undefined;
+        if (transcript === binding) {
+          transcript = undefined;
+          committedTail = undefined;
+        }
       };
     },
     insertionKeys(id) {
@@ -900,16 +974,23 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         if (!--changing) commit();
       }
     },
-    measure(change) {
+    measure(change, settle) {
       const scheduled = measurements;
-      scheduled.add(change);
+      scheduled.set(change, settle);
       measurementFrame ??= requestAnimationFrame(() => {
         measurementFrame = undefined;
         const batch = measurements;
-        measurements = new Set();
+        measurements = new Map();
         if (!disposed && batch.size) {
           owner.transaction(() => {
-            for (const measure of batch) measure();
+            const settlements = new Set<() => void>();
+            for (const [measure, settle] of batch) {
+              measure();
+              if (settle) settlements.add(settle);
+            }
+            // Drain keyed updates after the read batch, not between sibling
+            // windows. The root still commits only after the DOM has settled.
+            for (const settle of settlements) settle();
           });
         }
       });
@@ -935,6 +1016,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       layout();
       return () => {
         geometries.delete(geometry.id);
+        if (committedTail?.geometry === geometry) committedTail = undefined;
         if (retained?.id === geometry.id) {
           retained.release?.();
           retained = undefined;
@@ -1000,6 +1082,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     dispose() {
       disposed = true;
       cancel("Viewport retired");
+      committedTail = undefined;
       releaseBridge();
       track.fit(0);
       retained?.release?.();

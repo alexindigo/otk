@@ -296,11 +296,21 @@ export async function wheelViewport(
   ).toBe(true);
 }
 
-export async function scrollTranscript(page: Page, bottom: boolean) {
-  await scrollViewport(page.locator(".otk-messages"), bottom);
+type EdgeScrollOptions = { overshootEdge?: boolean };
+
+export async function scrollTranscript(
+  page: Page,
+  bottom: boolean,
+  options?: EdgeScrollOptions,
+) {
+  await scrollViewport(page.locator(".otk-messages"), bottom, options);
 }
 
-export async function scrollViewport(pane: Locator, bottom: boolean) {
+export async function scrollViewport(
+  pane: Locator,
+  bottom: boolean,
+  options?: EdgeScrollOptions,
+) {
   const gap = () =>
     pane.evaluate(
       (pane, end) =>
@@ -314,7 +324,12 @@ export async function scrollViewport(pane: Locator, bottom: boolean) {
   await expect.poll(async () => {
     const remaining = await gap();
     if (remaining >= 2) {
-      await wheelViewport(pane, bottom ? remaining : -remaining);
+      // An edge-only journey can wheel a page past the measured gap instead
+      // of assuming the browser delivers the requested CSS displacement.
+      const step = options?.overshootEdge
+        ? remaining + await pane.evaluate((pane) => pane.clientHeight)
+        : remaining;
+      await wheelViewport(pane, bottom ? step : -step);
     }
     return await gap();
   }).toBeLessThan(2);
@@ -545,20 +560,29 @@ export async function runNativeTool(
 }
 
 /** Join publication, disclose identity-owned ancestry, then measured scrolling. */
-export async function revealAcquired(page: Page, selector: string) {
+export async function revealAcquired(
+  page: Page,
+  selector: string,
+  edgeScroll?: EdgeScrollOptions,
+) {
   const inWork = workPanel(page).locator(selector);
   if (await inWork.count()) {
     await expect(inWork.first()).toBeVisible();
     return;
   }
-  await revealMeasured(page, selector, true);
+  await revealMeasured(page, selector, true, edgeScroll);
 }
 
 async function revealMounted(page: Page, selector: string) {
   return await revealMeasured(page, selector, false);
 }
 
-async function revealMeasured(page: Page, selector: string, required: boolean) {
+async function revealMeasured(
+  page: Page,
+  selector: string,
+  required: boolean,
+  edgeScroll?: EdgeScrollOptions,
+) {
   const identity =
     /\[data-(message|native-record|tool)(\^?=)(?:"([^"]+)"|'([^']+)'|([^\]]+))\]/
       .exec(selector);
@@ -734,7 +758,7 @@ async function revealMeasured(page: Page, selector: string, required: boolean) {
   if (!required && state.delta === undefined) return false;
   if (state.delta === undefined) {
     // Estimated extents can grow while nested sources materialize.
-    await scrollTranscript(page, false);
+    await scrollTranscript(page, false, edgeScroll);
     state = await probe();
     while (state.disclosed) state = await probe();
   }

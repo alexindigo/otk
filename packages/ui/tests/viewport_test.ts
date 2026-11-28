@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { TranscriptInsertion } from "@otk/client";
-import { acquireViewport, followViewport } from "../components/viewport.ts";
+import {
+  acquireViewport,
+  followViewport,
+  type ViewportPosition,
+} from "../components/viewport.ts";
 
 Deno.test("viewport rejects an ineligible row at capture, remap and navigation", async () => {
   await viewportFixture(async ({ pane, flush }) => {
@@ -588,6 +592,208 @@ Deno.test("reader intent: Follow does not publish a provisional tail as position
   });
 });
 
+function bindTailFixture(
+  owner: ViewportPosition,
+  pane: HTMLElement,
+  insertion?: () => TranscriptInsertion | undefined,
+) {
+  const row = (key: string) => ({
+    isConnected: true,
+    dataset: { virtualKey: key },
+  });
+  const original = row("tail");
+  let current: ReturnType<typeof row> | undefined = original;
+  const start = () => pane.scrollHeight - 40;
+  const flow = {
+    isConnected: true,
+    contains: (element: unknown) => element === original || element === current,
+  } as unknown as HTMLElement;
+  const unbind = owner.bindTranscript(flow, insertion);
+  const register = () => {
+    const anchor = () =>
+      current && {
+        key: current.dataset.virtualKey,
+        offset: pane.scrollTop - start(),
+      };
+    const geometry = {
+      id: "transcript",
+      depth: 1,
+      anchor,
+      resolve: ({ offset }: { offset: number }) => start() + offset,
+      prompt: anchor,
+      trailingRow: () => current as unknown as HTMLElement | undefined,
+    };
+    return owner.register(geometry);
+  };
+  let unregister = register();
+  return {
+    original,
+    row,
+    paintedY: () => start() - pane.scrollTop,
+    setTail: (next?: ReturnType<typeof row>) => current = next,
+    replaceGeometry() {
+      unregister();
+      unregister = register();
+    },
+    dispose() {
+      unregister();
+      unbind();
+    },
+  };
+}
+
+Deno.test("Latest keeps the settled tail through a superseded return's leased prepend", async () => {
+  await viewportFixture(async ({ pane, height, flush, writes }) => {
+    const lease = acquireViewport(pane), { owner } = lease;
+    const delivered = Promise.withResolvers<void>();
+    let insertion: TranscriptInsertion | undefined;
+    const transcript = bindTailFixture(owner, pane, () => insertion);
+    try {
+      owner.follow();
+      flush();
+      let restored = false, signal!: AbortSignal;
+      const restore = owner.restore(async (value) => {
+        signal = value;
+        await delivered.promise;
+        owner.transaction(() => {
+          // Content in flight can still be admitted; its restore cannot apply.
+          insertion = { kind: "older-page", revision: 1, rows: ["older"] };
+          height(2200);
+        });
+      }, () => {
+        restored = true;
+        return Promise.resolve();
+      });
+      const latest = owner.latest(() => Promise.resolve());
+      await Promise.resolve();
+      flush();
+      await latest;
+      await Promise.resolve();
+      assertEquals(signal.aborted, true);
+      assertEquals(pane.scrollTop, 900);
+      const y = transcript.paintedY(), before = owner.snapshot();
+      const written = writes(), release = owner.hold();
+      delivered.resolve();
+      await restore;
+      assertEquals(restored, false);
+      assertEquals(owner.following(), true);
+      assertEquals(
+        pane.scrollTop,
+        2100,
+        "compensate before releasing the lease",
+      );
+      assertEquals(transcript.paintedY(), y);
+      assertEquals(writes() - written, 1);
+      assert(
+        owner.snapshot() === before,
+        "the snapshot still waits for leases",
+      );
+      release();
+      flush();
+      await Promise.resolve();
+      assertEquals(owner.snapshot().distanceFromBottom, 0);
+      assertEquals(writes() - written, 1);
+    } finally {
+      transcript.dispose();
+      lease.release();
+    }
+  }, { tail: false });
+});
+
+Deno.test("Follow repairs leased native clamp/regrowth before wheel-away claims Read", async () => {
+  await viewportFixture(async ({ pane, height, flush, writes }) => {
+    const lease = acquireViewport(pane), { owner } = lease;
+    const transcript = bindTailFixture(owner, pane);
+    try {
+      height(39834);
+      owner.follow();
+      flush();
+      await Promise.resolve();
+      assertEquals(pane.scrollTop, 39734);
+      const before = owner.snapshot(), written = writes();
+      const first = owner.hold(), last = owner.hold();
+      owner.transaction(() => height(39810));
+      assertEquals(pane.scrollTop, 39710);
+      assertEquals(writes(), written, "the contraction clamps natively");
+      owner.transaction(() => height(39834));
+      pane.dispatchEvent(new Event("scroll"));
+      assertEquals(pane.scrollTop, 39734, "repair before the wheel arrives");
+      assertEquals(writes() - written, 1);
+      assertEquals(owner.following(), true);
+      assert(owner.snapshot() === before);
+
+      const wheel = new Event("wheel", { cancelable: true });
+      Object.defineProperty(wheel, "deltaY", { value: -8 });
+      pane.dispatchEvent(wheel);
+      flush();
+      assertEquals(wheel.defaultPrevented, true);
+      assertEquals(owner.following(), false);
+      assertEquals(pane.scrollTop, 39726);
+      first();
+      last();
+      flush();
+      await Promise.resolve();
+      assertEquals(owner.snapshot().distanceFromBottom, 8);
+    } finally {
+      transcript.dispose();
+      lease.release();
+    }
+  }, { tail: false });
+});
+
+for (
+  const change of [
+    "new key",
+    "remount",
+    "disconnected",
+    "unmaterialized",
+    "new root",
+  ]
+) {
+  Deno.test(`Follow cannot promote a provisional tail: ${change}`, () => {
+    viewportFixture(({ pane, height, flush }) => {
+      const lease = acquireViewport(pane), { owner } = lease;
+      const transcript = bindTailFixture(owner, pane);
+      try {
+        const initial = owner.hold();
+        owner.follow();
+        flush();
+        assertEquals(pane.scrollTop, 0, "connected but not yet committed");
+        initial();
+        flush();
+        assertEquals(pane.scrollTop, 900);
+
+        const release = owner.hold();
+        owner.transaction(() => {
+          // An append can leave the old node connected, and a remount can keep
+          // the old key. Neither is proof of continuity of the trailing row.
+          if (change === "new key") transcript.setTail(transcript.row("new"));
+          if (change === "remount" || change === "disconnected") {
+            transcript.original.isConnected = false;
+          }
+          if (change === "remount") transcript.setTail(transcript.row("tail"));
+          if (change === "unmaterialized") transcript.setTail();
+          if (change === "new root") transcript.replaceGeometry();
+          height(1200);
+        });
+        assertEquals(pane.scrollTop, 900);
+        owner.transaction(() => height(1300));
+        assertEquals(
+          pane.scrollTop,
+          900,
+          "the lease cannot certify a new tail",
+        );
+        release();
+        flush();
+        assertEquals(pane.scrollTop, 1200);
+      } finally {
+        transcript.dispose();
+        lease.release();
+      }
+    }, { tail: false });
+  });
+}
+
 Deno.test("scrollend without a new input or layout does not undo an observed reader position", () => {
   viewportFixture(({ pane, height, resize, flush }) => {
     pane.scrollTop = 892;
@@ -878,6 +1084,29 @@ function viewportFixture(
   cleanup();
 }
 
+Deno.test("viewport yields a touch sequence claimed by a capture listener", () => {
+  viewportFixture(({ pane, flush }) => {
+    const touch = (type: string, clientY: number, claimed = false) => {
+      const event = new Event(type, { cancelable: true });
+      Object.defineProperty(event, "touches", {
+        value: [{ identifier: 1, clientX: 0, clientY }],
+      });
+      if (claimed) event.preventDefault();
+      pane.dispatchEvent(event);
+      flush();
+      return event;
+    };
+    touch("touchstart", 0);
+    touch("touchmove", 43, true);
+    touch("touchmove", 50);
+    assertEquals(pane.scrollTop, 900);
+    touch("touchend", 50);
+    touch("touchstart", 0);
+    assertEquals(touch("touchmove", 43).defaultPrevented, true);
+    assertEquals(pane.scrollTop, 857);
+  });
+});
+
 Deno.test("viewport position publications coalesce and retirement suppresses pending delivery", async () => {
   await viewportFixture(async ({ pane, flush }) => {
     const lease = acquireViewport(pane);
@@ -916,19 +1145,20 @@ Deno.test("sibling window measurements publish one viewport revision", async () 
       await Promise.resolve();
       const measured: string[] = [];
       const published: string[][] = [];
+      const settle = () => measured.push("settled");
       lease.owner.subscribe(() => published.push([...measured]));
-      lease.owner.measure(() => measured.push("first"));
+      lease.owner.measure(() => measured.push("first"), settle);
       const cancel = lease.owner.measure(() => measured.push("cancelled"));
-      lease.owner.measure(() => measured.push("second"));
+      lease.owner.measure(() => measured.push("second"), settle);
       cancel();
       assertEquals(measured, []);
       flush();
       await Promise.resolve();
-      assertEquals(published, [["first", "second"]]);
+      assertEquals(published, [["first", "second", "settled"]]);
       lease.owner.measure(() => measured.push("retired"));
       lease.release();
       flush();
-      assertEquals(measured, ["first", "second"]);
+      assertEquals(measured, ["first", "second", "settled"]);
     } finally {
       lease.release();
     }
