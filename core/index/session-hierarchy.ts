@@ -15,7 +15,7 @@ import { ProjectIdentity } from "./project-identity.ts";
  * Only demanded scalar identities and index publications enter this owner. */
 export class SessionHierarchy {
   #entries = new Map<string, HierarchySession>();
-  #projections = new Map<boolean, ReadonlyMap<string, SessionHierarchyNode>>();
+  #projection?: ReadonlyMap<string, SessionHierarchyNode>;
   #tasks: () => readonly TaskRecord[] = () => [];
   #mandatory: (id: string) => boolean = () => false;
   #identity = new ProjectIdentity();
@@ -32,7 +32,7 @@ export class SessionHierarchy {
     this.invalidate();
   }
   invalidate(): void {
-    this.#projections.clear();
+    this.#projection = undefined;
   }
   project(directory: string, repoID?: string): string {
     return this.#identity.leaf(directory, repoID);
@@ -74,25 +74,32 @@ export class SessionHierarchy {
   owner(id: string, enabled: ReadonlySet<string>): string | undefined {
     return autoApproveOwner(id, [...enabled], (id) => this.#entries.get(id));
   }
-  node(id: string, followParent = false): SessionHierarchyNode | undefined {
+  #nodes(): ReadonlyMap<string, SessionHierarchyNode> {
     if (this.#identityRevision !== this.#identity.revision) {
       this.#identityRevision = this.#identity.revision;
       this.invalidate();
     }
-    let nodes = this.#projections.get(followParent);
-    if (!nodes) {
-      nodes = projectSessionHierarchy(
-        [...this.#entries.values()],
-        this.#tasks(),
-        {
-          project: (directory, repoID) => this.project(directory, repoID),
-          followParent,
-        },
-      );
-      this.#projections.set(followParent, nodes);
-    }
-    const node = nodes.get(id);
+    return this.#projection ??= projectSessionHierarchy(
+      [...this.#entries.values()],
+      this.#tasks(),
+      {
+        project: (directory, repoID) => this.project(directory, repoID),
+      },
+    );
+  }
+  node(id: string): SessionHierarchyNode | undefined {
+    const node = this.#nodes().get(id);
     return node && { ...node, mandatory: this.#mandatory(id) };
+  }
+  members(taskID: string): string[] {
+    return [...this.#nodes()].flatMap(([id, node]) =>
+      node.membership?.kind === "assigned" && node.membership.taskID === taskID
+        ? [id]
+        : []
+    );
+  }
+  directory(id: string): string | undefined {
+    return this.#entries.get(id)?.directory;
   }
   /** Bounded keyed ancestry acquisition; never a catalog or transcript scan. */
   async prepare(

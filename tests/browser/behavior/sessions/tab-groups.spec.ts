@@ -78,11 +78,6 @@ test(
       name: "Main task",
       sessions: [root],
     });
-    const helperRecord = await state.product("tasks.create", {
-      directory: state.directory,
-      name: "Legacy helper record",
-      sessions: [a],
-    });
     const second = await state.product("tasks.create", {
       directory: state.directory,
       name: "Another human task",
@@ -90,9 +85,13 @@ test(
     });
     await openSession(state, page, root);
     await page.locator(`[data-session="${a}"]`).click();
+    expect(
+      (await state.product("tasks.list", { directory: state.directory }))
+        .find(({ id }) => id === first.id)?.sessions,
+    ).toEqual([root]);
     for (let pass = 0; pass < 2; pass++) {
       if (pass) await page.reload();
-      await expect(page.locator(`[data-tab="${helperRecord.id}"]`)).toHaveCount(
+      await expect(page.locator(`[data-tab="${a}"]`)).toHaveCount(
         0,
       );
       await expect(page.locator(`[data-tab="${first.id}"]`)).toHaveAttribute(
@@ -113,7 +112,8 @@ test(
       await page.locator(`[data-tab="${first.id}"]`).click();
     }
     await state.product("tasks.close", { id: second.id });
-    await expect(page.locator(`[data-tab="${b}"]`)).toBeVisible();
+    await expect(page.locator(`[data-tab="${b}"]`)).toHaveCount(0);
+    await expect(page.locator(`[data-tab="${second.id}"]`)).toHaveCount(0);
     await activity(state, b, "release");
     await state.product("sessions.seen", {
       sessionID: b,
@@ -123,8 +123,8 @@ test(
     expect(
       (await state.product("tasks.list", { directory: state.directory })).find((
         record,
-      ) => record.id === helperRecord.id)?.sessions,
-    ).toEqual([a]);
+      ) => record.id === second.id)?.sessions,
+    ).toEqual([b]);
   },
 );
 

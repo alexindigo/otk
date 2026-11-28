@@ -4,9 +4,9 @@ import type { CommandContext, CommandHub, Selection } from "@otk/client";
 export function registerSessionCommands(commands: CommandHub, actions: {
   available(input?: { sidecarId: string; directory: string }): boolean;
   create(input?: { sidecarId: string; directory: string }): Promise<void>;
-  open(input: Selection): void | boolean;
+  open(input: Selection): void | boolean | Promise<boolean>;
   /** False when guarded navigation refused the transition. */
-  child(id: string): boolean;
+  child(id: string): boolean | Promise<boolean>;
   older(): Promise<void>;
   retry(): Promise<void>;
 }): () => void {
@@ -90,7 +90,7 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
   exists(target: Selection): boolean;
   connected(target: Selection): boolean;
   inTask(target: Selection): boolean;
-  open(target: Selection): boolean;
+  open(target: Selection): boolean | Promise<boolean>;
   pin(target: Selection): Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
   eligible?(target: Selection): { live: boolean; close: boolean };
@@ -106,8 +106,8 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
   };
   const releases = [
     commands.register({
-      id: "session.preview",
-      title: "Preview session",
+      id: "session.open-target",
+      title: "Open session",
       description: "Session - open this conversation.",
       category: "Session",
       arguments: {

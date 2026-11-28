@@ -38,6 +38,10 @@ export interface Selection {
   sidecarId: string;
   sessionID: string;
   rootID?: string;
+  /** An authoritative tombstone admits orientation metadata, never bodies. */
+  metadataOnly?: true;
+  /** The accepted route already has task ownership proof, even before the replica. */
+  taskMember?: true;
 }
 export function route(hash: string): Selection | undefined {
   const parts = hash.match(/^#\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/);
@@ -161,8 +165,8 @@ export function createSession(
     const deleted = data?.deleted;
     store.update((draft) => {
       draft.selection = selected;
-      draft.catalogReady = !selected || !waitForIndex ||
-        indexed.has(selected.sidecarId) || !!data;
+      draft.catalogReady = !selected || (!selected.metadataOnly &&
+        (!waitForIndex || indexed.has(selected.sidecarId) || !!data));
       draft.view = deleted ? "deleted" : "content";
       draft.deleted = deleted ? data : undefined;
       if (deleted) {
@@ -213,7 +217,7 @@ export function createSession(
   const bind = () => {
     if (stopped) return;
     const data = selected && entry(selected.sidecarId, selected.sessionID);
-    const ready = selected && !data?.deleted &&
+    const ready = selected && !selected.metadataOnly && !data?.deleted &&
       (!waitForIndex || indexed.has(selected.sidecarId) || data);
     if (!ready) {
       models?.dispose();
@@ -221,7 +225,11 @@ export function createSession(
       releaseCatalog();
     }
     const value = external
-      ? { ...external, selected: ready ? external.selected : undefined }
+      ? {
+        ...external,
+        sessions: selected?.metadataOnly ? [] : external.sessions,
+        selected: ready ? external.selected : undefined,
+      }
       : {
         scope: selected
           ? {
@@ -311,7 +319,14 @@ export function createSession(
       // Route orientation can change after hierarchy acquisition without a new
       // transcript identity. Keep navigation's accepted selection authoritative,
       // but do not release/reacquire the same session's bodies or catalogs.
-      if (value?.rootID !== selected?.rootID) {
+      if (value?.metadataOnly !== selected?.metadataOnly) {
+        selected = value;
+        if (external) external = { ...external, selected: value };
+        bind();
+      } else if (
+        value?.rootID !== selected?.rootID ||
+        value?.taskMember !== selected?.taskMember
+      ) {
         selected = value;
         if (external) external = { ...external, selected: value };
         sync();

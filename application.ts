@@ -178,6 +178,7 @@ export async function startApplication(
         },
         entries: (directory) => index.catalog(directory),
         status: (id) => inbox.navigationStatus(id),
+        open: (id) => inbox.taskIsOpen(id),
       }),
     );
     sources.push(

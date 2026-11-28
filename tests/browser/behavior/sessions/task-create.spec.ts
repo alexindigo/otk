@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 
 test.use({ profile: "sessions-tasks" });
 test("sessions.task-create-receipt-before-publication", {
@@ -12,26 +12,42 @@ test("sessions.task-create-receipt-before-publication", {
   });
   await state.product("prefs.set", { key: "theme", value: "otk-dark" });
   await page.setViewportSize({ width: 1280, height: 900 });
-  await page.addInitScript(`(()=>{
-    const Native=WebSocket;globalThis.taskPublication={hold:false,queue:[],key:null,receipt:null,release(){this.hold=false;for(const deliver of this.queue.splice(0))deliver()}};
-    globalThis.WebSocket=class extends Native{
-      set onmessage(listener){super.onmessage=listener?event=>{const frame=JSON.parse(event.data);if(frame.t==='request.result'&&frame.ref.key===taskPublication.key)taskPublication.receipt=frame.outcome;if(taskPublication.hold&&frame.t==='inbox.patch'){taskPublication.queue.push(()=>listener.call(this,event));return}listener.call(this,event)}:null}
-      get onmessage(){return super.onmessage}
-      send(data){const frame=JSON.parse(data);if(frame.t==='request'&&frame.method==='tasks.create')taskPublication.key=frame.ref.key;super.send(data)}
-    };
-  })()`);
+  const transport = await wire(page);
   await openSession(state, page, session.id);
   await page.locator(".otk-task-new").click();
   await page.locator("input[name=taskName]").fill("Publication-safe task");
-  await page.evaluate("taskPublication.hold=true");
-  await page.locator('dialog button[type="submit"]').click();
-  await page.waitForFunction("taskPublication.receipt?.ok===true");
-  await page.evaluate(
-    "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))",
+  // Recovery can deliver the same task baseline as a reply, not a push.
+  transport.hold((frame, request) =>
+    frame.t === "inbox.patch" || frame.t === "inbox.snapshot" ||
+    (frame.t === "request.result" && request?.method === "inbox.get")
   );
-  await expect(page.locator("dialog [role=alert]")).toHaveCount(0);
-  await expect(page.locator("dialog")).toHaveCount(1);
-  await page.evaluate("taskPublication.release()");
+  try {
+    await page.locator('dialog button[type="submit"]').click();
+    await expect.poll(() => {
+      const key = transport.sent.find(({ frame }) =>
+        frame.method === "tasks.create"
+      )?.frame.ref?.key;
+      return !!key &&
+        transport.received.some((frame) =>
+          frame.t === "request.result" && frame.ref?.key === key &&
+          (frame.outcome as { ok: boolean }).ok
+        );
+    }).toBe(true);
+    await expect.poll(() =>
+      transport.held.some(({ frame }) =>
+        JSON.stringify(frame).includes("Publication-safe task")
+      )
+    ).toBe(true);
+    await page.evaluate(() =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      )
+    );
+    await expect(page.locator("dialog [role=alert]")).toHaveCount(0);
+    await expect(page.locator("dialog")).toHaveCount(1);
+  } finally {
+    transport.release();
+  }
   await expect(page.locator("dialog")).toHaveCount(0);
   const task =
     (await state.product("tasks.list", { directory: state.directory })).find((

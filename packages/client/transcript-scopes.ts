@@ -9,6 +9,7 @@ export interface TranscriptScopes {
     value: {
       project?: ProjectSelection;
       selected?: Selection;
+      pendingSelection?: Selection;
       screen: boolean;
     },
   ): void;
@@ -22,28 +23,35 @@ export function createTranscriptScopes(
   const { resources, session } = o;
   let project: ProjectSelection | undefined,
     selected: Selection | undefined,
+    pendingSelection: Selection | undefined,
     screen = true;
   let active: ScopeRef | undefined, stopped = false;
   let previous: unknown,
     previousProject: ProjectSelection | undefined,
     previousSelected: Selection | undefined,
+    previousInterest: Selection | undefined,
     previousScreen: boolean | undefined;
   const update = () => {
     if (stopped) return;
     const input = project && resources.inbox(project.sidecarId).state.ready
       ? resources.tabSnapshot(project)
       : undefined;
+    const interest = selected ?? pendingSelection;
     if (
       input === previous &&
       project?.sidecarId === previousProject?.sidecarId &&
       project?.directory === previousProject?.directory &&
       selected?.sidecarId === previousSelected?.sidecarId &&
       selected?.sessionID === previousSelected?.sessionID &&
+      selected?.metadataOnly === previousSelected?.metadataOnly &&
+      interest?.sidecarId === previousInterest?.sidecarId &&
+      interest?.sessionID === previousInterest?.sessionID &&
       screen === previousScreen
     ) return;
     previous = input;
     previousProject = project;
     previousSelected = selected;
+    previousInterest = interest;
     previousScreen = screen;
     const tabs = project && input ? resources.tabs(project) : undefined;
     if (tabs && input) tabs.update(input);
@@ -51,15 +59,15 @@ export function createTranscriptScopes(
     active = project && input && selected
       ? { ...project, ...(task ? { taskID: task.id } : {}) }
       : undefined;
-    const target =
-      selected && project?.sidecarId === selected.sidecarId && input
-        ? { sidecarId: selected.sidecarId, sessionID: selected.sessionID }
-        : undefined;
+    const target = selected && !selected.metadataOnly &&
+        project?.sidecarId === selected.sidecarId && input
+      ? { sidecarId: selected.sidecarId, sessionID: selected.sessionID }
+      : undefined;
     // Crumbs borrow metadata from the same selector; they never acquire transcripts.
     resources.scope(
       project,
       selected ? [selected.sessionID] : [],
-      selected,
+      interest,
       tabs?.crumbs().map((crumb) => crumb.id) ?? [],
     );
     session.demand({
@@ -83,6 +91,7 @@ export function createTranscriptScopes(
     update(value) {
       project = value.project;
       selected = value.selected;
+      pendingSelection = value.pendingSelection;
       screen = value.screen;
       update();
     },

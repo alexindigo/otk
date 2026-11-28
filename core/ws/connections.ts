@@ -317,9 +317,7 @@ export class Connections {
         raw.historyNeighbors !== undefined &&
           (!Array.isArray(raw.historyNeighbors) ||
             raw.historyNeighbors.length > 2) ||
-        raw.query !== undefined && typeof raw.query !== "string" ||
-        raw.tasksFollowParent !== undefined &&
-          typeof raw.tasksFollowParent !== "boolean"
+        raw.query !== undefined && typeof raw.query !== "string"
       ) {
         throw new HarnessError("params", "Invalid view lease");
       }
@@ -336,7 +334,6 @@ export class Connections {
           ? undefined
           : list(raw.historyNeighbors),
         query: raw.query as string | undefined,
-        tasksFollowParent: raw.tasksFollowParent as boolean | undefined,
       };
     };
     const snapshots = async () => {

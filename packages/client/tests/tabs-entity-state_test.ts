@@ -71,7 +71,7 @@ Deno.test("tab and ancestry lamps borrow separate task and own-session entities,
       entities,
       taskActivity: { task: "blocked" },
     });
-    tabs.select({ kind: "task", id: "task" }, row.id);
+    tabs.observeSelection(row.id);
     assertEquals(tabs.tabs()[0].status, "working");
     assertEquals(tabs.path()[0].status, "none");
     inbox.entities![entityKey("task", taskID)] = value(

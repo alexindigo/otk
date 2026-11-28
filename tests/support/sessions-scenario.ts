@@ -860,7 +860,11 @@ export async function sessionsScenario(profile: Profile) {
               f.add({
                 ...base,
                 id: `tstv1-delivery-helper-${n}`,
-                parentID: n === 3 ? "tstv1-delivery-helper-2" : base.id,
+                parentID: n === 2
+                  ? undefined
+                  : n === 3
+                  ? "tstv1-delivery-helper-2"
+                  : base.id,
                 directory: n >= 2
                   ? join(root, "helper-checkout")
                   : base.directory,
@@ -876,6 +880,9 @@ export async function sessionsScenario(profile: Profile) {
               name: "Split helper task",
               sessions: ["tstv1-delivery-helper-2"],
             });
+            // Preserve a real saved anchor that becomes a helper when the
+            // provider publishes new ancestry; new writes cannot assign one.
+            f.update("tstv1-delivery-helper-2", { parentID: base.id });
             return null;
           }
           if (

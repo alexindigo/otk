@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { inboxStatus } from "./supervision-fixture.ts";
 import * as client from "@otk/client";
-import { fixtureSnapshot } from "./supervision-fixture.ts";
+import { fixtureEntries, fixtureSnapshot } from "./supervision-fixture.ts";
 import { NavigationDefault } from "../../../core/features/navigation-default.ts";
 import { SessionHierarchy } from "../../../core/index/session-hierarchy.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
+import { projectSessionHierarchy } from "@otk/protocol";
 import type {
   ContentSession,
   IndexEntry,
@@ -82,7 +83,7 @@ export function shellFixture(
     if (method === "session.create") {
       return Promise.resolve(shellInfo(ids.created, p.directory));
     }
-    if (method === "tasks.create") {
+    if (method === "tasks.promote" || method === "tasks.create") {
       return Promise.resolve(shellTask("promoted", [ids.selected], "/p"));
     }
     if (method === "history.attachments") {
@@ -112,6 +113,22 @@ export function shellFixture(
       params: RpcParams<M>,
     ): Promise<RpcResult<M>> => {
       calls.push([id, method, params]);
+      if (method === "tasks.destination") {
+        const { sessionID } = params as RpcParams<"tasks.destination">;
+        const rows = index.partition(id);
+        const target = rows.find((row) => row.id === sessionID) ??
+          shellEntry(sessionID, "/resolved");
+        const tasks = resources.inbox(id).state.inbox.tasks;
+        const hierarchy = projectSessionHierarchy([...rows, target], tasks).get(
+          target.id,
+        )!;
+        return Promise.resolve({
+          directory: target.directory,
+          hierarchy,
+          task: tasks.find((row) => row.id === hierarchy.taskID),
+          deleted: !!target.deleted,
+        }) as Promise<RpcResult<M>>;
+      }
       if (method === "navigation.default") {
         const hierarchy = new SessionHierarchy(),
           identity = new ProjectIdentity();
@@ -202,13 +219,31 @@ export function shellFixture(
     }),
   });
   const receive = resources.receive;
-  resources.receive = (id, frame) =>
-    receive(
-      id,
-      frame.t === "inbox.snapshot"
-        ? { ...frame, inbox: fixtureSnapshot(index.partition(id), frame.inbox) }
-        : frame,
-    );
+  resources.receive = (id, frame) => {
+    if (frame.t === "index.snapshot") {
+      frame = {
+        ...frame,
+        entries: fixtureEntries(
+          frame.entries,
+          resources.inbox(id).state.inbox.tasks,
+        ),
+      };
+    }
+    if (frame.t === "inbox.snapshot") {
+      const entries = index.partition(id);
+      const next = fixtureEntries(
+        entries.map((entry) => ({ ...entry, hierarchy: undefined })),
+        frame.inbox.tasks,
+      );
+      receive(id, {
+        t: "index.snapshot",
+        rev: index.changes(id)?.revision ?? 0,
+        entries: next,
+      });
+      frame = { ...frame, inbox: fixtureSnapshot(next, frame.inbox) };
+    }
+    return receive(id, frame);
+  };
   const session: Pick<client.ClientSession, "state" | "open"> = {
     state: {
       selection: { sidecarId: "local", sessionID: ids.selected },

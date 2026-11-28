@@ -164,7 +164,7 @@ export { observeTime } from "./clock.ts";
 export { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 export * from "./tabs.ts";
 export {
-  projectTabGroups,
+  publishedTaskGroups,
   type TabGroup,
   type TabGroups,
 } from "./tab-groups.ts";
@@ -192,7 +192,6 @@ export {
 } from "./task-breadcrumbs.ts";
 export {
   familySelection,
-  familyTask,
   sessionFamily,
   sessionTree,
   type SessionTreeGroup,

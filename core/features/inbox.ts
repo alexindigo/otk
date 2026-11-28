@@ -11,11 +11,13 @@ import {
   type InboxSnapshot,
   type IndexEntry,
   type IndexMetadata,
+  isAssignedTaskRoot,
   isSessionID,
   type ProjectMove,
   type ProjectRecord,
   type ProjectSummary,
   type ServerFrame,
+  type TaskDestination,
   taskEntityID,
   type TaskRecord,
   type ViewLease,
@@ -111,25 +113,6 @@ interface InboxPublication {
 /** Application-owned metadata only; the index remains the sole session owner. */
 export class InboxFeature implements FrameSource {
   #taskScopes = new Map<string, () => ViewLease>();
-  #rootsScheduled = false;
-  #taskRoots(): void {
-    if (this.#rootsScheduled) return;
-    this.#rootsScheduled = true;
-    queueMicrotask(() => {
-      this.#rootsScheduled = false;
-      if (this.#closed) return;
-      const roots = new Map<string, string>();
-      for (const task of this.#tasks.values()) {
-        for (const id of task.sessions) {
-          const entry = this.index.snapshotEntry(id);
-          if (entry && !entry.parentID && !entry.deleted) {
-            roots.set(id, taskEntityID("task", task.id));
-          }
-        }
-      }
-      this.states.roots(roots);
-    });
-  }
   #taskProjects = new Map<string, readonly TaskRecord[]>();
   *#listedTasks(view: ViewLease): Iterable<string> {
     const directory = this.#directory(view);
@@ -142,25 +125,14 @@ export class InboxFeature implements FrameSource {
   }
   #projectTasks(
     directory: string,
-    followParent = false,
+    admitted: Iterable<string> = [],
   ): readonly TaskRecord[] {
     const listed = new Set(
       this.#listedTasks({ directory, epoch: 0, crumbs: [], rows: [] }),
     );
-    if (followParent) {
-      const scopes = this.summaries.values.get(directory)?.scopes ??
-        [directory];
-      const inherited = new Set(
-        scopes.flatMap((scope) =>
-          this.index.catalog(scope).flatMap((entry) =>
-            this.index.hierarchy.node(entry.id, true)?.taskID ?? []
-          )
-        ),
-      );
-      return [...this.#tasks.values()].filter((task) =>
-        scopes.includes(task.directory) || inherited.has(task.id) ||
-        listed.has(taskEntityID("task", task.id))
-      );
+    for (const id of admitted) {
+      const task = this.index.hierarchy.node(id)?.taskID;
+      if (task) listed.add(taskEntityID("task", task));
     }
     let value = this.#taskProjects.get(directory);
     if (!value) {
@@ -254,8 +226,14 @@ export class InboxFeature implements FrameSource {
         ) ids.add(id);
       }
     }
-    for (const task of this.#projectTasks(directory, view.tasksFollowParent)) {
+    for (
+      const task of this.#projectTasks(
+        directory,
+        view.selected ? [view.selected] : [],
+      )
+    ) {
       for (const id of task.sessions) ids.add(id);
+      if (task.reopenSession && !task.closed) ids.add(task.reopenSession);
     }
     for (
       const scope of this.summaries.values.get(directory)?.scopes ?? [directory]
@@ -280,10 +258,10 @@ export class InboxFeature implements FrameSource {
     }
     return [...ids];
   }
-  project(entry: IndexEntry, view: ViewLease): IndexEntry {
+  project(entry: IndexEntry, _view: ViewLease): IndexEntry {
     return {
       ...entry,
-      hierarchy: this.index.hierarchy.node(entry.id, view.tasksFollowParent),
+      hierarchy: this.index.hierarchy.node(entry.id),
     };
   }
   #sessionForView(id: string, selected?: string): EntityState | undefined {
@@ -371,9 +349,9 @@ export class InboxFeature implements FrameSource {
       const ops: InboxOp[] = [];
       const scope = view(), directory = this.#directory(scope);
       const tasks = new Map(
-        (directory
-          ? this.#projectTasks(directory, scope.tasksFollowParent)
-          : []).map((task) => [task.id, task]),
+        (directory ? this.#projectTasks(directory, entries()) : []).map((
+          task,
+        ) => [task.id, task]),
       );
       for (const id of deliveredTasks.keys()) {
         if (!tasks.has(id)) ops.push({ op: "task.remove", id });
@@ -723,6 +701,10 @@ export class InboxFeature implements FrameSource {
     await this.#dependencyTask;
   }
   /** Borrow the same per-user evidence projection as lamps and mandatory tabs. */
+  taskIsOpen(id: string): boolean {
+    const task = this.index.hierarchy.node(id)?.taskID;
+    return !task || !this.#tasks.get(task)?.closed;
+  }
   navigationStatus(id: string): import("@otk/protocol").ProjectStatus {
     this.#identity();
     const value = this.states.get(entityKey("session", id));
@@ -809,6 +791,7 @@ export class InboxFeature implements FrameSource {
         this.summaries.mark(id);
       },
       (id) => !!this.#opened.get(this.user)?.has(id),
+      (id) => this.index.hierarchy.node(id)?.membership,
     );
     const identityOwner = new ProjectIdentity(stores.checkouts);
     const order = new ProjectOrderStore(stores.projects.db);
@@ -897,24 +880,19 @@ export class InboxFeature implements FrameSource {
         if (previous && entry.parentID !== previous.parentID) {
           this.summaries.refresh();
         }
-        if (
-          !previous || entry.parentID !== previous.parentID ||
-          JSON.stringify(entry.deleted) !== JSON.stringify(previous.deleted)
-        ) {
-          this.#taskRoots();
-        }
       }),
       index.observeRemoval((id) => {
         this.summaries.remove(id);
-        this.#taskRoots();
       }),
       index.observeAuthority((value) => {
         this.summaries.authority(value);
       }),
       index.observeSeeds((values) => {
-        for (const entry of this.summaries.seed(values)) this.#observe(entry);
+        for (const entry of this.summaries.seed(values)) {
+          this.index.hierarchy.entry(entry);
+          this.#observe(entry);
+        }
         this.index.hierarchy.invalidate();
-        this.#taskRoots();
       }),
       index.observeProjectMetadata((project, source) =>
         this.summaries.metadata(project, source)
@@ -995,7 +973,15 @@ export class InboxFeature implements FrameSource {
       }),
       stores.tasks.listen((change) => {
         this.index.hierarchy.invalidate();
+        const changedRoots = new Set<string>();
         for (const task of change.upsert) {
+          const before = this.#tasks.get(task.id)?.sessions ?? [];
+          for (const id of before) {
+            if (!task.sessions.includes(id)) changedRoots.add(id);
+          }
+          for (const id of task.sessions) {
+            if (!before.includes(id)) changedRoots.add(id);
+          }
           this.#invalidateTasks(task.directory);
           this.#tasks.set(task.id, task);
           this.#capture("tasks", task.id);
@@ -1006,6 +992,7 @@ export class InboxFeature implements FrameSource {
         }
         for (const id of change.remove) {
           const task = this.#tasks.get(id);
+          for (const root of task?.sessions ?? []) changedRoots.add(root);
           if (task) this.#invalidateTasks(task.directory);
           this.#tasks.delete(id);
           this.#capture("tasks", id);
@@ -1014,7 +1001,7 @@ export class InboxFeature implements FrameSource {
             taskID: id,
           });
         }
-        this.#taskRoots();
+        this.states.membershipChanged(changedRoots);
       }),
       stores.templates.listen(({ templates }) => {
         this.#templates = templates;
@@ -1023,7 +1010,6 @@ export class InboxFeature implements FrameSource {
       }),
     );
     for (const entry of index.snapshotEntries()) this.#observe(entry);
-    this.#taskRoots();
     void this.#scan();
   }
   #discoveryProject(
@@ -1129,7 +1115,6 @@ export class InboxFeature implements FrameSource {
       this.#operationInput(target);
     }
     this.summaries?.refresh();
-    this.#taskRoots();
   }
   get(view?: ViewLease, leased?: ReadonlySet<string>): InboxSnapshot {
     this.#identity();
@@ -1146,9 +1131,7 @@ export class InboxFeature implements FrameSource {
       ).map((p) => ({ ...p })),
       tasks: [
         ...(view
-          ? directory
-            ? this.#projectTasks(directory, view.tasksFollowParent)
-            : []
+          ? directory ? this.#projectTasks(directory, leased) : []
           : this.#tasks.values()),
       ].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)).map((
         t,
@@ -1414,6 +1397,24 @@ export class InboxFeature implements FrameSource {
       this.#seenTerminal(entry.id, this.user),
       this.#finishes.get(entry.id),
     );
+    if (
+      previous && this.supervision.newAttention(entry, previous, supervision)
+    ) {
+      const id = this.index.hierarchy.node(entry.id)?.taskID;
+      const task = id ? this.#tasks.get(id) : undefined;
+      if (task?.closed) {
+        const reopen = () => {
+          if (
+            this.#tasks.get(task.id) === task &&
+            this.index.hierarchy.node(entry.id)?.taskID === task.id
+          ) {
+            s.tasks.reopen(task.id, task.closeRevision ?? 0, entry.id);
+          }
+        };
+        if (tx) s.projects.db.afterCommit(tx, reopen);
+        else reopen();
+      }
+    }
     const active = supervision.nativeActive;
     const unseen = [...new Set([...this.#seen.keys(), this.user])].some((
       user,
@@ -1527,6 +1528,42 @@ export class InboxFeature implements FrameSource {
     tx: StoreWrite,
   ): number[] {
     return this.stores.seen.acknowledgeMany(this.user, entries, tx);
+  }
+
+  async #taskDestination(
+    ctx: RpcContext,
+    id: string,
+  ): Promise<TaskDestination | null> {
+    const hierarchy = this.index.hierarchy;
+    const native = ctx.harness.core;
+    const signal = ctx.execution?.signal ?? ctx.request?.signal;
+    const deleted = !!this.index.getMetadata(id)?.deleted;
+    const current = hierarchy.node(id);
+    if (!deleted && current?.ancestry !== "complete") {
+      const ready = native.identities([id], signal).then((identities) =>
+        hierarchy.prepare(
+          identities,
+          (ids, signal) => native.identities(ids, signal),
+          signal,
+        )
+      );
+      await (ctx.execution?.wait?.(ready) ?? ready);
+    }
+    signal?.throwIfAborted();
+    return this.#publishedTaskDestination(id);
+  }
+
+  #publishedTaskDestination(id: string): TaskDestination | null {
+    const hierarchy = this.index.hierarchy;
+    const node = hierarchy.node(id), directory = hierarchy.directory(id);
+    if (!node || !directory) return null;
+    const task = node.taskID ? this.#tasks.get(node.taskID) : undefined;
+    return {
+      directory,
+      hierarchy: node,
+      ...(task ? { task } : {}),
+      ...(this.index.getMetadata(id)?.deleted ? { deleted: true } : {}),
+    };
   }
 
   register(rpc: RpcRegistry): void {
@@ -1736,6 +1773,86 @@ export class InboxFeature implements FrameSource {
         return ctx.request && !project ? [] : s.tasks.list(project);
       },
     });
+    rpc.register("tasks.destination", {
+      execution: readExecution((id: string) => ({ sessionID: id })),
+      params: (p) => sessionID(p)!,
+      handler: (ctx, id) => this.#taskDestination(ctx, id),
+    });
+    rpc.register("tasks.select", {
+      execution: readExecution((p: { id: string }) => ({ resource: p.id })),
+      params: (p) => ({
+        id: text(p, "id")!,
+        preferred: sessionID(p, "preferred", true),
+      }),
+      handler: async (ctx, { id, preferred }) => {
+        const attempted = new Set<string>();
+        for (;;) {
+          const task = this.#tasks.get(id);
+          if (!task || task.closed) return null;
+          const keys = new Set([
+            preferred,
+            task.reopenSession,
+            ...task.sessions,
+          ]);
+          let pending: string | undefined;
+          for (const key of keys) {
+            if (!key) continue;
+            const destination = this.#publishedTaskDestination(key);
+            const member = destination?.hierarchy.membership;
+            if (
+              destination && member?.kind === "assigned" &&
+              member.taskID === id &&
+              (key === preferred || key === task.reopenSession ||
+                isAssignedTaskRoot(destination.hierarchy, key, id))
+            ) {
+              return { task, sessionID: key, destination };
+            }
+            if (
+              !attempted.has(key) && !destination?.deleted &&
+              destination?.hierarchy.ancestry !== "complete"
+            ) {
+              pending = key;
+              break;
+            }
+          }
+          if (!pending) return { task };
+          attempted.add(pending);
+          // Identity reads can race a membership write. Re-read the current
+          // task and its ordered members after each await, never a stale pair.
+          await this.#taskDestination(ctx, pending);
+        }
+      },
+    });
+    rpc.register("tasks.open", {
+      execution: localExecution(
+        (p: { id: string }) => ({ resource: p.id }),
+        taskReceipt,
+      ),
+      params(p) {
+        if (
+          !Number.isSafeInteger(p.closeRevision) || Number(p.closeRevision) < 0
+        ) {
+          throw new HarnessError("params", "Expected task close revision");
+        }
+        return {
+          id: text(p, "id")!,
+          sessionID: sessionID(p)!,
+          closeRevision: Number(p.closeRevision),
+          explicit: p.explicit === true,
+        };
+      },
+      handler: (ctx, p) =>
+        localWrite(ctx, (tx) => {
+          if (this.index.hierarchy.node(p.sessionID)?.taskID !== p.id) {
+            throw new HarnessError("params", "Session is not in this task");
+          }
+          const task = s.tasks.reopen(p.id, p.closeRevision, p.sessionID, tx);
+          if (p.explicit && !this.index.getMetadata(p.sessionID)?.deleted) {
+            s.seen.setOpened(user(), p.sessionID, true, tx);
+          }
+          return task;
+        }, taskReceipt),
+    });
     rpc.register("tasks.create", {
       execution: preparedLocalExecution(
         (p: { directory: string }) => ({ directory: p.directory }),
@@ -1746,13 +1863,15 @@ export class InboxFeature implements FrameSource {
         name: text(p, "name")!,
         sessions: p.sessions === undefined ? [] : sessions(p),
       }),
-      async handler(ctx, p) {
-        const directories = await ctx.sessionDirectories(p.sessions);
+      handler: async (ctx, p) => {
         for (const id of p.sessions) {
-          if (directories[id] !== p.directory) {
+          const target = await this.#taskDestination(ctx, id);
+          if (
+            target?.hierarchy.rootID !== id || target.task || target.deleted
+          ) {
             throw new HarnessError(
               "params",
-              "Session belongs to another project",
+              "Only an unassigned session root can start a task",
             );
           }
         }
@@ -1761,6 +1880,39 @@ export class InboxFeature implements FrameSource {
           (tx) => s.tasks.create(p.directory, p.name, p.sessions, tx),
           taskReceipt,
         );
+      },
+    });
+    rpc.register("tasks.promote", {
+      execution: preparedLocalExecution(
+        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+        taskReceipt,
+      ),
+      params: (p) => ({
+        sessionID: sessionID(p)!,
+        name: text(p, "name", true),
+      }),
+      handler: async (ctx, p) => {
+        const target = await this.#taskDestination(ctx, p.sessionID);
+        const member = target?.hierarchy.membership;
+        if (!member || member.kind === "pending" || target?.deleted) {
+          throw new HarnessError("params", "Session ancestry is unavailable");
+        }
+        if (member.kind === "assigned") {
+          return localWrite(ctx, () => s.tasks.get(member.taskID), taskReceipt);
+        }
+        const root = member.rootID;
+        const directory = this.index.hierarchy.directory(root)!;
+        const name = p.name ?? this.index.getMetadata(root)?.title ??
+          (await ctx.harness.core.getSession(root, ctx.execution?.signal))
+            .title;
+        return localWrite(ctx, (tx) => {
+          const current = this.index.hierarchy.node(p.sessionID)?.membership;
+          if (current?.kind === "assigned") return s.tasks.get(current.taskID);
+          if (current?.kind !== "unassigned" || current.rootID !== root) {
+            throw new HarnessError("params", "Task membership changed");
+          }
+          return s.tasks.create(directory, name, [root], tx);
+        }, taskReceipt);
       },
     });
     rpc.register("tasks.rename", {
@@ -1800,14 +1952,9 @@ export class InboxFeature implements FrameSource {
           const owner = user();
           const opened = this.#opened.get(owner);
           if (opened?.size) {
-            const task = s.tasks.get(id);
-            for (const root of task.sessions) {
-              // D70: a legacy child reference does not own its parent's family.
-              if (this.index.hierarchy.ancestors(root).length) continue;
-              for (const member of this.index.descendants(root)) {
-                if (opened.has(member)) {
-                  s.seen.setOpened(owner, member, false, tx);
-                }
+            for (const member of this.index.hierarchy.members(id)) {
+              if (opened.has(member)) {
+                s.seen.setOpened(owner, member, false, tx);
               }
             }
           }
@@ -1833,19 +1980,27 @@ export class InboxFeature implements FrameSource {
         ordering: "target",
       },
       params: member,
-      async handler(ctx, p) {
-        const directory = s.tasks.get(p.id).directory;
-        if (await ctx.sessionDirectory(p.sessionID) !== directory) {
+      handler: async (ctx, p) => {
+        const target = await this.#taskDestination(ctx, p.sessionID);
+        const root = target?.hierarchy.rootID;
+        if (!root || target.deleted) {
           throw new HarnessError(
             "params",
-            "Session belongs to another project",
+            "Session ancestry is unavailable",
           );
         }
         return localWrite(ctx, (tx) => {
-          if (s.tasks.get(p.id).directory !== directory) {
-            throw new HarnessError("params", "Task project changed");
+          const current = this.index.hierarchy.node(p.sessionID);
+          if (
+            current?.rootID !== root ||
+            current.taskID && current.taskID !== p.id
+          ) {
+            throw new HarnessError(
+              "params",
+              "This session subtree already belongs to another task",
+            );
           }
-          return s.tasks.addSession(p.id, p.sessionID, tx);
+          return s.tasks.addSession(p.id, root, tx);
         }, taskReceipt);
       },
     });
@@ -1877,20 +2032,28 @@ export class InboxFeature implements FrameSource {
         ordering: "target",
       },
       params: (p) => ({ id: text(p, "id")!, sessions: sessions(p) }),
-      async handler(ctx, p) {
-        const directory = s.tasks.get(p.id).directory;
-        const directories = await ctx.sessionDirectories(p.sessions);
+      handler: async (ctx, p) => {
         for (const id of p.sessions) {
-          if (directories[id] !== directory) {
+          const target = await this.#taskDestination(ctx, id);
+          if (
+            target?.hierarchy.rootID !== id ||
+            target.task && target.task.id !== p.id || target.deleted
+          ) {
             throw new HarnessError(
               "params",
-              "Session belongs to another project",
+              "Only unassigned roots or this task's own roots can be selected",
             );
           }
         }
         return localWrite(ctx, (tx) => {
-          if (s.tasks.get(p.id).directory !== directory) {
-            throw new HarnessError("params", "Task project changed");
+          for (const id of p.sessions) {
+            const current = this.index.hierarchy.node(id);
+            if (
+              current?.rootID !== id ||
+              current.taskID && current.taskID !== p.id
+            ) {
+              throw new HarnessError("params", "Task membership changed");
+            }
           }
           return s.tasks.sessions(p.id, p.sessions, tx);
         }, taskReceipt);

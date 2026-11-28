@@ -14,6 +14,7 @@ import {
   inboxProjects,
 } from "../mod.ts";
 import { createProjectProjection } from "../project-projection.ts";
+import { fixtureEntries } from "./supervision-fixture.ts";
 
 const entry = (id = "tstv1-owner"): IndexMetadata => ({
   id,
@@ -56,14 +57,15 @@ function snapshot(): InboxSnapshot {
   };
 }
 Deno.test("task ownership counts only its own sessions; dependency-only phantoms retire at zero", () => {
-  const inbox = snapshot(), entries = [entry(), entry("tstv1-other")];
+  const inbox = snapshot(), rows = [entry(), entry("tstv1-other")];
   inbox.tasks = [{
     id: "task",
     directory: "/p",
     name: "Task",
     order: 0,
-    sessions: [entries[0].id],
+    sessions: [rows[0].id],
   }];
+  const entries = fixtureEntries(rows, inbox.tasks);
   const tabs = createTabs(() => Promise.resolve(inbox.tasks[0]));
   const session = (id: string) => entityKey("session", id);
   const tab = (id: string, kind: "task" | "session") =>

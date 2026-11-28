@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type IndexMetadata,
-  projectSessionHierarchy,
   sessionAncestors,
   type SessionListRow,
   type SessionLookup,
@@ -9,7 +8,7 @@ import {
   type SessionTreeTarget,
   type TaskRecord,
 } from "@otk/protocol";
-import { projectTabGroups } from "./tab-groups.ts";
+import { publishedTaskGroups } from "./tab-groups.ts";
 import { treePaths } from "./tree-paths.ts";
 import { type CollectionState, collectionState } from "./collection-state.ts";
 export type { SessionListRow } from "@otk/protocol";
@@ -76,19 +75,6 @@ export function sessionTreeView(
 export function sessionFamily(id: string, lookup: SessionLookup): string[] {
   return [id, ...sessionAncestors(id, lookup)];
 }
-export function familyTask(
-  tasks: readonly TaskRecord[],
-  family: readonly string[],
-  directory?: string,
-): TaskRecord | undefined {
-  for (const id of family) {
-    const task = tasks.find((task) =>
-      (directory === undefined || task.directory === directory) &&
-      task.sessions.includes(id)
-    );
-    if (task) return task;
-  }
-}
 export function familySelection<T extends { sessionID: string }>(
   selection: T,
   lookup: SessionLookup,
@@ -117,8 +103,7 @@ export interface SessionTreeGroup<T extends SessionStructure = IndexMetadata> {
   title: string;
   rows: SessionTreeRow<T>[];
 }
-/** Project-local hierarchy. Explicit membership wins; otherwise helpers inherit
- * their nearest grouped ancestor. Missing parents and cycles cannot hide rows.
+/** Project view over published membership, including admitted foreign members.
  * Search keeps the ancestry of matching titles for orientation. */
 export function sessionTree<T extends SessionStructure>(
   entries: readonly T[],
@@ -129,15 +114,12 @@ export function sessionTree<T extends SessionStructure>(
   taskOrder?: readonly string[],
 ): SessionTreeGroup<T>[] {
   const scopes = new Set(directories);
-  const sessions = entries.filter((e) => scopes.has(e.directory)).sort((a, b) =>
-    (a.timeCreated ?? 0) - (b.timeCreated ?? 0)
-  );
+  const sessions = entries.filter((entry) => {
+    const member = entry.hierarchy?.membership;
+    return scopes.has(entry.directory) ||
+      member?.kind === "assigned" && scopes.has(member.taskDirectory);
+  }).sort((a, b) => (a.timeCreated ?? 0) - (b.timeCreated ?? 0));
   const byID = new Map(sessions.map((e) => [e.id, e]));
-  const nodes = entries.every((entry) => entry.hierarchy)
-    ? undefined
-    : projectSessionHierarchy(entries, tasks, {
-      project: (scope) => scopes.has(scope) ? directory : scope,
-    });
   const inherited = new Set(sessions.map((entry) => entry.hierarchy?.taskID));
   const ordered = tasks.filter((t) =>
     scopes.has(t.directory) || inherited.has(t.id)
@@ -149,19 +131,19 @@ export function sessionTree<T extends SessionStructure>(
     );
   const parents = new Map(sessions.map((e) => [e.id, e.parentID]));
   const taskByID = new Map(ordered.map((t) => [t.id, t]));
-  const partition = projectTabGroups(entries, ordered, {
-    directory,
-    directories,
-    hierarchy: nodes ??
-      new Map(entries.map((entry) => [entry.id, entry.hierarchy!])),
-  });
+  const partition = publishedTaskGroups(entries, ordered);
+  const pending = "membership-pending";
   const groupFor = (entry: T): string => {
     const owner = partition.owners.get(entry.id);
     const id = owner?.kind === "task" ? owner.id : undefined;
     // Hierarchy and inbox metadata publish independently. Until the named task
-    // arrives (or after it is removed), retain its sessions in the ungrouped
-    // presentation instead of assigning them to a bucket nobody can render.
-    return id && taskByID.has(id) ? id : "";
+    // arrives (or after it is removed), show its sessions as unavailable,
+    // not unassigned.
+    return id && taskByID.has(id)
+      ? id
+      : entry.hierarchy?.membership?.kind === "unassigned"
+      ? ""
+      : pending;
   };
   const buckets = new Map<string, T[]>();
   for (const session of sessions) {
@@ -173,13 +155,17 @@ export function sessionTree<T extends SessionStructure>(
   return [
     ...ordered.filter((task) =>
       partition.groups.some((group) =>
-        group.kind === "task" && group.id === task.id
+        group.kind === "task" && group.id === task.id &&
+        (group.launchable || group.members.length > 0)
       )
     ).map((t) => ({ id: t.id, title: t.name })),
     {
       id: "",
       title: "Not in a task",
     },
+    ...(buckets.has(pending)
+      ? [{ id: pending, title: "Task unavailable" }]
+      : []),
   ].map((group) => {
     const members = buckets.get(group.id) ?? [];
     const ids = new Set(members.map((e) => e.id));

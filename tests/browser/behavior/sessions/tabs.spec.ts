@@ -73,11 +73,13 @@ test.describe("task tabs", () => {
         exec = tasks.find((t) => t.name === "Execution")!;
       await state.product("tasks.sessions", {
         id: exec.id,
-        sessions: ["tstv1-otk", "tstv1-second"],
+        sessions: ["tstv1-otk", "tstv1-second", ...exec.sessions],
       });
       await activity(state, "tstv1-helper", "hold");
       await activity(state, "tstv1-nested", "hold");
-      await page.locator(`[data-tab="${exec.id}"]`).click();
+      // The new task's first session is its remembered member (D86).
+      // Open the separately assigned original root to exercise its transcript.
+      await openSession(state, page, "tstv1-otk");
       await expect(page.locator("[data-crumb=tstv1-otk]")).toHaveAttribute(
         "aria-current",
         "page",
@@ -212,7 +214,7 @@ test.describe("task tabs", () => {
       await expect.poll(async () =>
         (await state.product("tasks.list", { directory: state.directory }))
           .find((t) => t.id === exec.id)!.sessions
-      ).toHaveLength(3);
+      ).toHaveLength(4);
       await page.reload();
       await expect(page.locator(".otk-tab-open").first()).toHaveAttribute(
         "data-tab",
@@ -240,7 +242,7 @@ test.describe("task tabs", () => {
     const task = await state.product("tasks.create", {
       directory: state.directory,
       name: "Long chain",
-      sessions: ids,
+      sessions: [ids[0]],
     });
     for (const id of ids.slice(1)) await activity(state, id, "hold");
     await page.setViewportSize({ width: 900, height: 1000 });

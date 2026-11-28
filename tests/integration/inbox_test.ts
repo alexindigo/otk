@@ -284,8 +284,33 @@ test("inbox RPCs broadcast persisted projects, task ordering, seen and same-batc
       finish,
     );
     await rpc.call("tasks.close", { id: first.id });
-    await waitFor(() => b.inbox().tasks.length === 1, Boolean);
+    const closed = await waitFor(
+      () => b.inbox().tasks.find((t) => t.id === first.id && t.closed),
+      Boolean,
+    );
+    assert(closed?.closeRevision);
+    assertEquals(closed.sessions, ["tstv1-core"]);
+    assertEquals(closed.name, "research");
     assert(app.app.index.get("tstv1-core"));
+    const reopened = await rpc.call("tasks.open", {
+      id: first.id,
+      sessionID: "tstv1-core",
+      closeRevision: closed.closeRevision,
+    });
+    assertEquals(reopened.id, first.id);
+    assertEquals(reopened.closed, undefined);
+    await waitFor(
+      () =>
+        b.inbox().tasks.find((t) => t.id === first.id)?.reopenSession ===
+          "tstv1-core",
+      Boolean,
+    );
+    await rpc.call("tasks.close", { id: first.id });
+    // Membership edits, not view dismissal, make a root unassigned again.
+    await rpc.call("tasks.removeSession", {
+      id: first.id,
+      sessionID: "tstv1-core",
+    });
     const promoted = await a.model.promote(entry);
     await waitFor(
       () => b.inbox().tasks.some((t) => t.id === promoted.id),
@@ -295,7 +320,7 @@ test("inbox RPCs broadcast persisted projects, task ordering, seen and same-batc
     assertEquals(promoted.name, entry.title);
     assertEquals(
       (await rpc.call("tasks.list", { directory: root })).map((t) => t.id),
-      [second.id, promoted.id],
+      [second.id, first.id, promoted.id],
     );
     await rpc.call("tasks.close", { id: promoted.id });
     await rpc.call("projects.templates", {
@@ -311,7 +336,11 @@ test("inbox RPCs broadcast persisted projects, task ordering, seen and same-batc
     assertEquals(a.inbox(), b.inbox());
     assertEquals(a.inbox().finishes["tstv1-core"], finish);
     assert(a.inbox().seen["tstv1-core"] >= finish);
-    assertEquals(a.inbox().tasks.map((t) => t.id), [second.id]);
+    assertEquals(a.inbox().tasks.map((t) => [t.id, t.closed, t.sessions]), [
+      [second.id, undefined, []],
+      [first.id, true, []],
+      [promoted.id, true, ["tstv1-core"]],
+    ]);
     assertEquals(a.inbox().projects.map((p) => p.directory), [root, empty]);
     assertEquals(a.inbox().pathTemplates, [join(root, "{project}")]);
     await waitFor(

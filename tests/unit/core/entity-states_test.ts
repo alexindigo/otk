@@ -75,19 +75,50 @@ function owner() {
     },
   };
   const supervision = new SessionSupervision();
+  let roots = new Map<string, string>();
   const states = new EntityStates(
     supervision,
     family,
     (upserts, removals) =>
       published.push({ upserts: [...upserts], removals: [...removals] }),
     clock,
+    undefined,
+    undefined,
+    (id) => {
+      const row = entries.get(id);
+      if (!row) return undefined;
+      const rootID = family.ancestors(id).at(-1) ?? id;
+      if (!entries.has(rootID)) return { kind: "pending" };
+      const task = roots.get(rootID);
+      return task
+        ? {
+          kind: "assigned",
+          rootID,
+          taskID: task.slice("task/".length),
+          taskDirectory: "/p",
+        }
+        : { kind: "unassigned", rootID, visibility: "legacy" };
+    },
   );
   const put = (entry: IndexMetadata, seen = 0) => {
     entries.set(entry.id, entry);
     return states.session(entry, seen);
   };
   const get = (id: string) => states.get(entityKey("session", id));
-  return { entries, published, states, supervision, put, get, mature };
+  return {
+    entries,
+    published,
+    states,
+    supervision,
+    put,
+    get,
+    mature,
+    roots(next: Map<string, string>) {
+      const keys = new Set([...roots.keys(), ...next.keys()]);
+      roots = next;
+      states.membershipChanged(keys);
+    },
+  };
 }
 
 test("an orphan result and an in-flight settlement read prove no live session work", () => {
@@ -642,7 +673,7 @@ test("live work belongs to the entity owner, including blocked helpers, title ch
 test("a task keeps the same identity and permission grace across checkout boundaries", () => {
   const o = owner();
   o.put({ ...base, id: "parent", activity: { terminal: 10 } });
-  o.states.roots(new Map([["parent", "task/review"]]));
+  o.roots(new Map([["parent", "task/review"]]));
   const child = {
     ...base,
     id: "helper",
@@ -844,11 +875,12 @@ test("the inbox leases one task identity independently of D8, and refreshes its 
     assertEquals(get()?.counts.unseen, 1);
     stores.tasks.close(task.id);
     await settle();
-    assertEquals(get(), undefined);
+    assertEquals(stores.tasks.get(task.id).closed, true);
+    assertEquals(get()?.state, "finished");
     assertEquals(
       feature.get().entities
         ?.[entityKey("task", taskEntityID("session", "parent"))]?.state,
-      "finished",
+      undefined,
     );
     assertEquals(
       feature.get().entities?.[entityKey("session", "parent")]?.state,
@@ -1130,7 +1162,7 @@ test("D79: project and task retain the oldest current native run, not the last u
   const o = owner();
   const task = "task/review", project = "/p", other = "other";
   o.states.project(project, [project]);
-  o.states.roots(new Map([[base.id, task], [other, task]]));
+  o.roots(new Map([[base.id, task], [other, task]]));
   const update = (id: string, start?: number) => {
     o.put({
       ...base,
@@ -1288,7 +1320,7 @@ test("D69/D70: one task spans checkouts and a project counts it once", () => {
     o.states.get(entityKey(kind, id));
   o.states.project("/repo", ["/p", "/other"]);
   o.put(base);
-  o.states.roots(new Map([["s", "task/review"]]));
+  o.roots(new Map([["s", "task/review"]]));
   o.states.member("s", "/p");
   o.states.member("helper", "/other");
   const helper = {
@@ -1351,16 +1383,16 @@ test("D70: moving a parent moves its entire subtree, and unlinking retires the o
   assertEquals(get("session/b")?.counts.working, 1);
   assertEquals(local()?.counts.working, 1);
   assertEquals([...o.states.listed("/other")], ["session/b"]);
-  o.states.roots(new Map([["b", "task/review"]]));
+  o.roots(new Map([["b", "task/review"]]));
   assertEquals(get("session/b"), undefined);
   assertEquals(get("task/review")?.counts.working, 1);
   o.entries.delete("c");
   o.states.remove("c");
   assertEquals(get("task/review")?.counts.working, 0);
   assertEquals(o.get("d")?.state, "working");
-  assertEquals(get("session/d")?.counts.working, 1);
+  assertEquals(get("session/d"), undefined);
   assertEquals(local()?.counts.working, 1);
-  assertEquals([...o.states.listed("/other")], ["session/d"]);
+  assertEquals([...o.states.listed("/other")], ["pending/d"]);
 });
 test("D66/D58/D78/D81: one task publishes its ordered non-root dispositions", () => {
   const o = owner();

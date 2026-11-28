@@ -36,12 +36,19 @@ Deno.test("cross-checkout helpers do not enter the breadcrumb until selected", (
       },
     },
   });
-  tabs.preview(root.id);
-  assertEquals(tabs.taskFor(child.id), undefined);
+  tabs.observeSelection(root.id);
+  assertEquals(tabs.taskFor(child.id)?.id, "task");
   assertEquals(tabs.crumbs().map((row) => [row.id, !!row.external]), [[
     root.id,
     false,
   ]]);
+  tabs.observeSelection(child.id);
+  assertEquals(tabs.state.sessionID, child.id);
+  assertEquals(tabs.entry(child.id)?.directory, child.directory);
+  assertEquals(tabs.crumbs().map((row) => [row.id, !!row.external]), [
+    [root.id, true],
+    [child.id, false],
+  ]);
   tabs.stop();
 });
 
@@ -77,7 +84,7 @@ Deno.test("tabs and crumbs borrow the same PH1-local task projection for nested 
       },
     },
   });
-  tabs.preview(child.id);
+  tabs.observeSelection(child.id);
   assertEquals(tabs.taskFor(child.id)?.id, "task");
   assertEquals(tabs.crumbs().map((crumb) => crumb.id), [root.id, child.id]);
   tabs.stop();
@@ -229,7 +236,7 @@ for (const prefix of ["opcv1", "opcv2"]) {
           ),
           "Child is visible in Sessions but no mandatory tab exists in its own worktree project",
         );
-        tabs.preview(child.id);
+        tabs.observeSelection(child.id);
         assertEquals(tabs.state.selected?.id, root.id);
         assertEquals(tabs.crumbs()[0], {
           id: root.id,

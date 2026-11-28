@@ -68,7 +68,11 @@ function validEntry(value: unknown): value is NavigationEntry {
 export function createNavigation(
   options: {
     accept(hash: string): boolean;
-    apply(hash: string, entry: NavigationEntry): void;
+    apply(
+      hash: string,
+      entry: NavigationEntry,
+      source: "command" | "history" | "start",
+    ): void;
     intent(): void;
   },
   environment: NavigationEnvironment = {
@@ -131,13 +135,17 @@ export function createNavigation(
   });
   const open: Navigation["open"] = (hash, mode = "push", { page } = {}) => {
     if (stopped) return false;
+    // Re-selecting an already accepted entry must not invalidate its pending
+    // destination lookup. This is not a second route change.
+    if (!restoring && hash === current && entries.get(at)?.page === page) {
+      return true;
+    }
     options.intent();
     if (restoring) {
       queued = [hash, mode, { page }];
       return false;
     }
     if (hash === current) {
-      if (entries.get(at)?.page === page) return true;
       // Home (or a project click) can change the intent of the same URL.
       mode = "replace";
     } else if (!options.accept(hash)) return false;
@@ -150,7 +158,7 @@ export function createNavigation(
     current = hash;
     const entry = { hash, ...(page ? { page } : {}) };
     entries.set(at, entry);
-    options.apply(hash, entry);
+    options.apply(hash, entry, "command");
     publish();
     return true;
   };
@@ -196,7 +204,7 @@ export function createNavigation(
       ? recorded
       : { hash, ...(page ? { page: true as const } : {}) };
     entries.set(at, entry);
-    options.apply(hash, entry);
+    options.apply(hash, entry, "history");
     publish();
     if (traversal?.position === at) traversal.settle(true);
     else {traversal?.fail(
@@ -294,7 +302,7 @@ export function createNavigation(
       entries.set(at, entry);
       history.replaceState(state(at, entry.page), "");
       unlisten = environment.listen(changed);
-      options.apply(current, entry);
+      options.apply(current, entry, "start");
       publish();
     },
     stop(): void {
