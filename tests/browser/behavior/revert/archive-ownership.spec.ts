@@ -4,7 +4,7 @@ import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import { prompt } from "../../pages/transcript.ts";
+import { prompt, wheelViewport } from "../../pages/transcript.ts";
 
 test.use({ profile: "revert-native" });
 test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
@@ -82,40 +82,43 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
     exact: true,
   });
   await expect(saved).toContainText("Original archive prompt");
-  const branches = saved.getByRole("navigation", { name: "Saved branches" })
-    .getByRole("button");
+  const picker = saved.getByRole("navigation", { name: "Saved branches" });
+  const branches = picker.getByRole("button");
   await expect(branches).toHaveCount(2);
   await expect.poll(() =>
     page.evaluate((key) => localStorage.getItem(key), key)
   )
     .toBeNull();
+  const scroll = saved.locator(".otk-saved-messages");
   const messages = saved.getByRole("list", { name: "Saved branch messages" });
-  const original = messages.locator(`[data-message="${boundary.id}"]`);
-  const imported = messages.locator(`[data-message="${boundary.id}-other"]`);
-  // 2.65: summaries can paint before the selected copy's body is read from
-  // otk.db. The varying metadata above the list is not a body witness.
-  await branches.nth(0).click();
-  await expect(branches.nth(0)).toHaveAttribute("aria-current", "page");
-  await messages.scrollIntoViewIfNeeded();
-  await expect(original).toContainText("Original archive prompt");
-  await expect(imported).toHaveCount(0);
+  const archivedMessage = (id: string) =>
+    messages.locator(`[data-message=${JSON.stringify(id)}]`);
   const reuse = messages.getByRole("button", {
     name: "Reuse prompt",
     exact: true,
   });
-  await expect(reuse).toHaveCount(1);
-  await branches.nth(1).click();
-  await expect(branches.nth(1)).toHaveAttribute("aria-current", "page");
-  await messages.scrollIntoViewIfNeeded();
-  await expect(imported).toContainText("Original archive prompt");
-  await expect(original).toHaveCount(0);
-  await expect(reuse).toHaveCount(1);
-  await branches.nth(0).click();
-  await expect(branches.nth(0)).toHaveAttribute("aria-current", "page");
-  await messages.scrollIntoViewIfNeeded();
-  await expect(original).toContainText("Original archive prompt");
-  await expect(imported).toHaveCount(0);
-  await expect(reuse).toHaveCount(1);
+  const imported = boundary.id + "-other";
+  // A summary can paint before its saved body materializes. Join each body
+  // by exact identity; wheel back to exit tail-following before each switch.
+  for (const index of [0, 1, 0]) {
+    await wheelViewport(scroll, -2_000);
+    await expect(picker).toBeInViewport({ ratio: 1 });
+    await branches.nth(index).click();
+    await expect(branches.nth(index)).toHaveAttribute("aria-current", "page");
+    await expect(branches.and(saved.locator('[aria-current="page"]')))
+      .toHaveCount(1);
+    await wheelViewport(scroll, 2_000);
+    const row = archivedMessage(index === 0 ? boundary.id : imported);
+    await expect(row).toBeVisible();
+    await expect(row).toContainText("Original archive prompt");
+    await expect(archivedMessage(index === 0 ? imported : boundary.id))
+      .toHaveCount(0);
+    await expect(reuse).toHaveCount(1);
+    await expect(row.locator("..").getByRole("button", {
+      name: "Reuse prompt",
+      exact: true,
+    })).toBeVisible();
+  }
   expect(errors).toEqual([]);
 });
 
