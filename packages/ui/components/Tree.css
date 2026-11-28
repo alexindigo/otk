@@ -354,7 +354,9 @@
 .otk-tree-trigger-slot > .otk-tree-toggle.is-compact {
   display: grid;
   grid-area: 1 / 1;
-  place-items: center;
+  /* Center a square icon track without shrinking the row's hit target. */
+  grid-template: var(--disclosure-gutter) / var(--disclosure-gutter);
+  place-content: center;
   inline-size: 100%;
   block-size: 100%;
   min-block-size: 0;
