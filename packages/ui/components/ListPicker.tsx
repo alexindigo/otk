@@ -118,15 +118,15 @@ export default function ListPicker<T = string>(props: {
   const id = createUniqueId();
   const [query, setQuery] = createSignal("");
   const [highlighted, setHighlighted] = createSignal<string>();
-  const [opened, setOpened] = createSignal(false);
   const [focused, setFocused] = createSignal<{
     key: string;
     control: HTMLElement;
   }>();
-  let popover!: PopoverControl,
-    window: VirtualListControl | undefined,
+  const [popover, bindPopover] = createSignal<PopoverControl>();
+  let window: VirtualListControl | undefined,
     list: HTMLElement | undefined,
     search: HTMLInputElement | undefined;
+  const opened = () => popover()?.expanded() ?? false;
   // Catalog projection has no query/candidate dependency. A query scans once;
   // each row then borrows indexed facts rather than rebuilding the population.
   const groups = createMemo(() => props.groups);
@@ -189,7 +189,7 @@ export default function ListPicker<T = string>(props: {
     const item = snapshot().items.get(key);
     if (!item || item.unavailable) return;
     props.onPick(item.value);
-    popover.close(props.focusAfterPick);
+    popover()?.close(props.focusAfterPick);
   };
   const move = (key: string) => {
     const { available: items, indices } = snapshot();
@@ -213,7 +213,7 @@ export default function ListPicker<T = string>(props: {
       aria-controls={id}
       aria-activedescendant={activeDescendant()}
       role="combobox"
-      aria-expanded="true"
+      aria-expanded={opened() ? "true" : "false"}
       aria-autocomplete="list"
       onInput={(event) => {
         setQuery(event.currentTarget.value);
@@ -240,17 +240,15 @@ export default function ListPicker<T = string>(props: {
       class={pickerClass(props.class)}
       size={props.compact ? "picker" : undefined}
       control={(control) => {
-        popover = control;
+        bindPopover(control);
         props.control?.({ open: control.open, close: control.close });
       }}
       onOpen={() => {
         setQuery("");
         setHighlighted(undefined);
-        setOpened(true);
         props.onOpen?.();
       }}
       onClose={() => {
-        setOpened(false);
         setFocused(undefined);
         window = undefined;
         list = undefined;

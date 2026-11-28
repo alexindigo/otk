@@ -2,6 +2,7 @@
 import { tooltip } from "./tooltip.ts";
 import { TreeNode } from "./Tree.tsx";
 import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
+import { BoundDisclosure } from "./Disclosure.tsx";
 import { solidState } from "../state/binding.ts";
 import { sessionSummary } from "@otk/client";
 import { useOperationReporter } from "../keyboard/context.tsx";
@@ -191,19 +192,15 @@ export default function ProjectSessions(props: {
     return counts;
   });
   const tree = createMemo(() => {
-    let failure: DisclosureState | undefined;
     const bindings = new Map<string, DisclosureState>();
     const rows = props.project
       ? sessionTreeView(allRows(), props.project, (item) => {
         const disclosure = bind(item.target);
         bindings.set(item.key, disclosure);
-        if (disclosure.failureOrder() > (failure?.failureOrder() ?? 0)) {
-          failure = disclosure;
-        }
         return disclosure.open();
       })
       : [];
-    return { rows, bindings, failure };
+    return { rows, bindings };
   });
   const rows = () => tree().rows;
   const byKey = createMemo(() =>
@@ -313,121 +310,137 @@ export default function ProjectSessions(props: {
         data-depth={item().depth - 1}
         data-parent={parent()}
       >
-        <TreeNode
-          path={item().path}
-          class="otk-session-tree otk-sidebar-tree"
-          selected={selected()}
-          open={disclosure()?.open() ?? true}
-          hasChildren={item().hasChildren}
-          showEmptyToggle={false}
-          onOpen={(value) => void disclosure()?.set(value)}
+        <BoundDisclosure
+          kind="sessionBranch"
+          binding={disclosure()}
+          flat
+          variant="compact"
+          hasContent={() => item().hasChildren}
           label={`Child sessions of ${title()}`}
           tooltip={`Child sessions - ${
             disclosure()?.open() ? "hide" : "show"
           } sub-sessions of ${title()}.`}
-          frame={({ class: surface, children }) => (
-            <SidebarFrame
-              frame={{
-                selected: selected(),
-                class: `${surface} otk-session-row ${
-                  entry() ? sessionState(entry()!) : ""
-                }${editing() ? " is-editing" : ""}`,
-                ref: (element) => {
-                  ref(element);
-                  bindFocus(element);
-                },
-                attributes: {
-                  "data-session": entry() ? key : undefined,
-                  "data-status": entry()
-                    ? sessionWorkStatus(entities(), stateKey)
-                    : undefined,
-                  title: title(),
-                  onClick: openRow,
-                  onDblClick: pinRow,
-                },
-              }}
-            >
-              {children}
-            </SidebarFrame>
-          )}
-          node={() => (
-            <Show when={entry()} fallback={<SessionsIcon />}>
-              <StatusLight state={lamp(entities(), stateKey)} />
-            </Show>
-          )}
-          feedback={() => (
-            <Show
-              when={renaming() &&
-                (props.rename!.state.invalid || props.rename!.state.error)}
-            >
-              <SidebarFeedback>
-                <TitleFeedback owner={props.rename!} id={feedbackID} />
-              </SidebarFeedback>
-            </Show>
-          )}
-          header={() => (
-            <SidebarRow
-              tooltip={[
-                costDescription(key),
-                `Session ${title()} - open this conversation.`,
-              ].filter(Boolean).join(". ")}
-              mainRef={(element) => control = element}
-              action={entry() && !editing()
-                ? {
-                  class: "otk-session-open",
-                  "aria-label": description(),
-                }
+          focusHome={() => focusControl(control, { preventScroll: true })}
+          layout={({ trigger, open, frame, titleKeys }) => (
+            <TreeNode
+              path={item().path}
+              class="otk-session-tree otk-sidebar-tree"
+              selected={selected()}
+              ref={frame}
+              branch={item().hasChildren
+                ? open() ? "open" : "closed"
                 : undefined}
-              title={{
-                text: title(),
-                pending: renaming()
-                  ? props.rename!.state.pendingTitle
-                  : undefined,
-                struck: !!entry()?.deleted,
+              trigger={{
+                variant: "cell",
+                element: trigger,
+                hasBox: () => item().hasChildren,
               }}
-              editor={editing()
-                ? (
-                  <TitleEditor
-                    owner={props.rename!}
-                    feedbackID={feedbackID}
-                    label="Rename session"
-                    maxLength={MAX_SESSION_TITLE}
-                  />
-                )
-                : undefined}
-              meta={
-                <Show when={entry()}>
-                  {(session) => (
-                    <>
-                      <SessionStateMeta
-                        entities={entities()}
-                        entityKey={stateKey}
-                      />
-                      <Show when={costLabel(key)}>
-                        <MetaItem rank={6}>
-                          <ChromeMeta
-                            class="otk-session-cost"
-                            aria-hidden="true"
-                            title="Session cost"
-                          >
-                            <UsageCost value={cost(key)!} />
-                          </ChromeMeta>
-                        </MetaItem>
-                      </Show>
-                      <Show
-                        when={session().digest?.total?.state !== "known" ||
-                          (props.showCost && costLabel(key) === undefined)}
-                      >
-                        <MetaItem rank={7}>
-                          <ChromeMeta class="otk-session-digest-state">
-                            {digestLabel(session())}
-                          </ChromeMeta>
-                        </MetaItem>
-                      </Show>
-                    </>
-                  )}
+              frame={({ class: surface, children }) => (
+                <SidebarFrame
+                  frame={{
+                    selected: selected(),
+                    class: `${surface} otk-session-row ${
+                      entry() ? sessionState(entry()!) : ""
+                    }${editing() ? " is-editing" : ""}`,
+                    ref: (element) => {
+                      ref(element);
+                      bindFocus(element);
+                    },
+                    attributes: {
+                      "data-session": entry() ? key : undefined,
+                      "data-status": entry()
+                        ? sessionWorkStatus(entities(), stateKey)
+                        : undefined,
+                      title: title(),
+                      onClick: openRow,
+                      onDblClick: pinRow,
+                    },
+                  }}
+                >
+                  {children}
+                </SidebarFrame>
+              )}
+              node={() => (
+                <Show when={entry()} fallback={<SessionsIcon />}>
+                  <StatusLight state={lamp(entities(), stateKey)} />
                 </Show>
-              }
+              )}
+              feedback={() => (
+                <Show
+                  when={renaming() &&
+                    (props.rename!.state.invalid || props.rename!.state.error)}
+                >
+                  <SidebarFeedback>
+                    <TitleFeedback owner={props.rename!} id={feedbackID} />
+                  </SidebarFeedback>
+                </Show>
+              )}
+              header={() => (
+                <SidebarRow
+                  tooltip={[
+                    costDescription(key),
+                    `Session ${title()} - open this conversation.`,
+                  ].filter(Boolean).join(". ")}
+                  mainRef={(element) => control = element}
+                  action={entry() && !editing()
+                    ? {
+                      class: "otk-session-open",
+                      "aria-label": description(),
+                      onKeyDown: titleKeys,
+                    }
+                    : undefined}
+                  title={{
+                    text: title(),
+                    pending: renaming()
+                      ? props.rename!.state.pendingTitle
+                      : undefined,
+                    struck: !!entry()?.deleted,
+                  }}
+                  editor={editing()
+                    ? (
+                      <TitleEditor
+                        owner={props.rename!}
+                        feedbackID={feedbackID}
+                        label="Rename session"
+                        maxLength={MAX_SESSION_TITLE}
+                      />
+                    )
+                    : undefined}
+                  meta={
+                    <Show when={entry()}>
+                      {(session) => (
+                        <>
+                          <SessionStateMeta
+                            entities={entities()}
+                            entityKey={stateKey}
+                          />
+                          <Show when={costLabel(key)}>
+                            <MetaItem rank={6}>
+                              <ChromeMeta
+                                class="otk-session-cost"
+                                aria-hidden="true"
+                                title="Session cost"
+                              >
+                                <UsageCost value={cost(key)!} />
+                              </ChromeMeta>
+                            </MetaItem>
+                          </Show>
+                          <Show
+                            when={session().digest?.total?.state !== "known" ||
+                              (props.showCost && costLabel(key) === undefined)}
+                          >
+                            <MetaItem rank={7}>
+                              <ChromeMeta class="otk-session-digest-state">
+                                {digestLabel(session())}
+                              </ChromeMeta>
+                            </MetaItem>
+                          </Show>
+                        </>
+                      )}
+                    </Show>
+                  }
+                />
+              )}
             />
           )}
         />
@@ -553,8 +566,10 @@ export default function ProjectSessions(props: {
                         hasChildren={item().hasChildren}
                         label={item().row.title}
                         count={groupCounts().get(group) ?? 0}
-                        open={disclosure()?.open() ?? true}
-                        onOpen={(value) => void disclosure()?.set(value)}
+                        kind={group ? "taskHeading" : "noTask"}
+                        binding={disclosure()}
+                        focusHome={() =>
+                          focusControl(search, { preventScroll: true })}
                         leading={() => (
                           <Show when={group} fallback={<SessionsIcon />}>
                             <StatusLight state={status()} />

@@ -13,21 +13,25 @@ export default function PromptActionButton(props: {
   const classes = () =>
     props.form === "bar" ? "otk-icon-button" : "otk-prompt-action-menu-row";
   return (
-    <ActionButton
-      action={props.action.control}
-      class={classes()}
-      label={label()}
-      title={label()}
-      expanded={props.action.expanded?.()}
-      preservePointerFocus={props.form === "bar"
-        ? props.action.preservePointerFocus
-        : undefined}
-      onShown={props.onShown}
+    <Show
+      when={props.action.disclosure}
+      fallback={
+        <ActionButton
+          action={(props.action as Extract<PromptAction, { control: unknown }>)
+            .control}
+          class={classes()}
+          label={label()}
+          title={label()}
+          onShown={props.onShown}
+        >
+          {(props.action as Extract<PromptAction, { control: unknown }>).icon()}
+          <Show when={props.form === "menu"}>
+            <span class="otk-control-label">{label()}</span>
+          </Show>
+        </ActionButton>
+      }
     >
-      {props.action.icon()}
-      <Show when={props.form === "menu"}>
-        <span class="otk-control-label">{label()}</span>
-      </Show>
-    </ActionButton>
+      {(disclosure) => disclosure()(props.form, props.onShown)}
+    </Show>
   );
 }

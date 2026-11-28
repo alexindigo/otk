@@ -34,8 +34,10 @@ async function geometry(locator: Locator) {
       unit = token("--otk-unit");
     probe.remove();
     const own = rect(":scope > .otk-tree-junction")!,
-      toggle = rect(":scope > .otk-tree-trigger-slot .otk-tree-toggle"),
-      lamp = rect(".otk-tree-node-slot .otk-status-light"),
+      toggle = rect(":scope > .otk-tree-trigger-slot .otk-tree-toggle svg"),
+      lamp = rect(
+        ".otk-tree-node-slot .otk-status-light, .otk-disclosure-lead .otk-status-light",
+      ),
       label = rect(
         "[data-row-title]",
       )!;
@@ -157,8 +159,16 @@ test.describe("virtual session trees", () => {
     await expect(nested).toBeVisible();
     await button.press("Tab");
     await expect(execution.locator(".otk-session-open")).toBeFocused();
+    const title = execution.locator(".otk-session-open");
+    await title.press("ArrowLeft");
+    await expect(title).toBeFocused();
+    await expect(button).not.toHaveAttribute("aria-controls");
+    await expect(helper).toHaveCount(0);
+    await title.press("ArrowRight");
+    await expect(nested).toBeVisible();
     const task = taskToggle(page);
     await task.press("ArrowLeft");
+    await expect(task).toBeFocused();
     await expect(task).toHaveAttribute("aria-expanded", "false");
     for (const member of [execution, helper, nested]) {
       await expect(member).toHaveCount(0);

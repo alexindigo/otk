@@ -21,6 +21,18 @@ import {
   useContext,
 } from "solid-js";
 import { discloseInViewport } from "./viewport.ts";
+import { afterFocusLayout, focusControl } from "../keyboard/focus.ts";
+import {
+  ArrowLeftIcon,
+  ChevronDownIcon,
+  CollapseIcon,
+  ExpandIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+  TerminalIcon,
+} from "./ChromeIcons.tsx";
+import { selection } from "./selection.ts";
+import type { ComponentProps } from "@solidjs/web";
 import "./Tree.css" with { type: "text" };
 import "./Disclosure.css" with { type: "text" };
 
@@ -105,9 +117,7 @@ export function useDisclosureOwner() {
   };
 }
 
-// Temporary export for DisclosureToggle until its transcript/sidebar consumers
-// migrate. Both render the same artwork during the migration.
-export function DisclosureIcon(props: { open?: boolean }): Element {
+function DisclosureIcon(props: { open?: boolean }): Element {
   return (
     <span class="otk-disclosure-icon" aria-hidden="true">
       <svg viewBox="0 0 9 9" fill="none">
@@ -121,10 +131,219 @@ export function DisclosureIcon(props: { open?: boolean }): Element {
   );
 }
 
-export interface DisclosureProps {
+export type DisclosureCause = "pointer" | "keyboard" | "arrow";
+type PopupFace =
+  & Pick<
+    ComponentProps<"button">,
+    "name" | "aria-invalid" | "aria-describedby" | "style"
+  >
+  & {
+    target: string;
+    applied: boolean;
+    busy?: boolean;
+    preview?: boolean;
+  };
+
+/** Browser-level rendering and keyboard policy, used by all disclosure presets. */
+function DisclosureButton(props: {
+  fold?: boolean;
+  expanded: boolean;
+  controls?: string;
+  label?: string;
+  hint?: string;
+  disabled?: boolean;
+  pending?: boolean;
+  preservePointerFocus?(): boolean;
+  class?: ComponentProps<"button">["class"];
+  popup?: PopupFace;
+  ref?(element: HTMLButtonElement): void;
+  recordKind?: string;
+  noReorder?: boolean;
+  data?: { "data-rollup"?: string; "data-unseen-count"?: number | null };
+  onActivate(event: MouseEvent): void;
+  onArrow?(event: KeyboardEvent): void;
+  children: Element;
+}): Element {
+  return (
+    <button
+      type="button"
+      ref={(element) => props.ref?.(element)}
+      class={[
+        props.fold ? "otk-disclosure-button" : undefined,
+        props.class,
+        props.popup
+          ? selection({
+            kind: "candidate",
+            selected: false,
+            applied: props.popup.applied,
+          }).class
+          : undefined,
+      ]}
+      aria-expanded={props.expanded ? "true" : "false"}
+      aria-controls={props.controls}
+      aria-label={props.label}
+      disabled={props.disabled}
+      aria-disabled={props.pending ? "true" : undefined}
+      aria-busy={props.popup || props.pending !== undefined
+        ? (props.popup?.busy || props.pending ? "true" : "false")
+        : undefined}
+      aria-describedby={props.popup?.["aria-describedby"]}
+      aria-invalid={props.popup?.["aria-invalid"]}
+      popovertarget={props.popup?.target}
+      name={props.popup?.name}
+      style={props.popup?.style}
+      data-record-kind={props.recordKind}
+      data-no-reorder={props.noReorder ? "" : undefined}
+      data-rollup={props.data?.["data-rollup"]}
+      data-unseen-count={props.data?.["data-unseen-count"] ?? undefined}
+      {...tooltip(props.hint, props.popup?.preview)}
+      onMouseDown={(event) => {
+        if (event.button === 0 && props.preservePointerFocus?.()) {
+          event.preventDefault();
+        }
+      }}
+      onClick={(event) => {
+        if (props.disabled || props.pending) {
+          event.preventDefault();
+          return;
+        }
+        if (props.popup) event.preventDefault();
+        props.onActivate(event);
+      }}
+      onKeyDown={(event) => props.onArrow?.(event)}
+    >
+      {props.children}
+    </button>
+  );
+}
+
+type SurfacePort<Target extends string | undefined = string> = {
+  readonly expanded: boolean;
+  readonly target: Target;
+  setExpanded(next: boolean, cause: DisclosureCause): void;
+};
+
+type SurfaceDisclosureProps =
+  & {
+    label: string;
+    hint?: string;
+    class: string;
+    ref?(element: HTMLButtonElement): void;
+  }
+  & (
+    | { mode: "pane"; face: "left" | "right" | "back"; port: SurfacePort }
+    | { mode: "terminal"; face: "hide" | "size"; port: SurfacePort }
+    | {
+      mode: "terminal";
+      face: "visibility";
+      port: SurfacePort<string | undefined> & {
+        readonly disabled: boolean;
+        readonly pending: boolean;
+      };
+      menu?: boolean;
+      preservePointerFocus?(): boolean;
+    }
+    | {
+      mode: "popup";
+      face: Omit<PopupFace, "target">;
+      port: SurfacePort;
+      children: Element;
+    }
+  );
+
+/** Surface presets share the trigger, but leave region lifetime and focus to their owner. */
+export function SurfaceDisclosure(props: SurfaceDisclosureProps): Element {
+  const glyph = () => {
+    if (props.mode === "popup") return props.children;
+    if (props.mode === "pane") {
+      if (props.face === "left") return <PanelLeftIcon />;
+      if (props.face === "right") return <PanelRightIcon />;
+      return (
+        <>
+          <ArrowLeftIcon />
+          <span class="otk-control-label">{props.label}</span>
+        </>
+      );
+    }
+    if (props.face === "hide") return <ChevronDownIcon />;
+    if (props.face === "size") {
+      return props.port.expanded ? <CollapseIcon /> : <ExpandIcon />;
+    }
+    return (
+      <>
+        <TerminalIcon />
+        <Show when={props.face === "visibility" && props.menu}>
+          <span class="otk-control-label">{props.label}</span>
+        </Show>
+      </>
+    );
+  };
+  return (
+    <DisclosureButton
+      ref={props.ref}
+      class={props.class}
+      label={props.label}
+      hint={props.hint ?? props.label}
+      expanded={props.port.expanded}
+      controls={props.port.target}
+      disabled={props.mode === "terminal" && props.face === "visibility"
+        ? props.port.disabled
+        : undefined}
+      pending={props.mode === "terminal" && props.face === "visibility"
+        ? props.port.pending
+        : undefined}
+      preservePointerFocus={props.mode === "terminal" &&
+          props.face === "visibility" && !props.menu
+        ? props.preservePointerFocus
+        : undefined}
+      popup={props.mode === "popup"
+        ? { ...props.face, target: props.port.target }
+        : undefined}
+      onActivate={(event) => {
+        if (props.mode === "terminal" && props.face === "visibility") {
+          event.stopPropagation();
+        }
+        props.port.setExpanded(
+          props.mode === "terminal" && props.face === "hide"
+            ? false
+            : !props.port.expanded,
+          event.detail ? "pointer" : "keyboard",
+        );
+      }}
+      onArrow={(event) => {
+        if (
+          props.mode === "popup" ||
+          props.mode === "terminal" &&
+            (props.face === "hide" ||
+              props.face === "visibility" &&
+                (props.menu || props.port.disabled || props.port.pending))
+        ) return;
+        const next = arrowIntent(event, event.currentTarget ?? undefined);
+        if (next !== undefined && next !== props.port.expanded) {
+          props.port
+            .setExpanded(next, "arrow");
+        }
+      }}
+    >
+      {glyph()}
+    </DisclosureButton>
+  );
+}
+
+function arrowIntent(event: KeyboardEvent, target: EventTarget | undefined) {
+  if (
+    !target || event.target !== target || document.activeElement !== target ||
+    event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+    event.shiftKey || event.isComposing ||
+    (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
+  ) return undefined;
+  event.preventDefault();
+  event.stopPropagation();
+  return event.key === "ArrowRight";
+}
+
+interface FoldProps {
   kind: DisclosureKind;
-  identity: DisclosureIdentity;
-  input?: DisclosureContextInput;
   variant: "label" | "meta" | "compact";
   tone?: "danger";
   label: string;
@@ -133,6 +352,8 @@ export interface DisclosureProps {
   labelContent?: () => Element;
   lead?: () => Element;
   meta?: () => Element;
+  /** A noninteractive compact rollup remains beside, not over, the box. */
+  compactMeta?: () => Element;
   hasContent: () => boolean;
   focusHome?: () => void;
   children?: (open: () => boolean) => Element;
@@ -141,18 +362,30 @@ export interface DisclosureProps {
   recordKind?: string;
   /** A membership control can address its container's existing region. */
   controls?: string;
+  /** A flat virtual hierarchy has no wrapper around its siblings. */
+  flat?: boolean;
   regionId?: string;
+  regionLabel?: string;
+  data?: { "data-rollup"?: string; "data-unseen-count"?: number | null };
+  triggerRef?(element: HTMLButtonElement): void;
   /** Containers arrange these slots without borrowing disclosure behavior. */
   layout?: (slots: DisclosureSlots) => Element;
   /** The enclosing layout already owns the icon and caption tracks. */
   trackAligned?: boolean;
 }
 
+export type DisclosureProps = FoldProps & {
+  identity: DisclosureIdentity;
+  input?: DisclosureContextInput;
+};
+
 interface DisclosureSlots {
   trigger(): Element;
   region(): Element;
   open(): boolean;
   frame(element: HTMLElement): void;
+  /** Only a branch's own title can forward Left/Right; activation is its own. */
+  titleKeys(event: KeyboardEvent): void;
 }
 
 /** One state binding, keyboard contract and region lifetime for every fold. */
@@ -162,7 +395,16 @@ export default function Disclosure(props: DisclosureProps): Element {
     () => props.identity,
     () => props.input,
   );
-  const visible = () => props.hasContent() && state.open();
+  return <BoundDisclosure {...props} binding={state} />;
+}
+
+/** A topology projection can lend its existing registry binding to the fold. */
+export function BoundDisclosure(
+  props: FoldProps & {
+    binding: DisclosureState | undefined;
+  },
+): Element {
+  const visible = () => props.hasContent() && (props.binding?.open() ?? false);
   const ancestor = useContext(DisclosureFocusContext);
   const focusHome = useContext(DisclosureFocusHome);
   const id = createUniqueId();
@@ -170,17 +412,28 @@ export default function Disclosure(props: DisclosureProps): Element {
   let region: HTMLDivElement | undefined;
   let trigger: HTMLButtonElement | undefined;
   const focus = (): boolean => {
-    if (!trigger?.isConnected || !trigger.getClientRects().length) {
-      return ancestor?.() ?? false;
-    }
-    trigger.focus({ preventScroll: true });
-    return document.activeElement === trigger;
+    return focusControl(trigger, { preventScroll: true }) ||
+      (ancestor?.() ?? false);
   };
+  const returnFocus = (origin: HTMLElement | undefined) => {
+    if (!origin?.contains(document.activeElement)) return;
+    afterFocusLayout(() => {
+      if (
+        document.activeElement !== document.body ||
+        document.querySelector(
+          "dialog:modal, :popover-open:not(.otk-popover-tooltip)",
+        )
+      ) return;
+      if (!focus()) (props.focusHome ?? focusHome)?.();
+    });
+  };
+  onCleanup(() => returnFocus(frame));
   const label = () => (
     <>
       <span
-        class={["otk-disclosure-label otk-control-label", {
+        class={["otk-disclosure-label", {
           "has-content": !!props.labelContent,
+          "otk-control-label": !props.labelContent,
         }]}
         title={props.label}
       >
@@ -201,10 +454,15 @@ export default function Disclosure(props: DisclosureProps): Element {
     discloseInViewport(
       frame ?? trigger,
       value,
-      (next) => void state.set(next),
+      (next) => void props.binding?.set(next),
       event.isTrusted,
       trigger,
     );
+  };
+  const handleArrow = (event: KeyboardEvent, target?: EventTarget | null) => {
+    if (!props.hasContent()) return;
+    const next = arrowIntent(event, target ?? undefined);
+    if (next !== undefined) change(next, event);
   };
   function Body() {
     onCleanup(() => {
@@ -214,53 +472,47 @@ export default function Disclosure(props: DisclosureProps): Element {
   }
   function Trigger() {
     const slot = treeTriggerClass();
-    onCleanup(() => {
-      if (
-        !trigger?.contains(document.activeElement) &&
-        !region?.contains(document.activeElement)
-      ) return;
-      queueMicrotask(() => {
-        if (
-          !document.activeElement?.isConnected ||
-          document.activeElement === document.body
-        ) {
-          if (!ancestor?.()) (props.focusHome ?? focusHome)?.();
-        }
-      });
-    });
+    const inCompactTrack = () =>
+      slot === "otk-tree-trigger" &&
+      props.variant === "compact" && !!props.compactMeta;
+    onCleanup(() => returnFocus(trigger));
     return (
-      <button
-        type="button"
-        data-record-kind={props.recordKind}
-        data-no-reorder={slot ? "" : undefined}
-        class={["otk-disclosure-button", props.class, slot, {
+      <DisclosureButton
+        fold
+        recordKind={props.recordKind}
+        noReorder={!!slot}
+        data={props.data}
+        class={[props.class, slot, {
           "is-outgoing": !slot && props.outgoing,
           "is-track-aligned": props.trackAligned,
           "is-meta": props.variant === "meta",
           "is-compact": props.variant === "compact",
+          "has-compact-meta": inCompactTrack(),
           "is-danger": props.tone === "danger",
         }]}
-        ref={(el) => trigger = el}
-        aria-expanded={visible() ? "true" : "false"}
-        aria-controls={props.controls ?? props.regionId ?? id}
-        aria-label={props.variant === "compact"
-          ? props.label
-          : props.accessibleLabel}
-        {...tooltip(
-          props.tooltip ??
-            `${props.label} - ${visible() ? "hide" : "show"} the details.`,
-        )}
-        onClick={(event) => change(!visible(), event)}
-        onKeyDown={(event) => {
-          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-          event.preventDefault();
-          event.stopPropagation();
-          change(event.key === "ArrowRight", event);
+        ref={(el) => {
+          trigger = el;
+          props.triggerRef?.(el);
         }}
+        expanded={visible()}
+        controls={props.flat
+          ? undefined
+          : props.controls ?? props.regionId ?? id}
+        label={props.accessibleLabel ??
+          (props.variant === "compact" ? props.label : undefined)}
+        hint={props.tooltip ??
+          `${props.label} - ${visible() ? "hide" : "show"} the details.`}
+        onActivate={(event) => change(!visible(), event)}
+        onArrow={(event) => handleArrow(event, trigger)}
       >
         <DisclosureIcon open={visible()} />
         <Show when={props.variant !== "compact"}>{caption(slot)}</Show>
-      </button>
+        <Show when={inCompactTrack()} fallback={props.compactMeta?.()}>
+          <span class="otk-disclosure-compact-meta">
+            {props.compactMeta?.()}
+          </span>
+        </Show>
+      </DisclosureButton>
     );
   }
   function Leaf() {
@@ -280,7 +532,10 @@ export default function Disclosure(props: DisclosureProps): Element {
     <Show
       when={props.hasContent()}
       fallback={
-        <Show when={DISCLOSURE_KINDS[props.kind].empty === "leaf"}>
+        <Show
+          when={props.variant !== "compact" &&
+            DISCLOSURE_KINDS[props.kind].empty === "leaf"}
+        >
           <Leaf />
         </Show>
       }
@@ -293,6 +548,7 @@ export default function Disclosure(props: DisclosureProps): Element {
       class="otk-disclosure-region"
       id={props.regionId ?? id}
       role="group"
+      aria-label={props.regionLabel}
       hidden={!visible()}
       ref={(el) => region = el}
     >
@@ -310,9 +566,10 @@ export default function Disclosure(props: DisclosureProps): Element {
       region: regionSlot,
       open: visible,
       frame: frameSlot,
+      titleKeys: (event) => handleArrow(event, event.currentTarget),
     });
   }
-  if (props.controls) return triggerSlot();
+  if (props.controls || props.flat) return triggerSlot();
   return (
     <Show
       when={props.hasContent() || DISCLOSURE_KINDS[props.kind].empty === "leaf"}

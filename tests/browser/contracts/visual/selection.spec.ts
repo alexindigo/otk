@@ -1,28 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { createHeldCrumbTask } from "../../pages/held-crumb-task.ts";
 import { selectionGeometry } from "../../../support/selection-geometry.ts";
 import type { CDPSession } from "@playwright/test";
 test.use({ profile: "contract-visual-inbox" });
 test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
   tag: ["@visual", "@isolated"],
 }, async ({ isolatedState: state, page, context }) => {
-  await state.controller.call("scenario", {
-    lease: state.lease.lease,
-    action: "hold",
-    sessionID: "tstv1-crumb-path",
-  });
-  const { entries } = await state.observe<
-      { entries: { id: string; directory: string }[] }
-    >(),
-    ids = entries.filter((e) => e.directory === state.directory).map((e) =>
-      e.id
-    );
-  const task = await state.product("tasks.create", {
-    directory: state.directory,
-    name: "Selection chain",
-    sessions: ids,
-  });
+  const task = await createHeldCrumbTask(state, "Selection chain");
   const otherTasks = await Promise.all(
     ["Next task", "Later task"].map((name) =>
       state.product("tasks.create", { directory: state.directory, name })

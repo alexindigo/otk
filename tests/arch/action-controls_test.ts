@@ -67,12 +67,10 @@ export function actionControls(path: string, text: string): number[] {
 // The initial inventory is frozen at adoption; counts may only shrink.
 const PENDING: Record<string, number> = {
   "packages/ui/components/ChoiceFrame.tsx": 2,
-  "packages/ui/components/ChromeMeta.tsx": 1,
   "packages/ui/components/CommandMenu.tsx": 1,
   "packages/ui/components/ComposerNotice.tsx": 1,
   "packages/ui/components/ConnectionBadge.tsx": 1,
   "packages/ui/components/DeletedSession.tsx": 3,
-  "packages/ui/components/DisclosureToggle.tsx": 1,
   "packages/ui/components/EdgeTriangle.tsx": 1,
   "packages/ui/components/FailureContent.tsx": 2,
   "packages/ui/components/FeedbackStatus.tsx": 1,
@@ -113,14 +111,12 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/prompt/Chips.tsx": 2,
   "packages/ui/components/prompt/Editor.tsx": 2,
   "packages/ui/components/surface/Dialog.tsx": 1,
-  "packages/ui/components/surface/Popover.tsx": 1,
   "packages/ui/features/project-settings.tsx": 6,
   "packages/ui/features/projects.tsx": 1,
   "packages/ui/features/prompt/agents.tsx": 1,
   "packages/ui/features/prompt/approvals.tsx": 1,
   "packages/ui/features/prompt/editor.tsx": 1,
   "packages/ui/features/prompt/skills.tsx": 1,
-  "packages/ui/shell/Shell.tsx": 2,
 };
 
 Deno.test("action-control architecture rejects direct and spread handlers, including role controls", () => {
@@ -173,8 +169,10 @@ Deno.test("action-control architecture has no new owner bypasses", async () => {
       assert(!text.includes("props.onClick"));
       continue;
     }
-    // Disclosure is the shared owner of native in-flow fold triggers, not an action caller.
-    if (path === "packages/ui/components/Disclosure.tsx") continue;
+    if (path === "packages/ui/components/Disclosure.tsx") {
+      assertEquals(actionControls(path, text).length, 1);
+      continue;
+    }
     const lines = actionControls(path, text);
     if (lines.length) actual[path] = lines.length;
   }
