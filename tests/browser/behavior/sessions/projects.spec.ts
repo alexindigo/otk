@@ -268,6 +268,7 @@ test.describe("project catalog", () => {
       "New session",
       "Move up",
       "Move down",
+      "Move to program...",
     ]);
     for (const name of ["Move up", "Move down"]) {
       await expect(page.getByRole("menuitem", { name })).toBeDisabled();

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Page, WebSocketRoute } from "@playwright/test";
-import type { ProjectOrderFrame, ServerFrame } from "@otk/protocol";
+import type {
+  EntityState,
+  ProjectOrderFrame,
+  ProjectSummary,
+  ServerFrame,
+} from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -31,6 +36,11 @@ async function openSidebar(page: Page, state: TestState) {
   await expect.poll(() => order().length).toBeGreaterThanOrEqual(3);
   return order();
 }
+
+const members = (page: Page, id: string) =>
+  program(page, id).locator("..").locator(
+    ".otk-project-row[data-group=active]:not(.is-subproject)",
+  );
 
 test("sessions.programs-labels-and-collapsed-lamp", tags, async ({
   page,
@@ -88,6 +98,130 @@ test("sessions.programs-labels-and-collapsed-lamp", tags, async ({
   await expect(row).toBeVisible();
   await expect(label).toBeHidden();
 });
+
+test(
+  "sessions.programs-move-to-program-menu",
+  tags,
+  async ({ page, browser, isolatedState: state }) => {
+    const [row] = await openSidebar(page, state);
+    const from = project(page, row.directories[0]);
+    const { id } = await state.product("programs.create", {
+      name: "Atmosphera",
+    });
+    await state.product("programs.create", { name: "Workbench" });
+    const other = await browser.newContext();
+    try {
+      const second = await other.newPage();
+      await second.goto(state.url);
+      await expect(program(second, id)).toBeVisible();
+      await from.getByRole("button", { name: /^Project menu for / }).click();
+      await page.getByRole("menuitem", { name: "Move to program..." }).click();
+      const search = page.getByPlaceholder("Find a program");
+      await expect(search).toBeFocused();
+      await expect(page.getByRole("option", { name: /Other/ })).toBeVisible();
+      await expect(page.getByRole("button", { name: "New program..." }))
+        .toBeVisible();
+      await search.fill("atmos");
+      await expect(page.getByRole("option", { name: /Workbench/ })).toHaveCount(
+        0,
+      );
+      await search.press("Enter");
+      await expect(members(page, id)).toHaveAttribute(
+        "data-project",
+        row.directories[0],
+      );
+      await expect(members(second, id)).toHaveAttribute(
+        "data-project",
+        row.directories[0],
+      );
+      await from.getByRole("button", { name: /^Project menu for / }).click();
+      await page.getByRole("menuitem", { name: "Move to program..." }).click();
+      await page.getByRole("button", { name: "New program..." }).click();
+      const editor = page.getByRole("textbox", { name: "New program" });
+      await expect(editor).toBeFocused();
+      await editor.fill("Fresh program");
+      await editor.press("Enter");
+      await expect(
+        page.locator(".otk-program-group").filter({ hasText: "Fresh program" })
+          .locator(".otk-project-row"),
+      ).toHaveAttribute("data-project", row.directories[0]);
+    } finally {
+      await other.close();
+    }
+  },
+);
+
+test(
+  "sessions.programs-new-rename-delete",
+  tags,
+  async ({ page, isolatedState: state }) => {
+    const [row] = await openSidebar(page, state);
+    const { id } = await state.product("programs.create", {
+      name: "Atmosphera",
+      projects: [row.id],
+    });
+    await state.product("programs.create", { name: "Workbench" });
+    const labels = page.locator(".otk-section-name");
+    const create = async () => {
+      await page.locator(".otk-inbox-scroll").click({
+        button: "right",
+        position: { x: 45, y: 420 },
+      });
+      await page.getByRole("menuitem", { name: "New program" }).click();
+      return page.getByRole("textbox", { name: "New program" });
+    };
+    await expect(labels).toHaveText(["Atmosphera", "Workbench", "Other"]);
+    const cancelled = await create();
+    await cancelled.fill("Not created");
+    await cancelled.press("Escape");
+    await expect(labels).toHaveText(["Atmosphera", "Workbench", "Other"]);
+    const field = await create();
+    await field.fill("Notes");
+    await field.press("Enter");
+    await expect(labels).toHaveText([
+      "Atmosphera",
+      "Workbench",
+      "Notes",
+      "Other",
+    ]);
+    const menu = () =>
+      program(page, id).getByRole("button", {
+        name: "Program menu for Atmosphera",
+      }).click();
+    await menu();
+    await expect(page.getByRole("menuitem", { name: "Move up" }))
+      .toBeDisabled();
+    await page.getByRole("menuitem", { name: "Move down" }).click();
+    await expect(labels).toHaveText([
+      "Workbench",
+      "Atmosphera",
+      "Notes",
+      "Other",
+    ]);
+    await menu();
+    await page.getByRole("menuitem", { name: "Rename" }).click();
+    const rename = page.getByRole("textbox", { name: "Rename program" });
+    await rename.fill("Studio");
+    await rename.press("Enter");
+    await expect(labels).toHaveText(["Workbench", "Studio", "Notes", "Other"]);
+    await program(page, id).getByRole("button", {
+      name: "Program menu for Studio",
+    }).click();
+    await page.getByRole("menuitem", { name: "Delete program..." }).click();
+    const dialog = page.getByRole("dialog", {
+      name: 'Delete program "Studio"?',
+    });
+    await expect(dialog).toContainText("Its 1 project moves to Other.");
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await dialog.getByRole("button", { name: "Delete program", exact: true })
+      .click();
+    await expect(program(page, id)).toHaveCount(0);
+    await expect(members(page, "none").first()).toHaveAttribute(
+      "data-project",
+      row.directories[0],
+    );
+  },
+);
 
 test(
   "sessions.programs-no-reorder-on-load",
@@ -164,5 +298,134 @@ test(
       (window as unknown as { programOrderTrace: string[][] }).programOrderTrace
     );
     expect(trace).toEqual([want]);
+  },
+);
+
+test(
+  "sessions.programs-clone-under-project",
+  tags,
+  async ({ page, isolatedState: state }) => {
+    const source = "/workspace/configqml",
+      clone = "/workspace/configqml.view-refresh-clone";
+    // WP (a)'s real Git upgrade fixture proves production of this topology. Hide
+    // unrelated native rows here and drive the consumer with that owner contract,
+    // including different repoIDs so native identity cannot stand in for group.
+    const summaries: Record<string, ProjectSummary> = Object.fromEntries(
+      [source, clone].map((directory, index) => [directory, {
+        directory,
+        authority: "current",
+        availability: "present",
+        hasSessions: true,
+        status: "finished",
+        sessionCount: 1,
+        unseenCount: 1,
+        lastActivity: 1,
+        topology: {
+          repoID: `native-${index}`,
+          group: "github.com/fixture-owner/configqml",
+          canonicalRoot: source,
+          leafDirectory: directory,
+          ...(index ? { parentDirectory: source } : {}),
+        },
+      }]),
+    );
+    const entities: Record<string, EntityState> = Object.fromEntries([
+      { kind: "project", id: source },
+      { kind: "project", id: clone },
+      { kind: "program", id: "auto" },
+    ].map((
+      { kind, id },
+    ) => [
+      `${kind}:${id}`,
+      {
+        kind,
+        id,
+        state: "finished",
+        previous: "none",
+        counts: { working: 0, blocked: 0, finished: 1, unseen: 1 },
+      } as EntityState,
+    ]));
+    await state.product("layout.patch", { leftCollapsed: false });
+    await page.routeWebSocket("**/ws", (browser) => {
+      const serving = browser.connectToServer();
+      serving.onMessage((message) => {
+        const frame = JSON.parse(String(message)) as ServerFrame;
+        const send = (value: unknown) => browser.send(JSON.stringify(value));
+        if (frame.t === "projects.order") {
+          send({
+            ...frame,
+            projects: [{ id: "configqml", directories: [source, clone] }],
+          });
+        } else if (frame.t === "programs") {
+          send({
+            ...frame,
+            auto: true,
+            programs: [{
+              id: "auto",
+              name: "fixture-owner",
+              origin: "auto",
+              named: false,
+              owner: "fixture-owner",
+            }],
+            members: { configqml: { program: "auto", by: "auto" } },
+          });
+        } else if (frame.t === "inbox.snapshot") {
+          send({
+            ...frame,
+            inbox: {
+              projects: [source, clone].map((directory) => ({
+                directory,
+                added: true,
+                inactive: false,
+                lastVisit: 1,
+              })),
+              tasks: [],
+              seen: {},
+              finishes: {},
+              pathTemplates: [],
+              summaries,
+              entities,
+            },
+          });
+        } else if (frame.t === "index.snapshot") {
+          send({ ...frame, entries: [] });
+        } else if (
+          !["index.patch", "inbox.patch", "inbox.summaries"].includes(frame.t)
+        ) {
+          browser.send(message);
+        }
+      });
+    });
+    await page.goto(state.url);
+    const label = programs(page).filter({ hasText: "fixture-owner" });
+    await expect(label.locator(".otk-auto-mark")).toHaveText("Auto");
+    const id = (await label.getAttribute("data-program"))!;
+    await expect(members(page, id)).toHaveAttribute("data-project", source);
+    await expect(project(page, clone)).toHaveAttribute(
+      "data-project-parent",
+      source,
+    );
+    await project(page, clone).getByRole("button", {
+      name: /^Project menu for /,
+    }).click();
+    await expect(page.getByRole("menuitem", { name: "Move to program..." }))
+      .toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await label.locator(".otk-section-toggle").click();
+    await expect(label.locator(".otk-status-light")).toHaveAttribute(
+      "data-state",
+      "finished",
+    );
+    await expect(project(page, clone)).toHaveCount(0);
+    await label.getByRole("button", { name: /Program menu for/ }).click();
+    await page.getByRole("menuitem", { name: "Delete program..." }).click();
+    const dialog = page.getByRole("dialog", {
+      name: 'Delete program "fixture-owner"?',
+    });
+    await expect(dialog).toContainText(
+      "This automatic program will not come back.",
+    );
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(label).toBeVisible();
   },
 );

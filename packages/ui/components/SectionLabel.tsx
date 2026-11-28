@@ -16,7 +16,7 @@ export const OTHER_PROGRAM = "Other";
 
 /** A sidebar section separator. The caller supplies disclosure and rollup. */
 export default function SectionLabel(props: {
-  id: string;
+  id?: string;
   label: string;
   description?: string;
   open: boolean;
@@ -25,6 +25,9 @@ export default function SectionLabel(props: {
   status: ProjectStatus;
   light?(): Element;
   auto?: boolean;
+  control?: Element;
+  editor?: Element;
+  ref?(element: HTMLDivElement): void;
   onToggle(): Promise<void>;
 }) {
   const ports = useCommandPorts();
@@ -53,38 +56,56 @@ export default function SectionLabel(props: {
   const hints = commandHints(ports);
   return (
     <div
+      ref={props.ref}
       class={["otk-section-label", { "is-compact": props.compact }]}
       data-program={props.id}
-      data-rollup={!props.open ? props.status : undefined}
+      data-rollup={props.id && !props.open ? props.status : undefined}
       hidden={props.compact && props.open}
     >
-      <ActionButton
-        action={action}
-        class="otk-section-toggle"
-        expanded={props.open}
-        controls={props.controls}
-        label={props.description ?? props.label}
-        title={hints.title(command.id, command.title)}
-        onFeedback={() => {/* DisclosureFeedback owns save failure. */}}
-      >
-        <Show when={!props.compact}>
-          <span class="otk-section-chevron" aria-hidden="true">
-            <Show when={props.open} fallback={<ChevronIcon />}>
-              <ChevronDownIcon />
+      <Show
+        when={props.editor}
+        fallback={
+          <>
+            <ActionButton
+              action={action}
+              class="otk-section-toggle"
+              expanded={props.open}
+              controls={props.controls}
+              label={props.description ?? props.label}
+              title={hints.title(command.id, command.title)}
+              onFeedback={() => {/* DisclosureFeedback owns save failure. */}}
+            >
+              <Show when={!props.compact}>
+                <span class="otk-section-chevron" aria-hidden="true">
+                  <Show when={props.open} fallback={<ChevronIcon />}>
+                    <ChevronDownIcon />
+                  </Show>
+                </span>
+                <span class="otk-section-name otk-control-label">
+                  {props.label}
+                </span>
+                <AutoMark
+                  active={!!props.auto}
+                  label="Grouped by GitHub owner"
+                />
+              </Show>
+              <Show when={!props.open}>
+                {props.light?.()}
+              </Show>
+            </ActionButton>
+            <Show when={props.control}>
+              <span class="otk-section-control" data-no-reorder>
+                {props.control}
+              </span>
             </Show>
-          </span>
-          <span class="otk-section-name otk-control-label">
-            {props.label}
-          </span>
-          <AutoMark
-            active={!!props.auto}
-            label="Grouped by GitHub owner"
-          />
-        </Show>
-        <Show when={!props.open}>
-          {props.light?.()}
-        </Show>
-      </ActionButton>
+          </>
+        }
+      >
+        <span class="otk-section-edit-icon" aria-hidden="true">
+          <ChevronDownIcon />
+        </span>
+        <div class="otk-section-edit">{props.editor}</div>
+      </Show>
     </div>
   );
 }
