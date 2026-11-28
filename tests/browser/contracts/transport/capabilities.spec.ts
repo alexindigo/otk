@@ -177,7 +177,7 @@ test.describe("initial capabilities", () => {
         "Keep initial draft",
       );
       await expect(page).toHaveURL(`${state.url}/#/local/tstv1-core`);
-      await page.getByRole("button", { name: "Skip question", exact: true })
+      await page.getByRole("button", { name: "Skip", exact: true })
         .click();
       await expect(page.locator(".otk-question-dock")).toHaveCount(0);
       await expect(page.locator(".otk-prompt")).toBeVisible();
@@ -195,5 +195,47 @@ test.describe("initial capabilities", () => {
       );
       await expect(page).toHaveURL(`${state.url}/#/local/tstv1-core`);
     }
+  });
+});
+
+test.describe("pending input without transcript rows", () => {
+  test.use({ profile: "contract-empty-question" });
+  test("transport.empty-question-occupies-the-docked-slot", {
+    tag: ["@transport", "@attention", "@composer", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    await page.goto(`${state.url}/#/local/tstv1-core`);
+    const pane = page.getByRole("region", { name: "Session", exact: true });
+    const question = pane.locator(".otk-composer-slot .otk-question-dock");
+    const field = pane.locator("textarea[name=prompt]");
+    const gaps = () =>
+      pane.evaluate((element) => {
+        const paneBounds = element.getBoundingClientRect();
+        const dock = element.querySelector(".otk-composer-dock")!
+          .getBoundingClientRect();
+        const transcript = element.querySelector(".otk-transcript-stage")!
+          .getBoundingClientRect();
+        return {
+          above: dock.top - paneBounds.top,
+          below: paneBounds.bottom - dock.bottom,
+          overlap: transcript.bottom - dock.top,
+        };
+      });
+    await expect(question).toBeVisible();
+    await expect(pane.locator(".otk-message-flow")).toHaveAttribute(
+      "data-message-count",
+      "0",
+    );
+    await expect(field).toBeHidden();
+    await expect.poll(async () => Math.abs((await gaps()).below))
+      .toBeLessThanOrEqual(1);
+    expect((await gaps()).overlap).toBeLessThanOrEqual(.5);
+    await question.getByRole("button", { name: "Skip", exact: true }).click();
+    await expect(question).toHaveCount(0);
+    await expect(field).toBeVisible();
+    await expect.poll(async () => (await gaps()).below).toBeGreaterThan(1);
+    await expect.poll(async () => {
+      const { above, below } = await gaps();
+      return Math.abs(above - below);
+    }).toBeLessThanOrEqual(1);
   });
 });

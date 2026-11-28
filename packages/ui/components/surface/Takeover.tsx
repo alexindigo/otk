@@ -10,6 +10,7 @@ import ContentSlot from "../ContentSlot.tsx";
  */
 export default function Takeover(props: {
   title: Element;
+  description?: Element;
   actions?: () => Element;
   collapsed?: boolean;
   notice?: () => Element;
@@ -31,6 +32,8 @@ export default function Takeover(props: {
         density="composer"
         layout="fill"
         title={props.title}
+        description={props.description}
+        hideBody={props.collapsed && !!props.description}
         actions={props.collapsed || !props.actions
           ? undefined
           : <ContentSlot content={props.actions} />}

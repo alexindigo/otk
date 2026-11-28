@@ -29,6 +29,12 @@ Deno.test("choice paint follows shared selection classes, not ARIA selectors", a
     new URL("../components/ChoiceFrame.css", import.meta.url),
   );
   assert(css.includes(".otk-choice-frame.is-selected"));
+  assert(css.includes("--choice-row-block"));
+  const frame = await Deno.readTextFile(
+    new URL("../components/ChoiceFrame.tsx", import.meta.url),
+  );
+  assert(frame.includes("<RadioMarkIcon"));
+  assert(frame.includes("<TaskStatusIcon"));
   assert(!/\[aria-/.test(css));
   for (const selected of [false, true]) {
     const state = selection({

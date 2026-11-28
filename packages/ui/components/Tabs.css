@@ -68,3 +68,50 @@
   flex: 1 1 auto;
   min-width: 0;
 }
+.otk-tabs-borrowed {
+  flex: none;
+}
+.otk-tabs-borrowed > .otk-tabs-panel[hidden] {
+  display: none;
+}
+.otk-tabs-header.otk-tabs-steps {
+  flex: 0 1 auto;
+}
+.otk-tabs-steps .otk-tabs-strip {
+  gap: calc(2 * var(--otk-unit));
+}
+.otk-tabs-steps [role=tab] {
+  --selection-padding: 0 var(--space-2);
+  --selection-underline-inset: 0px;
+  --selection-underline-color: var(--takeover-signal, var(--otk-fg));
+  block-size: var(--line-prose);
+  border-radius: calc(6 * var(--otk-unit));
+  color: var(--otk-fg-2);
+}
+.otk-tabs-steps [role=tab].is-selected {
+  background: var(--otk-selected);
+  color: var(--otk-fg);
+}
+.otk-step-content {
+  gap: calc(6 * var(--otk-unit));
+}
+.otk-step-dot {
+  display: inline-block;
+  block-size: calc(6 * var(--otk-unit));
+  aspect-ratio: 1;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  box-sizing: border-box;
+  flex: none;
+}
+.is-past .otk-step-dot {
+  background: currentColor;
+}
+@container takeover (inline-size < 34em) {
+  .otk-tabs-steps [role=tab]:not(.is-selected) {
+    --selection-padding: 0 calc(6 * var(--otk-unit));
+  }
+  .otk-tabs-steps [role=tab]:not(.is-selected) .otk-step-label {
+    display: none;
+  }
+}

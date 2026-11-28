@@ -7,7 +7,7 @@ import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import "./QuestionDock.css" with { type: "text" };
 import Takeover from "./surface/Takeover.tsx";
-import Tabs from "./Tabs.tsx";
+import { TabPanels, TabStrip } from "./Tabs.tsx";
 import QuestionAnswers from "./QuestionAnswers.tsx";
 import { FormChoices } from "./FormField.tsx";
 import type { DockRegistry } from "../registries/renderers.ts";
@@ -20,7 +20,7 @@ export function registerQuestionDock(docks: DockRegistry): void {
 }
 import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
 import type { QuestionRequest } from "@otk/protocol";
-import { createQuestionForm, type QuestionResponse } from "@otk/client";
+import { createQuestionForm } from "@otk/client";
 import { solidState } from "../state/binding.ts";
 import TakeoverHeader from "./TakeoverHeader.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
@@ -75,8 +75,7 @@ function QuestionTakeover(
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 /**
  * View of one question request. All answer logic lives in `createQuestionForm`;
- * this renders its state and forwards intents. View-only state: collapse,
- * keyboard focus movement.
+ * this renders its state and forwards intents. Focus stays at the UI edge.
  */
 function Request(
   props: {
@@ -98,13 +97,18 @@ function Request(
     ),
     text: form.answers().map((answer) => answer.join(", ")).join("\n"),
   }), (dirty, text) => props.onDirty(dirty, text));
-  const [collapsed, setCollapsed] = createSignal(false);
-  const [response, setResponse] = createSignal<QuestionResponse>();
-  createEffect(() => props.request.id, (id) => {
-    const update = () => setResponse(session.questionResponse?.(id));
-    update();
-    return session.observeQuestionResponse?.(update);
+  const collapsed = () => form.state.collapsed;
+  const [responseRevision, setResponseRevision] = createSignal(0);
+  onSettled(() => {
+    const invalidate = () => setResponseRevision((value) => value + 1);
+    const release = session.observeQuestionResponse?.(invalidate);
+    invalidate();
+    return release;
   });
+  const response = () => {
+    responseRevision();
+    return session.questionResponse?.(props.request.id);
+  };
   const pending = () => response()?.state === "sending";
   const feedback = () => {
     const state = response();
@@ -130,7 +134,7 @@ function Request(
   const rowRefs: HTMLElement[][] = form.questions.map(() => []);
   const ownFields: HTMLTextAreaElement[] = [];
   const step = () => form.state.step;
-  const onReview = () => step() === form.review;
+  const onReview = () => form.hasReview && step() === form.review;
   const answers = () =>
     form.questions.map((question, index) => ({
       question: question.header || question.text,
@@ -178,7 +182,16 @@ function Request(
     },
   });
   const primary = createPrimaryAction<"answer" | "submit">({
-    label: () => "Answer",
+    label: () => {
+      switch (form.primary()) {
+        case "next":
+          return "Next";
+        case "review":
+          return "Review";
+        case "send":
+          return form.hasReview ? "Send answers" : "Send answer";
+      }
+    },
     unavailable: () =>
       !alive
         ? "Question is no longer active"
@@ -188,7 +201,9 @@ function Request(
     pending,
     pendingReason: "Sending answer",
     run: (intent) =>
-      intent === "submit" || onReview() ? reply(form.answers()) : form.next(),
+      intent === "submit" || form.primary() === "send"
+        ? reply(form.answers())
+        : form.next(),
   });
   const primaryState = bindPrimaryAction(primary);
   const answer = ownedCommand(ports, {
@@ -200,7 +215,7 @@ function Request(
   });
   const goTo = (target: number) => {
     form.goTo(target);
-    setCollapsed(false);
+    form.setCollapsed(false);
   };
   // One projection for every step/collapse transition, after DOM visibility has
   // settled. Arrival itself does not move focus into an answer action.
@@ -283,34 +298,39 @@ function Request(
   const questionPanel = (index: number) => {
     const q = form.questions[index];
     return (
-      <>
-        <p class="otk-question-text">
-          {q.text}
-          {q.multiple ? " (select all that apply)" : ""}
-        </p>
-        <FormChoices
-          options={q.options.map((option) => ({
-            ...option,
-            value: option.label,
-          }))}
-          selected={(value) => form.state.drafts[index].picked.includes(value)}
-          onPick={(option) => form.pick(index, option)}
-          custom={q.custom}
-          multiple={q.multiple}
-          own={form.state.drafts[index].own}
-          ownChosen={form.isOwnChosen(index)}
-          onOwn={() => form.chooseOwn(index)}
-          onText={(text) => form.typeOwn(index, text)}
-          row={(element, option) => {
-            rowRefs[index][option] = element;
-          }}
-          input={(element) => {
-            ownFields[index] = element;
-          }}
-        />
-      </>
+      <FormChoices
+        options={q.options.map((option) => ({
+          ...option,
+          value: option.label,
+        }))}
+        selected={(value) => form.state.drafts[index].picked.includes(value)}
+        onPick={(option) => form.pick(index, option)}
+        custom={q.custom}
+        multiple={q.multiple}
+        own={form.state.drafts[index].own}
+        ownChosen={form.isOwnChosen(index)}
+        onOwn={() => form.chooseOwn(index)}
+        onText={(text) => form.typeOwn(index, text)}
+        row={(element, option) => {
+          rowRefs[index][option] = element;
+        }}
+        input={(element) => {
+          ownFields[index] = element;
+        }}
+      />
     );
   };
+  const tabs = [
+    ...form.questions.map((q, index) => ({
+      label: q.header || `Question ${index + 1}`,
+      panel: () => questionPanel(index),
+    })),
+    { label: "Review", panel: () => <QuestionAnswers items={answers()} /> },
+  ];
+  const question = () => form.questions[step()];
+  const topic = () => onReview() ? "Review" : question()?.header;
+  const description = () =>
+    onReview() ? "Check your answers" : question()?.text;
   return (
     <section
       class="otk-question-dock"
@@ -337,29 +357,55 @@ function Request(
           )
           : props.notice}
         collapsed={collapsed()}
+        description={
+          <p
+            class={["otk-question-text", { "otk-question-peek": collapsed() }]}
+          >
+            {description()}
+            <Show when={!collapsed() && question()?.multiple}>
+              {" "}
+              <span class="otk-muted">Choose any.</span>
+            </Show>
+          </p>
+        }
         title={
           <TakeoverHeader
             entityKey={`session:${props.request.sessionID}`}
             title="The agent asks"
             where={props.where}
+            topic={
+              <Show
+                when={form.hasReview && !pending()}
+                fallback={
+                  <span
+                    class="otk-question-topic otk-control-label"
+                    title={topic()}
+                  >
+                    {topic()}
+                  </span>
+                }
+              >
+                <TabStrip
+                  variant="steps"
+                  compact
+                  label="Questions"
+                  tooltip={(tab) =>
+                    tab.label === "Review"
+                      ? "Answer review - show your answers before sending them."
+                      : `Question ${tab.label} - show this question and its answer choices.`}
+                  tabs={tabs}
+                  selected={step()}
+                  onSelect={goTo}
+                />
+              </Show>
+            }
             childTitle={props.childTitle}
             collapsed={collapsed()}
-            onCollapse={setCollapsed}
+            onCollapse={form.setCollapsed}
           />
         }
         actions={() => (
           <div class="otk-question-actions">
-            <PrimaryAction
-              state={primaryState()}
-              class="otk-primary otk-pill"
-              ref={(element) => {
-                advance = element;
-              }}
-              onInvoke={() => void answer()}
-              tooltip={onReview()
-                ? "Question answers - send the reviewed answers to the agent."
-                : "Question - continue to the next question or review your answers before sending."}
-            />
             <button
               type="button"
               class="otk-pill"
@@ -367,54 +413,45 @@ function Request(
               onClick={() => void reject()}
               {...tooltip("Question - skip it without answering.")}
             >
-              Skip question
-            </button>
-            <button
-              type="button"
-              class="otk-pill otk-question-submit"
-              hidden={pending()}
-              onClick={() => void submit()}
-              {...tooltip("Question answers - send the answers given so far.")}
-            >
-              Submit
+              Skip
             </button>
             <RequestDismiss onDismiss={props.onDismiss} />
+            <div class="otk-question-send">
+              <button
+                type="button"
+                class="otk-pill otk-question-submit"
+                hidden={pending() || !form.hasReview ||
+                  form.primary() === "send"}
+                onClick={() => void submit()}
+                {...tooltip(
+                  "Question answers - send the answers given so far.",
+                )}
+              >
+                Send answers so far
+              </button>
+              <PrimaryAction
+                state={primaryState()}
+                class="otk-primary otk-pill otk-question-primary"
+                ref={(element) => {
+                  advance = element;
+                }}
+                onInvoke={() => void answer()}
+                tooltip={form.primary() === "send"
+                  ? "Question - send your answer to the agent."
+                  : "Question - continue to the next question or review your answers before sending."}
+              />
+            </div>
           </div>
         )}
       >
-        <Show
-          when={!pending()}
-          fallback={<QuestionAnswers items={answers()} />}
-        >
+        <Show when={!collapsed()}>
           <Show
-            when={!collapsed()}
-            fallback={
-              <p class="otk-question-text otk-question-peek">
-                {onReview()
-                  ? "Review your answers"
-                  : form.questions[step()]?.text}
-              </p>
-            }
+            when={!pending()}
+            fallback={<QuestionAnswers items={answers()} />}
           >
-            <Tabs
-              label="Questions"
-              tooltip={(tab) =>
-                tab.label === "Confirm"
-                  ? "Answer review - show your answers before sending them."
-                  : `Question ${tab.label} - show this question and its answer choices.`}
-              tabs={[
-                ...form.questions.map((q, index) => ({
-                  label: q.header || `Question ${index + 1}`,
-                  panel: () => questionPanel(index),
-                })),
-                {
-                  label: "Confirm",
-                  panel: () => <QuestionAnswers items={answers()} />,
-                },
-              ]}
-              selected={step()}
-              onSelect={goTo}
-            />
+            <Show when={form.hasReview} fallback={questionPanel(0)}>
+              <TabPanels borrowed tabs={tabs} selected={step()} />
+            </Show>
           </Show>
         </Show>
       </Takeover>

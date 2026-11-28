@@ -103,7 +103,7 @@ export function clearDraft(draft: Draft): Draft {
   return replaceDraftContent(draft, emptyDraft());
 }
 
-const hasInput = (draft: Draft) =>
+export const draftHasInput = (draft: Draft) =>
   !!draft.input || draft.chips.length > 0 || !!draft.editor;
 const isReading = (draft: Draft) => draft.chips.some((chip) => chip.pending);
 
@@ -378,7 +378,7 @@ export function createDrafts(
           const current = owner.draft;
           const reading = rotateWriter(owner);
           owner.reading = value.reading;
-          if (hasInput(current)) {
+          if (draftHasInput(current)) {
             value.saved.draft = current;
             value.reading = reading;
             // Old Recover/X applies only to the copy previously offered.
@@ -576,7 +576,7 @@ export function createDrafts(
         if (input) park({ ...clearDraft(owner.draft), input });
       }
       const reading = rotateWriter(owner);
-      if (hasInput(owner.draft)) {
+      if (draftHasInput(owner.draft)) {
         park(owner.draft, reading);
         assign(key, owner, clearDraft(owner.draft));
       } else owner.revision++; // An old send must not refill the closed view.

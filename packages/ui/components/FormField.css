@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-question-options {
   display: flex;
+  flex: none;
   flex-direction: column;
   align-items: stretch;
-  gap: var(--space-1);
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-control);
+  overflow: clip;
 }
 .otk-form-toggle {
   display: inline-flex;

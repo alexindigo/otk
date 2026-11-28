@@ -67,13 +67,10 @@ test("messages.pending-preview-and-ready-question-copy", {
       contentType: "image/png",
     });
   }
-  await page.locator(".otk-question-options button").click();
-  await page.locator(".otk-question-actions .otk-primary").click();
-  await expect(question.locator("[role=tab]").last()).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
-  await page.locator(".otk-question-actions .otk-primary").click();
+  await question.getByRole("button", { name: /^Continue/ }).click();
+  await expect(question.getByRole("tablist")).toHaveCount(0);
+  await question.getByRole("button", { name: "Send answer", exact: true })
+    .click();
   await reply(page, session.id, "Answer completed.");
   const other = await seed(state, "After question settlement");
   await openSession(state, page, other.id);

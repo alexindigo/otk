@@ -887,8 +887,9 @@ ports; the owner requires no browser, Solid or ranking dependency.
 `createQuestionForm(request, factory?)` owns the framework-free question steps,
 single/multiple option picks and typed own answers. `answers()` derives the wire
 reply from that state; choosing a single option retains unselected typed text.
-The request-keyed form survives view replacement until `forgetQuestionForm(id)`
-after a successful reply. The UI owns focus, collapse and reply progress only.
+The request-keyed form retains its draft, step and collapse across view
+replacement. Only multi-question requests offer review. The request lifetime
+owns retirement and reply progress; the UI adapts focus and forwards intents.
 
 `createTranscriptProjection` owns canonical message/part indexes, ordered reply
 membership, borrowed source segments and queued state. Ordinary part changes

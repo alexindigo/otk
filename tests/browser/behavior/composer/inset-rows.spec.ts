@@ -85,7 +85,7 @@ test.describe("composer takeover inset", () => {
             parseFloat(rowStyle.paddingRight) -
             parseFloat(rowStyle.borderRightWidth);
           const surface = dock.querySelector(
-            ".otk-composer-takeover-layer .otk-takeover > .otk-surface",
+            ".otk-composer-slot .otk-takeover > .otk-surface",
           )!;
           return [
             ".otk-surface-title",

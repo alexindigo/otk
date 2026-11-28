@@ -75,11 +75,12 @@ test(
         });
     };
     const answer = async (index: number) => {
-      await page.locator(".otk-question-options [data-question-row]").nth(index)
+      const dock = page.locator(".otk-question-dock");
+      await dock.locator(".otk-question-options [data-question-row]").nth(index)
         .click();
-      await page.locator(".otk-question-actions .otk-primary").click();
-      await expect(page.locator(".otk-question-dock dl")).toBeVisible();
-      await page.locator(".otk-question-actions .otk-primary").click();
+      await expect(dock.getByRole("tablist")).toHaveCount(0);
+      await dock.getByRole("button", { name: "Send answer", exact: true })
+        .click();
     };
     if (state.controller.info!.version.startsWith("2.")) {
       // Stock V2 keeps Plan until an explicit user switch; plan_exit is not a
