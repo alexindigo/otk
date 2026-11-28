@@ -63,10 +63,6 @@ interface Tally {
   requests: Map<string, number>;
   runStarts: Map<number, number>;
 }
-interface Listing {
-  tasks: Map<string, number>;
-  sum: Tally;
-}
 /** One session's share of its aggregates. */
 interface Contribution {
   counts: EntityCounts;
@@ -131,16 +127,13 @@ export class EntityStates {
   #parents = new Map<string, string>();
   /** Sessions whose only blocker is a permission, with those requests. */
   #graced = new Map<string, readonly string[]>();
-  /** Placement facts from ProjectSummaries: session checkout, checkout forms
-   * and the checkouts of each project. Aggregates update by delta (D57). */
+  /** Placement from ProjectSummaries, independent of task ancestry (D84). */
   #checkoutOf = new Map<string, string>();
-  #listed = new Map<string, Listing>();
-  #projectListings = new Map<string, Listing>();
-  #programListings = new Map<string, Listing>();
+  #checkoutTallies = new Map<string, Tally>();
+  /** Which tasks a checkout can navigate to, not proof of local activity. */
+  #listed = new Map<string, Map<string, number>>();
   #programProjects = new Map<string, readonly string[]>();
   #programOf = new Map<string, string>();
-  #archiveListings = new Map<string, Listing>();
-  #viewsOf = new Map<string, Set<Listing>>();
   #listingRevision = 0;
   #forms = new Map<string, number>();
   #checkoutDependencies = new Map<string, number>();
@@ -157,7 +150,6 @@ export class EntityStates {
   #roots: ReadonlyMap<string, string> = new Map();
   #taskOf = new Map<string, string>();
   #members = new Map<string, Set<string>>();
-  #checkoutsOf = new Map<string, Set<string>>();
   #taskTallies = new Map<string, Tally>();
   #global = tally();
   /** S22: received OTK operations by target session. */
@@ -215,12 +207,9 @@ export class EntityStates {
     this.#graced.clear();
     // ProjectSummaries retains structural placements across user generations.
     this.#listed.clear();
-    this.#projectListings.clear();
-    this.#programListings.clear();
+    this.#checkoutTallies.clear();
     this.#programProjects.clear();
     this.#programOf.clear();
-    this.#archiveListings.clear();
-    this.#viewsOf.clear();
     this.#listingRevision++;
     this.#forms.clear();
     this.#checkoutDependencies.clear();
@@ -231,7 +220,6 @@ export class EntityStates {
     this.#archiveLeaves.clear();
     this.#taskOf.clear();
     this.#members.clear();
-    this.#checkoutsOf.clear();
     this.#taskTallies.clear();
     this.#global = tally();
     this.#operations.clear();
@@ -330,14 +318,14 @@ export class EntityStates {
     const before = this.#roots;
     this.#roots = new Map(next);
     const upserts: EntityState[] = [], removals: string[] = [];
-    const dirty = new Set<string>(), checkouts = new Set<string>();
+    const dirty = new Set<string>();
     for (const root of new Set([...before.keys(), ...next.keys()])) {
       if (before.get(root) === next.get(root)) continue;
       for (const id of this.family.descendants(root)) {
-        this.#assign(id, this.#contribution(id), dirty, checkouts);
+        this.#assign(id, this.#contribution(id), dirty);
       }
     }
-    this.#refreshTasks(dirty, checkouts, upserts, removals);
+    this.#refreshTasks(dirty, upserts, removals);
     if (upserts.length || removals.length) this.publish(upserts, removals);
   }
 
@@ -346,7 +334,7 @@ export class EntityStates {
   }
 
   listed(checkout: string): Iterable<string> {
-    return this.#listed.get(checkout)?.tasks.keys() ?? [];
+    return this.#listed.get(checkout)?.keys() ?? [];
   }
 
   get listingRevision(): number {
@@ -358,15 +346,18 @@ export class EntityStates {
     if (before === checkout) return;
     const upserts: EntityState[] = [];
     const task = this.#taskOf.get(id);
+    const contribution = this.#contribution(id);
     if (before) {
       if (task) this.#list(before, task, -1);
-      this.#checkout(before, upserts);
+      this.#addCheckout(before, contribution, -1);
     }
     if (checkout) {
       this.#checkoutOf.set(id, checkout);
       if (task) this.#list(checkout, task, 1);
-      this.#checkout(checkout, upserts);
+      this.#addCheckout(checkout, contribution, 1);
     } else this.#checkoutOf.delete(id);
+    if (before) this.#checkout(before, upserts);
+    if (checkout) this.#checkout(checkout, upserts);
     if (upserts.length) this.publish(upserts, []);
   }
   /** S21: a checkout's state with its fresh location forms. */
@@ -387,9 +378,6 @@ export class EntityStates {
     for (const leaf of previous) {
       if (next.includes(leaf)) continue;
       this.#projectsOf.get(leaf)?.delete(directory);
-      for (const task of this.listed(leaf)) {
-        this.#includeProject(directory, task, -1);
-      }
     }
     this.#leaves.set(directory, next);
     for (const leaf of next) {
@@ -397,9 +385,6 @@ export class EntityStates {
       const projects = this.#projectsOf.get(leaf) ?? new Set<string>();
       projects.add(directory);
       this.#projectsOf.set(leaf, projects);
-      for (const task of this.listed(leaf)) {
-        this.#includeProject(directory, task, 1);
-      }
     }
     const upserts: EntityState[] = [];
     this.#project(directory, upserts);
@@ -415,26 +400,16 @@ export class EntityStates {
       for (const project of projects) next.set(project, id);
     }
     const dirty = new Set<string>();
-    const change = (project: string, id: string, sign: 1 | -1) => {
-      const listing = this.#listing(this.#programListings, id);
-      for (
-        const task of this.#projectListings.get(project)?.tasks.keys() ?? []
-      ) {
-        this.#include(listing, task, sign);
-      }
-      dirty.add(id);
-    };
     for (const [project, id] of this.#programOf) {
-      if (next.get(project) !== id) change(project, id, -1);
+      if (next.get(project) !== id) dirty.add(id);
     }
     for (const [project, id] of next) {
-      if (this.#programOf.get(project) !== id) change(project, id, 1);
+      if (this.#programOf.get(project) !== id) dirty.add(id);
     }
     this.#programOf = next;
     const upserts: EntityState[] = [], removals: string[] = [];
     for (const id of previous.keys()) {
       if (groups.has(id)) continue;
-      this.#programListings.delete(id);
       const key = entityKey("program", id);
       if (this.#states.delete(key)) removals.push(key);
     }
@@ -473,17 +448,6 @@ export class EntityStates {
     for (const leaf of this.#leaves.get(directory) ?? []) {
       this.#projectsOf.get(leaf)?.delete(directory);
     }
-    const listing = this.#projectListings.get(directory);
-    if (listing) {
-      const program = this.#programOf.get(directory);
-      for (const id of listing.tasks.keys()) {
-        this.#viewsOf.get(id)?.delete(listing);
-        if (program) {
-          this.#include(this.#listing(this.#programListings, program), id, -1);
-        }
-      }
-      this.#projectListings.delete(directory);
-    }
     this.#leaves.delete(directory);
     this.#forms.delete(directory);
     this.#checkoutDependencies.delete(directory);
@@ -520,7 +484,7 @@ export class EntityStates {
     const moved = parent !== entry.parentID;
     const admitted = !this.#own.has(entry.id);
     const previous = this.#states.get(entityKey("session", entry.id));
-    const tasks = new Set<string>(), checkouts = new Set<string>();
+    const tasks = new Set<string>();
     if (moved) {
       if (parent) this.#chain(parent, upserts);
       if (entry.parentID) this.#parents.set(entry.id, entry.parentID);
@@ -563,7 +527,6 @@ export class EntityStates {
           id,
           id === entry.id ? contribution : this.#contribution(id),
           tasks,
-          checkouts,
         );
       }
     }
@@ -579,8 +542,8 @@ export class EntityStates {
           )
       )
     ) tasks.add(task);
-    this.#contribute(entry.id, contribution, tasks, checkouts, upserts);
-    this.#refreshTasks(tasks, checkouts, upserts, removals);
+    this.#contribute(entry.id, contribution, tasks, upserts);
+    this.#refreshTasks(tasks, upserts, removals);
     if (upserts.length || removals.length) this.publish(upserts, removals);
     return verdict;
   }
@@ -591,18 +554,17 @@ export class EntityStates {
     const parent = this.#parents.get(id);
     this.#retire(id, removals);
     if (parent) this.#chain(parent, upserts);
-    const tasks = new Set<string>(), checkouts = new Set<string>();
+    const tasks = new Set<string>();
     for (const member of new Set([id, ...this.family.descendants(id)])) {
       this.#assign(
         member,
         member === id ? contribution : this.#contribution(member),
         tasks,
-        checkouts,
       );
     }
-    this.#contribute(id, contribution, tasks, checkouts, upserts);
+    this.#contribute(id, contribution, tasks, upserts);
     this.#checkoutOf.delete(id);
-    this.#refreshTasks(tasks, checkouts, upserts, removals);
+    this.#refreshTasks(tasks, upserts, removals);
     if (upserts.length || removals.length) this.publish(upserts, removals);
   }
   #contribution(id: string): Contribution {
@@ -630,7 +592,6 @@ export class EntityStates {
     id: string,
     contribution: Contribution,
     tasks: Set<string>,
-    checkouts: Set<string>,
   ): void {
     const before = this.#taskOf.get(id);
     let next: string | undefined;
@@ -644,7 +605,7 @@ export class EntityStates {
     if (before === next) return;
     const checkout = this.#checkoutOf.get(id);
     if (before) {
-      this.#delta(before, contribution, -1, tasks, checkouts);
+      this.#delta(before, contribution, -1, tasks);
       this.#members.get(before)!.delete(id);
       if (checkout) this.#list(checkout, before, -1);
     }
@@ -653,10 +614,9 @@ export class EntityStates {
       const members = this.#members.get(next) ?? new Set<string>();
       members.add(id);
       this.#members.set(next, members);
-      this.#delta(next, contribution, 1, tasks, checkouts);
+      this.#delta(next, contribution, 1, tasks);
       if (checkout) this.#list(checkout, next, 1);
     } else this.#taskOf.delete(id);
-    if (checkout) checkouts.add(checkout);
   }
 
   #delta(
@@ -664,33 +624,24 @@ export class EntityStates {
     value: Contribution,
     sign: 1 | -1,
     tasks: Set<string>,
-    checkouts: Set<string>,
   ): void {
     const sum = this.#taskTallies.get(task) ?? tally();
     this.#taskTallies.set(task, sum);
     add(sum, value, sign);
-    for (const listing of this.#viewsOf.get(task) ?? []) {
-      add(listing.sum, value, sign);
-    }
-    for (const checkout of this.#checkoutsOf.get(task) ?? []) {
-      checkouts.add(checkout);
-    }
     tasks.add(task);
   }
 
   #refreshTasks(
     tasks: Set<string>,
-    checkouts: Set<string>,
     upserts: EntityState[],
     removals: string[],
   ): void {
     for (const id of tasks) {
       if (!this.#members.get(id)?.size) {
         this.#members.delete(id);
-        // Archive placement follows checkout paint below, so its listing may
-        // still need the old task's zero tally during reconciliation.
         const key = entityKey("task", id);
         if (this.#states.delete(key)) removals.push(key);
+        this.#taskTallies.delete(id);
       } else {
         const value = this.#aggregate(
           "task",
@@ -702,89 +653,57 @@ export class EntityStates {
         if (this.#set(value)) upserts.push(value);
       }
     }
-    for (const checkout of checkouts) this.#checkout(checkout, upserts);
-    for (const id of tasks) {
-      if (this.#members.has(id)) continue;
-      this.#taskTallies.delete(id);
-      this.#checkoutsOf.delete(id);
-      this.#viewsOf.delete(id);
-    }
   }
 
-  /** Global is still a flat set of sessions. Other views borrow their tasks. */
+  /** Fan out the single session verdict along independent ancestry and location axes. */
   #contribute(
     id: string,
     before: Contribution,
     tasks: Set<string>,
-    checkouts: Set<string>,
     upserts: EntityState[],
   ): void {
     const after = this.#contribution(id);
     if (JSON.stringify(before) === JSON.stringify(after)) return;
     const task = this.#taskOf.get(id);
     if (task) {
-      this.#delta(task, before, -1, tasks, checkouts);
-      this.#delta(task, after, 1, tasks, checkouts);
+      this.#delta(task, before, -1, tasks);
+      this.#delta(task, after, 1, tasks);
+    }
+    const checkout = this.#checkoutOf.get(id);
+    if (checkout) {
+      this.#addCheckout(checkout, before, -1);
+      this.#addCheckout(checkout, after, 1);
+      this.#checkout(checkout, upserts);
     }
     add(this.#global, before, -1);
     add(this.#global, after, 1);
     const value = this.#aggregate("global", "global", this.#global, 0);
     if (this.#set(value)) upserts.push(value);
   }
-  #listing(values: Map<string, Listing>, id: string): Listing {
-    let value = values.get(id);
-    if (!value) values.set(id, value = { tasks: new Map(), sum: tally() });
-    return value;
-  }
-
-  /** Update a union by reference count, folding a task exactly once. */
-  #include(listing: Listing, task: string, sign: 1 | -1): boolean {
-    const before = listing.tasks.get(task) ?? 0, count = before + sign;
-    if (count) listing.tasks.set(task, count);
-    else listing.tasks.delete(task);
-    if (!!before === !!count) return false;
-    add(listing.sum, this.#taskTallies.get(task)!, sign);
-    if (count) {
-      const views = this.#viewsOf.get(task) ?? new Set<Listing>();
-      views.add(listing);
-      this.#viewsOf.set(task, views);
-    } else this.#viewsOf.get(task)?.delete(listing);
-    return true;
+  #addCheckout(checkout: string, value: Contribution, sign: 1 | -1): void {
+    const total = this.#checkoutTallies.get(checkout) ?? tally();
+    add(total, value, sign);
+    if (
+      total.counts.blocked || total.counts.working || total.counts.finished ||
+      total.counts.unseen || total.dependencies || total.runStarts.size
+    ) this.#checkoutTallies.set(checkout, total);
+    else this.#checkoutTallies.delete(checkout);
   }
 
   #list(checkout: string, task: string, sign: 1 | -1): void {
-    if (!this.#include(this.#listing(this.#listed, checkout), task, sign)) {
-      return;
-    }
-    this.#listingRevision++;
-    const leaves = this.#checkoutsOf.get(task) ?? new Set<string>();
-    if (sign === 1) leaves.add(checkout);
-    else leaves.delete(checkout);
-    this.#checkoutsOf.set(task, leaves);
-    for (const project of this.#projectsOf.get(checkout) ?? []) {
-      this.#includeProject(project, task, sign);
-    }
-    const archive = this.#archiveOf.get(checkout);
-    if (archive) {
-      this.#include(this.#listing(this.#archiveListings, archive), task, sign);
-    }
-  }
-  #includeProject(directory: string, task: string, sign: 1 | -1): void {
-    const changed = this.#include(
-      this.#listing(this.#projectListings, directory),
-      task,
-      sign,
-    );
-    const program = this.#programOf.get(directory);
-    if (changed && program) {
-      this.#include(this.#listing(this.#programListings, program), task, sign);
-    }
+    const tasks = this.#listed.get(checkout) ?? new Map<string, number>();
+    const before = tasks.get(task) ?? 0, count = before + sign;
+    if (count) tasks.set(task, count);
+    else tasks.delete(task);
+    if (tasks.size) this.#listed.set(checkout, tasks);
+    else this.#listed.delete(checkout);
+    if (!!before !== !!count) this.#listingRevision++;
   }
   #checkout(directory: string, upserts: EntityState[]): void {
     const value = this.#aggregate(
       "checkout",
       directory,
-      this.#listing(this.#listed, directory).sum,
+      this.#checkoutTallies.get(directory) ?? tally(),
       this.#forms.get(directory) ?? 0,
       this.#checkoutOperations.get(directory),
       this.#checkoutDependencies.get(directory) ?? 0,
@@ -796,10 +715,13 @@ export class EntityStates {
     }
   }
   #locations(leaves: Iterable<string>) {
+    const members = tally();
     let forms = 0;
     let dependencies = 0;
     const operations: ("working" | "blocked")[] = [];
     for (const leaf of leaves) {
+      const local = this.#checkoutTallies.get(leaf);
+      if (local) add(members, local, 1);
       forms += this.#forms.get(leaf) ?? 0;
       dependencies += this.#checkoutDependencies.get(leaf) ?? 0;
       const operation = this.#checkoutOperations.get(leaf);
@@ -809,16 +731,16 @@ export class EntityStates {
     const operation = state === "blocked" || state === "working"
       ? state
       : undefined;
-    return { forms, operation, dependencies };
+    return { members, forms, operation, dependencies };
   }
   #project(directory: string, upserts: EntityState[]): void {
-    const { forms, operation, dependencies } = this.#locations(
+    const { members, forms, operation, dependencies } = this.#locations(
       this.#leaves.get(directory) ?? [directory],
     );
     const value = this.#aggregate(
       "project",
       directory,
-      this.#listing(this.#projectListings, directory).sum,
+      members,
       forms,
       operation,
       dependencies,
@@ -833,11 +755,11 @@ export class EntityStates {
         this.#leaves.get(directory) ?? [directory]
       ),
     );
-    const { forms, operation, dependencies } = this.#locations(leaves);
+    const { members, forms, operation, dependencies } = this.#locations(leaves);
     const value = this.#aggregate(
       "program",
       id,
-      this.#listing(this.#programListings, id).sum,
+      members,
       forms,
       operation,
       dependencies,
@@ -862,18 +784,12 @@ export class EntityStates {
       ? archiveEntityID(facts)
       : undefined;
     if (before && before !== next) {
-      const listing = this.#listing(this.#archiveListings, before);
-      for (const task of this.listed(directory)) {
-        this.#include(listing, task, -1);
-      }
-      this.#archiveLeaves.get(before)?.delete(directory);
+      const leaves = this.#archiveLeaves.get(before);
+      leaves?.delete(directory);
+      if (!leaves?.size) this.#archiveLeaves.delete(before);
       this.#archiveOf.delete(directory);
     }
     if (next && next !== before) {
-      const listing = this.#listing(this.#archiveListings, next);
-      for (const task of this.listed(directory)) {
-        this.#include(listing, task, 1);
-      }
       const leaves = this.#archiveLeaves.get(next) ?? new Set<string>();
       leaves.add(directory);
       this.#archiveLeaves.set(next, leaves);
@@ -881,16 +797,13 @@ export class EntityStates {
     }
     for (const id of new Set([before, next])) {
       if (!id) continue;
-      let forms = 0;
-      let dependencies = 0;
-      for (const leaf of this.#archiveLeaves.get(id) ?? []) {
-        forms += this.#forms.get(leaf) ?? 0;
-        dependencies += this.#checkoutDependencies.get(leaf) ?? 0;
-      }
+      const { members, forms, dependencies } = this.#locations(
+        this.#archiveLeaves.get(id) ?? [],
+      );
       const value = this.#aggregate(
         "archive",
         id,
-        this.#listing(this.#archiveListings, id).sum,
+        members,
         forms,
         undefined,
         dependencies,

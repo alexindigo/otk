@@ -94,8 +94,10 @@ safe background-error feedback, never a session error. Fresh successful
 inventory or reconnect seeding restores needs-you only for still-pending
 requests. Payload retention does not establish fresh attention or settlement.
 Complete loaded-location inventories retire dropped routing without inventing
-settlement. Rollups include children, but each session's lamp describes only
-that session.
+settlement. Each session lamp describes only that session. Task rollups include
+the whole ancestry task for navigation; checkout and project rollups include
+only sessions placed there by the project identity owner. A foreign helper can
+list its task without bringing the rest of the task's activity into its project.
 
 `sessions.seen` acknowledges the captured displayed terminal, never server time.
 Seen/finish feature v2 retains terminal tokens separately from legacy

@@ -34,11 +34,16 @@ test("attention.lamp-hierarchy-session-own-task-subtree-project-tasks", {
   const crumb = lamp(`[data-crumb=${main}]`);
   const tab = lamp(`[data-tab="${task.id}"]`);
   const project = lamp(`[data-project="${state.directory}"]`);
+  const { entries } = await state.observe<{
+    entries: { id: string; directory: string }[];
+  }>();
+  const directory = entries.find((entry) => entry.id === "tstv1-disp-1")!
+    .directory;
+  const helperProject = lamp(`[data-project=${JSON.stringify(directory)}]`);
   await expect(crumb).toHaveAttribute("data-state", "none");
   await expect(tab).toHaveAttribute("data-state", "blocked");
   await expect(project).toHaveAttribute("data-state", "blocked");
-  // D78: acknowledge the finished local work so the cross-checkout helper
-  // is the only remaining activity in the task and project.
+  // D78/D84: leave only the foreign helper active in the shared task.
   await scenario("release", "tstv1-disp-2");
   await scenario("release", "tstv1-disp-0");
   for (const sessionID of [main, "tstv1-finished", "tstv1-blocked"]) {
@@ -49,10 +54,12 @@ test("attention.lamp-hierarchy-session-own-task-subtree-project-tasks", {
   }
   await expect(crumb).toHaveAttribute("data-state", "none");
   await expect(tab).toHaveAttribute("data-state", "working");
-  await expect(project).toHaveAttribute("data-state", "working");
+  await expect(project).toHaveAttribute("data-state", "none");
+  await expect(helperProject).toHaveAttribute("data-state", "working");
 
   await scenario("release", "tstv1-disp-1");
   await expect(crumb).toHaveAttribute("data-state", "none");
   await expect(tab).toHaveAttribute("data-state", "finished");
-  await expect(project).toHaveAttribute("data-state", "finished");
+  await expect(project).toHaveAttribute("data-state", "none");
+  await expect(helperProject).toHaveAttribute("data-state", "finished");
 });
