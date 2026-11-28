@@ -2,6 +2,7 @@
 import { randomID } from "@otk/protocol";
 import {
   canonicalRequest,
+  createRequestMetadata,
   isSessionID,
   REQUEST_WINDOW_EXPIRED_FACTS,
   requestFailureFacts,
@@ -27,6 +28,7 @@ import {
   RequestFailure,
   RequestReleased,
 } from "./failures.ts";
+const requestMetadata = createRequestMetadata();
 
 /** Preparation reserves identity, not transport authority. Welcome owns windows. */
 export type ClientIntent = Omit<IntentIdentity, "window">;
@@ -218,7 +220,8 @@ export class RequestTracker {
       clientID: this.clientID,
       operations: [...this.#pending.values()].filter((item) =>
         item.state.phase !== "released" &&
-        !item.state.method.startsWith("bootstrap.")
+        !item.state.method.startsWith("bootstrap.") &&
+        !requestMetadata.get(item.state.method)?.privatePayload
       ).map(({ state, params, principal, submitted }) => ({
         state,
         params,

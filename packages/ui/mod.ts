@@ -236,3 +236,4 @@ export {
   registerGlobalForms,
 } from "./components/FormDock.tsx";
 export { registerFilePreviewDialog } from "./components/FilePreview.tsx";
+export { registerProviderDialogs } from "./features/provider-settings.tsx";

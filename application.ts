@@ -69,6 +69,7 @@ import { RequestAttention } from "./core/features/request-attention.ts";
 import { registerDigests } from "./core/features/digests.ts";
 import { NavigationDefault } from "./core/features/navigation-default.ts";
 import { registerProjectEdit } from "./core/features/project-edit.ts";
+import { registerProviders } from "./core/features/providers.ts";
 import { registerSavedBranches } from "./core/features/saved-branches.ts";
 import {
   createCatalogCodecs,
@@ -212,6 +213,7 @@ export async function startApplication(
     );
     registerPrompt(rpc, backend);
     registerProjectEdit(rpc, backend);
+    registerProviders(rpc, backend);
     registerShell(rpc, backend);
     registerCommands(rpc, backend);
     registerHistory(rpc, backend);

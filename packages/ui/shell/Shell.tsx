@@ -17,6 +17,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  For,
   onCleanup,
   onSettled,
   Show,
@@ -96,6 +97,7 @@ import {
   ContainerTemplates,
   OtherContainerSettings,
 } from "../features/program-container-settings.tsx";
+import { ProviderSettings } from "../features/provider-settings.tsx";
 import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
 import Settings from "../components/Settings.tsx";
 import Setup from "../components/Setup.tsx";
@@ -1373,6 +1375,41 @@ export default function Shell(
                               </>
                             )}
                           </Show>
+                          <For
+                            each={sidecars.state.list}
+                            keyed={(server) => server.id}
+                          >
+                            {(server) => (
+                              <Show
+                                when={resources.advertised(
+                                    server().id,
+                                    "providers",
+                                  ) && resources.linked(server().id)
+                                  ? server().connectionVersion
+                                  : undefined}
+                                keyed
+                              >
+                                {(_version) => (
+                                  <ProviderSettings
+                                    controls={resources.providerControls(
+                                      server().id,
+                                    )}
+                                    label={server().label}
+                                    directory={project()?.sidecarId ===
+                                        server().id
+                                      ? actions.selectedEntry()?.directory ??
+                                        project()?.directory
+                                      : undefined}
+                                    observe={(listener) =>
+                                      resources.observeProviders(
+                                        server().id,
+                                        listener,
+                                      )}
+                                  />
+                                )}
+                              </Show>
+                            )}
+                          </For>
                         </>
                       }
                       notifications={

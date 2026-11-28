@@ -26,6 +26,7 @@ export type {
   OperationContext,
   PermissionsCapability,
   PromptCapability,
+  ProvidersCapability,
   QuestionsCapability,
   ResourcesCapability,
   RevertCapability,

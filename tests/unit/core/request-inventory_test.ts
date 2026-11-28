@@ -51,6 +51,7 @@ import * as Core from "../../../core/mod.ts";
 import { PermissionFeature } from "../../../core/features/approvals.ts";
 import { registerDigests } from "../../../core/features/digests.ts";
 import { registerProjectEdit } from "../../../core/features/project-edit.ts";
+import { registerProviders } from "../../../core/features/providers.ts";
 import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
 import { registerSavedBranches } from "../../../core/features/saved-branches.ts";
 import { permissionMigrations, PermissionStore } from "@otk/store";
@@ -316,6 +317,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       "digests",
       "catalogs",
       "projectEdit",
+      "providers",
     ].map((
       name,
     ) => [name, name === "history" ? { entry: () => undefined } : {}])),
@@ -357,6 +359,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       Core.registerRevert,
       registerDigests,
       registerProjectEdit,
+      registerProviders,
     ]
   ) register(rpc, harness);
   registerSavedBranches(rpc, harness, new SavedBranches(f.db));
@@ -471,6 +474,13 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "projects.add",
     "project.settings",
     "project.update",
+    "providers.list",
+    "providers.watch",
+    "providers.start",
+    "providers.status",
+    "providers.complete",
+    "providers.cancel",
+    "providers.account",
     "projects.inactive",
     "projects.move",
     "projects.visit",
@@ -512,11 +522,11 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 42,
-      native: 24,
+      read: 44,
+      native: 28,
       local: 27,
       "prepared-local": 13,
-      lease: 2,
+      lease: 3,
     });
   } finally {
     await terminals.stop();

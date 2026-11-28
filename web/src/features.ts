@@ -29,6 +29,7 @@ import {
   registerPatchTool,
   registerPermissionTakeover,
   registerProjectDialogs,
+  registerProviderDialogs,
   registerQuestionTakeover,
   registerQuestionTool,
   registerReadTool,
@@ -102,6 +103,7 @@ export function applicationUi(): UiRegistries {
   registerGlobalForms(ui.global);
   registerCommandDialogs(ui.dialogs);
   registerProjectDialogs(ui.dialogs);
+  registerProviderDialogs(ui.dialogs);
   registerTaskDialogs(ui.dialogs);
   registerSessionsPanel(ui.panels);
   registerTimelinePanel(ui.panels);
