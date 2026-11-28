@@ -26,14 +26,20 @@ export interface RequestRef extends IntentIdentity {
   id: string;
 }
 export type RequestPhase = "queued" | "running" | "waiting" | "reconciling";
-export type ProgressCode =
-  | "queued"
-  | "working"
-  | "stopping"
-  | "publishing"
-  | "backend-unavailable"
-  | "checking-outcome"
-  | "input-required";
+const progressCodes = [
+  "queued",
+  "working",
+  "stopping",
+  "publishing",
+  "backend-unavailable",
+  "checking-outcome",
+  "prompt-attempted",
+  "input-required",
+] as const;
+export type ProgressCode = typeof progressCodes[number];
+export function isProgressCode(value: unknown): value is ProgressCode {
+  return progressCodes.some((code) => code === value);
+}
 export interface RequestProgress {
   phase: RequestPhase;
   code: ProgressCode;
@@ -208,6 +214,20 @@ export interface OperationContext {
   checkpoint(kind: string, receipt: ReceiptData): Promise<void>;
   /** Yield execution/interactive pressure, then re-queue when readiness/I/O settles. */
   wait?<T>(readiness: Promise<T>): Promise<T>;
+}
+
+/** Decorate only the actual prompt POST; selection and preparation use the original context. */
+export function promptPost(
+  operation?: OperationContext,
+): OperationContext | undefined {
+  if (!operation) return;
+  return {
+    ...operation,
+    async beforeEffect() {
+      await operation.beforeEffect();
+      operation.progress({ phase: "running", code: "prompt-attempted" });
+    },
+  };
 }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function requestRef(value: unknown, bootstrap = false): RequestRef {

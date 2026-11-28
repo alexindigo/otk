@@ -121,6 +121,12 @@
   justify-content: center;
   padding: 0;
 }
+.otk-disclosure-button.is-compact > .otk-disclosure-icon {
+  inline-size: var(--disclosure-gutter);
+  max-inline-size: 100%;
+  min-block-size: 0;
+  aspect-ratio: 1;
+}
 .otk-disclosure-button.has-compact-meta > .otk-disclosure-icon {
   grid-column: disclosure;
 }

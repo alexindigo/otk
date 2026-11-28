@@ -33,6 +33,16 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
   ): boolean;
   rolledBack?(): boolean;
 }): () => void {
+  const recall = commands.register({
+    id: "prompt.recall",
+    title: "Recall",
+    description: "Recall to composer",
+    category: "Transcript",
+    arguments: { type: "object" },
+    context: { kind: "prompt", order: 0 },
+    enabled: (_ctx, target?: ContentTarget) => !!target?.recall,
+    run: (_ctx, target: ContentTarget) => target.recall?.(),
+  });
   const rollback = commands.register({
     id: "prompt.revert",
     title: "Revert from here",
@@ -273,6 +283,7 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
     run: (_ctx, target: SessionContextTarget) => ports.remove(target),
   });
   return () => {
+    recall();
     clearAttention();
     rename();
     saved();

@@ -61,22 +61,23 @@ export async function applySelection(
     raw: NativeSession,
     change: "agent" | "model",
   ) => Promise<void>,
+  beforeChange?: () => Promise<void>,
 ): Promise<NativeSession> {
   const model = await selectionModel(client, raw, input, operation);
-  if (input.agent !== undefined && input.agent !== raw.agent) {
+  const agent = input.agent;
+  const changeAgent = agent !== undefined && agent !== raw.agent;
+  const changeModel = model && (!sameModel(model, raw.model) ||
+    (model.variant ?? "default") !== (raw.model?.variant ?? "default"));
+  if ((changeAgent || changeModel) && beforeChange) await beforeChange();
+  if (changeAgent) {
     await client.effect(
-      (api) =>
-        api.session.switchAgent({ sessionID: raw.id, agent: input.agent! }),
+      (api) => api.session.switchAgent({ sessionID: raw.id, agent }),
       operation,
     );
     raw = { ...raw, agent: input.agent };
     await checkpoint(raw, "agent");
   }
-  if (
-    model &&
-    (!sameModel(model, raw.model) ||
-      (model.variant ?? "default") !== (raw.model?.variant ?? "default"))
-  ) {
+  if (model && changeModel) {
     await client.effect(
       (api) => api.session.switchModel({ sessionID: raw.id, model }),
       operation,

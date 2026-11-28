@@ -294,6 +294,14 @@ export class RequestCoordinator {
     );
     this.#observe(entry);
   }
+  /** Metadata-only writes advance the durable sequence too. Advance the
+   * recipient cursor without requiring a replay of the original request. */
+  #checkpoint(entry: Entry, patch: Partial<RequestRecord>): void {
+    this.#transition(entry, patch);
+    for (const [recipient, ref] of entry.recipients) {
+      this.#snapshot(entry, recipient, ref, true);
+    }
+  }
   #refresh(
     entry: Entry,
     current = this.options.receipts.get(entry.record),
@@ -316,6 +324,14 @@ export class RequestCoordinator {
     }
   }
   #progress(entry: Entry, progress: RequestProgress): void {
+    // Keep the exact prompt POST witness in resumable metadata when the
+    // generic coordinator later yields or reacquires its working turn.
+    if (
+      progress.code === "working" &&
+      entry.record.progress_code === "prompt-attempted"
+    ) {
+      progress = { ...progress, code: "prompt-attempted" };
+    }
     if (terminal(entry.record)) {
       if (entry.record.state === "succeeded" && entry.policy.kind === "read") {
         this.#emit(entry, {
@@ -705,7 +721,7 @@ export class RequestCoordinator {
       beforeEffect: () => {
         entry.controller.signal.throwIfAborted();
         if (entry.record.dispatched_at === null) {
-          this.#transition(entry, {
+          this.#checkpoint(entry, {
             dispatched_at: this.#now(),
             owner_run: this.#run,
           });
@@ -720,7 +736,7 @@ export class RequestCoordinator {
         if (kind !== encoded.kind) {
           throw new TypeError("Checkpoint kind mismatch");
         }
-        this.#transition(
+        this.#checkpoint(
           entry,
           this.#receipt(entry.policy.checkpoint(receipt)),
         );

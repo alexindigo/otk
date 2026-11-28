@@ -267,9 +267,11 @@ test.describe("native picker choices", () => {
           hasText: "did not provide a way to confirm its message",
         }),
       ).toHaveCount(1);
-      await expect(page.locator(".otk-composer-notice")).not.toContainText(
-        "did not provide a way to confirm its message",
-      );
+      await expect(
+        page.locator(".otk-composer-notice").filter({
+          hasText: "did not provide a way to confirm its message",
+        }),
+      ).toHaveCount(0);
     } else await expect(prompt(page)).toHaveValue("");
     await prompt(page).press("!");
     await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");

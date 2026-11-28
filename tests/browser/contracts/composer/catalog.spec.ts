@@ -31,7 +31,7 @@ for (
         };
         const observe = () =>
           state.observe<{ sent: PromptInput[]; calls: number }>();
-        const scenario = (action: "fail" | "release") =>
+        const scenario = (action: "fail" | "release" | "succeed") =>
           state.controller.call("scenario", {
             lease: state.lease.lease,
             action,
@@ -80,6 +80,7 @@ for (
             );
           expect((await observe()).sent).toHaveLength(1);
           await scenario("release");
+          await scenario("succeed");
           await prompt(page).fill("Send the later explicit choice");
           await prompt(page).press("Enter");
           await expect.poll(async () => (await observe()).sent).toHaveLength(2);

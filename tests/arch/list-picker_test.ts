@@ -152,7 +152,7 @@ Deno.test("ListPicker uses shared owners and prompt selection flows through one 
     prompt.includes("feature.submit?.(draft, parts, selection, draftSend)"),
   );
   assert(
-    /props\.onSubmit\(parts, draft\.mode, selection, draftSend\)/.test(
+    /props\.onSubmit\(\s*parts,\s*draft\.mode,\s*selection,\s*draftSend,/.test(
       prompt,
     ),
   );

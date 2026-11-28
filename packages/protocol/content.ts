@@ -392,6 +392,8 @@ export interface UserMessage {
   sessionID: string;
   role: "user";
   source?: NativeSource;
+  /** An inbox item is durable input, not yet a committed transcript prompt. */
+  inbox?: { delivery: import("./rpc.ts").PromptDelivery };
   /** Provider chronology; IDs and copied timestamps need not be ordered. */
   sourceOrder?: number;
   /** Context is visible, but never a user prompt or composer-selection anchor. */
