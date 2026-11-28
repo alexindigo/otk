@@ -14,7 +14,7 @@ const toggle = (locator: Locator) =>
 const taskToggle = (page: Page) =>
   page.getByRole("button", { name: /^Execution,/ });
 const ungrouped = (page: Page) =>
-  page.getByRole("button", { name: /^Not in a task,/ });
+  page.getByRole("button", { name: /^Discovered,/ });
 
 async function geometry(locator: Locator) {
   return await locator.evaluate((node) => {
@@ -267,10 +267,20 @@ test.describe("virtual session trees", () => {
       await search.fill("");
       const preview = row(page, "tstv1-preview");
       await preview.click();
-      await expect(page.locator(".otk-tab[data-preview=true]")).toContainText(
-        "Idle preview",
+      await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
+        "aria-selected",
+        "true",
       );
       await preview.dblclick();
+      await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      await page.getByRole("button", { name: "Add to task", exact: true })
+        .click();
+      await page.getByRole("button", { name: "New task...", exact: true })
+        .click();
+      await page.locator(".otk-tab input").press("Enter");
       await expect(
         page.locator(".otk-tab[data-kind=task]").filter({
           hasText: "Idle preview",

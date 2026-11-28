@@ -146,7 +146,7 @@ Deno.test("one project owner routes nested members, persisted tasks and promotio
   tabs.update(owner.input("/tree"));
   assertEquals(
     new Set(tabs.tabs().map((t) => t.id)),
-    new Set([entry.id, task.id]),
+    new Set(["discovered", task.id]),
   );
   tabs.observeSelection(entry.id);
   assertEquals(tabs.entry(entry.id)?.directory, "/tree/src");

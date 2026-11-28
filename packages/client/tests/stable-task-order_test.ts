@@ -120,13 +120,13 @@ Deno.test("explicit saved task moves reorder both borrowers, arrivals append and
     assertEquals(f.ids(), ["b", "a", "c"]);
     f.inbox.tasks = f.inbox.tasks.filter((t) => t.id !== "a");
     f.update();
-    assertEquals(f.ids(), ["b", "c"]);
+    assertEquals(f.ids(), ["b", "c", "discovered"]);
   } finally {
     f.tabs.stop();
   }
 });
 
-Deno.test("phantom tabs seed immutable creation order, never newest activity", () => {
+Deno.test("Discovered stays last and retains all its roots when activity changes", () => {
   const f = fixture();
   try {
     f.tabs.stop();
@@ -141,10 +141,12 @@ Deno.test("phantom tabs seed immutable creation order, never newest activity", (
       entries: f.entries.toReversed(),
       inbox: f.inbox,
     });
-    assertEquals(tabs.tabs().map((t) => t.id), ["a", "b"]);
+    assertEquals(tabs.tabs().map((t) => t.id), ["discovered"]);
+    assertEquals(tabs.discovered()?.count, 2);
     f.entries[1].timeUpdated = 999999;
     tabs.update({ directory: "/p", entries: f.entries, inbox: f.inbox });
-    assertEquals(tabs.tabs().map((t) => t.id), ["a", "b"]);
+    assertEquals(tabs.tabs().map((t) => t.id), ["discovered"]);
+    assertEquals(tabs.discovered()?.status, "blocked");
     tabs.stop();
   } finally {
     f.tabs.stop();

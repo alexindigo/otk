@@ -30,19 +30,17 @@ test("menus.current-session-omits-noops-background-open-and-task-promotion", {
     const selector of [
       ".otk-user-bubble",
       ".otk-messages",
-      '[data-tab="tstv1-otk"]',
       '[data-crumb="tstv1-otk"]',
       '[data-session="tstv1-otk"]',
     ]
   ) {
     await rightClick(page, selector, selector === ".otk-messages");
     expect(await menuLabels(page)).not.toContain("Open");
-    expect(await menuLabels(page)).toContain("Pin as task");
+    expect(await menuLabels(page)).toContain("Add to task...");
     await dismiss(page);
   }
   for (
     const selector of [
-      '[data-tab="tstv1-second"]',
       '[data-session="tstv1-second"]',
     ]
   ) {
@@ -54,7 +52,9 @@ test("menus.current-session-omits-noops-background-open-and-task-promotion", {
   expect(await groups(page)).toEqual([["Copy prompt"], sessionActions]);
   await dismiss(page);
   await rightClick(page, ".otk-messages", true);
-  await pick(page, "Pin as task");
+  await pick(page, "Add to task...");
+  await page.getByRole("button", { name: "New task...", exact: true }).click();
+  await page.locator(".otk-tab input").press("Escape");
   await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(1);
   const tasks = await state.product("tasks.list", {
     directory: state.directory,
@@ -72,7 +72,7 @@ test("menus.current-session-omits-noops-background-open-and-task-promotion", {
     await rightClick(page, selector, selector === ".otk-messages");
     expect(
       (await menuLabels(page)).filter((label) =>
-        ["Open", "Open as task", "Pin as task"].includes(label)
+        ["Open", "Add to task..."].includes(label)
       ),
     ).toEqual([]);
     await dismiss(page);
@@ -83,9 +83,9 @@ test("menus.current-session-omits-noops-background-open-and-task-promotion", {
   await expect(page.locator('[data-message="second-message"]')).toBeVisible();
   await rightClick(page, '[data-session="tstv1-otk"]');
   expect(await menuLabels(page)).toContain("Open");
-  expect(await menuLabels(page)).toContain("Open as task");
-  expect(await menuLabels(page)).not.toContain("Pin as task");
-  await pick(page, "Open as task");
+  expect(await menuLabels(page)).toContain("Move to task...");
+  expect(await menuLabels(page)).not.toContain("Add to task...");
+  await pick(page, "Open");
   await expect(page).toHaveURL(/\/tstv1-otk$/);
   await expect(page.locator(`[data-tab="${tasks[0].id}"]`)).toHaveAttribute(
     "aria-selected",
@@ -220,6 +220,9 @@ test(
     const created =
       (await state.observe<{ entries: { id: string }[] }>()).entries;
     expect(created).toHaveLength(before + 1);
+    const tasksBeforeAdd = await state.product("tasks.list", {
+      directory: state.directory,
+    });
     await openSession(state, page, "tstv1-otk");
     await rightClick(page, ".otk-messages", true);
     expect(await groups(page)).toEqual([sessionActions, appActions]);
@@ -263,8 +266,13 @@ test(
     await expect(page).toHaveURL(/\/tstv1-otk$/);
     await expect(page.locator('[data-message="otk-message"]')).toBeVisible();
     await rightClick(page, ".otk-messages", true);
-    await pick(page, "Pin as task");
-    await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(1);
+    await pick(page, "Add to task...");
+    await page.getByRole("button", { name: "New task...", exact: true })
+      .click();
+    await page.locator(".otk-tab input").press("Escape");
+    await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(
+      tasksBeforeAdd.length + 1,
+    );
     expect(
       (await state.product("tasks.list", { directory: state.directory })).some(
         (task) => task.sessions.includes("tstv1-otk"),

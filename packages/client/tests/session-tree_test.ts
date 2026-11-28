@@ -80,7 +80,6 @@ Deno.test("session tree preserves task order and parent ownership without duplic
     [
       ["first", [["root", 0], ["helper", 1], ["nested", 2]]],
       ["second", [["other", 0]]],
-      ["Not in a task", []],
       ["Task unavailable", [["orphan", 0]]],
     ],
   );
@@ -89,7 +88,7 @@ Deno.test("session tree preserves task order and parent ownership without duplic
       task("root task", ["root"]),
       task("helper task", ["helper"], 1),
     ], "/project").map((g) => g.rows.map((r) => r.session.id)),
-    [["root", "helper", "nested"], ["other"], ["orphan"]],
+    [["root", "helper", "nested"], ["orphan"], ["other"]],
   );
 });
 Deno.test("session title search retains matching ancestry, excludes unrelated descendants and never hides cyclic or missing-parent rows", () => {

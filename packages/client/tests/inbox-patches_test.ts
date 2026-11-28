@@ -298,7 +298,7 @@ Deno.test("Sessions grouping joins independent hierarchy and in-place task publi
     const group = () => rows().find((row) => row.kind === "session")?.group;
     assertEquals(group(), "membership-pending");
     entries = [{ ...entry, hierarchy: rowFirst ? assigned : unassigned }];
-    assertEquals(group(), rowFirst ? "membership-pending" : "");
+    assertEquals(group(), rowFirst ? "membership-pending" : "discovered");
     model.receive({
       t: "inbox.patch",
       generation: "a",
@@ -312,7 +312,7 @@ Deno.test("Sessions grouping joins independent hierarchy and in-place task publi
       rows().find((row) => row.kind === "heading" && row.group === "t")?.title,
       "Renamed",
     );
-    assertEquals(group(), rowFirst ? "t" : "");
+    assertEquals(group(), rowFirst ? "t" : "discovered");
     if (!rowFirst) entries = [{ ...entry, hierarchy: assigned }];
     assertEquals(group(), "t");
     model.stop();

@@ -56,7 +56,7 @@ function snapshot(): InboxSnapshot {
     pathTemplates: [],
   };
 }
-Deno.test("task ownership counts only its own sessions; dependency-only phantoms retire at zero", () => {
+Deno.test("task and Discovered lamps count only their own sessions and dependencies", () => {
   const inbox = snapshot(), rows = [entry(), entry("tstv1-other")];
   inbox.tasks = [{
     id: "task",
@@ -68,17 +68,16 @@ Deno.test("task ownership counts only its own sessions; dependency-only phantoms
   const entries = fixtureEntries(rows, inbox.tasks);
   const tabs = createTabs(() => Promise.resolve(inbox.tasks[0]));
   const session = (id: string) => entityKey("session", id);
-  const tab = (id: string, kind: "task" | "session") =>
+  const tab = (id: string, kind: "task" | "discovered") =>
     entityKey("task", taskEntityID(kind, id));
   inbox.entities = {
     [session(entries[0].id)]: entity("session", entries[0].id, 2),
     [session(entries[1].id)]: entity("session", entries[1].id, 1),
     [tab("task", "task")]: entity("task", taskEntityID("task", "task"), 2),
-    [tab(entries[1].id, "session")]: entity(
-      "task",
-      taskEntityID("session", entries[1].id),
-      1,
-    ),
+    [tab("/p", "discovered")]: {
+      ...entity("task", taskEntityID("discovered", "/p"), 1),
+      discovered: { roots: 1, members: 1 },
+    },
   };
   const store = createEntityStateStore({ read: () => inbox.entities });
   assertEquals(entityState(store, session(entries[0].id)), "none");
@@ -89,13 +88,13 @@ Deno.test("task ownership counts only its own sessions; dependency-only phantoms
   assertEquals(
     tabs.tabs().map((tab) => [tab.id, tab.status, tab.dependencies]),
     [
-      ["tstv1-other", "dependencies", 1],
       ["task", "dependencies", 2],
-    ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      ["discovered", "dependencies", 1],
+    ],
   );
   const {
     [session(entries[1].id)]: _session,
-    [tab(entries[1].id, "session")]: _tab,
+    [tab("/p", "discovered")]: _tab,
     ...remaining
   } = inbox.entities;
   inbox.entities = remaining;

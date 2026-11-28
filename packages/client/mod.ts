@@ -186,7 +186,11 @@ export {
   welcomeCapabilities,
 } from "@otk/protocol";
 export { contextMeter } from "./context-meter.ts";
-export { createTaskActions, type TaskActions } from "./task-actions.ts";
+export {
+  createTaskActions,
+  createTaskPickerIntent,
+  type TaskActions,
+} from "./task-actions.ts";
 export {
   taskBreadcrumbs,
   type TaskCrumb,

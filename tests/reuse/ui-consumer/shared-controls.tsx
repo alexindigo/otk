@@ -1074,7 +1074,6 @@ export function SecondaryFailures(
     delivery: { send: deliverFixturePrompt },
     directory: () => Promise.resolve("/project"),
     inbox,
-    tabs: () => ({ ensureTask: () => Promise.withResolvers<never>().promise }),
     report: (error) => setDiagnostic(errorMessage(error)),
   });
   return (

@@ -542,8 +542,9 @@ test(
       );
       await expect(page).toHaveTitle(/Fixture app/);
       await expect(
-        page.getByRole("tablist", { name: "Tasks and active sessions" }),
-      ).toContainText("Release checklist");
+        page.getByRole("tablist", { name: "Tasks and discovered sessions" })
+          .getByRole("tab", { name: /Discovered/ }),
+      ).toHaveAttribute("aria-selected", "true");
       await expect(page.getByRole("navigation", { name: "Task sessions" }))
         .toContainText("Release checklist");
       await capture("renamed");

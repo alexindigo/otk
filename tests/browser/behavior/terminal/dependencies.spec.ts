@@ -47,7 +47,7 @@ for (const theme of ["otk-dark", "otk-light"]) {
       });
       const taskLamp = () =>
         page.locator(`[data-tab="${task.id}"] .otk-status-light`);
-      const phantom = () => page.locator(`[data-tab="${b.id}"]`);
+      const phantom = () => page.locator('[data-tab="discovered"]');
       const project = () =>
         page.locator(
           `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
@@ -353,8 +353,14 @@ for (const theme of ["otk-dark", "otk-light"]) {
           "data-state",
           "none",
         );
-        await sessionContext(page, `[data-tab="${b.id}"]`, "session.close");
-        await expect(phantom()).toHaveCount(0);
+        await phantom().click();
+        const discoveredPage = page.locator(".otk-discovered-page");
+        const destination = discoveredPage.locator(`[data-session="${b.id}"]`);
+        await expect(page.locator(`[data-crumb="${b.id}"]`).or(destination))
+          .toBeVisible();
+        if (await destination.isVisible()) await destination.click();
+        await sessionContext(page, `[data-crumb="${b.id}"]`, "session.close");
+        await expect(phantom()).toBeVisible();
         await expect(taskLamp()).toHaveAttribute("data-state", "dependencies");
         for (const terminal of shared) {
           await state.product("terminal.close", {

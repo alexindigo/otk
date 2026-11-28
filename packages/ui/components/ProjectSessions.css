@@ -98,3 +98,25 @@
   align-items: center;
   margin-block-start: var(--space-1);
 }
+.otk-discovered-help {
+  grid-row: error;
+  margin-block: var(--space-4) var(--space-3);
+  color: var(--otk-fg-2);
+  max-inline-size: 76ch;
+}
+.otk-discovered-add {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding-inline: var(--space-2);
+  min-block-size: var(--row-compact);
+  border-radius: var(--radius-row);
+  opacity: 0;
+}
+.otk-session-row:is(:hover, :focus-within) .otk-discovered-add {
+  opacity: 1;
+}
+.otk-discovered-add svg {
+  inline-size: var(--icon-compact);
+  block-size: var(--icon-compact);
+}

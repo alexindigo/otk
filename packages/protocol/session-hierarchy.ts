@@ -6,11 +6,13 @@ export interface SessionHierarchyNode {
   familyID: string;
   /** Proven parentless human root; absent for unresolved or cyclic ancestry. */
   rootID?: string;
+  /** Native location of the proven root, not the helper's checkout. */
+  rootDirectory?: string;
   ancestry: "complete" | "unresolved" | "cyclic";
   anchorID: string;
   projectDirectory: string;
   taskID?: string;
-  /** Only proven roots with no task get the unchanged legacy visibility rule. */
+  /** One authoritative verdict shared by the whole proven subtree. */
   membership?: TaskMembership;
   taskDirectory?: string;
   /** Name of the owning task, even when the task's checkout is not leased. */
@@ -21,7 +23,6 @@ export interface SessionHierarchyNode {
 export type TaskMembership = { kind: "pending" } | {
   kind: "unassigned";
   rootID: string;
-  visibility: "legacy";
 } | { kind: "assigned"; taskID: string; taskDirectory: string; rootID: string };
 
 /** An ordered task anchor is a destination only after the owner proves it. */
@@ -36,17 +37,25 @@ export function isAssignedTaskRoot(
     member.rootID === sessionID;
 }
 
-/** The only session-backed tab eligibility: proven unassigned, legacy policy. */
-export function legacyUnassignedRoot(
-  member?: TaskMembership,
+/** The discovered family of a session, including helpers across checkouts. */
+export function discoveredRootID(
+  node?: SessionHierarchyNode,
 ): string | undefined {
-  return member?.kind === "unassigned" && member.visibility === "legacy"
-    ? member.rootID
+  const member = node?.membership;
+  return node?.ancestry === "complete" && member?.kind === "unassigned" &&
+      member.rootID === node.rootID
+    ? node.rootID
     : undefined;
 }
 
-/** The unassigned policy lives here until the replacement is decided.
- * A missing parent, cycle or omitted node is never unassigned. */
+export function isDiscoveredRoot(
+  node: SessionHierarchyNode | undefined,
+  id: string,
+): boolean {
+  return discoveredRootID(node) === id;
+}
+
+/** A missing parent, cycle or omitted node is never unassigned. */
 function membership(rootID?: string, task?: TaskRecord): TaskMembership {
   return !rootID ? { kind: "pending" } : task
     ? {
@@ -55,7 +64,7 @@ function membership(rootID?: string, task?: TaskRecord): TaskMembership {
       taskDirectory: task.directory,
       rootID,
     }
-    : { kind: "unassigned", rootID, visibility: "legacy" };
+    : { kind: "unassigned", rootID };
 }
 export interface HierarchySession {
   id: string;
@@ -179,6 +188,9 @@ export function projectSessionHierarchy(
     return [entry.id, {
       ...family,
       membership: membership(family.rootID, owner),
+      ...(family.rootID
+        ? { rootDirectory: byID.get(family.rootID)?.directory }
+        : {}),
       anchorID: anchors.get(entry.id)!,
       projectDirectory: projects.get(entry.id)!,
       ...(owner

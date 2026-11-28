@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  discoveredRootID,
   type IndexMetadata,
   sessionAncestors,
   type SessionListRow,
@@ -11,6 +12,8 @@ import {
 import { publishedTaskGroups } from "./tab-groups.ts";
 import { treePaths } from "./tree-paths.ts";
 import { type CollectionState, collectionState } from "./collection-state.ts";
+import type { InboxStatus } from "./inbox.ts";
+import { compareDiscovery } from "./entity-state.ts";
 export type { SessionListRow } from "@otk/protocol";
 
 /** Readiness of an injected standalone snapshot, not of the live list resource. */
@@ -29,6 +32,32 @@ type SessionTreeBranch = {
   target: SessionTreeTarget;
 };
 export type SessionTreeItem = SessionTreeBranch & { path: boolean[] };
+
+/** Keep each native subtree intact when ranking the Discovered page by attention. */
+export function discoveredSessionRows(
+  rows: readonly SessionListRow[],
+  rank: (id: string) => { status: InboxStatus; time: number },
+): SessionListRow[] {
+  type Branch = { rows: SessionListRow[]; status: InboxStatus; time: number };
+  const branches: Branch[] = [];
+  let branch: Branch | undefined;
+  for (const row of rows) {
+    if (row.kind !== "session" || row.group !== "discovered") continue;
+    if (!branch || row.depth === 0) {
+      branch = { rows: [], ...rank(row.id) };
+      branches.push(branch);
+    }
+    branch.rows.push(row);
+  }
+  return branches.sort(compareDiscovery)
+    .flatMap((branch, index) =>
+      branch.rows.map((row, at) =>
+        at === 0 && row.kind === "session"
+          ? { ...row, position: index + 1, size: branches.length }
+          : row
+      )
+    );
+}
 
 /** A view over the existing preorder, not a second hierarchy or task owner. */
 export function sessionTreeView(
@@ -55,10 +84,14 @@ export function sessionTreeView(
         sidecarId: scope.sidecarId,
         kind: row.kind === "session"
           ? "session"
-          : row.group
+          : row.group && row.group !== "discovered"
           ? "task"
           : "ungrouped",
-        id: row.kind === "session" ? row.id : row.group || scope.directory,
+        id: row.kind === "session"
+          ? row.id
+          : row.group === "discovered"
+          ? scope.directory
+          : row.group || scope.directory,
       },
     };
     const expanded = (row.kind === "heading" || hasChildren)
@@ -114,9 +147,17 @@ export function sessionTree<T extends SessionStructure>(
   taskOrder?: readonly string[],
 ): SessionTreeGroup<T>[] {
   const scopes = new Set(directories);
+  const all = new Map(entries.map((entry) => [entry.id, entry]));
+  const discovered = (entry: T) => {
+    const id = discoveredRootID(entry.hierarchy);
+    return !!id &&
+      scopes.has(
+        entry.hierarchy?.rootDirectory ?? all.get(id)?.directory ?? "",
+      );
+  };
   const sessions = entries.filter((entry) => {
     const member = entry.hierarchy?.membership;
-    return scopes.has(entry.directory) ||
+    return scopes.has(entry.directory) || discovered(entry) ||
       member?.kind === "assigned" && scopes.has(member.taskDirectory);
   }).sort((a, b) => (a.timeCreated ?? 0) - (b.timeCreated ?? 0));
   const byID = new Map(sessions.map((e) => [e.id, e]));
@@ -141,8 +182,8 @@ export function sessionTree<T extends SessionStructure>(
     // not unassigned.
     return id && taskByID.has(id)
       ? id
-      : entry.hierarchy?.membership?.kind === "unassigned"
-      ? ""
+      : discovered(entry)
+      ? "discovered"
       : pending;
   };
   const buckets = new Map<string, T[]>();
@@ -159,12 +200,11 @@ export function sessionTree<T extends SessionStructure>(
         (group.launchable || group.members.length > 0)
       )
     ).map((t) => ({ id: t.id, title: t.name })),
-    {
-      id: "",
-      title: "Not in a task",
-    },
     ...(buckets.has(pending)
       ? [{ id: pending, title: "Task unavailable" }]
+      : []),
+    ...(buckets.has("discovered")
+      ? [{ id: "discovered", title: "Discovered" }]
       : []),
   ].map((group) => {
     const members = buckets.get(group.id) ?? [];
