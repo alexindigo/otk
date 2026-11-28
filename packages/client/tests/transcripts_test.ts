@@ -18,6 +18,11 @@ import { createTranscripts, type TranscriptClock } from "../transcripts.ts";
 import { SidecarConnection } from "../connection.ts";
 import { RequestReleased } from "../failures.ts";
 import {
+  notificationFailure,
+  operationFailureNote,
+  type OperationReportPort,
+} from "../failure-features.ts";
+import {
   connectRequests,
   fixtureFailure,
   type FixtureRequest,
@@ -76,6 +81,7 @@ function fixture(
   entry: (id: string) => import("@otk/protocol").IndexEntry | undefined = () =>
     undefined,
   entities?: ReturnType<typeof createEntityStateStore>,
+  reportOperation?: OperationReportPort,
 ) {
   const time = clock();
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
@@ -101,6 +107,7 @@ function fixture(
     entry: (_sidecar, id) => entry(id),
     clock: time.value,
     entities: entities ? () => entities : undefined,
+    reportOperation,
   });
   const messages = (id: string, count = 80): Message[] =>
     Array.from({ length: count }, (_, i) => ({
@@ -449,6 +456,90 @@ for (const [scenario, name] of Object.entries(replayCases)) {
     }
   });
 }
+
+Deno.test("response recovery reports one unavailable episode per message", async () => {
+  const reports: string[] = [], retired: string[] = [];
+  const f = fixture(policy, undefined, undefined, (report) => {
+    const note = operationFailureNote(report);
+    assert(note);
+    assertEquals(note.operation?.sessionID, "a");
+    assertEquals(
+      notificationFailure(note)?.heading,
+      "Refreshing response failed",
+    );
+    reports.push(note.id);
+    return () => {
+      retired.push(note.id);
+    };
+  });
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply(0, 1);
+    const transcript = f.owner.get(target("a"))!;
+    const messageID = "a-000";
+    let seq = 0;
+    const receive = (
+      partID: string,
+      generation: number,
+      state: "recovering" | "unavailable" | "ready",
+    ) =>
+      f.owner.receive("server", {
+        t: "content",
+        sessionID: "a",
+        clock: { epoch: "fixture", seq: ++seq },
+        event: { op: "stream.recovery", messageID, partID, generation, state },
+      }, true);
+    const snapshot = async (generation: number) => {
+      const pending = transcript.refetch();
+      const request = f.requests.shift();
+      assert(request);
+      const page = fixturePage("a", f.messages("a", 1));
+      page.from = page.clock = { epoch: "fixture", seq };
+      page.recovering = ["text", "reasoning"].map((partID) => ({
+        messageID,
+        partID,
+        generation,
+        state: "unavailable" as const,
+      }));
+      replyRequest(f.connection.rpc, request, page);
+      await pending;
+    };
+
+    receive("text", 1, "recovering");
+    assertEquals(reports.length, 0);
+    receive("text", 1, "unavailable");
+    receive("reasoning", 1, "unavailable");
+    receive("text", 1, "unavailable");
+    await snapshot(1);
+    assertEquals(reports.length, 1);
+    assertEquals(retired, []);
+
+    receive("text", 2, "recovering");
+    receive("text", 1, "unavailable");
+    assertEquals(retired, [reports[0]]);
+    assertEquals(reports.length, 1);
+    receive("reasoning", 2, "recovering");
+    receive("text", 2, "unavailable");
+    receive("reasoning", 2, "unavailable");
+    assertEquals(reports.length, 2);
+    receive("text", 2, "ready");
+    assertEquals(retired, [reports[0]]);
+    receive("reasoning", 2, "ready");
+    assertEquals(retired, reports);
+
+    await snapshot(3);
+    assertEquals(reports.length, 3);
+    assertEquals(new Set(reports).size, 3);
+    f.owner.stop();
+    assertEquals(retired, reports);
+  } finally {
+    f.stop();
+  }
+});
 
 Deno.test("activity disclosure intent outlives step removal but not deletion of the reply", async () => {
   const f = fixture(policy);

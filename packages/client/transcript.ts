@@ -554,6 +554,63 @@ export function createTranscript(
   const state = currentStore.state;
   const subscribe = (listener: (value: TranscriptState) => void) =>
     binding.subscribe(() => listener(state));
+  const recoveryReports = new Map<
+    string,
+    { generation: number; retire?: () => void }
+  >();
+  const syncRecoveryReports = (recovering: TranscriptState["recovering"]) => {
+    if (!reportOperation || (!recovering.length && !recoveryReports.size)) {
+      return;
+    }
+    // The native checkpoint belongs to a message; its state fans out by part.
+    // A newer attempt supersedes stale parts of the prior generation.
+    const episodes = new Map<
+      string,
+      { generation: number; unavailable: boolean }
+    >();
+    for (const part of recovering) {
+      const current = episodes.get(part.messageID);
+      const unavailable = part.state === "unavailable";
+      if (!current || part.generation > current.generation) {
+        episodes.set(part.messageID, {
+          generation: part.generation,
+          unavailable,
+        });
+      } else if (part.generation === current.generation && unavailable) {
+        current.unavailable = true;
+      }
+    }
+    for (const [messageID, report] of recoveryReports) {
+      const current = episodes.get(messageID);
+      if (current?.unavailable && current.generation === report.generation) {
+        continue;
+      }
+      recoveryReports.delete(messageID);
+      report.retire?.();
+    }
+    for (const [messageID, current] of episodes) {
+      if (!current.unavailable || recoveryReports.has(messageID)) continue;
+      const retire = reportOperation(operationFailure(
+        new RequestFailure({
+          code: "messages.recovery-unavailable",
+          retry: "new-intent",
+          diagnosticID: randomID(),
+        }),
+        {
+          severity: "recovery",
+          facts: {
+            actionLabel: "Refreshing response",
+            target,
+            reason: "OTK could not reload the latest response content.",
+          },
+        },
+      ));
+      recoveryReports.set(messageID, {
+        generation: current.generation,
+        retire: retire || undefined,
+      });
+    }
+  };
   let updating = false;
   const setState = (change: (draft: TranscriptState) => void) => {
     // Applying a page's attention events can synchronously notify this owner.
@@ -573,6 +630,7 @@ export function createTranscript(
     state.records = projection.state.records;
     state.appendRevision = projection.state.appendRevision;
     sources.sync();
+    const previousRecovery = state.recovering;
     state.recovering = state.content.recovering ?? [];
     state.presence = state.messageIDs.length || (creation && creationHasMessage)
       ? "messages"
@@ -587,6 +645,9 @@ export function createTranscript(
     state.pageLoading = state.paging || state.loading;
     state.session = state.info;
     state.revision++;
+    if (state.recovering !== previousRecovery) {
+      syncRecoveryReports(state.recovering);
+    }
     binding.update((draft) => {
       draft.revision = state.revision;
     });
