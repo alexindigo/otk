@@ -1153,6 +1153,71 @@ test("D79: project and task retain the oldest current native run, not the last u
   assertEquals(starts(), [undefined, undefined]);
 });
 
+test("D79: shell-only work supplies its live clock to every task location", () => {
+  const o = owner();
+  const helper = {
+    ...base,
+    id: "helper",
+    directory: "/other",
+    parentID: base.id,
+  };
+  const task = taskEntityID("session", base.id);
+  o.states.project("/repo", ["/p"]);
+  o.states.project("/other", ["/other"]);
+  o.states.member(base.id, "/p");
+  o.states.member(helper.id, "/other");
+  o.put(helper);
+  const oldest = {
+    id: "shell-a",
+    kind: "shell",
+    label: "Shell",
+    title: "A",
+    startedAt: 10,
+  } as const;
+  const newest = { ...oldest, id: "shell-b", startedAt: 30 };
+  const execution = {
+    ...oldest,
+    id: "run",
+    kind: "execution",
+    startedAt: 20,
+  } as const;
+  const update = (ids: string[], fresh = true) => {
+    o.put({
+      ...base,
+      activity: {
+        terminal: 5,
+        work: { keys: ids, items: [oldest, newest, execution], fresh },
+      },
+    }, 5);
+  };
+  const locations = [
+    ["task", task],
+    ["checkout", "/other"],
+    ["project", "/repo"],
+    ["project", "/other"],
+  ] as const;
+  const starts = () =>
+    locations.map(([kind, id]) =>
+      o.states.get(entityKey(kind, id))?.runStartedAt
+    );
+
+  update([oldest.id, newest.id]);
+  assertEquals(o.get(base.id)?.state, "working");
+  assertEquals(o.get(base.id)?.evidence?.nativeRun, undefined);
+  assertEquals(o.get(base.id)?.evidence?.run, undefined);
+  assertEquals(o.get(helper.id)?.state, "none");
+  assertEquals(starts(), [10, 10, 10, 10]);
+  update([oldest.id, execution.id, newest.id]);
+  assertEquals(starts(), [10, 10, 10, 10]);
+  update([execution.id, newest.id]);
+  assertEquals(starts(), [20, 20, 20, 20]);
+  update([newest.id]);
+  assertEquals(starts(), [30, 30, 30, 30]);
+  update([newest.id], false);
+  assertEquals(starts(), [undefined, undefined, undefined, undefined]);
+  assertEquals(o.get(base.id)?.state, "none");
+});
+
 test("D69/D70: one task spans checkouts and a project counts it once", () => {
   const o = owner();
   const get = (kind: EntityState["kind"], id: string) =>
