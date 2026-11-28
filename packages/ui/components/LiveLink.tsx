@@ -8,9 +8,21 @@ import type { ComposerLinkState } from "@otk/protocol";
 export default function LiveLink(props: { state: ComposerLinkState }) {
   return (
     <Show when={props.state !== "none"}>
-      <span class="otk-live-link" data-state={props.state} aria-hidden="true">
-        <span class="otk-live-link-light" />
-      </span>
+      <DotSignal moving={props.state === "running"} />
     </Show>
+  );
+}
+
+/** Shared decorative pattern, independent of the reason the light moves. */
+export function DotSignal(props: { moving: boolean; field?: boolean }) {
+  return (
+    <span
+      class="otk-live-link"
+      data-variant={props.field ? "field" : undefined}
+      data-state={props.moving ? "running" : "idle"}
+      aria-hidden="true"
+    >
+      <span class="otk-live-link-light" />
+    </span>
   );
 }

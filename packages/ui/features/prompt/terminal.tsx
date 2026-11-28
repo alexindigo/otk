@@ -3,20 +3,14 @@ import type { PromptRegistry } from "../../registries/prompt.ts";
 import { ownedCommand } from "../../keyboard/context.tsx";
 import { TerminalIcon } from "../../components/ChromeIcons.tsx";
 import { useShellPorts } from "../../shell/context.tsx";
-import { terminalBoxFor } from "@otk/client";
-import { solidState } from "../../state/binding.ts";
+import { sessionTerminalTarget } from "../../terminal/connections.ts";
 
 export function registerTerminalPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "terminal",
     create(ctx) {
       const shell = useShellPorts();
-      const box = () =>
-        terminalBoxFor(
-          shell.connection(shell.selection()!.sidecarId),
-          ctx.sessionID(),
-          solidState,
-        );
+      const box = () => sessionTerminalTarget(ctx, shell)?.box;
       const command = "prompt.terminal";
       ownedCommand(ctx, {
         id: command,
@@ -24,11 +18,11 @@ export function registerTerminalPrompt(prompt: PromptRegistry): void {
         description: "Session terminal - show or hide the terminal dock.",
         category: "Prompt",
         context: { kind: "composer", order: 31 },
-        enabled: () => !ctx.props.suspended,
-        run: () => box().toggle(),
+        enabled: () => !ctx.props.suspended && !!box(),
+        run: () => box()?.toggle(),
       });
-      const label = () =>
-        box().mode === "closed" ? "Open terminal" : "Hide terminal";
+      const expanded = () => (box()?.mode ?? "closed") !== "closed";
+      const label = () => expanded() ? "Hide terminal" : "Open terminal";
       const action = ctx.commands.control(command, undefined, {
         target: { label: "Terminal" },
         shown: () => true, // The box owner synchronously accepts the toggle.
@@ -41,7 +35,8 @@ export function registerTerminalPrompt(prompt: PromptRegistry): void {
           label,
           icon: () => <TerminalIcon />,
           control: action,
-          expanded: () => box().mode !== "closed",
+          expanded,
+          preservePointerFocus: ctx.focused,
         }),
       };
     },

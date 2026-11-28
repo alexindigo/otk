@@ -19,6 +19,9 @@ export default function PromptActionButton(props: {
       label={label()}
       title={label()}
       expanded={props.action.expanded?.()}
+      preservePointerFocus={props.form === "bar"
+        ? props.action.preservePointerFocus
+        : undefined}
       onShown={props.onShown}
     >
       {props.action.icon()}

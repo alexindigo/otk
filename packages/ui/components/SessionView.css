@@ -6,6 +6,16 @@
   display: flex;
   flex-direction: column;
 }
+/* The transcript track above and spacer below share the free space. The
+   composer stays mounted in its own track as the spacer closes on send. */
+.otk-session-view::after {
+  content: "";
+  flex: 0 1 0;
+  transition: flex-grow 160ms ease-out;
+}
+.otk-session-view.is-empty::after {
+  flex-grow: 1;
+}
 .otk-messages {
   flex: 1;
   min-height: 0;
@@ -97,20 +107,20 @@
   display: flex;
   flex-direction: column;
 }
-.otk-session-content:has(> .otk-session-docks > .otk-composer-surface:not([hidden])) {
+.otk-session-content:has(> .otk-session-docks:not([hidden])) {
   container: session-content / size;
 }
 .otk-session-docks {
   display: none;
 }
-.otk-session-docks:has(> .otk-composer-surface:not([hidden])) {
+.otk-session-docks:not([hidden]) {
   display: grid;
   grid-auto-rows: minmax(0, 1fr);
   flex: none;
   block-size: 50cqb;
   padding-inline: var(--lane-gutter);
 }
-.otk-session-content:has(> .otk-session-docks > .otk-composer-surface:not([hidden])) > .otk-transcript-stage {
+.otk-session-content:has(> .otk-session-docks:not([hidden])) > .otk-transcript-stage {
   min-block-size: 0;
 }
 .otk-composer-surface:not([hidden]) {
@@ -119,4 +129,9 @@
   max-inline-size: var(--lane-width);
   min-block-size: 0;
   margin-inline: auto;
+}
+/* Give a mounting dock its full split immediately, rather than resizing it
+   with the spacer. The is-empty class alone controls spacer growth. */
+.otk-session-view:has(> .otk-session-content > .otk-session-docks:not([hidden]))::after {
+  transition: none;
 }

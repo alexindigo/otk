@@ -67,6 +67,8 @@ export interface PromptAction {
   label(): string;
   icon(): Element;
   expanded?(): boolean;
+  /** Keep the focused input in place when this toolbar action is clicked. */
+  preservePointerFocus?(): boolean;
   control: import("@otk/client").ActionControl;
 }
 

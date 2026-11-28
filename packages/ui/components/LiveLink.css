@@ -9,7 +9,7 @@
   --live-link-live: var(--status-light-working);
   flex: 1 1 0;
   min-inline-size: var(--space-6);
-  block-size: var(--live-link-pitch);
+  block-size: calc(var(--live-link-rows, 1) * var(--live-link-pitch));
   display: var(--live-link-display, grid);
   grid-template: 100% / 100%;
   overflow: clip;
@@ -20,9 +20,10 @@
     circle calc(var(--live-link-dot) / 2 + .5px),
     #000 calc(var(--live-link-dot) / 2 - .5px),
     transparent
-  ) 0 50% / var(--live-link-pitch) var(--live-link-pitch) space no-repeat;
+  ) 0 50% / var(--live-link-pitch) var(--live-link-pitch) space
+    var(--live-link-repeat-block, no-repeat);
 }
-.otk-live-link-light {
+.otk-live-link .otk-live-link-light {
   grid-area: 1 / 1;
   justify-self: start;
   inline-size: var(--live-link-light);
@@ -32,7 +33,24 @@
 }
 .otk-live-link[data-state=running] .otk-live-link-light {
   visibility: visible;
-  animation: otk-live-link-travel 2.6s linear infinite;
+  animation: otk-live-link-travel var(--live-link-period, 2.6s) linear infinite;
+}
+.otk-live-link[data-variant=field] {
+  --live-link-dot: calc(4 * var(--otk-unit));
+  --live-link-pitch: calc(12 * var(--otk-unit));
+  --live-link-light: calc(220 * var(--otk-unit));
+  --live-link-live: var(--otk-accent-text);
+  --live-link-rows: 7;
+  --live-link-repeat-block: space;
+  --live-link-period: 2.4s;
+}
+.otk-live-link[data-variant=field] .otk-live-link-light {
+  background: linear-gradient(
+    115deg,
+    transparent 8%,
+    var(--live-link-live) 79%,
+    transparent 80%
+  );
 }
 @keyframes otk-live-link-travel {
   0% {

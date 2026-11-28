@@ -80,7 +80,7 @@ export function createTerminalPanel(
   let alive = true,
     started = false,
     wasLoading = false,
-    intent = "",
+    intent: { id: string; focus: boolean } | undefined,
     observed: string | undefined,
     creating: Promise<void> | undefined;
   const fail = (cause: unknown, actionLabel: string) => {
@@ -111,7 +111,7 @@ export function createTerminalPanel(
       item.id === terminals.state.selected
     );
     if (!selected || selected.status !== "running") {
-      void create();
+      void create(false);
       return;
     }
     const pane = panes.get(selected.id);
@@ -156,20 +156,24 @@ export function createTerminalPanel(
     }
   };
   const activate = (id: string, pane: Pane) => {
-    if (!alive || !pane.alive || !pane.renderer || intent !== id) return;
+    const selection = intent;
+    if (!alive || !pane.alive || !pane.renderer || selection?.id !== id) return;
     pane.attachment = terminals.show(id, pane.renderer.sink);
     bindRunTarget(id, pane);
-    intent = "";
+    intent = undefined;
     store.update((state) => {
       state.preparing = "";
     });
     display();
-    if (box?.runs.pending?.terminalID !== id) pane.renderer.focus();
+    if (selection.focus && box?.runs.pending?.terminalID !== id) {
+      pane.renderer.focus();
+    }
     drain();
   };
-  const select = (id: string) => {
+  // An authoritative list or late renderer can select without moving focus.
+  const prepare = (id: string, focus = false) => {
     if (!alive || !terminals.state.list.some((item) => item.id === id)) return;
-    intent = id;
+    intent = { id, focus: focus || (intent?.id === id && intent.focus) };
     store.update((state) => {
       state.preparing = id;
       state.selection = "";
@@ -177,6 +181,7 @@ export function createTerminalPanel(
     const pane = panes.get(id);
     if (pane) activate(id, pane);
   };
+  const select = (id: string) => prepare(id, true);
   const unlisten = terminals.subscribe(() => {
     const { loading, error } = terminals.state;
     if (!loading && !error) {
@@ -190,13 +195,16 @@ export function createTerminalPanel(
     const refreshed = wasLoading && !loading;
     wasLoading = loading;
     const selected = terminals.state.selected;
-    if (intent && !terminals.state.list.some((item) => item.id === intent)) {
-      intent = "";
+    const requested = intent?.id;
+    if (
+      requested && !terminals.state.list.some((item) => item.id === requested)
+    ) {
+      intent = undefined;
       store.update((state) => {
         state.preparing = "";
       });
     }
-    if (!intent && selected && selected !== observed) select(selected);
+    if (!intent && selected && selected !== observed) prepare(selected);
     observed = selected;
     display();
     if (refreshed && box) {
@@ -217,7 +225,7 @@ export function createTerminalPanel(
       pane.renderer?.theme(theme.snapshot().colors);
     }
   });
-  const create = (): Promise<void> => {
+  const create = (focus: boolean): Promise<void> => {
     if (creating) return creating;
     store.update((state) => {
       state.creating = true;
@@ -225,7 +233,7 @@ export function createTerminalPanel(
     });
     creating = Promise.resolve().then(() => terminals.create(80, 24)).then(
       (info) => {
-        if (alive) select(info.id);
+        if (alive) prepare(info.id, focus);
       },
     ).catch((cause) => {
       fail(cause, "Creating terminal");
@@ -268,7 +276,7 @@ export function createTerminalPanel(
     state: store.state,
     title,
     select,
-    create,
+    create: () => create(true),
     focus,
     pendingRun,
     runReady,
@@ -293,9 +301,7 @@ export function createTerminalPanel(
       started = true;
       if (terminals.state.error) return;
       if (!terminals.state.list.length) {
-        await create();
-      } else {
-        if (terminals.state.selected) select(terminals.state.selected);
+        await create(false);
       }
       drain();
     },
@@ -331,8 +337,8 @@ export function createTerminalPanel(
         }
         pane.renderer = renderer;
         renderer.theme(theme.snapshot().colors);
-        if (terminals.state.selected === id && !intent) intent = id;
-        activate(id, pane);
+        if (terminals.state.selected === id && !intent) prepare(id);
+        else activate(id, pane);
       }).catch((cause) => fail(cause, "Opening terminal"));
       return () => {
         pane.alive = false;
@@ -369,7 +375,7 @@ export function createTerminalPanel(
     },
     dispose() {
       alive = false;
-      intent = "";
+      intent = undefined;
       unlisten();
       stopRuns?.();
       stopTheme();

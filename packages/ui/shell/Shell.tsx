@@ -8,6 +8,7 @@ import {
   requireCommittedSend,
 } from "@otk/client";
 import PaneState from "../components/PaneState.tsx";
+import PaneHero from "../components/PaneHero.tsx";
 import GlobalSurfaces from "../components/GlobalSurfaces.tsx";
 import ProgressStatus from "../components/ProgressStatus.tsx";
 import { clockTitle } from "../components/Clock.tsx";
@@ -38,32 +39,23 @@ import {
 function ProjectLanding(props: {
   state: CollectionState | "unavailable";
   title: string;
+  context: string;
+  progress: string;
 }) {
   return (
     <Show when={props.state !== "items"}>
-      <div class="otk-welcome otk-project-hero">
+      <div class="otk-welcome">
         <PaneState>
-          <h1 class="otk-control-label">
-            {props.state === "loading"
-              ? props.title
+          <PaneHero
+            context={props.context}
+            title={props.title}
+            signal={props.state === "loading" ? "loading" : "rest"}
+            readout={props.state === "loading"
+              ? props.progress || "Loading sessions..."
               : props.state === "unavailable"
-              ? "Sessions unavailable"
-              : "Choose a session"}
-          </h1>
-          <div class="otk-project-hero-detail">
-            <Show
-              when={props.state === "loading"}
-              fallback={
-                <p>
-                  {props.state === "unavailable"
-                    ? "Reconnect or choose a different project."
-                    : "Open Sessions in the right panel, or start a new session."}
-                </p>
-              }
-            >
-              <ProgressStatus text="Loading sessions..." />
-            </Show>
-          </div>
+              ? "Sessions unavailable. Reconnect or choose a different project."
+              : "No sessions yet. Start one with + Session."}
+          />
         </PaneState>
       </div>
     </Show>
@@ -540,6 +532,25 @@ export default function Shell(
     priorSavedCount = count;
     commands.contextChanged();
   }));
+  const loadStatus = () =>
+    transcriptStatus({
+      loading: session.state.loading,
+      paging: session.state.paging,
+      continuity: session.state.continuity,
+      transcript: session.transcript,
+    });
+  const initialLoad = () => {
+    const target = session.state.selection;
+    return target && session.state.catalogReady !== false &&
+        session.state.loading && !session.state.error &&
+        branchHistory.viewingLive() && session.state.presence === "unknown"
+      ? loadStatus()
+      : "";
+  };
+  const projectProgress = (id: string) => {
+    const progress = resources.progress(id);
+    return progress.busy ? progress.text : "";
+  };
   onCleanup(registerSessionActionCommands(commands, {
     archiveAvailable: (target) =>
       actions.eligibility(target).live &&
@@ -1055,15 +1066,16 @@ export default function Shell(
                                 />
                                 <ProgressStatus
                                   class="otk-shell-progress"
-                                  text={transcriptStatus({
-                                    loading: session.state.loading,
-                                    paging: session.state.paging,
-                                    continuity: session.state.continuity,
-                                    transcript: session.transcript,
-                                  }) ||
-                                    (resources.progress(owner.sidecarId).busy
-                                      ? resources.progress(owner.sidecarId).text
-                                      : "")}
+                                  text={initialLoad() ||
+                                      (!session.state.selection &&
+                                        navigation.projectLanding() ===
+                                          "loading")
+                                    ? ""
+                                    : (session.state.presence === "empty" &&
+                                        session.state.continuity === "loading"
+                                      ? ""
+                                      : loadStatus()) ||
+                                      projectProgress(owner.sidecarId)}
                                 />
                               </>
                             )}
@@ -1077,11 +1089,11 @@ export default function Shell(
                                 fallback={
                                   <div class="otk-welcome">
                                     <PaneState>
-                                      <h1>Open Terminal Kit</h1>
-                                      <p>
-                                        Choose a project to supervise its
-                                        sessions.
-                                      </p>
+                                      <PaneHero
+                                        title="Open Terminal Kit"
+                                        signal="rest"
+                                        readout="Choose a project to supervise its sessions."
+                                      />
                                     </PaneState>
                                   </div>
                                 }
@@ -1089,6 +1101,10 @@ export default function Shell(
                                 {(owner) => (
                                   <ProjectLanding
                                     state={navigation.projectLanding()}
+                                    context={owner().directory}
+                                    progress={projectProgress(
+                                      owner().sidecarId,
+                                    )}
                                     title={resources.checkoutLabel(
                                       owner().sidecarId,
                                       owner().directory,
@@ -1178,6 +1194,13 @@ export default function Shell(
                                   })}
                                 >
                                   <SessionView
+                                    initialLoad={initialLoad()}
+                                    presence={session.state.presence}
+                                    projectLabel={project() &&
+                                      resources.checkoutLabel(
+                                        project()!.sidecarId,
+                                        project()!.directory,
+                                      )}
                                     work={work}
                                     sidecarId={target.sidecarId}
                                     revert={session.state.content.revert}
