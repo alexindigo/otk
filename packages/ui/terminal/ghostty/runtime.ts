@@ -5,6 +5,20 @@ const ghosttyWritePtyWasmUrl = new URL(
   import.meta.url,
 );
 
+/** The runtime loads only its pinned bundled modules, not terminal state. */
+async function ghosttyAsset(asset: "vt" | "pty"): Promise<ArrayBuffer> {
+  const response = await fetch(
+    asset === "vt" ? ghosttyWasmUrl : ghosttyWritePtyWasmUrl,
+  );
+  if (!response.ok) {
+    const name = asset === "vt"
+      ? "libghostty-vt"
+      : "the libghostty-vt PTY trampoline";
+    throw new Error(`Unable to load ${name} (${response.status})`);
+  }
+  return await response.arrayBuffer();
+}
+
 type WasmFunction = (...args: Array<number | bigint>) => number;
 
 interface TypeField {
@@ -52,10 +66,7 @@ export class GhosttyRuntime {
   }
 
   static async load(): Promise<GhosttyRuntime> {
-    const response = await fetch(ghosttyWasmUrl);
-    if (!response.ok) {
-      throw new Error(`Unable to load libghostty-vt (${response.status})`);
-    }
+    const bytes = await ghosttyAsset("vt");
     // Instantiation may call log before it returns the instance.
     const loaded: { instance?: WebAssembly.Instance } = {};
     const imports = {
@@ -72,7 +83,7 @@ export class GhosttyRuntime {
       },
     };
     const result = await WebAssembly.instantiate(
-      await response.arrayBuffer(),
+      bytes,
       imports,
     );
     loaded.instance = result.instance;
@@ -240,13 +251,7 @@ export class GhosttyRuntime {
   }
 
   private async installWritePtyTrampoline(): Promise<void> {
-    const response = await fetch(ghosttyWritePtyWasmUrl);
-    if (!response.ok) {
-      throw new Error(
-        `Unable to load the libghostty-vt PTY trampoline (${response.status})`,
-      );
-    }
-    const result = await WebAssembly.instantiate(await response.arrayBuffer(), {
+    const result = await WebAssembly.instantiate(await ghosttyAsset("pty"), {
       env: {
         t3_write_pty: (
           _terminal: number,
