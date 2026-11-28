@@ -117,6 +117,7 @@ export { sendDiagnostic } from "./diagnostics.ts";
 export * from "./branch-history.ts";
 export * from "./branch-draft-labels.ts";
 export * from "./message-presentation.ts";
+export { createPresentationDeadline } from "./presentation-deadline.ts";
 export * from "./saved-branch-projection.ts";
 export type {
   DraftRevertCapture,
