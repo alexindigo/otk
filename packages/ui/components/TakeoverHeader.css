@@ -35,16 +35,6 @@
     display: none;
   }
 }
-.otk-takeover-chevron {
-  transition: transform 0.15s;
-}
-.otk-takeover-collapse[aria-expanded=false] .otk-takeover-chevron {
-  transform: rotate(180deg);
-}
-.otk-takeover-chevron {
-  width: calc(16 * var(--otk-unit));
-  height: calc(16 * var(--otk-unit));
-}
 .otk-takeover-signal {
   --dot: calc(3 * var(--otk-unit));
   --pitch: calc(8 * var(--otk-unit));

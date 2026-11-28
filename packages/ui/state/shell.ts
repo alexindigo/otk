@@ -31,6 +31,7 @@ import {
   keyedReload,
   type ListInteraction,
   operationFailure,
+  permissionActivityDisclosureScope,
   permissionTool,
   type ProjectSelection,
   RequestFailure,
@@ -123,6 +124,8 @@ export function createShellState(
     index,
     factory: solidState,
     error: (error) => navigation.fail(error),
+    retirePermissionActivityDisclosures: (id) =>
+      disclosures.retire({ scope: permissionActivityDisclosureScope(id) }),
     sidecars: (receive) =>
       createSidecars(receive, {
         storage,

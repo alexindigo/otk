@@ -20,7 +20,8 @@ export function registerQuestionDock(docks: DockRegistry): void {
 }
 import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
 import type { QuestionRequest } from "@otk/protocol";
-import { createQuestionForm } from "@otk/client";
+import { createQuestionForm, requestDisclosureIdentity } from "@otk/client";
+import { useDisclosure } from "./Disclosure.tsx";
 import { solidState } from "../state/binding.ts";
 import TakeoverHeader from "./TakeoverHeader.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
@@ -97,7 +98,15 @@ function Request(
     ),
     text: form.answers().map((answer) => answer.join(", ")).join("\n"),
   }), (dirty, text) => props.onDirty(dirty, text));
-  const collapsed = () => form.state.collapsed;
+  const fold = useDisclosure(
+    "takeover",
+    () =>
+      requestDisclosureIdentity(
+        session.requests?.server,
+        "question",
+        props.request,
+      ),
+  );
   const [responseRevision, setResponseRevision] = createSignal(0);
   onSettled(() => {
     const invalidate = () => setResponseRevision((value) => value + 1);
@@ -129,6 +138,7 @@ function Request(
   };
   let card!: HTMLElement,
     advance!: HTMLButtonElement,
+    disclosureTrigger: HTMLButtonElement | undefined,
     noticeControl: { focus(): void } | undefined,
     alive = true;
   const rowRefs: HTMLElement[][] = form.questions.map(() => []);
@@ -214,31 +224,24 @@ function Request(
     run: () => primary.invoke("answer"),
   });
   const goTo = (target: number) => {
+    const wasClosed = !fold.open();
     form.goTo(target);
-    form.setCollapsed(false);
+    void fold.set(true);
+    if (wasClosed) onSettled(() => focusCurrent());
   };
-  // One projection for every step/collapse transition, after DOM visibility has
-  // settled. Arrival itself does not move focus into an answer action.
+  // Step navigation keeps its focus behavior; disclosure itself never enters a step.
   const rows = () => rowRefs[step()]?.filter((row) => row.isConnected) ?? [];
   const focus = (row: HTMLElement) =>
     (row instanceof HTMLButtonElement ? row : ownFields[step()])?.focus();
   const focusCurrent = (action = false) => {
     // Collapsing keeps native focus on the persistent header control. The
     // question owns every row reference; Tabs owns its own panel DOM.
-    if (collapsed()) return;
+    if (!fold.open()) return;
     focus(action || onReview() ? advance : rows()[0] ?? advance);
   };
-  createEffect(
-    () => ({ step: step(), collapsed: collapsed() }),
-    (value, previous) => {
-      if (
-        previous &&
-        (value.step !== previous.step || value.collapsed !== previous.collapsed)
-      ) {
-        focusCurrent();
-      }
-    },
-  );
+  createEffect(step, (value, previous) => {
+    if (previous !== undefined && value !== previous) focusCurrent();
+  });
   onSettled(() => {
     const release = ports.keyboard?.layer(
       "question.close",
@@ -259,13 +262,17 @@ function Request(
     focus(next);
   };
   const onKey = (event: KeyboardEvent) => {
+    if (
+      event.defaultPrevented || event.altKey || event.ctrlKey ||
+      event.metaKey || event.isComposing
+    ) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       void close();
       return;
     }
-    if (pending()) return;
+    if (pending() || event.target === disclosureTrigger) return;
     const typing = event.target instanceof HTMLTextAreaElement;
     const key = event.key;
     if (typing) {
@@ -356,19 +363,21 @@ function Request(
             </ComposerNotice>
           )
           : props.notice}
-        collapsed={collapsed()}
-        description={
+        fold={{ binding: fold, name: "question" }}
+        triggerRef={(element) => disclosureTrigger = element}
+        focusHome={props.focusNotice}
+        description={(open) => (
           <p
-            class={["otk-question-text", { "otk-question-peek": collapsed() }]}
+            class={["otk-question-text", { "otk-question-peek": !open() }]}
           >
             {description()}
-            <Show when={!collapsed() && question()?.multiple}>
+            <Show when={open() && question()?.multiple}>
               {" "}
               <span class="otk-muted">Choose any.</span>
             </Show>
           </p>
-        }
-        title={
+        )}
+        title={(trigger) => (
           <TakeoverHeader
             entityKey={`session:${props.request.sessionID}`}
             title="The agent asks"
@@ -400,10 +409,9 @@ function Request(
               </Show>
             }
             childTitle={props.childTitle}
-            collapsed={collapsed()}
-            onCollapse={form.setCollapsed}
+            trigger={trigger}
           />
-        }
+        )}
         actions={() => (
           <div class="otk-question-actions">
             <button
@@ -444,14 +452,12 @@ function Request(
           </div>
         )}
       >
-        <Show when={!collapsed()}>
-          <Show
-            when={!pending()}
-            fallback={<QuestionAnswers items={answers()} />}
-          >
-            <Show when={form.hasReview} fallback={questionPanel(0)}>
-              <TabPanels borrowed tabs={tabs} selected={step()} />
-            </Show>
+        <Show
+          when={!pending()}
+          fallback={<QuestionAnswers items={answers()} />}
+        >
+          <Show when={form.hasReview} fallback={questionPanel(0)}>
+            <TabPanels borrowed tabs={tabs} selected={step()} />
           </Show>
         </Show>
       </Takeover>

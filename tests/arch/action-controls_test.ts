@@ -76,7 +76,7 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/FeedbackStatus.tsx": 1,
   "packages/ui/components/FittedActions.tsx": 2,
   "packages/ui/components/Form.tsx": 2,
-  "packages/ui/components/FormDock.tsx": 6,
+  "packages/ui/components/FormDock.tsx": 5,
   "packages/ui/components/FormField.tsx": 3,
   "packages/ui/components/JumpToLatest.tsx": 1,
   "packages/ui/components/KeysHelp.tsx": 3,
@@ -102,7 +102,6 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/Sidebar.tsx": 4,
   "packages/ui/components/SidebarRow.tsx": 2, // Includes the existing project lamp action.
   "packages/ui/components/Tabs.tsx": 1,
-  "packages/ui/components/TakeoverHeader.tsx": 1,
   "packages/ui/components/ThemePicker.tsx": 3,
   "packages/ui/components/Timeline.tsx": 1,
   "packages/ui/components/Toasts.tsx": 3,

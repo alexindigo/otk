@@ -7,13 +7,19 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
-import { createForm, createPrimaryAction, forgetForm } from "@otk/client";
+import {
+  createForm,
+  createPrimaryAction,
+  forgetForm,
+  requestDisclosureIdentity,
+} from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import type { FormAnswer, FormRequest } from "@otk/protocol";
 import { solidState } from "../state/binding.ts";
 import Takeover from "./surface/Takeover.tsx";
 import TakeoverHeader from "./TakeoverHeader.tsx";
+import Disclosure, { useDisclosure } from "./Disclosure.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
@@ -193,17 +199,21 @@ export default function FormDock(
   },
 ): SolidElement {
   const form = createForm(props.request, solidState, props.retention);
-  const [collapsed, collapse] = createSignal(false),
-    [pending, setPending] = createSignal(false),
-    [attempted, attempt] = createSignal(false),
-    [decline, setDecline] = createSignal(false),
-    [message, setMessage] = createSignal("");
+  const identity = () =>
+    requestDisclosureIdentity(props.retention?.server, "form", props.request);
+  const fold = useDisclosure("takeover", identity);
+  const [pending, setPending] = createSignal(false),
+    [attempted, attempt] = createSignal(false);
+  const message = () => form.state.declineFeedback ?? "";
   let alive = true;
   const report = useOperationReporter();
   const derived = () => form.derive();
   bindDirtyInput(() => ({
-    dirty: Object.values(form.state.drafts).some((draft) => draft.touched),
-    text: JSON.stringify(derived().answer),
+    dirty: !!message() ||
+      Object.values(form.state.drafts).some((draft) => draft.touched),
+    text: [JSON.stringify(derived().answer), message()].filter(Boolean).join(
+      "\n",
+    ),
   }), (dirty, text) => props.onDirty?.(dirty, text));
   onCleanup(() => {
     alive = false;
@@ -266,199 +276,197 @@ export default function FormDock(
         }
       }}
     >
-      <Takeover
-        collapsed={collapsed()}
-        title={
-          <TakeoverHeader
-            entities={props.entities}
-            entityKey={props.request.owner.kind === "session"
-              ? `session:${props.request.owner.sessionID}`
-              : `project:${props.request.owner.directory}`}
-            title={props.request.title}
-            where={props.request.directory}
-            collapsed={collapsed()}
-            onCollapse={collapse}
-          />
-        }
-        actions={() => (
-          <div class="otk-question-actions">
-            <PrimaryAction
-              state={primaryState()}
-              tooltip={form.state.review
-                ? "Form answers - send the reviewed answers to the requester."
-                : "Form answers - review your entries before sending."}
-              class="otk-primary otk-pill"
-              onInvoke={() => void answer()}
-            />
-            <Show
-              when={!pending()}
-              fallback={
-                <FeedbackStatus
-                  feedback={{ kind: "pending", text: "Sending response..." }}
+      <Disclosure
+        kind="formDecline"
+        identity={identity()}
+        variant="pill"
+        label="Decline with feedback"
+        hasContent={() => !pending()}
+        layout={(decline) => (
+          <Takeover
+            fold={{ binding: fold, name: "form" }}
+            peek={() => (
+              <p class="otk-question-peek">
+                {derived().active.length} fields need a response
+              </p>
+            )}
+            title={(trigger) => (
+              <TakeoverHeader
+                entities={props.entities}
+                entityKey={props.request.owner.kind === "session"
+                  ? `session:${props.request.owner.sessionID}`
+                  : `project:${props.request.owner.directory}`}
+                title={props.request.title}
+                where={props.request.directory}
+                trigger={trigger}
+              />
+            )}
+            actions={() => (
+              <div class="otk-question-actions">
+                <PrimaryAction
+                  state={primaryState()}
+                  tooltip={form.state.review
+                    ? "Form answers - send the reviewed answers to the requester."
+                    : "Form answers - review your entries before sending."}
+                  class="otk-primary otk-pill"
+                  onInvoke={() => void answer()}
                 />
-              }
-            >
-              <Show when={form.state.review}>
-                <button
-                  {...tooltip(
-                    "Form answers - return to editing without sending them.",
-                  )}
-                  type="button"
-                  class="otk-pill"
-                  onClick={() => form.review(false)}
-                >
-                  Edit answers
-                </button>
-              </Show>
-              <button
-                {...tooltip(
-                  decline()
-                    ? "Form decline - hide the explanation field."
-                    : "Form decline - show a field to explain why you are declining.",
-                )}
-                type="button"
-                class="otk-pill"
-                onClick={() => setDecline(!decline())}
-              >
-                Decline with feedback
-              </button>
-              <button
-                {...tooltip(
-                  "Agent request - decline and cancel the requested execution without feedback.",
-                )}
-                type="button"
-                class="otk-pill"
-                onClick={() => void send(true)}
-              >
-                Cancel execution
-              </button>
-            </Show>
-            <RequestDismiss onDismiss={props.onDismiss} />
-          </div>
-        )}
-      >
-        <Show
-          when={!collapsed()}
-          fallback={
-            <p class="otk-question-peek">
-              {derived().active.length} fields need a response
-            </p>
-          }
-        >
-          <div class="otk-form-fields">
-            <Show
-              when={!form.state.review && !pending()}
-              fallback={
-                <dl class="otk-form-review">
-                  <For each={Object.entries(derived().answer)} keyed={false}>
-                    {(entry) => (
-                      <div>
-                        <dt class="otk-control-label" title={entry()[0]}>
-                          {props.request.fields.find((f) =>
-                            f.key === entry()[0]
-                          )?.title || entry()[0]}
-                        </dt>
-                        <dd>{JSON.stringify(entry()[1])}</dd>
-                      </div>
-                    )}
-                  </For>
-                </dl>
-              }
-            >
-              <For each={derived().visible} keyed={(f) => f.key}>
-                {(field) => (
-                  <div
-                    class="otk-form-field"
-                    data-field={field().key}
-                    data-kind={field().type}
-                  >
-                    <span
-                      class="otk-control-label otk-form-label"
-                      title={field().title || field().key}
-                    >
-                      {field().title || field().key}
-                      {field().type !== "external" &&
-                          (field() as { required?: boolean }).required
-                        ? " (required)"
-                        : ""}
-                    </span>
-                    <Show when={field().description}>
-                      <p>{field().description}</p>
-                    </Show>
-                    <FormField
-                      field={field()}
-                      draft={form.state.drafts[field().key] ?? {}}
-                      value={derived().answer[field().key]}
-                      onValue={(value) => form.set(field().key, value)}
-                      onText={(text) => form.text(field().key, text)}
-                      onChoice={(value) => form.pick(field().key, value)}
-                      onCustomText={(text) =>
-                        form.customText(field().key, text)}
-                      onAddCustom={() => form.addCustom(field().key)}
+                <Show
+                  when={!pending()}
+                  fallback={
+                    <FeedbackStatus
+                      feedback={{
+                        kind: "pending",
+                        text: "Sending response...",
+                      }}
                     />
-                    <Show
-                      when={(attempted() ||
-                        form.state.drafts[field().key]?.touched ||
-                        (field() as { hidden?: boolean }).hidden) &&
-                        derived().issues[field().key]}
-                    >
-                      <FeedbackStatus
-                        validation={derived().issues[field().key]}
-                      />
-                    </Show>
-                  </div>
-                )}
-              </For>
-              <For each={derived().hidden} keyed={(f) => f.key}>
-                {(field) => (
-                  <div class="otk-form-hidden">
-                    <span
-                      class="otk-control-label"
-                      title={field().title || field().key}
-                    >
-                      {field().title || field().key}:{" "}
-                      {JSON.stringify(derived().answer[field().key])}
-                    </span>
+                  }
+                >
+                  <Show when={form.state.review}>
                     <button
                       {...tooltip(
-                        `Suggested value - reveal the editor for ${
-                          field().title || field().key
-                        }.`,
+                        "Form answers - return to editing without sending them.",
                       )}
                       type="button"
                       class="otk-pill"
-                      onClick={() => form.reveal(field().key)}
+                      onClick={() => form.review(false)}
                     >
-                      Override value
+                      Edit answers
                     </button>
-                  </div>
-                )}
-              </For>
-            </Show>
-          </div>
-          <Show when={decline() && !pending()}>
-            <div class="otk-form-decline">
-              <input
-                aria-label="Feedback for the requester"
-                value={message()}
-                onInput={(e) => setMessage(e.currentTarget.value)}
-              />
-              <Show when={message().trim()}>
-                <button
-                  {...tooltip(
-                    "Form decline - send your explanation and decline the request.",
+                  </Show>
+                  {decline.trigger()}
+                  <button
+                    {...tooltip(
+                      "Agent request - decline and cancel the requested execution without feedback.",
+                    )}
+                    type="button"
+                    class="otk-pill"
+                    onClick={() => void send(true)}
+                  >
+                    Cancel execution
+                  </button>
+                </Show>
+                <RequestDismiss onDismiss={props.onDismiss} />
+              </div>
+            )}
+          >
+            <div class="otk-form-fields">
+              <Show
+                when={!form.state.review && !pending()}
+                fallback={
+                  <dl class="otk-form-review">
+                    <For each={Object.entries(derived().answer)} keyed={false}>
+                      {(entry) => (
+                        <div>
+                          <dt class="otk-control-label" title={entry()[0]}>
+                            {props.request.fields.find((f) =>
+                              f.key === entry()[0]
+                            )?.title || entry()[0]}
+                          </dt>
+                          <dd>{JSON.stringify(entry()[1])}</dd>
+                        </div>
+                      )}
+                    </For>
+                  </dl>
+                }
+              >
+                <For each={derived().visible} keyed={(f) => f.key}>
+                  {(field) => (
+                    <div
+                      class="otk-form-field"
+                      data-field={field().key}
+                      data-kind={field().type}
+                    >
+                      <span
+                        class="otk-control-label otk-form-label"
+                        title={field().title || field().key}
+                      >
+                        {field().title || field().key}
+                        {field().type !== "external" &&
+                            (field() as { required?: boolean }).required
+                          ? " (required)"
+                          : ""}
+                      </span>
+                      <Show when={field().description}>
+                        <p>{field().description}</p>
+                      </Show>
+                      <FormField
+                        field={field()}
+                        draft={form.state.drafts[field().key] ?? {}}
+                        value={derived().answer[field().key]}
+                        onValue={(value) => form.set(field().key, value)}
+                        onText={(text) => form.text(field().key, text)}
+                        onChoice={(value) => form.pick(field().key, value)}
+                        onCustomText={(text) =>
+                          form.customText(field().key, text)}
+                        onAddCustom={() => form.addCustom(field().key)}
+                      />
+                      <Show
+                        when={(attempted() ||
+                          form.state.drafts[field().key]?.touched ||
+                          (field() as { hidden?: boolean }).hidden) &&
+                          derived().issues[field().key]}
+                      >
+                        <FeedbackStatus
+                          validation={derived().issues[field().key]}
+                        />
+                      </Show>
+                    </div>
                   )}
-                  type="button"
-                  class="otk-pill"
-                  onClick={() => void send(true, message())}
-                >
-                  Send feedback and decline
-                </button>
+                </For>
+                <For each={derived().hidden} keyed={(f) => f.key}>
+                  {(field) => (
+                    <div class="otk-form-hidden">
+                      <span
+                        class="otk-control-label"
+                        title={field().title || field().key}
+                      >
+                        {field().title || field().key}:{" "}
+                        {JSON.stringify(derived().answer[field().key])}
+                      </span>
+                      <button
+                        {...tooltip(
+                          `Suggested value - reveal the editor for ${
+                            field().title || field().key
+                          }.`,
+                        )}
+                        type="button"
+                        class="otk-pill"
+                        onClick={() => form.reveal(field().key)}
+                      >
+                        Override value
+                      </button>
+                    </div>
+                  )}
+                </For>
               </Show>
             </div>
-          </Show>
-        </Show>
-      </Takeover>
+            {decline.region()}
+          </Takeover>
+        )}
+      >
+        {() => (
+          <div class="otk-form-decline">
+            <input
+              aria-label="Feedback for the requester"
+              value={message()}
+              onInput={(e) => form.setDeclineFeedback(e.currentTarget.value)}
+            />
+            <Show when={message().trim()}>
+              <button
+                {...tooltip(
+                  "Form decline - send your explanation and decline the request.",
+                )}
+                type="button"
+                class="otk-pill"
+                onClick={() => void send(true, message())}
+              >
+                Send feedback and decline
+              </button>
+            </Show>
+          </div>
+        )}
+      </Disclosure>
     </section>
   );
 }

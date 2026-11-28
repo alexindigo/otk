@@ -3,7 +3,67 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { join } from "node:path";
+import { controlledRegion, disclosureArrows } from "../disclosure-contract.ts";
 test.use({ profile: "contract-typed-forms" });
+
+test("attention.form-disclosure-contract", {
+  tag: ["@attention", "@forms", "@isolated"],
+}, async ({ page, isolatedState: state }) => {
+  await openSession(state, page, "tstv1-forms");
+  const dock = page.locator('[data-form="typed-session"]');
+  const toggle = dock.getByRole("button", {
+    name: /^(Hide|Show) the (question|form)$/,
+  });
+  const decline = dock.getByRole("button", { name: "Decline with feedback" });
+  const feedback = dock.getByRole("textbox", {
+    name: "Feedback for the requester",
+  });
+  await toggle.press("ArrowLeft");
+  await expect.soft(toggle).toHaveAttribute("aria-expanded", "false", {
+    timeout: 1000,
+  });
+  await toggle.press("ArrowRight");
+  await expect(toggle).toBeFocused();
+  await decline.press("ArrowRight");
+  await expect.soft(decline).toHaveAttribute("aria-expanded", "true", {
+    timeout: 1000,
+  });
+  const outer = await controlledRegion(toggle);
+  const inner = await controlledRegion(decline);
+  await expect(outer.getByRole("button", { name: "Cancel execution" }))
+    .toBeVisible();
+  await expect(inner.getByRole("textbox")).toBeVisible();
+  await feedback.fill("Keep this decline draft");
+  await feedback.press("ArrowLeft");
+  await expect(feedback).toBeFocused();
+  await disclosureArrows(decline, true);
+  await expect(feedback).toHaveValue("Keep this decline draft");
+  // A close that did not itself focus the button must rescue focus from its body.
+  await feedback.focus();
+  await decline.evaluate((button) => (button as HTMLButtonElement).click());
+  await expect(inner).toHaveAttribute("hidden", "");
+  await expect(decline).toBeFocused();
+  await decline.press("Space");
+  await expect(feedback).toHaveValue("Keep this decline draft");
+  await toggle.press("ArrowLeft");
+  await expect(outer).toHaveAttribute("hidden", "");
+  await expect(inner).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+  await toggle.press("ArrowRight");
+  await expect(toggle).toBeFocused();
+  await expect(decline).toHaveAttribute("aria-expanded", "true");
+  await expect(feedback).toHaveValue("Keep this decline draft");
+  await dock.getByRole("button", { name: "Dismiss locally", exact: true })
+    .click();
+  await page.getByRole("button", { name: /Pending form: reopen/i }).click();
+  await expect(decline).toHaveAttribute("aria-expanded", "true");
+  await expect(feedback).toHaveValue("Keep this decline draft");
+  await dock.getByRole("button", { name: "Send feedback and decline" }).click();
+  await expect(dock).toHaveCount(0);
+  expect((await state.observe<{ cancelled: string[] }>()).cancelled).toEqual([
+    "Keep this decline draft",
+  ]);
+});
 test(
   "attention.typed-forms-all-fields-conditional-hidden-external-review-and-rejected-draft",
   { tag: ["@attention", "@forms", "@isolated"] },
@@ -280,8 +340,14 @@ test(
     await expect(dock).toHaveAttribute("data-form-owner", "location");
     await expect(page.locator('[data-project][data-rollup="blocked"]').first())
       .toBeVisible();
+    const toggle = dock.getByRole("button", { name: /^(Hide|Show) the form$/ });
+    await toggle.press("ArrowLeft");
+    await expect(toggle).toBeFocused();
+    await expect(await controlledRegion(toggle)).toHaveAttribute("hidden", "");
+    await expect(dock.getByText("2 fields need a response")).toBeVisible();
     await page.reload();
     await expect(dock).toBeVisible();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(await page.locator('[data-session="opcv2-global"]').count()).toBe(0);
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
