@@ -20,6 +20,8 @@ import {
   type ReplyAgentSource,
 } from "@otk/client";
 import WorkStrip from "./WorkStrip.tsx";
+import { InlineWorkFailureGroup } from "./WorkFailureGroup.tsx";
+import ActionButton from "./ActionButton.tsx";
 import EntityPill from "./EntityPill.tsx";
 import ChromeMeta, { MetaItem } from "./ChromeMeta.tsx";
 import TimeValue from "./TimeValue.tsx";
@@ -438,18 +440,47 @@ export default function Message(
                             each={work().runs.failed}
                             keyed={(run) => run.key}
                           >
-                            {(run) => (
-                              <FeedbackStatus
-                                feedback={workFailureFeedback(run(), () => {
-                                  const port = work();
-                                  reportAction(
-                                    port.action(run().key),
-                                    port.onFeedback,
-                                  )();
-                                })}
-                                summaryOnly
-                              />
-                            )}
+                            {(run) => {
+                              const show = () => {
+                                const port = work();
+                                reportAction(
+                                  port.action(run().key),
+                                  port.onFeedback,
+                                )();
+                              };
+                              return (
+                                <Show
+                                  when={run().repeatedFailure}
+                                  fallback={
+                                    <FeedbackStatus
+                                      feedback={workFailureFeedback(
+                                        run(),
+                                        show,
+                                      )}
+                                      summaryOnly
+                                    />
+                                  }
+                                >
+                                  {(failure) => (
+                                    <InlineWorkFailureGroup
+                                      run={run()}
+                                      failure={failure()}
+                                      action={
+                                        <ActionButton
+                                          action={work().action(run().key)}
+                                          class="otk-work-failure-show"
+                                          title="Show in Work log"
+                                          onFeedback={(outcome) =>
+                                            work().onFeedback(outcome)}
+                                        >
+                                          Show in Work log
+                                        </ActionButton>
+                                      }
+                                    />
+                                  )}
+                                </Show>
+                              );
+                            }}
                           </For>
                         </>
                       )}
