@@ -122,6 +122,7 @@ export function UnknownPart(props: PartProps): import("solid-js").Element {
           data-activity-state={activity()?.state?.key}
         >
           <Disclosure
+            tooltip="Agent record - show or hide its raw content and metadata."
             kind="record"
             identity={identify()}
             input={input()}

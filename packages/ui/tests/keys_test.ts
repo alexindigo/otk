@@ -8,7 +8,9 @@ import {
   makeKeymap,
 } from "../keyboard/keys.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
+import { commandHints } from "../keyboard/command-hints.ts";
 import { CommandHub } from "@otk/client";
+import { createRoot } from "solid-js";
 const ev = (
   key: string,
   mods: { shift?: boolean; ctrl?: boolean; alt?: boolean; meta?: boolean } = {},
@@ -170,6 +172,54 @@ Deno.test("keys: Mod alias and global overlap conflicts match the actual dispatc
   km.bind({ id: "b", key: "Tab", command: "b", ctx: "prompt" });
   assertEquals(km.findConflict("b", "Ctrl+k"), "a");
   assertEquals(km.rebind("missing", "x").error, "Unknown binding: missing");
+});
+Deno.test("command hint keys and tooltips share the current platform shortcut", () => {
+  for (const mac of [false, true]) {
+    createRoot((dispose) => {
+      try {
+        const commands = new CommandHub(() => ({}), () => ["Ctrl+f"]);
+        const id = "probe.search", description = "Search open commands.";
+        commands.register({
+          id,
+          title: "Search",
+          description,
+          category: "Commands",
+          run: () => {},
+        });
+        const fallback = commandHints({ commands });
+        assertEquals(fallback.keys(id), "Ctrl+F");
+        assertEquals(fallback.tooltip(id), `${description} (Ctrl+F)`);
+        const keyboard = createKeyboard(commands, () => {}, mac);
+        const { keymap } = keyboard;
+        keymap.bind({ id, command: id, key: "Mod+k" });
+        const hints = commandHints({ commands, keyboard });
+        const check = (key: string) => {
+          assertEquals(hints.keys(id), key);
+          assertEquals(
+            hints.tooltip(id),
+            key ? `${description} (${key})` : description,
+          );
+        };
+        check(mac ? "⌘K" : "Ctrl+K");
+        for (
+          const [raw, display] of [
+            ["Ctrl+j", "Ctrl+J"],
+            ["Mod+'", mac ? "⌘'" : "Ctrl+'"],
+            ["Mod++", mac ? "⌘+" : "Ctrl++"],
+            ["+", "+"],
+            ["Escape", "Esc"],
+            ["", ""],
+          ]
+        ) {
+          assertEquals(keymap.rebind(id, raw), { ok: true });
+          check(display);
+          assertEquals(keymap.overrides(), { [id]: raw });
+        }
+      } finally {
+        dispose();
+      }
+    });
+  }
 });
 Deno.test("keys: opt-in typing, predicate, unregister, composition and repeat lifetimes", () => {
   let calls = 0, enabled = true;

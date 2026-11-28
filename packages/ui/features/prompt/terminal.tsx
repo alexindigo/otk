@@ -21,6 +21,7 @@ export function registerTerminalPrompt(prompt: PromptRegistry): void {
       ownedCommand(ctx, {
         id: command,
         title: "Toggle terminal",
+        description: "Session terminal - show or hide the terminal dock.",
         category: "Prompt",
         context: { kind: "composer", order: 31 },
         enabled: () => !ctx.props.suspended,

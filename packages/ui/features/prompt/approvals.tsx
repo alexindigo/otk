@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../../components/tooltip.ts";
 import { Show } from "solid-js";
 import type { PromptRegistry } from "../../registries/prompt.ts";
 import { toggle } from "../../components/selection.ts";
@@ -36,10 +37,11 @@ export function registerAutoApprovePrompt(prompt: PromptRegistry): void {
                 on: on(),
               })}
               aria-label="Auto-approve"
-              aria-description={target() ? `Applies to ${scope()}` : undefined}
-              title={`Auto-approve ${
-                on() ? "on" : "off"
-              }: allow every permission request once for ${scope()}, including with no browser open`}
+              {...tooltip(
+                `Auto-approve - ${
+                  on() ? "stop allowing" : "allow"
+                } every permission request once for ${scope()}, including with no browser open.`,
+              )}
               onClick={() =>
                 void ctx.commands.run("permission.auto", target()).catch(
                   ctx.fail,

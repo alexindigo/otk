@@ -98,13 +98,15 @@ test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
       await expect(trail.locator("[data-otk-selection]")).toHaveCount(0);
       await observe(".otk-panel-icons [data-otk-selection]", 1);
       await page.locator(".otk-subagents > button").click();
-      await expect(page.locator(":popover-open")).toBeVisible();
+      await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+        .toBeVisible();
       await observe(
         ".otk-subagents .otk-menu-items [data-otk-selection]",
         1,
       );
       await page.keyboard.press("Escape");
-      await expect(page.locator(":popover-open")).toHaveCount(0);
+      await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+        .toHaveCount(0);
       await page.keyboard.press("Control+k");
       await expect(page.locator("input[name=command-search]")).toBeVisible();
       await observe(".otk-palette-list [data-otk-selection]", 5);

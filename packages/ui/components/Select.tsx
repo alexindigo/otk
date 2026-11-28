@@ -5,6 +5,7 @@ import "./Select.css" with { type: "text" };
 
 export interface SelectProps {
   label: string;
+  tooltip?: string;
   name?: string;
   value?: string;
   options: readonly { value: string; label: string; unavailable?: string }[];
@@ -37,6 +38,10 @@ export default function Select(props: SelectProps): Element {
       >
         <ListPicker
           label={props.label}
+          tooltip={props.tooltip ??
+            `${props.label} - open the list of choices.`}
+          optionTooltip={(item) =>
+            `${item.label} - set ${props.label.toLowerCase()} to this value.`}
           triggerLabel={`${props.label}: ${label()}`}
           trigger={label()}
           triggerClass="otk-select-trigger"

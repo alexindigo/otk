@@ -70,7 +70,9 @@ test("sessions.removed-checkouts-retain-repo-policy-and-mandatory-activity", {
     await expect(row(directory).locator(".otk-project-open"))
       .toHaveAccessibleName(/, removed$/);
     await expect(row(directory).locator(".otk-project-open"))
-      .toHaveAttribute("title", /, removed$/);
+      .toHaveAccessibleDescription(
+        /Project - open its selected or default session/,
+      );
   }
   await row(one).locator(".otk-project-open").click();
   await expect(row(one + "/src")).toHaveCount(0);
@@ -209,7 +211,9 @@ test("sessions.removed-checkouts-retain-repo-policy-and-mandatory-activity", {
   );
   await expect(archive.locator(".otk-archived-count")).toHaveText("1");
   await expect(archive).toHaveAccessibleName(/1 unseen$/);
-  await expect(archive).toHaveAttribute("title", /1 unseen$/);
+  await expect(archive).toHaveAccessibleDescription(
+    /Archived.* - show these rows/,
+  );
   await expect(archive.locator(".otk-archived-unseen")).toHaveCount(0);
   await archive.click();
   await expect(row(two)).toHaveAttribute("data-rollup", "finished");

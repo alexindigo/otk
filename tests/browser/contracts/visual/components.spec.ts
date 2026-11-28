@@ -315,7 +315,7 @@ test(
     await page.evaluate("styleTest.holdMenu(true)");
     await page.getByRole("button", { name: "Reactive list menu", exact: true })
       .click();
-    const panel = page.locator(":popover-open"),
+    const panel = page.locator(":popover-open:not(.otk-popover-tooltip)"),
       action = panel.locator('[data-context-command="list.one"]');
     const before = await readyMenuBox(panel, ["one", "two", "delete"]);
     await action.focus();

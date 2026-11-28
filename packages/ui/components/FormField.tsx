@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { For, Show } from "solid-js";
 import type { FormDraft } from "@otk/client";
 import type { FormField as Field, FormValue } from "@otk/protocol";
@@ -15,6 +16,9 @@ function FormToggle(
     <label class="otk-form-toggle">
       <Checkbox
         role="switch"
+        tooltip={`${props.label} - ${
+          props.value === true ? "turn this answer off" : "turn this answer on"
+        }.`}
         aria-label={props.label}
         checked={props.value === true}
         onChange={(e) => props.onChange(e.currentTarget.checked)}
@@ -50,10 +54,12 @@ export function FormChoice(props: {
       accessory={props.onRemove
         ? () => (
           <button
+            {...tooltip(
+              `Answer ${props.label} - remove this choice from your answers.`,
+            )}
             type="button"
             class="otk-icon-button"
             aria-label={`Remove ${props.label}`}
-            title={`Remove ${props.label}`}
             onClick={() => props.onRemove?.()}
           >
             <CloseIcon />
@@ -204,6 +210,9 @@ export default function FormField(
                 />
                 <Show when={custom().length}>
                   <button
+                    {...tooltip(
+                      "Custom value - add the entered value to this answer.",
+                    )}
                     type="button"
                     class="otk-pill"
                     onClick={() => props.onAddCustom()}
@@ -272,6 +281,7 @@ export default function FormField(
               !(field() as { required?: boolean }).required}
           >
             <button
+              {...tooltip("Optional answer - leave this field unanswered.")}
               type="button"
               class="otk-pill"
               onClick={() => props.onValue(undefined)}
@@ -291,6 +301,9 @@ export default function FormField(
               <a
                 class="otk-pill"
                 href={url()}
+                {...tooltip(
+                  "External step - open the requested page in a new tab.",
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
               >

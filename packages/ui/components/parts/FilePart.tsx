@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../tooltip.ts";
 import "./FilePart.css" with { type: "text" };
 import { Show } from "solid-js";
 import type { PartRegistry } from "../../registries/renderers.ts";
@@ -66,6 +67,9 @@ export function registerFilePart(parts: PartRegistry): void {
           }
         >
           <button
+            {...tooltip(
+              `File ${props.part.name} - open this attachment's preview.`,
+            )}
             type="button"
             id={`otk-file-image-${
               encodeURIComponent(JSON.stringify([
@@ -77,7 +81,6 @@ export function registerFilePart(parts: PartRegistry): void {
             }`}
             class="otk-file-image"
             aria-label={`Open image: ${props.part.name}`}
-            title={props.part.name}
             onClick={() => void open()}
           >
             <img src={props.part.url} alt={props.part.name} />

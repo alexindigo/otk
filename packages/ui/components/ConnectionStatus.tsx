@@ -56,6 +56,7 @@ export default function ConnectionStatus(
                 ? {
                   action: {
                     label: "Server settings",
+                    description: "Server connection - open its settings.",
                     run: () => props.onSettings?.(),
                   },
                 }

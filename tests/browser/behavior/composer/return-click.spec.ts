@@ -30,8 +30,9 @@ for (const action of ["Attach files", "Edit prompt"] as const) {
           mimeType: "text/plain",
           buffer: Buffer.from("Attached on the first click"),
         });
-        await expect(page.getByTitle("return.txt", { exact: true }))
-          .toBeVisible();
+        await expect(
+          page.locator('.otk-prompt-chip [aria-description$="return.txt"]'),
+        ).toBeVisible();
         expect(input).toEqual(pointerWon);
       } else {
         const input = await returnAndClick(button);

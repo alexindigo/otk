@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../tooltip.ts";
 import "./Autocomplete.css" with { type: "text" };
 import ScrollRegion from "../ScrollRegion.tsx";
 import { selection } from "../selection.ts";
@@ -21,6 +22,9 @@ export default function Autocomplete(
       <For each={props.options} keyed={(option) => option.id}>
         {(option, index) => (
           <button
+            {...tooltip(
+              "Suggestion - insert this command or reference in the draft.",
+            )}
             type="button"
             role="option"
             data-otk-selection="vertical"

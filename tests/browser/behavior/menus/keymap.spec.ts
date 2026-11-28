@@ -132,7 +132,7 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
     .toHaveLength(0);
   await page.keyboard.press("Control+j");
   await expect(page.locator('[data-binding="palette.open"] kbd')).toHaveText(
-    "Ctrl+j",
+    "Ctrl+J",
   );
   await expect(page.locator('[data-binding="palette.open"] input')).toHaveCount(
     0,
@@ -146,7 +146,7 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
   await expect(prompt(page)).toBeVisible();
   await page.locator(".otk-keys-entry").click();
   await expect(page.locator('[data-binding="palette.open"] kbd')).toHaveText(
-    "Ctrl+j",
+    "Ctrl+J",
   );
   await page.keyboard.press("Escape");
   await prompt(page).click();
@@ -156,7 +156,7 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
   await page.locator(".otk-keys-entry").click();
   await page.locator('[data-binding="palette.open"] button').last().click();
   await expect(page.locator('[data-binding="palette.open"] kbd')).toHaveText(
-    "Mod+k",
+    "Ctrl+K",
   );
   await page.keyboard.press("Escape");
   await prompt(page).click();

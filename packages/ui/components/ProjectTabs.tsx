@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { sessionSummary } from "@otk/client";
 import {
   errorFeedback,
@@ -214,6 +215,7 @@ export default function ProjectTabs(props: {
   ownedCommand(useCommandPorts(), {
     id: "task.add",
     title: "Add to task",
+    description: "Session - put this conversation in the selected task.",
     category: "Session",
     arguments: {
       type: "object",
@@ -364,6 +366,8 @@ export default function ProjectTabs(props: {
   ownedCommand(ports, {
     id: crumbCommand,
     title: "Open session",
+    description:
+      "Session breadcrumb - open this session in the conversation ancestry.",
     category: "Session",
     scope: "control",
     arguments: { type: "string" },
@@ -500,7 +504,11 @@ export default function ProjectTabs(props: {
                       selected: selected(),
                     })}
                     data-otk-selection="horizontal"
-                    title={tab().title}
+                    {...tooltip(
+                      tab().kind === "task"
+                        ? `Task ${tab().title} - switch to this task and open its session.`
+                        : `Session ${tab().title} - open this conversation.`,
+                    )}
                     aria-label={tab().title || "Session"}
                     data-tab={tab().id}
                     data-status={sessionWorkStatus(
@@ -583,7 +591,9 @@ export default function ProjectTabs(props: {
             type="button"
             class="otk-icon-button otk-task-new"
             aria-label="New task"
-            title="New task"
+            {...tooltip(
+              "New task - open the form to name a task in this project.",
+            )}
             onClick={() => run(rename(undefined))}
           >
             <PlusIcon />
@@ -612,6 +622,9 @@ export default function ProjectTabs(props: {
               <button
                 type="button"
                 class="otk-new-session"
+                {...tooltip(
+                  "New session - start a conversation in the current project.",
+                )}
                 onClick={() => run(createSession())}
               >
                 <PlusIcon /> Session

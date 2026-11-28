@@ -253,8 +253,7 @@ for (const witness of ["visible", "load", "failed"] as const) {
     socket.release();
     await expect(gap.getByText("Earlier messages not loaded", { exact: true }))
       .toBeVisible();
-    await expect(action("Load")).toHaveAttribute(
-      "title",
+    await expect(action("Load")).toHaveAccessibleDescription(
       "Load earlier messages",
     );
     expect(await measure()).toEqual(height);
@@ -317,8 +316,7 @@ for (const witness of ["visible", "load", "failed"] as const) {
         gap.getByText("Couldn't load earlier messages", { exact: true }),
       ).toBeVisible();
       await expect(gap.locator(".otk-failure-signal.is-gutter")).toHaveCount(1);
-      await expect(action("Retry")).toHaveAttribute(
-        "title",
+      await expect(action("Retry")).toHaveAccessibleDescription(
         "Retry loading earlier messages",
       );
       expect(await measure()).toEqual(height);

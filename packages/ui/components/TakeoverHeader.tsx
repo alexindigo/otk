@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./TakeoverHeader.css" with { type: "text" };
 import { Show } from "solid-js";
 import StatusLight from "./StatusLight.tsx";
@@ -46,7 +47,11 @@ export default function TakeoverHeader(
           aria-label={props.collapsed
             ? "Show the question"
             : "Hide the question"}
-          title={props.collapsed ? "Show the question" : "Hide the question"}
+          {...tooltip(
+            `Pending request - ${
+              props.collapsed ? "show" : "hide"
+            } its response controls.`,
+          )}
           onClick={() => props.onCollapse?.(!props.collapsed)}
         >
           <ChevronDownIcon class="otk-takeover-chevron" />

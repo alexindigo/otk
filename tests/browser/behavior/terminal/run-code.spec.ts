@@ -265,7 +265,7 @@ test("terminal.run-code-unavailable-is-quiet-and-disabled", {
     await expect(terminal).toHaveCount(0);
     await expect(run(page)).toBeDisabled();
     await expect(run(page)).toHaveAccessibleDescription(
-      "Terminals are unavailable on this OTK server",
+      /Terminals are unavailable on this OTK server$/,
     );
     await expect(page.getByRole("button", { name: "Run in terminal failed" }))
       .toHaveCount(0);
@@ -292,7 +292,7 @@ test(
       await prompt(page, "Stream a shell example");
       await expect(run(page)).toBeDisabled();
       await expect(run(page)).toHaveAccessibleDescription(
-        "This block is still being written",
+        /This block is still being written$/,
       );
     } finally {
       await state.release(gate);

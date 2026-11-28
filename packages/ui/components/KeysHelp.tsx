@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { errorFeedback, failureValue, type Feedback } from "@otk/client";
 import "./KeysHelp.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
@@ -133,8 +134,11 @@ export default function KeysHelp(props: {
                   {row().inPrompt ? "Also in prompt" : "Outside text fields"}
                 </small>
               </span>
-              <kbd>{row().key || "Unbound"}</kbd>
+              <kbd>{props.keymap.formatShortcut(row().key) || "Unbound"}</kbd>
               <button
+                {...tooltip(
+                  `Shortcut for ${row().desc} - press a new binding to replace the current one.`,
+                )}
                 type="button"
                 hidden={!props.ready}
                 onClick={() => void capture(row().id)}
@@ -142,6 +146,9 @@ export default function KeysHelp(props: {
                 Rebind
               </button>
               <button
+                {...tooltip(
+                  `Shortcut for ${row().desc} - restore its default binding.`,
+                )}
                 type="button"
                 hidden={!props.ready || !row().overridden}
                 onClick={() => void reset(row().id)}
@@ -183,6 +190,7 @@ export default function KeysHelp(props: {
         }}
       >
         <button
+          {...tooltip("Keyboard shortcuts - restore all default bindings.")}
           ref={(element) => resetButton = element}
           type="button"
           hidden={!props.ready}

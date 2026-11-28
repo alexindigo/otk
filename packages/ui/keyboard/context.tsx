@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   createContext,
-  createSignal,
   createUniqueId,
   type Element,
   onCleanup,
@@ -14,13 +13,9 @@ import {
   type CommandDefinition,
   CommandHub,
 } from "@otk/client";
-import type { Keyboard } from "./dispatcher.ts";
+import { type CommandPorts, observeCommandHints } from "./command-hints.ts";
 import type { SelectionFocusGroup } from "./focus.ts";
-export interface CommandPorts {
-  commands: CommandHub;
-  keyboard?: Keyboard;
-  failureOwned?(cause: unknown): boolean;
-}
+export { commandHints, type CommandPorts } from "./command-hints.ts";
 // Solid 2 throws for an unset context. Null explicitly marks isolated controls.
 const Context = createContext<CommandPorts | null>(null);
 export function CommandProvider(
@@ -37,6 +32,7 @@ export function CommandProvider(
       return props.failureOwned;
     },
   };
+  observeCommandHints(ports);
   return <Context value={ports}>{props.children}</Context>;
 }
 export function useCommandPorts(): CommandPorts {
@@ -57,46 +53,11 @@ export function selectionFocus(
     release = owner?.item(root, { group, selected, home });
   };
 }
-/** Current shortcut presentation from the same command descriptors as menus. */
-export function commandHints(ports: CommandPorts): {
-  keys(id: string): string;
-  title(id: string, label: string): string;
-} {
-  const [revision, setRevision] = createSignal(0);
-  onSettled(() => {
-    const invalidate = () => setRevision((value) => value + 1);
-    const stopKeys = ports.keyboard?.keymap.subscribe(invalidate);
-    const stopCommands = ports.commands.subscribe(invalidate);
-    invalidate();
-    return () => {
-      stopKeys?.();
-      stopCommands();
-    };
-  });
-  const keys = (id: string) => {
-    revision();
-    const values = ports.keyboard
-      ? ports.keyboard.keymap.list().filter((row) => row.command === id).map((
-        row,
-      ) => row.key)
-      : ports.commands.keys(id);
-    return [...new Set(values.filter(Boolean))].map((key) =>
-      key.split("+").map((part) => part === "Escape" ? "Esc" : part).join("+")
-    ).join(" or ");
-  };
-  return {
-    keys,
-    title: (id: string, label: string) => {
-      const hint = keys(id);
-      return hint ? `${label} (${hint})` : label;
-    },
-  };
-}
 /** Owner registers closures, exposes only ID invocation, releases on unmount. */
 export function ownedCommand<A = void, R = void>(
   ports: CommandPorts,
   command: CommandDefinition<A, R>,
-): (args: A, context?: import("@otk/client").CommandContext) => Promise<R> {
+): OwnedCommand<A, R> {
   let mounted = false;
   onSettled(() => {
     const release = ports.commands.register<A, R>(command);
@@ -106,11 +67,18 @@ export function ownedCommand<A = void, R = void>(
       release();
     };
   });
-  return (args, context) =>
-    mounted
-      ? ports.commands.run<R>(command.id, args, context)
-      : Promise.reject(new Error(`Command owner inactive: ${command.id}`));
+  return Object.assign(
+    (args: A, context?: import("@otk/client").CommandContext) =>
+      mounted
+        ? ports.commands.run<R>(command.id, args, context)
+        : Promise.reject(new Error(`Command owner inactive: ${command.id}`)),
+    { commandId: command.id },
+  );
 }
+type OwnedCommand<A, R> = {
+  (args: A, context?: import("@otk/client").CommandContext): Promise<R>;
+  readonly commandId: string;
+};
 /** Independently mountable controls get isolated, owner-scoped action IDs. */
 export function ownedAction<A = void, R = void>(
   name: string,
@@ -118,18 +86,28 @@ export function ownedAction<A = void, R = void>(
   ...configuration: [NoInfer<A>] extends [void] ? [
       options?: Pick<
         Command<NoInfer<A>, R>,
-        "context" | "enabled" | "availability" | "arguments" | "scope"
+        | "context"
+        | "enabled"
+        | "availability"
+        | "arguments"
+        | "scope"
+        | "description"
       >,
     ]
     : [
       options:
         & Pick<
           Command<NoInfer<A>, R>,
-          "context" | "enabled" | "availability" | "arguments" | "scope"
+          | "context"
+          | "enabled"
+          | "availability"
+          | "arguments"
+          | "scope"
+          | "description"
         >
         & { arguments: CommandArguments },
     ]
-): (args: A) => Promise<R> {
+): OwnedCommand<A, R> {
   const options = configuration[0] ?? {};
   const instance = createUniqueId();
   return ownedCommand<A, R>(useCommandPorts(), {

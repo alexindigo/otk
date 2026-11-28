@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../../components/tooltip.ts";
 import "./skills.css" with { type: "text" };
 import { createSignal, Show } from "solid-js";
 import { requireCommittedSend, skillChoices } from "@otk/client";
@@ -107,6 +108,9 @@ export function createSkillPicker(
     >
       <ListPicker<SkillOption>
         label="Skills"
+        tooltip="Skills - open the list of skills you can add to the next prompt."
+        optionTooltip={(item) =>
+          `Skill ${item.label} - add its instructions to the next prompt.`}
         class="otk-skills-picker"
         header={<PickerHeading>Skills</PickerHeading>}
         search="Search skills"
@@ -139,6 +143,9 @@ export function createSkillPicker(
             </Show>
             <PickerStatus>
               <button
+                {...tooltip(
+                  "Skill list - fetch a fresh copy of this directory's skills.",
+                )}
                 type="button"
                 onClick={() =>
                   void ctx.directoryCatalog?.view("skills").refresh().catch(

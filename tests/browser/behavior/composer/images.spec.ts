@@ -195,10 +195,10 @@ test(
     await imageMessages(2);
     await prompt(page).press("ArrowUp");
     await expect(chips(page)).toHaveCount(1);
-    await expect(chips(page).locator("button").first()).toHaveAttribute(
-      "title",
-      "second.png",
-    );
+    await expect(chips(page).locator("button").first())
+      .toHaveAccessibleDescription(
+        /second\.png$/,
+      );
     await expect(prompt(page)).toHaveValue("");
     expect(
       frames.sent.filter(({ frame }) => frame.method === "history.attachments"),

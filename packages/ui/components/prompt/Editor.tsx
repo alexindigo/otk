@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../tooltip.ts";
 import "./Editor.css" with { type: "text" };
 import ScrollRegion from "../ScrollRegion.tsx";
 import { ownedAction } from "../../keyboard/context.tsx";
@@ -25,8 +26,24 @@ export default function Editor(
         onInput={(event) => props.onChange(event.currentTarget.value)}
       />
       <footer>
-        <button type="button" onClick={() => void cancel()}>Cancel</button>
-        <button type="button" onClick={() => void save()}>Save</button>
+        <button
+          {...tooltip(
+            "Prompt editor - close without applying the editor changes.",
+          )}
+          type="button"
+          onClick={() => void cancel()}
+        >
+          Cancel
+        </button>
+        <button
+          {...tooltip(
+            "Prompt editor - apply this text to the draft and close the editor.",
+          )}
+          type="button"
+          onClick={() => void save()}
+        >
+          Save
+        </button>
       </footer>
     </div>
   );

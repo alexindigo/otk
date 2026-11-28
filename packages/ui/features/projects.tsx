@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../components/tooltip.ts";
 import "./projects.css" with { type: "text" };
 import ScrollRegion from "../components/ScrollRegion.tsx";
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
@@ -72,6 +73,7 @@ function AddProject(props: DialogProps) {
       <Form
         title="Project directory"
         submitLabel="Create session"
+        tooltip="Project directory - add the directory and create its first session."
         pendingLabel="Creating project session..."
         onSubmit={(data) =>
           picker.add({
@@ -84,6 +86,7 @@ function AddProject(props: DialogProps) {
         </p>
         <label>
           Server<FormSelect
+            tooltip="Server - choose where to look for the directory."
             name="server"
             label="Server"
             value={server()}
@@ -118,6 +121,9 @@ function AddProject(props: DialogProps) {
         <For each={picker.state.paths} keyed={false}>
           {(directory) => (
             <button
+              {...tooltip(
+                "Suggested directory - fill the directory field with this path.",
+              )}
               type="button"
               class="otk-path"
               onClick={() => setPath(directory())}
@@ -169,7 +175,7 @@ export function ProjectSettings(props: {
                 label={shell.servers().length > 1
                   ? `${autoProgramsLabel} - ${s().label}`
                   : autoProgramsLabel}
-                description={autoProgramsHelp}
+                tooltip={autoProgramsHelp}
                 role="switch"
                 checked={replica().auto}
                 disabled={!ready()}
@@ -202,6 +208,7 @@ export function ProjectSettings(props: {
             <Form
               title={`${s().label} path templates`}
               submitLabel="Save templates"
+              tooltip="Directory templates - save these suggestions for this server."
               onSubmit={async (data) => {
                 await shell.connection(s().id).rpc.call("projects.templates", {
                   templates: String(data.get("templates") ?? "").split("\n")

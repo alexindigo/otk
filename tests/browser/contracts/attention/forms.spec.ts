@@ -15,7 +15,7 @@ test(
     await expect(dock.getByRole("button", { name: "Review answers" }))
       .toBeDisabled();
     await expect(dock.getByRole("button", { name: "Review answers" }))
-      .toHaveAttribute("aria-description", "An answer is required.");
+      .toHaveAccessibleDescription(/An answer is required\.$/);
     await dock.getByRole("textbox", { name: "Deployment name", exact: true })
       .fill("release");
     await dock.getByRole("textbox", { name: "Traffic fraction" }).fill("0.25");
@@ -101,9 +101,8 @@ test(
     await expect(dock.getByRole("button", { name: "Review answers" }))
       .toBeDisabled();
     await expect(dock.getByRole("button", { name: "Review answers" }))
-      .toHaveAttribute(
-        "aria-description",
-        "Confirm that the external step is complete.",
+      .toHaveAccessibleDescription(
+        /Confirm that the external step is complete\.$/,
       );
     await dock.getByRole("switch", {
       name: "I completed this step",

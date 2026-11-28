@@ -25,7 +25,9 @@ test(
       name: "Edit prompt",
       exact: true,
     });
-    await expect(action).toHaveAttribute("title", "Edit prompt");
+    await expect(action).toHaveAccessibleDescription(
+      "Prompt editor - open a larger editor for this draft.",
+    );
     await expect(action).toHaveClass(/otk-icon-button/);
     await expect(action).toHaveText("");
     await expect(action.locator("svg")).toHaveAttribute("aria-hidden", "true");

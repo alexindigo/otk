@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { commandHints } from "../keyboard/context.tsx";
+import { tooltip } from "./tooltip.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import { bindFeedback } from "../state/feedback.ts";
 import {
@@ -210,9 +212,11 @@ function RequestDock(
   });
   const primaryState = bindPrimaryAction(primary);
   const ports = useCommandPorts();
+  const hints = commandHints(ports);
   const once = ownedCommand(ports, {
     id: "permission.once",
     title: "Allow permission once",
+    description: "Permission - grant only this request.",
     category: "Attention",
     enabled: () => primaryState().available,
     run: () => primary.invoke("once"),
@@ -220,6 +224,8 @@ function RequestDock(
   const always = ownedCommand(ports, {
     id: "permission.always",
     title: "Review future permission grant",
+    description:
+      "Future permission - review a rule that allows later matching requests.",
     category: "Attention",
     enabled: () => !pending(),
     run: () => setMode("always"),
@@ -227,6 +233,8 @@ function RequestDock(
   const reject = ownedCommand(ports, {
     id: "permission.reject",
     title: "Review permission rejection",
+    description:
+      "Permission rejection - review denying this request and optionally add a reason.",
     category: "Attention",
     enabled: () => !pending(),
     run: () => setMode("reject"),
@@ -237,9 +245,12 @@ function RequestDock(
     always: { key: "2", run: always },
     reject: { key: "3", run: reject },
   };
+  const focusedHint = (id: string, key: string) =>
+    `${hints.tooltip(id)} (${hints.format(key)} when focused)`;
   const answerCommand = ownedCommand(ports, {
     id: "permission.answer",
     title: "Answer permission",
+    description: "Permission - confirm the choice shown in review.",
     category: "Attention",
     arguments: { type: "string", enum: ["once", "always", "reject"] },
     enabled: () => primaryState().available,
@@ -248,6 +259,8 @@ function RequestDock(
   const close = ownedCommand(ports, {
     id: "permission.close",
     title: "Close permission confirmation",
+    description:
+      "Permission review - return to the pending request without granting or rejecting.",
     category: "Attention",
     run: () => mode() !== "normal" ? setMode("normal") : props.onDismiss?.(),
   });
@@ -318,9 +331,9 @@ function RequestDock(
                     : "once",
                 )}
               class="otk-primary otk-pill"
-              title={mode() === "normal"
-                ? `Allow once (${shortcuts.once.key} when focused)`
-                : primaryState().label}
+              tooltip={mode() === "normal"
+                ? focusedHint(once.commandId, shortcuts.once.key)
+                : hints.tooltip(answerCommand.commandId)}
               description={props.activity?.resume}
             />
             <Show when={pending() && !(props.focusNotice && operation())}>
@@ -337,7 +350,9 @@ function RequestDock(
                   hidden={pending()}
                   onClick={() => void always()}
                   class="otk-pill"
-                  title={`Review future grant (${shortcuts.always.key} when focused)`}
+                  {...tooltip(
+                    focusedHint(always.commandId, shortcuts.always.key),
+                  )}
                 >
                   Always allow
                 </button>
@@ -346,7 +361,9 @@ function RequestDock(
                   hidden={pending()}
                   onClick={() => void reject()}
                   class="otk-pill"
-                  title={`Reject (${shortcuts.reject.key} when focused)`}
+                  {...tooltip(
+                    focusedHint(reject.commandId, shortcuts.reject.key),
+                  )}
                 >
                   Reject
                 </button>
@@ -365,6 +382,7 @@ function RequestDock(
                 <button
                   type="button"
                   hidden={pending()}
+                  {...tooltip(hints.tooltip(close.commandId))}
                   onClick={() => void close()}
                   class="otk-pill"
                 >
@@ -375,6 +393,7 @@ function RequestDock(
                 <button
                   type="button"
                   hidden={pending()}
+                  {...tooltip(hints.tooltip(close.commandId))}
                   onClick={() => void close()}
                   class="otk-pill"
                 >

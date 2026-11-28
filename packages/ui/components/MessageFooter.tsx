@@ -58,6 +58,7 @@ export default function MessageFooter(props: {
     <Show when={props.completion?.key} keyed fallback={footer()}>
       {(key) => (
         <Disclosure
+          tooltip="Completion details - show or hide how this reply finished."
           kind="silent"
           identity={identify({ owner: key })}
           input={{ category: "record" }}

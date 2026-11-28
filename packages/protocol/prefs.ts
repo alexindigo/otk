@@ -39,6 +39,8 @@ export type PreferenceDefinition<K extends PreferenceKey = PreferenceKey> = {
     readonly default: Preferences[P];
     readonly validate: (value: unknown) => value is Preferences[P];
     readonly label: string;
+    /** Effect of the setting, shared by preference controls and commands. */
+    readonly description?: string;
     readonly display?: PreferencePresentation;
     readonly settings?: PreferencePresentation & { readonly group: string };
   };

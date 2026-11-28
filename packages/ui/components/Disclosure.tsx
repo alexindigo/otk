@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import {
   DISCLOSURE_KINDS,
   type DisclosureContextInput,
@@ -128,6 +129,7 @@ export interface DisclosureProps {
   tone?: "danger";
   label: string;
   accessibleLabel?: string;
+  tooltip?: string;
   labelContent?: () => Element;
   lead?: () => Element;
   meta?: () => Element;
@@ -244,7 +246,10 @@ export default function Disclosure(props: DisclosureProps): Element {
         aria-label={props.variant === "compact"
           ? props.label
           : props.accessibleLabel}
-        title={props.variant === "compact" ? props.label : undefined}
+        {...tooltip(
+          props.tooltip ??
+            `${props.label} - ${visible() ? "hide" : "show"} the details.`,
+        )}
         onClick={(event) => change(!visible(), event)}
         onKeyDown={(event) => {
           if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;

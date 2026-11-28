@@ -62,6 +62,8 @@ export type ActionOutcome = { kind: "shown" } | {
 };
 /** The only native action-control input: no separate handler or disabled flag. */
 export interface ActionControl {
+  /** The command whose public metadata describes this bound action. */
+  command?: string;
   availability(): CommandAvailability;
   subscribe(listener: () => void): () => void;
   run(): Promise<ActionOutcome>;
@@ -251,6 +253,7 @@ export class CommandHub {
         ? { available: false, reason: "This action is no longer available." }
         : this.availability(id, { ...this.context(), transition: true }, args);
     return {
+      command: id,
       availability,
       subscribe: (listener) => this.subscribe(listener),
       run: () => {

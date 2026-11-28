@@ -15,15 +15,15 @@ test.describe("live hints", () => {
       await expect(lamp).toHaveAttribute("data-state", "none");
       const button = send(page);
       const defaultTitle =
-        "Send (Enter); Shift+Enter for newline; Esc twice to interrupt";
+        "Prompt - send this draft, or queue it next if a reply is running. (Enter)";
       const reboundTitle =
-        "Send (Ctrl+Enter); Alt+Enter for newline; Ctrl+q twice to interrupt";
+        "Prompt - send this draft, or queue it next if a reply is running. (Ctrl+Enter)";
       await expectPrimaryBlocked(button, "Write a message");
       await prompt(page).fill("Inspect current shortcut hints");
       await page.locator(".otk-keys-entry").click();
       await expect(page.locator('[data-binding="prompt.submit"] kbd'))
         .toHaveText("Enter");
-      await expect(button).toHaveAttribute("title", defaultTitle);
+      await expect(button).toHaveAttribute("aria-description", defaultTitle);
       await page.keyboard.press("Escape");
       await state.product("prefs.set", {
         key: "keymap",
@@ -37,7 +37,7 @@ test.describe("live hints", () => {
       await page.locator(".otk-keys-entry").click();
       await expect(page.locator('[data-binding="prompt.submit"] kbd'))
         .toHaveText("Ctrl+Enter");
-      await expect(button).toHaveAttribute("title", reboundTitle);
+      await expect(button).toHaveAttribute("aria-description", reboundTitle);
       // Style7 ProjectInbox owns navigation (style7fix note; decision 54).
       await expect(
         page.getByRole("button", {
@@ -46,14 +46,17 @@ test.describe("live hints", () => {
           includeHidden: true,
         }),
       )
-        .toHaveAttribute("title", "Search commands (Ctrl+j)");
+        .toHaveAttribute(
+          "aria-description",
+          "Command search - open the searchable list of actions and navigation. (Ctrl+J)",
+        );
       await page.keyboard.press("Escape");
       await page.reload();
       await prompt(page).fill("Inspect saved shortcut hints");
       await page.locator(".otk-keys-entry").click();
       await expect(page.locator('[data-binding="prompt.submit"] kbd'))
         .toHaveText("Ctrl+Enter");
-      await expect(button).toHaveAttribute("title", reboundTitle);
+      await expect(button).toHaveAttribute("aria-description", reboundTitle);
       await page.keyboard.press("Escape");
       await prompt(page).fill("First line");
       await page.keyboard.press("Alt+Enter");
@@ -75,7 +78,7 @@ test.describe("live hints", () => {
       await expect(lamp).toHaveAttribute("data-state", "working");
       await page.keyboard.press("Control+q");
       await expect(page.locator("[data-interrupt-confirmation]")).toHaveText(
-        "Ctrl+q again to interrupt",
+        "Ctrl+Q again to interrupt",
       );
       expect((await state.observe<{ aborts: number }>()).aborts).toBe(0);
       await page.keyboard.press("Control+q");
@@ -87,7 +90,7 @@ test.describe("live hints", () => {
       ).toBe(1);
       await expect(lamp).toHaveAttribute("data-state", "none");
       await prompt(page).fill("Inspect reset shortcut hints");
-      await expect(button).toHaveAttribute("title", reboundTitle);
+      await expect(button).toHaveAttribute("aria-description", reboundTitle);
       await state.product("prefs.set", {
         key: "keymap",
         value: {
@@ -99,13 +102,16 @@ test.describe("live hints", () => {
       await page.locator(".otk-keys-entry").click();
       await expect(page.locator('[data-binding="prompt.submit"] kbd'))
         .toHaveText("Unbound");
-      await expect(button).toHaveAttribute("title", "Send");
+      await expect(button).toHaveAttribute(
+        "aria-description",
+        "Prompt - send this draft, or queue it next if a reply is running.",
+      );
       await page.keyboard.press("Escape");
       await state.product("prefs.set", { key: "keymap", value: {} });
       await page.locator(".otk-keys-entry").click();
       await expect(page.locator('[data-binding="prompt.submit"] kbd'))
         .toHaveText("Enter");
-      await expect(button).toHaveAttribute("title", defaultTitle);
+      await expect(button).toHaveAttribute("aria-description", defaultTitle);
       await page.keyboard.press("Escape");
     },
   );
@@ -162,12 +168,14 @@ test.describe("permission widget keys", () => {
     await expect(buttons).toHaveCount(3);
     expect(
       await buttons.evaluateAll((items) =>
-        items.map((item) => item.getAttribute("title"))
+        items.map((item) => item.getAttribute("aria-description"))
       ),
     ).toEqual([
-      "Allow once (1 when focused)",
-      "Review future grant (2 when focused)",
-      "Reject (3 when focused)",
+      expect.stringMatching(
+        /^Permission - grant only this request\. \(1 when focused\)/,
+      ),
+      "Future permission - review a rule that allows later matching requests. (2 when focused)",
+      "Permission rejection - review denying this request and optionally add a reason. (3 when focused)",
     ]);
     await page.locator(".otk-permission-actions input").click();
     await page.keyboard.press("1");
@@ -199,10 +207,7 @@ test.describe("question widget keys", () => {
   }, async ({ isolatedState: state, page }) => {
     await page.goto(`${state.url}/#/local/tstv1-core`);
     await expect(page.locator(".otk-question-actions button").nth(1))
-      .toHaveAttribute(
-        "title",
-        "Reject this question without answering", // WP7a: Escape is local dismissal.
-      );
+      .toHaveAccessibleDescription("Question - skip it without answering."); // WP7a: Escape is local dismissal.
     const answer = page.locator("textarea[name=question-answer]");
     await answer.fill("Keep my answer");
     await page.keyboard.press("Escape");

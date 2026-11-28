@@ -77,6 +77,7 @@ export default function PermissionSummary(
       </Switch>
       <div class="otk-permission-patterns">
         <Disclosure
+          tooltip="Permission scope - show or hide what the requested grant covers."
           kind="permissionScope"
           variant="label"
           identity={{ scope: props.request.id, id: props.placement ?? "dock" }}

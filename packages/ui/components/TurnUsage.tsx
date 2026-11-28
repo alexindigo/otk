@@ -77,6 +77,7 @@ export default function TurnUsage(props: {
         let popover!: PopoverControl;
         return (
           <Popover
+            tooltip="Turn usage - pin this reply's token, time and cost breakdown open."
             class="otk-turn-usage"
             triggerClass="otk-turn-usage-trigger"
             label="Turn usage"

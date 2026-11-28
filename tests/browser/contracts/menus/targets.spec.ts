@@ -177,8 +177,10 @@ test("menus.captured-session-task-and-project-effects", {
   expect(await menuLabels(page)).toEqual([
     "Move up",
     "Move down",
+    "Move to program...",
     "Mark inactive",
     "Add project",
+    "New program",
     "Collapse projects",
   ]);
   await pick(page, "Mark inactive");
@@ -189,8 +191,10 @@ test("menus.captured-session-task-and-project-effects", {
   expect(await menuLabels(page)).toEqual([
     "Move up",
     "Move down",
+    "Move to program...",
     "Mark active",
     "Add project",
+    "New program",
     "Hide inactive projects",
     "Collapse projects",
   ]);
@@ -321,7 +325,8 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
     await page.keyboard.press(arrow);
     await keyboardItem(panel.getByRole("menuitem").nth(last ? -1 : 0));
     await page.keyboard.press("Escape");
-    await expect(page.locator(":popover-open")).toHaveCount(0);
+    await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+      .toHaveCount(0);
     await page.keyboard.press("Enter");
     const first = panel.getByRole("menuitem").first();
     await keyboardItem(first);
@@ -337,6 +342,7 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
       await keyboardItem(first);
     }
     await page.keyboard.press("Escape");
-    await expect(page.locator(":popover-open")).toHaveCount(0);
+    await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+      .toHaveCount(0);
   }
 });

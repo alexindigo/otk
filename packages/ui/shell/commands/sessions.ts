@@ -39,6 +39,7 @@ export function registerSessionCommands(commands: CommandHub, actions: {
     commands.register({
       id: "session.open",
       title: "Open session",
+      description: "Session - open this conversation.",
       category: "Session",
       arguments: {
         type: "object",
@@ -52,6 +53,7 @@ export function registerSessionCommands(commands: CommandHub, actions: {
     commands.register({
       id: "session.child",
       title: "Open subagent",
+      description: "Sub-session - open this helper's conversation.",
       category: "Session",
       arguments: { type: "string" },
       // An Open offer for the session on screen is not a transition.
@@ -64,6 +66,8 @@ export function registerSessionCommands(commands: CommandHub, actions: {
     commands.register({
       id: "session.older",
       title: "Load older messages",
+      description:
+        "Earlier messages - load the previous page of this conversation.",
       category: "Session",
       enabled: (context) => !!context.session,
       run: actions.older,
@@ -104,6 +108,7 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
     commands.register({
       id: "session.preview",
       title: "Preview session",
+      description: "Session - open this conversation.",
       category: "Session",
       arguments: {
         type: "object",

@@ -108,7 +108,7 @@ Deno.test("Prompt and takeovers use the persistent shared primary control and ow
     text.includes('aria-disabled={props.state.available ? "false" : "true"}'),
   );
   assert(!/\sdisabled=/.test(text));
-  assert(text.includes("aria-description={props.state.reason"));
+  assert(text.includes("{...tooltip(") && text.includes("props.state.reason"));
   assert(!/\bhidden=|<Show\b/.test(text));
   const takeover = await Deno.readTextFile(
     "packages/ui/components/surface/Takeover.tsx",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Element } from "solid-js";
 import type { PrimaryActionState } from "@otk/client";
+import { tooltip } from "./tooltip.ts";
 
 /** Persistent primary control. Callers supply state and an owner-bound intent. */
 export default function PrimaryAction(props: {
@@ -10,6 +11,7 @@ export default function PrimaryAction(props: {
   /** A submit primary may belong to a form outside its footer. */
   form?: string;
   title?: string;
+  tooltip?: string;
   description?: string;
   children?: Element;
   ref?(element: HTMLButtonElement): void;
@@ -25,8 +27,10 @@ export default function PrimaryAction(props: {
       aria-label={props.state.label}
       aria-disabled={props.state.available ? "false" : "true"}
       aria-busy={props.state.pending ? "true" : "false"}
-      aria-description={props.state.reason ?? props.description}
-      title={props.state.reason ?? props.title ?? props.state.label}
+      {...tooltip(
+        [props.tooltip ?? props.title, props.state.reason ?? props.description]
+          .filter(Boolean).join(" "),
+      )}
       onClick={(event) => {
         // aria-disabled preserves focus, but does not suppress activation.
         if (!props.state.available) event.preventDefault();

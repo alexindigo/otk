@@ -28,6 +28,26 @@ function effective(key: string, mac: boolean): string {
     part === "Mod" ? mac ? "Meta" : "Ctrl" : part
   ).join("+");
 }
+export function isMacKeyboard(): boolean {
+  return typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad/.test(navigator.platform);
+}
+/** Display only; bindings, capture and dispatch keep their canonical strings. */
+export function formatShortcut(
+  key: string,
+  mac: boolean = isMacKeyboard(),
+): string {
+  const parts = effective(key, mac).split("+");
+  const last = parts.pop()!;
+  const label = /^Escape$/i.test(last)
+    ? "Esc"
+    : /^[a-z]$/i.test(last)
+    ? last.toUpperCase()
+    : last;
+  // Keep empty parts: the final '+' can itself be the bound key.
+  return parts.map((part) => mac && /^Meta$/i.test(part) ? "⌘" : `${part}+`)
+    .join("") + label;
+}
 export function bindingMatches(
   binding: string,
   e: KeyEvent,
@@ -109,6 +129,7 @@ export interface Keymap {
   resetKey(id: string): KeyChange;
   resetAll(): void;
   list(): KeyRow[];
+  formatShortcut(key: string): string;
   dispatch(event: KeyEvent): boolean;
 }
 export function makeKeymap(adapter: {
@@ -222,6 +243,7 @@ export function makeKeymap(adapter: {
     list(): KeyRow[] {
       return actions.map((a) => ({ ...a, overridden: a.key !== a.defaultKey }));
     },
+    formatShortcut: (key) => formatShortcut(key, mac),
     dispatch(e: KeyEvent): boolean {
       if (
         e.isComposing || e.repeat || e.defaultPrevented ||
