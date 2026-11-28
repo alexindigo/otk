@@ -92,7 +92,12 @@ for (
       if (contract === "cancel-and-other-client") {
         await scrollTranscript(page, true);
         await expect(group).toContainText("Retry");
-        await expect(group.locator(".otk-failure-signal")).toHaveCount(1);
+        await expect(group.locator(".otk-failure-signal")).toHaveCount(0);
+        await expect(
+          page.locator(".otk-toast").filter({
+            hasText: "The earlier conversation couldn't be saved.",
+          }),
+        ).toHaveCount(1);
         const top = await page.locator(".otk-session-view").evaluate((el) =>
           el.getBoundingClientRect().top
         );

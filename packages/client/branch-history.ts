@@ -97,6 +97,7 @@ export interface BranchHistory {
   refreshSaved(target: Selection): void;
   hydrateRollback(target: Selection, id: string): Promise<void>;
   keepWithoutCopy(): void;
+  ownsFailure(cause: unknown): boolean;
   sendAnyway(target?: Selection): Promise<void>;
   heldChoices(): { target: Selection; id: string; feedback: FailureValue }[];
   cancelSend(target?: Selection): void;
@@ -300,6 +301,12 @@ export function createBranchHistory(options: {
     publishRecovery(t);
   };
   const failures = new Map<string, RequestFailure>();
+  const failureReports = new Map<string, () => void>();
+  const retireFailureReport = (t: Selection) => {
+    const key = draftKey(t), retire = failureReports.get(key);
+    failureReports.delete(key);
+    retire?.();
+  };
   type SendChoice = {
     id: string;
     target: Selection;
@@ -369,6 +376,7 @@ export function createBranchHistory(options: {
     pending.wait.resolve(permit);
   };
   const clearFailure = (t: Selection) => {
+    retireFailureReport(t);
     const failure = failures.get(draftKey(t)), feedback = options.feedback?.(t);
     if (
       failure &&
@@ -381,6 +389,22 @@ export function createBranchHistory(options: {
   const prefix = (t: Selection) =>
     root +
     encodeURIComponent(JSON.stringify([options.server(t), t.sessionID])) + "/";
+  const publishFailure = (t: Selection, error: RequestFailure) => {
+    const key = draftKey(t);
+    if (failures.get(key) === error) return;
+    retireFailureReport(t);
+    failures.set(key, error);
+    if (!currentSend(t)) {
+      const retire = options.reportOperation?.(operationFailure(error));
+      if (retire) failureReports.set(key, retire);
+    }
+    options.feedback?.(t).fail(error);
+    if (same(selected, t)) {
+      store.update((s) => {
+        s.error = failureValue(error);
+      });
+    }
+  };
   const fail = (
     t: Selection,
     reason: string,
@@ -404,14 +428,7 @@ export function createBranchHistory(options: {
         details,
       },
     });
-    failures.set(draftKey(t), error);
-    options.reportOperation?.(operationFailure(error));
-    options.feedback?.(t).fail(error);
-    if (same(selected, t)) {
-      store.update((s) => {
-        s.error = failureValue(error);
-      });
-    }
+    publishFailure(t, error);
     return error;
   };
   const load = (t: Selection): SavedBranch[] => {
@@ -1128,14 +1145,7 @@ export function createBranchHistory(options: {
         restored: restoring,
       });
       publishRecovery(t);
-      failures.set(key, error);
-      options.reportOperation?.(operationFailure(error));
-      options.feedback?.(t).fail(error);
-      if (same(selected, t)) {
-        store.update((s) => {
-          s.error = failureValue(error);
-        });
-      }
+      publishFailure(t, error);
       throw error;
     }).finally(() => {
       // A failed page worker retires its siblings before another capture can
@@ -1177,6 +1187,9 @@ export function createBranchHistory(options: {
   const owner: BranchHistory = {
     state: store.state,
     viewingLive: () => !store.state.opened && !store.state.opening,
+    ownsFailure: (cause) =>
+      cause instanceof RequestFailure &&
+      [...failures.values()].includes(cause),
     refreshSaved,
     async hydrateRollback(target, id) {
       const row = load(target).find((branch) => branch.id === id);
@@ -1344,6 +1357,7 @@ export function createBranchHistory(options: {
           choice,
           wait,
         });
+        retireFailureReport(t);
         publishSend(t);
         return await wait.promise;
       }
@@ -1536,6 +1550,7 @@ export function createBranchHistory(options: {
       return reuse(id, draft, label).catch(owner.fail);
     },
     fail(cause) {
+      if (owner.ownsFailure(cause)) return;
       const error = failureValue(cause, {
         actionLabel: "Using a saved earlier conversation",
         target: selected &&
