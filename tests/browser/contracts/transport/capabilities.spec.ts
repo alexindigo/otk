@@ -34,13 +34,27 @@ test.describe("core capabilities", () => {
     await input.press("!");
     await expectPrompt(input, "!");
     await expect(page.locator(".otk-prompt label")).toHaveText("Prompt");
-    const destinations = frames.sent.filter(({ frame }) =>
-      frame.method === "tasks.destination"
-    );
-    expect(destinations).toHaveLength(1);
-    expect(destinations[0].frame.params).toEqual({ sessionID: "tstv1-core" });
+    // The accepted index already proves this restored route is unassigned.
+    expect(frames.received.find((frame) => frame.t === "index.snapshot"))
+      .toMatchObject({
+        entries: expect.arrayContaining([expect.objectContaining({
+          id: "tstv1-core",
+          hierarchy: expect.objectContaining({
+            ancestry: "complete",
+            rootID: "tstv1-core",
+            membership: {
+              kind: "unassigned",
+              rootID: "tstv1-core",
+              visibility: "legacy",
+            },
+          }),
+        })]),
+      });
+    expect(
+      frames.sent.filter(({ frame }) => frame.method === "session.messages")
+        .map(({ frame }) => frame.params),
+    ).toEqual([{ sessionID: "tstv1-core" }]);
     const allowed = [
-      "tasks.destination",
       "session.get",
       "session.messages",
       "prefs.get",
