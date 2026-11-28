@@ -10,6 +10,8 @@ import {
   recordToggle,
 } from "../../pages/transcript.ts";
 import {
+  controlledRegion,
+  disclosureArrows,
   labelDisclosure,
   transcriptVisibility,
 } from "../disclosure-contract.ts";
@@ -22,6 +24,80 @@ test.describe("reply record disclosures", () => {
     work.locator('[data-native-record="opencode-v1/snapshot"]').first();
   const count = (work: Locator) =>
     work.locator('button[data-record-kind="snapshots"]');
+
+  test(
+    "messages.disclosure.recorded-membership-focus",
+    tags,
+    async ({ isolatedState: state, page }) => {
+      await state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action: "hold",
+      });
+      await state.product("prefs.set", { key: "expandSnapshots", value: true });
+      await page.setViewportSize({ width: 1560, height: 1100 });
+      await openSession(state, page, "tstv1-otk");
+      const work = await openWork(page.locator('[data-message="reply"]'));
+      const trigger = count(work);
+      const region = await controlledRegion(trigger);
+      await expect.soft(region).toHaveAccessibleName("Also recorded");
+      const record = recordToggle(snapshot(region));
+      await record.focus();
+      await expect(record).toBeFocused();
+      await state.product("prefs.set", {
+        key: "expandSnapshots",
+        value: false,
+      });
+      await expect(record).toHaveCount(0);
+      await expect.soft(trigger).toBeFocused();
+      await disclosureArrows(trigger, false);
+      await expect(record).toHaveCount(0);
+      await expect(region).toHaveCount(1);
+    },
+  );
+
+  test(
+    "messages.disclosure.tool-keyboard-branch",
+    tags,
+    async ({ isolatedState: state, page }) => {
+      await state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action: "hold",
+      });
+      await page.setViewportSize({ width: 1560, height: 1100 });
+      await openSession(state, page, "tstv1-otk");
+      const work = await openWork(page.locator('[data-message="reply"]'));
+      const tool = work.locator("[data-tool=write]").first();
+      const trigger = tool.locator(".otk-tool-toggle");
+      const region = await controlledRegion(trigger);
+      const paint = tool.locator(".otk-tree-heading > .otk-tree-junction")
+        .first().locator(".otk-tree-lower");
+      const attached = async () => {
+        const bottom = await trigger.locator(".otk-disclosure-icon svg")
+          .evaluate((box) => box.getBoundingClientRect().bottom);
+        const stem = await paint.evaluate((line) => {
+          const { top, height } = line.getBoundingClientRect();
+          return {
+            top,
+            height,
+            style: getComputedStyle(line).borderInlineStartStyle,
+          };
+        });
+        expect.soft(stem.style).toBe("dotted");
+        expect.soft(stem.height).toBeGreaterThan(0);
+        expect.soft(Math.abs(bottom - stem.top)).toBeLessThanOrEqual(1);
+      };
+      await trigger.press("ArrowRight");
+      await expect(trigger).toHaveAttribute("aria-expanded", "true");
+      await expect(trigger).toBeFocused();
+      await expect(region).toBeVisible();
+      await attached();
+      await trigger.press("ArrowLeft");
+      await expect(trigger).toHaveAttribute("aria-expanded", "false");
+      await expect(trigger).toBeFocused();
+      await expect(region).toBeHidden();
+      await attached();
+    },
+  );
 
   for (
     const [id, find] of [

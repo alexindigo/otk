@@ -7,6 +7,10 @@ import Clock from "./Clock.tsx";
 import FailureSignal, { type FailureAnnouncement } from "./FailureSignal.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { ActivityIcon, AlertIcon } from "./ChromeIcons.tsx";
+import {
+  transcriptDisclosureIdentity,
+  useContentIdentity,
+} from "../features/transcript-context.tsx";
 import type { FittedAction } from "./FittedActions.tsx";
 import "./FailureContent.css" with { type: "text" };
 
@@ -79,6 +83,21 @@ export default function FailureContent(
       icon?(): Element;
     }),
 ) {
+  const record = useContentIdentity();
+  const identify = transcriptDisclosureIdentity();
+  const identity = () => {
+    // A projected failure object can be rebuilt while its native part streams.
+    // A record Details choice retires with that part, not with its view.
+    if (props.placement === "record" && record.partID && !props.occurrence) {
+      return identify();
+    }
+    return {
+      scope: props.occurrence ?? props.failure.occurrence,
+      id: props.placement === "feedback"
+        ? "notice"
+        : props.placement ?? "inline",
+    };
+  };
   const compact = () => props.compact || props.inline;
   const reason = () => (
     <div class="otk-failure-body">
@@ -104,12 +123,7 @@ export default function FailureContent(
         trackAligned={props.placement === "record" && props.subgrid}
         kind="failureDetails"
         variant="label"
-        identity={{
-          scope: props.occurrence ?? props.failure.occurrence,
-          id: props.placement === "feedback"
-            ? "notice"
-            : props.placement ?? "inline",
-        }}
+        identity={identity()}
         label="Details"
         hasContent={() => true}
         focusHome={props.focusHome}
