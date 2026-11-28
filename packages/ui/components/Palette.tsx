@@ -23,15 +23,16 @@ export default function Palette(
       release();
     };
   });
-  // Every row borrows the same discovery snapshot, including while a command
-  // is pending and live context changes invalidate availability.
-  const rows = createMemo(() => {
+  const available = createMemo(() => {
     revision();
-    return commands.list().filter((row) => row.enabled).filter((row) =>
-      `${row.cmd.title} ${row.cmd.category} ${row.cmd.name} ${
-        row.cmd.aliases?.join(" ") ?? ""
-      }`
-        .toLowerCase().includes(query().toLowerCase())
+    return commands.availableCommands();
+  });
+  // Search existing rows; changing the query does not recheck availability.
+  const rows = createMemo(() => {
+    const term = query().toLowerCase();
+    return available().filter((row) =>
+      `${row.title} ${row.category} ${row.name} ${row.aliases?.join(" ") ?? ""}`
+        .toLowerCase().includes(term)
     );
   });
   const invoke = async (id: string) => {
@@ -58,34 +59,34 @@ export default function Palette(
           if (event.key === "Enter") {
             event.preventDefault();
             const row = rows()[0];
-            if (row) void invoke(row.cmd.id);
+            if (row) void invoke(row.id);
           }
         }}
       />
       <ScrollRegion as="ul" class="otk-palette-list">
-        <For each={rows()} keyed={(row) => row.cmd.id}>
+        <For each={rows()} keyed={(row) => row.id}>
           {(row) => (
             <li>
               <button
                 type="button"
-                {...tooltip(hints.tooltip(row().cmd.id))}
-                data-command={row().cmd.id}
-                data-command-name={row().cmd.name}
+                {...tooltip(hints.tooltip(row().id))}
+                data-command={row().id}
+                data-command-name={row().name}
                 data-otk-selection="vertical"
                 {...selection({
                   kind: "candidate",
-                  selected: rows()[0]?.cmd.id === row().cmd.id,
+                  selected: rows()[0]?.id === row().id,
                 })}
-                onClick={() => void invoke(row().cmd.id)}
+                onClick={() => void invoke(row().id)}
               >
                 <SelectionContent class="otk-palette-content">
                   <span class="otk-control-grow">
                     <span class="otk-control-label">
-                      {row().cmd.title}
+                      {row().title}
                     </span>
-                    <small>{row().cmd.category}</small>
+                    <small>{row().category}</small>
                   </span>
-                  <kbd>{hints.keys(row().cmd.id)}</kbd>
+                  <kbd>{hints.keys(row().id)}</kbd>
                 </SelectionContent>
               </button>
             </li>

@@ -45,6 +45,52 @@ const immediateMount =
     const release = setup();
     if (release) owned.push(release);
   };
+Deno.test("slash discovers commands only on demand, not on transcript updates", async () => {
+  let availabilityReads = 0;
+  const commands = new CommandHub();
+  const prompt = new PromptRegistry(), releases: (() => void)[] = [];
+  let publish = () => {};
+  const directoryCatalog = {
+    ...suppliedCatalog([]),
+    subscribe(listener: () => void) {
+      publish = listener;
+      return () => {
+        publish = () => {};
+      };
+    },
+  };
+  releases.push(commands.register({
+    id: "transcript.action",
+    title: "Transcript action",
+    category: "Transcript",
+    enabled: () => {
+      availabilityReads++;
+      return true;
+    },
+    run() {},
+  }));
+  registerSlashPrompt(prompt);
+  const slash = prompt.create({
+    commands,
+    directoryCatalog,
+    own: (release: () => void) => releases.push(release),
+    mount: immediateMount(releases),
+    active: () => true,
+    supports: () => true,
+    props: { connected: true },
+  } as unknown as PromptContext)[0];
+  try {
+    await slash.source!.options({ start: 0, end: 1, query: "transcript" });
+    const before = availabilityReads;
+    // The shell publishes changed transcript action facts; a catalog refresh
+    // can also notify the mounted adapter without changing its commands.
+    commands.contextChanged();
+    publish();
+    assertEquals(availabilityReads, before);
+  } finally {
+    releases.forEach((release) => release());
+  }
+});
 Deno.test("slash ranking gives trigger-inclusive name prefixes priority over description matches", () => {
   assertEquals(
     commandOptions([

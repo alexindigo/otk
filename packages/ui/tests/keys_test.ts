@@ -247,6 +247,27 @@ Deno.test("keys: opt-in typing, predicate, unregister, composition and repeat li
   assert(!km.dispatch({ ...ev("Tab"), repeat: true }));
   assertEquals(calls, 2);
 });
+Deno.test("keymap publishes indexed shortcuts only on binding changes", () => {
+  const km = make();
+  const id = "action";
+  const first = km.bind({ id: "first", command: id, key: "Mod+a" });
+  const second = km.bind({ id: "second", command: id, key: "Mod+a" });
+  km.bind({ id: "third", command: id, key: "Alt+a" });
+  assertEquals(km.shortcut(id), "Ctrl+A or Alt+A");
+  km.setKeymap({ first: "", second: "Ctrl+k" });
+  assertEquals(km.keys(id), ["", "Ctrl+k", "Alt+a"]);
+  const keys = km.keys(id);
+  let publications = 0;
+  const stop = km.subscribe(() => publications++);
+  km.setKeymap({ second: "Ctrl+k", first: "" });
+  assert(km.keys(id) === keys);
+  assertEquals(publications, 0);
+  assertEquals(km.shortcut(id), "Ctrl+K or Alt+A");
+  first();
+  second();
+  assertEquals(km.shortcut(id), "Alt+A");
+  stop();
+});
 Deno.test("keys: ordered layer closure invokes registered IDs and disposes independently", async () => {
   const hub = new CommandHub(), calls: string[] = [];
   for (const id of ["editor", "dock", "dialog"]) {
