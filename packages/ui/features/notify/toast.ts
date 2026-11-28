@@ -24,6 +24,10 @@ export interface ToastsModel {
 }
 export const TOAST_PAGE_SIZE = 3;
 const AUTO_DISMISS_MS = 6000;
+export function toastLifetime(note: Note): "timed" | "sticky" {
+  return note.lifetime ??
+    (note.kind === "info" || note.kind === "done" ? "timed" : "sticky");
+}
 const lastPage = (count: number) =>
   Math.max(0, Math.ceil(count / TOAST_PAGE_SIZE) - 1);
 /** Keyed input, error and server chips persist; transient information owns its timer. */
@@ -75,10 +79,7 @@ export function registerToastChannel(
     },
     deliver(note, delivery) {
       cancelExpiry(note.id);
-      if (
-        note.lifetime === "timed" ||
-        !note.lifetime && (note.kind === "info" || note.kind === "done")
-      ) {
+      if (toastLifetime(note) === "timed") {
         const expiry = { delivery };
         timers.set(note.id, expiry);
         if (!heldCards.has(note.id)) schedule(expiry);
