@@ -50,9 +50,13 @@ for (const retry of [false, true]) {
       await prompt(page, "Recover the exact native response");
       await state.release(reply.gate);
       if (retry) {
-        await expect(page.locator(".otk-message [role=alert]")).toContainText(
-          "Response refresh unavailable.",
-        );
+        await expect(
+          page.locator(".otk-message").getByRole("status", {
+            name: "Response unavailable",
+            exact: true,
+          }),
+        ).toBeVisible();
+        await expect(page.locator(".otk-message [role=alert]")).toHaveCount(0);
         await page.getByRole("button", { name: "Retry response", exact: true })
           .click();
       }

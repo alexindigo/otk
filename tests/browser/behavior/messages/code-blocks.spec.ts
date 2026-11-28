@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import type { Locator, Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -191,20 +192,22 @@ test.describe("plain HTTP", () => {
         })
       );
       await button(code).click();
-      const failed = code.getByRole("button", {
-        name: "Copy code failed",
-        exact: true,
+      const { close } = await expectOtkNotice(page, {
+        title: "Copy code failed",
+        reason: "The browser refused access to the clipboard.",
+        recovery: /Select the code and press Ctrl\+C/,
+        kind: "error",
+        lifetime: "sticky",
       });
-      await expect(failed).toHaveAccessibleDescription(
-        /Select the code and press Ctrl\+C/,
-      );
+      await expect(button(code)).not.toHaveAccessibleDescription(/Ctrl\+C/);
       await expect(code.getByRole("alert")).toHaveCount(0);
       await expect(code.locator(".otk-failure-signal")).toHaveCount(0);
       expect((await code.boundingBox())!.height).toEqual(height);
       await page.evaluate(() =>
         Reflect.deleteProperty(document, "execCommand")
       );
-      await failed.click();
+      await close.click();
+      await button(code).click();
       await expect(button(code)).toBeVisible();
       await expect(page.locator("html")).toHaveAttribute(
         "data-copied",
