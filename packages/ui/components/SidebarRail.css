@@ -32,3 +32,8 @@
   flex: 1;
   min-height: 0;
 }
+@media (width < 600px) {
+  .otk-sidebar-rail[data-fill-narrow=true][data-collapsed=false] {
+    min-inline-size: 100dvw;
+  }
+}

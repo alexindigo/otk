@@ -174,3 +174,17 @@
   block-size: 2px;
   background: var(--otk-focus);
 }
+
+.otk-program-groups {
+  display: grid;
+  gap: var(--space-4);
+  padding-block-start: var(--space-2);
+}
+.otk-program-group {
+  display: grid;
+  gap: var(--space-1);
+  min-inline-size: 0;
+}
+.otk-project-inbox[data-collapsed=true] .otk-program-groups {
+  gap: var(--space-3);
+}

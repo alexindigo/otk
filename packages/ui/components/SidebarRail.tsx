@@ -9,6 +9,7 @@ export default function SidebarRail(props: {
   class?: string;
   side: "left" | "right";
   collapsed: boolean;
+  fillNarrow?: boolean;
   width?: number;
   header?: Element;
   leading?: Element;
@@ -28,6 +29,7 @@ export default function SidebarRail(props: {
       aria-label={props.label}
       data-side={props.side}
       data-collapsed={props.collapsed ? "true" : "false"}
+      data-fill-narrow={props.fillNarrow ? "true" : undefined}
       style={props.collapsed || props.width === undefined
         ? undefined
         : { width: `${props.width}px` }}

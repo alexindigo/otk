@@ -858,6 +858,7 @@ export default function Shell(
                   resources.server(row.sidecarId)?.capabilities ?? [],
                 )}
               entities={resources.entities}
+              programs={resources.programs}
               servers={sidecars.state.list}
               selected={project()}
               prefs={toggles.state.prefs}
