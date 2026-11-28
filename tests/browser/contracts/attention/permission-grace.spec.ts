@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { ContentOp } from "@otk/protocol";
+import type { Commands } from "../../../support/fixture-control.ts";
 import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { seed, tool } from "../../pages/attention.ts";
 
-test.use({ profile: "isolated", timezoneId: "America/Los_Angeles" });
+test.use({
+  profile: "contract-attention-permission-grace",
+  timezoneId: "America/Los_Angeles",
+});
 for (const motion of ["on", "system", "preference"] as const) {
   for (const settle of [false, true]) {
     test(
@@ -32,7 +37,16 @@ for (const motion of ["on", "system", "preference"] as const) {
         const epoch = new Date("2000-01-01T00:00:00Z");
         await page.clock.install({ time: epoch });
         await page.clock.pauseAt(new Date(epoch.getTime() + 1000));
-        let blocked = false;
+        const step = (
+          action: Extract<
+            Commands["scenario"]["action"],
+            `permission-grace-${string}`
+          >,
+        ) =>
+          state.controller.call<{ requestID: string; blocked: boolean }>(
+            "scenario",
+            { lease: state.lease.lease, sessionID: session.nativeID, action },
+          );
         const isBlocked = (frame: typeof frames.received[number]) =>
           frame.t === "inbox.patch" && Array.isArray(frame.ops) &&
           frame.ops.some((op) =>
@@ -40,9 +54,6 @@ for (const motion of ["on", "system", "preference"] as const) {
             op.value.id === session.id && op.value.cause === "permission" &&
             op.value.state === "blocked"
           );
-        // Keep the browser clock frozen. Hold the authoritative blocked
-        // publication and its successors, but deliver the pending request.
-        frames.hold((frame) => blocked ||= isBlocked(frame));
         await tool(state, "bash", {
           command: "printf sv3-permission-grace",
           description: "Permission grace probe",
@@ -51,33 +62,28 @@ for (const motion of ["on", "system", "preference"] as const) {
         await state.native(`/session/${session.id}/prompt_async`, "POST", {
           parts: [{ type: "text", text: "Run the permission grace probe" }],
         });
-        await expect.poll(
-          () =>
-            frames.received.some((frame) =>
-              frame.t === "content" &&
-              (frame.event as { op?: string })?.op === "permission.upsert"
-            ),
-          { intervals: [10, 20, 40] },
-        ).toBe(true);
+        // The native input starts the sidecar's clock, not the browser's.
+        const before = await step("permission-grace-before");
+        const { requestID } = before;
+        const observed = (op: "permission.upsert" | "permission.remove") =>
+          frames.received.some((frame) => {
+            if (frame.t !== "content" || frame.sessionID !== session.id) {
+              return false;
+            }
+            const event = frame.event as ContentOp;
+            if (event.op !== op) return false;
+            return event.op === "permission.upsert"
+              ? event.request.id === requestID
+              : event.requestID === requestID;
+          });
+        await expect.poll(() => observed("permission.upsert")).toBe(true);
         const permissions = await state.product("permission.list", {
           sessionID: session.id,
         });
-        expect(permissions).toHaveLength(1);
-        if (settle) {
-          await state.product("permission.reply", {
-            sessionID: session.id,
-            requestID: permissions[0].id,
-            reply: "once",
-          });
-        }
+        expect(permissions.map((request) => request.id)).toEqual([requestID]);
+        expect(before.blocked).toBe(false);
         const row = page.locator(`[data-session="${session.id}"]`);
-        await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
-        await expect(promptBox(page)).toBeVisible();
-        if (motion === "on" && !settle) {
-          await page.screenshot({
-            path: info.outputPath("sv3-during-grace.png"),
-          });
-        }
+        const dock = page.locator(".otk-permission-dock");
         const lamps = [
           row.locator(".otk-status-light"),
           page.locator('[data-tab="discovered"] .otk-status-light'),
@@ -88,37 +94,47 @@ for (const motion of ["on", "system", "preference"] as const) {
             }] .otk-sidebar-lamp-action .otk-status-light`,
           ),
         ];
-        for (const lamp of lamps) {
-          await expect(lamp).not.toHaveAttribute("data-state", "blocked");
-        }
-        // The routing owner reserves this request for the open composer even
-        // during grace: no duplicate toast may escape through the delay.
-        await expect(
-          page.locator(".otk-toast").getByRole("button", {
-            name: "Allow once",
-            exact: true,
-          }),
-        ).toHaveCount(0);
-        if (settle) {
-          await expect.poll(() =>
-            frames.received.some((frame) =>
-              frame.t === "content" &&
-              (frame.event as { op?: string })?.op === "permission.remove"
-            )
-          ).toBe(true);
-          expect(frames.received.some(isBlocked)).toBe(false);
-          await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
+        const expectNoBlock = async () => {
+          await expect(dock).toHaveCount(0);
+          await expect(promptBox(page)).toBeVisible();
           for (const lamp of lamps) {
+            await expect(lamp).toHaveCount(1);
             await expect(lamp).not.toHaveAttribute("data-state", "blocked");
           }
+          // The open composer owns the request even during grace.
+          await expect(
+            page.locator(".otk-toast").getByRole("button", {
+              name: "Allow once",
+              exact: true,
+            }),
+          ).toHaveCount(0);
+          expect(frames.received.some(isBlocked)).toBe(false);
+        };
+        await expectNoBlock();
+        if (motion === "on" && !settle) {
+          await page.screenshot({
+            path: info.outputPath("sv3-during-grace.png"),
+          });
+        }
+        const reply = () =>
+          state.product("permission.reply", {
+            sessionID: session.id,
+            requestID,
+            reply: "once",
+          });
+        if (settle) {
+          await reply();
+          await expect.poll(() => observed("permission.remove")).toBe(true);
+          expect((await step("permission-grace-settled")).blocked).toBe(false);
+          await expectNoBlock();
         } else {
-          await expect.poll(() =>
-            frames.held.some(({ frame }) => isBlocked(frame))
-          ).toBe(true);
-          frames.release();
+          expect((await step("permission-grace-persistent")).blocked).toBe(
+            true,
+          );
+          await expect.poll(() => frames.received.some(isBlocked)).toBe(true);
           // No browser time advance can manufacture or delay this state.
           await expect(row).toContainText("P 1");
-          await expect(page.locator(".otk-permission-dock")).toBeVisible();
+          await expect(dock).toBeVisible();
           for (const lamp of lamps) {
             await expect(lamp).toHaveAttribute("data-state", "blocked");
           }
@@ -137,11 +153,7 @@ for (const motion of ["on", "system", "preference"] as const) {
               });
             }
           }
-          await state.product("permission.reply", {
-            sessionID: session.id,
-            requestID: permissions[0].id,
-            reply: "once",
-          });
+          await reply();
         }
         await expect.poll(async () =>
           (await state.native<{ parts: { text?: string }[] }[]>(
@@ -153,6 +165,7 @@ for (const motion of ["on", "system", "preference"] as const) {
               )
             )
         ).toBe(true);
+        if (settle) expect(frames.received.some(isBlocked)).toBe(false);
       },
     );
   }
