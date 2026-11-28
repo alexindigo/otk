@@ -36,9 +36,19 @@ test("transport.created-before-index", {
   expect(frames.held.length).toBeGreaterThan(0);
   await expect(page.locator(`[data-session="${id}"]`)).toHaveCount(0);
   await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
-  expect(frames.sent.map(({ frame }) => frame.method)).toEqual(
-    expect.arrayContaining(["tasks.create", "session.prompt"]),
-  );
+  // D86/2.139: New session is not New task. Prove native creation and the
+  // prompt's exact destination without the retired implicit tasks.create.
+  const requests = frames.sent.map(({ frame }) => frame);
+  expect(requests.filter((frame) => frame.method === "session.create"))
+    .toEqual([expect.objectContaining({
+      params: { directory: state.directory },
+    })]);
+  expect(requests.filter((frame) => frame.method === "session.prompt"))
+    .toEqual([expect.objectContaining({
+      params: expect.objectContaining({ sessionID: id }),
+    })]);
+  expect(requests.filter((frame) => frame.method === "tasks.create"))
+    .toHaveLength(0);
   frames.release();
   await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
     "data-status",
