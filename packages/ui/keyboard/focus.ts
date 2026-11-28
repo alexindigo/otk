@@ -13,6 +13,19 @@ export function canFocus(
     node.checkVisibility({ visibilityProperty: true });
 }
 
+/** A laid-out control can participate in native menu/disclosure focus. */
+export function hasLayoutBox(element: HTMLElement): boolean {
+  return element.getClientRects().length !== 0;
+}
+
+/** Native activeElement settles after blur/disconnect and synchronous focus return. */
+export function afterFocusChange(
+  doc: Document,
+  read: (active: Element | null) => void,
+): void {
+  afterFocusLayout(() => read(doc.activeElement));
+}
+
 export function focusControl(
   node: HTMLElement | null | undefined,
   options?: FocusOptions,
@@ -126,9 +139,9 @@ export function createFocusOwner(): FocusOwner {
     navigationChanged() {
       const current = ++revision;
       // Resolve the live controls after the accepted selection has rendered.
-      afterFocusLayout(() => {
+      if (!doc) return;
+      afterFocusChange(doc, (active) => {
         if (current !== revision || !doc || protectedFocus()) return;
-        const active = doc.activeElement;
         const last = previous?.control.deref();
         const retired = empty(active) && !!last && !last.isConnected;
         const item = active instanceof HTMLElement && !empty(active)
