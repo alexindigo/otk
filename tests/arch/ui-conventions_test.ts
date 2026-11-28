@@ -16,6 +16,7 @@ import { textLayoutErrors } from "./text-layout.ts";
 import { containerChromeErrors } from "./container-chrome.ts";
 import { messageHeaderClockErrors } from "./message-clocks.ts";
 import { terminalRunErrors } from "./terminal-run.ts";
+import { boundaryConventionErrors } from "./boundaries.ts";
 import { workLogErrors } from "./work-log.ts";
 import { foldRecords } from "../../packages/client/record-folds.ts";
 import { PreferenceRegistry } from "../../packages/protocol/prefs.ts";
@@ -24,6 +25,39 @@ import {
   codeSeparatorErrors,
   styleBoundaryErrors,
 } from "./style-boundaries.ts";
+
+Deno.test("UI convention: transcript boundaries and dot rails have one owner", async () => {
+  const client = "packages/client/boundaries.ts";
+  const other = "packages/ui/components/Other.tsx";
+  const boundary = "packages/ui/components/Boundary.css";
+  const rail = "packages/ui/components/DotRail.css";
+  const otherCSS = "packages/ui/components/Other.css";
+  const mask =
+    ".rail{mask:radial-gradient(circle,#000,transparent) 0 50% / 8px 8px space no-repeat}";
+  for (
+    const [rule, reject, accept] of [
+      ["B1", [other, 'input?.["layout"] === "boundary"'], [
+        client,
+        'input.layout === "boundary"',
+      ]],
+      ["B2", [
+        other,
+        'import Render from "./Boundary.tsx"; input.activity.state.key === "completed"',
+      ], [other, 'import Render from "./Boundary.tsx"; view.phase === "done"']],
+      ["B3", [boundary, ".otk-boundary{margin:4px}"], [
+        boundary,
+        ".otk-boundary{display:grid}",
+      ]],
+      ["B4", [otherCSS, mask], [rail, mask]],
+    ] as const
+  ) {
+    assertEquals(boundaryConventionErrors(new Map([reject])), [
+      `${rule}: ${reject[0]}`,
+    ]);
+    assertEquals(boundaryConventionErrors(new Map([accept])), []);
+  }
+  assertEquals(boundaryConventionErrors(await productionSources()), []);
+});
 
 const popoverCSS = "packages/ui/components/surface/Popover.css";
 
