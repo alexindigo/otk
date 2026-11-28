@@ -7,10 +7,10 @@ import {
   For,
   useContext,
 } from "solid-js";
-import { foldRecords, type RecordKindFold } from "@otk/client";
+import { foldRecords } from "@otk/client";
 import type { Activity, DisclosureCategory, Preferences } from "@otk/protocol";
 import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
-import ChromeMeta, { MetaItem, MetaRow } from "./ChromeMeta.tsx";
+import { MetaItem, MetaRow } from "./ChromeMeta.tsx";
 import Disclosure, { useDisclosureOwner } from "./Disclosure.tsx";
 
 const RecordKindsRegion = createContext<string | null>(null);
@@ -22,7 +22,6 @@ export default function RecordKinds<T>(props: {
   items: readonly T[];
   activity(item: T): Activity | undefined;
   count?(item: T): number;
-  counts?: readonly RecordKindFold[];
   prefs: Preferences;
   identity: string;
   render(
@@ -49,20 +48,7 @@ export default function RecordKinds<T>(props: {
     )
   );
   const meta = () => (
-    <MetaRow whole={!!(folded().folds.length || props.counts?.length)}>
-      <For
-        each={props.counts ?? []}
-        keyed={(count) =>
-          count.category}
-      >
-        {(count) => (
-          <MetaItem rank={1}>
-            <ChromeMeta data-record-kind={count().category}>
-              {count().label}
-            </ChromeMeta>
-          </MetaItem>
-        )}
-      </For>
+    <MetaRow whole={!!folded().folds.length}>
       <For
         each={folded().folds}
         keyed={(fold) => fold.category}

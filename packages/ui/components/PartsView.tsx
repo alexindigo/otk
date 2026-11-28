@@ -34,14 +34,17 @@ function PartView(props: PartProps & { sourceID?: string }) {
 
 /** A stable keyed component boundary preserves source nodes during part updates. */
 export default function PartsView(
-  props: Omit<PartProps, "part" | "recordTime" | "failureTime"> & {
-    parts: Part[];
-    sourceID?(part: Part): string;
-    recordTime?(part: Part): number | undefined;
-    failureTime?(part: Part): number | undefined;
-    tree?: boolean;
-    after?: boolean;
-  },
+  props:
+    & Omit<PartProps, "part" | "recordTime" | "failureTime" | "preparedTool">
+    & {
+      parts: Part[];
+      sourceID?(part: Part): string;
+      recordTime?(part: Part): number | undefined;
+      failureTime?(part: Part): number | undefined;
+      preparedTool?(part: Part): PartProps["preparedTool"];
+      tree?: boolean;
+      after?: boolean;
+    },
 ) {
   const generation = contentGeneration();
   return (
@@ -56,6 +59,7 @@ export default function PartsView(
             prefs={props.prefs}
             directory={props.directory}
             permissions={props.permissions}
+            preparedTool={props.preparedTool?.(part())}
             onOpenChild={props.onOpenChild}
             user={props.user}
             streaming={props.streaming}

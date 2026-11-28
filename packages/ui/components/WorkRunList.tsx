@@ -1,30 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type ActionControl,
-  elapsed,
-  metaList,
-  permissionTool,
-  toolWaitingForPermission,
   type TranscriptReply,
   unknownTime,
-  workLogBookkeeping,
 } from "@otk/client";
-import type {
-  Activity,
-  Part,
-  PermissionRequest,
-  Preferences,
-} from "@otk/protocol";
+import type { Part, PermissionRequest, Preferences } from "@otk/protocol";
 import {
   createEffect,
   createMemo,
-  createSignal,
   type Element,
   onCleanup,
   Show,
 } from "solid-js";
 import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
-import { useUiRegistries } from "../registries/context.tsx";
 import type { PartRowSlots } from "../registries/renderers.ts";
 import ActivityIndicator from "./ActivityIndicator.tsx";
 import ActionButton from "./ActionButton.tsx";
@@ -38,15 +26,11 @@ import TimeText from "./TimeText.tsx";
 import TimeValue from "./TimeValue.tsx";
 import { TreeNode } from "./Tree.tsx";
 import VirtualList from "./VirtualList.tsx";
-import type { WorkRun, WorkRuns } from "./work-log.ts";
+import { type WorkRun, workRunKey, type WorkRuns } from "./work-log.ts";
 
-function WorkTimeBar(
-  props: { run: WorkRun; start: number; end: number; now: number },
-): Element {
-  const start = () => props.run.start;
-  const end = () => props.run.live ? props.now : props.run.end;
-  const position = (time: number) =>
-    (100 * (time - props.start)) / (props.end - props.start);
+function WorkTimeBar(props: {
+  extent?: NonNullable<ReturnType<WorkRuns["rowTime"]>>["extent"];
+}): Element {
   return (
     <svg
       class="otk-work-axis"
@@ -55,27 +39,28 @@ function WorkTimeBar(
       aria-hidden="true"
     >
       <rect class="otk-work-axis-track" width="100" height="6" rx="3" />
-      <Show
-        when={start() !== undefined && end() !== undefined &&
-          props.start < props.end}
-      >
-        <Show when={props.run.thinkingMs}>
-          {(duration) => (
+      <Show when={props.extent}>
+        {(extent) => (
+          <>
+            <Show when={extent().thinking}>
+              {(thought) => (
+                <rect
+                  class="otk-work-axis-thought"
+                  x={thought().x}
+                  width={thought().width}
+                  height="6"
+                />
+              )}
+            </Show>
             <rect
-              class="otk-work-axis-thought"
-              x={position(start()! - duration())}
-              width={position(start()!) - position(start()! - duration())}
+              class="otk-work-axis-run"
+              x={extent().x}
+              width={extent().width}
               height="6"
+              rx="3"
             />
-          )}
-        </Show>
-        <rect
-          class="otk-work-axis-run"
-          x={position(start()!)}
-          width={Math.max(0, position(end()!) - position(start()!))}
-          height="6"
-          rx="3"
-        />
+          </>
+        )}
       </Show>
     </svg>
   );
@@ -97,40 +82,10 @@ export default function WorkRunList(props: {
   childAction(id: string): ActionControl;
   onFeedback: NonNullable<Parameters<typeof ActionButton>[0]["onFeedback"]>;
 }): Element {
-  const { parts, tools } = useUiRegistries();
   const identify = transcriptDisclosureIdentity();
-  const byID = createMemo(() =>
-    new Map(props.reply.message.parts.map((part) => [part.id, part]))
-  );
-  const sourceIDs = createMemo(() =>
-    new Map(
-      props.reply.segments.flatMap(({ messageID, parts }) =>
-        parts.map(({ id }) => [id, messageID] as const)
-      ),
-    )
-  );
-  const resolve = (ids?: readonly string[]) =>
-    (ids ?? []).flatMap((id) => {
-      const part = byID().get(id);
-      return part ? [part] : [];
-    });
-  const [now, setNow] = createSignal(Date.now());
-  createEffect(() => !!props.work.live, (active) => {
-    if (!active) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    onCleanup(() => clearInterval(timer));
-  });
-  const axis = createMemo(() => {
-    let start = Infinity, end = -Infinity;
-    for (const run of props.work.runs) {
-      if (run.start !== undefined) {
-        start = Math.min(start, run.start - (run.thinkingMs ?? 0));
-      }
-      if (run.end !== undefined) end = Math.max(end, run.end);
-      if (run.live) end = Math.max(end, now());
-    }
-    return { start, end };
+  createEffect(() => props.work, (work) => {
+    const release = work.retainTime();
+    if (release) onCleanup(release);
   });
   // Keep the renderer mounted while a record's disclosure changes. Its keyed
   // children, not the array returned by the fold projection, own row identity.
@@ -144,71 +99,21 @@ export default function WorkRunList(props: {
       prefs={props.prefs}
       directory={props.directory}
       permissions={props.permissions}
+      preparedTool={(part) => props.work.toolOf(part)}
       onOpenChild={props.onOpenChild}
-      sourceID={(part) => sourceIDs().get(part.id) ?? props.reply.firstID}
+      sourceID={(part) => props.work.sourceOf(part.id) ?? props.reply.firstID}
     />
   );
-  const bookkeeping = (part: Part): Activity | undefined => {
-    const kind = workLogBookkeeping(part);
-    const original = parts.presentation(part, props.prefs).activity;
-    if (!kind) return original;
-    return {
-      ...original,
-      kindLabel: "Record",
-      title: original?.title ?? "Record",
-      layout: "row",
-      tone: "normal",
-      fold: true,
-      category: kind === "step" ? "stepMarkers" : "record",
-      summary: kind === "step"
-        ? { kind, noun: "step marker", plural: "step markers" }
-        : { kind, noun: "completion", plural: "completions" },
-    };
-  };
-
   function WorkRow(input: { run: WorkRun }): Element {
-    const records = () => resolve(input.run.partIDs);
-    const thoughts = () => resolve(input.run.thinkingIDs);
-    const waiting = () =>
-      records().some((part) =>
-        part.kind === "tool" &&
-        toolWaitingForPermission(part.call, props.permissions)
-      );
-    const toolsFor = () =>
-      records().flatMap((part) =>
-        part.kind === "tool"
-          ? [tools.presentation(permissionTool(part.call, props.permissions), {
-            directory: props.directory,
-          })]
-          : []
-      );
-    const preview = createMemo(() => {
-      const tools = toolsFor();
-      if (tools.length) {
-        const command = tools.length === 1 ? tools[0].copy?.command : undefined;
-        return {
-          text: command ??
-            tools.map((tool) => tool.target).filter(Boolean).join(", "),
-          mono: !!command,
-          summary: tools.length === 1 ? tools[0].summary : undefined,
-        };
-      }
-      const facts = records().flatMap((part) => {
-        const activity = parts.presentation(part, props.prefs).activity;
-        return [activity?.state?.label, activity?.detail].filter(Boolean);
-      });
-      return { text: metaList(facts), mono: false, summary: undefined };
-    });
-    const duration = () => {
-      const end = input.run.live ? now() : input.run.end;
-      return input.run.start === undefined || end === undefined
-        ? undefined
-        : elapsed(Math.max(0, end - input.run.start));
-    };
+    const rowFacts = () => props.work.row(input.run.key)!;
+    const records = () => rowFacts().records;
+    const thoughts = () => rowFacts().thoughts;
+    const preview = () => rowFacts().preview;
+    const timing = createMemo(() => props.work.rowTime(input.run.key));
     const trail = () => (
       <ChromeMeta class="otk-work-run-fact">
         <Show
-          when={waiting()}
+          when={rowFacts().waiting}
           fallback={input.run.live && (
             <>
               <ActivityIndicator small label="Running" />
@@ -219,10 +124,10 @@ export default function WorkRunList(props: {
           Awaiting permission
         </Show>
         <Show
-          when={toolsFor().length === 1 && toolsFor()[0].changes}
+          when={rowFacts().changes}
           fallback={
             <Show
-              when={duration()}
+              when={timing()?.duration}
               fallback={<TimeValue value={unknownTime()} />}
             >
               {(time) => <TimeText time={time()} />}
@@ -272,12 +177,7 @@ export default function WorkRunList(props: {
             )}
           </Show>
         </div>
-        <WorkTimeBar
-          run={input.run}
-          start={axis().start}
-          end={axis().end}
-          now={now()}
-        />
+        <WorkTimeBar extent={timing()?.extent} />
       </div>
     );
     const selected = () => props.selected === input.run.key;
@@ -294,10 +194,10 @@ export default function WorkRunList(props: {
             selected: selected(),
             class: "otk-work-run",
           }).class,
-          { "is-failed": input.run.failed, "is-running": input.run.live },
+          rowFacts().paint,
         ]}
         data-work-run={input.run.key}
-        data-work-source={sourceIDs().get(input.run.key)}
+        data-work-source={rowFacts().source}
       >
         <Show
           when={input.run.partIDs.length > 1}
@@ -324,7 +224,7 @@ export default function WorkRunList(props: {
             identity={identify({ owner: input.run.key })}
             input={{ category: "work", required: () => input.run.failed }}
             tone={input.run.failed ? "danger" : undefined}
-            lead={toolsFor()[0]?.icon ?? WorkLogIcon}
+            lead={rowFacts().tool?.icon ?? WorkLogIcon}
             hasContent={() => true}
             layout={({ trigger, region, open, frame }) => (
               <TreeNode
@@ -345,32 +245,23 @@ export default function WorkRunList(props: {
   }
 
   // Descendant source, code and diff windows borrow this measured viewport.
-  const runKey = (id: string) => `run:${id}`;
-  const runs = createMemo(() =>
-    new Map(props.work.runs.map((run) => [runKey(run.key), run]))
-  );
-  const keys = () => [
-    ...runs().keys(),
-    ...(props.work.trailingThoughts.length ? ["thoughts"] : []),
-    ...(props.work.bookkeeping.length ? ["bookkeeping"] : []),
-  ];
   return (
     <VirtualList
-      keys={keys()}
+      keys={props.work.virtualKeys}
       label="Work runs"
       class="otk-work-list"
       samples={[{ role: "row", class: "otk-window-content-estimate" }]}
-      pinned={props.selected ? [runKey(props.selected)] : []}
+      pinned={props.selected ? [workRunKey(props.selected)] : []}
       revision={props.work}
       render={(key) => {
         if (key === "thoughts") {
-          return partView(() => resolve(props.work.trailingThoughts));
+          return partView(() => props.work.trailingRecords);
         }
         if (key === "bookkeeping") {
           return (
             <RecordKinds
               items={props.work.bookkeeping}
-              activity={bookkeeping}
+              activity={props.work.recordedActivity}
               identity={props.reply.key}
               prefs={props.prefs}
               render={(visible, meta) => (
@@ -388,7 +279,7 @@ export default function WorkRunList(props: {
           );
         }
         return (
-          <Show when={runs().get(key)}>
+          <Show when={props.work.runAt(key)}>
             {(run) => <WorkRow run={run()} />}
           </Show>
         );

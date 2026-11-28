@@ -26,6 +26,32 @@ function settledRecord(value: Activity) {
     (!value.state || value.state.facts.active === false &&
         value.state.facts.terminal === true);
 }
+/** One passive fold admission rule for classification and rendering. */
+export function passiveRecord(value?: Activity): value is Activity & {
+  summary: NonNullable<Activity["summary"]>;
+} {
+  return !!(value?.fold && value.summary && settledRecord(value));
+}
+
+/** Work maps native bookkeeping into the ordinary passive fold vocabulary. */
+export function workRecordedActivity(
+  kind: ReturnType<typeof workLogBookkeeping>,
+  original?: Activity,
+): Activity | undefined {
+  if (!kind) return original;
+  return {
+    ...original,
+    kindLabel: "Record",
+    title: original?.title ?? "Record",
+    layout: "row",
+    tone: "normal",
+    fold: true,
+    category: kind === "step" ? "stepMarkers" : "record",
+    summary: kind === "step"
+      ? { kind, noun: "step marker", plural: "step markers" }
+      : { kind, noun: "completion", plural: "completions" },
+  };
+}
 export const recordKindKey = (owner: string, category: DisclosureCategory) =>
   `${owner}:kind:${category}`;
 /** A revealed category borrows its frame's generation, including deletion. */
@@ -53,7 +79,7 @@ export function foldRecords<T>(
   >();
   const visible = items.filter((item) => {
     const value = activity(item);
-    if (!value?.fold || !value.summary || !settledRecord(value)) return true;
+    if (!passiveRecord(value)) return true;
     const kind = kinds.get(value.category) ??
       { count: 0, summary: value.summary };
     kind.count += count(item);

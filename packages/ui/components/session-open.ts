@@ -14,6 +14,7 @@ function observedOpen(
   target: Selection,
   label: string,
   active?: () => boolean,
+  observation?: { shown(): boolean; unshown: string; recovery: string },
 ): ActionControl {
   return commands.control(command, args, {
     target: { ...target, label },
@@ -28,6 +29,7 @@ function observedOpen(
       "The requested view did not open. Your current view and input were kept.",
     recovery:
       "Open Sessions and choose the session after resolving any unsaved input",
+    ...observation,
   });
 }
 
@@ -37,13 +39,22 @@ export function sessionOpenControl(
   id: string,
   label: string,
   onOpenChild?: (id: string) => void,
+  observation?: Parameters<typeof observedOpen>[6],
 ): ActionControl {
   const command = "session.child";
   const target = {
     sidecarId: commands.context().sidecar ?? "",
     sessionID: id,
   };
-  const action = observedOpen(commands, command, id, target, label);
+  const action = observedOpen(
+    commands,
+    command,
+    id,
+    target,
+    label,
+    undefined,
+    observation,
+  );
   if (!onOpenChild) return action;
   return {
     availability: () =>

@@ -19,6 +19,40 @@ type SelectionState = {
   choices: Record<string, (WorkChoice & { runTurn?: string }) | undefined>;
 };
 
+/** One tab-lifetime clock shared by live Work surfaces, idle with no readers. */
+export function createWorkClock(publish: (now: number) => void): {
+  retain(): () => void;
+  stop(): void;
+} {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let readers = 0;
+  let stopped = false;
+  const clear = () => {
+    clearInterval(timer);
+    timer = undefined;
+  };
+  const tick = () => publish(Date.now());
+  return {
+    retain() {
+      if (stopped) return () => {};
+      if (++readers === 1) {
+        tick();
+        timer = setInterval(tick, 1000);
+      }
+      let retained = true;
+      return () => {
+        if (!retained) return;
+        retained = false;
+        if (--readers === 0) clear();
+      };
+    },
+    stop() {
+      stopped = true;
+      clear();
+    },
+  };
+}
+
 /** Tab-lifetime selection, independent of the layout and transcript owners. */
 export class WorkPanel {
   #store: StateStore<SelectionState>;
@@ -58,20 +92,29 @@ export class WorkPanel {
     });
   }
 
-  step(scope: string, delta: -1 | 1, turns: readonly string[]): void {
-    const { previous, next } = this.shown(scope, turns);
+  step(
+    scope: string,
+    delta: -1 | 1,
+    turns: readonly string[],
+    shown: WorkShown = this.shown(scope, turns),
+  ): void {
+    const { previous, next } = shown;
     const turn = delta === -1 ? previous : next;
     if (turn !== undefined) this.show(scope, { turn }, turns);
   }
 
+  #retire(scopes: readonly string[]): void {
+    if (!scopes.length) return;
+    this.#store.update((draft) => {
+      for (const scope of scopes) delete draft.choices[scope];
+    });
+  }
+
   retire(scope: string): void {
-    if (!Object.hasOwn(this.#store.state.choices, scope)) return;
-    this.#store.update((draft) => delete draft.choices[scope]);
+    if (Object.hasOwn(this.#store.state.choices, scope)) this.#retire([scope]);
   }
 
   clear(): void {
-    this.#store.update((draft) => {
-      draft.choices = {};
-    });
+    this.#retire(Object.keys(this.#store.state.choices));
   }
 }

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
-import type { Part, UserMessage } from "@otk/protocol";
+import { DEFAULT_PREFS, type Part, type UserMessage } from "@otk/protocol";
+import { PartRegistry } from "../registries/renderers.ts";
 import {
   createMessageLayout,
   messageFrames,
   messageLayoutRole,
-  workRuns,
-} from "../components/work-log.ts";
+  partFrames,
+} from "../components/message-layout.ts";
+import { workRuns } from "../components/work-log.ts";
 
 Deno.test("work revisions do not remount the prose segment", () => {
   const owner = createMessageLayout();
@@ -189,28 +191,32 @@ Deno.test("render layout reprojects only changed source parts and keeps historic
   );
 });
 
-Deno.test("reply metadata carries one fact per agent, including tool-only calls", () => {
-  const owner = createMessageLayout();
-  const calls = [...Array<string>(20).fill("build"), "plan", "build"].map(
-    (agent, i) => ({
-      messageID: `call-${i}`,
-      agent,
-      time: { created: i },
-      parts: [{ kind: "meta" as const, id: `part-${i}` }],
-    }),
-  );
-  const facts = owner.update(
-    "reply",
-    "assistant",
-    calls,
-    "prefs",
-    (part) => part.id === "part-0" ? { prose: true } : { work: {} },
+Deno.test("feature-contributed transcript framing separates markers from contiguous ordinary content without a kind dispatcher", () => {
+  const registry = new PartRegistry();
+  registry.register("marker", () => "marker", () => ({ frame: "transcript" }));
+  registry.register("hidden", () => null, () => ({ hidden: true }));
+  const input: Part[] = [
+    { id: "text", kind: "text", synthetic: false, blocks: [] },
+    { id: "file", kind: "file", mime: "text/plain", name: "fixture" },
+    { id: "hidden", kind: "external", name: "hidden" },
+    { id: "marker", kind: "external", name: "marker" },
+    { id: "after", kind: "text", synthetic: false, blocks: [] },
+  ];
+  const frames = partFrames(
+    input,
+    (part) => registry.presentation(part, DEFAULT_PREFS),
   );
   assertEquals(
-    facts.replyAgents.map(({ agent, messageID }) => [agent, messageID]),
-    [
-      ["build", "call-0"],
-      ["plan", "call-20"],
-    ],
+    frames.map((
+      frame,
+    ) => [frame.transcript, frame.parts.map((part) => part.id)]),
+    [[false, ["text", "file"]], [true, ["marker"]], [false, ["after"]]],
   );
+  assertEquals(input.map((part) => part.id), [
+    "text",
+    "file",
+    "hidden",
+    "marker",
+    "after",
+  ]);
 });
