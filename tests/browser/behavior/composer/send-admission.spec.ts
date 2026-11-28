@@ -14,7 +14,8 @@ test("composer.send-admission-independent-of-phantom-promotion", {
   const session = await seed(state, "Send without tab promotion");
   const wireState = await wire(page);
   wireState.hold((frame, request) =>
-    frame.t === "request.result" && request?.method === "tasks.promote"
+    frame.t === "request.result" && request?.method === "tasks.promote" &&
+    request.params?.sessionID === session.id
   );
   try {
     await openSession(state, page, session.id);
@@ -35,18 +36,20 @@ test("composer.send-admission-independent-of-phantom-promotion", {
       page.getByText("Independent Send reached native", { exact: true }),
     )
       .toBeVisible();
+    expect(wireState.held.map(({ frame }) => frame.outcome)).toEqual([
+      expect.objectContaining({ ok: true }),
+    ]);
     expect(
-      wireState.sent.filter(({ frame }) => frame.method === "session.prompt"),
-    )
-      .toHaveLength(1);
+      wireState.sent.filter(({ frame }) => frame.method === "tasks.promote")
+        .map(({ frame }) => frame.params?.sessionID),
+    ).toEqual([session.id]);
     expect(
-      wireState.sent.filter(({ frame }) => frame.method === "tasks.promote"),
-    )
-      .toHaveLength(1);
+      wireState.sent.filter(({ frame }) => frame.method === "session.prompt")
+        .map(({ frame }) => frame.params?.sessionID),
+    ).toEqual([session.id]);
     expect(
       wireState.sent.filter(({ frame }) => frame.method === "tasks.create"),
-    )
-      .toHaveLength(0);
+    ).toHaveLength(0);
   } finally {
     wireState.release();
   }

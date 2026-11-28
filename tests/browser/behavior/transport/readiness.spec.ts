@@ -59,6 +59,10 @@ test("transport.created-before-index", {
       prompt,
     )
   ).toBe(true);
+  await expect.poll(() =>
+    frames.sent.filter(({ frame }) => frame.method === "tasks.promote")
+      .map(({ frame }) => frame.params?.sessionID)
+  ).toEqual([id]);
   expect(frames.held.length).toBeGreaterThan(0);
   await expect(page.locator(`[data-session="${id}"]`)).toHaveCount(0);
   await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
