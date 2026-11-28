@@ -22,6 +22,17 @@ import {
 } from "solid-js";
 import { discloseInViewport } from "./viewport.ts";
 import { afterFocusLayout, focusControl } from "../keyboard/focus.ts";
+import {
+  ArrowLeftIcon,
+  ChevronDownIcon,
+  CollapseIcon,
+  ExpandIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+  TerminalIcon,
+} from "./ChromeIcons.tsx";
+import { selection } from "./selection.ts";
+import type { ComponentProps } from "@solidjs/web";
 import "./Tree.css" with { type: "text" };
 import "./Disclosure.css" with { type: "text" };
 
@@ -120,6 +131,19 @@ function DisclosureIcon(props: { open?: boolean }): Element {
   );
 }
 
+export type DisclosureCause = "pointer" | "keyboard" | "arrow";
+type PopupFace =
+  & Pick<
+    ComponentProps<"button">,
+    "name" | "aria-invalid" | "aria-describedby" | "style"
+  >
+  & {
+    target: string;
+    applied: boolean;
+    busy?: boolean;
+    preview?: boolean;
+  };
+
 /** Browser-level rendering and keyboard policy, used by all disclosure presets. */
 function DisclosureButton(props: {
   fold?: boolean;
@@ -127,7 +151,11 @@ function DisclosureButton(props: {
   controls?: string;
   label?: string;
   hint?: string;
-  class?: import("@solidjs/web").ComponentProps<"button">["class"];
+  disabled?: boolean;
+  pending?: boolean;
+  preservePointerFocus?(): boolean;
+  class?: ComponentProps<"button">["class"];
+  popup?: PopupFace;
   ref?(element: HTMLButtonElement): void;
   recordKind?: string;
   noReorder?: boolean;
@@ -140,20 +168,165 @@ function DisclosureButton(props: {
     <button
       type="button"
       ref={(element) => props.ref?.(element)}
-      class={[props.fold ? "otk-disclosure-button" : undefined, props.class]}
+      class={[
+        props.fold ? "otk-disclosure-button" : undefined,
+        props.class,
+        props.popup
+          ? selection({
+            kind: "candidate",
+            selected: false,
+            applied: props.popup.applied,
+          }).class
+          : undefined,
+      ]}
       aria-expanded={props.expanded ? "true" : "false"}
       aria-controls={props.controls}
       aria-label={props.label}
+      disabled={props.disabled}
+      aria-disabled={props.pending ? "true" : undefined}
+      aria-busy={props.popup || props.pending !== undefined
+        ? (props.popup?.busy || props.pending ? "true" : "false")
+        : undefined}
+      aria-describedby={props.popup?.["aria-describedby"]}
+      aria-invalid={props.popup?.["aria-invalid"]}
+      popovertarget={props.popup?.target}
+      name={props.popup?.name}
+      style={props.popup?.style}
       data-record-kind={props.recordKind}
       data-no-reorder={props.noReorder ? "" : undefined}
       data-rollup={props.data?.["data-rollup"]}
       data-unseen-count={props.data?.["data-unseen-count"] ?? undefined}
-      {...tooltip(props.hint)}
-      onClick={(event) => props.onActivate(event)}
+      {...tooltip(props.hint, props.popup?.preview)}
+      onMouseDown={(event) => {
+        if (event.button === 0 && props.preservePointerFocus?.()) {
+          event.preventDefault();
+        }
+      }}
+      onClick={(event) => {
+        if (props.disabled || props.pending) {
+          event.preventDefault();
+          return;
+        }
+        if (props.popup) event.preventDefault();
+        props.onActivate(event);
+      }}
       onKeyDown={(event) => props.onArrow?.(event)}
     >
       {props.children}
     </button>
+  );
+}
+
+type SurfacePort<Target extends string | undefined = string> = {
+  readonly expanded: boolean;
+  readonly target: Target;
+  setExpanded(next: boolean, cause: DisclosureCause): void;
+};
+
+type SurfaceDisclosureProps =
+  & {
+    label: string;
+    hint?: string;
+    class: string;
+    ref?(element: HTMLButtonElement): void;
+  }
+  & (
+    | { mode: "pane"; face: "left" | "right" | "back"; port: SurfacePort }
+    | { mode: "terminal"; face: "hide" | "size"; port: SurfacePort }
+    | {
+      mode: "terminal";
+      face: "visibility";
+      port: SurfacePort<string | undefined> & {
+        readonly disabled: boolean;
+        readonly pending: boolean;
+      };
+      menu?: boolean;
+      preservePointerFocus?(): boolean;
+    }
+    | {
+      mode: "popup";
+      face: Omit<PopupFace, "target">;
+      port: SurfacePort;
+      children: Element;
+    }
+  );
+
+/** Surface presets share the trigger, but leave region lifetime and focus to their owner. */
+export function SurfaceDisclosure(props: SurfaceDisclosureProps): Element {
+  const glyph = () => {
+    if (props.mode === "popup") return props.children;
+    if (props.mode === "pane") {
+      if (props.face === "left") return <PanelLeftIcon />;
+      if (props.face === "right") return <PanelRightIcon />;
+      return (
+        <>
+          <ArrowLeftIcon />
+          <span class="otk-control-label">{props.label}</span>
+        </>
+      );
+    }
+    if (props.face === "hide") return <ChevronDownIcon />;
+    if (props.face === "size") {
+      return props.port.expanded ? <CollapseIcon /> : <ExpandIcon />;
+    }
+    return (
+      <>
+        <TerminalIcon />
+        <Show when={props.face === "visibility" && props.menu}>
+          <span class="otk-control-label">{props.label}</span>
+        </Show>
+      </>
+    );
+  };
+  return (
+    <DisclosureButton
+      ref={props.ref}
+      class={props.class}
+      label={props.label}
+      hint={props.hint ?? props.label}
+      expanded={props.port.expanded}
+      controls={props.port.target}
+      disabled={props.mode === "terminal" && props.face === "visibility"
+        ? props.port.disabled
+        : undefined}
+      pending={props.mode === "terminal" && props.face === "visibility"
+        ? props.port.pending
+        : undefined}
+      preservePointerFocus={props.mode === "terminal" &&
+          props.face === "visibility" && !props.menu
+        ? props.preservePointerFocus
+        : undefined}
+      popup={props.mode === "popup"
+        ? { ...props.face, target: props.port.target }
+        : undefined}
+      onActivate={(event) => {
+        if (props.mode === "terminal" && props.face === "visibility") {
+          event.stopPropagation();
+        }
+        props.port.setExpanded(
+          props.mode === "terminal" && props.face === "hide"
+            ? false
+            : !props.port.expanded,
+          event.detail ? "pointer" : "keyboard",
+        );
+      }}
+      onArrow={(event) => {
+        if (
+          props.mode === "popup" ||
+          props.mode === "terminal" &&
+            (props.face === "hide" ||
+              props.face === "visibility" &&
+                (props.menu || props.port.disabled || props.port.pending))
+        ) return;
+        const next = arrowIntent(event, event.currentTarget ?? undefined);
+        if (next !== undefined && next !== props.port.expanded) {
+          props.port
+            .setExpanded(next, "arrow");
+        }
+      }}
+    >
+      {glyph()}
+    </DisclosureButton>
   );
 }
 

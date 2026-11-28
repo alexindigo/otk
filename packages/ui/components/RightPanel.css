@@ -92,3 +92,6 @@
 .otk-panel-header.is-sheet .otk-panel-icons {
   flex: none;
 }
+.otk-panel-body[hidden] {
+  display: none;
+}

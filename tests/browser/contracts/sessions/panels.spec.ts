@@ -2,8 +2,32 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { controlledRegion, disclosureArrows } from "../disclosure-contract.ts";
 
 test.use({ profile: "contract-sessions-panel" });
+test("sessions.pane-disclosure-keys-region-and-focus", {
+  tag: ["@sessions", "@contracts", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openSession(state, page, "tstv1-otk");
+  const right = page.locator(".otk-panel-collapse");
+  const left = page.locator(".otk-corner-left");
+  await disclosureArrows(right, true);
+  await disclosureArrows(left, true);
+  const region = await controlledRegion(right);
+  await right.press("ArrowLeft");
+  await expect(region).toBeHidden();
+  await expect(right).toBeFocused();
+  await right.press("ArrowRight");
+  await expect(region).toBeVisible();
+  for (const [theme, name] of [["otk-dark", "dark"], ["otk-light", "linen"]]) {
+    await state.product("prefs.set", { key: "theme", value: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    await page.screenshot({
+      path: info.outputPath(`pane-disclosure-${name}.png`),
+    });
+  }
+});
 test(
   "sessions.registered-panel-lifetime-native-resize-persistence-and-fallback",
   { tag: ["@sessions", "@contracts", "@isolated"] },

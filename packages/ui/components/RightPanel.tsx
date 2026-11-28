@@ -24,6 +24,7 @@ import type { PanelPresentation } from "../state/panel-presentation.ts";
 export default function RightPanel(props: {
   layout: Preferences["shellLayout"];
   presentation?: PanelPresentation;
+  regionID?: string;
   collapseToggle?: Element;
   ready: boolean;
   supports(capability: CapabilityName): boolean;
@@ -126,15 +127,13 @@ export default function RightPanel(props: {
         </div>
       }
       body={
-        <Show
-          when={!collapsed()}
-          fallback={
+        <>
+          <Show when={collapsed()}>
             <ScrollRegion class="otk-panel-rail-body">
               <Views rail />
             </ScrollRegion>
-          }
-        >
-          <div class="otk-panel-body">
+          </Show>
+          <div id={props.regionID} class="otk-panel-body" hidden={collapsed()}>
             <Show
               when={!props.layout.rightCollapsed && active()}
               keyed
@@ -153,7 +152,7 @@ export default function RightPanel(props: {
               )}
             </Show>
           </div>
-        </Show>
+        </>
       }
       resizer={
         <Show when={!collapsed() && !sheet()}>
