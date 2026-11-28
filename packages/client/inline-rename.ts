@@ -60,7 +60,7 @@ export function createInlineRename<T extends { title: string }>(o: {
     state: store.state,
     get editing() {
       return !!store.state.editing && store.state.pendingTitle === undefined &&
-        (!store.state.error || !!o.reportOperation);
+        !store.state.error;
     },
     edit: (value) =>
       store.update((state) => {
@@ -70,7 +70,7 @@ export function createInlineRename<T extends { title: string }>(o: {
       }),
     snapshot: () =>
       store.state.pendingTitle === undefined &&
-        (!store.state.error || !!o.reportOperation)
+        !store.state.error
         ? { editing, input: store.state.input }
         : {},
     restore(value) {
@@ -133,7 +133,9 @@ export function createInlineRename<T extends { title: string }>(o: {
         else waitingTitle = value;
       } catch (error) {
         const failure = o.failure(error, target);
-        if (failure) o.reportOperation?.(operationFailure(failure));
+        if (failure) {
+          o.reportOperation?.(operationFailure(failure, { group: true }));
+        }
         if (generation !== current) return;
         store.update((state) => {
           state.pendingTitle = undefined;

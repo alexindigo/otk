@@ -55,11 +55,12 @@ for (const available of [true, false]) {
       });
       // Decision 65 / F7: a reference cannot acquire a record that is not yet
       // in this transcript projection. Page older history independently.
-      await expect(notice).toContainText("Retained native failure");
+      const toast = page.locator(".otk-toast").filter({
+        hasText: "Retained native failure",
+      });
+      await expect(toast).toHaveCount(1);
       await expect(link).toHaveCount(0);
-      // Issue 2.114: Details belongs to the notice, not the headline. The
-      // retained record gets sole custody once the reference can be shown.
-      const details = notice.getByRole("button", {
+      const details = toast.getByRole("button", {
         name: "Details",
         exact: true,
       });
@@ -73,13 +74,19 @@ for (const available of [true, false]) {
       if (available) {
         await expect(record).toContainText("Retained native failure");
         await expect(link).toBeVisible();
-        await expect(details).toHaveCount(0);
+        await expect(
+          notice.getByRole("button", { name: "Details", exact: true }),
+        ).toHaveCount(0);
+        await toast.getByRole("button", {
+          name: "Dismiss notification",
+          exact: true,
+        }).click();
         await link.click();
         await expect(record).toBeFocused();
       } else {
         await expect(record).toHaveCount(0);
         await expect(link).toHaveCount(0);
-        await expect(notice).toContainText("Retained native failure");
+        await expect(toast).toHaveCount(1);
         await expect(details).toBeEnabled();
       }
       await expect(editor).toHaveValue(

@@ -131,6 +131,7 @@ export function createSession(
     connection,
     factory,
     (t) => entry(t.sidecarId, t.sessionID),
+    reportOperation,
   );
   const transcripts = createTranscripts({
     connection,

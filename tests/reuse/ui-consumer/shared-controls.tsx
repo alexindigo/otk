@@ -780,6 +780,17 @@ export function InteractionFailures(
   props: { onTheme(id: string): void },
 ): Element {
   const ui = createUiRegistries(), commands = new CommandHub();
+  const hub = new NotificationHub(
+    () => ({ channels: ["toast"] }),
+    () => Promise.resolve(),
+    () => {},
+  );
+  const toast = registerToastChannel(hub);
+  const reportOperation: OperationReportPort = (report) => {
+    const note = operationFailureNote(report);
+    if (note) hub.publish(note);
+  };
+  onCleanup(toast.stop);
   registerGenericTool(ui.tools);
   registerUnknownPart(ui.parts);
   registerTextPart(ui.parts);
@@ -801,7 +812,7 @@ export function InteractionFailures(
     }),
   });
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={reportOperation}>
       <UiProvider registries={ui}>
         <main
           style={{
@@ -947,6 +958,7 @@ export function InteractionFailures(
             />
           </SessionProvider>
         </main>
+        <Toasts model={toast.model} onMore={() => {}} />
       </UiProvider>
     </CommandProvider>
   );

@@ -121,7 +121,9 @@ export function applicationNotifications(input: {
       : undefined;
     if (object && localReceipts.has(object)) return;
     const note = operationFailureNote(value);
-    if (!note || receiptsByOccurrence.has(note.id)) return;
+    if (!note) return;
+    const previous = receiptsByOccurrence.get(note.id);
+    if (previous?.dismissalKey === note.dismissalKey) return;
     if (object) localReceipts.add(object);
     const target = note.operation;
     const location = target && input.locate?.({
@@ -129,7 +131,7 @@ export function applicationNotifications(input: {
       session: target.sessionID ?? "",
     }, target);
     if (value.recover) recovery.set(note.id, value.recover);
-    const published = hub.publish({
+    const next = {
       ...note,
       location,
       actions: value.recover
@@ -139,7 +141,9 @@ export function applicationNotifications(input: {
           args: note.id,
         }]
         : note.actions,
-    });
+    };
+    const published = (previous && hub.replace(previous, next)) ??
+      hub.publish(next);
     receiptsByOccurrence.set(note.id, published);
     return () => {
       recovery.delete(note.id);
@@ -390,9 +394,14 @@ export function applicationNotifications(input: {
         const offRequests = input.connection(sidecar).requests
           .observeOperations((state) => {
             if (state.phase === "failed" && state.error) {
-              fail(new RequestFailure(state.error), {
-                target: { sidecarId: sidecar },
-              });
+              report(operationFailure(new RequestFailure(state.error), {
+                facts: {
+                  ...state.facts,
+                  action: state.facts?.action ?? state.method,
+                  target: { ...state.facts?.target, sidecarId: sidecar },
+                },
+                group: state.method === "session.rename" ? true : undefined,
+              }));
             }
           });
         observed.set(sidecar, () => {
@@ -402,9 +411,8 @@ export function applicationNotifications(input: {
       }
       if (frame.t === "welcome") {
         triggers.reset(sidecar);
-        hub.removeSidecar(sidecar, (note) => !!note.operation);
       }
-      if (frame.t === "error") {
+      if (frame.t === "error" && frame.reason !== "client-outdated") {
         fail(frame, {
           actionLabel: "Receiving server update",
           target: { sidecarId: sidecar },
@@ -420,6 +428,7 @@ export function applicationNotifications(input: {
     remove(sidecar: string) {
       for (const [key, receipt] of receiptsByOccurrence) {
         if (receipt.operation?.sidecarId === sidecar) {
+          recovery.delete(key);
           receiptsByOccurrence.delete(key);
         }
       }

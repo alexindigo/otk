@@ -6,6 +6,7 @@ import type { Chip } from "./model.ts";
 import { ownedAction } from "../../keyboard/context.tsx";
 import FieldFeedback from "../FieldFeedback.tsx";
 import { CloseIcon } from "../ChromeIcons.tsx";
+import { MAX_UPLOAD_BYTES } from "@otk/protocol";
 function title(chip: Chip): string | undefined {
   const part = chip.part;
   return part.kind === "file" && part.source !== "path" ? part.name : undefined;
@@ -89,7 +90,9 @@ export default function Chips(
           <Show when={chip().validation === "upload-size"}>
             <FieldFeedback
               id={feedbackID(chip())}
-              validation="Choose a smaller attachment."
+              validation={`Each upload must be ${
+                MAX_UPLOAD_BYTES / 1024 / 1024
+              } MiB or smaller`}
             />
           </Show>
         )}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./Toast.css" with { type: "text" };
-import type { Element } from "solid-js";
+import { type Element, onCleanup } from "solid-js";
 import Surface from "./Surface.tsx";
 
 export default function Toast(props: {
@@ -10,6 +10,7 @@ export default function Toast(props: {
   onHold?(held: boolean): void;
   children: Element;
 }): Element {
+  onCleanup(() => props.onHold?.(false));
   return (
     <article
       class="otk-toast"

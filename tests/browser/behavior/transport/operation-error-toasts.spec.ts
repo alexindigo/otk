@@ -132,7 +132,10 @@ test.describe("real operation owner", () => {
       });
       await page.setViewportSize({ width: 1280, height: 860 });
       await page.mouse.move(1, 1);
-      await page.clock.fastForward(6100);
+      await page.locator("textarea[name=prompt]").focus();
+      await expect(done.locator(":scope:hover, :scope:focus-within"))
+        .toHaveCount(0);
+      await page.clock.runFor(6100);
       await expect(done).toHaveCount(0);
       await expect(error).toBeVisible();
       await error.getByRole("button", { name: "Dismiss notification" }).click();

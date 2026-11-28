@@ -72,6 +72,14 @@ test("sessions.clear-attention-reviews-a-subtree-and-keeps-live-input", {
     page.getByText("That session is no longer available.", { exact: true }),
   )
     .toHaveCount(1);
+  const refusal = page.locator(".otk-toast").filter({
+    hasText: "That session is no longer available.",
+  });
+  await expect(refusal).toHaveCount(1);
+  await refusal.getByRole("button", {
+    name: "Dismiss notification",
+    exact: true,
+  }).click();
   await expect(lamp(4)).toHaveAttribute("data-state", "finished");
   reject = false;
   // The shared request feedback owner closes the menu when it presents an RPC error.

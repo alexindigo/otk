@@ -31,9 +31,12 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       }),
     );
     const status = page.locator(".otk-connection-status").filter({
-      hasText: "OTK was updated",
+      hasText: "Reload available",
     });
     await expect(status).toBeVisible();
+    await expect(page.locator('.otk-toast[data-kind="server"]')).toContainText(
+      "OTK was updated",
+    );
     await expect(page.locator("body")).not.toContainText("Connecting failed");
     await expect(page.locator("body")).not.toContainText(
       "Reconnecting. Your pending action is kept.",
@@ -167,9 +170,19 @@ for (const outcome of ["rejected", "preparing"] as const) {
           facts: { reason: "Native refused the restored send" },
         },
       });
-      await expect(entry).toContainText("Native refused the restored send");
+      await expect(
+        page.locator(".otk-toast").filter({
+          hasText: "Native refused the restored send",
+        }),
+      ).toHaveCount(1);
+      await expect(entry).not.toContainText("Native refused the restored send");
     } else {
-      await expect(entry).toContainText("before this message was sent");
+      await expect(
+        page.locator(".otk-toast").filter({
+          hasText: "before this message was sent",
+        }),
+      ).toHaveCount(1);
+      await expect(entry).not.toContainText("before this message was sent");
       expect(
         frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
       ).toHaveLength(0);

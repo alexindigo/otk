@@ -179,7 +179,8 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
       .toBeLessThanOrEqual(1);
     expect(geometry.actionRight).toBeLessThanOrEqual(1);
     for (const delta of geometry.actionCenters) {
-      expect(delta).toBeLessThanOrEqual(1);
+      expect(delta, `${width}px: ${JSON.stringify(geometry)}`)
+        .toBeLessThanOrEqual(1);
     }
     measurements.push({ width, ...geometry });
   }

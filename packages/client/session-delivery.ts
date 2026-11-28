@@ -152,7 +152,6 @@ export function createSessionDelivery(input: {
   const finish = (id: string, outcome: SendOutcome) => {
     const restored = observe(id, outcome);
     const pending = outcomes.get(id);
-    if (!pending) return restored;
     if (
       outcome.kind === "unconfirmed" ||
       outcome.kind === "failed" && outcome.certainty === "uncertain"
@@ -178,13 +177,16 @@ export function createSessionDelivery(input: {
           ),
           {
             facts,
-            occurrence: id,
+            occurrence: outcome.kind === "failed" && outcome.failure
+              ? outcome.failure.diagnosticID
+              : id,
             recover: retry && { label: "Retry", run: retry },
           },
         ),
       );
       if (retire) observations.set(id, retire);
     }
+    if (!pending) return restored;
     outcomes.delete(id);
     pending.resolve(outcome);
     update(id, (receipt) => receipt.outcome = outcome);
@@ -340,21 +342,26 @@ export function createSessionDelivery(input: {
       const entry = "message" in saved ? saved : undefined;
       const id = "message" in saved ? saved.message.id : saved.messageID;
       if (!result && entry?.dispatched === false) {
+        const failure: import("@otk/protocol").PublicFailure = {
+          code: "send.not-submitted",
+          retry: "new-intent",
+          diagnosticID: entry.intent.key,
+          facts: {
+            actionLabel: "Sending prompt",
+            target: { ...input.target, label: input.title() },
+            reason: "The page reloaded before this message was sent.",
+            recovery:
+              "The message is retained here. Copy it to the composer to send it.",
+          },
+        };
+        input.reportOperation?.(operationFailure(new RequestFailure(failure)));
         transcript?.send?.({
           ...entry,
           phase: "failed",
-          feedback: presentFailure({
-            code: "send.not-submitted",
-            retry: "new-intent",
-            diagnosticID: entry.intent.key,
-            facts: {
-              actionLabel: "Sending prompt",
-              target: { ...input.target, label: input.title() },
-              reason: "The page reloaded before this message was sent.",
-              recovery:
-                "The message is retained here. Copy it to the composer to send it.",
-            },
-          }, { surface: "record", view: input.target }),
+          feedback: presentFailure(failure, {
+            surface: "record",
+            view: input.target,
+          }),
         });
         return;
       }
