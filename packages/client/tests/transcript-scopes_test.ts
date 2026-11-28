@@ -75,6 +75,34 @@ Deno.test("pending inbox readiness cannot conflate different project scope keys"
   }
 });
 
+Deno.test("an accepted route replaces view demand without taking over the committed body", () => {
+  const f = shellFixture(), demands: TranscriptDemand[] = [];
+  const selections: (string | undefined)[] = [];
+  f.resources.scope = (_project, _sessions, target) => {
+    selections.push(target?.sessionID);
+  };
+  const session = {
+    demand: (value: TranscriptDemand) => demands.push(value),
+  } as unknown as ClientSession;
+  const owner = createTranscriptScopes({ resources: f.resources, session });
+  try {
+    const selected = { sidecarId: "local", sessionID: "a" };
+    const pendingSelection = { sidecarId: "local", sessionID: "b" };
+    owner.update({ selected, screen: true });
+    owner.update({ selected, pendingSelection, screen: true });
+    owner.update({ selected, screen: true });
+    assertEquals(selections, ["a", "b", "a"]);
+    assertEquals(demands.map((demand) => demand.selected), [
+      selected,
+      selected,
+      selected,
+    ]);
+  } finally {
+    owner.stop();
+    f.resources.stop();
+  }
+});
+
 Deno.test("ordinary digest metadata does not rebuild active body demand or scan the full catalog", () => {
   const f = shellFixture(), demands: TranscriptDemand[] = [];
   const session = {
