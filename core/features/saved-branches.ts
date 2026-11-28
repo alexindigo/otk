@@ -447,7 +447,9 @@ export function registerSavedBranches(
         core.getSession(branch.session, ctx.execution?.signal),
       );
       if (native.revert?.boundaryID === branch.boundary) throw stale();
-      const committed = native.revertCommitted;
+      const committed = harness.capabilities.revertCommit?.latest(
+        branch.session,
+      );
       return localWrite(ctx, (tx) => {
         store.settle(
           owner,

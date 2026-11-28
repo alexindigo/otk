@@ -532,6 +532,13 @@ export default function Shell(
     resources.server(session.state.selection?.sidecarId ?? "")
   );
   const info = createMemo(actions.info);
+  let priorSavedCount = 0;
+  onCleanup(branchHistory.subscribe(({ target }) => {
+    const count = target ? branchHistory.finished(target).length : 0;
+    if (priorSavedCount === count) return;
+    priorSavedCount = count;
+    commands.contextChanged();
+  }));
   onCleanup(registerSessionActionCommands(commands, {
     archiveAvailable: (target) =>
       actions.eligibility(target).live &&

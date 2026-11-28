@@ -1680,25 +1680,32 @@ export function connectBranchHistory(options: {
     },
   });
   const imports = new Set<string>();
-  resources.observe({
-    frame(id, frame, accepted) {
+  const importedGeneration = new Map<string, number>();
+  const reconcileConnections = () => {
+    for (const entry of resources.sidecars.state.list) {
+      const { id, connectionVersion } = entry;
       if (
-        frame.t !== "welcome" || !accepted ||
-        !resources.declares(id, "savedBranches")
-      ) return;
+        entry.status !== "connected" || connectionVersion === undefined ||
+        !resources.declares(id, "savedBranches") ||
+        importedGeneration.get(id) === connectionVersion
+      ) continue;
       const target = { sidecarId: id, sessionID: "" };
       const server = serverURL(target);
+      if (imports.has(server)) continue;
+      importedGeneration.set(id, connectionVersion);
       const current = owner.state.target;
       if (current?.sidecarId === id) owner.refreshSaved(current);
-      if (imports.has(server)) return;
       imports.add(server);
       void repository(server, rpc(target)).importLegacy(decode, owner.fail)
         .finally(() => {
           imports.delete(server);
           const selected = owner.state.target;
           if (selected?.sidecarId === id) owner.refreshSaved(selected);
+          reconcileConnections();
         }).catch(owner.fail);
-    },
-  });
+    }
+  };
+  resources.sidecars.subscribe(reconcileConnections);
+  reconcileConnections();
   return owner;
 }

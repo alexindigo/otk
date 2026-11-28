@@ -577,11 +577,7 @@ export class OpencodeV2ServerAdapter implements Harness {
             signal,
             "control",
           );
-          const session = await revertSession(client, raw, signal);
-          return {
-            ...session,
-            revertCommitted: this.transcript.revertCommit.latest(id),
-          };
+          return await revertSession(client, raw, signal);
         }
         const raw = await readSessionActivity(
           this.stream.client,
@@ -589,11 +585,9 @@ export class OpencodeV2ServerAdapter implements Harness {
           signal,
         );
         this.transcript.observe(raw);
-        const session = await revertSession(this.stream.client, raw, signal);
-        return this.#sessionErrors({
-          ...session,
-          revertCommitted: this.transcript.revertCommit.latest(id),
-        });
+        return this.#sessionErrors(
+          await revertSession(this.stream.client, raw, signal),
+        );
       },
       listSessions: async (input, signal = new AbortController().signal) => {
         if (input.parentID) ids.decode(input.parentID);

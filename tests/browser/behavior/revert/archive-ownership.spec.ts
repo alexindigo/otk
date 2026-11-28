@@ -45,7 +45,7 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
   const id = randomUUID();
   const scope = encodeURIComponent(JSON.stringify([
     new URL("/api/", state.url).href,
-    source.id,
+    archive.session.id,
   ]));
   const key = `otk.branch-history.v1/${scope}/${id}`;
   const legacy = {

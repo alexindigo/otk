@@ -49,9 +49,8 @@ export function createSavedBranchRepository(storage: StorageOwner | null) {
     return confirmed;
   };
 
-  let keys: string[] | undefined;
   const enumerate = () =>
-    keys ??= Array.from(
+    Array.from(
       { length: storage?.length ?? 0 },
       (_, i) => storage?.key(i),
     )
