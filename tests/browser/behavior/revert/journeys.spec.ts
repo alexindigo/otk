@@ -591,21 +591,28 @@ test("revert.undo-redo-aliases-draft-guard-and-busy-interruption", {
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
   await expectPrompt(input, "Keep this edited draft");
   const partial = "Still working.";
-  const held = await state.queue([partial], "held");
+  const { gate } = await state.queue([partial], "held");
   try {
     await prompt(page, "Interrupt this prompt");
-    // A changing reply can legitimately invalidate review. Hold the native
-    // turn after the partial reply joins the transcript, not before it.
-    await expect(
-      page.locator(".otk-messages [data-role=assistant]").getByText(partial, {
-        exact: true,
-      }),
-    ).toBeInViewport();
+    const chunk = page.locator(".otk-messages [data-role=assistant]")
+      .getByText(partial, { exact: true });
+    // Join the published, measured reply before opening the review. The held
+    // provider can neither add another chunk nor finish under the click.
+    await expect(chunk).toBeVisible();
+    await page.evaluate(() =>
+      document.fonts.ready.then(() =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        )
+      )
+    );
+    await expect(chunk).toBeInViewport();
     await expectCurrentSessionStatus(page, s.id, "busy");
-    await expect.poll(async () =>
-      (await state.observe<{ requests: unknown[] }>()).requests.some((
-        request,
-      ) => JSON.stringify(request).includes("Interrupt this prompt"))
+    expect(
+      (await state.observe<{ requests: unknown[] }>({ fields: ["requests"] }))
+        .requests.some((request) =>
+          JSON.stringify(request).includes("Interrupt this prompt")
+        ),
     ).toBe(true);
     const before =
       (await state.observe<{ transport: { mutations: string[] } }>()).transport
@@ -618,7 +625,7 @@ test("revert.undo-redo-aliases-draft-guard-and-busy-interruption", {
         .mutations.slice(before),
     ).toEqual(["abort", "revert"]);
   } finally {
-    await state.release(held.gate);
+    await state.release(gate);
   }
   await palette(page, "session.redo");
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);

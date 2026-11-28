@@ -32,11 +32,26 @@ async function finish(
   text = "Background completed",
 ) {
   await state.queue([text]);
-  await state.product("session.prompt", {
-    sessionID: id,
-    mode: "normal",
-    parts: [{ kind: "text", text: "Run notification completion" }],
+  // Join the native turn before checking how the client notifies on completion.
+  const completion = await state.native<{
+    info: { error?: unknown };
+    parts: { type: string; text?: string }[];
+  }>(`/session/${id}/message`, "POST", {
+    agent: "build",
+    model: { providerID: "fake", modelID: "scripted" },
+    parts: [{ type: "text", text: "Run notification completion" }],
   });
+  expect(completion).toMatchObject({
+    info: {
+      role: "assistant",
+      finish: "stop",
+      time: { completed: expect.any(Number) },
+    },
+  });
+  expect(completion.info.error).toBeUndefined();
+  const texts = completion.parts.filter((part) => part.type === "text")
+    .map((part) => part.text);
+  expect(texts).toEqual([text]);
 }
 test.use({ profile: "contract-attention-native" });
 test(
