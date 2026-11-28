@@ -305,6 +305,7 @@ test(
       '.otk-context-menu [data-context-command="session.rename"]',
     ).click();
     await expect(page.locator(".otk-title-editor input")).toBeFocused();
+    await expect(page.locator(".otk-crumb-feedback")).toBeHidden();
     const more = page.getByRole("button", { name: /^Subagents:/ });
     await expect(more).toHaveAccessibleName("Subagents: 1 running");
     await expect(more).toHaveAttribute("aria-expanded", "false");
