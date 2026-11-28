@@ -11,7 +11,7 @@ async function geometry(nodes: Locator) {
       const row = node.querySelector(":scope > .otk-tree-heading")!;
       const rail = row.querySelector(":scope > .otk-tree-junction")!;
       const box = row.querySelector(
-        ":scope > .otk-tree-trigger-slot .otk-tree-toggle, :scope > button.otk-tree-trigger .otk-disclosure-icon svg",
+        ":scope > .otk-tree-trigger-slot .otk-tree-toggle .otk-disclosure-icon svg, :scope > button.otk-tree-trigger .otk-disclosure-icon svg",
       );
       const connector = rail.querySelector(".otk-tree-connector")!;
       const upper = rail.querySelector(".otk-tree-upper")!;

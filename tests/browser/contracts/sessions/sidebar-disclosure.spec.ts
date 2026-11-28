@@ -3,6 +3,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import { activity } from "../../pages/sessions.ts";
+import { disclosureArrows } from "../disclosure-contract.ts";
 
 test.describe("sidebar disclosure intent", () => {
   test.use({ profile: "contract-sessions-worktrees" });
@@ -124,8 +125,10 @@ test.describe("sidebar disclosure intent", () => {
     );
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
-    const feedback = parent.locator(
-      ".otk-sidebar-row-feedback .otk-project-disclosure-error",
+    const feedback = page.locator(".otk-toast[data-note^='operation/']").filter(
+      {
+        has: page.locator("[aria-label*='The project layout is not valid.']"),
+      },
     );
     await expect(feedback).toBeVisible();
     await expect(feedback).toContainText("The project layout is not valid.");
@@ -157,17 +160,101 @@ test.describe("sidebar disclosure intent", () => {
     });
     refuse = false;
     await feedback.getByRole("button", { name: "Retry", exact: true }).click();
-    await expect(feedback).toHaveCount(0);
     await expect.poll(async () =>
       (await state.product("prefs.get", {})).shellLayout.projectCollapsed
         ?.[JSON.stringify(["local", entries[0].directory])]
     ).toBe(true);
+    await expect(feedback).toHaveCount(0);
     expect(saves).toBe(2);
   });
 });
 
 test.describe("sidebar row-level presentation", () => {
   test.use({ profile: "contract-sessions-removed" });
+  test("projects.compact-archive-and-inactive-share-disclosure-intent", {
+    tag: ["@sessions", "@contracts"],
+  }, async ({ isolatedState: state, page }, info) => {
+    await state.product("layout.patch", { leftCollapsed: true });
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.goto(state.url);
+    const archive = page.locator(".otk-archived-toggle");
+    const inactive = page.locator(".otk-inactive-toggle");
+    for (const scale of ["100", "125", "150"] as const) {
+      await state.product("prefs.set", { key: "textSize", value: scale });
+      await expect.poll(() =>
+        page.locator("html").evaluate((html) =>
+          Number(getComputedStyle(html).getPropertyValue("--otk-scale"))
+        )
+      ).toBe(Number(scale) / 100);
+      await page.keyboard.press("Tab");
+      await archive.focus();
+      await expect(archive).toBeFocused();
+      await expect(archive).toHaveCSS("outline-style", "solid");
+      await page.keyboard.press("ArrowRight");
+      await expect(archive).toHaveAttribute("aria-expanded", "true");
+      await page.keyboard.press("ArrowLeft");
+      await expect(archive).toHaveAttribute("aria-expanded", "false");
+      await expect(archive).toBeFocused();
+      const geometry = await archive.evaluate((button) => {
+        const row = button.closest(".otk-tree-heading")!
+          .getBoundingClientRect();
+        const box = button.querySelector(".otk-disclosure-icon svg")!
+          .getBoundingClientRect();
+        const lamp = button.querySelector(".otk-lamp-body")!
+          .getBoundingClientRect();
+        const inner = button.getBoundingClientRect();
+        const center = (rect: DOMRect) => rect.left + rect.width / 2;
+        return {
+          lampDelta: Math.abs(center(lamp) - center(row)),
+          iconGapDelta: Math.abs(
+            (lamp.left - box.right) - (box.left - inner.left),
+          ),
+          iconToLamp: lamp.left - box.right,
+          iconOnControl: button.contains(
+            document.elementFromPoint(center(box), box.y + box.height / 2),
+          ),
+        };
+      });
+      expect(geometry.lampDelta).toBeLessThanOrEqual(1);
+      expect(geometry.iconGapDelta).toBeLessThanOrEqual(1);
+      expect(geometry.iconToLamp).toBeGreaterThan(0);
+      expect(geometry.iconOnControl).toBe(true);
+    }
+    for (
+      const [theme, name] of [["otk-dark", "dark"], ["otk-light", "linen"]]
+    ) {
+      await state.product("prefs.set", { key: "theme", value: theme });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        theme,
+      );
+      await page.screenshot({
+        path: info.outputPath(`compact-archive-focus-150-${name}.png`),
+        fullPage: true,
+      });
+    }
+    await archive.click();
+    await expect(archive).toHaveAttribute("aria-expanded", "true");
+    await expect(archive).toBeFocused();
+    expect((await state.product("prefs.get", {})).shellLayout.leftCollapsed)
+      .toBe(true);
+    await expect(
+      page.locator(".otk-project-row[data-project-archived=true]").first(),
+    )
+      .toBeVisible();
+    await expect(
+      page.locator(".otk-project-row[data-project$='/archived-tree']"),
+    ).toHaveCount(0);
+    await inactive.press("ArrowRight");
+    await expect(
+      page.locator(".otk-project-row[data-project$='/archived-tree']"),
+    ).toBeVisible();
+    await inactive.press("ArrowLeft");
+    await disclosureArrows(inactive, false);
+    await state.product("layout.patch", { leftCollapsed: false });
+    await expect(archive).toHaveAttribute("aria-expanded", "true");
+    await expect(inactive).toHaveAttribute("aria-expanded", "false");
+  });
   test("projects.sidebar-meta-and-project-only-artwork-three-themes", {
     tag: ["@sessions", "@contracts"],
   }, async ({ isolatedState: state, page }, info) => {
@@ -333,6 +420,7 @@ test.describe("discovered disclosure", () => {
     const text = await header.locator(".otk-chrome-meta").textContent();
     expect(text).toMatch(/^\d+$/);
     await expect(header).toHaveAccessibleName(`Discovered projects, ${text}`);
+    await disclosureArrows(header, true);
     frames.hold((frame, request) =>
       frame.t === "prefs" || request?.method === "layout.patch"
     );

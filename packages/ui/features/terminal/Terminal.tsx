@@ -23,13 +23,9 @@ import type {
   DialogRegistry,
   SurfaceRegistry,
 } from "../../registries/shell.ts";
-import {
-  ChevronDownIcon,
-  CollapseIcon,
-  ExpandIcon,
-  PlusIcon,
-} from "../../components/ChromeIcons.tsx";
+import { PlusIcon } from "../../components/ChromeIcons.tsx";
 import { TabPanels, TabStrip } from "../../components/Tabs.tsx";
+import { SurfaceDisclosure } from "../../components/Disclosure.tsx";
 import ActionButton from "../../components/ActionButton.tsx";
 import { RunIcon } from "../../components/tools/ToolIcons.tsx";
 import PaneState from "../../components/PaneState.tsx";
@@ -46,6 +42,9 @@ import {
   terminalTabs,
 } from "./model.ts";
 import "./terminal.css" with { type: "text" };
+
+export const terminalDockID = (session: string) =>
+  `otk-terminal-dock-${encodeURIComponent(session)}`;
 
 interface ExpandedTerminal {
   mount(element: HTMLElement): void;
@@ -172,7 +171,7 @@ function PendingRow(props: {
 }
 
 function TerminalContent(
-  props: { model: TerminalPanelModel; box: TerminalBox },
+  props: { model: TerminalPanelModel; box: TerminalBox; dockID: string },
 ) {
   const model = props.model, commands = useCommandPorts();
   ownedCommand(commands, {
@@ -236,19 +235,21 @@ function TerminalContent(
     model.cancelRun,
     model.runReady,
   );
-  const resize = control(
-    "terminal.resize",
-    "Resize terminal",
-    "Terminal size - expand the dock or restore its previous height.",
-    () =>
-      props.box.mode === "expanded" ? props.box.collapse() : props.box.expand(),
-  );
-  const hide = control(
-    "terminal.hide",
-    "Hide terminal",
-    "Terminal dock - hide the panel without closing the shell.",
-    () => props.box.close(),
-  );
+  const sizePort = {
+    get expanded() {
+      return props.box.mode === "expanded";
+    },
+    target: `${props.dockID}-content`,
+    setExpanded: (expanded: boolean) =>
+      expanded ? props.box.expand() : props.box.collapse(),
+  };
+  const visibilityPort = {
+    get expanded() {
+      return props.box.mode !== "closed";
+    },
+    target: props.dockID,
+    setExpanded: (expanded: boolean) => props.box.setVisible(expanded),
+  };
   let resizeButton: HTMLElement | undefined;
   const closeID = `terminal.close@${owner}`;
   ownedCommand(commands, {
@@ -289,6 +290,7 @@ function TerminalContent(
   return (
     <section
       class="otk-terminal"
+      id={sizePort.target}
       aria-label="Terminal"
       ref={contextTarget(() => ({ kind: "terminal", data: undefined }))}
     >
@@ -340,30 +342,23 @@ function TerminalContent(
             >
               <PlusIcon />
             </ActionButton>
-            <ActionButton
-              action={resize}
+            <SurfaceDisclosure
+              mode="terminal"
+              face="size"
+              port={sizePort}
               class="otk-icon-button"
               label={sizeLabel()}
-              title={sizeLabel()}
-              ref={(element) => {
-                resizeButton = element;
-              }}
-            >
-              <Show
-                when={props.box.mode === "expanded"}
-                fallback={<ExpandIcon />}
-              >
-                <CollapseIcon />
-              </Show>
-            </ActionButton>
-            <ActionButton
-              action={hide}
+              hint="Terminal size - expand the dock or restore its previous height."
+              ref={(element) => resizeButton = element}
+            />
+            <SurfaceDisclosure
+              mode="terminal"
+              face="hide"
+              port={visibilityPort}
               class="otk-icon-button"
               label="Hide terminal"
-              title="Hide terminal"
-            >
-              <ChevronDownIcon />
-            </ActionButton>
+              hint="Terminal dock - hide the panel without closing the shell."
+            />
           </div>
         }
       >
@@ -414,7 +409,9 @@ function TerminalContent(
 }
 /** One Portal content lifetime; changing its mount moves DOM, not attachments. */
 function OpenTerminal(
-  props: NonNullable<ReturnType<typeof sessionTerminalTarget>>,
+  props: NonNullable<ReturnType<typeof sessionTerminalTarget>> & {
+    dock: HTMLDivElement;
+  },
 ) {
   const shell = useShellPorts(),
     { commands, reportOperation } = useCommandPorts();
@@ -422,9 +419,9 @@ function OpenTerminal(
     sidecarId: props.sidecarId,
     sessionID: props.sessionID,
   };
-  const [destination, setDestination] = createSignal<HTMLElement>();
-  let dock!: HTMLDivElement,
-    alive = true,
+  const dock = props.dock;
+  const [destination, setDestination] = createSignal<HTMLElement>(dock);
+  let alive = true,
     dialog: { close(): void } | undefined;
   const focusFrame = terminalFrame();
   let pendingPrompt: (() => void) | undefined;
@@ -501,19 +498,32 @@ function OpenTerminal(
     };
   });
   return (
+    <Portal mount={destination()}>
+      <TerminalContent
+        model={model}
+        box={props.box}
+        dockID={terminalDockID(props.sessionID)}
+      />
+    </Portal>
+  );
+}
+function SessionBox(
+  target: NonNullable<ReturnType<typeof sessionTerminalTarget>>,
+) {
+  let dock!: HTMLDivElement;
+  // Keep the ARIA target mounted even while there is no active terminal panel.
+  return (
     <>
       <div
+        id={terminalDockID(target.sessionID)}
         class="otk-composer-surface"
-        hidden={props.box.mode === "expanded"}
+        hidden={target.box.mode !== "docked"}
         ref={(element) => {
           dock = element;
-          setDestination(element);
         }}
       />
-      <Show when={destination()}>
-        <Portal mount={destination()!}>
-          <TerminalContent model={model} box={props.box} />
-        </Portal>
+      <Show when={target.box.mode !== "closed"}>
+        <OpenTerminal {...target} dock={dock} />
       </Show>
     </>
   );
@@ -533,14 +543,7 @@ export function registerTerminalDock(
       };
       return (
         <For each={targets()} keyed={(target) => target.box}>
-          {(selected) => {
-            const target = untrack(selected);
-            return (
-              <Show when={target.box.mode !== "closed"}>
-                <OpenTerminal {...target} />
-              </Show>
-            );
-          }}
+          {(selected) => <SessionBox {...untrack(selected)} />}
         </For>
       );
     },

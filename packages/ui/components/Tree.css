@@ -215,14 +215,23 @@
   column-gap: 0;
 }
 .otk-tree-row.is-compact {
-  grid-template-columns: [edge-start] var(--space-2)
-    [edge-end node-start label-start] minmax(0, 1fr)
-    [node-end label-end trail-end] var(--space-2);
+  --compact-side-min: calc(var(--tree-box-size) + 2 * var(--space-1));
+  grid-template-columns:
+    [compact-start edge-start disclosure-start] minmax(var(--compact-side-min),
+    1fr)
+    [disclosure-end edge-end node-start label-start] var(--status-light-size)
+    [node-end] minmax(var(--compact-side-min), 1fr)
+    [compact-end label-end trail-end];
 }
 .otk-tree-row.is-compact > :is(.otk-tree-lanes, .otk-tree-junction, .otk-tree-trigger-slot),
 .otk-tree-row.is-compact .otk-tree-node-lane :is(.otk-tree-stem-paint, .otk-tree-lane-extension),
 .otk-tree-row.is-compact.has-node .otk-tree-label {
   display: none;
+}
+.otk-tree-row.is-compact .otk-tree-node-line {
+  /* Center the lamp action on the status track; its wider hit target must
+     not set the minimum size of the implicit artwork column. */
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .otk-tree-node:not(.is-flat) > .otk-tree-row .otk-tree-label {
@@ -310,4 +319,60 @@
   grid-row: extension;
   min-inline-size: 0;
   pointer-events: auto;
+}
+
+/* The outgoing branch starts below the box, rather than below the row lamp.
+   Its open turn joins the existing child lane at the row boundary. */
+.otk-tree-junction.has-branch .otk-tree-lower {
+  place-self: start center;
+  block-size: var(--space-1);
+  inline-size: 1px;
+  border-inline-start: 1px dotted var(--otk-fg-3);
+}
+.otk-tree-junction.is-branch-open .otk-tree-lower {
+  align-self: stretch;
+  block-size: auto;
+}
+.otk-tree-junction.is-tee.has-branch .otk-tree-lower {
+  align-self: stretch;
+  block-size: auto;
+}
+.otk-tree-junction.is-branch-open > .otk-tree-lane-extension {
+  border-inline-start: 1px dotted var(--otk-fg-3);
+}
+.otk-tree-branch-turn {
+  grid-column: junction-start / node-end;
+  grid-row: line-start / feedback-end;
+  place-self: end center;
+  inline-size: var(--tree-indent);
+  border-block-end: 1px dotted var(--otk-fg-3);
+  pointer-events: none;
+}
+.otk-tree-trigger-slot {
+  place-items: stretch;
+}
+.otk-tree-trigger-slot > .otk-tree-toggle.is-compact {
+  display: grid;
+  grid-area: 1 / 1;
+  place-items: center;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 0;
+  --disclosure-gutter: var(--tree-indent);
+}
+.otk-tree-row.is-compact > .otk-tree-trigger.is-compact {
+  display: flex;
+  grid-column: compact;
+  justify-self: center;
+  inline-size: var(--control-size);
+}
+/* A compact section with a status lamp borrows, rather than subdivides, the
+   rail row. The two equal side tracks reserve the icon and its padding. */
+.otk-tree-row.is-compact > .otk-tree-trigger.has-compact-meta {
+  display: grid;
+  justify-self: stretch;
+  inline-size: auto;
+}
+.otk-tree-row.is-compact > .otk-tree-branch-turn {
+  display: none;
 }

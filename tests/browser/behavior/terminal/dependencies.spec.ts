@@ -363,6 +363,12 @@ for (const theme of ["otk-dark", "otk-light"]) {
           });
         }
         await expect(taskLamp()).toHaveAttribute("data-state", "none");
+        // Retiring attention restores the inactive project's normal placement.
+        // The closed category no longer exposes it once the last job stops.
+        const inactive = page.locator(".otk-inactive-toggle");
+        await expect(inactive).toHaveAttribute("aria-expanded", "false");
+        await expect(projectLamp()).toHaveCount(0);
+        await inactive.click();
         await expect(projectLamp()).toHaveAttribute("data-state", "none");
         expect(
           (await state.product("projects.list", {})).find((p) =>

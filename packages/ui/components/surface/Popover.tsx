@@ -9,7 +9,7 @@ import {
   onSettled,
   Show,
 } from "solid-js";
-import { type ComponentProps, dynamic, Portal } from "@solidjs/web";
+import { type ComponentProps, Portal } from "@solidjs/web";
 import { nativeAttributes } from "../native-attributes.ts";
 import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
 import Surface from "./Surface.tsx";
@@ -17,9 +17,11 @@ import { selection } from "../selection.ts";
 import { hoverIntent } from "../hover-intent.ts";
 import { focusControl } from "../../keyboard/focus.ts";
 import { tooltip } from "../tooltip.ts";
+import { type DisclosureCause, SurfaceDisclosure } from "../Disclosure.tsx";
 
 export type PopoverOpenReason = "pointer" | "keyboard";
 export interface PopoverControl {
+  expanded(): boolean;
   open(
     anchor?: PointAnchor | ElementCornerAnchor,
     reason?: PopoverOpenReason,
@@ -233,7 +235,10 @@ export default function Popover(props: {
     // for that render. The panel/children remain stable when the host is stable.
     onSettled(() => {
       if (current !== invocation) return;
-      if (!panel.isConnected || panel.parentElement !== next.host) {
+      if (
+        !panel.isConnected || panel.parentElement !== next.host ||
+        (origin && !origin.isConnected)
+      ) {
         release();
         return;
       }
@@ -245,7 +250,7 @@ export default function Popover(props: {
       const detached = new MutationObserver(() => {
         if (element !== panel) return;
         if (!element.isConnected) release();
-        else if (props.tooltipOnly && !origin?.isConnected) panel.hidePopover();
+        else if (origin && !origin.isConnected) dismiss(false);
       });
       detached.observe(document, { childList: true, subtree: true });
       // The optional application dispatcher owns Escape when injected. Isolated
@@ -281,6 +286,7 @@ export default function Popover(props: {
     return () => hover?.dispose();
   });
   props.control?.({
+    expanded: open,
     open: show,
     close: dismiss,
     activateOrigin: () => {
@@ -306,7 +312,6 @@ export default function Popover(props: {
     `${props.triggerLabel ?? props.label}${
       props.applied ? `, ${props.applied}` : ""
     }`;
-  const Trigger = dynamic(() => props.href ? "a" : "button");
   let pointerDown: { x: number; y: number } | undefined;
   let pointerMoved = false;
   const triggerNative = nativeAttributes(() => ({
@@ -373,12 +378,31 @@ export default function Popover(props: {
       const action = props.onActivate;
       dismiss(undefined, reason);
       action();
-    } else if (props.pinOnClick && !pinned) {
-      pinned = true;
-      if (!panel.matches(":popover-open")) show(undefined, openedBy);
-    } else if (panel.matches(":popover-open")) dismiss(undefined, reason);
-    else show(undefined, openedBy);
+    }
   }
+  const popupPort = {
+    get expanded() {
+      return open();
+    },
+    target: anchor,
+    setExpanded(expanded: boolean, cause: DisclosureCause) {
+      const reason = cause === "pointer" ? "pointer" : "keyboard";
+      if (props.onActivate) {
+        dismiss(undefined, reason);
+        props.onActivate();
+      } else if (props.pinOnClick && !pinned) {
+        pinned = true;
+        if (!active) show(undefined, reason);
+      } else if (!expanded || active) dismiss(undefined, reason);
+      else show(undefined, reason);
+    },
+  };
+  const hint = () =>
+    [props.tooltip, props.description].filter(Boolean).join(" ");
+  const faceStyle = () => ({
+    "anchor-name": point() || props.anchorName ? undefined : anchor,
+    "--control-color": props.triggerColor,
+  });
   return (
     <span
       class={props.tooltipOnly ? "otk-tooltip-host" : rootClass(props.class)}
@@ -387,40 +411,58 @@ export default function Popover(props: {
       data-open={String(open())}
     >
       <Show when={props.trigger !== undefined}>
-        <Trigger
-          type={props.href ? undefined : "button"}
-          href={props.href}
-          draggable={props.href ? false : undefined}
-          {...triggerNative.attributes}
-          {...selection({
-            kind: "candidate",
-            selected: false,
-            applied: !!props.applied,
-            class: triggerClass(props.triggerClass),
-          })}
-          aria-label={triggerLabel()}
-          aria-busy={props.busy ? "true" : "false"}
-          {...tooltip(
-            [props.tooltip, props.description].filter(Boolean).join(" "),
-            props.preview,
-          )}
-          aria-describedby={props.preview
-            ? anchor
-            : props.triggerAttributes?.["aria-describedby"]}
-          aria-expanded={props.href ? undefined : open() ? "true" : "false"}
-          aria-controls={props.href ? undefined : anchor}
-          popovertarget={props.href ? undefined : anchor}
-          style={{
-            "anchor-name": point() || props.anchorName ? undefined : anchor,
-            "--control-color": props.triggerColor,
-          }}
-          ref={(el: HTMLElement) => {
-            triggerNative.ref(el);
-            trigger = el;
-          }}
+        <Show
+          when={props.href}
+          fallback={
+            <SurfaceDisclosure
+              mode="popup"
+              port={popupPort}
+              label={triggerLabel()}
+              hint={hint()}
+              class={triggerClass(props.triggerClass)}
+              ref={(element) => {
+                trigger = element;
+              }}
+              face={{
+                name: props.triggerAttributes?.name,
+                "aria-invalid": props.triggerAttributes?.["aria-invalid"],
+                "aria-describedby": props.preview
+                  ? anchor
+                  : props.triggerAttributes?.["aria-describedby"],
+                applied: !!props.applied,
+                busy: props.busy,
+                preview: props.preview,
+                style: faceStyle(),
+              }}
+            >
+              {props.trigger}
+            </SurfaceDisclosure>
+          }
         >
-          {props.trigger}
-        </Trigger>
+          <a
+            href={props.href}
+            draggable={false}
+            {...triggerNative.attributes}
+            {...selection({
+              kind: "candidate",
+              selected: false,
+              applied: !!props.applied,
+              class: triggerClass(props.triggerClass),
+            })}
+            aria-label={triggerLabel()}
+            {...tooltip(hint(), props.preview)}
+            aria-describedby={props.preview
+              ? anchor
+              : props.triggerAttributes?.["aria-describedby"]}
+            style={faceStyle()}
+            ref={(element) => {
+              trigger = element;
+              triggerNative.ref(element);
+            }}
+          >
+            {props.trigger}
+          </a>
+        </Show>
       </Show>
       <Show when={root()}>
         <Portal mount={host()!}>

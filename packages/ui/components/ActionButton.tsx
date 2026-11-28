@@ -24,13 +24,9 @@ export default function ActionButton(props: {
   label?: string;
   title?: string;
   autofocus?: boolean;
-  /** A pointer activation may keep focus on the invoking input. */
-  preservePointerFocus?(): boolean;
   tooltip?: string;
   id?: string;
   inline?: { popup?: "dialog" | "menu"; description?: string };
-  expanded?: boolean;
-  controls?: string;
   href?: string;
   ref?(element: HTMLElement): void;
   selection?: ReturnType<typeof selection>;
@@ -107,13 +103,6 @@ export default function ActionButton(props: {
     ...props.location,
     class: props.location?.class ?? props.selection?.class ?? props.class,
     autofocus: props.autofocus || undefined,
-    onMouseDown: props.preservePointerFocus
-      ? (event: MouseEvent) => {
-        if (event.button === 0 && props.preservePointerFocus?.()) {
-          event.preventDefault();
-        }
-      }
-      : undefined,
     onClick: activate,
     onKeyDown: props.inline
       ? (event: KeyboardEvent) => {
@@ -147,12 +136,6 @@ export default function ActionButton(props: {
         }}
         {...native.attributes}
         aria-label={props.label}
-        aria-controls={props.controls}
-        aria-expanded={props.expanded === undefined
-          ? undefined
-          : props.expanded
-          ? "true"
-          : "false"}
         disabled={!props.inline && props.href === undefined
           ? unavailableOrBusy()
           : undefined}

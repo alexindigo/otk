@@ -43,7 +43,7 @@ async function inspect(list: Locator) {
     const near = (a: number, b: number) => Math.abs(a - b) <= .5;
     const entries = Array.from(
       list.querySelectorAll<HTMLElement>(
-        ".otk-sidebar-frame, .otk-section-header:has(.otk-sidebar-row)",
+        ".otk-sidebar-frame, .otk-section-header:not(.is-compact)",
       ),
     )
       .flatMap((frame) => {
@@ -90,14 +90,24 @@ async function inspect(list: Locator) {
           check(near(box(next.frame).top - row.top, height), "row pitch");
         }
       }
-      const lamp = box(q(".otk-tree-node-lane"));
-      const art = box(q(".otk-sidebar-icon"));
+      const section = frame.classList.contains("otk-section-header");
+      const lamp = box(own(".otk-tree-node-lane")!);
+      const art = section
+        ? box(q(".otk-disclosure-lead"))
+        : box(q(".otk-sidebar-icon"));
       const title = box(label);
       const columns = [lamp.left, art.left, title.left];
-      const prior = axis.get(depth);
-      if (prior) {
-        check(columns.every((x, j) => near(x, prior[j])), "label/slot axis");
-      } else axis.set(depth, columns);
+      if (section) {
+        check(
+          near(art.x + art.width / 2, lamp.x + lamp.width / 2),
+          "section artwork axis",
+        );
+      } else {
+        const prior = axis.get(depth);
+        if (prior) {
+          check(columns.every((x, j) => near(x, prior[j])), "label/slot axis");
+        } else axis.set(depth, columns);
+      }
       const avatar = q(".otk-project-avatar");
       if (avatar) {
         avatars++;
@@ -151,7 +161,7 @@ async function inspect(list: Locator) {
         check(item.scrollWidth <= item.clientWidth + .5, "meta clipped");
         check(row.right - box(item).right >= space - .5, "meta edge padding");
       }
-      const stem = q(".otk-tree-node-lane.is-stem .otk-tree-stem-paint");
+      const stem = own(".otk-tree-node-lane.is-stem .otk-tree-stem-paint");
       if (!next) continue;
       const nextOwn = (selector: string) =>
         next.node.querySelector<HTMLElement>(
@@ -162,7 +172,7 @@ async function inspect(list: Locator) {
         const incoming = nextOwn(
           ".otk-tree-junction:is(.is-tee, .is-elbow) .otk-tree-upper",
         );
-        const extension = q(".otk-tree-node-lane > .otk-tree-lane-extension");
+        const extension = own(".otk-tree-node-lane > .otk-tree-lane-extension");
         const tail = extension && box(extension).height ? extension : stem;
         check(
           !!incoming && near(box(incoming).left, box(tail).left) &&

@@ -60,17 +60,21 @@ export interface PromptContext extends SessionPorts {
   acceptFiles(files: File[]): Promise<void>;
   fail(error: unknown): void;
 }
-export interface PromptAction {
-  key: string;
-  /** Hidden before the user joins, including from toolbar overflow. */
-  needsInput?: boolean;
-  label(): string;
-  icon(): Element;
-  expanded?(): boolean;
-  /** Keep the focused input in place when this toolbar action is clicked. */
-  preservePointerFocus?(): boolean;
-  control: import("@otk/client").ActionControl;
-}
+export type PromptAction =
+  & {
+    key: string;
+    /** Hidden before the user joins, including from toolbar overflow. */
+    needsInput?: boolean;
+    label(): string;
+  }
+  & (
+    | {
+      icon(): Element;
+      control: import("@otk/client").ActionControl;
+      disclosure?: never;
+    }
+    | { disclosure(form: "bar" | "menu", onShown?: () => void): Element }
+  );
 
 /** Feature instances are per mounted prompt and retain their own async lifetime. */
 export interface PromptFeature {
