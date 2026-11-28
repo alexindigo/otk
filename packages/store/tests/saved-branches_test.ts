@@ -143,7 +143,8 @@ Deno.test("saved branches hide provisional bytes and retire exact scoped identit
 
 Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", () => {
   const path = Deno.makeTempDirSync({ prefix: "saved-branch-large-" });
-  const open = () => new store.OtkDb(path, [store.savedBranchesMigrations], { busyms: 0 });
+  const open = () =>
+    new store.OtkDb(path, [store.savedBranchesMigrations], { busyms: 0 });
   const scope = { principal: "owner", profile: "profile" };
   const id = "large";
   const count = 800;
@@ -151,7 +152,14 @@ Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", () =
   let db = open();
   try {
     let saved = new store.SavedBranches(db);
-    saved.begin(scope, { id, session: "opcv2-session", boundary: "boundary", created: 10, pending: true, witness: "stage" });
+    saved.begin(scope, {
+      id,
+      session: "opcv2-session",
+      boundary: "boundary",
+      created: 10,
+      pending: true,
+      witness: "stage",
+    });
     for (let i = 0; i < count; i++) {
       const body = new Uint8Array(size).fill(i & 255);
       new DataView(body.buffer).setUint32(0, i);
@@ -163,7 +171,12 @@ Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", () =
     saved = new store.SavedBranches(db);
     for (const i of [0, 7, 256, count - 1]) {
       const chunk = saved.chunk(scope, id, 0, i * size)!;
-      assertEquals(new DataView(chunk.payload.buffer, chunk.payload.byteOffset).getUint32(0), i);
+      assertEquals(
+        new DataView(chunk.payload.buffer, chunk.payload.byteOffset).getUint32(
+          0,
+        ),
+        i,
+      );
       assertEquals(chunk.payload.at(-1), i & 255);
       assertEquals(chunk.last, i === count - 1);
     }

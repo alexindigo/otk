@@ -1175,7 +1175,7 @@ clear still settles its captured draft through an identity-fenced restorer,
 never the replacement view or transaction. `abort(target?)` accepts a captured
 target for that same owner.
 
-`createBranchHistory` owns browser-local earlier branches, separately from live
+`createBranchHistory` owns the saved-branch projection, separately from live
 transcripts and Drafts. On a history-capable server, OTK-initiated revert
 captures exactly the staged identities after authoritative settlement, including
 unloaded messages. `connectBranchHistory` composes its ports in the client.
@@ -1219,18 +1219,16 @@ baseline instead of adding an unconditional native read before the local pending
 entry. Native state and exact permit identities are still revalidated at
 dispatch.
 
-Entries are kept in this browser's localStorage, keyed by exact server URL and
-session plus a branch ID, across reloads until explicit per-branch Delete. No
-automatic eviction, count limit or expiry exists. Serialized UTF-16 storage size
-includes the key. Quota or storage rejection preserves older entries, retains
-the current composer and reports action/target/reason/next step through FP1;
-preparation failure prevents native dispatch. Post-action status bookkeeping
-cannot make a native send appear unsent. Prompt/draft reuse preserves displaced
-drafts in the same archive before offering the saved/current choice. Explicit
-Default variant ownership and editor/attachment state survive serialization.
-Clearing browser data, private-profile lifetime or changing origin removes or
-isolates these browser copies; they are not server backups or filesystem
-backups.
+Copies live in the target server's `otk.db`. The browser keeps only a small
+profile reference for each exact configured server. Clearing site data loses
+that reference, but does not delete the server copy. Delete copy explicitly
+retires it; there is no automatic eviction or expiry. The upgrader removes
+individual old localStorage archives only after a durable receipt is read back
+and the source bytes still match. Older bundles cannot read migrated copies.
+Prompt/draft reuse preserves displaced drafts in the same archive before
+offering the saved/current choice, including explicit Default and attachments.
+These copies are not filesystem backups. Draft-owned unsent and pending-send
+attachment bytes use IndexedDB during reload; sessionStorage handoff uses IDs.
 
 Intent completion waits for authoritative transcript publication, including an
 in-flight resync. A rollback must remove its boundary prompt; restoring must

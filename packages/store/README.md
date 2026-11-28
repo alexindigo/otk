@@ -231,6 +231,15 @@ its SQL migration runner have no native identity knowledge.
 
 Use Deno read/write permissions for the state directory and packaged SQL.
 
+`SavedBranches` and `savedBranchesMigrations` retain earlier conversation copies
+and their drafts in `otk.db`, not in the derived digest database. The server
+supplies authenticated principal and browser-profile scope. A complete manifest
+publishes after bounded chunks commit; reads of provisional copies are not
+available through the public archive API. Explicit deletion retires an identity
+before reclaiming its chunks. Legacy receipts distinguish staged, published and
+retired imports, so retrying an old import cannot resurrect its deleted copy.
+User-state backups include these archives.
+
 ## Derived digest storage
 
 `DigestDb(path, contributions, { busyms })` opens the independent private

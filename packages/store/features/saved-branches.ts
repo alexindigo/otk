@@ -123,11 +123,20 @@ export class SavedBranches {
     if (row?.kind === 0) return { ...manifest(row), witness: row.witness };
   }
 
-  sameChunk(scope: BranchScope, id: string, ordinal: number, offset: number, data: Uint8Array): boolean {
+  sameChunk(
+    scope: BranchScope,
+    id: string,
+    ordinal: number,
+    offset: number,
+    data: Uint8Array,
+  ): boolean {
     if (this.#row(scope, id)?.kind !== 0) return false;
-    const row = this.db.connection.prepare(`SELECT payload FROM saved_branch_chunks WHERE ${key} AND ordinal=? AND offset=?`).get(...args(scope, id), ordinal, offset);
+    const row = this.db.connection.prepare(
+      `SELECT payload FROM saved_branch_chunks WHERE ${key} AND ordinal=? AND offset=?`,
+    ).get(...args(scope, id), ordinal, offset);
     const existing = row?.payload;
-    return existing instanceof Uint8Array && existing.length === data.length && existing.every((byte, i) => byte === data[i]);
+    return existing instanceof Uint8Array && existing.length === data.length &&
+      existing.every((byte, i) => byte === data[i]);
   }
 
   legacy(
@@ -244,7 +253,10 @@ export class SavedBranches {
     provisional = false,
   ): { type: string; payload: Uint8Array; last: boolean } | undefined {
     const branch = this.#row(scope, id);
-    if (!branch || branch.kind !== (provisional ? 0 : 1) || branch.records <= ordinal) {
+    if (
+      !branch || branch.kind !== (provisional ? 0 : 1) ||
+      branch.records <= ordinal
+    ) {
       return;
     }
     const row = this.db.connection.prepare(

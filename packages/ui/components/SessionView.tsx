@@ -39,9 +39,7 @@ import Prompt from "./Prompt.tsx";
 import ComposerTakeovers from "./ComposerTakeovers.tsx";
 import type { Preferences } from "@otk/protocol";
 import RevertGroup, { RevertConfirmation } from "./RevertGroup.tsx";
-import SavedBranches, {
-  SavedBranchNotice,
-} from "./SavedBranches.tsx";
+import SavedBranches, { SavedBranchNotice } from "./SavedBranches.tsx";
 import { ForkFact } from "./ForkNote.tsx";
 import ComposerNotice, { ComposerActionNotice } from "./ComposerNotice.tsx";
 import OperationFeedback from "./OperationFeedback.tsx";

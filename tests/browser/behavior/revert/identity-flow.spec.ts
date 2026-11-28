@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { archiveFault, heldSend } from "./archive-fixture.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   prompt,
@@ -23,7 +24,8 @@ test("revert.identity-confirmation-preservation-and-in-flow-geometry", {
   tag: ["@revert", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
   test.setTimeout(240_000);
-  const frames = await wire(page);
+  const archive = await archiveFault(page);
+  const frames = archive.trace;
   const source = await state.native<{ id: string }>("/session", "POST", {
     title: "Revert by identity",
   });
@@ -187,18 +189,7 @@ test("revert.identity-confirmation-preservation-and-in-flow-geometry", {
     "Last prompt in the earlier branch",
   );
   await capture("restored");
-  await page.evaluate(() => {
-    const original = Storage.prototype.setItem;
-    Reflect.set(globalThis, "restoreRevertStorage", () => {
-      Storage.prototype.setItem = original;
-    });
-    Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith("otk.branch-history")) {
-        throw new DOMException("full", "QuotaExceededError");
-      }
-      original.call(this, key, value);
-    };
-  });
+  archive.fail();
   const failedBoundary = original.find((m) =>
     m.info.role === "user" &&
     m.parts.some((p) => p.text?.startsWith("First prompt"))
@@ -211,45 +202,26 @@ test("revert.identity-confirmation-preservation-and-in-flow-geometry", {
   await capture("failed");
   await input.fill("Replacement after a saved copy");
   await input.press("Enter");
-  const choice = page.locator(".otk-permanence-choice");
-  await expect(choice).toContainText("Sending makes the revert permanent");
-  await expect(choice.locator(".otk-failure-heading")).toHaveText(
-    "Sending makes the revert permanent",
-  );
+  const choice = heldSend(page);
+  await expect(choice).toContainText("Earlier conversation not saved");
+  await expect(choice.getByRole("button", { name: "Dismiss notification" }))
+    .toBeVisible();
   await expect(input).toHaveValue("Replacement after a saved copy");
   await capture("failed-send");
-  await choice.getByRole("button", { name: "Save copy", exact: true }).click();
-  await expect(choice.locator(".otk-failure-summary-reason:visible"))
-    .toHaveText(
-      "The replacement was not sent.",
-    );
+  await choice.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(choice).toContainText(
+    "Replacement not sent; your draft is still here.",
+  );
   await expect(choice).not.toContainText(/localStorage|\bbytes\b|5 MB/);
   const failedGroup = page.locator(".otk-revert-group");
   await failedGroup.locator(".otk-record-group-toggle").click();
-  await expect(failedGroup.locator(".otk-failure-reason:visible")).toHaveText(
-    "The earlier conversation couldn't be saved: storage is full.",
-  );
-  const details = failedGroup.getByRole("button", {
-    name: "Details",
-    exact: true,
-  });
-  await details.click();
-  await expect(failedGroup.locator(".otk-failure-detail-body")).toContainText(
-    "localStorage is full",
-  );
-  await expect(failedGroup.locator(".otk-failure-detail-body")).toContainText(
-    /require [\d,]+ bytes/,
-  );
-  await expect(failedGroup.locator(".otk-failure-detail-body")).toContainText(
-    "about 5 MB per origin",
-  );
-  await details.click();
-  await expect(choice.getByRole("button", { name: "Save copy", exact: true }))
+  await expect(failedGroup.locator(".otk-failure-detail-body")).toHaveCount(0);
+  await expect(choice.getByRole("button", { name: "Retry", exact: true }))
     .toBeEnabled();
   await expect(input).toHaveValue("Replacement after a saved copy");
-  await page.evaluate(() => Reflect.get(globalThis, "restoreRevertStorage")());
+  archive.recover();
   await state.queue(["Replacement with a durable copy accepted."]);
-  await choice.getByRole("button", { name: "Save copy", exact: true }).click();
+  await choice.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(page.locator(".otk-messages")).toContainText(
     "Replacement with a durable copy accepted.",
   );
@@ -257,22 +229,14 @@ test("revert.identity-confirmation-preservation-and-in-flow-geometry", {
   const replacement = (await messages(state, source.id)).find((m) =>
     m.parts.some((p) => p.text === "Replacement after a saved copy")
   )!;
-  await page.evaluate(() => {
-    const original = Storage.prototype.setItem;
-    Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith("otk.branch-history")) {
-        throw new DOMException("full", "QuotaExceededError");
-      }
-      original.call(this, key, value);
-    };
-  });
+  archive.fail();
   await request(replacement.info.id);
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
   await expect(page.locator(".otk-revert-group")).toContainText("Retry");
   await input.fill("Explicit replacement without a copy");
   await input.press("Enter");
-  await expect(choice).toContainText("Sending makes the revert permanent");
+  await expect(choice).toContainText("Earlier conversation not saved");
   await state.queue(["Explicit replacement accepted."]);
   await choice.getByRole("button", { name: "Send anyway", exact: true })
     .click();
