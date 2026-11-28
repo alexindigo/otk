@@ -78,6 +78,7 @@ export default function ToolFrame(props: {
         data-tool-status={props.call.status}
       >
         <Disclosure
+          tooltip="Tool call - show or hide its inputs, result and available details."
           kind="tool"
           identity={disclosure()}
           input={input()}

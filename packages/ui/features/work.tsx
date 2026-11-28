@@ -13,6 +13,7 @@ export function registerWorkPanel(
   registry.register({
     id: "work",
     title: "Work log",
+    description: "Work log - show the reply's work details.",
     icon: WorkLogIcon,
     component: WorkPanelView,
   });
@@ -49,6 +50,7 @@ export function registerWorkCommands(ports: CommandPorts, input: {
   ownedCommand(ports, {
     id: "work.show",
     title: "Show in Work log",
+    description: "Reply work - open this reply's work log in the right panel.",
     category: "Work log",
     arguments: {
       type: "object",
@@ -74,6 +76,7 @@ export function registerWorkCommands(ports: CommandPorts, input: {
   ownedCommand(ports, {
     id: "work.step",
     title: "Step between replies in Work log",
+    description: "Reply work - show the work log for an adjacent reply.",
     category: "Work log",
     arguments: {
       type: "object",
@@ -88,6 +91,7 @@ export function registerWorkCommands(ports: CommandPorts, input: {
   ownedCommand(ports, {
     id: "work.reply",
     title: "Show reply",
+    description: "Reply - jump back to this reply in the transcript.",
     category: "Work log",
     enabled: () => {
       const selection = current();

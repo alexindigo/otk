@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./SavedBranches.css" with { type: "text" };
 import { clockTitle } from "./Clock.tsx";
 import { createMemo, For, Show } from "solid-js";
@@ -45,18 +46,24 @@ export function RevertSendChoice(
                   label: pending().saving ? "Saving copy..." : "Save copy",
                   disabled: pending().saving ||
                     !!props.owner.preservationWarning(),
-                  title: props.owner.preservationWarning(),
+                  title: [
+                    "Earlier branch - save a copy before sending.",
+                    props.owner.preservationWarning(),
+                  ].filter(Boolean).join(" "),
                   run: () => perform(() => props.owner.saveCopy()),
                 },
                 {
                   key: "send",
                   label: "Send anyway",
+                  title:
+                    "Earlier branch - continue without saving a separate copy.",
                   disabled: pending().saving,
                   run: () => perform(() => props.owner.sendAnyway()),
                 },
                 {
                   key: "cancel",
                   label: "Cancel",
+                  title: "Pending message - cancel sending and keep the draft.",
                   run: () => props.owner.cancelSend(),
                 },
               ]}
@@ -120,6 +127,9 @@ export function SavedBranchNotice(
             </p>
             <div class="otk-control-row">
               <button
+                {...tooltip(
+                  "Saved branch review - apply the change described above.",
+                )}
                 type="button"
                 class="otk-pill"
                 onClick={() => perform(() => props.owner.choose(true))}
@@ -127,6 +137,9 @@ export function SavedBranchNotice(
                 Use {choice().label.toLowerCase()}
               </button>
               <button
+                {...tooltip(
+                  "Saved branch review - close without making the change.",
+                )}
                 type="button"
                 class="otk-pill"
                 onClick={() => props.owner.choose(false)}
@@ -151,6 +164,7 @@ export function branchCopyRecoveryActions(
     {
       key: "retry",
       label: owner.state.pending ? "Saving copy..." : "Retry",
+      title: "Earlier branch - retry saving a separate copy.",
       disabled: owner.state.pending,
       run: () => {
         void owner.retryCopy().catch((cause) => owner.fail(cause));
@@ -160,8 +174,7 @@ export function branchCopyRecoveryActions(
       key: "keep",
       label: "Keep without a saved copy",
       disabled: owner.state.pending,
-      title:
-        "Keep the live conversation and current draft without saving the earlier conversation",
+      title: "Earlier branch - continue without saving a separate copy.",
       run: () => owner.keepWithoutCopy(),
     },
   ];
@@ -207,6 +220,9 @@ export default function SavedBranches(
                   Saved earlier branch
                 </h2>
                 <button
+                  {...tooltip(
+                    "Live conversation - return from this saved branch.",
+                  )}
                   type="button"
                   class="otk-pill"
                   onClick={() => props.owner.open()}
@@ -214,6 +230,9 @@ export default function SavedBranches(
                   Back to live conversation
                 </button>
                 <button
+                  {...tooltip(
+                    "Saved branch - start the review to delete this copy.",
+                  )}
                   type="button"
                   class="otk-pill"
                   onClick={() => perform(() => props.owner.delete(saved().id))}
@@ -262,6 +281,9 @@ export default function SavedBranches(
                     <For each={props.owner.state.branches} keyed={(b) => b.id}>
                       {(b) => (
                         <button
+                          {...tooltip(
+                            "Saved branch - open its retained conversation.",
+                          )}
                           type="button"
                           data-otk-selection="horizontal"
                           {...selection({
@@ -295,6 +317,9 @@ export default function SavedBranches(
                           : "Empty draft")}
                       </span>
                       <button
+                        {...tooltip(
+                          "Saved draft - load this text back into the composer.",
+                        )}
                         type="button"
                         class="otk-pill"
                         onClick={() =>
@@ -346,6 +371,9 @@ export default function SavedBranches(
                             {(p) => (
                               <div class="otk-saved-reuse">
                                 <button
+                                  {...tooltip(
+                                    "Saved message - restore this text to the composer.",
+                                  )}
                                   type="button"
                                   class="otk-pill"
                                   onClick={() =>

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./ScrollRegion.css" with { type: "text" };
 import { type ComponentProps, dynamic } from "@solidjs/web";
 import {
@@ -163,6 +164,11 @@ export default function ScrollRegion<
         ref={track}
         class={["otk-scroll-track", `otk-scroll-track-${input.axis}`]}
         role="scrollbar"
+        {...tooltip(
+          `${
+            horizontal ? "Horizontal" : "Vertical"
+          } scroll - click the track or drag the thumb to move through the content.`,
+        )}
         aria-controls={props.id ?? id}
         aria-label={horizontal ? "Horizontal scroll" : "Vertical scroll"}
         aria-orientation={horizontal ? "horizontal" : "vertical"}

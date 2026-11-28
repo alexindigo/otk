@@ -96,7 +96,9 @@ function Picture(props: {
       class="otk-inline-image"
       inline={{ popup: "dialog" }}
       label={`Open image: ${props.alt || props.name}`}
-      title={props.file?.resolved ?? props.name}
+      tooltip={`Image ${
+        props.alt || props.name
+      } - open the full image preview.`}
       ref={bind}
       action={props.action}
     >

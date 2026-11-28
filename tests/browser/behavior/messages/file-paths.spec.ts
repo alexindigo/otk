@@ -29,9 +29,12 @@ test(
       ], ["the plan", `${state.directory}/notes/plan.md`]]
     ) {
       const link = page.getByRole("button", { name: label, exact: true });
-      await expect(link).toHaveAccessibleDescription("Opens a preview");
-      expect(await link.getAttribute("title")).toMatch(/^\//);
-      expect(await link.getAttribute("title")).toContain(destination);
+      await expect(link).toHaveAccessibleDescription(
+        /^File - open its preview at the referenced line when available\./,
+      );
+      expect(await link.getAttribute("aria-description")).toContain(
+        destination,
+      );
     }
     await expect(page.locator(".otk-code-block")).toContainText(shot(state));
     await expect(page.locator(".otk-code-block .otk-path-link")).toHaveCount(0);
@@ -117,7 +120,7 @@ test(
       name: "data/blob.bin",
       exact: true,
     });
-    await expect(link).toHaveAccessibleDescription("Shows file actions");
+    await expect(link).toHaveAccessibleDescription(/^File - show actions for /);
     await link.click();
     const menu = page.getByRole("menu", { name: "Context menu" });
     await expect(menu.getByRole("menuitem").nth(0)).toHaveAccessibleName(

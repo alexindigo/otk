@@ -83,6 +83,7 @@ export default function NativeSource(props: {
   return (
     <section class={["otk-tool-line otk-native-source", { "is-open": open() }]}>
       <Disclosure
+        tooltip="Source record - show or hide the original agent data."
         kind="source"
         identity={identify()}
         input={input}

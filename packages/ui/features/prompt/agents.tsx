@@ -142,7 +142,12 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                 feedback={catalog.error
                   ? {
                     ...catalog.error,
-                    action: { label: "Retry", run: () => void retry() },
+                    action: {
+                      label: "Retry",
+                      description:
+                        "Agent/model list - fetch a fresh copy of the catalog.",
+                      run: () => void retry(),
+                    },
                   }
                   : undefined}
               />
