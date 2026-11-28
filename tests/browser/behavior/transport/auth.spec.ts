@@ -2,6 +2,30 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expectPublicSession } from "../../pages/auth.ts";
+import type { Locator } from "@playwright/test";
+
+async function signInRefusal(form: Locator, label: string) {
+  const page = form.page();
+  const announcement = page.getByRole("alert", { name: /^Signing in failed/ });
+  const failure = page.locator('.otk-toast[data-kind="error"]').filter({
+    has: announcement,
+  });
+  await expect(failure).toHaveCount(1);
+  await expect(announcement).toHaveAccessibleName(
+    "Signing in failed: Check your username and password",
+  );
+  await expect(announcement.getByText(label, { exact: true })).toBeVisible();
+  await expect(failure).toHaveAttribute("data-note", /operation\//);
+  await expect(failure).toContainText("Check your username and password");
+  await expect(failure.getByRole("button", { name: "Retry", exact: true }))
+    .toHaveCount(0);
+  await expect(failure).not.toContainText("bootstrap.login");
+  await expect(form.getByRole("alert")).toHaveCount(0);
+  await expect(form.locator("input[name=password]")).toBeEditable();
+  await page.clock.fastForward(7000);
+  await expect(failure).toBeVisible();
+  return failure;
+}
 
 test(
   "transport.setup-password-cookie",
@@ -62,6 +86,7 @@ test(
   "transport.password-login",
   { tag: ["@transport", "@isolated"] },
   async ({ isolatedState: state, page }) => {
+    await page.clock.install();
     const session = await state.native<{ id: string; directory: string }>(
       "/session",
       "POST",
@@ -78,23 +103,16 @@ test(
     await page.locator("input[name=password]").fill("wrong");
     await page.locator(".otk-auth-view button[type=submit]").click();
     // The auth owner already gives the next step in the credential reason.
-    const failure = page.locator(".otk-auth-view [role=alert]");
-    await expect(failure).toHaveAccessibleName(
-      /^Signing in failed for This server:/,
-    );
-    await expect(failure.locator(".otk-failure-target")).toHaveText(
+    const failure = await signInRefusal(
+      page.locator(".otk-auth-view"),
       "This server",
     );
-    await expect(failure).toContainText(
-      "Check your username and password",
-    );
-    await expect(failure.locator(".otk-failure-recovery")).toHaveCount(0);
-    await expect(failure).not.toContainText("bootstrap.login");
-    await expect(page.locator("input[name=password]")).toHaveAttribute(
-      "aria-invalid",
-      "true",
-    );
-    await expect(page.locator(".otk-auth-view [role=alert]")).toHaveCount(1);
+    await failure.getByRole("button", {
+      name: "Dismiss notification",
+      exact: true,
+    })
+      .click();
+    await expect(failure).toHaveCount(0);
     await page.locator("input[name=password]").fill("secret");
     await page.locator(".otk-auth-view button[type=submit]").click();
     await expect(page.locator(".otk-auth-view")).toHaveCount(0);
@@ -116,6 +134,7 @@ test(
   "transport.authenticated-remote",
   { tag: ["@transport", "@isolated"] },
   async ({ isolatedState: state, page }, info) => {
+    await page.clock.install();
     const local = await state.native<{ directory: string; projectID: string }>(
       "/session",
       "POST",
@@ -143,21 +162,7 @@ test(
     await card.locator("input[name=username]").fill("tester");
     await card.locator("input[name=password]").fill("wrong");
     await card.locator("button[type=submit]").click();
-    const failure = card.getByRole("alert");
-    await expect(failure).toHaveCount(1);
-    await expect(failure).toHaveAccessibleName(
-      /^Signing in failed for Remote agent:/,
-    );
-    await expect(failure.locator(".otk-failure-target")).toHaveText(
-      "Remote agent",
-    );
-    await expect(failure).toContainText("Check your username and password");
-    await expect(failure.locator(".otk-failure-recovery")).toHaveCount(0);
-    await expect(failure).not.toContainText("bootstrap.login");
-    await expect(card.locator("input[name=password]")).toHaveAttribute(
-      "aria-invalid",
-      "true",
-    );
+    const failure = await signInRefusal(card, "Remote agent");
     await page.setViewportSize({ width: 1280, height: 1000 });
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
@@ -171,6 +176,12 @@ test(
         contentType: "image/png",
       });
     }
+    await failure.getByRole("button", {
+      name: "Dismiss notification",
+      exact: true,
+    })
+      .click();
+    await expect(failure).toHaveCount(0);
     await card.locator("input[name=password]").fill("secret");
     await card.locator("button[type=submit]").click();
     await expect(

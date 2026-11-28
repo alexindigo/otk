@@ -53,10 +53,12 @@ async function reply(
     (await state.observe<{ requests: unknown[] }>()).requests.length
   ).toBeGreaterThan(before);
   await expect(page.locator(".otk-messages")).toContainText(result);
-  await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
-    "data-status",
-    "idle",
-  );
+  // The selected tab owns the same settlement evidence when Work is open.
+  await expect(
+    page.getByRole("tab", { selected: true }).and(
+      page.locator(`[data-open-session="${id}"]`),
+    ),
+  ).toHaveAttribute("data-status", "idle");
 }
 async function action(
   state: TestState,
@@ -452,6 +454,7 @@ test("revert.files-conversation-copy-reload-restore-and-commit", {
 test("revert.pending-error-owned-feedback-retry", {
   tag: ["@revert", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
+  await page.clock.install();
   const traffic = await wire(page);
   const s = await state.native<{ id: string }>("/session", "POST", {
     title: "Rollback feedback",
@@ -471,10 +474,11 @@ test("revert.pending-error-owned-feedback-retry", {
   )
     .toContainText("Reverting");
   await action(state, "release");
-  await expect(page.locator(".otk-revert-confirmation [role=alert]"))
-    .toHaveCount(
-      1,
-    );
+  const failure = page.locator('.otk-toast[data-kind="error"]').filter({
+    has: page.getByRole("alert", { name: /^Rolling back failed/ }),
+  });
+  await expect(failure).toHaveCount(1);
+  await expect(failure).toHaveAttribute("data-note", /operation\//);
   const request = traffic.sent.filter((item) =>
     item.frame.method === "session.revert"
   ).at(-1)!.frame;
@@ -484,14 +488,26 @@ test("revert.pending-error-owned-feedback-retry", {
   expect(result.ok).toBe(false);
   expect(result.error.facts?.reason).toBeTruthy();
   expect(result.error.facts?.status).toBe(409);
-  const failure = page.locator(".otk-revert-confirmation [role=alert]");
   // FP1 retains the producer's public reason instead of per-code fixed copy.
   await expect(failure).toContainText(result.error.facts!.reason!);
   await expect(failure).toContainText("HTTP 409");
-  await expect(failure.locator(".otk-failure-target")).toHaveCount(0);
+  await page.clock.fastForward(7000);
+  await expect(failure).toBeVisible();
+  await failure.getByRole("button", { name: "Details", exact: true }).click();
+  await expect(failure.locator(".otk-toast-details")).toContainText(
+    result.error.diagnosticID,
+  );
+  await expect(page.locator(".otk-revert-confirmation [role=alert]"))
+    .toHaveCount(0);
   expect(result.error.facts?.target).toMatchObject({ sessionID: s.id });
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
   await expect(page.locator("[data-role=user]")).toHaveCount(1);
+  await failure.getByRole("button", {
+    name: "Dismiss notification",
+    exact: true,
+  })
+    .click();
+  await expect(failure).toHaveCount(0);
   await action(state, "thaw");
   await page.locator(".otk-user-bubble").focus();
   await page.locator('[data-message-command="prompt.revert"]').click();

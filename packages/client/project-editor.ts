@@ -156,21 +156,20 @@ export function createProjectEditor(
             dirty: current.fields.some((field) => next[field] !== saved[field]),
           });
         } catch (cause) {
-          if (alive) {
-            const error = failureValue(cause, {
-              actionLabel: "Saving project settings",
-              target: {
-                sidecarId: o.sidecarId,
-                directory: target.directory,
-                label: values.name || target.directory,
-              },
-              reason: "Project settings could not be saved.",
-              recovery:
-                "Keep your changes and try saving again, or reopen settings to check native values.",
-            });
-            if (error) o.reportOperation?.(operationFailure(error));
-            publish({ error });
-          }
+          const error = failureValue(cause, {
+            actionLabel: "Saving project settings",
+            target: {
+              sidecarId: o.sidecarId,
+              directory: target.directory,
+              label: values.name || target.directory,
+            },
+            reason: "Project settings could not be saved.",
+            recovery:
+              "Keep your changes and try saving again, or reopen settings to check native values.",
+          });
+          // The submitted save outlives its dialog; only draft state retires.
+          if (error) o.reportOperation?.(operationFailure(error));
+          if (alive) publish({ error });
           throw cause;
         } finally {
           work = undefined;

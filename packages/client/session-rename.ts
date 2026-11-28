@@ -11,13 +11,16 @@ import type { StateFactory } from "./state.ts";
 export type RenameOrigin = "tab" | "chip" | "row";
 export interface RenameTarget extends Selection {
   title: string;
+  directory?: string;
+  /** The Sessions panel's project, which may contain a nested session directory. */
+  projectDirectory?: string;
 }
 type ActiveRename = RenameTarget & { origin: RenameOrigin };
 export type SessionRenameState = InlineRenameState<ActiveRename>;
 export interface SessionRename
   extends Omit<InlineRename<ActiveRename>, "start" | "matches"> {
   start(target: RenameTarget, origin: RenameOrigin): void;
-  matches(target: Selection, origin: RenameOrigin): boolean;
+  matches(target: Omit<RenameTarget, "title">, origin: RenameOrigin): boolean;
 }
 
 export function createSessionRename(o: {
@@ -25,11 +28,13 @@ export function createSessionRename(o: {
   factory?: StateFactory;
   reportOperation?: OperationReportPort;
   title?(target: Selection): string | undefined;
+  deleted?(target: Selection): boolean;
 }): SessionRename {
   const owner = createInlineRename<ActiveRename>({
     same: (a, b) =>
       a.origin === b.origin && a.sidecarId === b.sidecarId &&
-      a.sessionID === b.sessionID,
+      a.sessionID === b.sessionID &&
+      (a.origin !== "row" || a.projectDirectory === b.projectDirectory),
     rename: o.rename,
     current: o.title,
     factory: o.factory,
@@ -48,5 +53,10 @@ export function createSessionRename(o: {
     start: (target, origin) => owner.start({ ...target, origin }),
     matches: (target, origin) =>
       owner.matches({ ...target, title: "", origin }),
+    observe() {
+      const target = owner.state.editing;
+      if (target && o.deleted?.(target)) owner.cancel();
+      else owner.observe();
+    },
   };
 }

@@ -223,6 +223,18 @@ export default function ProjectSessions(props: {
       }
       : projected as MergedEntry;
   };
+  const renameKey = () => {
+    const project = props.project, rename = props.rename;
+    const sessionID = rename?.state.editing?.sessionID;
+    if (
+      !project || !rename || !sessionID || !rename.matches({
+        sidecarId: project.sidecarId,
+        projectDirectory: project.directory,
+        sessionID,
+      }, "row")
+    ) return;
+    return merged(sessionID)?.deleted ? undefined : sessionID;
+  };
   const cost = (id: string) => {
     if (props.cost) return props.cost(id);
     const entry = merged(id);
@@ -264,11 +276,7 @@ export default function ProjectSessions(props: {
     const selected = () =>
       props.selected?.sidecarId === props.project!.sidecarId &&
       props.selected.sessionID === key;
-    const renaming = () =>
-      props.rename?.matches({
-        sidecarId: props.project!.sidecarId,
-        sessionID: key,
-      }, "row");
+    const renaming = () => renameKey() === key;
     const editing = () => renaming() && props.rename!.editing;
     let control: HTMLButtonElement | undefined;
     const bindFocus = selectionFocus("session", selected, () => control);
@@ -284,7 +292,8 @@ export default function ProjectSessions(props: {
     const ref = contextTarget(() => ({
       kind: "session",
       data: {
-        ...props.project!,
+        sidecarId: props.project!.sidecarId,
+        projectDirectory: props.project!.directory,
         directory: entry()?.directory ?? props.project!.directory,
         sessionID: key,
         title: title(),
@@ -487,11 +496,12 @@ export default function ProjectSessions(props: {
           </Show>
         </div>
         <div class="otk-project-session-content">
-          <Show when={state() !== "loading"}>
+          {/* Loading drops query membership, not the existing rename row. */}
+          <Show when={state() !== "loading" || renameKey() !== undefined}>
             <VirtualList
               class="otk-project-session-tree otk-sidebar-list"
               label="Task groups and sessions"
-              keys={keys()}
+              keys={state() === "loading" ? [] : keys()}
               onRange={(keys) => {
                 visibleKeys = keys;
                 props.onRows?.(keys, query());
@@ -511,11 +521,7 @@ export default function ProjectSessions(props: {
               onPosition={(position) => {
                 props.interaction?.position(position);
               }}
-              pinned={props.rename?.state.editing?.origin === "row" &&
-                  props.rename.state.editing.sidecarId ===
-                    props.project?.sidecarId
-                ? [props.rename.state.editing.sessionID]
-                : []}
+              pinned={renameKey() === undefined ? [] : [renameKey()!]}
               render={(key) => {
                 const initial = byKey().get(key)!;
                 const item = () => byKey().get(key) ?? initial;
@@ -562,9 +568,9 @@ export default function ProjectSessions(props: {
                 return <SessionBranch item={item()} />;
               }}
             />
-            <Show when={state() === "empty" && !!query().trim()}>
-              <p class="otk-muted">No matching sessions</p>
-            </Show>
+          </Show>
+          <Show when={state() === "empty" && !!query().trim()}>
+            <p class="otk-muted">No matching sessions</p>
           </Show>
         </div>
         <div class="otk-session-loading-slot">
