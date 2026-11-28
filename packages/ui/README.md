@@ -299,7 +299,7 @@ Independent takeovers without that port retain a local pending status cell. The
 primary action remains in the question footer even when its pending status lives
 in the joined notice.
 
-CommandProvider supplies an operation report port. Owners submit failed outcomes
+CommandProvider supplies an operation report port. Owners submit typed outcomes
 with their captured targets; menus, palette and message actions do not maintain
 an independent error sink. No component infers ownership from error prose or a
 method name.

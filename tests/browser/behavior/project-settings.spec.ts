@@ -296,12 +296,15 @@ test("projects.native-settings-follow-external-edits", {
   await expect(page.getByRole("button", { name: "Blue color" }))
     .toHaveAttribute("aria-pressed", "true");
   const marker = page.getByText("Changed elsewhere", { exact: true });
-  const toast = page.locator('.otk-toast[data-kind="error"]');
+  const toast = page.locator('.otk-toast[data-kind="conflict"]');
   const save = page.getByRole("button", { name: "Save changes", exact: true });
   await expect(marker).toBeVisible();
   await expect(page.getByLabel("Updated project name", { exact: true }))
     .toHaveValue("Release engineering");
   await expect(toast).toHaveCount(1);
+  await expect(toast.locator(".otk-toast-title")).toHaveText(
+    "Project settings changed elsewhere",
+  );
   await expect(save).toBeDisabled();
   expect(writes()).toHaveLength(0);
   expect(await current()).toMatchObject({ name: "Release engineering" });

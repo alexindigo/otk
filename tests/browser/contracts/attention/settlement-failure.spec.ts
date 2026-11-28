@@ -38,7 +38,7 @@ for (const kind of ["permission", "question", "form"] as const) {
         await expect(primary).toHaveText("Send answers");
       }
       await primary.click();
-      const failure = page.locator('.otk-toast[data-kind="error"]');
+      const failure = page.locator('.otk-toast[data-kind="conflict"]');
       await expect(failure).toHaveCount(1);
       await expect(failure).toContainText(
         "A different response was already sent for this request",
