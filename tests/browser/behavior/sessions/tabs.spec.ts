@@ -211,7 +211,7 @@ test.describe("task tabs", () => {
         page.locator("[data-tab=tstv1-helper], [data-tab=tstv1-nested]"),
       )
         .toHaveCount(0);
-      await page.locator(".otk-new-session")
+      await page.getByRole("button", { name: "New session in this task" })
         .click();
       await expect(page.locator("[data-crumb]")).toHaveCount(1);
       await expect.poll(async () =>

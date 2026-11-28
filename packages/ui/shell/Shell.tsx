@@ -53,7 +53,7 @@ function ProjectLanding(props: {
               ? props.progress || "Loading sessions..."
               : props.state === "unavailable"
               ? "Sessions unavailable. Reconnect or choose a different project."
-              : "No sessions yet. Start one with + Session."}
+              : "No sessions yet. Start a new session."}
           />
         </PaneState>
       </div>
