@@ -24,6 +24,23 @@ test.use({ profile: "revert-native" });
 const tags = { tag: ["@composer", "@messages", "@isolated"] };
 const turn = "Finish the current job before working on the follow-ups.";
 const reply = "The original job finished without interruption.";
+const warmupPrompt = "Initialize the scripted provider for the queue fixture.";
+
+async function readyQueueProvider(state: TestState) {
+  if (state.controller.info!.version !== "1.19.3") return;
+  // V1's first turn also initializes its native model runtime. Join that
+  // work in a setup session before testing the held turn's delivery deadline.
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Queue fixture provider readiness",
+  });
+  const answer = "The queue fixture provider is ready.";
+  await state.queue([answer]);
+  await state.native(`/session/${id}/message`, "POST", {
+    model: { providerID: "fake", modelID: "scripted" },
+    parts: [{ type: "text", text: warmupPrompt }],
+  });
+  await settledNativeReply(state, id, answer);
+}
 
 async function providerRequests(state: TestState, selected = false) {
   const { requests, selectedRequests } = await state.observe<{
@@ -32,7 +49,10 @@ async function providerRequests(state: TestState, selected = false) {
   }>();
   return (selected ? selectedRequests : requests).map((request) =>
     JSON.stringify(request)
-  ).filter((body) => !body.includes("Generate a title for this conversation:"));
+  ).filter((body) =>
+    !body.includes("Generate a title for this conversation:") &&
+    !body.includes(warmupPrompt)
+  );
 }
 
 async function captureStates(
@@ -74,6 +94,7 @@ for (const surface of ["bubble", "menu"] as const) {
     `composer.recall-queued-prompt-${surface}`,
     tags,
     async ({ isolatedState: state, page }, info) => {
+      await readyQueueProvider(state);
       const { id } = await state.native<{ id: string }>("/session", "POST", {
         title: "Recall a follow-up",
       });
@@ -197,6 +218,7 @@ for (const busy of ["compaction", "turn"] as const) {
     `composer.send-queue-during-${busy}`,
     tags,
     async ({ isolatedState: state, page }, info) => {
+      if (busy === "turn") await readyQueueProvider(state);
       const { id } = await state.native<{ id: string }>("/session", "POST", {
         title: `Follow-ups during ${busy}`,
         ...(busy === "compaction"
@@ -292,6 +314,7 @@ test(
     isolatedState: state,
     page,
   }) => {
+    await readyQueueProvider(state);
     const { id } = await state.native<{ id: string }>("/session", "POST", {
       title: "Reload a conversation with a queued prompt",
     });
@@ -632,6 +655,7 @@ test("composer.explicit-steer-enters-next-step-after-held-tool", tags, async ({
   page,
 }) => {
   const v2 = state.controller.info!.version === "2.2.6";
+  await readyQueueProvider(state);
   const { id } = await state.native<{ id: string }>("/session", "POST", {
     title: "Steer through a held tool continuation",
   });
