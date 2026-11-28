@@ -151,3 +151,17 @@
   color: inherit;
   font: var(--text-ui)/1 var(--font-ui);
 }
+.otk-disclosure-icon.has-continuation {
+  grid-template-rows: 1fr auto 1fr;
+}
+.otk-disclosure-icon.has-continuation > svg {
+  grid-row: 2;
+}
+.otk-disclosure-icon.has-continuation::after {
+  content: "";
+  grid-row: 3;
+  align-self: start;
+  block-size: var(--space-1);
+  max-block-size: 100%;
+  border-inline-start: 1px dotted var(--otk-fg-3);
+}

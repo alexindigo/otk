@@ -44,6 +44,15 @@ async function geometry(nodes: Locator) {
       const parentStem = parent?.querySelector(
         ":scope > .otk-tree-heading .otk-tree-node-lane.is-stem",
       )?.getBoundingClientRect();
+      const turn = parent?.querySelector(
+        ":scope > .otk-tree-heading > .otk-tree-branch-turn",
+      )?.getBoundingClientRect();
+      const parentBox = parent?.querySelector(
+        ":scope > .otk-tree-heading > .otk-tree-trigger .otk-disclosure-icon svg",
+      )?.getBoundingClientRect();
+      const origin = parent?.querySelector(
+        ":scope > .otk-tree-heading > .otk-tree-junction .otk-tree-lower",
+      );
       const art = ".otk-tree-node-slot, .otk-disclosure-lead";
       const icon = row.querySelector(art) ??
         parent?.querySelector(":scope > .otk-tree-heading")?.querySelector(art);
@@ -75,7 +84,16 @@ async function geometry(nodes: Locator) {
         levelStep: parentJunction
           ? Math.abs(r.x - parentJunction.x)
           : undefined,
-        stemEnd: parentStem?.bottom,
+        stemEnd: turn?.bottom ?? parentStem?.bottom,
+        branch: turn && parentBox && origin
+          ? {
+            origin: origin.getBoundingClientRect().top,
+            style: getComputedStyle(origin).borderInlineStartStyle,
+            boxBottom: parentBox.bottom,
+            boxAxis: parentBox.left + parentBox.width / 2,
+            turn: [turn.left, turn.right],
+          }
+          : undefined,
         contentCenter: content.y + content.height / 2,
         rowCenter: heading.y + heading.height / 2,
         connector: [c.x, c.right, c.y],
@@ -155,6 +173,17 @@ async function geometry(nodes: Locator) {
       );
       expect(Math.abs(fact.incoming![1] - fact.parentBottom))
         .toBeLessThanOrEqual(1);
+      // D80: a fold reaches the same child axis but starts at the box,
+      // not at the adjacent artwork lane.
+      if (fact.branch) {
+        const { origin, style, boxBottom, boxAxis, turn } = fact.branch;
+        expect(style).toBe("dotted");
+        expect(Math.abs(origin - boxBottom)).toBeLessThanOrEqual(1);
+        expect(Math.abs(turn[fact.outgoing ? 1 : 0] - boxAxis))
+          .toBeLessThanOrEqual(1);
+        expect(Math.abs(turn[fact.outgoing ? 0 : 1] - fact.incoming![0]))
+          .toBeLessThanOrEqual(1);
+      }
     }
     expect(Math.abs(fact.connector[fact.outgoing ? 0 : 1] - fact.labelEdge))
       .toBeLessThanOrEqual(1);

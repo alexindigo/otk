@@ -16,7 +16,7 @@ import type {
   ToolPresentation,
 } from "../../registries/renderers.ts";
 import TimeText from "../TimeText.tsx";
-import Disclosure, { useDisclosure } from "../Disclosure.tsx";
+import { BoundDisclosure, useDisclosure } from "../Disclosure.tsx";
 import { contextTarget } from "../context-target.ts";
 import {
   ContentIdentityProvider,
@@ -81,11 +81,10 @@ export default function ToolFrame(props: {
         data-tool={props.call.tool}
         data-tool-status={props.call.status}
       >
-        <Disclosure
+        <BoundDisclosure
           tooltip="Tool call - show or hide its inputs, result and available details."
           kind="tool"
-          identity={disclosure()}
-          input={input()}
+          binding={state}
           variant="label"
           tone={props.row?.tone}
           class="otk-tool-toggle"
@@ -214,7 +213,7 @@ export default function ToolFrame(props: {
               {props.row?.extra?.()}
             </>
           )}
-        </Disclosure>
+        </BoundDisclosure>
       </section>
     </ContentIdentityProvider>
   );

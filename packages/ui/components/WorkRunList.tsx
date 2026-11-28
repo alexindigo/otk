@@ -68,7 +68,12 @@ function WorkTimeBar(props: {
 }
 
 function RecordedParts(props: { children: Element }): Element {
-  return <div role="group" id={useRecordKindsRegion()}>{props.children}</div>;
+  const region = useRecordKindsRegion();
+  return (
+    <div role="group" id={region?.id} aria-label={region?.label}>
+      {props.children}
+    </div>
+  );
 }
 
 export default function WorkRunList(props: {
@@ -90,10 +95,15 @@ export default function WorkRunList(props: {
   });
   // Keep the renderer mounted while a record's disclosure changes. Its keyed
   // children, not the array returned by the fold projection, own row identity.
-  const partView = (items: () => Part[], row?: PartRowSlots) => (
+  const partView = (
+    items: () => Part[],
+    row?: PartRowSlots,
+    focusHome?: (part: Part) => (() => void) | undefined,
+  ) => (
     <PartsView
       parts={items()}
       row={row}
+      focusHome={focusHome}
       tree
       user={false}
       streaming={props.streaming}
@@ -223,7 +233,7 @@ export default function WorkRunList(props: {
           input={{ category: "work", required: () => input.run.failed }}
           tone={input.run.failed ? "danger" : undefined}
           lead={lead}
-          hasContent={() => true}
+          hasContent={() => records().length > 0 || thoughts().length > 0}
           layout={layout(true)}
         >
           {children}
@@ -284,8 +294,9 @@ export default function WorkRunList(props: {
               items={props.work.bookkeeping}
               activity={props.work.recordedActivity}
               identity={props.reply.key}
+              label="Also recorded"
               prefs={props.prefs}
-              render={(visible, meta) => (
+              render={(visible, meta, focusHome) => (
                 <div class="otk-work-recorded">
                   <div class="otk-work-recorded-meta">
                     <ChromeMeta truncate title="Also recorded">
@@ -293,7 +304,9 @@ export default function WorkRunList(props: {
                     </ChromeMeta>
                     {meta()}
                   </div>
-                  <RecordedParts>{partView(visible)}</RecordedParts>
+                  <RecordedParts>
+                    {partView(visible, undefined, focusHome)}
+                  </RecordedParts>
                 </div>
               )}
             />

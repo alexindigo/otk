@@ -16,7 +16,7 @@ import ContentSlot from "./ContentSlot.tsx";
 import { ActivityIcon } from "./ChromeIcons.tsx";
 import RecordRow from "./RecordRow.tsx";
 import type { FittedAction } from "./FittedActions.tsx";
-import Disclosure, { useDisclosure } from "./Disclosure.tsx";
+import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import { useRecordKindsRegion } from "./RecordKinds.tsx";
 
 /** The same disclosure frame serves spans and their identical-record groups. */
@@ -45,8 +45,9 @@ export default function ActivityGroup(props: {
     category: props.group.category ?? "record" as const,
     prefs: () => props.prefs,
   });
-  const { open, chosen } = useDisclosure(kind, identity, input);
-  const regionId = useRecordKindsRegion();
+  const binding = useDisclosure(kind, identity, input);
+  const { open, chosen } = binding;
+  const recordKinds = useRecordKindsRegion();
   const hasContent = () =>
     props.hasContent?.() ??
       !!(props.group.members.length || props.group.breakouts?.length);
@@ -167,18 +168,18 @@ export default function ActivityGroup(props: {
               />
             }
           >
-            <Disclosure
+            <BoundDisclosure
               tooltip="Activity - show or hide this group's activity records."
               kind={kind()}
-              identity={identity()}
-              input={input()}
+              binding={binding}
               variant="label"
               class="otk-tool-toggle otk-record-group-toggle"
               label={title()}
               labelContent={heading}
               lead={art}
               hasContent={hasContent}
-              regionId={props.meta ? regionId : undefined}
+              regionId={props.meta ? recordKinds?.id : undefined}
+              regionLabel={props.meta ? recordKinds?.label : undefined}
               layout={({ trigger, region, open, frame }) => (
                 <TreeNode
                   class="otk-activity-group has-disclosure"
@@ -186,6 +187,7 @@ export default function ActivityGroup(props: {
                   ref={frame}
                   trigger={{ variant: "span", element: trigger }}
                   outgoing={outgoing()}
+                  branch={open() ? "open" : "closed"}
                   bodyVisible={open() || breakouts()}
                   trail={props.meta || props.group.entity ||
                       props.group.child || props.actions || props.status ||
@@ -204,7 +206,7 @@ export default function ActivityGroup(props: {
               )}
             >
               {() => props.body()}
-            </Disclosure>
+            </BoundDisclosure>
           </Show>
         </Show>
       </section>

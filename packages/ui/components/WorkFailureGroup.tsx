@@ -34,7 +34,7 @@ export default function WorkFailureGroup(props: {
         </span>
       )}
       lead={props.lead}
-      hasContent={() => true}
+      hasContent={() => props.failure.occurrences.length > 0}
       layout={props.layout}
     >
       {() => props.children}

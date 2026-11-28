@@ -29,7 +29,7 @@ import FailureContent from "../FailureContent.tsx";
 import EntityPill from "../EntityPill.tsx";
 import { useOptionalSessionPorts } from "../../registries/session.tsx";
 import { scopedEntityFacts } from "../../entity-facts.ts";
-import Disclosure, { useDisclosure } from "../Disclosure.tsx";
+import { BoundDisclosure, useDisclosure } from "../Disclosure.tsx";
 
 export function UnknownPart(props: PartProps): import("solid-js").Element {
   const session = useOptionalSessionPorts();
@@ -121,11 +121,10 @@ export function UnknownPart(props: PartProps): import("solid-js").Element {
           data-native-record={name()}
           data-activity-state={activity()?.state?.key}
         >
-          <Disclosure
+          <BoundDisclosure
             tooltip="Agent record - show or hide its raw content and metadata."
             kind="record"
-            identity={identify()}
-            input={input()}
+            binding={choice}
             variant="label"
             tone={props.row?.tone}
             class="otk-tool-toggle"
@@ -280,7 +279,7 @@ export function UnknownPart(props: PartProps): import("solid-js").Element {
                 {props.row?.extra?.()}
               </>
             )}
-          </Disclosure>
+          </BoundDisclosure>
         </section>
       }
     >

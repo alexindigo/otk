@@ -1163,11 +1163,14 @@ stay in the existing interaction owner. Factories borrow ContentSlot so record
 updates retain mounted content.
 
 `Disclosure` binds transcript and failure folds to the client disclosure owner
-by kind and identity (2.114). One native button owns the glyph, keyboard, focus
-and always-mounted ARIA region. For transcript labels, TreeNode places the
-button's box, artwork and caption on its lane subgrid; sibling actions and facts
-remain independent. Standalone folds use Disclosure's own layout, not the tree
-lanes.
+by kind and identity (2.114). `BoundDisclosure` borrows the same binding when a
+tool command, membership projection or Source lease also needs it. Native record
+Details use the record's generation and placement, not the identity of its
+current failure projection. One native button owns the glyph, keyboard, focus
+and always-mounted ARIA region. For transcript labels, TreeNode places the box,
+artwork and caption on its lane subgrid and starts the child branch at the box;
+sibling actions and facts remain independent. Standalone folds use Disclosure's
+own layout, not the tree lanes.
 
 Project branches come from the client's server-scoped topology projection. Their
 boxes precede lamps and names. Per-project collapse intents persist in
@@ -1200,14 +1203,13 @@ interval header's plain muted category count. MetaRow owns the single-line gap
 track shared with MessageFooter. Work and interval frames both borrow that row.
 Its measured optional controls retain intrinsic width and are hidden and inert
 as whole items when they cannot fit; the primary label truncates first.
-Measurement frames are inert and hidden from accessibility. RecordKinds borrows
-the meta DisclosureToggle variant: no button padding, ChromeMeta weight and
-shared +/- artwork for its open/closed state. `RecordKinds` borrows the client's
-`foldRecords` projection and the transcript's retained category choices. Folding
-changes only rendered membership: native identities, chronology, details and
-Source remain intact. The count reveals every record; Settings supplies each
-category's default independently of explicit choices and record-body disclosure.
-Failure, pending and active facts remain visible.
+Measurement frames are inert and hidden from accessibility. `RecordKinds` uses
+the shared meta disclosure and the client's `foldRecords` projection. Each count
+controls its category in the named membership region; it does not regroup
+records or change their individual fold choices. A Work category can return
+focus to its count when a default change removes the focused record. Settings
+supplies the default independently of explicit choices and record-body
+disclosure. Failure, pending and active facts remain visible.
 
 ## Example
 
