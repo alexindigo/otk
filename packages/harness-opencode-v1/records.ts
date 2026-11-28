@@ -227,7 +227,7 @@ export function recordPart(part: RawPart): ExternalPart {
       activity.body = markdown(part.prompt ?? "");
       break;
     case "compaction":
-      activity.title = "Session compaction";
+      activity.title = "Compacting context";
       activity.layout = "boundary";
       activity.category = "compaction";
       activity.boundary = { key: part.messageID };

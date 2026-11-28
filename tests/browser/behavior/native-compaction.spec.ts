@@ -82,7 +82,7 @@ test(
         "session.compact",
       );
       await expect(divider.last()).toHaveText(
-        /^Session compaction failed(?: - .* in - .* out)?$/,
+        "Compaction failed",
       );
       await expect(page.locator(".otk-messages")).toContainText(
         "Compaction summary did not match the required template",
@@ -90,7 +90,7 @@ test(
       await capture("failed");
       await page.reload();
       await expect(divider.last()).toHaveText(
-        /^Session compaction failed(?: - .* in - .* out)?$/,
+        "Compaction failed",
       );
     }
   },
