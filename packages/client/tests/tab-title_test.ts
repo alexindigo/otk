@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { createTabs } from "@otk/client";
+import { createTabs as canonicalTabs } from "@otk/client";
+import { createTabs } from "./supervision-fixture.ts";
 import type { InboxSnapshot, IndexMetadata } from "@otk/protocol";
+import { projectSessionHierarchy } from "@otk/protocol";
 
 const entry = (id: string): IndexMetadata => ({
   id,
@@ -34,6 +36,9 @@ Deno.test("@load @sessions selected tab title never walks or borrows the unrelat
       selectedTitles = 0,
       catalogReads = 0;
     const selected = entry("selected");
+    selected.hierarchy = projectSessionHierarchy([selected], []).get(
+      selected.id,
+    );
     Object.defineProperty(selected, "title", {
       get() {
         selectedTitles++;
@@ -57,7 +62,7 @@ Deno.test("@load @sessions selected tab title never walks or borrows the unrelat
       return value;
     });
     entries.push(selected);
-    const tabs = createTabs(() => Promise.reject(new Error("No promotion")));
+    const tabs = canonicalTabs(() => Promise.reject(new Error("No promotion")));
     try {
       tabs.update({
         directory: "/project",
@@ -68,7 +73,7 @@ Deno.test("@load @sessions selected tab title never walks or borrows the unrelat
         inbox: inbox(),
       });
       assertEquals(tabs.selectedTitle(), undefined);
-      tabs.preview(selected.id);
+      tabs.observeSelection(selected.id);
       unrelatedTitles =
         unrelatedIdentities =
         selectedTitles =
@@ -112,7 +117,7 @@ Deno.test("selected tab title follows task naming, helper selection and membersh
   };
   try {
     tabs.update(input);
-    tabs.preview(child.id);
+    tabs.observeSelection(child.id);
     assertEquals(tabs.selectedTitle(), "Task title");
     assertEquals(tabs.state.sessionID, child.id);
     metadata.tasks[0].name = "Renamed task";
@@ -120,8 +125,9 @@ Deno.test("selected tab title follows task naming, helper selection and membersh
     assertEquals(tabs.selectedTitle(), "Renamed task");
     metadata.tasks = [];
     tabs.update(input);
-    assertEquals(tabs.selectedTitle(), root.title);
-    tabs.select({ kind: "session", id: root.id }, child.id);
+    assertEquals(tabs.selectedTitle(), undefined);
+    assertEquals(tabs.state.sessionID, child.id);
+    tabs.observeSelection(child.id);
     assertEquals(tabs.selectedTitle(), root.title);
     tabs.update({ directory: "/other", entries: [], inbox: inbox() });
     assertEquals(tabs.selectedTitle(), undefined);

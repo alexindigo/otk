@@ -10,6 +10,12 @@ repository identity; clients do not roll up archive rows.
 
 ## Compatibility and deployments
 
+Protocol 29 publishes root-owned task membership and reversible task visibility.
+It fences older clients that would interpret a closed saved task as an open tab
+or reconstruct membership using checkout scope. The `tasks.destination` read
+admits only the keyed session ancestry; `tasks.open` validates that destination
+and its close revision at the mutation boundary.
+
 `PROTOCOL_VERSION` changes only for incompatible wire changes. New optional
 fields and ignorable additive messages do not require a bump while existing
 consumers retain their contract. The optional entity map and ignored entity
@@ -140,13 +146,13 @@ inbox envelopes and protocol 20 with the paired bundled client, not a claim of
 compatibility with an older lamp renderer. No seen or storage contract changes.
 
 `SessionHierarchyNode` separates global `familyID`/`rootID` and ancestry
-coverage from checkout-local `anchorID`/`projectDirectory`, nearest task
-ownership and mandatory visibility. Core publishes it on index metadata, session
-metadata and structural list rows. `projectSessionHierarchy` is the shared
-neutral projector for the application owner and standalone snapshot consumers.
-Task inheritance is checkout-local by default; `tasksFollowParent` is the opt-in
-Settings toggle. Parent-scoped list queries include children across checkout
-boundaries.
+coverage from checkout-local `anchorID`/`projectDirectory`, task membership and
+mandatory visibility. Core publishes it on index metadata, session metadata and
+structural list rows. Membership follows the proven root across checkouts;
+unknown ancestry stays pending. Stored `tasksFollowParent` preferences no longer
+change membership. `tasks.destination` resolves a session, and `tasks.select`
+resolves a task's current member. `tasks.close` changes visibility without
+removing membership; `tasks.open` uses the observed close revision.
 
 Import only `@otk/protocol`; `mod.ts` is the single public entry point.
 

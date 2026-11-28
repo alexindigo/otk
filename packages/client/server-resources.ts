@@ -252,7 +252,6 @@ export function createServerResources(o: {
     }
     return owner;
   };
-  const hierarchyClock = factory({ revision: 0 });
   const tabContextClock = factory({ keys: {} as Record<string, number> });
   const invalidateTabContext = (cache: { key: string; dirty: boolean }) => {
     if (cache.dirty) return;
@@ -261,7 +260,6 @@ export function createServerResources(o: {
       state.keys[cache.key] = (state.keys[cache.key] ?? 0) + 1;
     });
   };
-  let tasksFollowParent = false;
   const progressOwners = new Map<string, ReturnType<typeof createProgress>>();
   const progressOwner = (id: string) => {
     let owner = progressOwners.get(id);
@@ -419,10 +417,25 @@ export function createServerResources(o: {
     }
     return owner;
   };
-  const listInputs = (project: ProjectSelection, query = "") =>
-    projectOwner(project.sidecarId).scopes(
-      projectOwner(project.sidecarId).resolve(project.directory),
-    ).map((directory) => ({ directory, query }));
+  const listInputs = (project: ProjectSelection, query = "") => {
+    const owner = projectOwner(project.sidecarId);
+    const directory = owner.resolve(project.directory);
+    const scopes = new Set(owner.scopes(directory));
+    // Borrow at most the selected member's native checkout. Keep its admitted
+    // sibling rows stable when attention is cleared, without scanning the
+    // checkouts of other task members or showing unrelated rows in this task.
+    const current = selected?.sidecarId === project.sidecarId
+      ? owner.entry(selected.sessionID)
+      : undefined;
+    const membership = current?.hierarchy?.membership;
+    if (
+      current && membership?.kind === "assigned" &&
+      owner.resolve(membership.taskDirectory) === directory
+    ) {
+      scopes.add(current.directory);
+    }
+    return [...scopes].map((directory) => ({ directory, query }));
+  };
   const listsFor = (project: ProjectSelection, query = "") =>
     listInputs(project, query).map((input) =>
       listOwner(project.sidecarId).get(input)
@@ -451,7 +464,9 @@ export function createServerResources(o: {
     ]);
     const previous = listContexts.get(input);
     if (previous?.scope === scope) return previous.values;
-    const values = new Map(input.entries.map((entry) => [entry.id, entry]));
+    const scopes = new Set(input.directories ?? [p.directory]);
+    const candidates = input.context ?? input.entries;
+    const values = new Map(candidates.map((entry) => [entry.id, entry]));
     const required = new Set(
       input.inbox.tasks.filter((task) =>
         (input.directories ?? [p.directory]).includes(task.directory)
@@ -471,7 +486,14 @@ export function createServerResources(o: {
     ) {
       for (const id of rowDemand.rows) required.add(id);
     }
-    for (const entry of input.entries) {
+    for (const entry of candidates) {
+      const member = entry.hierarchy?.membership;
+      if (
+        !scopes.has(entry.directory) &&
+        !(member?.kind === "assigned" && scopes.has(member.taskDirectory))
+      ) {
+        continue;
+      }
       if (
         entry.deleted ||
         entityRetainsVisibility(
@@ -526,7 +548,6 @@ export function createServerResources(o: {
             .map((target) => target.sessionID)
           : undefined,
         query: rows?.query,
-        tasksFollowParent,
       });
     }
   };
@@ -669,7 +690,7 @@ export function createServerResources(o: {
             invalidateTabContext(cache);
           }
           if (
-            (changes.tasks || changes.baseline) && cache.followParent &&
+            (changes.tasks || changes.baseline) &&
             cache.taskSignature !==
               hierarchyTaskSignature(
                 current.state.inbox.tasks,
@@ -708,13 +729,10 @@ export function createServerResources(o: {
     dirty: boolean;
     taskSignature: string;
     tasks: TabInput["inbox"]["tasks"];
-    followParent: boolean;
     value: TabInput;
   }>();
   const tabInput = (p: ProjectSelection): TabInput => {
     const owner = projectOwner(p.sidecarId), base = owner.input(p.directory);
-    void hierarchyClock.state.revision;
-    const followParent = tasksFollowParent;
     const key = JSON.stringify([p.sidecarId, base.directory]);
     void tabContextClock.state.keys[key];
     const tasks = () =>
@@ -723,7 +741,7 @@ export function createServerResources(o: {
     const currentTasks = tasks();
     const previous = tabInputs.get(key);
     if (
-      previous?.base === base && previous.followParent === followParent &&
+      previous?.base === base &&
       previous.tasks === currentTasks && !previous.dirty
     ) {
       return previous.value;
@@ -751,8 +769,7 @@ export function createServerResources(o: {
     acquire();
     for (const task of currentTasks) {
       if (
-        (base.directories ?? [base.directory]).includes(task.directory) ||
-        followParent && task.sessions.some((id) => dependencies.has(id))
+        (base.directories ?? [base.directory]).includes(task.directory)
       ) {
         for (const id of task.sessions) dependencies.add(id);
       }
@@ -766,7 +783,6 @@ export function createServerResources(o: {
       directory: base.directory,
       directories: base.directories,
       context: [...context.values()],
-      followParent,
       get entries() {
         return base.entries;
       },
@@ -791,7 +807,6 @@ export function createServerResources(o: {
       dirty: false,
       taskSignature: hierarchyTaskSignature(tasks(), dependencies),
       tasks: currentTasks,
-      followParent,
       value,
     });
     return value;
@@ -872,18 +887,6 @@ export function createServerResources(o: {
     }
     if (frame.t === "projects.order" || frame.t === "welcome") {
       projectOrder(id).receive(frame);
-    }
-    if (
-      id === LOCAL_SIDECAR && frame.t === "prefs" &&
-      tasksFollowParent !== frame.prefs.tasksFollowParent
-    ) {
-      tasksFollowParent = frame.prefs.tasksFollowParent;
-      hierarchyClock.update((state) => {
-        state.revision++;
-      });
-      sendView();
-      for (const model of inboxes.values()) model.invalidateProjectTasks();
-      for (const owner of listOwners.values()) owner.refresh();
     }
     approvals(id).receive(frame);
     if (frame.t === "forms.pending") {
@@ -1266,12 +1269,14 @@ export function createServerResources(o: {
       const model = tabs(p);
       input = tabInput(p);
       model.update(input);
-      const id = selected?.sessionID;
+      const id = selected?.sidecarId === p.sidecarId
+        ? selected.sessionID
+        : undefined;
       if (
         id &&
-        input.entries.some((e) => e.id === id) &&
-        (model.state.sessionID !== id || !model.state.selected)
-      ) model.preview(id);
+        model.entry(id) &&
+        model.state.sessionID !== id
+      ) model.observeSelection(id, selected?.taskMember);
     },
     historySources: () =>
       sidecars.state.list.filter((s) =>

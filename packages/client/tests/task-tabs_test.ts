@@ -3,6 +3,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { createTabs as canonicalTabs } from "@otk/client";
 import {
   createTabs,
+  fixtureEntries,
   inboxProjects,
   taskBreadcrumbs,
 } from "./supervision-fixture.ts";
@@ -101,7 +102,7 @@ Deno.test("task readiness cancellation releases one borrower without retiring sh
   assertEquals(tabs.state.selected, { kind: "task", id: "late" });
 });
 
-Deno.test("authoritative task removal retains the viewed tombstone as a preview", () => {
+Deno.test("authoritative detachment keeps a viewed tombstone without preview; Close retains membership", () => {
   const tabs = model(),
     deleted = {
       ...entry("session"),
@@ -112,15 +113,33 @@ Deno.test("authoritative task removal retains the viewed tombstone as a preview"
     entries: [deleted],
     inbox: inbox([task("task", [deleted.id])]),
   });
-  tabs.preview(deleted.id);
+  tabs.observeSelection(deleted.id);
+  assertEquals(tabs.rememberedFor("task"), deleted.id);
   tabs.update({
     directory: "/p",
     entries: [deleted],
     inbox: inbox([task("task", [])]),
   });
   assertEquals(tabs.state.sessionID, deleted.id);
-  assertEquals(tabs.state.preview, deleted.id);
-  assertEquals(tabs.tabs().find((row) => row.id === deleted.id)?.preview, true);
+  assertEquals(tabs.entry(deleted.id)?.deleted, deleted.deleted);
+  assertEquals(tabs.state.selected, undefined);
+  assertEquals(tabs.state.preview, undefined);
+  assertEquals(tabs.tabs().map((row) => row.id), ["task"]);
+  assertEquals(tabs.tasks(), [task("task", [])]);
+
+  const retained = task("task", [deleted.id]);
+  tabs.update({
+    directory: "/p",
+    entries: [deleted],
+    inbox: inbox([retained]),
+  });
+  assertEquals(tabs.rememberedFor("task"), deleted.id);
+  const closed: TaskRecord = { ...retained, closed: true, closeRevision: 1 };
+  tabs.update({ directory: "/p", entries: [deleted], inbox: inbox([closed]) });
+  assertEquals(tabs.taskFor(deleted.id), closed);
+  assertEquals(tabs.tabs(), []);
+  assertEquals(tabs.rememberedFor("task"), undefined);
+  tabs.stop();
 });
 
 Deno.test("tab and crumb reads share cached keyed inputs instead of borrowing the population again", () => {
@@ -193,16 +212,61 @@ Deno.test("task tabs keep saved order through activity changes and accept explic
   ]);
 });
 
-Deno.test("keyed task membership retains an explicitly grouped session before its index metadata arrives", () => {
-  const tabs = model();
+Deno.test("keyed task membership authorizes an exact session before list admission", () => {
+  const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
+  const saved = [task("task", ["a", "pending"])];
+  const [a, pending] = fixtureEntries([entry("a"), entry("pending")], saved);
+  const input = { directory: "/p", entries: [a], inbox: inbox(saved) };
+  tabs.update(input);
+  tabs.select({ kind: "task", id: "task" });
+  assertEquals(tabs.taskFor("pending"), undefined);
+  assertEquals(tabs.state.sessionID, "a");
+  assertEquals(tabs.sessionFor("task"), "a");
+  tabs.update({ ...input, context: [a, pending] });
+  assertEquals(tabs.taskFor("pending")?.id, "task");
+  assertEquals(tabs.sessionFor("task"), "a");
+  tabs.observeSelection("pending");
+  assertEquals(tabs.state.selected, { kind: "task", id: "task" });
+  assertEquals(tabs.state.sessionID, "pending");
+  assertEquals(tabs.sessionFor("task"), "pending");
+  tabs.stop();
+});
+
+Deno.test("task launcher without a proven root does not nominate a session", () => {
+  const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
+  const anchors = [
+    entry("pending", 1, "absent"),
+    entry("foreign"),
+    entry("child", 1, "root"),
+    entry("root"),
+  ];
+  const record = task("task", ["missing", "pending", "foreign", "root"]);
+  const foreign = task("foreign-task", ["foreign"], 1);
+  const [pending, foreignRoot, child] = fixtureEntries(anchors, [
+    foreign,
+    record,
+  ]);
+  const entries = [pending, foreignRoot, child];
   tabs.update({
     directory: "/p",
-    entries: [entry("a")],
-    inbox: inbox([task("task", ["a", "pending"])]),
+    entries,
+    inbox: inbox([record, foreign, task("empty", [], 2)]),
   });
-  tabs.select({ kind: "task", id: "task" }, "pending");
-  assertEquals(tabs.taskFor("pending")?.id, "task");
-  assertEquals(tabs.sessionFor("task"), "pending");
+  assertEquals(tabs.tabs().map((tab) => [tab.id, tab.sessions]), [
+    ["task", []],
+    ["foreign-task", ["foreign"]],
+    ["empty", []],
+  ]);
+  assertEquals(tabs.taskFor("child")?.id, "task");
+  tabs.select({ kind: "task", id: "task" });
+  assertEquals(tabs.state.selected, { kind: "task", id: "task" });
+  assertEquals(tabs.state.sessionID, undefined);
+  assertEquals(tabs.crumbs(), []);
+  assertEquals(tabs.sessionFor("empty"), undefined);
+  tabs.observeSelection("child");
+  assertEquals(tabs.rememberedFor("task"), "child");
+  assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["child"]);
+  tabs.stop();
 });
 
 Deno.test("D78: a mixed task lamp shows an unseen finish without changing saved strip order", () => {
@@ -320,8 +384,8 @@ Deno.test("ungrouped mandatory helpers keep their human task visible (2.67 super
     "root",
     "blocked",
   ]]);
-  tabs.preview(child.id);
-  assertEquals(tabs.state.selected, { kind: "session", id: "root" });
+  tabs.observeSelection(child.id);
+  assertEquals(tabs.state.selected, { kind: "legacy", id: "root" });
   assertEquals(tabs.state.sessionID, "child");
   assertEquals(tabs.tabs().map((t) => [t.id, t.status]), [[
     "root",
@@ -334,12 +398,12 @@ Deno.test("ungrouped mandatory helpers keep their human task visible (2.67 super
     "root",
     "finished",
   ]]);
-  tabs.preview("other");
+  tabs.observeSelection("other");
   assertEquals(tabs.tabs().map((t) => t.id), ["root", "other"]);
   meta.seen.child = 10;
   tabs.update(input);
   assertEquals(tabs.tabs().map((t) => t.id), ["other"]);
-  tabs.preview("child");
+  tabs.observeSelection("child");
   tabs.close("child");
   assertEquals(tabs.tabs(), []);
 });
@@ -364,7 +428,7 @@ Deno.test("D66 phantom crumbs isolate the native root within a multi-root task",
     entries,
     inbox: { ...inbox(), tasks: [members] },
   });
-  tabs.select({ kind: "task", id: members.id }, b.id);
+  tabs.observeSelection(b.id);
   assertEquals(tabs.crumbs().map((c) => [c.id, c.depth]), [
     ["b", 0],
   ]);
@@ -390,11 +454,11 @@ Deno.test("rename and pin share captured-name promotion without selecting a late
     entries: [entry("root"), entry("other")],
     inbox: meta,
   });
-  tabs.preview("root");
+  tabs.observeSelection("root");
   const held = Promise.withResolvers<number>();
   const renaming = tabs.rename("root", "Captured name", () => held.promise);
   const pinning = tabs.pin("root");
-  tabs.preview("other");
+  tabs.observeSelection("other");
   held.resolve(42);
   assertEquals(await renaming, 42);
   await pinning;
@@ -405,7 +469,7 @@ Deno.test("rename and pin share captured-name promotion without selecting a late
     throw Error("Must not promote a failed rename");
   });
   failed.update({ directory: "/p", entries: [entry("root")], inbox: meta });
-  failed.preview("root");
+  failed.observeSelection("root");
   await assertRejects(
     () =>
       failed.rename(
@@ -427,10 +491,10 @@ Deno.test("direct helper navigation stays on its human group across metadata upd
     input = { directory: "/p", entries: [root, child], inbox: inbox() };
   try {
     tabs.update(input);
-    tabs.preview(child.id);
+    tabs.observeSelection(child.id);
     // 2.67: activity cannot turn a helper into an independent task.
     for (let pass = 0; pass < 2; pass++) {
-      assertEquals(tabs.state.selected, { kind: "session", id: root.id });
+      assertEquals(tabs.state.selected, { kind: "legacy", id: root.id });
       assertEquals(tabs.state.sessionID, child.id);
       assert(tabs.tabs().some((row) => row.id === root.id));
       child.title = "Updated title";
@@ -457,7 +521,7 @@ for (const followParent of [true, false]) {
         followParent,
         inbox: meta,
       });
-      tabs.select({ kind: "task", id: "task" }, c.id);
+      tabs.observeSelection(c.id);
       assertEquals(tabs.crumbs().map((crumb) => crumb.id), [a.id, b.id, c.id]);
       assertEquals(
         tabs.crumbs().find((crumb) => crumb.id === b.id)?.external,

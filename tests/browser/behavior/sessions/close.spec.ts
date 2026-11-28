@@ -61,7 +61,7 @@ test("sessions.close-surfaces-membership-and-mandatory-phantom", {
   expect(
     (await state.product("tasks.list", { directory: state.directory }))[0]
       .sessions,
-  ).toEqual(["tstv1-otk"]);
+  ).toEqual(["tstv1-otk", "tstv1-second"]);
   await expect(page).toHaveURL(/tstv1-otk$/);
   await activity(state, "tstv1-otk", "hold");
   await expect(page.locator(`[data-tab="${task.id}"] .otk-status-light`))
@@ -79,49 +79,54 @@ test("sessions.close-surfaces-membership-and-mandatory-phantom", {
   expect(
     (await state.product("tasks.list", { directory: state.directory }))[0]
       .sessions,
-  ).toEqual(["tstv1-otk"]);
+  ).toEqual(["tstv1-otk", "tstv1-second"]);
   await sessionContext(page, ".otk-user-bubble", "session.close");
-  // There is no idle state; the phantom lasts while evidence or an unseen finish does.
+  // Close releases only the view. Existing work stays on the owning task.
   await expect(confirmation).toContainText(
     "task will stay visible while it has known activity or an unseen finish",
   );
   await confirmation.getByRole("button", { name: "Continue", exact: true })
     .click();
-  await expect(page).toHaveURL(/#project\//);
-  await visibleOnScreen(page.locator('[data-tab="tstv1-otk"]'));
+  await expect(page).toHaveURL(/tstv1-second$/);
+  const taskTab = page.locator(`[data-tab="${task.id}"]`);
+  await visibleOnScreen(taskTab);
+  await expect(page.locator('[data-tab="tstv1-otk"]')).toHaveCount(0);
   expect(
     (await state.product("tasks.list", { directory: state.directory }))[0]
       .sessions,
-  ).toEqual([]);
+  ).toEqual(["tstv1-otk", "tstv1-second"]);
   await state.product("layout.patch", { rightCollapsed: true });
   await page.reload();
-  await visibleOnScreen(page.locator('[data-tab="tstv1-otk"]'));
-  // Back/Forward plan §3, rows 3 and 7: reload keeps an explicitly opened
-  // project page; only a pending project-default entry resolves a session.
-  await expect(page).toHaveURL(/#project\//);
+  await visibleOnScreen(taskTab);
+  await expect(page).toHaveURL(/tstv1-second$/);
   await expect(page.locator(".otk-right-panel")).toBeHidden();
-  // Reopen the mandatory phantom and prove it survives closing again.
-  await page.locator('[data-tab="tstv1-otk"]').click();
+  await state.product("layout.patch", { rightCollapsed: false });
+  await page.locator('[data-session="tstv1-otk"]').click();
   await expect(page).toHaveURL(/tstv1-otk$/);
-  await sessionContext(page, '[data-tab="tstv1-otk"]', "session.close");
+  await sessionContext(page, '[data-crumb="tstv1-otk"]', "session.close");
   await confirmation.getByRole("button", { name: "Continue", exact: true })
     .click();
-  await expect(page).toHaveURL(/#project\//);
-  await visibleOnScreen(page.locator('[data-tab="tstv1-otk"]'));
+  await expect(page).toHaveURL(/tstv1-second$/);
+  await visibleOnScreen(taskTab);
   await activity(state, "tstv1-otk", "release");
-  await expect(page.locator('[data-tab="tstv1-otk"] .otk-status-light'))
+  await expect(taskTab.locator(".otk-status-light"))
     .toHaveAttribute("data-state", "finished");
   await state.product("sessions.seen", {
     sessionID: "tstv1-otk",
     terminal: (await state.product("sessions.finishes", {}))["tstv1-otk"] ?? 0,
   });
   await expect(page.locator('[data-tab="tstv1-otk"]')).toHaveCount(0);
+  await visibleOnScreen(taskTab);
+  await expect(taskTab.locator(".otk-status-light")).toHaveAttribute(
+    "data-state",
+    "none",
+  );
   await state.product("layout.patch", { rightCollapsed: false });
   expect((await state.product("session.get", { sessionID: "tstv1-otk" })).id)
     .toBe("tstv1-otk");
   await page.locator('[data-session="tstv1-otk"]').click();
   await expect(page).toHaveURL(/tstv1-otk$/);
-  await visibleOnScreen(page.locator('[data-tab="tstv1-otk"]'));
+  await expect(taskTab).toHaveAttribute("aria-selected", "true");
 });
 
 ordinary("sessions.native-close-preserves-record-and-reopens", {

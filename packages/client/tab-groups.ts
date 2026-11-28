@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export {
-  projectTabGroups,
-  resolveTabHierarchy,
+  publishedTaskGroups,
   type TabGroup,
   type TabGroups,
 } from "@otk/protocol";

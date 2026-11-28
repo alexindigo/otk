@@ -81,6 +81,38 @@ Deno.test("deleted attention input survives unmount and ordinary navigation neve
   assertEquals(guard.retained(), []);
 });
 
+Deno.test("an authoritative tombstone does not admit the live composer before the scoped index arrives", () => {
+  const c = {
+    attention: new RequestLifetimes(),
+    rpc: {
+      call: () => {
+        throw new Error("metadata-only route must not have a native reader");
+      },
+    },
+  } as unknown as SidecarConnection;
+  const session = createSession(
+    () => c,
+    () => undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  try {
+    // An empty initial snapshot is not proof that a selected tombstone is live.
+    session.receive("local", { t: "index.snapshot", rev: 1, entries: [] });
+    session.open({
+      sidecarId: "local",
+      sessionID: "tstv1-one",
+      metadataOnly: true,
+    });
+    assertEquals(session.state.catalogReady, false);
+    assertEquals(session.models, undefined);
+    assertEquals(session.state.deleted, undefined);
+  } finally {
+    session.stop();
+  }
+});
+
 Deno.test("removing a server retires its catalog readiness before a new direct selection", () => {
   const calls: string[] = [];
   const c = {

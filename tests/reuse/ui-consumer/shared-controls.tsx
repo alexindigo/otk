@@ -290,7 +290,7 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
   };
   const model = createTabs(() => Promise.resolve(task), solidState);
   model.update({ directory: "/independent", entries, inbox });
-  model.select({ kind: "task", id: task.id }, entries[6].id);
+  model.observeSelection(entries[6].id);
   let settle: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   const rename = createSessionRename({
     factory: solidState,
@@ -352,6 +352,7 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
           return true;
         }}
         onEmpty={() => true}
+        onSelectTask={() => Promise.resolve()}
         onCreateSession={() => Promise.resolve()}
         actions={actions}
       />

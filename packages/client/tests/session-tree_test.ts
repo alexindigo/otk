@@ -4,7 +4,8 @@ import { treePaths } from "../tree-paths.ts";
 import { assertEquals } from "@std/assert";
 import type { IndexEntry, TaskRecord } from "@otk/protocol";
 import { projectSessionHierarchy } from "@otk/protocol";
-import { sessionTree } from "../session-tree.ts";
+import { sessionTree as renderSessionTree } from "../session-tree.ts";
+import { fixtureEntries } from "./supervision-fixture.ts";
 import * as client from "@otk/client";
 const entry = (id: string, parentID?: string): IndexEntry => ({
   id,
@@ -31,6 +32,12 @@ const task = (id: string, sessions: string[], order = 0): TaskRecord => ({
   sessions,
   order,
 });
+const sessionTree = (
+  rows: readonly IndexEntry[],
+  tasks: readonly TaskRecord[],
+  directory: string,
+  query?: string,
+) => renderSessionTree(fixtureEntries(rows, tasks), tasks, directory, query);
 Deno.test("task metadata arriving after hierarchy never removes sessions from the tree", () => {
   for (const followParent of [false, true]) {
     const entries = [entry("root"), entry("helper", "root"), entry("other")];
@@ -49,13 +56,13 @@ Deno.test("task metadata arriving after hierarchy never removes sessions from th
       );
       assertEquals(
         groups.find((g) => g.rows.some((r) => r.session.id === "root"))?.id,
-        metadata.length ? "promoted" : "",
+        metadata.length ? "promoted" : "membership-pending",
       );
     }
   }
 });
 
-Deno.test("session tree preserves task order, parent-child paths and nearest explicit ownership without duplicating helpers", () => {
+Deno.test("session tree preserves task order and parent ownership without duplicating helpers", () => {
   const entries = [
     entry("root"),
     entry("helper", "root"),
@@ -73,7 +80,8 @@ Deno.test("session tree preserves task order, parent-child paths and nearest exp
     [
       ["first", [["root", 0], ["helper", 1], ["nested", 2]]],
       ["second", [["other", 0]]],
-      ["Not in a task", [["orphan", 0]]],
+      ["Not in a task", []],
+      ["Task unavailable", [["orphan", 0]]],
     ],
   );
   assertEquals(
@@ -81,7 +89,7 @@ Deno.test("session tree preserves task order, parent-child paths and nearest exp
       task("root task", ["root"]),
       task("helper task", ["helper"], 1),
     ], "/project").map((g) => g.rows.map((r) => r.session.id)),
-    [["root", "helper", "nested"], ["other", "orphan"]],
+    [["root", "helper", "nested"], ["other"], ["orphan"]],
   );
 });
 Deno.test("session title search retains matching ancestry, excludes unrelated descendants and never hides cyclic or missing-parent rows", () => {
@@ -133,25 +141,6 @@ Deno.test("session family projections preserve ancestry, task order and optional
   assertEquals(
     new Set(client.sessionFamily("a", lookup)).size,
     client.sessionFamily("a", lookup).length,
-  );
-  const tasks = [
-    { ...task("foreign", ["root"]), directory: "/elsewhere" },
-    task("middle", ["middle"]),
-  ];
-  assertEquals(client.familyTask(tasks, ["leaf", "root"])?.id, "foreign");
-  assertEquals(
-    client.familyTask(tasks, client.sessionFamily("leaf", lookup), "/project")
-      ?.id,
-    "middle",
-  );
-  assertEquals(
-    client.familyTask(
-      [task("root-owner", ["root"]), task("near-owner", ["middle"])],
-      client.sessionFamily("leaf", lookup),
-      "/project",
-    )?.id,
-    "near-owner",
-    "Inherited membership follows the nearest grouped ancestor, not task order",
   );
   assertEquals(
     client.familySelection({

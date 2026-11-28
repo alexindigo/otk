@@ -32,6 +32,9 @@ Deno.test("server permission deadlines publish one verdict to the session, task 
     },
     () => {},
     clock,
+    undefined,
+    undefined,
+    () => ({ kind: "unassigned", rootID: root.id, visibility: "legacy" }),
   );
   const put = (...keys: string[]) =>
     states.session({

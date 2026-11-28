@@ -612,10 +612,9 @@ export function createInbox(
     },
     /** Atomic server-side promotion, suitable as createTabs' injected port. */
     promote(session: TabSession, options?: RequestOptions) {
-      return rpc.call("tasks.create", {
-        directory: session.directory,
+      return rpc.call("tasks.promote", {
+        sessionID: session.id,
         name: session.title || "Session",
-        sessions: [session.id],
       }, options);
     },
     receive(frame: ServerFrame): void {

@@ -9,6 +9,7 @@ import type {
 import {
   entityKey,
   entityRetainsVisibility,
+  legacyUnassignedRoot,
   type SessionHierarchyNode,
   taskEntityID,
 } from "@otk/protocol";
@@ -27,24 +28,26 @@ import {
   type TrailCrumb,
   type TrailModel,
 } from "./task-breadcrumbs.ts";
-import {
-  projectTabGroups,
-  resolveTabHierarchy,
-  type TabGroups,
-} from "./tab-groups.ts";
-export type TabSelection = { kind: "task"; id: string } | {
-  kind: "session";
+import { publishedTaskGroups, type TabGroups } from "./tab-groups.ts";
+export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
+  /** Only supplied by the owner's explicit unassigned policy. */
+  kind: "legacy";
   id: string;
 };
-export interface InboxTab {
+interface TabRow {
   dependencies?: number;
-  kind: "task" | "phantom";
   id: string;
   title: string;
   sessions: string[];
   preview: boolean;
   status: InboxStatus;
 }
+export type InboxTab =
+  & TabRow
+  & (
+    | { kind: "task"; task: TaskRecord }
+    | { kind: "phantom" }
+  );
 export interface TabInput {
   /** Invalidation identity for source-free handles from the project projection. */
   version?: number;
@@ -57,6 +60,7 @@ export interface TabInput {
   entries: readonly (IndexMetadata & OperationAttention)[];
   /** Borrowed cross-project ancestor context, never another metadata store. */
   context?: readonly (IndexMetadata & OperationAttention)[];
+  /** Deprecated standalone input, not a membership preference. */
   followParent?: boolean;
   taskActivity?: Readonly<Record<string, InboxStatus>>;
   entities?: EntityStateStore;
@@ -77,7 +81,6 @@ export interface TabState {
   selected?: TabSelection;
   preview?: string;
   sessionID?: string;
-  closed?: string[];
   revision: number;
 }
 export interface ClientTabs {
@@ -103,12 +106,13 @@ export interface ClientTabs {
   taskTitleFor(id: string): string | undefined;
   /** The same session membership used by this tab's supervision lamp. */
   belongsToTab(tabID: string, sessionID: string): boolean;
+  rememberedFor(taskID: string): string | undefined;
   sessionFor(taskID: string): string | undefined;
   update(input: TabInput): void;
   /** Join canonical publication; false if the owner or this borrower retires. */
   taskReady(id: string, signal?: AbortSignal): Promise<boolean>;
-  select(selection: TabSelection, sessionID?: string): void;
-  preview(sessionID: string): void;
+  select(selection: TabSelection, destination?: "task-home"): void;
+  observeSelection(sessionID: string, taskMember?: true): void;
   close(sessionID: string): void;
   /** Persist membership without taking over the currently selected view. */
   ensureTask(sessionID: string, options?: RequestOptions): Promise<TaskRecord>;
@@ -132,7 +136,8 @@ export function createTabs(
 ): ClientTabs {
   const store = factory<TabState>({ revision: 0 });
   const promotions = new Map<string, Promise<TaskRecord>>();
-  const remembered = new Map<string, string>();
+  const remembered = new Map<string, { id: string; closeRevision?: number }>();
+  let selectionOrigin: "assigned" | "legacy" | undefined;
   const taskWaiters = new Map<string, Set<(ready: boolean) => void>>();
   let selectionRevision = 0, stopped = false;
   let input: TabInput = {
@@ -166,9 +171,9 @@ export function createTabs(
   type Entry = IndexMetadata & OperationAttention;
   let byID = new Map<string, Entry>(), taskByID = new Map<string, TaskRecord>();
   let nodes: ReadonlyMap<string, SessionHierarchyNode> = new Map();
-  let partition: TabGroups | undefined, partitionKey = "";
+  let partition: TabGroups | undefined;
   let mandatory = new Set<string>();
-  let entries: Entry[] = [], tasks: TaskRecord[] = [];
+  let tasks: TaskRecord[] = [];
   let derived: TabInput | undefined;
   let derivedEntities = -1;
   let cachedTabs: InboxTab[] | undefined, cachedSelection = "";
@@ -188,23 +193,10 @@ export function createTabs(
     derived = input;
     derivedEntities = revision;
     const context = input.context ?? input.entries;
-    nodes = resolveTabHierarchy(context, input.inbox.tasks, {
-      project: (directory) => belongs(directory) ? input.directory : directory,
-      followParent: input.followParent,
-    });
-    entries = input.entries.filter((e) =>
-      belongs(e.directory) ||
-      nodes.get(e.id)?.projectDirectory === input.directory
+    nodes = new Map(
+      context.flatMap((row) => row.hierarchy ? [[row.id, row.hierarchy]] : []),
     );
-    const inherited = new Set(
-      entries.map((entry) => nodes.get(entry.id)?.taskID),
-    );
-    const roots = new Set(entries.map((entry) => nodes.get(entry.id)?.rootID));
-    tasks = input.inbox.tasks.filter((t) =>
-      belongs(t.directory) ||
-      t.sessions.some((id) => roots.has(id)) ||
-      input.followParent && inherited.has(t.id)
-    );
+    tasks = input.inbox.tasks.filter((t) => belongs(t.directory));
     byID = new Map(context.map((e) => [e.id, e]));
     taskByID = new Map(tasks.map((t) => [t.id, t]));
     partition = undefined;
@@ -221,27 +213,7 @@ export function createTabs(
   };
   const grouping = () => {
     prepare();
-    const retained = [
-      store.state.selected?.kind === "session"
-        ? store.state.selected.id
-        : undefined,
-      store.state.preview,
-    ]
-      .filter((id): id is string => id !== undefined);
-    const key = JSON.stringify(retained);
-    if (!partition || key !== partitionKey) {
-      partitionKey = key;
-      partition = projectTabGroups([...byID.values()], tasks, {
-        hierarchy: nodes,
-        mandatory,
-        retained: new Set(retained),
-        directory: input.directory,
-        directories: input.directories,
-        followParent: input.followParent,
-      });
-      cachedTabs = undefined;
-    }
-    return partition;
+    return partition ??= publishedTaskGroups([...byID.values()], tasks, nodes);
   };
   function tabs(): InboxTab[] {
     // Inputs are not owned by the state factory; expose their invalidation too.
@@ -249,17 +221,24 @@ export function createTabs(
     // These are live resource getters, not cheap fields. Borrow one coherent
     // snapshot before walking the population or ancestry.
     const groups = grouping();
-    const selection =
-      `${store.state.selected?.kind}/${store.state.selected?.id}/${store.state.preview}`;
+    const selection = JSON.stringify([
+      store.state.selected?.kind,
+      store.state.selected?.id,
+      store.state.preview,
+      store.state.sessionID,
+      selectionOrigin,
+    ]);
     if (cachedTabs && selection === cachedSelection) return cachedTabs;
     cachedSelection = selection;
     // Saved tasks and mandatory phantoms borrow the same disjoint partition.
     const result: InboxTab[] = tasks.filter((task) =>
+      !task.closed &&
       groups.groups.some((group) =>
-        group.kind === "task" && group.id === task.id
+        group.kind === "task" && group.id === task.id && group.launchable
       )
     ).map((task) => ({
       kind: "task",
+      task,
       id: task.id,
       title: task.name,
       sessions: [
@@ -275,13 +254,24 @@ export function createTabs(
     }));
     for (const owner of groups.groups) {
       if (owner.kind !== "session") continue;
+      if (
+        selectionOrigin === "assigned" && store.state.sessionID &&
+        owner.members.includes(store.state.sessionID)
+      ) continue;
       const entry = byID.get(owner.id);
       if (!entry) continue;
+      if (
+        !belongs(entry.directory) &&
+        !owner.members.some((id) =>
+          id === store.state.sessionID || mandatory.has(id) &&
+            belongs(byID.get(id)?.directory ?? "")
+        )
+      ) continue;
       const status = lamp(entities(), groupKey(owner.id, "session"));
       if (
         status !== "none" || owner.members.some((id) => mandatory.has(id)) ||
         store.state.preview === entry.id ||
-        (store.state.selected?.kind === "session" &&
+        (store.state.selected?.kind === "legacy" &&
           store.state.selected.id === entry.id)
       ) {
         result.push({
@@ -320,15 +310,32 @@ export function createTabs(
   };
   const contains = (task: TaskRecord, id: string) =>
     taskFor(id)?.id === task.id;
+  const remember = (task: TaskRecord, id: string) => {
+    if (!task.closed) {
+      remembered.set(task.id, { id, closeRevision: task.closeRevision });
+    }
+  };
+  const rememberedFor = (taskID: string): string | undefined => {
+    prepare();
+    const task = taskByID.get(taskID), saved = remembered.get(taskID);
+    if (
+      !task || task.closed || !saved ||
+      saved.closeRevision !== task.closeRevision
+    ) return;
+    return contains(task, saved.id) ? saved.id : undefined;
+  };
   function sessionFor(taskID: string): string | undefined {
     const groups = grouping();
     const task = taskByID.get(taskID);
-    const saved = remembered.get(taskID);
-    if (task && saved && contains(task, saved)) return saved;
+    if (task?.closed) return undefined;
+    const saved = rememberedFor(taskID);
+    if (saved) return saved;
     const group = groups.groups.find((group) =>
       group.kind === "task" && group.id === taskID
     );
-    return group?.roots[0] ?? group?.members[0];
+    return task?.reopenSession && contains(task, task.reopenSession)
+      ? task.reopenSession
+      : group?.roots[0];
   }
   function persist(
     sessionID: string,
@@ -338,7 +345,8 @@ export function createTabs(
   ): Promise<TaskRecord> {
     const owner = taskFor(sessionID);
     if (owner) return Promise.resolve(owner);
-    const root = nodes.get(sessionID)?.rootID;
+    const node = nodes.get(sessionID)?.membership;
+    const root = legacyUnassignedRoot(node);
     if (root && root !== sessionID) return persist(root, options);
     const directories = input.directories ?? [input.directory];
     const entry = named ??
@@ -387,10 +395,7 @@ export function createTabs(
     tasks() {
       void store.state.revision;
       prepare();
-      const order = new Map(tabs().map((tab, i) => [tab.id, i]));
-      return tasks.filter((task) => order.has(task.id)).sort((a, b) =>
-        order.get(a.id)! - order.get(b.id)!
-      );
+      return [...tasks].sort((a, b) => a.order - b.order);
     },
     holdOrder() {
       tabs();
@@ -410,8 +415,7 @@ export function createTabs(
       if (owner?.kind === "task") return taskByID.get(owner.id)?.name;
       const published = byID.get(id)?.hierarchy;
       if (
-        published?.followParent === !!input.followParent &&
-        published.taskTitle !== undefined
+        published?.taskTitle !== undefined
       ) {
         return published.taskTitle;
       }
@@ -431,7 +435,9 @@ export function createTabs(
       crumbTabs = rows;
       crumbID = key;
       const group = grouping().groups.find((group) =>
-        group.id === id && group.kind === store.state.selected?.kind
+        group.id === id &&
+        group.kind ===
+          (store.state.selected?.kind === "legacy" ? "session" : "task")
       );
       cachedTrail = buildTrail(group, byID, replica, store.state.sessionID);
       return cachedTrail.crumbs;
@@ -444,6 +450,7 @@ export function createTabs(
       this.crumbs();
       return cachedTrail.path;
     },
+    rememberedFor,
     sessionFor,
     update(next: TabInput): void {
       if (stopped) return;
@@ -464,18 +471,18 @@ export function createTabs(
       }
       store.update((draft) => {
         draft.revision++;
-        const wasTask = draft.selected?.kind === "task";
+        for (const task of tasks) if (task.closed) remembered.delete(task.id);
         if (changedProject) {
+          selectionOrigin = undefined;
           delete draft.selected;
           delete draft.preview;
           delete draft.sessionID;
-          delete draft.closed;
         }
         if (
           draft.selected?.kind === "task" &&
           !input.inbox.tasks.some((t) =>
             t.id === draft.selected!.id &&
-            tasks.some((task) => task.id === t.id)
+            tasks.some((task) => task.id === t.id && !task.closed)
           )
         ) delete draft.selected;
         // Metadata arrival and user preview use the same current family owner.
@@ -483,23 +490,29 @@ export function createTabs(
         const id = draft.sessionID;
         if (
           id &&
-          input.entries.some((e) => e.id === id && belongs(e.directory))
+          byID.has(id)
         ) {
           const task = taskFor(id);
           const root = rootFor(id);
-          draft.selected = root
+          const legacy = !task && selectionOrigin !== "assigned" &&
+            legacyUnassignedRoot(nodes.get(id)?.membership);
+          draft.selected = root && !task?.closed && (task || legacy)
             ? {
-              kind: task ? "task" : "session",
+              kind: task ? "task" : "legacy",
               id: root,
             }
             : undefined;
           if (task) {
-            remembered.set(task.id, id);
+            selectionOrigin = "assigned";
+            remember(task, id);
             delete draft.preview;
-          } else if (draft.preview || wasTask) draft.preview = root;
+          } else if (root && legacy && selectionOrigin === undefined) {
+            selectionOrigin = "legacy";
+            draft.preview = root;
+          } else if (draft.preview) draft.preview = root;
         }
         if (
-          draft.selected?.kind === "session" &&
+          draft.selected?.kind === "legacy" &&
           !byID.has(draft.selected!.id)
         ) delete draft.selected;
         if (
@@ -537,7 +550,7 @@ export function createTabs(
         if (signal?.aborted) cancel();
       });
     },
-    select(selection: TabSelection, sessionID?: string): void {
+    select(selection: TabSelection, destination?: "task-home"): void {
       refresh();
       if (
         !tabs().some((tab) =>
@@ -550,48 +563,47 @@ export function createTabs(
       const task = selection.kind === "task"
         ? input.inbox.tasks.find((t) => t.id === selection.id)
         : undefined;
-      const selectedID = sessionID ??
-        (task ? sessionFor(task.id) : selection.id);
-      if (
-        selectedID &&
-        (task
-          ? !contains(task, selectedID)
-          : rootFor(selectedID) !== selection.id)
-      ) {
-        throw new Error("Unknown task session");
-      }
-      if (task && selectedID) remembered.set(task.id, selectedID);
+      const selectedID = task
+        ? destination === "task-home" ? undefined : sessionFor(task.id)
+        : selection.id;
+      selectionOrigin = task ? "assigned" : "legacy";
+      if (task && selectedID) remember(task, selectedID);
       selectionRevision++;
       store.update((draft) => {
         draft.selected = selection.kind === "task" ? { ...selection } : {
-          kind: "session",
+          kind: "legacy",
           id: rootFor(selectedID ?? selection.id)!,
         };
         draft.sessionID = selectedID;
-        draft.closed = draft.closed?.filter((id) => id !== selectedID);
         delete draft.preview;
       });
     },
-    preview(sessionID: string): void {
+    observeSelection(sessionID: string, taskMember?: true): void {
       refresh();
       if (
-        !input.entries.some((e) => e.id === sessionID && belongs(e.directory))
+        !byID.has(sessionID)
       ) throw new Error("Unknown project session");
       const task = taskFor(sessionID);
+      const unassigned = !taskMember &&
+        legacyUnassignedRoot(nodes.get(sessionID)?.membership);
+      selectionOrigin = task || taskMember
+        ? "assigned"
+        : unassigned
+        ? "legacy"
+        : undefined;
       selectionRevision++;
       store.update((draft) => {
         const root = rootFor(sessionID);
-        draft.selected = root
+        draft.selected = root && !task?.closed && (task || unassigned)
           ? {
-            kind: task ? "task" : "session",
+            kind: task ? "task" : "legacy",
             id: root,
           }
           : undefined;
         draft.sessionID = sessionID;
-        draft.closed = draft.closed?.filter((id) => id !== sessionID);
-        if (task) remembered.set(task.id, sessionID);
-        if (task) delete draft.preview;
-        else draft.preview = rootFor(sessionID);
+        if (task) remember(task, sessionID);
+        if (!task && unassigned && root) draft.preview = root;
+        else delete draft.preview;
       });
     },
     ensureTask(sessionID, options) {
@@ -610,7 +622,6 @@ export function createTabs(
         store.update((draft) => {
           draft.selected = { kind: "task", id: task.id };
           draft.sessionID = sessionID;
-          draft.closed = draft.closed?.filter((id) => id !== sessionID);
           delete draft.preview;
         });
       }
@@ -643,13 +654,13 @@ export function createTabs(
     close(sessionID) {
       refresh();
       selectionRevision++;
-      for (const [task, id] of remembered) {
-        if (id === sessionID) remembered.delete(task);
+      for (const [task, saved] of remembered) {
+        if (saved.id === sessionID) remembered.delete(task);
       }
       store.update((draft) => {
-        draft.closed = [...new Set([...(draft.closed ?? []), sessionID])];
         if (draft.preview === sessionID) delete draft.preview;
         if (draft.sessionID === sessionID) {
+          selectionOrigin = undefined;
           delete draft.selected;
           delete draft.sessionID;
           delete draft.preview;
@@ -683,7 +694,6 @@ export function createTabs(
         delete draft.selected;
         delete draft.preview;
         delete draft.sessionID;
-        delete draft.closed;
         draft.revision++;
       });
     },

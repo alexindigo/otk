@@ -3,7 +3,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import { subagent, subagents } from "../../pages/crumbs.ts";
-import { activity, contextMenu, sessionContext } from "../../pages/sessions.ts";
+import { activity, sessionContext } from "../../pages/sessions.ts";
 
 test.use({ profile: "contract-sessions-tabs" });
 test(
@@ -18,11 +18,6 @@ test(
       name: "Parent task",
       sessions: [root],
     });
-    const childTask = await state.product("tasks.create", {
-      directory: state.directory,
-      name: "Child task",
-      sessions: [child],
-    });
     await activity(state, child, "hold");
     const frames = await wire(page);
     await state.product("layout.patch", {
@@ -30,8 +25,8 @@ test(
       rightView: "sessions",
     });
     await page.goto(`${state.url}/#/local/${root}/${child}`);
-    // 2.67: a legacy helper record cannot split its human task.
-    await expect(page.locator(`[data-tab="${childTask.id}"]`)).toHaveCount(0);
+    // Inheritance selects the parent task without adding an explicit anchor.
+    await expect(page.locator(`[data-tab="${child}"]`)).toHaveCount(0);
     await expect(page.locator(`[data-tab="${parentTask.id}"]`)).toHaveAttribute(
       "aria-selected",
       "true",
@@ -94,12 +89,15 @@ test(
     await expect(page.locator(".otk-project-tabs [role=alert]")).toHaveCount(0);
     expect(
       frames.sent.slice(start).filter(({ frame }) =>
-        frame.method?.startsWith("tasks.") && frame.method !== "tasks.list"
+        frame.method?.startsWith("tasks.") &&
+        !["tasks.list", "tasks.destination", "tasks.select"].includes(
+          frame.method,
+        )
       ),
     ).toEqual([]);
     expect(await membership()).toEqual(before);
 
-    // Intentional edits still use the membership owner, never a navigation default.
+    // Closing a helper closes its view without changing membership.
     await page.locator(`[data-session="${child}"]`).click();
     await expect(page).toHaveURL(new RegExp(`${child}$`));
     await sessionContext(
@@ -109,23 +107,8 @@ test(
     );
     await page.getByRole("dialog", { name: "Confirm action" })
       .getByRole("button", { name: "Continue", exact: true }).click();
-    await expect.poll(membership).toEqual(
-      before.map((task) => ({
-        ...task,
-        sessions: task.id === childTask.id ? [] : task.sessions,
-      })),
-    );
-    await sessionContext(page, `[data-session="${child}"]`);
-    await page.locator(contextMenu).getByRole("menuitem", {
-      name: "Add to task: Parent task refreshed",
-      exact: true,
-    }).click();
-    await expect.poll(membership).toEqual(
-      before.map((task) => ({
-        ...task,
-        sessions: task.id === parentTask.id ? [root, child] : [],
-      })),
-    );
+    await expect(page).toHaveURL(new RegExp(`${root}$`));
+    await expect.poll(membership).toEqual(before);
     await page.reload();
     await page.locator(`[data-session="${child}"]`).click();
     await expect(page.locator(`[data-tab="${parentTask.id}"]`)).toHaveAttribute(

@@ -631,7 +631,7 @@ export default function Shell(
   onCleanup(registerSessionCommands(commands, {
     available: navigation.available,
     create: navigation.create,
-    open: navigate,
+    open: navigation.openSessionInTask,
     child: navigation.openChild,
     older: () => session.older(),
     retry: () => session.refetch(),
@@ -643,7 +643,7 @@ export default function Shell(
     connected: (target) => resources.connected(target.sidecarId),
     eligible: actions.eligibility,
     inTask: actions.inTask,
-    open: navigation.preview,
+    open: navigation.openSessionInTask,
     pin: navigation.pin,
     close: navigation.close,
   }));
@@ -1043,6 +1043,8 @@ export default function Shell(
                                     });
                                   }}
                                   onEmpty={navigation.projectHome}
+                                  onSelectTask={(id) =>
+                                    navigation.selectTask(owner, id)}
                                   onCreateSession={(task) =>
                                     navigation.createIn(
                                       owner.sidecarId,

@@ -40,21 +40,21 @@ and `sessions.seen` use the per-user `Seen` watermark; neither settles live
 inputs. A later terminal is still unseen until acknowledged in its own right.
 
 `IndexStore.hierarchy` is the single `SessionHierarchy` owner. It retains only
-demanded structural identities, not digests or transcripts. Native family
-identity survives checkout moves; ancestry is explicitly complete, unresolved or
-cyclic. `ProjectIdentity` supplies checkout-local anchors. Nearest explicit task
-ownership is checkout-local unless the host-sidecar `tasksFollowParent`
-preference is on. The view carries that setting to every server, independently
-of execution paths.
+demanded structural identities, not digests or transcripts. A proven native root
+owns its whole subtree, including across checkouts. Legacy anchors on helpers
+cannot override the root. The owner's wire verdict distinguishes assigned,
+unassigned, and pending membership; an incomplete or cyclic family is pending.
+`ProjectIdentity` still supplies checkout-local display anchors, never task
+membership. Stored `tasksFollowParent` values do not affect membership.
 
 Index and bounded list pages publish the same neutral hierarchy nodes. Parent,
 task and topology changes reproject retained entries and demanded lists. Tabs,
 Sessions, family actions, approval coverage and project rollups use this
-contract; notification identity stays per session. Every ungrouped mandatory
-child keeps its own phantom and lamp; viewing a child selects its checkout-local
-display root or owning task. Foreign parents remain breadcrumb links. The open
-session's name is independent of the root/task label and lamp. Child pagination
-is parent-scoped, not checkout-scoped, on V1 and V2.
+contract; notification identity stays per session. Assigned sessions always
+select their owning task and keep their own native checkout. The legacy strip
+policy applies only to a proven unassigned root. Foreign parents remain
+breadcrumb links. The open session's name is independent of the root/task label
+and lamp. Child pagination is parent-scoped, not checkout-scoped, on V1 and V2.
 
 Hierarchy node caches consume the ProjectIdentity revision even when no session
 field changes. Bounded ancestry reads retain acquisition-local admission sets:
@@ -63,6 +63,12 @@ current row, not the awaited response, governs continued ancestry traversal.
 Connection task projections replay admitted existing records and retire departed
 ones through the same recipient reconciliation as scalar facts. Relevant foreign
 ancestor changes and view replacement do not require a later task mutation.
+
+Task visibility is a separate persisted transition. Close increments a task's
+close revision and releases explicit-open flags without changing the task's
+anchors. A subsequent explicit session route or fresh activity can reopen the
+same ID, with the real session as the selected member. Old project defaults
+cannot reopen a closed task.
 
 ## Evidence-based session supervision
 

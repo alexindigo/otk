@@ -85,6 +85,7 @@ export default function ProjectTabs(props: {
   /** Guarded navigation; its accepted route reconciles the session's owning tab. */
   onOpen(id: string): boolean;
   onEmpty(): boolean;
+  onSelectTask(id: TaskRecord["id"]): Promise<void>;
   onCreateSession(task?: TaskRecord): Promise<void>;
   actions: TaskActions;
 }): import("solid-js").Element {
@@ -117,14 +118,11 @@ export default function ProjectTabs(props: {
   const select = ownedAction("tabs.select", (tab: InboxTab) => {
     if (tab.kind === "phantom") {
       if (props.onOpen(tab.id)) {
-        props.model.select({ kind: "session", id: tab.id });
+        props.model.select({ kind: "legacy", id: tab.id });
       }
       return;
     }
-    const id = props.model.sessionFor(tab.id);
-    if (id ? props.onOpen(id) : props.onEmpty()) {
-      props.model.select({ kind: "task", id: tab.id }, id);
-    }
+    return props.onSelectTask(tab.task.id);
   }, {
     arguments: {
       type: "object",
@@ -158,6 +156,7 @@ export default function ProjectTabs(props: {
     project: () => props.project,
     tasks,
     onEmpty: () => props.onEmpty(),
+    onOpen: (id) => props.onOpen(id),
   });
   const pin = ownedAction("task.pin", controls.pin, {
     arguments: { type: "string" },
@@ -211,6 +210,10 @@ export default function ProjectTabs(props: {
     context: { kind: "task", title: () => "Close task", destructive: true },
     enabled: (_ctx, target) => props.ready && !!target && taskAvailable(target),
   });
+  const addable = (target: SessionContextTarget) =>
+    target.sidecarId === props.project.sidecarId &&
+    props.model.entry(target.sessionID)?.hierarchy?.membership?.kind ===
+      "unassigned";
   ownedCommand(useCommandPorts(), {
     id: "task.add",
     title: "Add to task",
@@ -235,26 +238,21 @@ export default function ProjectTabs(props: {
         },
       },
       items: (target: SessionContextTarget & { taskID?: string }) =>
-        tasks().filter((task) =>
-          task.directory === target.directory &&
-          !task.sessions.includes(target.sessionID)
-        ).map(
-          (task) => ({
-            key: task.id,
-            title: `Add to task: ${task.name}`,
-            args: { ...target, taskID: task.id },
-          }),
-        ),
+        addable(target)
+          ? tasks().map(
+            (task) => ({
+              key: task.id,
+              title: `Add to task: ${task.name}`,
+              args: { ...target, taskID: task.id },
+            }),
+          )
+          : [],
       order: 20,
     },
     enabled: (_ctx, target?: SessionContextTarget & { taskID?: string }) =>
       props.ready &&
       !!target && (props.eligible?.(target) ?? true) &&
-      target?.sidecarId === props.project.sidecarId &&
-      tasks().some((task) =>
-        task.id === target.taskID && task.directory === target.directory &&
-        !task.sessions.includes(target.sessionID)
-      ),
+      addable(target) && tasks().some((task) => task.id === target.taskID),
     run: (_ctx, target: SessionContextTarget & { taskID?: string }) =>
       controls.add({
         task: tasks().find((task) => task.id === target.taskID)!,

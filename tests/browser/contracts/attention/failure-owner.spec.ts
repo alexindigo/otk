@@ -17,6 +17,18 @@ test(
       title: "Failure owner fixture",
     });
     await openSession(state, page, session.id);
+    // Settle the initial visit before inducing failures in the rename operation.
+    await expect.poll(() => {
+      const key = traffic.sent.find(({ frame }) =>
+        frame.method === "sessions.seen" &&
+        frame.params?.sessionID === session.id
+      )?.frame.ref?.key;
+      return !!key &&
+        traffic.received.some((frame) =>
+          frame.t === "request.result" && frame.ref?.key === key &&
+          (frame.outcome as { ok: boolean }).ok
+        );
+    }).toBe(true);
     await focusNotifications(page);
     const target = `[data-session="${session.id}"]`;
     const row = page.locator(target);

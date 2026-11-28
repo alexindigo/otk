@@ -117,10 +117,7 @@ export function register(
       );
       return rows.map((row) => ({
         ...row,
-        hierarchy: hierarchy.node(
-          row.id,
-          ctx.request?.view?.().tasksFollowParent,
-        ),
+        hierarchy: hierarchy.node(row.id),
       }));
     },
   });
@@ -158,10 +155,7 @@ export function register(
       hierarchy
         ? {
           ...item,
-          hierarchy: hierarchy.node(
-            item.id,
-            ctx.request?.view?.().tasksFollowParent,
-          ),
+          hierarchy: hierarchy.node(item.id),
         }
         : item
     ) ?? [];
@@ -204,10 +198,7 @@ export function register(
         timeCreated,
         ...(hierarchy
           ? {
-            hierarchy: hierarchy.node(
-              id,
-              ctx.request?.view?.().tasksFollowParent,
-            ),
+            hierarchy: hierarchy.node(id),
           }
           : {}),
       })),
@@ -268,10 +259,7 @@ export function register(
         ...session,
         ...(hierarchy && !purpose
           ? {
-            hierarchy: hierarchy.node(
-              id,
-              ctx.request?.view?.().tasksFollowParent,
-            ),
+            hierarchy: hierarchy.node(id),
           }
           : {}),
         load: { ...load, revision: 1, state: "complete" as const },
