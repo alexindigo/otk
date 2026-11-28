@@ -5,7 +5,7 @@ import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { readyMenuBox } from "../../pages/menus.ts";
-import { expandedFailure } from "../../pages/failure-geometry.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 test.use({ profile: "contract-visual-styles" });
 const tags = { tag: ["@visual", "@isolated"] };
 async function scene(page: Page, url: string, name: string) {
@@ -58,10 +58,16 @@ test(
         true,
       );
       await expect(page.locator(".otk-composer-notice")).toHaveCount(
-        operation === "feedback('pending')" || operation === "feedback('error')"
-          ? 1
-          : 0,
+        operation === "feedback('pending')" ? 1 : 0,
       );
+      if (operation === "feedback('error')") {
+        await expectOtkNotice(page, {
+          title: "Sending prompt failed",
+          reason: "Could not finish this action. Try again",
+          kind: "error",
+          lifetime: "sticky",
+        });
+      }
       if (operation !== "refreshNotice()") {
         await expect(page.locator(".otk-revert-restore"))
           .toBeAttached();
@@ -145,9 +151,19 @@ test(
       await expect(surface.getByRole("status")).not.toHaveText("");
       await expect(surface.getByRole("status")).toBeFocused();
       await page.evaluate("styleTest.settlePreference()");
-      await expect(surface.getByRole("alert")).not.toHaveText("");
-      await expandedFailure(page, `[data-preference-surface=${name}]`, before);
-      await page.evaluate("styleTest.settlePreference()");
+      const { close } = await expectOtkNotice(page, {
+        title: name === "theme"
+          ? "Saving theme failed"
+          : "Saving keyboard shortcuts failed",
+        reason: "OTK has no further details",
+        kind: "error",
+        lifetime: "sticky",
+      });
+      await expect(surface.getByRole("alert")).toHaveCount(0);
+      expect(await bounds(page, `[data-preference-surface=${name}]`)).toEqual(
+        before,
+      );
+      await close.click();
     }
   },
 );
@@ -175,8 +191,16 @@ test(
     await expect(page.locator("input").first()).toHaveValue("perf");
     expect(await bounds(page, ".otk-form")).toEqual(before);
     await page.evaluate("styleTest.feedback('error')");
-    await expect(page.getByRole("alert")).not.toHaveText("");
-    await expandedFailure(page, ".otk-form", before);
+    await expectOtkNotice(page, {
+      title: "Save task failed",
+      reason: "OTK has no further details",
+      kind: "error",
+      lifetime: "sticky",
+      inspectDetails: async (details) => {
+        await expect(details).not.toContainText("/secret/path");
+      },
+    });
+    expect(await bounds(page, ".otk-form")).toEqual(before);
     await expect(page.locator("body")).not.toContainText("/secret/path");
     await expect(page.locator("input").first()).not.toHaveAttribute("readonly");
   },
@@ -186,6 +210,18 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     await scene(page, state.url, "forms");
+    const nameInput = page.locator('input[name="taskName"]');
+    await nameInput.fill("");
+    await page.locator(".otk-form button[type=submit]").click();
+    await expect(nameInput).toBeFocused();
+    await expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    await expect(nameInput).toHaveAccessibleDescription("Fill in this field.");
+    await expect(page.locator("[data-form-calls]")).toHaveAttribute(
+      "data-form-calls",
+      "0",
+    );
+    await nameInput.fill("perf");
+    await expect(nameInput).not.toHaveAttribute("aria-invalid", "true");
     for (const name of ["notes", "kind"]) {
       const field = page.locator(
         name === "notes" ? 'textarea[name="notes"]' : 'button[name="kind"]',
@@ -200,7 +236,14 @@ test(
       await expect(page.locator("textarea")).toHaveAttribute("readonly", "");
       await expect(page.locator(".otk-select-value")).toHaveValue("Alpha");
       await page.evaluate(`styleTest.fieldFailure('${name}')`);
-      await expect(field).toHaveAttribute("aria-invalid", "true");
+      // A server operation rejection with a field hint is not client validation.
+      const { close } = await expectOtkNotice(page, {
+        title: "Save task failed",
+        reason: "OTK has no further details",
+        kind: "error",
+        lifetime: "sticky",
+      });
+      await expect(field).not.toHaveAttribute("aria-invalid", "true");
       const description = await field.evaluate((el) => {
         const ids = el.getAttribute("aria-describedby")!.split(" ");
         return {
@@ -210,13 +253,11 @@ test(
           ).filter((e) => e?.getAttribute("role") === "alert").length,
         };
       });
-      expect(description.errors).toBe(1);
+      expect(description.errors).toBe(0);
       if (name === "notes") expect(description.ids).toContain("notes-help");
-      await expect(page.getByRole("alert")).toHaveText(
-        /OTK has no further details/,
-      );
-      await expandedFailure(page, ".otk-form", before);
+      expect(await bounds(page, ".otk-form")).toEqual(before);
       await expect(page.locator("textarea")).toHaveValue("Keep this text");
+      await close.click();
     }
   },
 );
@@ -315,7 +356,9 @@ test(
     await page.evaluate("styleTest.holdMenu(true)");
     await page.getByRole("button", { name: "Reactive list menu", exact: true })
       .click();
-    const panel = page.locator(":popover-open:not(.otk-popover-tooltip)"),
+    const panel = page.locator(":popover-open").filter({
+        has: page.getByRole("menu"),
+      }),
       action = panel.locator('[data-context-command="list.one"]');
     const before = await readyMenuBox(panel, ["one", "two", "delete"]);
     await action.focus();
@@ -329,19 +372,19 @@ test(
     expect((await panel.boundingBox())!.width).toBe(before.width);
     expect((await panel.boundingBox())!.height).toBe(before.height);
     await page.evaluate("styleTest.settleMenu(true)");
-    await expect(panel.getByRole("alert")).toHaveText(
-      /OTK has no further details/,
-    );
-    await expect(panel.getByRole("alert")).toHaveCount(1);
     await expect(action).toBeFocused();
     expect((await panel.boundingBox())!.width).toBe(before.width);
-    const feedbackHeight = await panel.getByRole("alert").evaluate((el) =>
-      el.getBoundingClientRect().height +
-      parseFloat(getComputedStyle(el.parentElement!).rowGap)
-    );
-    expect((await panel.boundingBox())!.height).toBe(
-      before.height + feedbackHeight,
-    );
+    expect((await panel.boundingBox())!.height).toBe(before.height);
+    await expectOtkNotice(page, {
+      title: "one failed",
+      reason: "OTK has no further details",
+      kind: "error",
+      lifetime: "sticky",
+    });
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await page.getByRole("button", { name: "Reactive list menu", exact: true })
+      .click();
+    await expect(panel).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(panel).toHaveCount(0);
     await page.evaluate("styleTest.holdMenu(false)");

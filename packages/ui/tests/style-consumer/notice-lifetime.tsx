@@ -5,6 +5,7 @@ import {
   errorFeedback,
   type Feedback,
   type FeedbackOwner,
+  operationFailure,
   type RevertStrip,
   type SessionRevert,
   type SessionRevertState,
@@ -20,6 +21,7 @@ import { useCommandPorts } from "../../keyboard/context.tsx";
 import "./notice-lifetime.css" with { type: "text" };
 
 export default function NoticeLifetime(props: { structured?: boolean } = {}) {
+  const { commands, reportOperation } = useCommandPorts();
   let value: Feedback | undefined;
   const listeners = new Set<() => void>();
   const feedback: FeedbackOwner = {
@@ -34,9 +36,11 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
     clear() {},
   };
   styleTest.feedback = (mode) => {
-    value = mode === "error" && props.structured
+    value = mode === "error"
       ? errorFeedback(
-        "The requested change was refused. Your input is kept. Review the target and try again when it is available. END OF REASON",
+        props.structured
+          ? "The requested change was refused. Your input is kept. Review the target and try again when it is available. END OF REASON"
+          : "Could not finish this action. Try again",
         {
           actionLabel: "Sending prompt",
           target: {
@@ -55,6 +59,9 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
           : "Could not finish this action. Try again",
       };
     listeners.forEach((listener) => listener());
+    if (mode === "error" && value?.failure) {
+      reportOperation?.(operationFailure(value));
+    }
   };
   const drafts = createDrafts(solidState), write = drafts.writer("notice");
   const operation = solidState<SessionRevertState>({
@@ -84,18 +91,21 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
       prompt: { input: "Captured prompt", mode: "normal", parts: [], time: 1 },
     },
   });
-  styleTest.failRollback = () =>
+  styleTest.failRollback = () => {
+    const error = errorFeedback(
+      "The requested change was refused. Your input is kept. Review the target and try again when it is available. END OF REASON",
+      {
+        actionLabel: "Restoring prompts",
+        target: { label: "Retained conversation" },
+      },
+    );
     operation.update((state) => {
       state.pending = undefined;
       state.phase = "failed";
-      state.error = errorFeedback(
-        "The requested change was refused. Your input is kept. Review the target and try again when it is available. END OF REASON",
-        {
-          actionLabel: "Restoring prompts",
-          target: { label: "Retained conversation" },
-        },
-      );
+      state.error = error;
     });
+    reportOperation?.(operationFailure(error));
+  };
   const rollback: SessionRevert = {
     state: operation.state,
     matches: () => true,
@@ -146,7 +156,6 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
       }
     });
   };
-  const { commands } = useCommandPorts();
   onSettled(() =>
     commands.register({
       id: "session.restore",

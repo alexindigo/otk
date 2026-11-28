@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Locator } from "@playwright/test";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 
 test.use({ profile: "contract-visual-styles" });
 const themes = ["otk-dark", "otk-light", "otk-light-stone"];
+const expectedFailure = (
+  page: import("@playwright/test").Page,
+  title: string,
+) =>
+  expectOtkNotice(page, {
+    title,
+    reason: /END OF REASON$/,
+    kind: "error",
+    lifetime: "sticky",
+  });
 async function boxes(controls: Locator[]) {
   return await Promise.all(controls.map((control) =>
     control.evaluate((el) => {
@@ -53,20 +64,20 @@ for (const theme of themes) {
         );
         unchanged(idle, await boxes(controls));
         await page.evaluate(`styleTest.fieldFailure(${JSON.stringify(field)})`);
-        const alert = dialog.getByRole("alert");
-        await expect(alert).toHaveCount(1);
-        await expect(alert).toContainText("END OF REASON");
+        const { card } = await expectedFailure(page, "Saving task failed");
+        await expect(dialog.getByRole("alert")).toHaveCount(1);
         unchanged(idle, await boxes(controls));
         await expect(controls[1]).toHaveValue("Retained task name");
         await expect(controls[2]).toHaveValue("Retained description");
-        const failure = await alert.boundingBox(),
-          action = await controls[3].boundingBox();
-        expect(failure!.y).toBeGreaterThanOrEqual(action!.y + action!.height);
+        const failure = await card.boundingBox();
+        expect(failure!.y + failure!.height).toBeLessThanOrEqual(
+          page.viewportSize()!.height,
+        );
         if (field) {
-          const id = await controls[1].getAttribute("aria-describedby");
-          await expect(page.locator(`[id="${id}"]`)).toContainText(
-            "END OF REASON",
+          await expect(controls[1]).not.toHaveAccessibleDescription(
+            /END OF REASON/,
           );
+          await expect(controls[1]).not.toHaveAttribute("aria-invalid", "true");
           await info.attach(`stable-dialog-${theme}`, {
             body: await page.screenshot({ fullPage: true }),
             contentType: "image/png",
@@ -101,7 +112,7 @@ for (const theme of themes) {
     unchanged(idle, await boxes(controls));
     const pendingBounds = await boxes([label]);
     await page.evaluate('styleTest.fieldFailure("")');
-    await expect(page.getByRole("alert")).toContainText("END OF REASON");
+    await expectedFailure(page, "Renaming session failed");
     unchanged(idle, await boxes(controls));
     unchanged(pendingBounds, await boxes([label]));
     await expect(label).toHaveText("Original task");
@@ -140,15 +151,26 @@ for (const theme of themes) {
           ? 'styleTest.feedback("error")'
           : 'styleTest.fieldFailure("")',
       );
-      const alert = page.getByRole("alert");
-      await expect(alert).toHaveCount(1);
+      const { card } = await expectedFailure(
+        page,
+        surface === "rollback"
+          ? "Restoring prompts failed"
+          : surface === "standalone"
+          ? "Saving task failed"
+          : "Sending prompt failed",
+      );
+      await expect(card.getByRole("alert")).toHaveCount(1);
+      await expect(card.locator(".otk-popover-panel:popover-open")).toHaveCount(
+        0,
+      );
       if (surface === "rollback") {
-        await expect(alert).toContainText("Restoring prompts failed");
-        await expect(alert).not.toContainText("END OF REASON");
-        unchanged(idle, await boxes(controls));
-        await alert.locator(".otk-record-group-toggle").click();
+        const disclosure = page.locator(
+          ".otk-revert-group .otk-record-group-toggle",
+        );
+        await expect(disclosure).toBeVisible();
+        await disclosure.click();
+        await expect(disclosure).toHaveAttribute("aria-expanded", "true");
       }
-      await expect(alert).toContainText("END OF REASON");
       unchanged(idle, await boxes(controls));
       await expect(input).toHaveValue("Retained prompt draft");
       if (surface !== "standalone") {
@@ -186,7 +208,7 @@ for (const theme of themes) {
     await expect(page.locator("form")).toHaveAttribute("aria-busy", "true");
     unchanged(idle, await boxes(controls));
     await page.evaluate('styleTest.fieldFailure("taskName")');
-    await expect(page.getByRole("alert")).toContainText("END OF REASON");
+    await expectedFailure(page, "Saving task failed");
     unchanged(idle, await boxes(controls));
   });
 }

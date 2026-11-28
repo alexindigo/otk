@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 test.use({ profile: "contract-messages-public-ui" });
@@ -121,8 +122,14 @@ test(
     await page.locator("[data-ready]").click();
     const calls = await page.locator("[data-calls]").textContent();
     await field.click();
-    await expect(page.locator(".otk-visual-settings [role=alert]")).toHaveText(
-      /OTK has no further details/,
+    await expectOtkNotice(page, {
+      title: /Saving .*failed/,
+      reason: "OTK has no further details",
+      kind: "error",
+      lifetime: "sticky",
+    });
+    await expect(page.locator(".otk-visual-settings [role=alert]")).toHaveCount(
+      0,
     );
     await expect(field).toBeChecked();
     await expect(page.locator("[data-calls]")).toHaveText(calls!);
@@ -204,20 +211,16 @@ test(
       );
       await expect(page.locator('[data-crumb="tstv1-independent-6"]'))
         .toBeVisible();
-      const g = await input.evaluate((el) => {
+      // The current crumb owner reserves no feedback row for a valid edit.
+      // Keep testing the editor's containment at every viewport width.
+      await expect(page.locator(".otk-crumb-feedback")).toHaveCount(0);
+      const inside = await input.evaluate((el) => {
         const row = document.querySelector(".otk-breadcrumb-row")!,
           r = row.getBoundingClientRect(),
-          i = el.getBoundingClientRect(),
-          feedback = document.getElementById(
-            el.getAttribute("aria-describedby")!,
-          )!,
-          f = feedback.getBoundingClientRect();
-        return {
-          inside: i.top >= r.top - 1 && i.bottom <= r.bottom + 1,
-          feedbackVisible: f.top >= r.bottom - 1 && f.height >= 20,
-        };
+          i = el.getBoundingClientRect();
+        return i.top >= r.top - 1 && i.bottom <= r.bottom + 1;
       });
-      expect(g.inside && g.feedbackVisible).toBe(true);
+      expect(inside).toBe(true);
     }
     const crumb = page.locator('[data-crumb="tstv1-independent-4"]');
     await page.keyboard.press("Enter");
@@ -228,20 +231,17 @@ test(
     await page.locator("[data-reject-chip]").evaluate((el) =>
       (el as HTMLElement).click()
     );
-    await expect(page.getByRole("alert")).toBeVisible();
+    const notice = await expectOtkNotice(page, {
+      title: "Renaming session failed",
+      reason: "OTK has no further details",
+      kind: "error",
+      lifetime: "sticky",
+    });
     await expect(crumb.locator(".otk-rename-pending")).toHaveCount(0);
+    await expect(page.locator(".otk-crumb-feedback")).toHaveCount(0);
     await expect(crumb).toHaveAccessibleName(
       "Independent session 4 with a long title",
     );
-    await expect(page.getByRole("alert")).toContainText(
-      "Renaming session failed",
-    );
-    expect(
-      await page.getByRole("alert").evaluate((el) => {
-        const r = el.getBoundingClientRect();
-        return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
-          ?.closest("[role=alert]") === el;
-      }),
-    ).toBe(true);
+    await notice.close.click({ trial: true });
   },
 );
