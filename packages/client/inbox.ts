@@ -28,8 +28,9 @@ import { reportDiagnostic } from "./diagnostics.ts";
 import { checkoutLabel } from "./project-names.ts";
 import { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 import {
+  placeProjectRow,
+  projectBranchPlacement,
   type ProjectPlacement,
-  projectPlacement,
 } from "./project-placement.ts";
 import type { IntentGroups, RequestOptions } from "./requests.ts";
 
@@ -99,7 +100,7 @@ export interface InboxProject extends ProjectRecord, Partial<ProjectPlacement> {
   artwork?: "avatar" | "none";
   displayName?: string;
   parentLabel?: string;
-  /** A repo can be shown as context while its own independent policy is Inactive. */
+  /** The persisted intent when it differs from the row's placement. */
   inactivePolicy?: boolean;
   group?: "active" | "discovered" | "inactive" | "archived";
   /** Older injected projections without a source are tracked projects. */
@@ -174,31 +175,23 @@ export function projectHierarchy<
         topology: row.topology,
       }),
     };
-    const lifted = row.inactive &&
-      node.children.some((child) =>
-        ["active", "archived"].includes(projectGroup(child.project))
-      );
+    const placement = projectBranchPlacement(
+      row,
+      node.children.map((child) => child.project),
+    );
     const label = parentLabel ?? row.parentLabel;
     const key = JSON.stringify([
       presentation,
-      lifted,
+      placement,
       parentLabel ? depth : row.depth,
       label,
     ]);
     let cached = hierarchyRows.get(row);
     if (!cached || cached.key !== key) {
       const value = {
-        ...(lifted
-          ? {
-            ...row,
-            group: "active" as const,
-            section: "live" as const,
-            inactive: false,
-            inactivePolicy: true,
-          }
-          : parentLabel && (row.depth !== depth || row.parentLabel !== label)
-          ? { ...row, depth, parentLabel: label }
-          : row),
+        ...row,
+        ...placement,
+        ...(parentLabel && { depth, parentLabel: label }),
         ...presentation,
       };
       cached = { key, row: value };
@@ -259,20 +252,10 @@ export function inboxProjects(
     )
   ).map(
     (project) => {
-      const sessions = entries.filter((entry) =>
-        entry.directory === project.directory
-      );
       const status = statusFor(project.directory);
-      const inactive = project.inactive && status === "none";
       return {
         ...project,
         source: "tracked" as const,
-        group: inactive
-          ? "inactive" as const
-          : hasSessions(project.directory, sessions) || status !== "none"
-          ? "active" as const
-          : "discovered" as const,
-        inactive,
         status,
         unread: (stateFor(project.directory)?.counts.unseen ?? 0) > 0,
         timer: sidebarTimer(
@@ -307,7 +290,6 @@ export function inboxProjects(
     return {
       directory,
       source: "index",
-      group: "active",
       added: false,
       inactive: false,
       lastVisit: 0,
@@ -326,7 +308,6 @@ export function inboxProjects(
     .map((directory): InboxProject => ({
       directory,
       source: "template",
-      group: "discovered",
       added: false,
       inactive: false,
       lastVisit: 0,
@@ -338,21 +319,21 @@ export function inboxProjects(
       const summary = inbox.summaries?.[row.directory];
       const archived = summary?.archived === true;
       const entity = stateFor(row.directory);
-      const placement = projectPlacement({
+      const placement = placeProjectRow({
         lifecycle: summary,
         status: row.status,
         dependencies: entity?.dependencies,
         liveWork: entity?.liveWork,
         inactive: row.inactive,
-        hasSessions: row.group !== "discovered",
+        hasSessions: indexed.has(row.directory) || hasSessions(
+          row.directory,
+          entries.filter((entry) => entry.directory === row.directory),
+        ),
       });
       return {
         ...row,
         ...placement,
         dependencies: entity?.dependencies,
-        group: placement.section === "live"
-          ? "active" as const
-          : placement.section,
         unseenCount: entity?.counts.unseen ?? null,
         archived,
         topology: summary?.topology,
