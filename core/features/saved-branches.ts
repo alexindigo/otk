@@ -206,7 +206,7 @@ export function registerSavedBranches(rpc: RpcRegistry, harness: Harness, store:
       const current = await wait(ctx, core.getSession(p.sessionID, ctx.execution?.signal));
       if (current.revert?.boundaryID !== p.boundary) throw stale();
       const capture = await wait(ctx, snapshot(p.sessionID, { scope: { messageIDs: current.revert.messageIDs, validate: true } }, ctx.execution?.signal));
-      if (capture.session.revert?.boundaryID !== p.boundary || !sameIDs(current.revert.messageIDs, capture.session.revert?.messageIDs)) throw stale();
+      if (capture.session.revert?.boundaryID !== p.boundary) throw stale();
       const witness = JSON.stringify({ boundary: p.boundary, epoch: capture.clock.epoch, ids: current.revert.messageIDs, revisions: capture.revisions ?? {} });
       return localWrite(ctx, (tx) => {
         store.begin(owner, { ...p, session: p.sessionID, pending: true, witness }, tx);
@@ -278,7 +278,6 @@ export function registerSavedBranches(rpc: RpcRegistry, harness: Harness, store:
       const signal = ctx.execution?.signal;
       const valid = (page: MessagePage, ids: string[]) => {
         if (page.clock.epoch !== witness.epoch || page.session.revert?.boundaryID !== witness.boundary ||
-          !sameIDs(witness.ids, page.session.revert?.messageIDs) ||
           ids.some((id) => !Number.isSafeInteger(witness.revisions[id]) || witness.revisions[id] !== page.revisions?.[id])) throw stale();
       };
       let ordinal = p.drafts;
@@ -330,6 +329,8 @@ export function registerSavedBranches(rpc: RpcRegistry, harness: Harness, store:
           const ids = witness.ids.slice(i, i + MESSAGE_PAGE_SIZE);
           valid(await wait(ctx, snapshot(p.sessionID, { scope: { messageIDs: ids, validate: true } }, signal)), ids);
         }
+        const current = await wait(ctx, core.getSession(p.sessionID, signal));
+        if (current.revert?.boundaryID !== witness.boundary || !sameIDs(witness.ids, current.revert?.messageIDs)) throw stale();
         signal?.throwIfAborted();
         return localWrite(ctx, (tx) => store.finalize(owner, p.id, ordinal, tx), summary);
       } catch (cause) {

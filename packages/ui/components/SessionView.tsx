@@ -40,7 +40,6 @@ import ComposerTakeovers from "./ComposerTakeovers.tsx";
 import type { Preferences } from "@otk/protocol";
 import RevertGroup, { RevertConfirmation } from "./RevertGroup.tsx";
 import SavedBranches, {
-  RevertSendChoice,
   SavedBranchNotice,
 } from "./SavedBranches.tsx";
 import { ForkFact } from "./ForkNote.tsx";
@@ -400,7 +399,6 @@ export default function SessionView(props: {
   const noticed = () =>
     !!props.forkNote || !!feedback() || !!activationNotice() ||
     !!props.draftRecoveries?.length ||
-    !!props.branchHistory?.state.permanence ||
     rollbackPresentation().noticeRecovery ||
     !!props.branchHistory?.state.choice ||
     !!rollbackPresentation().branchFeedback;
@@ -410,10 +408,6 @@ export default function SessionView(props: {
       <Show when={props.branchHistory}>
         {(owner) => (
           <>
-            <RevertSendChoice
-              owner={owner()}
-              feedback={rollbackPresentation().permanenceFeedback}
-            />
             <SavedBranchNotice
               owner={owner()}
               feedback={rollbackPresentation().branchFeedback}
