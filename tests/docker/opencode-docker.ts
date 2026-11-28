@@ -26,6 +26,10 @@ import { waitFor } from "../support/opencode.ts";
 import { resources, withResources } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 import type { TerminalInfo } from "@otk/protocol";
+import { verifyProviderRelay } from "./provider-relay.ts";
+
+Deno.test("Providers sign in over real callbacks in isolated Podman and host mode", () =>
+  withResources("provider relay browser", verifyProviderRelay));
 
 async function assertOwner(path: string, uid: number) {
   const stat = await Deno.lstat(path);
