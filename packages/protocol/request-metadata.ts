@@ -5,6 +5,8 @@ export interface RequestMetadata {
   /** Bookkeeping is fallback feedback; feature-owned work is never projected
    * by the generic sink. Both leave the primary action's feedback intact. */
   readonly presentation?: "bookkeeping" | "feature-owned";
+  /** Typed input can contain credentials and is never checkpointed in the browser. */
+  readonly privatePayload?: true;
   /** Native request class this mutation settles, identified by `requestID`.
    * One connection admits one settlement per request, from any caller. */
   readonly settles?: "permission" | "input";

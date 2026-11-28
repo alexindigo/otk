@@ -22,6 +22,7 @@ import type { CatalogRpcMethods } from "./catalogs.ts";
 import type { FormsRpcMethods } from "./forms.ts";
 import type { SavedBranchesRpcMethods } from "./saved-branches.ts";
 import type { ProjectEditRpcMethods } from "./project-edit.ts";
+import type { ProviderRpcMethods } from "./providers.ts";
 import type { TerminalRpcMethods } from "./terminals.ts";
 import type { LocalFileRpcMethods } from "./local-files.ts";
 import type {
@@ -280,6 +281,7 @@ export interface RpcMethods
     SourceRpcMethods,
     SessionActionsRpcMethods,
     ProjectEditRpcMethods,
+    ProviderRpcMethods,
     RestoreRpcMethods,
     DigestsRpcMethods,
     ApprovalRpcMethods,

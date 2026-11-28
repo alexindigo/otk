@@ -48,6 +48,7 @@ export * from "./forms.ts";
 export * from "./identity.ts";
 export * from "./hash.ts";
 export * from "./project-edit.ts";
+export * from "./providers.ts";
 export * from "./terminals.ts";
 export * from "./local-files.ts";
 export type {

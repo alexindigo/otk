@@ -143,11 +143,14 @@ Settings lists templates without editing them. Add TOML files to
 [template example and fields](packages/harness-opencode-docker/README.md).
 Workspaces and shared config are live, read-write directories at the same paths
 in and out of the container. The private container home keeps native data and
-logins separate; the terminal panel remains a host shell.
+logins separate. The terminal panel opens host shells by default and also offers
+**New terminal in container**.
 
-Use the exact OpenCode login command from the startup log; it names
-`otk-oc-other` and the actual OpenCode port. Templates with Claude Code also
-offer `podman exec -it otk-oc-other claude auth login --claudeai`.
+Use **Settings > Providers** on an OpenCode V2 server to connect a provider,
+sign into an MCP server, or manage saved accounts. Credentials stay in the
+selected harness. The OpenCode TUI remains available with
+`podman exec -it otk-oc-other opencode`. Templates with Claude Code also offer
+`podman exec -it otk-oc-other claude auth login --claudeai`.
 `deno task test:docker` is the opt-in Podman integration tier.
 
 ### Upgrade from beta.1
@@ -328,7 +331,7 @@ ID. Enabled auto-approve policy is retired on deletion and is not restored.
 | # | Area                                       | Missing or limited                                                                                                                                                                                                                                                                                                                                                                                                        |
 | - | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 2 | M5 B: transcript                           | Whole-transcript copy/export. Existing selection Copy remains available.                                                                                                                                                                                                                                                                                                                                                  |
-| 3 | M5 C: status dialogs                       | MCP, LSP, formatter, provider-connect and plugin management/status dialogs.                                                                                                                                                                                                                                                                                                                                               |
+| 3 | M5 C: status dialogs                       | MCP status beyond sign-in, LSP, formatter and plugin management/status dialogs. Provider connections are available with OpenCode V2.                                                                                                                                                                                                                                                                                      |
 | 4 | M5 D: stash                                | Prompt stash management. Unsent browser drafts are retained separately.                                                                                                                                                                                                                                                                                                                                                   |
 | 5 | M5 E: changes                              | Full changes/diff viewer; inline tool diffs already render.                                                                                                                                                                                                                                                                                                                                                               |
 | 6 | M5 F: navigation                           | Quick session switcher. Use the project's Sessions view.                                                                                                                                                                                                                                                                                                                                                                  |

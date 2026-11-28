@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+  onCleanup,
+  Show,
+} from "solid-js";
+import { createForm, type ProviderControls } from "@otk/client";
+import type {
+  FormAnswer,
+  ProviderConnection,
+  ProviderIntegration,
+  ProviderLocation,
+  ProviderMethod,
+  ProviderStart,
+} from "@otk/protocol";
+import { solidState } from "../state/binding.ts";
+import {
+  ownedAction,
+  ownedCommand,
+  useCommandPorts,
+} from "../keyboard/context.tsx";
+import ActionButton from "../components/ActionButton.tsx";
+import CommandMenu from "../components/CommandMenu.tsx";
+import ListPicker from "../components/ListPicker.tsx";
+import { MoreIcon } from "../components/ChromeIcons.tsx";
+import { copyText } from "../clipboard.ts";
+import { tooltip } from "../components/tooltip.ts";
+import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
+import Form, { FormInput } from "../components/Form.tsx";
+import FormField from "../components/FormField.tsx";
+import Select from "../components/Select.tsx";
+import FeedbackStatus from "../components/FeedbackStatus.tsx";
+import "./provider-settings.css" with { type: "text" };
+
+interface ServerInput {
+  controls: ProviderControls;
+  target: ProviderLocation;
+  changed(): void;
+}
+interface ConnectInput extends ServerInput {
+  integration: ProviderIntegration;
+}
+interface AccountInput extends ConnectInput {
+  connection: Extract<
+    ProviderIntegration["connections"][number],
+    { kind: "credential" }
+  >;
+  action: "rename" | "remove" | "activate";
+}
+
+export function registerProviderDialogs(dialogs: DialogRegistry): void {
+  dialogs.register<ConnectInput>({
+    id: "provider-connect",
+    size: "form",
+    title: (p) => `Connect ${p.integration.name}`,
+    component: ConnectProvider,
+  });
+  dialogs.register<AccountInput>({
+    id: "provider-account",
+    size: "form",
+    title: (p) =>
+      `${
+        p.action === "rename"
+          ? "Rename"
+          : p.action === "remove"
+          ? "Remove"
+          : "Make active"
+      }: ${p.connection.label}`,
+    component: ProviderAccount,
+  });
+}
+
+export function ProviderSettings(props: {
+  controls: ProviderControls;
+  label: string;
+  directory?: string;
+  observe(listener: () => void): () => void;
+}) {
+  const { commands } = useCommandPorts();
+  const target = { directory: props.directory };
+  const list = props.controls.list(target);
+  const changed = () => {
+    void list.refresh();
+  };
+  const refresh = ownedAction("providers.refresh", () => list.refresh());
+  const refreshControl = commands.control(refresh.commandId, undefined, {
+    target: { label: props.label },
+    shown: () => !list.state.error,
+    unshown: "The provider list could not be refreshed.",
+    recovery: "Try refreshing the provider list again.",
+  });
+  onCleanup(props.observe(changed));
+  onCleanup(list.dispose);
+  changed();
+  const capture = (integration: ProviderIntegration): ConnectInput => ({
+    controls: props.controls,
+    target,
+    changed,
+    integration,
+  });
+  const visible = createMemo(list.visible);
+  const groups = createMemo(() => [{
+    key: "providers",
+    items: list.picker().map(({ integration, connected }) => ({
+      key: integration.id,
+      value: integration,
+      label: integration.name,
+      search: integration.id,
+      tag: connected ? "Connected" : integration.mcp ? "MCP" : undefined,
+      unavailable: integration.methods.length
+        ? undefined
+        : "No interactive connection methods",
+    })),
+  }]);
+  return (
+    <section
+      class="otk-provider-settings"
+      aria-label="Providers"
+    >
+      <h2>Providers</h2>
+      <Show when={list.state.error || list.state.loading}>
+        <FeedbackStatus
+          feedback={list.state.error ?? (list.state.loading
+            ? { kind: "pending", text: "Loading providers..." }
+            : undefined)}
+        />
+      </Show>
+      <Show when={list.state.error}>
+        <ActionButton
+          class="otk-pill"
+          action={refreshControl}
+          onFeedback={() => {/* The provider list owns its refresh result. */}}
+        >
+          Refresh providers
+        </ActionButton>
+      </Show>
+      <Show
+        when={!list.state.loading && !list.state.error &&
+          !visible().length}
+      >
+        <p>No providers connected</p>
+      </Show>
+      <For each={visible()} keyed={(row) => row.integration.id}>
+        {(row) => (
+          <article
+            class="otk-provider-group"
+            aria-label={row().integration.name}
+          >
+            <div class="otk-provider-row">
+              <h3 class="otk-control-label" title={row().integration.name}>
+                {row().integration.name}
+                {row().integration.mcp ? " (MCP)" : ""}
+              </h3>
+              <span class="otk-control-label" title={row().active?.label}>
+                {row().active?.label}
+              </span>
+              <span class="otk-provider-status">{row().connectionLabel}</span>
+              <ProviderRowMenu
+                input={capture(row().integration)}
+                connection={row().active}
+                integration
+              />
+            </div>
+            <For
+              each={row().otherAccounts}
+              keyed={(account) =>
+                account.kind === "credential" ? account.id : account.label}
+            >
+              {(account) => (
+                <div class="otk-provider-row otk-provider-account-row">
+                  <span class="otk-control-label" title={account().label}>
+                    {account().label}
+                  </span>
+                  <span class="otk-provider-status">
+                    {account().needsAuth ? "Sign-in needed" : "Saved account"}
+                  </span>
+                  <ProviderRowMenu
+                    input={capture(row().integration)}
+                    connection={account()}
+                  />
+                </div>
+              )}
+            </For>
+          </article>
+        )}
+      </For>
+      <div class="otk-provider-picker">
+        <ListPicker
+          label="Add provider"
+          trigger={<span>Add provider</span>}
+          triggerClass="otk-pill"
+          search="Search providers"
+          groups={groups()}
+          onPick={(integration) =>
+            void commands.run("dialog.open", {
+              id: "provider-connect",
+              input: capture(integration),
+            })}
+        />
+      </div>
+    </section>
+  );
+}
+
+function ProviderRowMenu(
+  props: {
+    input: ConnectInput;
+    connection?: ProviderConnection;
+    integration?: true;
+  },
+) {
+  const ports = useCommandPorts();
+  const kind = `provider-row-${createUniqueId()}`;
+  const label = () =>
+    props.integration ? props.input.integration.name : props.connection?.label;
+  const saved = () =>
+    props.connection?.kind === "credential" ? props.connection : undefined;
+  const canConnect = () =>
+    !!props.integration && props.input.integration.methods.length > 0;
+  for (
+    const [order, [action, title]] of ([
+      ["rename", "Rename"],
+      ["activate", "Make active"],
+      ["remove", "Remove"],
+    ] as const).entries()
+  ) {
+    ownedCommand(ports, {
+      id: `${kind}.${action}`,
+      title,
+      category: "Providers",
+      scope: "control",
+      context: { kind, order, destructive: action === "remove" },
+      enabled: () => !!saved() && (action !== "activate" || !props.integration),
+      run: () => {
+        const connection = saved();
+        if (!connection) return;
+        return ports.commands.run("dialog.open", {
+          id: "provider-account",
+          input: { ...props.input, connection, action },
+        });
+      },
+    });
+  }
+  ownedCommand(ports, {
+    id: `${kind}.connect`,
+    title: "Connect another account",
+    category: "Providers",
+    scope: "control",
+    context: {
+      kind,
+      order: 3,
+      title: () => props.connection ? "Connect another account" : "Connect",
+    },
+    enabled: canConnect,
+    run: () =>
+      ports.commands.run("dialog.open", {
+        id: "provider-connect",
+        input: props.input,
+      }),
+  });
+  return (
+    <Show when={saved() || canConnect()}>
+      <CommandMenu
+        label={`${
+          props.integration ? "Provider" : "Account"
+        } actions for ${label()}`}
+        trigger={<MoreIcon />}
+        targets={() => [{ kind, data: undefined }]}
+      />
+    </Show>
+  );
+}
+
+function ConnectProvider(props: DialogProps<ConnectInput>) {
+  const input = props.input;
+  const target = { ...input.target, integrationID: input.integration.id };
+  const signIn = input.controls.signIn(target, input.changed);
+  const close = ownedAction("providers.close-connect", () => props.close());
+  const closeControl = useCommandPorts().commands.control(
+    close.commandId,
+    undefined,
+    {
+      target: { label: input.integration.name },
+      shown: () => true, // The dialog's captured close port retires only this owner.
+      unshown: "The provider dialog did not close.",
+      recovery: "Try closing the provider dialog again.",
+    },
+  );
+  onCleanup(signIn.dispose);
+  const methods = input.integration.methods;
+  const [choice, choose] = createSignal("0");
+  const method = () => methods[Number(choice())];
+  const oauth = () => {
+    const attempt = signIn.state.attempt;
+    return attempt?.kind === "oauth" ? attempt : undefined;
+  };
+  const deviceCode = () => oauth()?.deviceCode;
+  const copy = ownedAction("providers.copy-device-code", async () => {
+    const code = deviceCode();
+    if (code) await copyText(code);
+  });
+  const copyControl = useCommandPorts().commands.control(
+    copy.commandId,
+    undefined,
+    {
+      target: { label: input.integration.name },
+      shown: () => true,
+      unshown: "The device code could not be copied.",
+      recovery: "Select and copy the device code manually.",
+    },
+  );
+  const start = (method: ProviderMethod, key: string, answer: FormAnswer) => {
+    const request: ProviderStart = method.kind === "key"
+      ? { ...target, kind: "key", key, answer }
+      : method.kind === "command"
+      ? { ...target, kind: "command", methodID: method.id }
+      : { ...target, kind: method.kind, methodID: method.id, answer };
+    return signIn.connect(request);
+  };
+  return (
+    <>
+      <Show
+        when={signIn.state.phase === "idle" ||
+          signIn.state.phase === "failed" || signIn.state.phase === "expired"}
+      >
+        <Select
+          label="Connection method"
+          options={methods.map((m, i) => ({
+            value: String(i),
+            label: m.label,
+          }))}
+          value={choice()}
+          onValue={choose}
+          readonly={signIn.state.pending}
+        />
+        <Show when={method()} keyed>
+          {(current) => (
+            <ProviderInputs
+              method={current}
+              pending={signIn.state.pending}
+              start={(key, answer) => start(current, key, answer)}
+            />
+          )}
+        </Show>
+      </Show>
+      <Show when={oauth()}>
+        {(details) => (
+          <>
+            <Show when={!deviceCode()}>
+              <p>{details().instructions}</p>
+            </Show>
+            <div class={deviceCode() ? "otk-provider-device" : undefined}>
+              <Show when={deviceCode()}>
+                {(code) => (
+                  <>
+                    <code class="otk-provider-code">{code()}</code>
+                    <ActionButton class="otk-pill" action={copyControl}>
+                      Copy
+                    </ActionButton>
+                  </>
+                )}
+              </Show>
+              <a
+                class="otk-pill"
+                {...tooltip("Open the provider's sign-in page in a new tab.")}
+                href={details().url}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open sign-in page
+              </a>
+            </div>
+            <Show when={details().mode === "code" || details().paste}>
+              <Form
+                title="Finish sign-in"
+                submitLabel="Complete sign-in"
+                pending={signIn.state.pending}
+                onSubmit={async (form) => {
+                  await signIn.complete(String(form.get("code") ?? ""));
+                }}
+              >
+                <label>
+                  <span class="otk-control-label">
+                    {details().paste ? "Callback URL" : "Authorization code"}
+                  </span>
+                  <FormInput
+                    name="code"
+                    type="password"
+                    required
+                    autocomplete="off"
+                  />
+                </label>
+              </Form>
+            </Show>
+          </>
+        )}
+      </Show>
+      <Show when={signIn.state.phase === "waiting"}>
+        <FeedbackStatus
+          feedback={{ kind: "pending", text: "Waiting for sign-in..." }}
+        />
+      </Show>
+      <Show when={signIn.state.phase === "complete"}>
+        <FeedbackStatus feedback={{ kind: "info", text: "Connected" }} />
+      </Show>
+      <Show when={signIn.state.error}>
+        <FeedbackStatus feedback={signIn.state.error} fullReason />
+      </Show>
+      <ActionButton class="otk-pill" action={closeControl}>
+        {signIn.state.phase === "complete" ? "Done" : "Cancel"}
+      </ActionButton>
+    </>
+  );
+}
+
+function ProviderInputs(props: {
+  method: ProviderMethod;
+  pending: boolean;
+  start(key: string, answer: FormAnswer): Promise<void>;
+}) {
+  const form = createForm(
+    {
+      id: "provider",
+      owner: { kind: "location", directory: "" },
+      directory: "",
+      title: props.method.label,
+      fields: "fields" in props.method ? props.method.fields ?? [] : [],
+    },
+    solidState,
+    {
+      getFormDraft: () => undefined,
+      saveFormDraft() {},
+      forgetFormDraft() {},
+    },
+  );
+  const derived = () => form.derive();
+  const [attempted, attempt] = createSignal(false);
+  return (
+    <Form
+      title="Connect provider"
+      submitLabel={props.method.kind === "oauth" ? "Start sign-in" : "Connect"}
+      pending={props.pending}
+      onSubmit={async (values) => {
+        attempt(true);
+        if (Object.keys(derived().issues).length) return;
+        await props.start(String(values.get("key") ?? ""), derived().answer);
+      }}
+    >
+      <Show when={props.method.kind === "key"}>
+        <label>
+          <span class="otk-control-label">API key</span>
+          <FormInput type="password" name="key" required autocomplete="off" />
+        </label>
+      </Show>
+      <Show
+        when={props.method.kind === "command" && props.method.command.join(" ")}
+      >
+        {(command) => (
+          <p>
+            Runs <code>{command()}</code> on this server.
+          </p>
+        )}
+      </Show>
+      <For each={derived().visible} keyed={(field) => field.key}>
+        {(field) => (
+          <div
+            class="otk-provider-field"
+            role="group"
+            aria-label={field().title || field().key}
+          >
+            <span
+              class="otk-control-label"
+              title={field().title || field().key}
+            >
+              {field().title || field().key}
+            </span>
+            <Show when={field().description}>
+              {(description) => <p>{description()}</p>}
+            </Show>
+            <FormField
+              field={field()}
+              draft={form.state.drafts[field().key] ?? {}}
+              value={derived().answer[field().key]}
+              onText={(value) => form.text(field().key, value)}
+              onValue={(value) => form.set(field().key, value)}
+              onChoice={(value) => form.pick(field().key, value)}
+              onCustomText={(value) => form.customText(field().key, value)}
+              onAddCustom={() => form.addCustom(field().key)}
+            />
+            <Show when={attempted() && derived().issues[field().key]}>
+              {(issue) => <FeedbackStatus validation={issue()} />}
+            </Show>
+          </div>
+        )}
+      </For>
+    </Form>
+  );
+}
+
+function ProviderAccount(props: DialogProps<AccountInput>) {
+  const input = props.input;
+  const account = input.controls.account(
+    {
+      ...input.target,
+      integrationID: input.integration.id,
+      connectionID: input.connection.id,
+    },
+    input.changed,
+  );
+  const label = input.action === "rename"
+    ? "Save name"
+    : input.action === "remove"
+    ? "Remove account"
+    : "Make active";
+  return (
+    <Form
+      title={label}
+      submitLabel={label}
+      pending={account.state.pending}
+      feedback={account.state.error}
+      onSubmit={async (values) => {
+        if (
+          await account.apply(
+            input.action === "rename"
+              ? { kind: "rename", label: String(values.get("label") ?? "") }
+              : { kind: input.action },
+          )
+        ) props.close();
+      }}
+    >
+      <Show when={input.action === "rename"}>
+        <label>
+          <span class="otk-control-label">Name</span>
+          <FormInput required name="label" value={input.connection.label} />
+        </label>
+      </Show>
+      <Show when={input.action === "remove"}>
+        <p>Remove this saved account from {input.integration.name}?</p>
+      </Show>
+      <Show when={input.action === "activate"}>
+        <p>Use this account for {input.integration.name}?</p>
+      </Show>
+    </Form>
+  );
+}
