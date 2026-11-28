@@ -98,3 +98,15 @@
     width: var(--popover-bound-width);
   }
 }
+.otk-tooltip-host {
+  display: contents;
+}
+.otk-popover-panel.otk-popover-tooltip {
+  pointer-events: none;
+  position-visibility: anchors-visible;
+  min-height: 0;
+  width: max-content;
+  max-width: min(22rem, var(--popover-bound-width));
+  overflow-wrap: anywhere;
+  font: var(--text-ui)/var(--line-ui) var(--font-ui);
+}

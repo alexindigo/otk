@@ -71,7 +71,9 @@ export function createFocusOwner(): FocusOwner {
   const empty = (node: Element | null | undefined) =>
     !node || node === doc?.body || node === doc?.documentElement;
   const protectedFocus = () =>
-    doc?.querySelector("dialog[open], :popover-open") ||
+    doc?.querySelector(
+      "dialog[open], :popover-open:not(.otk-popover-tooltip)",
+    ) ||
     doc?.getSelection()?.isCollapsed === false;
   const focusComposer = () => {
     const composer = home?.();

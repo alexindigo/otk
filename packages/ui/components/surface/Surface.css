@@ -119,6 +119,11 @@
   box-shadow: none;
   color: var(--otk-fg);
 }
+.otk-surface > .otk-surface-description {
+  flex: none;
+  padding-inline: var(--surface-slot-inset);
+  color: var(--otk-fg-2);
+}
 .otk-surface-panel > .otk-surface-title {
   padding: 0;
   gap: var(--space-2);
