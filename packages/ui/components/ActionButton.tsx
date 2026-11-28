@@ -25,6 +25,7 @@ export default function ActionButton(props: {
   title?: string;
   autofocus?: boolean;
   tooltip?: string;
+  statusDescription?: string;
   id?: string;
   inline?: { popup?: "dialog" | "menu"; description?: string };
   href?: string;
@@ -44,9 +45,13 @@ export default function ActionButton(props: {
 }): Element {
   const hints = commandHints(useCommandPorts());
   const help = () =>
-    props.action.command
-      ? hints.tooltip(props.action.command)
-      : props.tooltip ?? props.inline?.description ?? props.title;
+    [
+      props.action.command
+        ? hints.tooltip(props.action.command)
+        : props.tooltip ?? props.inline?.description ?? props.title,
+      props.statusDescription,
+    ]
+      .filter(Boolean).join(" ") || undefined;
   const [pending, setPending] = createSignal(false);
   const report = useOperationReporter();
   const [revision, setRevision] = createSignal(0);
