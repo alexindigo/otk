@@ -127,7 +127,7 @@ test.describe("project catalog", () => {
     }
     frames.release();
     await expect(start).toHaveText(
-      "No sessions yet. Start one with + Session.",
+      "No sessions yet. Start a new session.",
     );
     await expect.poll(plays).toEqual([]);
     await expect(field).not.toHaveCSS("background-color", tint);

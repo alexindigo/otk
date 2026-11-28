@@ -49,6 +49,7 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import UsageCost from "./UsageCost.tsx";
 import { ChevronIcon, PlusIcon } from "./ChromeIcons.tsx";
 import {
+  commandHints,
   ownedAction,
   ownedCommand,
   selectionFocus,
@@ -112,6 +113,9 @@ export default function ProjectTabs(props: {
 }): import("solid-js").Element {
   const ports = useCommandPorts();
   const { commands } = ports;
+  const hints = commandHints(ports);
+  const newSessionLabel = () =>
+    active() ? "New session in this task" : "New session in this project";
   const discoveredPageLocation = nativeAttributes(() =>
     location({ class: "otk-discovered-crumb", current: true })
   );
@@ -604,6 +608,33 @@ export default function ProjectTabs(props: {
         data-trail-kind={discoveredSelected() ? "discovered" : "task"}
         ref={(node) => pickerAnchor = node}
       >
+        <div class="otk-crumb-primary">
+          <Show when={props.ready && !discoveredSelected()}>
+            <ActionButton
+              class="otk-icon-button otk-new-session"
+              label={newSessionLabel()}
+              tooltip={hints.title("session.new", newSessionLabel())}
+              action={action(() =>
+                run(createSession(), "Creating session", active()?.id)
+              )}
+            >
+              <PlusIcon />
+            </ActionButton>
+          </Show>
+          <Show
+            when={props.ready && discoveredSelected() &&
+              edit(currentTarget())?.kind === "add"}
+          >
+            <ActionButton
+              class="otk-crumb-add"
+              tooltip="Add to task - move this session and its helpers into a task."
+              ref={(element) => addAnchor = element}
+              action={action(() => startPicker(currentTarget()!, addAnchor))}
+            >
+              <AddToTaskIcon /> {ADD_TO_TASK}
+            </ActionButton>
+          </Show>
+        </div>
         <nav class="otk-task-crumbs" aria-label="Task sessions">
           <Show when={discoveredSelected()}>
             <Show
@@ -696,30 +727,6 @@ export default function ProjectTabs(props: {
               </Show>
             </output>
           </MetaItem>
-          <Show when={props.ready && !discoveredSelected()}>
-            <ActionButton
-              class="otk-crumb-add otk-new-session"
-              tooltip="New session - start a conversation in the current project."
-              action={action(() =>
-                run(createSession(), "Creating session", active()?.id)
-              )}
-            >
-              <PlusIcon /> Session
-            </ActionButton>
-          </Show>
-          <Show
-            when={props.ready && discoveredSelected() &&
-              edit(currentTarget())?.kind === "add"}
-          >
-            <ActionButton
-              class="otk-crumb-add"
-              tooltip="Add to task - move this session and its helpers into a task."
-              ref={(element) => addAnchor = element}
-              action={action(() => startPicker(currentTarget()!, addAnchor))}
-            >
-              <AddToTaskIcon /> {ADD_TO_TASK}
-            </ActionButton>
-          </Show>
         </MetaRow>
       </div>
       <TaskPicker
