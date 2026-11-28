@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import { scrollTranscript } from "../../pages/transcript.ts";
@@ -14,10 +15,19 @@ test.describe("independent control", () => {
     const strip = page.getByRole("region", { name: "Project tabs" });
     await strip.getByRole("tab", { name: /Independent task/ }).click();
     await expect.soft(strip.getByRole("alert")).toHaveCount(0);
-    const cards = page.locator(".otk-toast");
-    await expect(cards).toHaveCount(1);
-    await cards.getByRole("button", { name: "Dismiss notification" }).click();
-    await expect(cards).toHaveCount(0);
+    const stack = page.getByRole("region", {
+      name: "Notifications",
+      exact: true,
+    });
+    const { close } = await expectOtkNotice(page, {
+      title: "Changing session tabs failed",
+      reason: "OTK has no further details",
+      kind: "error",
+      lifetime: "sticky",
+    });
+    await expect(stack.locator(".otk-toast")).toHaveCount(1);
+    await close.click();
+    await expect(stack.locator(".otk-toast")).toHaveCount(0);
   });
 });
 
