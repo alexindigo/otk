@@ -77,7 +77,15 @@ test(
 );
 
 async function scenario(page: Page) {
-  const state = { next: false, down: false, attempts: 0, documents: 0 };
+  const state = {
+    next: false,
+    down: false,
+    healthUp: false,
+    probes: 0,
+    holdProbe: undefined as Promise<void> | undefined,
+    attempts: 0,
+    documents: 0,
+  };
   let socket: WebSocketRoute | undefined;
   const welcomes: { build: string; instance: string }[] = [];
   await page.routeWebSocket("**/api/ws", (client) => {
@@ -97,7 +105,12 @@ async function scenario(page: Page) {
     });
     client.onClose(() => void server.close());
   });
-  await page.route(/\/api\/(session|health)(?:\?|$)/, (route) => {
+  await page.route(/\/api\/(session|health)(?:\?|$)/, async (route) => {
+    if (new URL(route.request().url()).pathname.endsWith("/health")) {
+      state.probes++;
+      await state.holdProbe;
+      if (state.healthUp) return route.continue();
+    }
     if (!state.down) return route.continue();
     if (new URL(route.request().url()).pathname.endsWith("/session")) {
       state.attempts++;
@@ -312,29 +325,47 @@ for (const [theme, preference] of Object.entries(themes)) {
       );
       await expect(toast).toHaveCount(1);
       await expect(toast).toContainText("Can't reach OTK");
-      await expect(toast).toContainText("Retrying. Drafts are kept.");
-      await shot(page, info, "unreachable", theme);
+      await expect(toast).toContainText(/Checking again in \d+s/);
       await toast.evaluate((el) => el.dataset.mark = "same-toast");
       const attempts = state.attempts;
       await expect.poll(() => state.attempts, { timeout: 25_000 })
         .toBeGreaterThanOrEqual(attempts + 2);
       await expect(toast).toHaveCount(1);
       await expect(toast).toHaveAttribute("data-mark", "same-toast");
-      await toast.getByRole("button", { name: "Reload", exact: true }).click();
+      await expect(page.locator(footer)).toContainText(
+        "Checking connection...",
+      );
       await expect(toast).toContainText(
-        "Still unreachable. Page not reloaded.",
+        /Checking again in [4-9]s|Checking again in 10s/,
       );
-      await expect(page.locator(footer)).not.toContainText(
-        "Still unreachable. Page not reloaded.",
-      );
-      await expect(page.locator(footer)).toContainText("Reload available");
+      await shot(page, info, "unreachable", theme);
+      const probes = state.probes;
+      let release!: () => void;
+      state.holdProbe = new Promise<void>((resolve) => release = resolve);
+      const probe = page.waitForRequest("**/api/health", { timeout: 1500 });
+      await toast.getByRole("button", { name: "Reload", exact: true }).click();
+      await probe;
+      await expect(toast).toContainText("Checking now");
+      expect(state.probes).toBe(probes + 1);
+      state.holdProbe = undefined;
+      release();
+      await expect(toast).toContainText(/Checking again in \d+s/);
+      await expect(prompt).toHaveValue("Draft stays while offline");
+      expect(state.documents).toBe(documents);
+      // Restore HTTP health only. A socket welcome must not be necessary to
+      // signal that the document is reachable again.
+      state.healthUp = true;
+      await expect(toast).toContainText("OTK is back", { timeout: 12_000 });
+      await expect(toast).toHaveAttribute("data-mark", "same-toast");
+      await expect(toast.getByRole("button", { name: "Reload", exact: true }))
+        .toBeVisible();
       await expect(page.locator("body")).toHaveAttribute(
         "data-mark",
         "same-page",
       );
       await expect(prompt).toHaveValue("Draft stays while offline");
       expect(state.documents).toBe(documents);
-      await shot(page, info, "refused", theme);
+      await shot(page, info, "back", theme);
       state.down = false;
       state.next = true;
       // The production backoff can already have reached its 30-second cap.
@@ -343,3 +374,31 @@ for (const [theme, preference] of Object.entries(themes)) {
     },
   );
 }
+
+test(
+  "transport.server-change-dismissal stops the outage health probe",
+  { tag },
+  async ({ isolatedState, page }) => {
+    const { state, disconnect } = await scenario(page);
+    const session = await isolatedState.native<{ id: string }>(
+      "/session",
+      "POST",
+      { title: "Dismissed outage" },
+    );
+    await openSession(isolatedState, page, session.id);
+    state.down = true;
+    await disconnect();
+    const toast = page.locator(serverToast);
+    await expect(toast).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => state.probes).toBeGreaterThan(0);
+    await expect(toast).toContainText(/Checking again in \d+s/);
+    await toast.getByRole("button", { name: "Dismiss notification" }).click();
+    const probes = state.probes;
+    state.healthUp = true;
+    await page.evaluate(() => globalThis.dispatchEvent(new Event("online")));
+    await throughDuration(2500, async () => {
+      expect(state.probes).toBe(probes);
+      expect(await toast.count()).toBe(0);
+    });
+  },
+);

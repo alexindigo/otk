@@ -9,6 +9,7 @@ import {
   type Element,
   For,
   onCleanup,
+  onSettled,
   Show,
 } from "solid-js";
 import {
@@ -21,9 +22,12 @@ import {
   type EntityStateStore,
   lamp,
   type Note,
+  noteServerCheck,
   notificationBody,
   notificationFailure,
   notificationSessionLabel,
+  observeTime,
+  remaining as remainingTime,
   type Selection,
 } from "@otk/client";
 import { entityKey } from "@otk/protocol";
@@ -41,6 +45,18 @@ import { sessionTargetOpenControl } from "./session-open.ts";
 import StatusLight from "./StatusLight.tsx";
 import { MetaItem, MetaRow } from "./MetaRow.tsx";
 import { ProjectAvatar } from "./ProjectChip.tsx";
+import TimeText from "./TimeText.tsx";
+
+function CheckCountdown(props: { at: number }): Element {
+  const [now, setNow] = createSignal(Date.now());
+  onSettled(() => observeTime(250, setNow));
+  return (
+    <span aria-live="off">
+      Checking again in <TimeText time={remainingTime(props.at - now(), "second")} />
+    </span>
+  );
+}
+
 export default function Toasts(
   props: {
     model: ToastsModel;
@@ -128,6 +144,11 @@ export default function Toasts(
             const item = () => slot().item;
             const vacant = () => slot().vacant;
             const note = () => item().note;
+            const check = () => noteServerCheck(note());
+            const nextCheck = () => {
+              const value = check();
+              return value?.kind === "waiting" ? value.nextCheckAt : undefined;
+            };
             const failure = createMemo(() => notificationFailure(note()));
             const signal = () => {
               switch (note().kind) {
@@ -285,9 +306,9 @@ export default function Toasts(
                 }}
               </Show>
             );
-            const urgent = () => note().kind === "server" ||
+            const urgent = () => !check() && (note().kind === "server" ||
               note().lifetime === "sticky" && !!note().operation ||
-              note().kind === "error" && !note().operation;
+              note().kind === "error" && !note().operation);
             const anchor = `--otk-toast-${
               createUniqueId().replace(/[^a-zA-Z0-9-]/g, "")
             }`;
@@ -322,11 +343,12 @@ export default function Toasts(
                   <span class="otk-toast-lead">
                     <Show
                       when={session()}
-                      fallback={urgent() || signal() === "error" ||
-                          signal() === "warning"
-                        ? <AlertIcon />
-                        : note().kind === "done"
+                      fallback={check()?.kind === "back" ||
+                          note().kind === "done"
                         ? <CheckIcon />
+                        : urgent() || signal() === "error" ||
+                            signal() === "warning"
+                        ? <AlertIcon />
                         : <ActivityIcon />}
                     >
                       {(ref) => (
@@ -443,7 +465,13 @@ export default function Toasts(
                         {(text) => <p class="otk-toast-body">{text()}</p>}
                       </Show>
                       <Show when={preview()}>
-                        {(text) => <p class="otk-toast-body">{text()}</p>}
+                        {(text) => (
+                          <p class="otk-toast-body">
+                            <Show when={nextCheck()} fallback={text()}>
+                              {(at) => <CheckCountdown at={at()} />}
+                            </Show>
+                          </p>
+                        )}
                       </Show>
                       <Show when={(failure()?.count ?? 0) > 1}>
                         <p class="otk-toast-body">

@@ -39,7 +39,9 @@ export function connectionFeedback(
   if (problem) {
     return {
       kind: "info",
-      text: "Reload available",
+      text: problem.outage && problem.outage.check.kind !== "back"
+        ? "Checking connection..."
+        : "Reload available",
       action: reload && { label: SERVER_RELOAD_LABEL, run: reload },
     };
   }

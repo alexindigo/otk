@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Note } from "./notifications.ts";
 import {
+  SERVER_DISMISS_OUTAGE,
   SERVER_RELOAD,
   SERVER_RELOAD_LABEL,
+  type ServerCheck,
   serverProblem,
 } from "./server-continuity.ts";
 import type { SidecarState } from "./sidecars.ts";
+
+export function noteServerCheck(note: Note): ServerCheck | undefined {
+  return note.kind === "server"
+    ? note.detail as ServerCheck | undefined
+    : undefined;
+}
 
 export function serverNote(
   { id, label, continuity }: Pick<SidecarState, "id" | "label" | "continuity">,
@@ -21,12 +29,26 @@ export function serverNote(
       lifetime: "sticky",
       title: problem.title,
       body: problem.refusal ?? problem.body,
+      ...(problem.outage && {
+        // Copy the plain facts out of the reactive sidecar replica.
+        detail: { ...problem.outage.check },
+        dismissAction: {
+          label: "Dismiss notification",
+          command: SERVER_DISMISS_OUTAGE,
+          args: { sidecarId: id, since: problem.outage.since },
+        },
+      }),
       dismissalKey: problem.key,
       actions: [{
         label: SERVER_RELOAD_LABEL,
         command: SERVER_RELOAD,
         args: { sidecarId: id },
         default: true,
+        ...(problem.outage && {
+          description: problem.outage.check.kind === "back"
+            ? "Reload this page and keep your drafts."
+            : "Check the connection now without reloading.",
+        }),
       }],
     };
   }

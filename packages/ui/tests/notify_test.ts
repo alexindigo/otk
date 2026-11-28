@@ -42,7 +42,14 @@ Deno.test("persistent server delivery dedupes retries and honors dismissal until
   const { model, stop } = registerToastChannel(hub);
   try {
     const sidecar = { id: "local", label: "This server" };
-    const outage = { kind: "unreachable", since: 10 } as const;
+    const outage = {
+      kind: "unreachable",
+      since: 10,
+      outage: {
+        since: 10,
+        check: { kind: "waiting", nextCheckAt: 1000, attempts: 0 },
+      },
+    } as const;
     const offline = { ...sidecar, continuity: outage };
     servers.update([offline]);
     const first = model.state.items[0];
@@ -53,8 +60,11 @@ Deno.test("persistent server delivery dedupes retries and honors dismissal until
     assertEquals(model.state.items.length, 1);
     first.delivery.dismiss();
     servers.update([{
-      ...offline,
-      continuity: { ...outage, refused: "Probe failed" },
+      ...sidecar,
+      continuity: {
+        kind: "live",
+        outage: { since: 10, check: { kind: "back", attempts: 1 } },
+      },
     }]);
     assertEquals(model.state.items.length, 0);
     servers.update([{

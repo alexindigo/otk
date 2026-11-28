@@ -10,14 +10,16 @@ import { RequestTracker } from "./requests.ts";
 import type { Operation, RequestOptions } from "./requests.ts";
 import type { RequestTrackerOptions } from "./requests.ts";
 
-/** Check the serving HTTP endpoint before a browser reload, without reading its body. */
+/** Check the serving HTTP endpoint, without waiting for its body. */
 export function serverReachable(
   base: URL,
   fetcher: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  const timeout = AbortSignal.timeout(5000);
   return fetcher(new URL("health", base), {
     cache: "no-store",
-    signal: AbortSignal.timeout(5000),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   }).then((response) => response.ok, () => false);
 }
 
@@ -164,6 +166,9 @@ export class HttpRequests {
   }
   policy(value: NonNullable<HttpRequestsOptions["policy"]>): void {
     this.#policy = value;
+  }
+  reachable(signal: AbortSignal): Promise<boolean> {
+    return serverReachable(this.options.base, this.options.fetcher, signal);
   }
   /** Read-only bootstrap observation ends on a reported transport failure.
    * Mutations keep their existing receipt/recovery semantics and never use this. */
