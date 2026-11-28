@@ -500,6 +500,8 @@ export function createShellState(
     reportOperation: o.reportOperation,
     title: (target) =>
       resources.entry(target.sidecarId, target.sessionID)?.title,
+    deleted: (target) =>
+      !!resources.entry(target.sidecarId, target.sessionID)?.deleted,
     factory: solidState,
   });
   reload.register("rename", rename);
@@ -539,7 +541,8 @@ export function createShellState(
   });
   createEffect(() => {
     const target = rename.state.editing;
-    return target && resources.entry(target.sidecarId, target.sessionID)?.title;
+    const entry = target && resources.entry(target.sidecarId, target.sessionID);
+    return [entry?.title, entry?.deleted];
   }, () => rename.observe());
   createEffect(() => {
     const target = projectRename.state.editing;

@@ -39,6 +39,8 @@ export default function Form(
     /** Read-only probes capture a value but do not lock the user's next edit. */
     editableWhilePending?: boolean;
     feedback?: import("@otk/client").Feedback | null;
+    /** The submitted operation publishes its own rejection. */
+    submitFailure?: "feature-owned";
     onCancel?(): Promise<void>;
     children: Element;
     onSubmit(form: FormData): Promise<void>;
@@ -105,7 +107,9 @@ export default function Form(
       if (focus) queueMicrotask(() => status?.focus());
       await work;
     } catch (cause) {
-      report(cause, { actionLabel: props.submitLabel });
+      if (props.submitFailure !== "feature-owned") {
+        report(cause, { actionLabel: props.submitLabel });
+      }
     }
   };
   return (

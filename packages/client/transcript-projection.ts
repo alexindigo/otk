@@ -158,12 +158,13 @@ function insert(
   ids: string[],
   id: string,
   read: (id: string) => Message,
+  order = compare,
 ): string[] {
   const result = [...ids];
   let low = 0, high = result.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    if (compare(read(result[middle]), read(id)) < 0) low = middle + 1;
+    if (order(read(result[middle]), read(id)) < 0) low = middle + 1;
     else high = middle;
   }
   result.splice(low, 0, id);
@@ -218,6 +219,17 @@ export function createTranscriptProjection(): TranscriptProjection {
   const parts = new Map<string, Map<string, number>>();
   const witnesses = new Map<string, { epoch: string; revision: number }>();
   const sends = new Map<string, PendingSend>();
+  // Local rows follow acquired source until a native message supplies their
+  // chronology. This rank never enters a Message or the reload checkpoint.
+  const provisional = new Map<string, number>();
+  let sendRank = 0;
+  const localOrder = (a: string, b: string): number | undefined => {
+    const left = provisional.get(a), right = provisional.get(b);
+    if (left === undefined) return right === undefined ? undefined : -1;
+    return right === undefined ? 1 : left - right;
+  };
+  const compareProjected = (a: Message, b: Message): number =>
+    localOrder(a.id, b.id) ?? compare(a, b);
   const localParts = new Set<string>();
   // A parked warm body stays in the canonical map but owns no ordered row or
   // reply segment until a native cursor acquires its interval again.
@@ -271,6 +283,18 @@ export function createTranscriptProjection(): TranscriptProjection {
   let recordOrder: readonly string[] | undefined, recordsDirty = true;
   let gaps: readonly CoverageGap[] = [];
   const read = (id: string) => state.messagesByID[id];
+  const nativeTail = () => {
+    const ids = state.messageIDs, last = ids.at(-1);
+    if (last === undefined || !provisional.has(last)) return read(last ?? "");
+    // The provisional suffix must not hide native appends from the viewport.
+    let low = 0, high = ids.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (provisional.has(ids[mid])) high = mid;
+      else low = mid + 1;
+    }
+    return read(ids[low - 1] ?? "");
+  };
   const boundary = () => {
     const id = unfinishedOrder.at(-1);
     return id === undefined ? Infinity : unfinishedClocks.get(id)!;
@@ -281,7 +305,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     while (low < high) {
       const mid = (low + high) >>> 1;
       const order = clocks.get(result[mid])! - clocks.get(id)! ||
-        result[mid].localeCompare(id);
+        (localOrder(result[mid], id) ?? result[mid].localeCompare(id));
       if (order < 0) low = mid + 1;
       else high = mid;
     }
@@ -297,7 +321,11 @@ export function createTranscriptProjection(): TranscriptProjection {
     }
     return low;
   };
-  const header = (previous: Message | undefined, next: Message | undefined) => {
+  const header = (
+    previous: Message | undefined,
+    next: Message | undefined,
+    promoted: boolean,
+  ) => {
     const oldTurn = previous?.role === "assistant"
       ? previous.replyTo
       : undefined;
@@ -307,7 +335,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     const newUnfinished = next && ((next.role === "assistant" &&
       !isAssistantTerminal(next)) || hasActiveRecord(next));
     if (
-      previous?.role === next?.role &&
+      !promoted && previous?.role === next?.role &&
       previous?.time.created === next?.time.created &&
       previous?.sourceOrder === next?.sourceOrder &&
       (previous?.role !== "user" || next?.role !== "user" ||
@@ -334,7 +362,10 @@ export function createTranscriptProjection(): TranscriptProjection {
       touched.add(previous.id);
     }
     if (next && isRealPrompt(next)) {
-      userClocks.set(next.id, next.sourceOrder ?? next.time.created);
+      const time = provisional.has(next.id)
+        ? Infinity
+        : next.sourceOrder ?? next.time.created;
+      userClocks.set(next.id, time);
       userOrder = ordered(userOrder, next.id, userClocks);
       touched.add(next.id);
     }
@@ -363,10 +394,9 @@ export function createTranscriptProjection(): TranscriptProjection {
       const prompt = message.role !== "user" && message.replyTo
         ? read(message.replyTo)
         : undefined;
-      const anchor =
-        prompt && (sends.has(prompt.id) || compare(message, prompt) < 0)
-          ? prompt
-          : undefined;
+      const anchor = prompt && compareProjected(message, prompt) < 0
+        ? prompt
+        : undefined;
       return { message: anchor ?? message, reply: anchor ? 1 : 0 };
     };
     const target = position(key);
@@ -375,8 +405,8 @@ export function createTranscriptProjection(): TranscriptProjection {
     while (low < high) {
       const mid = (low + high) >>> 1, other = position(keys[mid]);
       if (
-        (compare(other.message, target.message) || other.reply - target.reply) <
-          0
+        (compareProjected(other.message, target.message) ||
+          other.reply - target.reply) < 0
       ) low = mid + 1;
       else high = mid;
     }
@@ -592,12 +622,18 @@ export function createTranscriptProjection(): TranscriptProjection {
       new Map(message.parts.map((part, i) => [part.id, i])),
     );
   };
-  // Only source admission can commit input. Decorations and derived clocks
-  // rebuild the same message too, but are not evidence that native accepted it.
-  const put = (message: Message, preservePartIndex = false, native = false) => {
+  // A native part proves delivery, but only a native message proves chronology.
+  // Decorations and derived clocks establish neither.
+  const put = (
+    message: Message,
+    preservePartIndex = false,
+    evidence?: "message" | "part",
+  ) => {
+    const promoted = evidence === "message" &&
+      provisional.delete(message.id);
     const send = sends.get(message.id);
-    if (send && message.role === "user") {
-      if (native) {
+    if (send && evidence && message.role === "user") {
+      if (send.phase !== "committed") {
         sends.set(message.id, {
           ...send,
           phase: "committed",
@@ -605,18 +641,14 @@ export function createTranscriptProjection(): TranscriptProjection {
           retry: undefined,
         });
       }
-      message = {
-        ...message,
-        sourceOrder: send.message.sourceOrder,
-        parts: native && !message.parts.length && localParts.has(message.id)
-          ? send.message.parts
-          : message.parts,
-      };
+      if (!message.parts.length && localParts.has(message.id)) {
+        message = { ...message, parts: send.message.parts };
+      }
     }
     const previous = read(message.id),
       oldKey = previous && entryKey(previous),
       key = entryKey(message);
-    if (previous === message) return;
+    if (previous === message && !promoted) return;
     witnesses.delete(message.id);
     if (parked.has(message.id)) {
       state.messagesByID[message.id] = message;
@@ -625,14 +657,16 @@ export function createTranscriptProjection(): TranscriptProjection {
       }
       return;
     }
-    const last = read(state.messageIDs.at(-1) ?? "");
-    if (!replacing && !previous && last && compare(last, message) < 0) {
-      state.appendRevision++;
+    if (!replacing && !previous) {
+      const last = provisional.has(message.id)
+        ? read(state.messageIDs.at(-1) ?? "")
+        : nativeTail();
+      if (last && compareProjected(last, message) < 0) state.appendRevision++;
     }
     if (previous?.role === "context" || message.role === "context") {
       recordsDirty = true;
     }
-    header(previous, message);
+    header(previous, message, promoted);
     state.messagesByID[message.id] = message;
     if (!preservePartIndex && previous?.parts !== message.parts) {
       indexParts(message);
@@ -658,12 +692,15 @@ export function createTranscriptProjection(): TranscriptProjection {
         time,
       });
     }
-    const reordered = !previous || compare(previous, message) !== 0;
+    const reordered = promoted || !previous ||
+      previous.sourceOrder !== message.sourceOrder ||
+      compare(previous, message) !== 0;
     if (reordered) {
       state.messageIDs = insert(
         state.messageIDs.filter((id) => id !== message.id),
         message.id,
         read,
+        compareProjected,
       );
     }
     if (oldKey && oldKey !== key) {
@@ -707,7 +744,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       return;
     }
     if (previous.role === "context") recordsDirty = true;
-    header(previous, undefined);
+    header(previous, undefined, false);
     const key = entryKey(previous);
     const causalKey =
       previous.role === "user" && state.repliesByID[`reply:${id}`]
@@ -728,7 +765,9 @@ export function createTranscriptProjection(): TranscriptProjection {
   };
   const merge = (message: Message) => {
     if (parked.has(message.id)) remove(message.id);
-    if (!read(message.id) || sends.has(message.id)) put(message, false, true);
+    if (!read(message.id) || sends.has(message.id)) {
+      put(message, false, "message");
+    }
   };
   const owner = {
     state,
@@ -752,6 +791,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       for (const [id, send] of sends) {
         if (send.phase !== "committed") continue;
         sends.delete(id);
+        provisional.delete(id);
         localParts.delete(id);
       }
     },
@@ -760,28 +800,21 @@ export function createTranscriptProjection(): TranscriptProjection {
       if (!withdrawn && (!send || send.phase === "committed")) return;
       remove(messageID);
       sends.delete(messageID);
+      provisional.delete(messageID);
       localParts.delete(messageID);
       queues();
     },
     send(value: PendingSend) {
-      const known = sends.get(value.message.id);
+      const { id } = value.message;
+      const known = sends.get(id);
       // Native evidence wins over late acknowledgement, timeout and rejection.
-      if (known?.phase === "committed") return;
-      const tail = read(state.messageIDs.at(-1) ?? "");
-      value = {
-        ...value,
-        message: {
-          ...value.message,
-          sourceOrder: known?.message.sourceOrder ??
-            (tail?.sourceOrder !== undefined
-              ? tail.sourceOrder + 1 / 1024
-              : tail
-              ? Math.max(tail.time.created, value.message.time.created)
-              : 0),
-        },
-      };
-      sends.set(value.message.id, value);
-      localParts.add(value.message.id);
+      if (known?.phase === "committed" || (!known && read(id))) return;
+      if (!provisional.has(id)) provisional.set(id, sendRank++);
+      // Older checkpoints stamped their provisional position into sourceOrder.
+      const { sourceOrder: _, ...message } = value.message;
+      value = { ...value, message };
+      sends.set(id, value);
+      localParts.add(id);
       put(value.message);
       queues();
     },
@@ -797,7 +830,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     ) {
       const previous = state.messagesByID;
       const inactive = source?.keepParked ? [...parked] : [];
-      const last = read(state.messageIDs.at(-1) ?? "");
+      const last = nativeTail();
       state.messageIDs = [];
       state.messagesByID = dictionary<Message>();
       state.replyIDs = [];
@@ -834,7 +867,7 @@ export function createTranscriptProjection(): TranscriptProjection {
               ? message
               : retainStreamMessage(previous[message.id], message),
             false,
-            true,
+            "message",
           );
         }
         for (const id of inactive) {
@@ -849,13 +882,14 @@ export function createTranscriptProjection(): TranscriptProjection {
             put(send.message);
           } else if (send.phase === "committed" && !read(send.message.id)) {
             sends.delete(send.message.id);
+            provisional.delete(send.message.id);
             localParts.delete(send.message.id);
           }
         }
       } finally {
         replacing = false;
       }
-      const next = read(state.messageIDs.at(-1) ?? "");
+      const next = nativeTail();
       if (last && next && !previous[next.id] && compare(last, next) < 0) {
         state.appendRevision++;
       }
@@ -874,7 +908,7 @@ export function createTranscriptProjection(): TranscriptProjection {
         const next = equal ? previous : retainStreamMessage(previous, message);
         const body = !equal && previous ? retainParts(previous, next) : next;
         if (parked.has(id)) merge(body);
-        else if (!equal || !owner.committed(id)) put(body, false, true);
+        else if (!equal || provisional.has(id)) put(body, false, "message");
         if (epoch !== undefined && revision !== undefined) {
           witnesses.set(id, { epoch, revision });
         }
@@ -893,6 +927,7 @@ export function createTranscriptProjection(): TranscriptProjection {
         ) {
           remove(id);
           sends.delete(id);
+          provisional.delete(id);
           localParts.delete(id);
         }
       }
@@ -992,8 +1027,11 @@ export function createTranscriptProjection(): TranscriptProjection {
           next,
           op.op === "part.blocks" || op.op === "task.progress" ||
             (op.op === "part.upsert" && slot !== undefined && slot >= 0),
-          op.op === "message.upsert" || op.op === "part.upsert" ||
-            op.op === "part.blocks",
+          op.op === "message.upsert"
+            ? "message"
+            : op.op === "part.upsert" || op.op === "part.blocks"
+            ? "part"
+            : undefined,
         );
         queues();
       }

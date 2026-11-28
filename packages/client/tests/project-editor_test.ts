@@ -2,6 +2,8 @@
 import { assertEquals } from "@std/assert";
 import { assertRejects } from "@std/assert";
 import { createProjectEditor } from "../project-editor.ts";
+import { operationFailureNote } from "../failure-features.ts";
+import { RequestFailure } from "../failures.ts";
 import type { ProjectEditSnapshot, ProjectPatch } from "@otk/protocol";
 
 const snapshot: ProjectEditSnapshot = {
@@ -91,6 +93,32 @@ Deno.test("WP9 failed save keeps dirty input with action target reason and recov
   assertEquals(editor.state.dirty, true);
   assertEquals(editor.state.pending, false);
   assertEquals(!!editor.state.error, true);
+});
+
+Deno.test("a closed project settings editor still owns its pending save rejection", async () => {
+  const write = Promise.withResolvers<void>();
+  const reported: (string | undefined)[] = [];
+  const editor = createProjectEditor({
+    snapshot,
+    sidecarId: "one",
+    update: () => write.promise,
+    refresh: () => Promise.resolve(snapshot),
+    reportOperation: (report) => {
+      reported.push(operationFailureNote(report)?.id);
+    },
+  });
+  editor.edit("name", "After");
+  const saving = editor.save();
+  editor.dispose();
+  const failure = new RequestFailure({
+    code: "project.readback",
+    diagnosticID: "closed-save",
+    retry: "new-intent",
+  });
+  write.reject(failure);
+  await assertRejects(() => saving, RequestFailure);
+  assertEquals(reported, ["operation/one/closed-save"]);
+  assertEquals(editor.state.error, "");
 });
 
 Deno.test("WP9 stale icon reads cannot replace a cleared or retired icon", async () => {
