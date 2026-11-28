@@ -25,6 +25,7 @@ import {
   tones,
 } from "../../pages/notifications.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
+import { settledNativeReply } from "../../pages/transcript.ts";
 
 async function finish(
   state: TestState,
@@ -32,15 +33,19 @@ async function finish(
   text = "Background completed",
 ) {
   await state.queue([text]);
-  // Join the native turn before checking how the client notifies on completion.
-  const completion = await state.native<{
-    info: { error?: unknown };
-    parts: { type: string; text?: string }[];
-  }>(`/session/${id}/message`, "POST", {
+  // Prompt admission is a bounded native call, not a whole model turn. Join
+  // the exact completed reply separately while the target stays in background.
+  await state.native(`/session/${id}/prompt_async`, "POST", {
     agent: "build",
     model: { providerID: "fake", modelID: "scripted" },
     parts: [{ type: "text", text: "Run notification completion" }],
   });
+  const replyID = await settledNativeReply(state, id, text);
+  const history = await state.native<{
+    info: { id: string; error?: unknown };
+    parts: { type: string; text?: string }[];
+  }[]>(`/session/${id}/message`);
+  const completion = history.find(({ info }) => info.id === replyID)!;
   expect(completion).toMatchObject({
     info: {
       role: "assistant",
