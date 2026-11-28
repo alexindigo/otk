@@ -12,7 +12,7 @@ export const member = (
   n?.type === "MemberExpression" || n?.type === "OptionalMemberExpression";
 export const jsxKey = (n: t.JSXAttribute) =>
   n.name.type === "JSXNamespacedName"
-    ? `${n.name.namespace.name}:${n.name.name}`
+    ? `${n.name.namespace.name}:${property(n.name.name)}`
     : n.name.name;
 
 type Ref = { node: t.Node; keys: string[] };
@@ -240,7 +240,9 @@ export class ViewSource extends Source {
       }
     }
     if (ref?.keys.length !== 0) return;
-    if (ref.node.type === "Identifier") return this.origin(ref.node)?.callable;
+    if (ref.node.type === "Identifier" || ref.node.type === "JSXIdentifier") {
+      return this.origin(ref.node)?.callable;
+    }
     if (
       ref.node.type === "ArrowFunctionExpression" ||
       ref.node.type === "FunctionExpression"
@@ -280,21 +282,27 @@ export class ViewSource extends Source {
       }
       return;
     }
-    if (type.typeName.name === "Readonly" && !this.types.has("Readonly")) {
+    if (
+      ["Readonly", "Extract"].includes(type.typeName.name) &&
+      !this.types.has(type.typeName.name)
+    ) {
+      // Extract can remove alternatives but cannot manufacture a field.
       return this.typeField(type.typeParameters?.params[0], key, seen);
     }
-    for (const n of this.types.get(type.typeName.name) ?? []) {
-      if (
-        this.scope(n) !== this.tree.program &&
-        this.scope(n) !== this.scope(type)
-      ) continue;
-      if (n.type === "TSInterfaceDeclaration") {
-        const value = this.propertyType(n.body.body, key);
-        if (value) return value;
-      } else {
-        const value = this.typeField(n.typeAnnotation, key, seen);
-        if (value) return value;
-      }
+    const declarations = this.types.get(type.typeName.name);
+    if (!declarations) return;
+    for (
+      let scope: t.Node | undefined = type;
+      scope;
+      scope = this.parent.get(scope)
+    ) {
+      const inScope = declarations.filter((n) => this.scope(n) === scope);
+      if (!inScope.length) continue;
+      return inScope.map((n) =>
+        n.type === "TSInterfaceDeclaration"
+          ? this.propertyType(n.body.body, key)
+          : this.typeField(n.typeAnnotation, key, seen)
+      ).find(Boolean);
     }
   }
 
