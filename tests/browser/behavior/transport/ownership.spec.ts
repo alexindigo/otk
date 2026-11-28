@@ -5,6 +5,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
 import { taskTab } from "../../pages/task-strip.ts";
+import type { ContentSession } from "@otk/protocol";
 import type { Request } from "@playwright/test";
 
 test.describe("creation ownership", () => {
@@ -33,28 +34,47 @@ test.describe("creation ownership", () => {
         if (b) {
           await expect(page.locator(`[data-session="${b.id}"]`)).toBeVisible();
         }
-        await state.controller.call("scenario", {
-          lease: state.lease.lease,
-          action: "freeze",
-        });
-        await newSessionInTask(page).click();
-        await expect.poll(() =>
-          frames.sent.some(({ frame }) => frame.method === "session.create")
-        ).toBe(true);
-        if (b) {
-          await page.locator(`[data-session="${b.id}"]`).click();
-          await expect(page).toHaveURL(new RegExp(`${b.id}$`));
-          await expect(page.locator(`[data-session="${b.id}"]`))
-            .toHaveAttribute("aria-current", "page");
-        }
-        await promptBox(page).fill(
-          b ? "Belongs to B" : "Work typed during creation",
+        // Hold the real creation receipt at the owning browser boundary.
+        // Freezing all native traffic also stalls discovery, independently of
+        // whether the creation receipt can still replace the current route.
+        frames.hold((frame, request) =>
+          frame.t === "request.result" && request?.method === "session.create"
         );
-        await state.controller.call("scenario", {
-          lease: state.lease.lease,
-          action: "thaw",
-        });
+        let created: ContentSession;
+        try {
+          await newSessionInTask(page).click();
+          const creates = () =>
+            frames.sent.filter(({ frame }) =>
+              frame.method === "session.create"
+            );
+          await expect.poll(() => creates().length).toBe(1);
+          if (b) {
+            await page.locator(`[data-session="${b.id}"]`).click();
+            await expect(page).toHaveURL(new RegExp(`${b.id}$`));
+            await expect(page.locator(`[data-session="${b.id}"]`))
+              .toHaveAttribute("aria-current", "page");
+          }
+          await promptBox(page).fill(
+            b ? "Belongs to B" : "Work typed during creation",
+          );
+          await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+          const key = creates()[0].frame.ref!.key;
+          // The transport may replay the same terminal result before its ack.
+          expect(new Set(frames.held.map(({ frame }) => frame.ref?.key)))
+            .toEqual(new Set([key]));
+          const outcome = frames.held[0].frame.outcome as {
+            ok: boolean;
+            result: ContentSession;
+          };
+          expect(outcome.ok).toBe(true);
+          created = outcome.result;
+          expect(created.directory).toBe(state.directory);
+        } finally {
+          frames.release();
+        }
         if (b) {
+          await expect(page.locator(`[data-session="${created.id}"]`))
+            .toBeVisible();
           await expect(page.locator("[data-session]")).toHaveCount(3);
           await expect(
             page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
@@ -62,7 +82,7 @@ test.describe("creation ownership", () => {
           await expect(page).toHaveURL(`${state.url}/#/local/${b.id}`);
           await expectPrompt(promptBox(page), "Belongs to B");
         } else {
-          await expect(page).not.toHaveURL(new RegExp(`${a.id}$`));
+          await expect(page).toHaveURL(new RegExp(`${created.id}$`));
           await expectPrompt(promptBox(page), "");
           await openSession(state, page, a.id);
           await expectPrompt(promptBox(page), "Work typed during creation");
