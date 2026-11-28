@@ -18,7 +18,7 @@ test("attention.toasts.page-survives-dismiss", {
   const more = stack.locator(".otk-toasts-more");
   const cards = stack.locator(".otk-toast");
   const reasons = cards.locator(".otk-toast-body").filter({
-    hasText: /^Distinct failure \d+$/,
+    hasText: /^(Distinct failure \d+|The native session was not found)$/,
   });
   await more.click();
   await expect(reasons).toHaveText([

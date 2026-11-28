@@ -50,16 +50,18 @@ for (const available of [true, false]) {
       await editor.fill("Keep this draft when revealing the error");
       await editor.press("Enter");
       const notice = page.locator(".otk-composer-notice");
-      const link = notice.getByRole("button", {
-        name: "Show error",
-      });
-      // Decision 65 / F7: a reference cannot acquire a record that is not yet
-      // in this transcript projection. Page older history independently.
       const toast = page.locator(".otk-toast").filter({
         hasText: "Retained native failure",
       });
       await expect(toast).toHaveCount(1);
-      await expect(link).toHaveCount(0);
+      await expect(
+        notice.getByRole("button", { name: "Show error", exact: true }),
+      ).toHaveCount(0);
+      const link = toast.getByRole("button", {
+        name: "Show error",
+        exact: true,
+      });
+      await expect(link).toBeVisible();
       const details = toast.getByRole("button", {
         name: "Details",
         exact: true,
@@ -73,22 +75,24 @@ for (const available of [true, false]) {
       ).toBeGreaterThan(before);
       if (available) {
         await expect(record).toContainText("Retained native failure");
-        await expect(link).toBeVisible();
         await expect(
           notice.getByRole("button", { name: "Details", exact: true }),
         ).toHaveCount(0);
-        await toast.getByRole("button", {
-          name: "Dismiss notification",
-          exact: true,
-        }).click();
         await link.click();
         await expect(record).toBeFocused();
+        // Navigation to an existing record is not a retry or a dismissal.
+        await expect(toast).toHaveCount(1);
       } else {
         await expect(record).toHaveCount(0);
-        await expect(link).toHaveCount(0);
         await expect(toast).toHaveCount(1);
         await expect(details).toBeEnabled();
       }
+      await toast.getByRole("button", {
+        name: "Dismiss notification",
+        exact: true,
+      }).click();
+      await expect(toast).toHaveCount(0);
+      await expect(record).toHaveCount(available ? 1 : 0);
       await expect(editor).toHaveValue(
         "Keep this draft when revealing the error",
       );

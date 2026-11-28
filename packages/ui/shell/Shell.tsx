@@ -33,6 +33,7 @@ import {
   LOCAL_SIDECAR,
   type OperationReport,
   type OperationReportPort,
+  sameView,
   shellTitle,
 } from "@otk/client";
 
@@ -334,6 +335,16 @@ export default function Shell(
     entities: resources.entities,
     locate: resources.notificationLocation,
     observeEntries: resources.observeEntries,
+    revealRecord: async (target, messageID) => {
+      if (!sameView(session.state.selection, target)) {
+        await commands.run("session.open", target);
+      }
+      await leaveSheet();
+      // Never use the mounted reveal command for a different conversation.
+      if (sameView(session.state.selection, target)) {
+        await commands.run("transcript.reveal", { messageID });
+      }
+    },
   });
   operationPort.publish = notifications.report;
   for (const [report, item] of startupReports) {
