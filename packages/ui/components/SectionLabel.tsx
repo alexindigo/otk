@@ -11,12 +11,14 @@ import {
   ownedCommand,
   useCommandPorts,
 } from "../keyboard/context.tsx";
+import { nativeAttributes } from "./native-attributes.ts";
 
 export const OTHER_PROGRAM = "Other";
 
 /** A sidebar section separator. The caller supplies disclosure and rollup. */
 export default function SectionLabel(props: {
   id?: string;
+  programKey?: string;
   label: string;
   description?: string;
   open: boolean;
@@ -28,6 +30,13 @@ export default function SectionLabel(props: {
   control?: Element;
   editor?: Element;
   ref?(element: HTMLDivElement): void;
+  buttonRef?(element: HTMLButtonElement): void;
+  reorder?: ReturnType<
+    ReturnType<typeof import("./row-reorder.ts").createRowReorder>["handlers"]
+  >;
+  lift?: boolean;
+  deferTouchMenu?: boolean;
+  dropTarget?: boolean;
   onToggle(): Promise<void>;
 }) {
   const ports = useCommandPorts();
@@ -54,11 +63,23 @@ export default function SectionLabel(props: {
     recovery: "Open the program again.",
   });
   const hints = commandHints(ports);
+  const native = nativeAttributes(() => props.reorder ?? {});
   return (
     <div
-      ref={props.ref}
-      class={["otk-section-label", { "is-compact": props.compact }]}
+      ref={(element) => {
+        native.ref(element);
+        props.ref?.(element);
+      }}
+      {...native.attributes}
+      class={["otk-section-label", {
+        "is-compact": props.compact,
+        "is-lifted": props.lift,
+        "otk-surface-lifted": props.lift,
+        "is-drop-target": props.dropTarget,
+      }]}
       data-program={props.id}
+      data-program-key={props.programKey}
+      data-defer-touch-menu={props.deferTouchMenu ? "" : undefined}
       data-rollup={props.id && !props.open ? props.status : undefined}
       hidden={props.compact && props.open}
     >
@@ -68,6 +89,7 @@ export default function SectionLabel(props: {
           <>
             <ActionButton
               action={action}
+              ref={(element) => props.buttonRef?.(element as HTMLButtonElement)}
               class="otk-section-toggle"
               expanded={props.open}
               controls={props.controls}

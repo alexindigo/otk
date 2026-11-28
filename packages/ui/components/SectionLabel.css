@@ -73,3 +73,13 @@
   color: var(--otk-accent-text);
   background: var(--otk-hover);
 }
+.otk-section-label.is-drop-target {
+  background: var(--otk-hover);
+  color: var(--otk-accent-text);
+  outline: 2px solid var(--otk-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+.otk-section-label.is-lifted {
+  cursor: grabbing;
+  user-select: none;
+}
