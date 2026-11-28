@@ -88,6 +88,14 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   // skill is a plugin record. Its prose needs the measured viewport after
   // disclosure, not just a mounted header and body shell.
   if (state.controller.info!.version.startsWith("2.")) {
+    const skillUncertainty = page.locator(".otk-toast").filter({
+      hasText:
+        "opencode completed the skill, but did not provide a way to confirm its message",
+    });
+    await expect(skillUncertainty).toHaveCount(1);
+    await skillUncertainty.getByRole("button", { name: "Dismiss notification" })
+      .click();
+    await expect(skillUncertainty).toHaveCount(0);
     const skill = '[data-native-record="opencode-v2/skill"]';
     await readRecordBody(page, skill);
     await expect(page.locator(`${skill} .otk-tool-body`)).toContainText(

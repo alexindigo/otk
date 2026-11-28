@@ -45,9 +45,7 @@ export default function ProjectLocation(props: {
       name={name()}
       project={project?.state.value?.[0]}
       repository={repository?.state.value?.[0]}
-      feedback={loading()
-        ? { kind: "pending", text: "Loading project settings..." }
-        : undefined}
+      pending={loading()}
       onEdit={shell?.servers().find((server) => server.id === props.sidecarId)
           ?.capabilities.includes("projectEdit")
         ? (ready) => {

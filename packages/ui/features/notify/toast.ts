@@ -64,6 +64,7 @@ export function registerToastChannel(
   };
   const release = hub.registerChannel({
     id: "toast",
+    updateInPlace: true,
     available: () => true,
     retract(id) {
       cancelExpiry(id);

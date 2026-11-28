@@ -13,6 +13,7 @@ import {
   oldestPermission,
   operationFailure,
   operationFailureNote,
+  type OperationReport,
   type OperationReportPort,
   permissionNoteDetail,
   permissionVisible,
@@ -111,6 +112,7 @@ export function applicationNotifications(input: {
       actions: [],
     });
   const receiptsByOccurrence = new Map<string, Note>();
+  const recovery = new Map<string, NonNullable<OperationReport["recover"]>>();
   const localReceipts = new WeakSet<object>();
   const report: OperationReportPort = (value) => {
     const { cause } = value;
@@ -126,7 +128,23 @@ export function applicationNotifications(input: {
       sidecar: target.sidecarId ?? LOCAL_SIDECAR,
       session: target.sessionID ?? "",
     }, target);
-    receiptsByOccurrence.set(note.id, hub.publish({ ...note, location }));
+    if (value.recover) recovery.set(note.id, value.recover);
+    const published = hub.publish({
+      ...note,
+      location,
+      actions: value.recover
+        ? [...note.actions, {
+          label: value.recover.label,
+          command: "notification.recover-operation",
+          args: note.id,
+        }]
+        : note.actions,
+    });
+    receiptsByOccurrence.set(note.id, published);
+    return () => {
+      recovery.delete(note.id);
+      if (receiptsByOccurrence.has(note.id)) hub.retract(note.id);
+    };
   };
   const enrich = (sidecar: string) => {
     for (const [key, previous] of receiptsByOccurrence) {
@@ -162,7 +180,10 @@ export function applicationNotifications(input: {
   });
   const hub = new NotificationHub(
     notificationPolicy(context),
-    (id, args) => input.commands.run(id, args),
+    (id, args) =>
+      id === "notification.recover-operation" && typeof args === "string"
+        ? Promise.resolve(recovery.get(args)?.run())
+        : input.commands.run(id, args),
     (error, note, action) =>
       fail(error, {
         // The hub froze this originating action before invocation; never look
@@ -424,6 +445,7 @@ export function applicationNotifications(input: {
     },
     stop() {
       receiptsByOccurrence.clear();
+      recovery.clear();
       triggers.stop();
       for (const stop of observed.values()) stop();
       observed.clear();

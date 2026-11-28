@@ -112,6 +112,12 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
   const stage = page.locator(".otk-transcript-stage");
   for (const width of [600, 1280]) {
     await page.setViewportSize({ width, height: 800 });
+    const back = page.getByRole("button", {
+      name: "Back to conversation",
+      exact: true,
+    });
+    if (await back.isVisible()) await back.click();
+    await expect(page.locator(".otk-main")).not.toHaveAttribute("inert");
     await expect(page.locator(".otk-toast")).toHaveCount(3);
     const newestCard = page.locator(toast(sessions[7].id));
     const allowOnce = newestCard.getByRole("button", {

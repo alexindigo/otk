@@ -237,8 +237,11 @@ export type OperationReport = {
   readonly occurrence?: string;
   readonly taskID?: string;
   readonly severity?: "recovery" | "quiet";
+  readonly recover?: { readonly label: string; run(): void | Promise<void> };
 };
-export type OperationReportPort = (report: OperationReport) => void;
+export type OperationReportPort = (
+  report: OperationReport,
+) => void | (() => void);
 
 export function operationFailure(
   cause: unknown,
