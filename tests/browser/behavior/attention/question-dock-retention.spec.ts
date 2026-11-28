@@ -4,6 +4,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { questions, seed, tool } from "../../pages/attention.ts";
 import { controlledRegion } from "../../contracts/disclosure-contract.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 
 test.use({ profile: "contract-attention-native" });
 
@@ -14,13 +15,20 @@ test("attention.question-dock-collapse-and-input-survive-return", {
   const asking = await seed(state, "Question session");
   await openSession(state, page, other.id);
   await openSession(state, page, asking.id);
-  const prompt = page.locator("textarea[name=prompt]");
+  const slot = page.locator(".otk-composer-slot");
+  const composer = slot.locator(".otk-composer");
+  const prompt = promptBox(page).and(composer.locator(".otk-prompt-input"));
   await prompt.fill("Keep my unrelated draft");
   await tool(state, "question", { questions });
   await state.native(`/session/${asking.id}/prompt_async`, "POST", {
     parts: [{ type: "text", text: "Ask about rendering" }],
   });
   const dock = page.getByRole("region", { name: "Pending question" });
+  await expect(slot.getByRole("region", { name: "Pending question" }))
+    .toBeVisible();
+  await expect(composer).toHaveAttribute("data-takeover", "true");
+  await expect(prompt).toBeAttached();
+  await expect(prompt).toBeHidden();
   const toggle = dock.getByRole("button", {
     name: /^(Hide|Show) the question$/,
   });
@@ -41,7 +49,7 @@ test("attention.question-dock-collapse-and-input-survive-return", {
   await openSession(state, page, other.id);
   await expect(dock).toHaveCount(0);
   await openSession(state, page, asking.id);
-  await expect(prompt).toHaveValue("Keep my unrelated draft");
+  await expectPrompt(prompt, "Keep my unrelated draft");
   await expect(dock.locator(".otk-takeover")).toHaveAttribute(
     "data-collapsed",
     "true",
