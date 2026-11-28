@@ -743,8 +743,9 @@ export default function ProjectTabs(props: {
         onPick={pickTask}
       />
       <Show
-        when={props.rename?.state.invalid &&
-          ((props.rename.state.editing?.origin === "tab" &&
+        when={props.rename &&
+          ((props.rename.state.invalid &&
+            props.rename.state.editing?.origin === "tab" &&
             props.rename.state.editing.sidecarId === props.project.sidecarId) ||
             trail().crumbs.some((crumb) =>
               props.rename?.matches({
@@ -753,7 +754,7 @@ export default function ProjectTabs(props: {
               }, "chip")
             ))}
       >
-        <div class="otk-crumb-feedback">
+        <div class="otk-crumb-feedback" hidden={!props.rename!.state.invalid}>
           <TitleFeedback
             owner={props.rename!}
             id={crumbFeedbackID}
