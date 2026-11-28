@@ -48,11 +48,23 @@ test.describe("unknown summary", () => {
   test("sessions.unknown-summary-rejected-detail-has-no-invented-zero", {
     tag: ["@sessions", "@contracts", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
+    const frames = await wire(page);
+    frames.hold((frame, request) =>
+      frame.t === "request.result" && request?.method === "usage.get"
+    );
     await page.goto(`${state.url}/#/local/tstv1-core`);
     const trigger = page.locator(".otk-turn-usage-trigger");
     await expect(trigger).toContainText("Tokens unavailable");
     await expect(trigger).toContainText("Cost unavailable");
-    await trigger.hover();
+    await trigger.focus();
+    const usage = page.locator(".otk-turn-usage :popover-open");
+    await expect(usage.getByText("Loading usage breakdown...", { exact: true }))
+      .toBeVisible();
+    await expect.poll(() => frames.held.length).toBe(1);
+    frames.release();
+    await expect(usage.getByText("Usage unavailable", { exact: true }))
+      .toBeVisible();
+    await expect(usage.getByRole("alert")).toHaveCount(0);
     await expectOtkNotice(page, {
       title: "Loading usage failed",
       kind: "error",
@@ -60,10 +72,6 @@ test.describe("unknown summary", () => {
       reason: /The server could not complete the operation/,
     });
     await expect(page.locator(".otk-turn-usage [role=alert]")).toHaveCount(0);
-    const usage = page.locator(".otk-turn-usage :popover-open");
-    await expect(usage.getByText("Usage unavailable", { exact: true }))
-      .toBeVisible();
-    await expect(usage.getByRole("alert")).toHaveCount(0);
     await expect(page.locator(".otk-usage-breakdown")).toHaveCount(0);
     await expect(page.locator("[data-role=assistant] .otk-message-footer")).not
       .toContainText(
