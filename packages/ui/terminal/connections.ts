@@ -2,8 +2,29 @@
 import {
   releaseTerminalBoxes,
   type SidecarConnection,
+  terminalBoxFor,
   TerminalSocket,
 } from "@otk/client";
+import type { SessionPorts } from "../registries/session.tsx";
+import type { ComposerDockHost } from "../registries/shell.ts";
+import { solidState } from "../state/binding.ts";
+
+export function sessionTerminalTarget(
+  session: Pick<SessionPorts, "sessionID">,
+  shell: ComposerDockHost,
+) {
+  const selected = shell.selection();
+  if (!selected) return;
+  const { sidecarId } = selected;
+  const sessionID = session.sessionID();
+  const connection = shell.connection(sidecarId);
+  return {
+    sidecarId,
+    sessionID,
+    connection,
+    box: terminalBoxFor(connection, sessionID, solidState),
+  };
+}
 
 const sockets = new WeakMap<SidecarConnection, TerminalSocket>();
 export function terminalSocketFor(
