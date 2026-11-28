@@ -17,6 +17,7 @@ export function registerVisualPreferences(registry: PreferenceRegistry): void {
     validate: (value): value is TextSize =>
       typeof value === "string" && TEXT_SIZES.some((size) => size === value),
     label: "Text size",
+    description: "Change the size of text in OTK.",
     settings: {
       group: "appearance",
       order: -1,
@@ -31,6 +32,7 @@ export function registerVisualPreferences(registry: PreferenceRegistry): void {
     default: false,
     validate: booleanPreference,
     label: "Reduced colours",
+    description: "Reduce the use of colour in interface accents.",
     display: { order: 9, control: { kind: "toggle" } },
     settings: { group: "appearance", order: 0, control: { kind: "toggle" } },
   });
@@ -39,6 +41,7 @@ export function registerVisualPreferences(registry: PreferenceRegistry): void {
     default: false,
     validate: booleanPreference,
     label: "Animations off",
+    description: "Disable interface animations and transitions.",
     display: { order: 10, control: { kind: "toggle" } },
     settings: { group: "appearance", order: 1, control: { kind: "toggle" } },
   });

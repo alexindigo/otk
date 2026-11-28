@@ -47,7 +47,9 @@ test(
     )!;
     expect(first).toBeTruthy();
     await page.locator("[data-panel-view=timeline]").click();
-    await page.locator('.otk-timeline-reveal[title="First reveal"]').click();
+    await page.locator(".otk-timeline-reveal").filter({
+      hasText: "First reveal",
+    }).click();
     await expect(page.locator(".otk-user-bubble:focus")).toHaveCount(1);
     const work = await openWork(
       page.locator('.otk-messages [data-role="assistant"]').filter({

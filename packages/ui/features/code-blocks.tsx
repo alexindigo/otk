@@ -21,6 +21,7 @@ export function registerCodeBlockCommands(
   const copy = commands.register({
     id: "code.copy",
     title: "Copy code",
+    description: "Code block - copy the source code to the clipboard.",
     category: "Transcript",
     arguments: { type: "object" },
     context: { kind: "code" },
@@ -43,6 +44,8 @@ export function registerCodeBlockCommands(
   const run = commands.register({
     id: "code.run",
     title: TERMINAL_RUN_LABEL,
+    description:
+      "Selected text - paste it into the terminal for review without running it.",
     category: "Transcript",
     arguments: { type: "object" },
     context: { kind: "code", order: 1 },
@@ -66,6 +69,8 @@ export function registerCodeBlockCommands(
   const runText = commands.register({
     id: "transcript.run-text",
     title: TERMINAL_RUN_LABEL,
+    description:
+      "Code - paste it into the terminal for review without running it.",
     category: "Transcript",
     arguments: { type: "object" },
     context: {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import type { ComponentProps } from "@solidjs/web";
 import "./ListPicker.css" with { type: "text" };
@@ -64,12 +65,13 @@ export interface PickerItem<T = string> {
   value: T;
   label: string;
   description?: string;
+  tooltip?: string;
   search?: string;
   color?: string;
   tag?: string;
   qualifier?: Element;
   unavailable?: string;
-  action?: { label: string; content: Element; run(): void };
+  action?: { label: string; tooltip?: string; content: Element; run(): void };
 }
 export interface PickerGroup<T = string> {
   key: string;
@@ -85,6 +87,8 @@ export interface ListPickerControl {
 export default function ListPicker<T = string>(props: {
   label: string;
   triggerLabel?: string;
+  tooltip?: string;
+  optionTooltip?(item: PickerItem<T>): string;
   applied?: string;
   triggerColor?: string;
   trigger?: Element;
@@ -222,6 +226,7 @@ export default function ListPicker<T = string>(props: {
     <Popover
       label={props.label}
       triggerLabel={props.triggerLabel}
+      tooltip={props.tooltip ?? `${props.label} - open the list of choices.`}
       busy={props.loading}
       description={props.loading
         ? `Loading ${props.label.toLowerCase()}...`
@@ -361,9 +366,16 @@ export default function ListPicker<T = string>(props: {
                           );
                         }
                         const item = () => row().item!;
+                        const help = () =>
+                          [
+                            item().tooltip ?? props.optionTooltip?.(item()) ??
+                              `${item().label} - select this value for ${props.label.toLowerCase()}.`,
+                            item().unavailable,
+                          ].filter(Boolean).join(" ");
                         return (
                           <div
                             role="option"
+                            {...tooltip(help())}
                             id={optionID(item().key)}
                             data-picker-key={item().key}
                             aria-disabled={item().unavailable
@@ -400,7 +412,7 @@ export default function ListPicker<T = string>(props: {
                                 type="button"
                                 class="otk-picker-option"
                                 disabled={!!item().unavailable}
-                                aria-description={item().unavailable}
+                                {...tooltip(help())}
                                 onFocus={(event) =>
                                   focusOption(item().key, event.currentTarget)}
                                 onClick={() => pick(item().key)}
@@ -409,25 +421,16 @@ export default function ListPicker<T = string>(props: {
                                   class="otk-picker-name"
                                   style={{ color: item().color }}
                                 >
-                                  <span
-                                    class="otk-control-label"
-                                    title={item().label}
-                                  >
+                                  <span class="otk-control-label">
                                     {item().label}
                                   </span>
                                   <Show when={item().description}>
-                                    <small
-                                      class="otk-control-label"
-                                      title={item().description}
-                                    >
+                                    <small class="otk-control-label">
                                       {item().description}
                                     </small>
                                   </Show>
                                   <Show when={item().unavailable}>
-                                    <small
-                                      class="otk-control-label"
-                                      title={item().unavailable}
-                                    >
+                                    <small class="otk-control-label">
                                       {item().unavailable}
                                     </small>
                                   </Show>
@@ -446,7 +449,9 @@ export default function ListPicker<T = string>(props: {
                                     class="otk-picker-action otk-icon-button"
                                     disabled={!!item().unavailable}
                                     aria-label={action().label}
-                                    title={action().label}
+                                    {...tooltip(
+                                      action().tooltip ?? action().label,
+                                    )}
                                     onClick={() => action().run()}
                                     onFocus={(event) =>
                                       focusOption(

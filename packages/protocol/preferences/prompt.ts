@@ -9,6 +9,7 @@ export function registerPromptPreferences(registry: PreferenceRegistry): void {
     default: true,
     validate: booleanPreference,
     label: "Paste summaries",
+    description: "Summarize large pasted text as an attachment in the draft.",
     display: { order: 7, control: { kind: "toggle" } },
   });
 }

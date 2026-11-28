@@ -69,7 +69,7 @@ export interface Feedback {
   kind: "pending" | "connection" | "error" | "info";
   text: string;
   field?: string;
-  action?: { label: string; run(): void };
+  action?: { label: string; description?: string; run(): void };
   /** Owner-provided intent to hide settled feedback, not undo the action. */
   dismiss?(): void;
   failure?: FailurePresentation;

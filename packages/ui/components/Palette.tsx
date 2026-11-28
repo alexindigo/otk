@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { commandHints } from "../keyboard/context.tsx";
+import { tooltip } from "./tooltip.ts";
 import {
   commandFailureFacts,
   errorFeedback,
@@ -15,7 +17,9 @@ import { useCommandPorts } from "../keyboard/context.tsx";
 export default function Palette(
   props: { onClose(): void },
 ): import("solid-js").Element {
-  const ports = useCommandPorts(), { commands } = ports;
+  const ports = useCommandPorts();
+  const { commands } = ports;
+  const hints = commandHints(ports);
   const [query, setQuery] = createSignal(""),
     [revision, setRevision] = createSignal(0),
     [error, setError] = createSignal<FailureValue>("");
@@ -84,6 +88,7 @@ export default function Palette(
             <li>
               <button
                 type="button"
+                {...tooltip(hints.tooltip(row().cmd.id))}
                 data-command={row().cmd.id}
                 data-command-name={row().cmd.name}
                 data-otk-selection="vertical"
@@ -95,12 +100,12 @@ export default function Palette(
               >
                 <SelectionContent class="otk-palette-content">
                   <span class="otk-control-grow">
-                    <span class="otk-control-label" title={row().cmd.title}>
+                    <span class="otk-control-label">
                       {row().cmd.title}
                     </span>
                     <small>{row().cmd.category}</small>
                   </span>
-                  <kbd>{row().keys.join(" or ")}</kbd>
+                  <kbd>{hints.keys(row().cmd.id)}</kbd>
                 </SelectionContent>
               </button>
             </li>

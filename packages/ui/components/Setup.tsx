@@ -20,6 +20,7 @@ export default function Setup(
       <Form
         title="Set up OTK"
         submitLabel="Set up OTK"
+        tooltip="OTK setup - save the chosen sign-in settings and start OTK."
         pendingLabel="Configuring server..."
         onSubmit={(data) =>
           props.onSetup({
@@ -30,6 +31,7 @@ export default function Setup(
       >
         <label>
           Sign-in method<FormSelect
+            tooltip="Sign-in method - choose whether access requires a password."
             name="type"
             label="Sign-in method"
             value={type()}

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
 import "./PreferenceControls.css" with { type: "text" };
 import { createSignal, type Element, For, onCleanup, Show } from "solid-js";
@@ -27,7 +28,7 @@ export interface PreferenceControlsProps {
 export function SettingsToggle(props: {
   label: string;
   name?: string;
-  description?: string;
+  tooltip: string;
   checked: boolean;
   disabled?: boolean;
   role?: "switch";
@@ -38,7 +39,7 @@ export function SettingsToggle(props: {
       <Checkbox
         name={props.name}
         role={props.role}
-        title={props.description}
+        tooltip={props.tooltip}
         checked={props.checked}
         disabled={props.disabled}
         onChange={(event) => {
@@ -49,7 +50,7 @@ export function SettingsToggle(props: {
           props.onChange(value, restore);
         }}
       />
-      <span class="otk-control-label" title={props.description ?? props.label}>
+      <span class="otk-control-label">
         {props.label}
       </span>
     </label>
@@ -122,6 +123,10 @@ export default function PreferenceControls(
                           <Select
                             containerClass="otk-preference-select"
                             label={row().label}
+                            tooltip={[
+                              `${row().label} - open the choices.`,
+                              row().description,
+                            ].filter(Boolean).join(" ")}
                             name={row().key}
                             aria-label={row().label}
                             value={String(props.prefs[row().key])}
@@ -145,6 +150,13 @@ export default function PreferenceControls(
                                     props.prefs[row().key] === option.value,
                                   kind: "pressed",
                                 })}
+                                {...tooltip(
+                                  `${row().label} - apply ${option.label} now.${
+                                    row().description
+                                      ? ` ${row().description}`
+                                      : ""
+                                  }`,
+                                )}
                                 onClick={() => change(row().key, option.value)}
                               >
                                 <SelectionContent>
@@ -161,6 +173,8 @@ export default function PreferenceControls(
                   <SettingsToggle
                     name={row().key}
                     label={row().label}
+                    tooltip={row().description ??
+                      `${row().label} - turn this setting on or off.`}
                     checked={props.prefs[row().key] ===
                       preferenceToggleValue(control(), true)}
                     onChange={(checked, restore) =>

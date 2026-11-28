@@ -168,6 +168,7 @@ export default function ActivityGroup(props: {
             }
           >
             <Disclosure
+              tooltip="Activity - show or hide this group's activity records."
               kind={kind()}
               identity={identity()}
               input={input()}

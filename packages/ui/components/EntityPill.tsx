@@ -76,6 +76,9 @@ export default function EntityPill(
     );
   return (
     <Popover
+      tooltip={props.reference
+        ? "Session reference - open the referenced conversation."
+        : `${props.label} details - pin this preview open.`}
       label={props.reference ? props.label : `${props.label} details`}
       class={props.reference ? "otk-entity otk-entity-reference" : "otk-entity"}
       triggerClass="otk-entity-pill otk-pill-surface"

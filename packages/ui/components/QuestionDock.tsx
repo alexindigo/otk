@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import OperationFeedback from "./OperationFeedback.tsx";
 import ComposerNotice from "./ComposerNotice.tsx";
 import { createPrimaryAction } from "@otk/client";
@@ -113,6 +114,7 @@ function Request(
         ...state.feedback,
         action: {
           label: "Retry response",
+          description: "Question response - send these answers again.",
           run: () => void reply(state.answers?.map((answer) => [...answer])),
         },
       }
@@ -351,14 +353,16 @@ function Request(
                 advance = element;
               }}
               onInvoke={() => void answer()}
-              title={onReview() ? "Send the answers" : "Next step"}
+              tooltip={onReview()
+                ? "Question answers - send the reviewed answers to the agent."
+                : "Question - continue to the next question or review your answers before sending."}
             />
             <button
               type="button"
               class="otk-pill"
               hidden={pending()}
               onClick={() => void reject()}
-              title="Reject this question without answering"
+              {...tooltip("Question - skip it without answering.")}
             >
               Skip question
             </button>
@@ -367,7 +371,7 @@ function Request(
               class="otk-pill otk-question-submit"
               hidden={pending()}
               onClick={() => void submit()}
-              title="Send the answers given so far"
+              {...tooltip("Question answers - send the answers given so far.")}
             >
               Submit
             </button>
@@ -391,6 +395,10 @@ function Request(
           >
             <Tabs
               label="Questions"
+              tooltip={(tab) =>
+                tab.label === "Confirm"
+                  ? "Answer review - show your answers before sending them."
+                  : `Question ${tab.label} - show this question and its answer choices.`}
               tabs={[
                 ...form.questions.map((q, index) => ({
                   label: q.header || `Question ${index + 1}`,

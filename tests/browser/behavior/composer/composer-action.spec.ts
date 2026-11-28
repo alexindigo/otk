@@ -51,8 +51,9 @@ for (const source of ["enter", "click"] as const) {
             // ebb7b155: unavailable primaries block pointer dispatch. The
             // disabled control exposes why; only Enter reaches the composer.
             await expect(button).toBeDisabled();
-            await expect(button).toHaveAccessibleDescription(reason);
-            await expect(button).toHaveAttribute("title", reason);
+            await expect(button).toHaveAccessibleDescription(
+              new RegExp(reason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+            );
             await expect(notice.filter({ hasText: reason })).toHaveCount(0);
           } else {
             await expect(notice.filter({ hasText: reason })).toHaveCount(1);

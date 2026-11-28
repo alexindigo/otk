@@ -85,7 +85,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       !editable() || props.value.editor ? undefined : input
     )
   );
-  const hints = commandHints({ ...ports, keyboard });
+  const hints = commandHints({ commands: ports.commands, keyboard });
   const submitTitle = () => {
     const newline = hints.keys("prompt.newline");
     const interrupt = hints.keys("session.interrupt");
@@ -260,6 +260,8 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   ownedCommand(ports, {
     id: "prompt.submit",
     title: "Send prompt",
+    description:
+      "Prompt - send this draft, or queue it next if a reply is running.",
     category: "Prompt",
     enabled: () => !collapsed(),
     // Keymap owns routing, not admission: even a refused Enter is consumed.
@@ -291,6 +293,8 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       properties: { confirm: { type: "boolean", optional: true } },
     },
     title: "Interrupt session",
+    description:
+      "Current reply - interrupt the response. If it has not started, return the message to the composer.",
     category: "Session",
     enabled: () => primary.verdict("interrupt").available,
     run: async (_context, args?: { confirm?: boolean }) => {
@@ -526,6 +530,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
                 return (
                   <Menu
                     label="More actions"
+                    tooltip="Composer actions - open tools that do not fit in the toolbar."
                     trigger={<MoreIcon />}
                     triggerClass="otk-icon-button"
                     control={(control) => menu = control}
@@ -555,6 +560,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
                     <Show when={compact()} fallback={settings("bar")}>
                       <Popover
                         label={SETTINGS_LABEL}
+                        tooltip="Composer settings - show typing, send and display options for the prompt."
                         title={SETTINGS_LABEL}
                         trigger={<SettingsIcon />}
                         triggerClass="otk-icon-button"
@@ -573,16 +579,15 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             class={collapsed()
               ? "otk-primary otk-join-conversation"
               : "otk-primary otk-send-button"}
-            title={collapsed()
-              ? undefined
+            tooltip={collapsed()
+              ? "Child conversation - open the composer to send a message here."
               : primaryState().mode === "stop"
-              ? primaryState().label
-              : submitTitle()}
-            description={!collapsed() && primaryState().mode === "stop"
-              ? (props.activity().unstarted
-                ? "Stop and return the message to the composer"
-                : "Stop the response")
-              : undefined}
+              ? [
+                ports.commands.metadata("session.interrupt")?.description,
+                hints.keys("session.interrupt") &&
+                `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
+              ].filter(Boolean).join(" ")
+              : hints.tooltip("prompt.submit")}
             onInvoke={() => {
               if (collapsed()) setJoined(true);
               else void activate("button");

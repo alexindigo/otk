@@ -571,7 +571,9 @@ for (
         name: "Hide terminal",
         exact: true,
       });
-      await expect(hide).toHaveAttribute("title", "Hide terminal");
+      await expect(hide).toHaveAccessibleDescription(
+        "Terminal dock - hide the panel without closing the shell.",
+      );
       await expect(hide.locator("svg path")).toHaveAttribute(
         "d",
         "m6 9 6 6 6-6",
@@ -585,7 +587,9 @@ for (
         page,
         `PS1='geometry$ '; printf '\\033]0;%s\\007' '${title}'`,
       );
-      await expect(tabs(page).first()).toHaveAttribute("title", title);
+      await expect(tabs(page).first()).toHaveAccessibleDescription(
+        `Terminal ${title} - switch to this shell.`,
+      );
       const geometry = () =>
         page.evaluate(() => {
           const box = document.querySelector(".otk-terminal")!

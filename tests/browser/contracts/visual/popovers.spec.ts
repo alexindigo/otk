@@ -94,7 +94,8 @@ function contained(g: Awaited<ReturnType<typeof geometry>>) {
 }
 async function close(page: Page) {
   await page.keyboard.press("Escape");
-  await expect(page.locator(":popover-open")).toHaveCount(0);
+  await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+    .toHaveCount(0);
 }
 test(
   "visual.popover-body-fallback-native-create-and-point-rect-corners",

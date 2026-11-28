@@ -429,7 +429,15 @@ export function createSessionDelivery(input: {
               ...currentEntry(),
               phase: "failed",
               feedback: feedback &&
-                { ...feedback, action: { label: "Retry", run: observeAgain } },
+                {
+                  ...feedback,
+                  action: {
+                    label: "Retry",
+                    description:
+                      "Pending send - check again without resending.",
+                    run: observeAgain,
+                  },
+                },
               retry: observeAgain,
             });
             finish(id, {
@@ -541,7 +549,13 @@ export function createSessionDelivery(input: {
                   feedback: feedback &&
                     (!retry ? { ...feedback, action: undefined } : {
                       ...feedback,
-                      action: { label: "Retry", run: retry },
+                      action: {
+                        label: "Retry",
+                        description: certainty === "uncertain"
+                          ? "Uncertain send - check whether it was accepted."
+                          : "Failed send - try sending this message again.",
+                        run: retry,
+                      },
                     }),
                   retry,
                 });

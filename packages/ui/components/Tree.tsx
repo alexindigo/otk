@@ -139,6 +139,7 @@ export function TreeItem(props: {
  * Open state and all actions are borrowed from the caller's existing owner. */
 export function TreeNode(props: {
   label?: string;
+  tooltip?: string;
   class?: string;
   ref?(element: HTMLElement): void;
   open?: boolean;
@@ -218,6 +219,7 @@ export function TreeNode(props: {
             <DisclosureToggle
               class="otk-tree-control"
               variant="tree"
+              tooltip={props.tooltip}
               label={props.label ??
                 (props.open ? "Collapse branch" : "Expand branch")}
               open={props.open}

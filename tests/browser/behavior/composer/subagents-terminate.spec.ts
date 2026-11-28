@@ -47,7 +47,9 @@ for (const key of ["Enter", "Space"] as const) {
       await expect(terminate).toBeVisible();
       await expect(open).toBeVisible();
       await terminate.hover();
-      await expect(terminate).toHaveAttribute("title", label);
+      await expect(terminate).toHaveAccessibleDescription(
+        /Running .* - stop it/,
+      );
       await expect(terminate.locator("svg path")).toHaveAttribute(
         "d",
         "m6 6 12 12M18 6 6 18",

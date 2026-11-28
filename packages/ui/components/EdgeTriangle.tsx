@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { Show } from "solid-js";
 import "./EdgeTriangle.css" with { type: "text" };
 
@@ -18,6 +19,11 @@ export default function EdgeTriangle(props: {
           aria-label={props.direction === "next"
             ? "Next tasks"
             : "Previous tasks"}
+          {...tooltip(
+            props.direction === "next"
+              ? "Later tasks - scroll the task strip right."
+              : "Earlier tasks - scroll the task strip left.",
+          )}
           onClick={() => props.onClick()}
         >
           <svg viewBox="0 0 16 16" aria-hidden="true">

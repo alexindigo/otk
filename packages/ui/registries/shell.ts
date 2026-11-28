@@ -33,6 +33,7 @@ export class DialogRegistry {
   }
 }
 export interface PanelDefinition {
+  description?: string;
   id: string;
   title: string;
   icon: () => Element;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./Blocks.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import {
@@ -147,6 +148,7 @@ function LinkInline(props: InlineProps<"link">) {
         hrefPath(props.item.href, context.style)}
       fallback={
         <a
+          {...tooltip("Link - open this destination in a new tab.")}
           class="otk-prose-link"
           href={safeHref(props.item.href)}
           target="_blank"

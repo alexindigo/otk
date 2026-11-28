@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import type { Element } from "solid-js";
 import { DisclosureIcon } from "./Disclosure.tsx";
 import "./DisclosureToggle.css" with { type: "text" };
@@ -25,6 +26,7 @@ export function DisclosureLabel(
 export default function DisclosureToggle(props: {
   open?: boolean;
   label: string;
+  tooltip?: string;
   class?: string;
   variant?: "tree" | "meta";
   "data-record-kind"?: string;
@@ -42,6 +44,10 @@ export default function DisclosureToggle(props: {
       data-record-kind={props["data-record-kind"]}
       aria-label={props.label}
       aria-expanded={props.open ? "true" : "false"}
+      {...tooltip(
+        props.tooltip ??
+          `${props.label} - ${props.open ? "hide" : "show"} the details.`,
+      )}
       onClick={(event) => props.onOpen(!props.open, event)}
       onKeyDown={(event) => {
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;

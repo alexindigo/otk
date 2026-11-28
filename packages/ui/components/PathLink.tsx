@@ -163,9 +163,13 @@ function FilePath(
             id={id}
             class="otk-path-link"
             inline={data().fact.preview === "none"
-              ? { popup: "menu", description: "Shows file actions" }
-              : { popup: "dialog", description: "Opens a preview" }}
-            title={pathTooltip(data().fact)}
+              ? { popup: "menu" }
+              : { popup: "dialog" }}
+            tooltip={data().fact.preview === "none"
+              ? `File - show actions for ${pathTooltip(data().fact)}.`
+              : `File - open its preview at the referenced line when available. ${
+                pathTooltip(data().fact)
+              }`}
             action={action}
             onFeedback={() => {}}
             ref={(node) => {

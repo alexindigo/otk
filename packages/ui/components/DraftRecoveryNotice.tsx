@@ -29,6 +29,9 @@ export default function DraftRecoveryNotice(
           label: recovery().kind === "uncertain"
             ? "Check send"
             : "Recover draft",
+          description: recovery().kind === "uncertain"
+            ? "Uncertain send - check whether the message was accepted."
+            : "Retained draft - load this text and its attachments into the composer.",
           run: () => recovery().run(),
         },
       }}
