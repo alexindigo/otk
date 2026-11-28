@@ -2,7 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { archiveFault, heldSend } from "./archive-fixture.ts";
-import { openSession, wire } from "../../fixtures/wire.ts";
+import { openSession } from "../../fixtures/wire.ts";
 import {
   prompt,
   revealAcquired,

@@ -54,79 +54,75 @@ export type LegacyBranchReceipt = {
   state: "staging" | "published" | "retired";
 };
 
-declare module "./capabilities.ts" {
-  interface CapabilityContracts {
-    savedBranches: true;
-  }
+export interface SavedBranchesCapabilities {
+  savedBranches: true;
 }
 
-declare module "./rpc.ts" {
-  interface RpcMethods {
-    "savedBranches.list": {
-      params: SavedBranchScope & {
-        sessionID: string;
-        after?: { created: number; id: string };
-      };
-      result: SavedBranchSummary[];
+export interface SavedBranchesRpcMethods {
+  "savedBranches.list": {
+    params: SavedBranchScope & {
+      sessionID: string;
+      after?: { created: number; id: string };
     };
-    "savedBranches.summary": {
-      params: SavedBranchRef;
-      result: SavedBranchSummary | null;
+    result: SavedBranchSummary[];
+  };
+  "savedBranches.summary": {
+    params: SavedBranchRef;
+    result: SavedBranchSummary | null;
+  };
+  "savedBranches.read": {
+    params: SavedBranchRef & { ordinal: number; offset: number };
+    result: SavedBranchChunk | null;
+  };
+  "savedBranches.begin": {
+    params: SavedBranchRef & {
+      sessionID: string;
+      boundary: string;
+      created: number;
+      restoredIDs?: string[];
     };
-    "savedBranches.read": {
-      params: SavedBranchRef & { ordinal: number; offset: number };
-      result: SavedBranchChunk | null;
+    result: null;
+  };
+  "savedBranches.draftChunk": {
+    params: SavedBranchRef & SavedBranchChunk & {
+      ordinal: number;
+      offset: number;
+      edit?: string;
     };
-    "savedBranches.begin": {
-      params: SavedBranchRef & {
-        sessionID: string;
-        boundary: string;
-        created: number;
-        restoredIDs?: string[];
-      };
-      result: null;
+    result: null;
+  };
+  "savedBranches.capture": {
+    params: SavedBranchRef & { sessionID: string; drafts: number };
+    result: SavedBranchSummary;
+  };
+  "savedBranches.delete": { params: SavedBranchRef; result: null };
+  "savedBranches.cancel": { params: SavedBranchRef; result: null };
+  "savedBranches.settle": { params: SavedBranchRef; result: null };
+  "savedBranches.importStatus": {
+    params: LegacyBranchImport;
+    result: LegacyBranchReceipt | null;
+  };
+  "savedBranches.importBegin": {
+    params: LegacyBranchImport & {
+      sessionID: string;
+      boundary: string;
+      id: string;
+      created: number;
+      pending: boolean;
+      committedAt?: number;
     };
-    "savedBranches.draftChunk": {
-      params: SavedBranchRef & SavedBranchChunk & {
-        ordinal: number;
-        offset: number;
-        edit?: string;
-      };
-      result: null;
+    result: LegacyBranchReceipt;
+  };
+  "savedBranches.importChunk": {
+    params: LegacyBranchImport & {
+      data: string;
+      offset: number;
+      last: boolean;
     };
-    "savedBranches.capture": {
-      params: SavedBranchRef & { sessionID: string; drafts: number };
-      result: SavedBranchSummary;
-    };
-    "savedBranches.delete": { params: SavedBranchRef; result: null };
-    "savedBranches.cancel": { params: SavedBranchRef; result: null };
-    "savedBranches.settle": { params: SavedBranchRef; result: null };
-    "savedBranches.importStatus": {
-      params: LegacyBranchImport;
-      result: LegacyBranchReceipt | null;
-    };
-    "savedBranches.importBegin": {
-      params: LegacyBranchImport & {
-        sessionID: string;
-        boundary: string;
-        id: string;
-        created: number;
-        pending: boolean;
-        committedAt?: number;
-      };
-      result: LegacyBranchReceipt;
-    };
-    "savedBranches.importChunk": {
-      params: LegacyBranchImport & {
-        data: string;
-        offset: number;
-        last: boolean;
-      };
-      result: null;
-    };
-    "savedBranches.importFinish": {
-      params: LegacyBranchImport;
-      result: LegacyBranchReceipt;
-    };
-  }
+    result: null;
+  };
+  "savedBranches.importFinish": {
+    params: LegacyBranchImport;
+    result: LegacyBranchReceipt;
+  };
 }

@@ -95,6 +95,7 @@ export interface BranchHistory {
   saveCopy(target?: Selection): Promise<void>;
   retryCopy(): Promise<void>;
   refreshSaved(target: Selection): void;
+  hydrateRollback(target: Selection, id: string): Promise<void>;
   keepWithoutCopy(): void;
   sendAnyway(target?: Selection): Promise<void>;
   heldChoices(): { target: Selection; id: string; feedback: FailureValue }[];
@@ -1177,6 +1178,15 @@ export function createBranchHistory(options: {
     state: store.state,
     viewingLive: () => !store.state.opened && !store.state.opening,
     refreshSaved,
+    async hydrateRollback(target, id) {
+      const row = load(target).find((branch) => branch.id === id);
+      if (!row?.summary || row.materialized || !same(selected, target)) return;
+      const controller = selectionLoad;
+      const branch = await loadedBranch(target, row, controller?.signal);
+      if (controller?.signal.aborted || !same(selected, target)) return;
+      if (load(target).find((current) => current.id === id) !== row) return;
+      retainPublished(target, branch);
+    },
     heldChoices: () =>
       [...sends.values()].flatMap(({ target, choice, id }) =>
         choice.error ? [{ target, id, feedback: choice.error }] : []

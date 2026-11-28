@@ -25,9 +25,32 @@ type LegacyMetadata =
   >
   & { session: { id: string } };
 type Record = { type: string; value: unknown };
+export interface SavedBranchRepository {
+  list(sessionID: string, signal?: AbortSignal): Promise<SavedBranchSummary[]>;
+  read(branch: SavedBranchSummary, signal?: AbortSignal): Promise<Record[]>;
+  capture(
+    sessionID: string,
+    id: string,
+    boundary: string,
+    created: number,
+    drafts: readonly unknown[],
+    signal: AbortSignal,
+    restoredIDs?: string[],
+  ): Promise<SavedBranchSummary>;
+  addDraft(id: string, draft: unknown): Promise<boolean>;
+  summary(id: string): Promise<SavedBranchSummary | null>;
+  remove(id: string): Promise<null>;
+  settle(id: string): Promise<null>;
+  importLegacy(
+    decode: (raw: string) => LegacyMetadata,
+    fail: (cause: unknown) => void,
+  ): Promise<void>;
+}
 
 /** One profile scope per browser and exact configured server. No body fallback. */
-export function createSavedBranchRepository(storage: StorageOwner | null) {
+export function createSavedBranchRepository(
+  storage: StorageOwner | null,
+): (server: string, rpc: Rpc) => SavedBranchRepository {
   const scopes = new Map<string, string>();
   const profile = (server: string): string => {
     const current = scopes.get(server);
