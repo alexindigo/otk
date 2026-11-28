@@ -309,12 +309,13 @@ export default function Shell(
     },
   );
   const notifications = applicationNotifications({
+    branches: branchHistory,
     commands,
     disclosures,
     prefs: () => toggles.state.prefs,
     selection: () => session.state.selection,
     viewing: () => !settings(),
-    transcript: () => !branchHistory.state.opened,
+    transcript: branchHistory.viewingLive,
     connection: (id) => sidecars.connection(id),
     entry,
     entities: resources.entities,
@@ -531,6 +532,14 @@ export default function Shell(
     resources.server(session.state.selection?.sidecarId ?? "")
   );
   const info = createMemo(actions.info);
+  let priorSavedCount = 0;
+  onCleanup(branchHistory.subscribe(() => {
+    const { target } = branchHistory.state;
+    const count = target ? branchHistory.finished(target).length : 0;
+    if (priorSavedCount === count) return;
+    priorSavedCount = count;
+    commands.contextChanged();
+  }));
   onCleanup(registerSessionActionCommands(commands, {
     archiveAvailable: (target) =>
       actions.eligibility(target).live &&
@@ -718,9 +727,14 @@ export default function Shell(
       key: "Mod+Shift+a",
       inPrompt: true,
     });
-    navigation.start();
-    sidecars.start();
+    let live = true;
+    void reload.ready.then(() => {
+      if (!live) return;
+      navigation.start();
+      sidecars.start();
+    });
     return () => {
+      live = false;
       stopNotifications();
       stopKeyboard();
       unbindPalette();
@@ -759,7 +773,7 @@ export default function Shell(
     panels,
     selection: () => session.state.selection,
     ready: () =>
-      toggles.state.ready && !settings() && !branchHistory.state.opened &&
+      toggles.state.ready && !settings() && branchHistory.viewingLive() &&
       session.state.view !== "deleted",
     layout,
     saveLayout,

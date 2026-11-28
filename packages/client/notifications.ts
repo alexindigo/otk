@@ -43,6 +43,7 @@ export interface Note {
   /** Some deliveries remain until explicit dismissal, even while their target is viewed. */
   readonly dismissOnView?: boolean;
   readonly actions: readonly NoteAction[];
+  readonly dismissAction?: NoteAction;
 }
 /** A port belongs to this delivery, not just to a replaceable string key. */
 export interface NoteDelivery {
@@ -290,6 +291,12 @@ export class NotificationHub {
             this.#dismissed.set(active.note.id, requests);
           }
           this.#dismiss(active, id);
+          const action = active.note.dismissAction;
+          if (action) {
+            void Promise.resolve(this.run(action.command, action.args)).catch((
+              cause,
+            ) => this.error(cause, active.note, action));
+          }
         }
       },
       invoke: (action) => invoke(action),

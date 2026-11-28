@@ -65,3 +65,5 @@ export {
   type ProgramMove,
   type ProgramsFrame,
 } from "./programs.ts";
+export * from "./saved-branches.ts";
+export * from "./branch-archive-codec.ts";

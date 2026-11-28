@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type PublicFailure, randomID } from "@otk/protocol";
+import { isCancellation, type PublicFailure, randomID } from "@otk/protocol";
 import { FeedbackFailure, RequestFailure } from "./failures.ts";
 import { presentFailure } from "./failure-features.ts";
 
@@ -8,6 +8,7 @@ export type SendOutcome =
   | { kind: "committed"; messageID: string }
   | { kind: "started"; messageID: string }
   | { kind: "withdrawn"; messageID: string; native: "withdrawn" | "absent" }
+  | { kind: "canceled" }
   /** Native accepted a send whose pending transcript entry carries its
    * identity. That entry owns commitment in place or its bounded observation
    * failure with Retry (2.39). */
@@ -28,6 +29,7 @@ export type SendOutcome =
   };
 
 export function refusedSend(cause: unknown): SendOutcome {
+  if (isCancellation(cause)) return { kind: "canceled" };
   const failure = cause instanceof RequestFailure ? cause.failure : undefined;
   return {
     kind: "refused",
@@ -42,6 +44,7 @@ export function requireCommittedSend(outcome: SendOutcome): void {
   if (
     outcome.kind === "committed" || outcome.kind === "accepted" ||
     outcome.kind === "started" || outcome.kind === "withdrawn" ||
+    outcome.kind === "canceled" ||
     outcome.kind === "unconfirmed" && outcome.stop
   ) return;
   const uncertain = outcome.kind === "unconfirmed" ||

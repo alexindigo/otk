@@ -4,6 +4,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
+import { archiveFault } from "./archive-fixture.ts";
 
 test.use({ profile: "revert-native", viewport: { width: 1280, height: 800 } });
 
@@ -57,6 +58,7 @@ async function geometry(row: Locator) {
 test("revert.record-row-one-line-through-copy-and-disclosure-states", {
   tag: ["@revert", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
+  const archive = await archiveFault(page);
   const source = await state.native<{ id: string }>("/session", "POST", {
     title: "Record row geometry",
   });
@@ -75,16 +77,7 @@ test("revert.record-row-one-line-through-copy-and-disclosure-states", {
   const row = group.locator(".otk-record-group-heading").first();
   const restore = group.getByRole("button", { name: "Restore conversation" });
   const toggle = group.locator(".otk-record-group-toggle").first();
-  await page.evaluate(() => {
-    const write = Storage.prototype.setItem;
-    Reflect.set(window, "recordGeometryStorage", write);
-    Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith("otk.branch-history")) {
-        throw new DOMException("Storage is full", "QuotaExceededError");
-      }
-      write.call(this, key, value);
-    };
-  });
+  archive.fail();
   await page.locator(".otk-user-bubble").focus();
   await page.locator('[data-message-command="prompt.revert"]').click();
   await page.getByRole("button", { name: "Confirm revert", exact: true })
@@ -114,9 +107,7 @@ test("revert.record-row-one-line-through-copy-and-disclosure-states", {
     await state.product("prefs.set", { key: "textSize", value: "100" });
   }
   await matrix();
-  await page.evaluate(() => {
-    Storage.prototype.setItem = Reflect.get(window, "recordGeometryStorage");
-  });
+  archive.recover();
   await group.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(group).toHaveAttribute("data-phase", "saved");
   await matrix();
