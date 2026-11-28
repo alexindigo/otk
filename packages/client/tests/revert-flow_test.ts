@@ -172,6 +172,29 @@ Deno.test("failed staging never replaces the prior draft", async () => {
   owner.dispose();
 });
 
+Deno.test("archive completion cannot hide a newer revert confirmation", async () => {
+  const f = fixture(), owner = f.create();
+  try {
+    f.publish(record());
+    f.session.update((s) => {
+      s.content.messages = [prompt("earlier")];
+    });
+    await owner.revertTo("earlier");
+    assertEquals(owner.state.phase, "confirming");
+    f.saved.resolve();
+    await settle();
+    assertEquals(owner.state.confirmation?.messageID, "earlier");
+    assertEquals(owner.state.phase, "confirming");
+    assertEquals(owner.state.messages?.map((m) => m.id), ["earlier"]);
+    owner.cancel();
+    assertEquals(owner.state.phase, "saved");
+    assertEquals(owner.state.messages?.map((m) => m.id), ["p", "reply"]);
+    assertEquals(f.events, ["capture"]);
+  } finally {
+    owner.dispose();
+  }
+});
+
 Deno.test("a changed identity preview needs confirmation again and Cancel sends nothing", async () => {
   const f = fixture(), owner = f.create();
   await owner.revertTo("p");
