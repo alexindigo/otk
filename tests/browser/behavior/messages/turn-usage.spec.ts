@@ -4,7 +4,11 @@ import type { AssistantMessage, Message } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import { hoverCompletedUsage, prompt } from "../../pages/transcript.ts";
+import {
+  hoverCompletedUsage,
+  prompt,
+  settledNativeReply,
+} from "../../pages/transcript.ts";
 
 /** The display's one duration owner (packages/client/format.ts) rounds to
  * tenths half-up; toFixed(1) on a binary 0.x5 rounds down (150 ms -> 0.1). */
@@ -24,6 +28,13 @@ test("messages.priced-native-multistep-usage-display-persistence", {
   });
   await openSession(state, page, session.id);
   await prompt(page, "Read the directory and report usage");
+  // Pricing/rendering begins with a completed native multi-step turn, not its
+  // first provider call or the partial usage published while tools run.
+  await settledNativeReply(
+    state,
+    session.id,
+    "Turn usage includes both steps.",
+  );
   await expect(page.locator(".otk-message-flow")).toContainText(
     "Turn usage includes both steps.",
   );
