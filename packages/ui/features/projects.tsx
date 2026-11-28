@@ -175,7 +175,7 @@ export function ProjectSettings(props: {
                 label={shell.servers().length > 1
                   ? `${autoProgramsLabel} - ${s().label}`
                   : autoProgramsLabel}
-                description={autoProgramsHelp}
+                tooltip={autoProgramsHelp}
                 role="switch"
                 checked={replica().auto}
                 disabled={!ready()}
