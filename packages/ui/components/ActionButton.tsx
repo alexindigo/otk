@@ -24,6 +24,8 @@ export default function ActionButton(props: {
   label?: string;
   title?: string;
   autofocus?: boolean;
+  /** A pointer activation may keep focus on the invoking input. */
+  preservePointerFocus?(): boolean;
   tooltip?: string;
   id?: string;
   inline?: { popup?: "dialog" | "menu"; description?: string };
@@ -105,6 +107,13 @@ export default function ActionButton(props: {
     ...props.location,
     class: props.location?.class ?? props.selection?.class ?? props.class,
     autofocus: props.autofocus || undefined,
+    onMouseDown: props.preservePointerFocus
+      ? (event: MouseEvent) => {
+        if (event.button === 0 && props.preservePointerFocus?.()) {
+          event.preventDefault();
+        }
+      }
+      : undefined,
     onClick: activate,
     onKeyDown: props.inline
       ? (event: KeyboardEvent) => {

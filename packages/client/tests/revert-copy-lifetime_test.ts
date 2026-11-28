@@ -19,6 +19,7 @@ Deno.test("the revert retires saved-copy actions when its archive is deleted", (
     time: { created: 1, updated: 1 },
   };
   const state: SessionState = {
+    presence: "unknown",
     selection: target,
     content: {
       ...emptyContent(),

@@ -13,7 +13,11 @@ import { createTranscript, type TranscriptOwner } from "./transcript.ts";
 import { createState, type StateFactory } from "./state.ts";
 import { presentFailure } from "./failure-features.ts";
 
-export type { TranscriptGapState, TranscriptState } from "./transcript.ts";
+export type {
+  TranscriptGapState,
+  TranscriptPresence,
+  TranscriptState,
+} from "./transcript.ts";
 
 export interface BodyTarget {
   sidecarId: string;
@@ -49,6 +53,10 @@ type SavedSend =
   };
 type SavedTranscript = { target: BodyTarget; sends: SavedSend[] };
 export interface TranscriptsOwner {
+  created(
+    sidecarId: string,
+    receipt: import("@otk/protocol").ContentSession,
+  ): void;
   snapshot(): unknown;
   restore(
     value: unknown,
@@ -288,6 +296,11 @@ export function createTranscripts(o: {
     pump();
   };
   return {
+    created(sidecarId, receipt) {
+      if (!stopped) {
+        resource({ sidecarId, sessionID: receipt.id }).created(receipt);
+      }
+    },
     snapshot: () => [
       ...detached.values(),
       ...[...resources.values()].flatMap(({ target, owner }) => {

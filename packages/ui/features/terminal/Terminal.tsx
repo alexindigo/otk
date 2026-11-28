@@ -13,9 +13,7 @@ import {
   type ActionControl,
   countLabel,
   FeedbackFailure,
-  type SidecarConnection,
   type TerminalBox,
-  terminalBoxFor,
   type TerminalRun,
 } from "@otk/client";
 import { useShellPorts } from "../../shell/context.tsx";
@@ -40,6 +38,7 @@ import Surface from "../../components/surface/Surface.tsx";
 import { contextTarget } from "../../components/context-target.ts";
 import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
 import { solidState } from "../../state/binding.ts";
+import { sessionTerminalTarget } from "../../terminal/connections.ts";
 import { terminalFrame } from "../../terminal/effects.ts";
 import {
   createTerminalPanel,
@@ -415,13 +414,13 @@ function TerminalContent(
 }
 /** One Portal content lifetime; changing its mount moves DOM, not attachments. */
 function OpenTerminal(
-  props: { connection: SidecarConnection; session: string; box: TerminalBox },
+  props: NonNullable<ReturnType<typeof sessionTerminalTarget>>,
 ) {
   const shell = useShellPorts(),
     { commands, reportOperation } = useCommandPorts();
   const target = {
-    sidecarId: shell.selection()?.sidecarId,
-    sessionID: props.session,
+    sidecarId: props.sidecarId,
+    sessionID: props.sessionID,
   };
   const [destination, setDestination] = createSignal<HTMLElement>();
   let dock!: HTMLDivElement,
@@ -446,7 +445,7 @@ function OpenTerminal(
   };
   const model = createTerminalPanel(
     props.connection,
-    props.session,
+    props.sessionID,
     shell.theme,
     (text, label) => {
       if (props.box.mode !== "expanded") {
@@ -464,7 +463,7 @@ function OpenTerminal(
   );
   onSettled(() => {
     void model.start();
-    createEffect(() => props.box.mode, (mode) => {
+    createEffect(() => props.box.mode, (mode, previous) => {
       if (mode === "expanded") {
         void commands.run<{ close(): void }>("dialog.open", {
           id: "terminal",
@@ -487,7 +486,7 @@ function OpenTerminal(
           if (alive && props.box.mode === "expanded") dialog = handle;
           else handle.close();
         }).catch(model.failure);
-      } else {
+      } else if (mode === "docked" && previous === "expanded") {
         dialog?.close();
         dialog = undefined;
         setDestination(dock);
@@ -519,46 +518,27 @@ function OpenTerminal(
     </>
   );
 }
-function SessionBox(props: { connection: SidecarConnection; session: string }) {
-  const box = terminalBoxFor(props.connection, props.session, solidState);
-  return (
-    <Show when={box.mode !== "closed"}>
-      <OpenTerminal
-        connection={props.connection}
-        session={props.session}
-        box={box}
-      />
-    </Show>
-  );
-}
 export function registerTerminalDock(
   registry: SurfaceRegistry<ComposerDockDefinition>,
 ): void {
   registry.register({
     id: "terminal",
+    visible: (session, shell) =>
+      sessionTerminalTarget(session, shell)?.box.mode === "docked",
     component: () => {
       const shell = useShellPorts(), session = useSessionPorts();
-      const target = () => {
-        const selected = shell.selection();
-        return selected
-          ? [{
-            connection: shell.connection(selected.sidecarId),
-            session: session.sessionID(),
-          }]
-          : [];
+      const targets = () => {
+        const target = sessionTerminalTarget(session, shell);
+        return target ? [target] : [];
       };
       return (
-        <For
-          each={target()}
-          keyed={(value) => `${value.connection.base.href}/${value.session}`}
-        >
+        <For each={targets()} keyed={(target) => target.box}>
           {(selected) => {
-            const value = untrack(selected);
+            const target = untrack(selected);
             return (
-              <SessionBox
-                connection={value.connection}
-                session={value.session}
-              />
+              <Show when={target.box.mode !== "closed"}>
+                <OpenTerminal {...target} />
+              </Show>
             );
           }}
         </For>

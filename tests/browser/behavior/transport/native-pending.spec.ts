@@ -41,9 +41,10 @@ test.describe("native page", () => {
       await expect(
         page.getByRole("region", { name: "Transcript", exact: true }),
       ).toHaveAttribute("aria-busy", "true");
-      await expect(page.locator(".otk-shell-progress")).toContainText(
-        "Loading messages",
-      );
+      await expect(
+        page.locator('.otk-pane-hero[data-signal="loading"]')
+          .getByRole("status"),
+      ).toContainText("Loading messages");
       await expect(
         page.locator("[role=alert],.otk-error").filter({
           hasText: /timed out|timeout|operation was aborted|could not load/i,

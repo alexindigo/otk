@@ -158,7 +158,7 @@ export function createShellNavigation(o: {
   guard: InputGuard;
   drafts: Drafts;
   forkNotes?: ForkNotes;
-  session: Pick<ClientSession, "state" | "open">;
+  session: Pick<ClientSession, "state" | "open" | "created">;
   presence(): { focused: boolean; visible: boolean };
   confirm(message: string): boolean | Promise<boolean>;
   environment?: NavigationEnvironment;
@@ -677,6 +677,7 @@ export function createShellNavigation(o: {
           );
           if (task) await taskActions.add(task, created.id, add);
           if (intent === revision) {
+            session.created(sidecarId, created);
             navigate({ sidecarId, sessionID: created.id }, undefined, true);
           }
         } catch (error) {

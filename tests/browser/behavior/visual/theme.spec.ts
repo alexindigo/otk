@@ -140,14 +140,17 @@ test(
     await openTheme(page);
     await choose(page, "otk-light");
     await page.getByRole("button", { name: "Save theme", exact: true }).click();
-    await expect(
-      page.getByRole("dialog", { name: "Theme", exact: true }).getByRole(
-        "alert",
-      ),
-    ).toHaveAccessibleName(/Saving failed for This server:/);
+    const dialog = page.getByRole("dialog", { name: "Theme", exact: true });
+    const toast = page.locator('.otk-toast[data-kind="error"]');
+    // 2.176: the dialog's toast is the only feedback owner, not a second
+    // announcement alongside an inline save error or an app-level toast.
+    await expect(toast).toHaveCount(1);
+    await expect(dialog.locator(toast).getByRole("alert")).toHaveAccessibleName(
+      "Saving failed: Invalid preference key or value",
+    );
+    await expect(dialog.getByRole("alert")).toHaveCount(1);
     await expect(page.getByRole("button", { name: "Save theme", exact: true }))
       .toBeEnabled();
-    await expect(page.locator('.otk-toast[data-kind="error"]')).toHaveCount(0);
     await painted(page, "otk-light", "#f4eee3");
     await page.locator(".otk-theme-actions button").first().click();
     await expect(page.getByRole("dialog", { name: "Theme", exact: true }))

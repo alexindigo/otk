@@ -4,6 +4,7 @@ import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { messages, readyChips, upload } from "../../pages/composer.ts";
+import { primarySlot } from "../../pages/primary-action.ts";
 
 async function waitForProvider(state: TestState, prompt: string) {
   await expect.poll(async () => {
@@ -293,13 +294,13 @@ isolatedTest.describe("native sends with held receipts", () => {
       const command = `sleep ${v2 ? 4 : 60}; printf 'STOP-SHELL-FINISHED'`;
       if (mode === "shell") await input.press("!");
       await input.fill(mode === "slash" ? "/probe stop" : command);
-      const box = await send.boundingBox();
+      const box = await primarySlot(send);
       frames.hold((frame, request) =>
         request?.method === method || frame.t === "content"
       );
       await send.click();
       await expect(stop).toBeFocused();
-      expect(await stop.boundingBox()).toEqual(box);
+      expect(await primarySlot(stop)).toEqual(box);
       await expect.poll(() =>
         frames.sent.some(({ frame }) => frame.method === method)
       ).toBe(true);
