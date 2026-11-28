@@ -33,6 +33,8 @@ export default function MessageDelivery(
                 ...value().feedback!,
                 action: {
                   label: "Reload this session's latest messages",
+                  description:
+                    "Latest messages - reload the end of this conversation.",
                   run: () => void props.owner?.reload(),
                 },
               }

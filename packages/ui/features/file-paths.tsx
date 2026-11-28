@@ -31,6 +31,8 @@ export function registerFileCommands(
   const open = commands.register({
     id: "file.open",
     title: "Open preview",
+    description:
+      "File - open its preview at the referenced line when available.",
     category: "Transcript",
     arguments: { type: "object" },
     context: { kind: "file", order: 10 },
@@ -102,6 +104,7 @@ export function registerFileCommands(
   const copy = commands.register({
     id: "file.copyPath",
     title: "Copy path",
+    description: "File path - copy the full path to the clipboard.",
     category: "Transcript",
     arguments: { type: "object" },
     context: { kind: "file", order: 20 },
@@ -116,6 +119,7 @@ export function registerFileCommands(
   const folder = commands.register({
     id: "file.openFolder",
     title: "Open folder in terminal",
+    description: "File folder - open its containing directory in the terminal.",
     category: "Transcript",
     arguments: { type: "object" },
     context: { kind: "file", order: 30 },

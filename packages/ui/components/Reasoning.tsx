@@ -44,6 +44,7 @@ export default function Reasoning(
   }
   return (
     <Disclosure
+      tooltip="Reasoning - show or hide the agent's recorded reasoning."
       kind="reasoning"
       identity={identify()}
       input={{ category: "reasoning", prefs: () => ({ thinking: props.mode }) }}

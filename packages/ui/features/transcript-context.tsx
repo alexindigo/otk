@@ -217,6 +217,9 @@ export function TranscriptActions(props: { children: Element }): Element {
     ownedCommand(ports, {
       id: `${kind}.copy`,
       title,
+      description: `${
+        kind === "prompt" ? "Prompt" : "Reply"
+      } - copy its text to the clipboard.`,
       category: "Transcript",
       arguments: { type: "object" },
       context: { kind },
@@ -237,6 +240,7 @@ export function TranscriptActions(props: { children: Element }): Element {
     ownedCommand(ports, {
       id: `tool.copy.${source}`,
       title,
+      description: `Tool ${source} - copy it to the clipboard.`,
       category: "Transcript",
       arguments: { type: "object" },
       context: { kind: "tool" },
@@ -247,6 +251,7 @@ export function TranscriptActions(props: { children: Element }): Element {
   ownedCommand(ports, {
     id: "tool.toggle",
     title: "Expand",
+    description: "Record details - show or hide the available details.",
     category: "Transcript",
     arguments: { type: "object" },
     context: {
@@ -261,6 +266,8 @@ export function TranscriptActions(props: { children: Element }): Element {
   ownedCommand(ports, {
     id: "reply.usage",
     title: "Show usage breakdown",
+    description:
+      "Turn usage - open this reply's token, time and cost breakdown.",
     category: "Transcript",
     arguments: { type: "object" },
     context: { kind: "reply", order: 10 },

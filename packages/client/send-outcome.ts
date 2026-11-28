@@ -66,7 +66,13 @@ export function requireCommittedSend(outcome: SendOutcome): void {
     ...feedback,
     ...(outcome.kind === "failed" && outcome.retry &&
         !feedback.failure?.reference
-      ? { action: { label: "Retry", run: outcome.retry } }
+      ? {
+        action: {
+          label: "Retry",
+          description: "Failed send - try sending the retained draft again.",
+          run: outcome.retry,
+        },
+      }
       : {}),
   });
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./RevertGroup.css" with { type: "text" };
 import { createMemo, type Element, For, Show } from "solid-js";
 import {
@@ -168,6 +169,8 @@ export default function RevertGroup(props: {
               ? [{
                 key: "open",
                 label: "Open copy",
+                title:
+                  "Saved copy - open the branch containing the original messages.",
                 run: () => props.onOpenCopy?.(),
               }]
               : []),
@@ -175,6 +178,8 @@ export default function RevertGroup(props: {
               ? [{
                 key: "save",
                 label: "Save copy",
+                title:
+                  "Original messages - save a separate copy before continuing.",
                 run: () => {
                   void props.owner?.retry();
                 },
@@ -187,6 +192,8 @@ export default function RevertGroup(props: {
               ? [{
                 key: "retry",
                 label: "Retry",
+                title:
+                  "Failed revert operation - retry the operation named here.",
                 run: () => {
                   void props.owner?.retry();
                 },
@@ -196,6 +203,7 @@ export default function RevertGroup(props: {
               ? [{
                 key: "restore",
                 label: "Restore",
+                title: "Reverted messages - restore them to this conversation.",
                 class: "otk-revert-restore",
                 ariaLabel: "Restore conversation",
                 run: () => {
@@ -205,7 +213,8 @@ export default function RevertGroup(props: {
                 key: "dismiss",
                 label: "Dismiss revert",
                 icon: CloseIcon,
-                title: "Dismiss revert",
+                title:
+                  "Revert notice - hide the notice, not the saved messages.",
                 run: () => props.owner?.dismiss(),
               }]
               : []),
@@ -324,6 +333,9 @@ export function RevertConfirmation(props: { owner: SessionRevert }): Element {
       </Show>
       <div class="otk-control-row">
         <button
+          {...tooltip(
+            "Revert conversation - apply the reviewed revert from this message onward.",
+          )}
           class="otk-pill"
           type="button"
           onClick={() => void props.owner.confirm()}
@@ -331,6 +343,7 @@ export function RevertConfirmation(props: { owner: SessionRevert }): Element {
           Confirm revert
         </button>
         <button
+          {...tooltip("Revert review - close without reverting any messages.")}
           class="otk-pill"
           type="button"
           onClick={() => props.owner.cancel()}

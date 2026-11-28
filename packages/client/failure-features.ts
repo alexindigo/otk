@@ -449,7 +449,11 @@ export function workFailureFeedback(
     ...feedback,
     text: reason === heading ? heading : `${heading}: ${reason}`,
     failure: { ...feedback.failure!, heading },
-    action: { label: "Show in Work log", run: show },
+    action: {
+      label: "Show in Work log",
+      description: "Failure record - open it in the Work log.",
+      run: show,
+    },
   };
 }
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { randomID } from "@otk/protocol";
 import { EmptyState } from "./View.tsx";
 import "./SessionView.css" with { type: "text" };
@@ -831,6 +832,8 @@ export default function SessionView(props: {
                                 ...errorFeedback(props.error)!,
                                 action: {
                                   label: "Retry messages",
+                                  description:
+                                    "Missing messages - retry loading the conversation.",
                                   run: () => void retry(),
                                 },
                               }}
@@ -864,6 +867,9 @@ export default function SessionView(props: {
                                 props.continuity !== "missing"}
                             >
                               <button
+                                {...tooltip(
+                                  "Earlier messages - load the previous page of this conversation.",
+                                )}
                                 type="button"
                                 class="otk-load-older"
                                 onClick={() => void older()}
@@ -882,6 +888,8 @@ export default function SessionView(props: {
                                   ...errorFeedback(props.error)!,
                                   action: {
                                     label: "Retry messages",
+                                    description:
+                                      "Earlier messages - retry loading the previous page of this conversation.",
                                     run: () => void retry(),
                                   },
                                 }}

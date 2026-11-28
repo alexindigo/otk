@@ -16,7 +16,11 @@ export default function DisclosureFeedback(props: {
       ...errorFeedback(
         failureValue(cause, { actionLabel: props.actionLabel }),
       )!,
-      action: { label: "Retry", run: () => disclosure.retry() },
+      action: {
+        label: "Retry",
+        description: "Record details - retry loading the disclosed content.",
+        run: () => disclosure.retry(),
+      },
     };
   });
   return (

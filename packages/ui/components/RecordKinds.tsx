@@ -70,6 +70,7 @@ export default function RecordKinds<T>(props: {
         {(fold) => (
           <MetaItem rank={0} required>
             <Disclosure
+              tooltip="Record group - show or hide these records."
               kind="recordKinds"
               identity={identity(fold().category)}
               input={input(fold().category)}

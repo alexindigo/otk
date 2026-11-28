@@ -221,7 +221,7 @@ test("messages.native-final-clock-persistent-footer-ax-preference-restart", {
     target: "sidecar",
   });
   await expect(page.locator(".otk-server-status[data-connection=local]"))
-    .toHaveAttribute("title", /: connected;/, { timeout: 60000 });
+    .toHaveAttribute("aria-label", /: connected;/, { timeout: 60000 });
   await expect(time).toHaveAttribute("datetime", completed!);
   expect(readSchema()).toEqual(schema);
 });
