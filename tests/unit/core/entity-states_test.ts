@@ -445,23 +445,31 @@ test("retry evidence shares the interpreter's native freshness rather than retai
 
 test("D81: a delivered failed helper leaves attention but preserves its failure", () => {
   const o = owner();
+  o.states.project("/p", []);
+  o.states.project("/other", []);
+  const project = (id: string) => o.states.get(entityKey("project", id));
+  o.states.member("parent", "/p");
   const parent = { ...base, id: "parent", activity: { work: keys("parent") } };
   o.put(parent);
   const helper: IndexMetadata = {
     ...base,
     id: "helper",
+    directory: "/other",
     parentID: "parent",
     activity: {
       terminal: 70,
       outcome: "failed",
     },
   };
+  o.states.member(helper.id, "/other");
   o.put(helper);
   const roster = () => o.states.get(entityKey("task", "session/parent"));
   assertEquals(o.get("helper")?.state, "blocked");
   assertEquals(o.get("helper")?.cause, "failedHelper");
   assertEquals(o.get("helper")?.evidence?.helper, "needsYou");
   assertEquals(roster()?.state, "blocked");
+  assertEquals(project("/p")?.state, "working");
+  assertEquals(project("/other")?.state, "blocked");
   assertEquals(roster()?.helpers?.counts.needsYou, 1);
   assertEquals(o.get("helper")?.outcome, "failed");
   // The parent's own lamp is its own state (D35); the child is evidence.
@@ -483,6 +491,8 @@ test("D81: a delivered failed helper leaves attention but preserves its failure"
   assertEquals(o.get("helper")?.outcome, "failed");
   assertEquals(o.get("helper")?.evidence?.helper, undefined);
   assertEquals(roster()?.state, "working");
+  assertEquals(project("/p")?.state, "working");
+  assertEquals(project("/other")?.state, "none");
   assertEquals(roster()?.helpers?.counts.needsYou ?? 0, 0);
   assertEquals(o.get("parent")?.evidence?.descendants.blocked, 0);
   // A succeeded helper's delivery is its acknowledgement (D58).
@@ -1153,7 +1163,7 @@ test("D79: project and task retain the oldest current native run, not the last u
   assertEquals(starts(), [undefined, undefined]);
 });
 
-test("D79: shell-only work supplies its live clock to every task location", () => {
+test("D79: shell-only work supplies its live clock to its checkout, project and task", () => {
   const o = owner();
   const helper = {
     ...base,
@@ -1162,7 +1172,7 @@ test("D79: shell-only work supplies its live clock to every task location", () =
     parentID: base.id,
   };
   const task = taskEntityID("session", base.id);
-  o.states.project("/repo", ["/p"]);
+  o.states.project("/repo", ["/p", "/other"]);
   o.states.project("/other", ["/other"]);
   o.states.member(base.id, "/p");
   o.states.member(helper.id, "/other");
@@ -1192,9 +1202,8 @@ test("D79: shell-only work supplies its live clock to every task location", () =
   };
   const locations = [
     ["task", task],
-    ["checkout", "/other"],
+    ["checkout", "/p"],
     ["project", "/repo"],
-    ["project", "/other"],
   ] as const;
   const starts = () =>
     locations.map(([kind, id]) =>
@@ -1206,16 +1215,71 @@ test("D79: shell-only work supplies its live clock to every task location", () =
   assertEquals(o.get(base.id)?.evidence?.nativeRun, undefined);
   assertEquals(o.get(base.id)?.evidence?.run, undefined);
   assertEquals(o.get(helper.id)?.state, "none");
-  assertEquals(starts(), [10, 10, 10, 10]);
+  assertEquals(starts(), [10, 10, 10]);
   update([oldest.id, execution.id, newest.id]);
-  assertEquals(starts(), [10, 10, 10, 10]);
+  assertEquals(starts(), [10, 10, 10]);
   update([execution.id, newest.id]);
-  assertEquals(starts(), [20, 20, 20, 20]);
+  assertEquals(starts(), [20, 20, 20]);
   update([newest.id]);
-  assertEquals(starts(), [30, 30, 30, 30]);
+  assertEquals(starts(), [30, 30, 30]);
   update([newest.id], false);
-  assertEquals(starts(), [undefined, undefined, undefined, undefined]);
+  assertEquals(starts(), [undefined, undefined, undefined]);
   assertEquals(o.get(base.id)?.state, "none");
+});
+
+test("D84: task ancestry does not carry checkout work into another project", () => {
+  const o = owner();
+  const helper = {
+    ...base,
+    id: "helper",
+    directory: "/other",
+    parentID: base.id,
+  };
+  const task = taskEntityID("session", base.id);
+  o.states.project("/main", ["/p", "/clone"]);
+  o.states.project("/other", ["/other"]);
+  o.states.programs(new Map([["both", ["/main", "/other"]]]));
+  o.states.member(base.id, "/p");
+  o.states.member(helper.id, "/other");
+  o.put(helper);
+  const shell = {
+    ...base,
+    activity: {
+      work: {
+        ...keys("monitor"),
+        items: [{
+          id: "monitor",
+          kind: "shell",
+          label: "Shell",
+          title: "Monitor",
+          startedAt: 50,
+        }],
+      },
+    },
+  } as const;
+  o.put(shell);
+  const get = (kind: EntityState["kind"], id: string) =>
+    o.states.get(entityKey(kind, id));
+  assertEquals(o.states.taskOf(helper.id), task);
+  assertEquals([...o.states.listed("/other")], [task]);
+  assertEquals(get("task", task)?.state, "working");
+  assertEquals(get("project", "/main")?.state, "working");
+  assertEquals(get("project", "/main")?.runStartedAt, 50);
+  assertEquals(get("checkout", "/other")?.state, "none");
+  assertEquals(get("project", "/other")?.state, "none");
+  assertEquals(get("project", "/other")?.runStartedAt, undefined);
+  assertEquals(get("program", "both")?.counts.working, 1);
+  o.states.member(base.id, "/clone");
+  assertEquals(get("checkout", "/p")?.state, "none");
+  assertEquals(get("project", "/main")?.counts.working, 1);
+  o.states.member(base.id, "/other");
+  assertEquals(get("project", "/main")?.state, "none");
+  assertEquals(get("project", "/other")?.counts.working, 1);
+  o.entries.delete(base.id);
+  o.states.member(base.id);
+  o.states.remove(base.id);
+  assertEquals(get("project", "/other")?.state, "none");
+  assertEquals(get("program", "both")?.counts.working, 0);
 });
 
 test("D69/D70: one task spans checkouts and a project counts it once", () => {
@@ -1237,10 +1301,10 @@ test("D69/D70: one task spans checkouts and a project counts it once", () => {
   o.put(helper);
   assertEquals(o.get("s")?.state, "none");
   assertEquals(o.get("helper")?.state, "working");
+  assertEquals(get("checkout", "/p")?.state, "none");
   for (
     const [kind, id] of [
       ["task", "task/review"],
-      ["checkout", "/p"],
       ["checkout", "/other"],
       ["project", "/repo"],
     ] as const
@@ -1254,6 +1318,7 @@ test("D69/D70: one task spans checkouts and a project counts it once", () => {
     parentID: "s",
     activity: { terminal: 51 },
   };
+  o.states.member(terminal.id, "/p");
   o.put(terminal);
   assertEquals(get("task", "task/review")?.state, "finished", "D78");
   assertEquals(get("project", "/repo")?.counts.finished, 1);
@@ -1265,16 +1330,27 @@ test("D69/D70: one task spans checkouts and a project counts it once", () => {
 test("D70: moving a parent moves its entire subtree, and unlinking retires the old task", () => {
   const o = owner();
   const get = (id: string) => o.states.get(entityKey("task", id));
+  const local = () => o.states.get(entityKey("project", "/other"));
+  o.states.project("/other", []);
+  o.states.member("d", "/other");
   o.put({ ...base, id: "a" });
   o.put({ ...base, id: "b" });
   const child = { ...base, id: "c", parentID: "a" };
   o.put(child);
-  o.put({ ...base, id: "d", parentID: "c", activity: { work: keys("run") } });
+  o.put({
+    ...base,
+    id: "d",
+    directory: "/other",
+    parentID: "c",
+    activity: { work: keys("run") },
+  });
   assertEquals(get("session/a")?.counts.working, 1);
   assertEquals(get("session/b")?.counts.working, 0);
   o.put({ ...child, parentID: "b" });
   assertEquals(get("session/a")?.counts.working, 0);
   assertEquals(get("session/b")?.counts.working, 1);
+  assertEquals(local()?.counts.working, 1);
+  assertEquals([...o.states.listed("/other")], ["session/b"]);
   o.states.roots(new Map([["b", "task/review"]]));
   assertEquals(get("session/b"), undefined);
   assertEquals(get("task/review")?.counts.working, 1);
@@ -1283,6 +1359,8 @@ test("D70: moving a parent moves its entire subtree, and unlinking retires the o
   assertEquals(get("task/review")?.counts.working, 0);
   assertEquals(o.get("d")?.state, "working");
   assertEquals(get("session/d")?.counts.working, 1);
+  assertEquals(local()?.counts.working, 1);
+  assertEquals([...o.states.listed("/other")], ["session/d"]);
 });
 test("D66/D58/D78/D81: one task publishes its ordered non-root dispositions", () => {
   const o = owner();

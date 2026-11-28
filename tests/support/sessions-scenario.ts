@@ -641,6 +641,52 @@ export async function sessionsScenario(profile: Profile) {
           return null;
         case "scenario": {
           const { action, sessionID: id } = frame.params;
+          if (frame.params.target === "foreign-helper-project") {
+            if (profile !== "contract-sessions-family" || action !== "hold") {
+              throw new Error("Unsupported sessions scenario action");
+            }
+            const directory = join(root, "foreign-project");
+            await Deno.mkdir(directory);
+            const sessionID = "tstv1-foreign-helper";
+            const projectID = "foreign-project";
+            f.add({
+              ...base,
+              id: sessionID,
+              directory,
+              projectID,
+              parentID: base.id,
+              title: "Foreign helper",
+            });
+            f.app.index.projectSeeds([{
+              directory,
+              hasSessions: true,
+              sessionCount: 1,
+              lastActivity: 1,
+              authority: "current",
+              topology: {
+                repoID: projectID,
+                canonicalRoot: directory,
+                leafDirectory: directory,
+              },
+            }]);
+            f.update("tstv1-family-0", {
+              status: "idle",
+              activity: { work: { fresh: true, keys: [] } },
+            });
+            const shell = {
+              id: "sh-foreign-helper-monitor",
+              kind: "shell" as const,
+              label: "Shell",
+              title: "Monitor service memory",
+              startedAt: Date.now() - 90_000,
+            };
+            f.update(base.id, {
+              activity: {
+                work: { fresh: true, keys: [shell.id], items: [shell] },
+              },
+            });
+            return { directory, sessionID };
+          }
           if (
             frame.params.target === "trail-delivery" && id &&
             action === "release"

@@ -15,6 +15,36 @@ async function parentTask(state: TestState) {
 }
 
 test.use({ profile: "contract-sessions-family" });
+test("sessions.foreign-helper-project-does-not-inherit-its-root-run", {
+  tag: ["@sessions", "@attention", "@contracts"],
+}, async ({ isolatedState: state, page }) => {
+  const { directory, sessionID } = await state.controller.call<{
+    directory: string;
+    sessionID: string;
+  }>("scenario", {
+    lease: state.lease.lease,
+    action: "hold",
+    target: "foreign-helper-project",
+  });
+  const task = await parentTask(state);
+  await page.goto(`${state.url}/#/local/${root}/${sessionID}`);
+  const project = (path: string) =>
+    page.locator(`.otk-project-row[data-project=${JSON.stringify(path)}]`);
+  await expect(project(state.directory)).toHaveAttribute(
+    "data-rollup",
+    "working",
+  );
+  await expect(project(state.directory).locator('time[data-tone="muted"]'))
+    .toHaveCount(1);
+  await expect(project(directory)).toHaveAttribute("data-rollup", "none");
+  await expect(project(directory).locator('time[data-tone="muted"]'))
+    .toHaveCount(0);
+  await expect(page.locator(tabSelector(task.id))).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+});
+
 test("sessions.helper-only-group-has-no-task-tab", {
   tag: ["@sessions", "@contracts"],
 }, async ({ isolatedState: state, page }) => {
