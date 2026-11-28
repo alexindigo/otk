@@ -61,7 +61,9 @@ export default function LiveWork(
   return (
     <Show when={presence.mounted}>
       <Popover
-        tooltip="Running shells - open the list of active shell commands."
+        tooltip={state() === "loading"
+          ? "Loading running shells"
+          : "Running shells - open the list of active shell commands."}
         class="otk-live-work"
         triggerClass={`${LIVE_COUNT_TRIGGER} otk-live-work-trigger`}
         label="Running shells"
@@ -83,19 +85,14 @@ export default function LiveWork(
           presence.closed();
         }}
         trigger={
-          <Show
-            when={state() !== "loading"}
-            fallback={<ProgressStatus text="Loading shells..." />}
-          >
-            <LiveCount
-              icon={TerminalIcon}
-              parts={[{
-                id: "shells",
-                count: count(),
-                lamp: props.shells,
-              }]}
-            />
-          </Show>
+          <LiveCount
+            icon={TerminalIcon}
+            parts={[{
+              id: "shells",
+              count: count(),
+              lamp: props.shells,
+            }]}
+          />
         }
       >
         <ScrollRegion
