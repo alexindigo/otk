@@ -30,10 +30,12 @@ export async function coreBackendFixture(
   root: string,
   capabilities: Capabilities = {},
   identity = "tstv1-core",
-  options: Pick<
-    NonNullable<Parameters<typeof startApplication>[3]>,
-    "diagnostics" | "sources"
-  > = {},
+  options:
+    & Pick<
+      NonNullable<Parameters<typeof startApplication>[3]>,
+      "diagnostics" | "sources"
+    >
+    & Pick<Harness["core"], "snapshotMessages"> = {},
 ) {
   const scope = resources();
   const settings = cfg();
@@ -55,6 +57,7 @@ export async function coreBackendFixture(
   });
   const page = (messages: import("@otk/protocol").Message[], before?: string) =>
     fixturePage(identity, messages, before, session, replay.clock(identity));
+  const { snapshotMessages, ...applicationOptions } = options;
   const backend: Harness = {
     core: {
       kind: "external",
@@ -126,6 +129,7 @@ export async function coreBackendFixture(
             }],
           }],
         }])),
+      snapshotMessages,
     },
     capabilities,
   };
@@ -133,7 +137,7 @@ export async function coreBackendFixture(
     settings,
     backend,
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
-    options,
+    applicationOptions,
   );
   const stop = app.stop.bind(app);
   const emit = app.connections.content.bind(app.connections);
