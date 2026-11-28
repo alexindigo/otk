@@ -505,6 +505,8 @@ test("revert.pending-error-owned-feedback-retry", {
   await expect(failure.locator(".otk-toast-details")).toContainText(
     result.error.diagnosticID,
   );
+  await expect(failure.getByRole("button", { name: "Rollback feedback" }))
+    .toHaveCount(0);
   await expect(page.locator(".otk-revert-confirmation [role=alert]"))
     .toHaveCount(0);
   expect(result.error.facts?.target).toMatchObject({ sessionID: s.id });
