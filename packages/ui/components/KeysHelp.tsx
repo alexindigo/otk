@@ -134,7 +134,7 @@ export default function KeysHelp(props: {
                   {row().inPrompt ? "Also in prompt" : "Outside text fields"}
                 </small>
               </span>
-              <kbd>{row().key || "Unbound"}</kbd>
+              <kbd>{props.keymap.formatShortcut(row().key) || "Unbound"}</kbd>
               <button
                 {...tooltip(
                   `Shortcut for ${row().desc} - press a new binding to replace the current one.`,

@@ -245,6 +245,8 @@ function RequestDock(
     always: { key: "2", run: always },
     reject: { key: "3", run: reject },
   };
+  const focusedHint = (id: string, key: string) =>
+    `${hints.tooltip(id)} (${hints.format(key)} when focused)`;
   const answerCommand = ownedCommand(ports, {
     id: "permission.answer",
     title: "Answer permission",
@@ -330,9 +332,7 @@ function RequestDock(
                 )}
               class="otk-primary otk-pill"
               tooltip={mode() === "normal"
-                ? `${
-                  hints.tooltip(once.commandId)
-                } (${shortcuts.once.key} when focused)`
+                ? focusedHint(once.commandId, shortcuts.once.key)
                 : hints.tooltip(answerCommand.commandId)}
               description={props.activity?.resume}
             />
@@ -351,9 +351,7 @@ function RequestDock(
                   onClick={() => void always()}
                   class="otk-pill"
                   {...tooltip(
-                    `${
-                      hints.tooltip(always.commandId)
-                    } (${shortcuts.always.key} when focused)`,
+                    focusedHint(always.commandId, shortcuts.always.key),
                   )}
                 >
                   Always allow
@@ -364,9 +362,7 @@ function RequestDock(
                   onClick={() => void reject()}
                   class="otk-pill"
                   {...tooltip(
-                    `${
-                      hints.tooltip(reject.commandId)
-                    } (${shortcuts.reject.key} when focused)`,
+                    focusedHint(reject.commandId, shortcuts.reject.key),
                   )}
                 >
                   Reject

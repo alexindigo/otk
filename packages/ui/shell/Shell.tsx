@@ -54,6 +54,7 @@ import { createShellState } from "../state/shell.ts";
 import { createPanelPresentation } from "../state/panel-presentation.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
 import { focusControl } from "../keyboard/focus.ts";
+import { isMacKeyboard } from "../keyboard/keys.ts";
 import DisplayMenu from "../components/DisplayMenu.tsx";
 import Login from "../components/Login.tsx";
 import NotificationSettings from "../components/NotificationSettings.tsx";
@@ -215,11 +216,7 @@ export default function Shell(
       ),
     confirmCommand,
   );
-  const keyboard = createKeyboard(
-    commands,
-    fail,
-    /Mac|iPhone|iPad/.test(navigator.platform),
-  );
+  const keyboard = createKeyboard(commands, fail, isMacKeyboard());
   const leaveSheet = async () => {
     if (sheet()) await commands.run("layout.panel.toggle");
   };

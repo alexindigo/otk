@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   createContext,
-  createSignal,
   createUniqueId,
   type Element,
   onCleanup,
@@ -14,21 +13,14 @@ import {
   type CommandDefinition,
   CommandHub,
 } from "@otk/client";
-import type { Keyboard } from "./dispatcher.ts";
+import { type CommandPorts, observeCommandHints } from "./command-hints.ts";
 import type { SelectionFocusGroup } from "./focus.ts";
-export interface CommandPorts {
-  commands: CommandHub;
-  keyboard?: Keyboard;
-  failureOwned?(cause: unknown): boolean;
-}
+export { commandHints, type CommandPorts } from "./command-hints.ts";
 // Solid 2 throws for an unset context. Null explicitly marks isolated controls.
 const Context = createContext<CommandPorts | null>(null);
-// Hint bookkeeping is private to this adapter, not part of the ports contract.
-const hintRevisions = new WeakMap<CommandPorts, () => number>();
 export function CommandProvider(
   props: CommandPorts & { children: Element },
 ): Element {
-  const revision = observeHints(() => props);
   const ports: CommandPorts = {
     get commands() {
       return props.commands;
@@ -40,22 +32,8 @@ export function CommandProvider(
       return props.failureOwned;
     },
   };
-  hintRevisions.set(ports, revision);
+  observeCommandHints(ports);
   return <Context value={ports}>{props.children}</Context>;
-}
-function observeHints(ports: () => CommandPorts): () => number {
-  const [revision, setRevision] = createSignal(0);
-  onSettled(() => {
-    const invalidate = () => setRevision((value) => value + 1);
-    const stopKeys = ports().keyboard?.keymap.subscribe(invalidate);
-    const stopCommands = ports().commands.subscribe(invalidate);
-    invalidate();
-    return () => {
-      stopKeys?.();
-      stopCommands();
-    };
-  });
-  return revision;
 }
 export function useCommandPorts(): CommandPorts {
   return useContext(Context) ?? { commands: new CommandHub() };
@@ -73,38 +51,6 @@ export function selectionFocus(
   return (root) => {
     release?.();
     release = owner?.item(root, { group, selected, home });
-  };
-}
-/** Current shortcut presentation from the same command descriptors as menus. */
-export function commandHints(ports: CommandPorts): {
-  keys(id: string): string;
-  title(id: string, label: string): string;
-  tooltip(id: string): string | undefined;
-} {
-  const revision = hintRevisions.get(ports) ?? observeHints(() => ports);
-  const keys = (id: string) => {
-    revision();
-    const values = ports.keyboard
-      ? ports.keyboard.keymap.list().filter((row) => row.command === id).map((
-        row,
-      ) => row.key)
-      : ports.commands.keys(id);
-    return [...new Set(values.filter(Boolean))].map((key) =>
-      key.split("+").map((part) => part === "Escape" ? "Esc" : part).join("+")
-    ).join(" or ");
-  };
-  const title = (id: string, label: string) => {
-    const hint = keys(id);
-    return hint ? `${label} (${hint})` : label;
-  };
-  return {
-    keys,
-    title,
-    tooltip: (id) => {
-      revision();
-      const command = ports.commands.metadata(id);
-      return command && title(id, command.description ?? command.title);
-    },
   };
 }
 /** Owner registers closures, exposes only ID invocation, releases on unmount. */

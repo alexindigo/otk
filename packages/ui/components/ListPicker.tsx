@@ -449,7 +449,9 @@ export default function ListPicker<T = string>(props: {
                                     class="otk-picker-action otk-icon-button"
                                     disabled={!!item().unavailable}
                                     aria-label={action().label}
-                                    {...tooltip(action().tooltip ?? action().label)}
+                                    {...tooltip(
+                                      action().tooltip ?? action().label,
+                                    )}
                                     onClick={() => action().run()}
                                     onFocus={(event) =>
                                       focusOption(
