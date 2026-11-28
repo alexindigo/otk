@@ -510,6 +510,10 @@ export class CommandHub {
       this.#listeners.delete(listener);
     };
   }
+  /** Notify projections that registered commands have new owner facts. */
+  contextChanged(): void {
+    this.#changed();
+  }
   #changed(): void {
     for (const listener of this.#listeners) listener();
   }
