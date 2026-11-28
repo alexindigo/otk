@@ -60,6 +60,10 @@ test.describe("unknown summary", () => {
       reason: /The server could not complete the operation/,
     });
     await expect(page.locator(".otk-turn-usage [role=alert]")).toHaveCount(0);
+    const usage = page.locator(".otk-turn-usage :popover-open");
+    await expect(usage.getByText("Usage unavailable", { exact: true }))
+      .toBeVisible();
+    await expect(usage.getByRole("alert")).toHaveCount(0);
     await expect(page.locator(".otk-usage-breakdown")).toHaveCount(0);
     await expect(page.locator("[data-role=assistant] .otk-message-footer")).not
       .toContainText(
