@@ -19,6 +19,7 @@ export interface PreferenceControlsProps {
   prefs: Preferences;
   ready: boolean;
   registry?: PreferenceRegistry;
+  status?(key: PreferenceKey): string | undefined;
   onSet(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
 }
 
@@ -168,8 +169,11 @@ export default function PreferenceControls(
                   <SettingsToggle
                     name={row().key}
                     label={row().label}
-                    tooltip={row().description ??
-                      `${row().label} - turn this setting on or off.`}
+                    tooltip={[
+                      row().description ??
+                        `${row().label} - turn this setting on or off.`,
+                      props.status?.(row().key),
+                    ].filter(Boolean).join(" ")}
                     checked={props.prefs[row().key] ===
                       preferenceToggleValue(control(), true)}
                     onChange={(checked, restore) =>
