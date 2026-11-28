@@ -117,9 +117,16 @@ export function useDisclosureOwner() {
   };
 }
 
-function DisclosureIcon(props: { open?: boolean }): Element {
+function DisclosureIcon(
+  props: { open?: boolean; continuation?: boolean },
+): Element {
   return (
-    <span class="otk-disclosure-icon" aria-hidden="true">
+    <span
+      class={["otk-disclosure-icon", {
+        "has-continuation": props.continuation,
+      }]}
+      aria-hidden="true"
+    >
       <svg viewBox="0 0 9 9" fill="none">
         <rect x=".5" y=".5" width="8" height="8" />
         <path d="M2.5 4.5h4" />
@@ -507,7 +514,12 @@ export function BoundDisclosure(
         onActivate={(event) => change(!visible(), event)}
         onArrow={(event) => handleArrow(event, trigger)}
       >
-        <DisclosureIcon open={visible()} />
+        <DisclosureIcon
+          open={visible()}
+          continuation={!slot && (props.kind === "activity" ||
+            props.kind === "silent" || props.kind === "recordKinds" ||
+            props.kind === "failureDetails")}
+        />
         <Show when={props.variant !== "compact"}>{caption(slot)}</Show>
         <Show when={inCompactTrack()} fallback={props.compactMeta?.()}>
           <span class="otk-disclosure-compact-meta">

@@ -196,11 +196,21 @@ export function TreeNode(props: {
     },
   };
   const spanning = () => props.trigger?.variant === "span";
+  const hasBox = () => !!props.trigger && (props.trigger.hasBox?.() ?? true);
+  const branch = () =>
+    props.branch ??
+      (props.path === undefined && props.region && hasBox()
+        ? visible() ? "open" : "closed"
+        : undefined);
   const lanes = createMemo(() =>
     laneStates(path(), {
       connected: connected(),
       art: !!props.node || spanning(),
-      stem: props.path === undefined ? visible() : props.branch === "open",
+      // Open fold branches start at the box. A static body or a closed
+      // group's independent breakouts still start at the artwork lane.
+      stem: props.path === undefined
+        ? branch() !== "open" && visible()
+        : props.branch === "open",
     })
   );
   const selection = () => (
@@ -285,8 +295,8 @@ export function TreeNode(props: {
         {trigger()}
         <TreeLanes
           states={lanes()}
-          branch={props.branch}
-          trigger={props.trigger ? (props.trigger.hasBox?.() ?? true) : false}
+          branch={branch()}
+          trigger={hasBox()}
           node={props.node}
           frame={props.frame}
         >

@@ -756,7 +756,10 @@ Deno.test("UI convention: folded record counts are neutral metadata, not per-kin
     "packages/ui/components/RecordKinds.tsx",
   );
   assert(source.includes('variant="meta"'));
-  assert(source.includes("<Disclosure"));
+  // D65/D83: the count and membership projection consume the same binding.
+  assert(source.includes('from "./Disclosure.tsx"'));
+  assert(source.includes("<BoundDisclosure"));
+  assert(source.includes("binding={binding(fold().category)}"));
   assert(!/step-start|step-finish|opencode-v1|display:\s*none/.test(source));
   const values = foldRecords([1, 2], () => ({
     kindLabel: "fixture",

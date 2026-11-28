@@ -349,6 +349,7 @@ export default function SessionView(props: {
             <RecordKinds
               items={group().children ?? []}
               identity={group().key}
+              label="Background records"
               count={(child) => child.members.length}
               prefs={props.prefs}
               activity={(child) => {
