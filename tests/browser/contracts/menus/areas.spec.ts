@@ -140,7 +140,14 @@ test(
     // D80 / 2.114: the disclosure retains its controlled region but hides it
     // and releases the collapsed rows.
     const inactive = page.locator(".otk-inactive-projects");
+    await expect(page.locator(".otk-inactive-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
     await expect(inactive).toHaveAttribute("hidden", "");
+    await expect(
+      page.getByRole("region", { name: "Inactive projects", exact: true }),
+    ).toHaveCount(0);
     await expect(inactive.locator("[data-project]")).toHaveCount(0);
     await rightClick(
       page,
