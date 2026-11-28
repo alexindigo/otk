@@ -67,6 +67,11 @@ export const TerminalIcon = () => (
     <path d="m7 9 3 3-3 3M13 15h4" />
   </Icon>
 );
+export const ReconnectIcon = () => (
+  <Icon>
+    <path d="M20 7v5h-5M4.9 10a7.5 7.5 0 0 1 13-3L20 12m-1 3a7.5 7.5 0 0 1-13.7 1" />
+  </Icon>
+);
 export const RobotIcon = () => (
   <Icon>
     <rect x="4" y="7" width="16" height="13" rx="3" />
