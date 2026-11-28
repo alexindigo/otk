@@ -133,6 +133,7 @@ export interface ShellNavigation {
   openSessionInTask(target: Selection): Promise<boolean>;
   pin(target: Selection): Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
+  closeNested(target: Selection): Promise<boolean>;
   remove(target: Selection): Promise<boolean>;
   fork(target: Selection & { title?: string }, through?: string): Promise<void>;
   available(input?: ProjectSelection): boolean;
@@ -703,6 +704,7 @@ export function createShellNavigation(o: {
   const releaseSession = async (
     input: Selection | undefined,
     disposition: "kept" | "dropped",
+    returnTo?: string,
   ): Promise<boolean> => {
     const selected = input ?? session.state.selection;
     if (!selected || !resources.connected(selected.sidecarId)) return false;
@@ -765,7 +767,7 @@ export function createShellNavigation(o: {
       // This captured release was already accepted, and its metadata mutation
       // succeeded. Consume only that owner's marks before guarded routing.
       guard.clear();
-      const next = entry.parentID ?? remaining;
+      const next = returnTo ?? entry.parentID ?? remaining;
       if (next) {
         navigate({ sidecarId: target.sidecarId, sessionID: next }, "replace");
       } else projectPage(p, "replace");
@@ -873,6 +875,29 @@ export function createShellNavigation(o: {
       return true;
     },
     close: (target) => releaseSession(target, "kept"),
+    async closeNested({ sidecarId, sessionID }) {
+      const intent = revision, selected = session.state.selection;
+      const active = selected?.sidecarId === sidecarId
+        ? selected.sessionID
+        : undefined;
+      const descendants = actions.familyEntries({ sidecarId, sessionID })
+        .filter(({ id }) => id !== sessionID);
+      // Leave the active view until last, then return directly to the parent
+      // named in the menu, not to a descendant we just closed.
+      for (
+        const { id } of descendants.toSorted((a, b) =>
+          Number(a.id === active) - Number(b.id === active)
+        )
+      ) {
+        if (intent !== revision) return false;
+        const target = { sidecarId, sessionID: id };
+        if (
+          actions.eligibility(target).close &&
+          !await releaseSession(target, "kept", sessionID)
+        ) return false;
+      }
+      return true;
+    },
     remove: (target) => releaseSession(target, "dropped"),
     async fork(input, through) {
       const target = { ...input };

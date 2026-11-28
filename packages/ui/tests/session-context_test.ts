@@ -214,6 +214,11 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
       effects.push(["close", value]);
       return Promise.resolve(true);
     },
+    hasNested: () => true,
+    closeNested: (value) => {
+      effects.push(["close nested", value]);
+      return Promise.resolve(true);
+    },
   });
   const items = () =>
     commands.contextActions({ kind: "session", data: target });
@@ -258,6 +263,14 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
     items().find((item) => item.title === "Close session")!,
   );
   assertEquals(effects.at(-1), ["close", target]);
+  const row = { ...target, origin: "row" };
+  const menu = commands.contextActions({ kind: "session", data: row });
+  assertEquals(menu.map((item) => item.title), [
+    "Close session",
+    "Close All Nested Sessions",
+  ]);
+  await commands.runContext(menu[1]);
+  assertEquals(effects.at(-1), ["close nested", row]);
   release();
   assertEquals(items(), []);
 });

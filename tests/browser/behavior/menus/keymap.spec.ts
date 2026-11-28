@@ -165,6 +165,62 @@ test("menus.rebind-conflict-save-native-key-reload-and-reset", {
   await page.keyboard.press("Escape");
 });
 
+test("settings.composer-tab-modes-and-agent-picker", {
+  tag: ["@menus", "@composer"],
+}, async ({ state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Composer Tab setting",
+  });
+  await openSession(state, page, session.id);
+  const text = prompt(page);
+  const agent = (name: string) =>
+    page.getByRole("button", { name: new RegExp(`^Agent: ${name}\\b`) });
+  const settings = page.getByRole("region", { name: "Settings", exact: true });
+  const choice = (name: string) =>
+    settings.getByRole("button", {
+      name: `Tab in the text box: ${name}`,
+      exact: true,
+    });
+  const open = () => page.locator(".otk-settings-entry").click();
+  const close = () =>
+    settings.getByRole("button", { name: "Close settings" }).click();
+  await expect(agent("Build")).toBeVisible();
+  await text.click();
+  await page.keyboard.press("Tab");
+  await expect(agent("Plan")).toBeVisible();
+  await expect(text).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(agent("Build")).toBeVisible();
+  await expect(text).toBeFocused();
+
+  await open();
+  const switching = choice("Switch agent");
+  await expect(switching).toHaveAccessibleDescription(/agent picker/);
+  await switching.click();
+  await page.getByRole("option", { name: "Move focus", exact: true }).click();
+  await expect(choice("Move focus")).toBeVisible();
+  await close();
+  await page.reload();
+  await expect(agent("Build")).toBeVisible();
+  await open();
+  await expect(choice("Move focus")).toBeVisible();
+  await close();
+
+  await expect(agent("Build")).toBeVisible();
+  await text.click();
+  await page.keyboard.press("Tab");
+  await expect(text).not.toBeFocused();
+  await expect(agent("Build")).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  await expect(text).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(text).not.toBeFocused();
+  await expect(agent("Build")).toBeVisible();
+  await agent("Build").click();
+  await page.getByRole("option", { name: /^Plan\b/ }).click();
+  await expect(agent("Plan")).toBeVisible();
+});
+
 test("menus.essential-agent-forward-reverse-newline-and-native-selection", {
   tag: ["@menus"],
 }, async ({ state, page }) => {
