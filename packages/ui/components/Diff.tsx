@@ -10,6 +10,7 @@ import { relativeTarget } from "./tools/paths.ts";
 import { usePathSemantics } from "./PathProvider.tsx";
 import CodeBlock from "./CodeBlock.tsx";
 import { ContentWindow } from "./VirtualList.tsx";
+import { observeDiffFit } from "./diff-presentation.ts";
 type Line = Hunk["lines"][number];
 export function splitRows(lines: Line[]): { left?: Line; right?: Line }[] {
   const rows: { left?: Line; right?: Line }[] = [];
@@ -66,19 +67,7 @@ export default function Diff(
   const paths = usePathSemantics();
   let root!: HTMLElement;
   const [split, setSplit] = createSignal(false);
-  onSettled(() => {
-    const measure = () =>
-      setSplit(
-        root.getBoundingClientRect().width >=
-          parseFloat(
-            getComputedStyle(root).getPropertyValue("--diff-split-min"),
-          ),
-      );
-    const observer = new ResizeObserver(measure);
-    observer.observe(root);
-    measure();
-    return () => observer.disconnect();
-  });
+  onSettled(() => observeDiffFit(root, setSplit));
   const style = () =>
     props.style === "auto" ? (split() ? "split" : "unified") : props.style;
   const label = () =>
