@@ -338,3 +338,25 @@ writes, reflective/object-assignment writes, and implicit scrolling in
 transcript/window consumers. Native and browser geometry cases separately prove
 bottom source plus footer visibility, one-pixel anchored prepends and measured
 Timeline focus.
+
+## State ownership
+
+`state-lint.ts` is shared by the G0 architecture tier and the offline
+staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
+including plain feature helpers and their direct re-exports. Tests, declaration
+files and generated/vendor artifacts are not view consumers. The checked-in
+`mode` is `report` for rollout: findings are not exemptions or a saved baseline.
+Parse and inventory failures are errors in both modes.
+
+The seven checks cover copied domain state, raw evidence, event-driven mutation,
+duplicated semantic derivation, unmanaged layout, unmanaged browser lifetimes,
+and imperative notices. Local interaction state and pure visual projections are
+valid. A method name, type assertion or dead arm is not proof of ownership. An
+allowed browser capability is constrained to its file, named effect and
+operation, with cleanup evidence for lifetime effects. D54 native-dialog checks
+still belong to the existing browser graph, including client dependencies. These
+checks cannot establish dynamic equivalence or prove an owner's verdict is
+correct. Add paired fixtures for each protected sink and owner port.
+
+See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
+for the repo-local installer and report command.
