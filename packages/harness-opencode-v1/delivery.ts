@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
-import type { DeliveryScan } from "@otk/harness";
+import type { DeliveryScan, DeliveryWitness } from "@otk/harness";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { taskEnvelope } from "./tool-results.ts";
 
@@ -51,13 +51,14 @@ export function scanDeliveries(
   parentID: string,
   cursor: string,
   limit: number,
+  witness?: DeliveryWitness,
 ): DeliveryScan {
   const parent = ids.decode(parentID);
   const rows = db.prepare(`SELECT p.id,m.time_created AS received,
     CASE WHEN json_valid(p.data) THEN json_object('type',json_extract(p.data,'$.type'),'tool',json_extract(p.data,'$.tool'),'synthetic',json_extract(p.data,'$.synthetic'),'text',CASE WHEN json_extract(p.data,'$.type')='text' AND json_extract(p.data,'$.synthetic')=1 THEN json_extract(p.data,'$.text') END,'state',CASE WHEN json_extract(p.data,'$.tool')='task' THEN json_object('status',json_extract(p.data,'$.state.status'),'output',json_extract(p.data,'$.state.output'),'metadata',json_object('sessionId',json_extract(p.data,'$.state.metadata.sessionId')),'time',json_object('start',json_extract(p.data,'$.state.time.start'),'end',json_extract(p.data,'$.state.time.end'))) END) ELSE '{}' END AS scalar
     FROM part p JOIN message m ON m.id=p.message_id AND m.session_id=p.session_id
-    WHERE p.session_id=? AND p.id>? ORDER BY p.id LIMIT ?`)
-    .all(parent, cursor, limit);
+    WHERE p.session_id=? AND p.id${witness ? "=" : ">"}? ORDER BY p.id LIMIT ?`)
+    .all(parent, witness?.id ?? cursor, limit);
   const receipts = rows.map((r) => {
     const scalar = JSON.parse(String(r.scalar));
     // SQLite JSON stores booleans as integer scalar projections.

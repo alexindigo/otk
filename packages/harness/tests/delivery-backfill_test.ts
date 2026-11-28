@@ -7,6 +7,8 @@ import type {
   ProviderReadPort,
 } from "../provider-reads.ts";
 
+type ScanInput = ProviderReadKinds["supervision.deliveries"]["input"];
+
 Deno.test("historical delivery chunks yield to interactive work, coalesce parent demand and join cancellation", async () => {
   let reads = 0,
     interactive = 0,
@@ -62,4 +64,87 @@ Deno.test("historical delivery chunks yield to interactive work, coalesce parent
   assertEquals(release, 1);
   owner.request("tstv1-parent");
   assertEquals(reads, 8);
+});
+
+Deno.test("live delivery is not queued behind complete scans of unrelated parents", async () => {
+  const held = Promise.withResolvers<DeliveryPage>();
+  const started = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const port: ProviderReadPort = {
+    read: ((_, { parentID, after }: ScanInput, { priority }) => {
+      calls.push(`${parentID}:${after ?? "start"}:${priority}`);
+      if (parentID === "cold" && !after) {
+        started.resolve();
+        return held.promise;
+      }
+      return Promise.resolve({
+        updates: [],
+        ...(parentID === "live" && !after
+          ? { after: "next", reset: true }
+          : {}),
+      });
+    }) as ProviderReadPort["read"],
+    release() {},
+  };
+  let pages = 0;
+  const owner = new DeliveryBackfill(port, () => {
+    if (++pages === 5) done.resolve();
+  }, done.reject);
+  try {
+    owner.request("cold");
+    await started.promise;
+    owner.request("another-cold");
+    owner.request("live", true);
+    owner.request("live", true);
+    held.resolve({ updates: [], after: "next" });
+    await done.promise;
+    assertEquals(calls, [
+      "cold:start:background",
+      "live:start:attention",
+      "another-cold:start:background",
+      "live:next:attention",
+      "cold:next:background",
+    ]);
+  } finally {
+    await owner.stop();
+  }
+});
+
+Deno.test("a live refresh survives an older durable cursor and a later refresh during the new pass", async () => {
+  const finished = Promise.withResolvers<void>();
+  const calls: { after?: string; refresh?: boolean }[] = [];
+  const port: ProviderReadPort = {
+    read: ((_, { after, refresh }: ScanInput) => {
+      calls.push({ after, refresh });
+      if (calls.length === 1) {
+        // The worker resumed a partial scan from before the receipt changed.
+        return Promise.resolve({ updates: [], reset: false, after: "scan" });
+      }
+      if (calls.length === 3) {
+        return Promise.resolve({ updates: [], reset: true, after: "scan" });
+      }
+      return Promise.resolve({ updates: [] });
+    }) as ProviderReadPort["read"],
+    release() {},
+  };
+  const owner = new DeliveryBackfill(port, () => {
+    if (calls.length === 3) owner.request("parent", true);
+    if (calls.length === 5) finished.resolve();
+  }, finished.reject);
+  const timeout = setTimeout(() => finished.resolve(), 500);
+  try {
+    owner.request("parent", true);
+    await finished.promise;
+    assertEquals(calls, [
+      { after: undefined, refresh: true },
+      { after: "scan", refresh: false },
+      { after: undefined, refresh: true },
+      { after: "scan", refresh: false },
+      { after: undefined, refresh: true },
+    ]);
+  } finally {
+    clearTimeout(timeout);
+    await owner.stop();
+  }
 });

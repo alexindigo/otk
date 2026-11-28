@@ -14,6 +14,37 @@ export class DeliveryIndex {
       throw new TypeError("Invalid delivery namespace");
     }
   }
+  /** Commit the exact native receipt without consuming or rewinding scan credit. */
+  record(
+    parentID: string,
+    source: string,
+    revision: number,
+    page: DeliveryScan,
+  ): DeliveryPage {
+    if (!page.updates.length && !page.revalidated?.length) {
+      return { updates: [] };
+    }
+    const table = this.table;
+    return this.transaction(() => {
+      const stored = this.sql.prepare(
+        `SELECT source FROM ${table}_scan WHERE parent_id=?`,
+      ).get(parentID);
+      const reset = stored?.source !== source;
+      if (reset) {
+        this.sql.prepare(`DELETE FROM ${table} WHERE parent_id=?`).run(
+          parentID,
+        );
+        this.sql.prepare(
+          `INSERT INTO ${table}_scan(parent_id,source,revision,cursor,complete) VALUES(?,?,?,'',0) ON CONFLICT(parent_id) DO UPDATE SET source=excluded.source,revision=excluded.revision,cursor='',complete=0`,
+        ).run(parentID, source, revision);
+      }
+      return {
+        updates: page.updates,
+        reset,
+        invalidated: this.#write(parentID, page),
+      };
+    });
+  }
   step(
     input: { parentID: string; after?: string; refresh?: boolean },
     source: string,
@@ -34,35 +65,13 @@ export class DeliveryIndex {
     const cursor = reset ? "" : String(stored.cursor);
     if (reset || !stored.complete) {
       const page = scan(cursor);
-      const invalidated = new Set<string>();
-      this.transaction(() => {
+      const invalidated = this.transaction(() => {
         if (stored && stored.source !== source) {
           this.sql.prepare(`DELETE FROM ${table} WHERE parent_id=?`).run(
             input.parentID,
           );
         }
-        const revalidated = new Set(page.revalidated);
-        for (const { id, delivered } of page.updates) {
-          const proven = revalidated.delete(delivered.receipt);
-          this.sql.prepare(
-            `INSERT INTO ${table}(parent_id,receipt,child_id,terminal,run_id) VALUES(?,?,?,?,?) ON CONFLICT(parent_id,receipt) DO UPDATE SET child_id=excluded.child_id,terminal=excluded.terminal,run_id=excluded.run_id WHERE ${table}.run_id IS NULL OR (? AND (${table}.child_id<>excluded.child_id OR ${table}.terminal<>excluded.terminal OR ${table}.run_id<>excluded.run_id))`,
-          ).run(
-            input.parentID,
-            delivered.receipt,
-            id,
-            delivered.terminal,
-            delivered.runID ?? null,
-            Number(proven),
-          );
-        }
-        // Stronger evidence can rule out a guessed join without proving any
-        // replacement. Keep the receipt record, but do not publish coverage.
-        for (const receipt of revalidated) {
-          const row = this.sql.prepare(
-            `UPDATE ${table} SET run_id=NULL WHERE parent_id=? AND receipt=? AND run_id IS NOT NULL RETURNING child_id`,
-          ).get(input.parentID, receipt);
-          if (typeof row?.child_id === "string") invalidated.add(row.child_id);
-        }
+        const invalidated = this.#write(input.parentID, page);
         this.sql.prepare(
           `INSERT INTO ${table}_scan(parent_id,source,revision,cursor,complete) VALUES(?,?,?,?,?) ON CONFLICT(parent_id) DO UPDATE SET source=excluded.source,revision=excluded.revision,cursor=excluded.cursor,complete=excluded.complete`,
         ).run(
@@ -72,11 +81,12 @@ export class DeliveryIndex {
           page.cursor,
           Number(page.complete),
         );
+        return invalidated;
       });
       return {
         updates: page.updates,
         reset: !!reset,
-        ...(invalidated.size ? { invalidated: [...invalidated] } : {}),
+        ...(invalidated.length ? { invalidated } : {}),
         after: "scan",
       };
     }
@@ -102,6 +112,32 @@ export class DeliveryIndex {
         ? { after: String(rows.at(-1)!.child_id) }
         : {}),
     };
+  }
+  #write(parentID: string, page: DeliveryScan): string[] {
+    const table = this.table;
+    const revalidated = new Set(page.revalidated);
+    for (const { id, delivered } of page.updates) {
+      const proven = revalidated.delete(delivered.receipt);
+      this.sql.prepare(
+        `INSERT INTO ${table}(parent_id,receipt,child_id,terminal,run_id) VALUES(?,?,?,?,?) ON CONFLICT(parent_id,receipt) DO UPDATE SET child_id=excluded.child_id,terminal=excluded.terminal,run_id=excluded.run_id WHERE ${table}.run_id IS NULL OR (? AND (${table}.child_id<>excluded.child_id OR ${table}.terminal<>excluded.terminal OR ${table}.run_id<>excluded.run_id))`,
+      ).run(
+        parentID,
+        delivered.receipt,
+        id,
+        delivered.terminal,
+        delivered.runID ?? null,
+        Number(proven),
+      );
+    }
+    // Stronger evidence can rule out an older join without proving a new one.
+    const invalidated = new Set<string>();
+    for (const receipt of revalidated) {
+      const row = this.sql.prepare(
+        `UPDATE ${table} SET run_id=NULL WHERE parent_id=? AND receipt=? AND run_id IS NOT NULL RETURNING child_id`,
+      ).get(parentID, receipt);
+      if (typeof row?.child_id === "string") invalidated.add(row.child_id);
+    }
+    return [...invalidated];
   }
   /** Indexed child/run join, independent of native connection availability. */
   facts(
