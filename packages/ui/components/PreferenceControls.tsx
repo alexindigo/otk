@@ -28,7 +28,7 @@ export interface PreferenceControlsProps {
 export function SettingsToggle(props: {
   label: string;
   name?: string;
-  description?: string;
+  tooltip: string;
   checked: boolean;
   disabled?: boolean;
   role?: "switch";
@@ -39,8 +39,7 @@ export function SettingsToggle(props: {
       <Checkbox
         name={props.name}
         role={props.role}
-        tooltip={props.description ??
-          `${props.label} - turn this setting on or off.`}
+        tooltip={props.tooltip}
         checked={props.checked}
         disabled={props.disabled}
         onChange={(event) => {
@@ -174,7 +173,8 @@ export default function PreferenceControls(
                   <SettingsToggle
                     name={row().key}
                     label={row().label}
-                    description={row().description}
+                    tooltip={row().description ??
+                      `${row().label} - turn this setting on or off.`}
                     checked={props.prefs[row().key] ===
                       preferenceToggleValue(control(), true)}
                     onChange={(checked, restore) =>

@@ -46,8 +46,13 @@ function missingHelp(path: string, text: string): string[] {
         text.slice(click.start, click.end),
       )
     ) return [];
-    const binding = src.imported(node.name)?.module.endsWith("/Checkbox.tsx") &&
-        !!src.attr(node, "tooltip") || node.attributes.some((attr) => {
+    const component = src.imported(node.name);
+    const sharedControl = component?.name === "default" &&
+        component.module.endsWith("/Checkbox.tsx") ||
+      component?.name === "SettingsToggle" &&
+        component.module.endsWith("/PreferenceControls.tsx");
+    const binding = sharedControl && !!src.attr(node, "tooltip") ||
+      node.attributes.some((attr) => {
         if (attr.type !== "JSXSpreadAttribute") return false;
         const call = attr.argument;
         if (call.type !== "CallExpression" || !call.arguments.length) {
