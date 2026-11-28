@@ -7,7 +7,9 @@ import { cssLength } from "../../pages/css-length.ts";
 
 const tags = { tag: ["@visual", "@menus", "@contracts"] };
 async function gutters(page: Page) {
-  const panel = page.locator(":popover-open.otk-popover-panel");
+  const panel = page.locator(
+    ":popover-open.otk-popover-panel:not(.otk-popover-tooltip)",
+  );
   await expect(panel).toBeVisible();
   await page.evaluate(() =>
     document.fonts.ready.then(() =>
@@ -42,7 +44,8 @@ async function gutters(page: Page) {
 }
 async function close(page: Page) {
   await page.keyboard.press("Escape");
-  await expect(page.locator(":popover-open")).toHaveCount(0);
+  await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+    .toHaveCount(0);
 }
 
 test.describe("usage gutter", () => {
@@ -143,7 +146,9 @@ test.describe("shared anchor gutters", () => {
           await page.keyboard.press("Enter");
           const gutter = await gutters(page);
           const anchor = (await trigger.boundingBox())!;
-          const panel = (await page.locator(":popover-open.otk-popover-panel")
+          const panel = (await page.locator(
+            ":popover-open.otk-popover-panel:not(.otk-popover-tooltip)",
+          )
             .boundingBox())!;
           if (
             anchor.x + panel.width <= width - gutter ||

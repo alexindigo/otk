@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import {
   commandFailureFacts,
   errorFeedback,
@@ -20,7 +21,7 @@ import {
   contextGroups,
   type ContextTarget,
 } from "@otk/client";
-import { useCommandPorts } from "../keyboard/context.tsx";
+import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { focusControl } from "../keyboard/focus.ts";
 import Menu from "./surface/Menu.tsx";
 import type { PopoverControl } from "./surface/Popover.tsx";
@@ -34,6 +35,7 @@ export default function CommandMenu(props: {
   label: string;
   class?: string;
   trigger?: Element;
+  tooltip?: string;
   triggerClass?: string;
   targets(): readonly ContextTarget[];
   control?(control: PopoverControl): void;
@@ -44,6 +46,7 @@ export default function CommandMenu(props: {
   feedbackID?: string;
 }): Element {
   const ports = useCommandPorts(), { commands } = ports;
+  const hints = commandHints(ports);
   const [captured, setCaptured] = createSignal<readonly ContextTarget[]>();
   const [revision, setRevision] = createSignal(0);
   const [groups, setGroups] = createSignal<ContextAction[][]>([]);
@@ -165,6 +168,7 @@ export default function CommandMenu(props: {
   return (
     <Menu
       label={props.label}
+      tooltip={props.tooltip}
       class={props.class}
       trigger={props.trigger}
       triggerClass={props.triggerClass}
@@ -239,6 +243,7 @@ export default function CommandMenu(props: {
                           ref={(element) => button = element}
                           type="button"
                           role="menuitem"
+                          {...tooltip(hints.tooltip(action().id))}
                           aria-disabled={action().unavailable
                             ? "true"
                             : undefined}
@@ -263,12 +268,7 @@ export default function CommandMenu(props: {
                             !action().unavailable && void run(action(), () =>
                               focusStatus?.(), focusAction)}
                         >
-                          <span
-                            class="otk-control-label"
-                            title={armed()?.key === action().key
-                              ? action().confirm
-                              : action().title}
-                          >
+                          <span class="otk-control-label">
                             {armed()?.key === action().key
                               ? action().confirm
                               : action().title}

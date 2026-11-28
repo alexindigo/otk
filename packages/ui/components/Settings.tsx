@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { ViewHeader } from "./View.tsx";
 import "./Settings.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
@@ -51,6 +52,7 @@ export default function Settings(props: {
         title="Settings / servers"
         actions={
           <button
+            {...tooltip("Settings - return to the session view.")}
             type="button"
             onClick={() => void close()}
           >
@@ -73,6 +75,9 @@ export default function Settings(props: {
                   <h2>{sidecar().label}</h2>
                   <Show when={sidecar().id !== LOCAL_SIDECAR}>
                     <button
+                      {...tooltip(
+                        `Server ${sidecar().label} - remove this connection from OTK.`,
+                      )}
                       type="button"
                       onClick={() => void remove(sidecar().id)}
                     >
@@ -138,6 +143,8 @@ export default function Settings(props: {
           <Form
             title="Add server"
             submitLabel="Add server"
+            tooltip="Server connection - check and add the entered server."
+            cancelTooltip="Server check - cancel the connection attempt."
             pendingLabel="Checking server..."
             pending={props.discovery?.pending}
             editableWhilePending

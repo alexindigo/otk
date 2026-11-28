@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import {
   createFailurePresenter,
   createFormIntent,
@@ -30,6 +31,8 @@ export default function Form(
     title: string;
     spacious?: boolean;
     submitLabel: string;
+    tooltip?: string;
+    cancelTooltip?: string;
     pendingLabel?: string;
     /** Borrow an operation whose lifetime is longer than this mounted form. */
     pending?: boolean;
@@ -113,12 +116,22 @@ export default function Form(
             class="otk-primary"
             ref={(element) => button = element}
             type="submit"
+            {...tooltip(
+              props.tooltip ?? `${props.submitLabel} - submit this form.`,
+            )}
           >
             {props.submitLabel}
           </button>
         </ActionSlot>
         <Show when={pending() && props.onCancel}>
-          <button type="button" onClick={() => void cancel()}>
+          <button
+            type="button"
+            {...tooltip(
+              props.cancelTooltip ??
+                "Form submission - cancel the current attempt.",
+            )}
+            onClick={() => void cancel()}
+          >
             Cancel
           </button>
         </Show>
