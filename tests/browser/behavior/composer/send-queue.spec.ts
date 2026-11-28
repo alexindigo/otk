@@ -11,6 +11,7 @@ import {
   messages,
   prompt as input,
   readyChips,
+  sendPrompt,
   upload,
 } from "../../pages/composer.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
@@ -131,7 +132,22 @@ for (const surface of ["bubble", "menu"] as const) {
       const held = await state.queue([reply], "held");
       const status = page.locator(`[data-session="${id}"]`);
       const text = "Review the deployment checklist next.";
+      const bubble = page.locator("[data-message][data-role=user]").filter({
+        hasText: text,
+      });
       try {
+        if (surface === "bubble") {
+          // Hold the parent transcript, including catch-up reads, but leave its
+          // Send receipt, provider work and busy index publication live.
+          frames.hold((frame, request) =>
+            frame.t === "content" && frame.sessionID === id ||
+            frame.t === "load.chunk" &&
+              (frame.data as { kind?: string })?.kind === "message-page" ||
+            frame.t === "request.result" &&
+              ["session.messages", "messages.list", "history.messages"]
+                .includes(request?.method ?? "")
+          );
+        }
         await prompt(page, turn);
         await expectParentPromptReceipt(frames, id);
         await expectProviderUserInput(state, turn);
@@ -163,10 +179,56 @@ for (const surface of ["bubble", "menu"] as const) {
             "src",
           );
         }
-        await prompt(page, text);
-        const bubble = page.locator("[data-message][data-role=user]").filter({
-          hasText: text,
-        });
+        if (surface === "bubble") {
+          const parentID = frames.sent.find(({ frame }) =>
+            frame.method === "session.prompt" && frame.params?.sessionID === id
+          )?.frame.params?.messageID;
+          if (typeof parentID !== "string") {
+            throw new Error("Missing parent prompt identity");
+          }
+          const parentInCustody = () =>
+            page.evaluate((id) => {
+              // Take the real reload checkpoint without navigating away.
+              globalThis.dispatchEvent(new Event("beforeunload"));
+              const checkpoint = Object.entries(sessionStorage).find(([key]) =>
+                key.startsWith("otk.reload.v1:")
+              )?.[1];
+              if (!checkpoint) throw new Error("Missing reload checkpoint");
+              // The reload format tags every array, object and scalar.
+              const entries = JSON.parse(checkpoint)[1] as [
+                string,
+                [[string, string], [string, [string, unknown][]]],
+              ][];
+              const drafts = entries.find(([, [key]]) => key[1] === "drafts");
+              const sends = drafts?.[1][1][1].find(([key]) => key === "sends");
+              if (!sends) throw new Error("Missing Draft custody checkpoint");
+              return JSON.stringify(sends[1]).includes(
+                JSON.stringify(["value", id]),
+              );
+            }, parentID);
+          await input(page).fill(text);
+          const time = new Date();
+          await page.clock.install({ time });
+          await page.clock.pauseAt(time.getTime() + 1000);
+          try {
+            await sendPrompt(page);
+            await page.clock.runFor(100);
+            expect(await parentInCustody()).toBe(true);
+            // Native start retires the parent's Draft custody without changing
+            // the follow-up. Deliver it while the 250 ms Enter is still pending.
+            frames.release();
+            await expect.poll(parentInCustody, {
+              timeout: 30_000,
+              message: "Draft custody retired for the exact parent start",
+            }).toBe(false);
+            await page.clock.runFor(149);
+            await expectPrompt(input(page), text);
+            expect(await bubble.count()).toBe(0);
+            await page.clock.runFor(1);
+          } finally {
+            await page.clock.resume();
+          }
+        } else await prompt(page, text);
         await expect(bubble.getByText("Queued", { exact: true })).toBeVisible();
         await expect(bubble).toHaveCount(1);
         expect(
@@ -230,6 +292,7 @@ for (const surface of ["bubble", "menu"] as const) {
         )
           .toBe(false);
       } finally {
+        frames.release();
         await state.release(held.gate);
       }
       await settledNativeReply(state, id, reply);

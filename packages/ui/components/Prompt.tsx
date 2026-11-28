@@ -286,8 +286,9 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   });
   const activate = (source: ComposerSource) =>
     primary.activate(source).catch(ctx.fail);
+  // Draft custody can publish without replacing the text. Only a replacement
+  // invalidates Enter here; native edit intents already go through input().
   createEffect(() => props.value.input, (input, previous) => {
-    // A draft republication is not an edit and must not cancel Enter.
     if (previous !== undefined && input !== previous) primary.cancelEnter();
   });
   createEffect(() => !editable() || !!props.value.editor, (unavailable) => {
