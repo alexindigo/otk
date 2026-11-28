@@ -1376,10 +1376,13 @@ affected repo membership.
 
 Server-proven archived worktrees carry `archived` separately from manual
 `inactive`. `projectPlacement` owns section and removal annotation together for
-both snapshot and keyed projections. Live work and blockers keep an archived
-leaf live, even when an unseen finish wins its lamp. The Archived disclosure
-reads the server's archive entity for the lamp and unseen count. Manual
-activity-policy changes cannot unarchive a checkout.
+both snapshot and keyed projections. The client placement owner combines that
+verdict with the stored inactive intent and live-child context. Archived
+children have a separate disclosure and never lift a quiet parent to Active.
+Live work and blockers keep an archived leaf live, even when an unseen finish
+wins its lamp. The Archived disclosure reads the server's archive entity for the
+lamp and unseen count. Manual activity-policy changes cannot unarchive a
+checkout.
 
 `projectTree` supplies the branch representation shared by `projectHierarchy`
 and the sidebar. Server, repository and canonical-root identity prove each edge;
