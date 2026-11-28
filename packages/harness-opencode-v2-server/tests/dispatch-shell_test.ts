@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { ContentOp } from "@otk/protocol";
+import type { ContentOp, Message } from "@otk/protocol";
 import { Transcript } from "../transcript.ts";
 import { V2Client } from "../client.ts";
 import type { NativeMessage } from "../messages.ts";
+import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import { cfg } from "../../../tests/support/config.ts";
 
 Deno.test("V2 missing shell identity is looked up once off dispatch without delaying the next native record", async () => {
@@ -176,6 +177,93 @@ Deno.test("V2 direct shell delivery supersedes a held lookup for the same shell"
     assert(signal.aborted, "Direct delivery must retire the native lookup");
   } finally {
     release.resolve();
+    await transcript.stop();
+  }
+});
+
+Deno.test("V2 stale history and duplicate starts cannot reopen an exited shell", async () => {
+  const id = "opcv2-ses_shell_dispatch";
+  const raw: Extract<NativeMessage, { type: "shell" }> = {
+    id: "msg_shell",
+    type: "shell",
+    shellID: "shell",
+    command: "printf done",
+    status: "running",
+    time: { created: 2 },
+  };
+  let outputReads = 0;
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () =>
+        Promise.resolve({
+          id: "ses_shell_dispatch",
+          projectID: "project",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 5 },
+        }),
+    },
+    message: { list: () => Promise.resolve({ data: [raw], cursor: {} }) },
+    shell: {
+      output: () => {
+        outputReads++;
+        return Promise.resolve({
+          data: { output: "", cursor: 0, size: 0, truncated: false },
+        });
+      },
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    signal: new AbortController().signal,
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const published: Message[] = [];
+  const transcript = new Transcript({
+    client: () => client,
+    policy: cfg().messages,
+    facts: () => Promise.resolve(factsFrom([scalarMessage(raw, 1)], [raw.id])),
+    content: (_id, op) => {
+      if (op.op === "message.upsert") published.push(op.message);
+    },
+    invalidated() {},
+    diagnostic(error) {
+      throw error;
+    },
+  });
+  const activity = (message: Message | undefined) => {
+    const part = message?.parts[0];
+    assert(part?.kind === "external");
+    return part.activity;
+  };
+  const data = {
+    sessionID: "ses_shell_dispatch",
+    shell: { id: raw.shellID, command: raw.command, status: "running" },
+  };
+  const start = { id: "evt_shell", type: "session.shell.started", data };
+  transcript.subscriptions(id, 1);
+  try {
+    await transcript.event(start);
+    await transcript.event({
+      type: "session.shell.ended",
+      created: 5,
+      data: {
+        ...data,
+        shell: { ...data.shell, status: "exited", exit: 0 },
+        output: { output: "done", cursor: 4, size: 4, truncated: false },
+      },
+    });
+    const finished = activity(published.at(-1));
+    assertEquals(finished?.state?.key, "exited");
+    assertEquals(finished?.body, [{ b: "code", text: "done" }]);
+
+    // A delayed snapshot returns the older native row after the exit event.
+    const count = outputReads;
+    assertEquals(activity((await transcript.page(id)).items[0]), finished);
+    await transcript.event(start);
+    assertEquals(activity(published.at(-1)), finished);
+    assertEquals(outputReads, count, "Settled shells must not restart polling");
+  } finally {
     await transcript.stop();
   }
 });
