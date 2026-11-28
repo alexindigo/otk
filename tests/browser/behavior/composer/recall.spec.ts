@@ -104,9 +104,7 @@ test("composer.deleted-recall-rejects-with-complete-draft-and-no-send", {
   });
   const frames = await wire(page);
   await openSession(state, page, target.id);
-  await expect(page.locator(".otk-messages .otk-empty")).toHaveText(
-    "Start a conversation below.",
-  );
+  await expect(page.locator(".otk-session-view.is-empty")).toBeVisible();
   await expect(page.locator(".otk-composer-notice")).toHaveCount(0);
   await prompt(page).press("ArrowUp");
   await expect(prompt(page)).toHaveValue("Keep this recalled draft");
@@ -147,9 +145,7 @@ test("composer.definitive-recall-rejection-is-one-visible-failure", {
         : frame,
   );
   await openSession(state, page, target.id);
-  await expect(page.locator(".otk-messages .otk-empty")).toHaveText(
-    "Start a conversation below.",
-  );
+  await expect(page.locator(".otk-session-view.is-empty")).toBeVisible();
   await expect(page.locator(".otk-composer-notice")).toHaveCount(0);
   await prompt(page).press("ArrowUp");
   await expect(page.locator(".otk-toast")).toHaveCount(

@@ -91,7 +91,10 @@ export interface TranscriptGapState extends CoverageGap {
   failure?: FailureValue;
 }
 
+export type TranscriptPresence = "unknown" | "empty" | "messages";
+
 export interface TranscriptState {
+  presence: TranscriptPresence;
   appendRevision?: number;
   temperature: Temperature;
   revision: number;
@@ -129,6 +132,7 @@ export type ToolCompletionSource = (
   listener: (part: ToolPart) => void,
 ) => () => void;
 export interface TranscriptOwner {
+  created(receipt: ContentSession): void;
   send?(value: import("./pending-send.ts").PendingSend): void;
   cancelSend?(messageID: string, withdrawn?: boolean): void;
   readonly deliveryDiagnostics?: ContentDeliveryDiagnostics;
@@ -511,6 +515,7 @@ export function createTranscript(
   };
   // Authority is owner-current, even with a deferred framework StateFactory.
   const currentStore = createState<TranscriptState>({
+    presence: "unknown",
     temperature: "cold",
     revision: 0,
     messageIDs: [],
@@ -554,6 +559,14 @@ export function createTranscript(
     state.appendRevision = projection.state.appendRevision;
     sources.sync();
     state.recovering = state.content.recovering ?? [];
+    state.presence = state.messageIDs.length || (creation && creationHasMessage)
+      ? "messages"
+      : state.view !== "deleted" && state.continuity !== "missing" &&
+          !state.error && !state.content.error &&
+          !state.info?.notices?.length &&
+          (creation || hasBaseline)
+      ? "empty"
+      : "unknown";
     state.olderCursor = acquired.next ?? null;
     state.exhausted = state.view === "deleted" || acquired.next === null;
     state.pageLoading = state.paging || state.loading;
@@ -573,6 +586,10 @@ export function createTranscript(
   let missing = false, retry: ReturnType<typeof setTimeout> | undefined;
   let recoveryAttempted = false;
   let hasBaseline = false;
+  // A create receipt proves emptiness until the first authoritative page.
+  // It is neither a page nor a content clock and never bypasses acquisition.
+  let creation: ContentSession | undefined;
+  let creationHasMessage = false;
   let initialResync = false;
   let authority: TranscriptVersion | undefined,
     minimum: TranscriptVersion | undefined;
@@ -661,6 +678,7 @@ export function createTranscript(
   };
   const invalidate = () => {
     sources.invalidate();
+    creation = undefined;
     missing = true;
     buffer = [];
     bufferBytes = 0;
@@ -785,6 +803,7 @@ export function createTranscript(
     bufferBytes = 0;
     fetching = false;
     hasBaseline = true;
+    creation = undefined;
     initialResync = false;
     setState((draft) => {
       const { deleted } = acquired.head(page, held, { same });
@@ -1011,7 +1030,8 @@ export function createTranscript(
       draft.catalogReady = true;
       draft.view = nextView;
       draft.deleted = deleted?.deleted ? deleted : undefined;
-      draft.info = undefined;
+      if (!selection || force || deleted?.deleted) creation = undefined;
+      draft.info = creation;
       draft.load = undefined;
       draft.clock = undefined;
       draft.version = undefined;
@@ -1091,6 +1111,14 @@ export function createTranscript(
     })
   );
   const owner: TranscriptOwner = {
+    created(receipt) {
+      if (receipt.id !== target.sessionID || hasBaseline || state.info) return;
+      creation = receipt;
+      creationHasMessage = false;
+      setState((draft) => {
+        draft.info = receipt;
+      });
+    },
     deliveryDiagnostics,
     progress: () => {
       const history = state.load?.state === "loading" && !state.loading &&
@@ -1553,6 +1581,13 @@ export function createTranscript(
           }
           buffer.push(value);
           bufferBytes += bytes;
+          if (
+            creation && !creationHasMessage &&
+            frame.event.op === "message.upsert"
+          ) {
+            creationHasMessage = true;
+            setState(() => {});
+          }
         } else {
           const duplicate = clock?.epoch === frame.clock.epoch &&
             frame.clock.seq <= clock.seq;

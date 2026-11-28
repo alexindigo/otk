@@ -65,8 +65,7 @@ test("demand.session-pages-loading-search-and-window-anchor", {
   const loading = page.locator(".otk-session-loading-row");
   await expect(loading).toBeVisible();
   await expect(loading).toHaveText("Loading sessions...");
-  await expect(page.getByText("Start a conversation below.", { exact: true }))
-    .toBeVisible();
+  await expect(page.locator(".otk-session-view.is-empty")).toBeVisible();
   await expect(page.getByText("Saving viewed conversation", { exact: true }))
     .toHaveCount(0);
   for (

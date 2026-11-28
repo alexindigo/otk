@@ -12,7 +12,7 @@ test.describe("project catalog", () => {
   test.use({ profile: "contract-sessions-catalog" });
   test("sessions.project-switch-list-evidence", {
     tag: ["@sessions", "@isolated"],
-  }, async ({ isolatedState: state, page }) => {
+  }, async ({ isolatedState: state, page }, info) => {
     const { root } = await state.observe<{ root: string }>();
     const empty = root + "/projects/empty";
     const session = "tstv1-atmosphera";
@@ -30,9 +30,10 @@ test.describe("project catalog", () => {
           request.method === "sessions.list") &&
         (frame.t === "request.result" || frame.t === "load.chunk")
       );
-    const hero = page.locator(".otk-welcome");
-    const loading = hero.getByRole("status");
-    const start = hero.getByText(/start a new session/i);
+    const hero = page.locator(".otk-pane-hero");
+    const loading = hero.and(page.locator('[data-signal="loading"]'));
+    const rest = hero.and(page.locator('[data-signal="rest"]'));
+    const start = rest.getByRole("status");
     const group = page.getByRole("heading", { name: "Not in a task" });
 
     await openSession(state, page, session);
@@ -46,14 +47,103 @@ test.describe("project catalog", () => {
     await expect(start).toHaveCount(0);
     await expect(hero.getByRole("heading", { name: "empty", exact: true }))
       .toBeVisible();
-    await expect(loading).toHaveText("Loading sessions...");
+    await expect(loading.getByRole("status")).toHaveText("Loading sessions...");
     await expect(hero.getByRole("button")).toHaveCount(0);
     await expect(group).toHaveCount(0);
-    const block = hero.locator(".otk-pane-state-content");
-    const heroBox = await block.boundingBox();
+    const light = hero.locator(".otk-live-link-light");
+    const plays = () =>
+      light.evaluate((node) =>
+        node.getAnimations().map((animation) => animation.playState)
+      );
+    await expect.poll(plays).toEqual(["running"]);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect.poll(plays).toEqual([]);
+    await expect(light).toHaveCSS("visibility", "hidden");
+    const field = hero.locator(".otk-live-link");
+    const tint = await field.evaluate((el) =>
+      getComputedStyle(el).backgroundColor
+    );
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await state.product("prefs.set", { key: "animationsOff", value: true });
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-otk-animations-off",
+      "",
+    );
+    await expect.poll(plays).toEqual([]);
+    await expect(field).toHaveCSS("background-color", tint);
+    await state.product("prefs.set", { key: "animationsOff", value: false });
+    await expect.poll(plays).toEqual(["running"]);
+    const set = async (theme: string, size: string, width: number) => {
+      await page.setViewportSize({ width, height: 800 });
+      await state.product("prefs.set", { key: "theme", value: theme });
+      await state.product("prefs.set", { key: "textSize", value: size });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        theme,
+      );
+      await expect.poll(() =>
+        page.locator("html").evaluate((html) =>
+          getComputedStyle(html).getPropertyValue("--otk-scale").trim()
+        )
+      ).toBe(String(Number(size) / 100));
+    };
+    const themes = [["otk-dark", "dark"], ["otk-light", "linen"], [
+      "otk-light-stone",
+      "stone",
+    ]];
+    const settings = themes.flatMap(([theme, name]) =>
+      [1280, 600].flatMap((width) =>
+        ["150", "100"].map((size) => ({ theme, name, width, size }))
+      )
+    );
+    const capture = async (state: string, width: number, name: string) => {
+      await page.screenshot({
+        path: info.outputPath(
+          `${state}-${width === 1280 ? "wide" : "narrow"}-${name}.png`,
+        ),
+      });
+    };
+    await state.product("layout.patch", {
+      leftCollapsed: true,
+      rightCollapsed: true,
+    });
+    const boxes = [];
+    for (const { theme, name, width, size } of settings) {
+      await set(theme, size, width);
+      boxes.push((await hero.boundingBox())!);
+      if (size === "100") {
+        // Freeze only the captured animation frame, not the application's clock.
+        await light.evaluate((el) => {
+          const comet = el.getAnimations()[0];
+          comet.pause();
+          comet.currentTime = 1160;
+        });
+        try {
+          await capture("loading", width, name);
+        } finally {
+          await light.evaluate((el) => el.getAnimations()[0].play());
+        }
+      }
+    }
     frames.release();
-    await expect(start).toBeVisible();
-    expect(await block.boundingBox()).toEqual(heroBox);
+    await expect(start).toHaveText(
+      "No sessions yet. Start one with + Session.",
+    );
+    await expect.poll(plays).toEqual([]);
+    await expect(field).not.toHaveCSS("background-color", tint);
+    for (const [i, { theme, name, width, size }] of settings.entries()) {
+      await set(theme, size, width);
+      const box = (await hero.boundingBox())!;
+      for (const key of ["x", "y", "width", "height"] as const) {
+        expect(Math.abs(box[key] - boxes[i][key])).toBeLessThanOrEqual(1);
+      }
+      if (size === "100") await capture("rest", width, name);
+    }
+    await set("otk-dark", "100", 1280);
+    await state.product("layout.patch", {
+      leftCollapsed: false,
+      rightCollapsed: false,
+    });
 
     hold(populated);
     await open(populated);

@@ -6,6 +6,16 @@
   display: flex;
   flex-direction: column;
 }
+/* The transcript track above and spacer below share the free space. The
+   composer stays mounted in its own track as the spacer closes on send. */
+.otk-session-view::after {
+  content: "";
+  flex: 0 1 0;
+  transition: flex-grow 160ms ease-out;
+}
+.otk-session-view.is-empty::after {
+  flex-grow: 1;
+}
 .otk-messages {
   flex: 1;
   min-height: 0;
