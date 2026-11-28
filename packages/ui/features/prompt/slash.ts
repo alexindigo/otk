@@ -78,31 +78,32 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
           ),
       });
       ctx.own(owner.dispose);
-      let mounted = false;
       // CM3 adds disabled-row paint. The registry inventory itself is complete.
       const options = () =>
-        ctx.commands.list().filter((row) => row.enabled).map(({ cmd }) => ({
+        ctx.commands.availableCommands().map((cmd) => ({
           name: ctx.commands.spelling(cmd.id),
           description: cmd.description ?? cmd.title,
           aliases: [...cmd.aliases ?? [], cmd.id],
           source: cmd.source ?? "builtin" as const,
         }));
-      const catalog = () => {
-        if (!mounted) return options();
-        if (!ctx.props.connected || !ctx.supports("commands")) {
-          return options();
-        }
-        const values = ctx.directoryCatalog?.state.catalog?.values;
-        if (!ctx.active()) return [];
-        owner.update(values?.commands?.value ?? []);
-        return options();
+      let mounted = false;
+      let registered: readonly CommandOption[] | undefined;
+      const empty: readonly CommandOption[] = [];
+      const refresh = () => {
+        if (
+          !mounted || !ctx.props.connected || !ctx.supports("commands") ||
+          !ctx.active()
+        ) return;
+        const commands = ctx.directoryCatalog?.state.catalog?.values.commands
+          ?.value ?? empty;
+        if (commands === registered) return;
+        registered = commands;
+        owner.update(commands);
       };
       ctx.mount(() => {
         mounted = true;
-        catalog();
-        const stop = ctx.directoryCatalog?.subscribe(() => {
-          catalog();
-        });
+        refresh();
+        const stop = ctx.directoryCatalog?.subscribe(refresh);
         return () => {
           mounted = false;
           stop?.();
@@ -115,7 +116,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
             !parseCommand(ctx.props.value.input)
           ) return;
           await ctx.directoryCatalog?.ready("commands");
-          catalog();
+          refresh();
         },
         source: {
           revision: () =>

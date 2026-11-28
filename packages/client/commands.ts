@@ -123,6 +123,9 @@ function commandMetadata(command: CommandMetadata): CommandMetadata {
 /** Empty, framework-free registry. Feature owners register and release behavior. */
 export class CommandHub {
   #commands = new Map<string, Command>();
+  #metadata = new Map<string, CommandMetadata>();
+  #bindings = new Map<string, Set<string>>();
+  #discovery?: readonly CommandMetadata[];
   #listeners = new Set<() => void>();
   #actions = new WeakMap<
     ContextAction,
@@ -130,7 +133,7 @@ export class CommandHub {
   >();
   constructor(
     readonly context: () => CommandContext = () => ({}),
-    readonly keys: (id: string) => string[] = () => [],
+    readonly keys: (id: string) => readonly string[] = () => [],
     readonly confirm?: (message: string) => boolean | Promise<boolean>,
     readonly reportOperation?: OperationReportPort,
   ) {}
@@ -149,9 +152,10 @@ export class CommandHub {
       visited.add(action);
       action = this.#commands.get(action)?.action;
     }
+    const metadata = commandMetadata(command);
     const copy = Object.freeze({
       ...command,
-      ...commandMetadata(command),
+      ...metadata,
       context: command.context && Object.freeze({
         ...command.context,
         ...(command.context.arguments
@@ -163,31 +167,60 @@ export class CommandHub {
       }),
     });
     this.#commands.set(command.id, copy as Command);
-    this.#changed();
+    this.#metadata.set(command.id, metadata);
+    if (command.action) {
+      let bindings = this.#bindings.get(command.action);
+      if (!bindings) this.#bindings.set(command.action, bindings = new Set());
+      bindings.add(command.id);
+    }
+    this.#registered(command.id);
     return () => {
-      if (this.#commands.get(command.id) !== copy) return;
-      this.#commands.delete(command.id);
-      this.#changed();
+      if (this.#commands.get(copy.id) !== copy) return;
+      this.unregister(copy.id);
     };
   }
   has(id: string): boolean {
     return this.#commands.has(id);
   }
   metadata(id: string): CommandMetadata | undefined {
-    const command = this.#commands.get(id);
-    if (!command) return;
-    const metadata = commandMetadata(command);
-    const target = command.action && this.metadata(command.action);
-    return target
-      ? Object.freeze({
-        ...metadata,
-        arguments: target.arguments,
-        kind: target.kind ?? "action",
-      })
-      : metadata;
+    return this.#metadata.get(id);
   }
   unregister(id: string): void {
-    if (this.#commands.delete(id)) this.#changed();
+    const command = this.#commands.get(id);
+    if (!command) return;
+    this.#commands.delete(id);
+    this.#metadata.delete(id);
+    if (command.action) {
+      const bindings = this.#bindings.get(command.action)!;
+      bindings.delete(id);
+      if (!bindings.size) this.#bindings.delete(command.action);
+    }
+    this.#registered(id);
+  }
+  #registered(id: string): void {
+    const refresh = (id: string): void => {
+      const command = this.#commands.get(id);
+      if (command?.action) {
+        const owner = this.metadata(command.action) ?? command;
+        const metadata = this.#metadata.get(id)!;
+        if (
+          metadata.arguments !== owner.arguments || metadata.kind !== owner.kind
+        ) {
+          this.#metadata.set(
+            id,
+            Object.freeze({
+              ...metadata,
+              arguments: owner.arguments,
+              kind: owner.kind,
+            }),
+          );
+        }
+      }
+      for (const binding of this.#bindings.get(id) ?? []) refresh(binding);
+    };
+    refresh(id);
+    this.#discovery = undefined;
+    this.#changed();
   }
   enabled(
     id: string,
@@ -456,14 +489,23 @@ export class CommandHub {
       });
     });
   }
+  /** Static discovery changes only with the registry, not live availability. */
+  discover(): readonly CommandMetadata[] {
+    return this.#discovery ??= Object.freeze([...this.#metadata.values()]);
+  }
+  availableCommands(
+    context: CommandContext = this.context(),
+  ): CommandMetadata[] {
+    return this.discover().filter((cmd) => this.enabled(cmd.id, context));
+  }
   list(context: CommandContext = this.context()): ListedCommand[] {
-    return [...this.#commands.values()].map((cmd) => {
+    return this.discover().map((cmd) => {
       const availability = this.availability(cmd.id, context);
       return {
-        cmd: this.metadata(cmd.id)!,
+        cmd,
         enabled: availability.available,
         availability,
-        keys: this.keys(cmd.id),
+        keys: [...this.keys(cmd.id)],
       };
     });
   }
