@@ -65,6 +65,7 @@ export type AcknowledgeScope = { scope: "helpers"; task: string } | {
 };
 export interface AcknowledgedSessions {
   sessions: { sessionID: string; terminal: number; runID?: string }[];
+  /** Legacy receipt replay; D91 acknowledgements never close sessions. */
   closed?: string[];
 }
 /** Inbox metadata is server-local; callers pair it with their connection ID. */

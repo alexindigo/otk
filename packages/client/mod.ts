@@ -30,6 +30,7 @@ export {
   helperClock,
   helperCountParts,
   helperCountsLabel,
+  helperRoster,
   type LiveWorkOwner,
   type RunningWork,
 } from "./live-work.ts";
