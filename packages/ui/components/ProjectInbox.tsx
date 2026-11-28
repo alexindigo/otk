@@ -12,7 +12,12 @@ import {
   projectTree,
   treePaths,
 } from "@otk/client";
-import { archiveEntityID, entityKey, UNKNOWN_REPOSITORY } from "@otk/protocol";
+import {
+  archiveEntityID,
+  entityKey,
+  OTHER_PROGRAM_ID,
+  UNKNOWN_REPOSITORY,
+} from "@otk/protocol";
 import { type EntityStateStore, label as stateLabel, lamp } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
@@ -43,6 +48,7 @@ import {
   type ProjectRename,
   type ProjectRenameTarget,
   type ProjectSelection,
+  type ServerResources,
   type SidecarState,
 } from "@otk/client";
 import {
@@ -84,14 +90,17 @@ import SidebarTimer from "./SidebarTimer.tsx";
 import DisclosureFeedback from "./DisclosureFeedback.tsx";
 import { connectionFeedback } from "./connection-light.ts";
 import TitleEditor, { TitleFeedback } from "./TitleEditor.tsx";
+import SectionLabel, { OTHER_PROGRAM } from "./SectionLabel.tsx";
 export interface ProjectRow extends ProjectProjectionRow {
   sidecarId: string;
   label: string;
   otkProjectID?: string;
+  program?: ReturnType<ServerResources["projects"]>[number]["program"];
 }
 export default function ProjectInbox<T extends ProjectRow>(props: {
   disclosure: Disclosures;
   projects: T[];
+  programs?: ServerResources["programs"];
   duplicateName(name: string): boolean;
   projectLabel?(sidecarId: string, directory: string): string;
   projectRename?: ProjectRename;
@@ -273,6 +282,51 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   const repositoryKey = (p: ProjectRow) =>
     JSON.stringify([p.sidecarId, repository(p)]);
   const liveRows = createMemo(() => projectTree(rows()));
+  type ProgramSection = {
+    key: string;
+    sidecarId: string;
+    id: string;
+    name: string;
+    auto?: boolean;
+    nodes: ProjectBranch<ProjectRow>[];
+  };
+  const programKey = (sidecarId: string, id: string) =>
+    JSON.stringify([sidecarId, id]);
+  const programSections = createMemo(() => {
+    const listed = props.servers.flatMap((server) =>
+      (props.programs?.(server.id).programs ?? []).map((p) => ({
+        key: programKey(server.id, p.id),
+        sidecarId: server.id,
+        id: p.id,
+        name: p.name,
+        auto: p.origin === "auto",
+        nodes: [],
+      } satisfies ProgramSection))
+    );
+    if (!listed.length) return [];
+    // Presentation partition of the published order/membership, never a sort.
+    const other = props.servers.map((server): ProgramSection => ({
+      key: programKey(server.id, OTHER_PROGRAM_ID),
+      sidecarId: server.id,
+      id: OTHER_PROGRAM_ID,
+      name: OTHER_PROGRAM,
+      nodes: [],
+    }));
+    const sections = new Map<string, ProgramSection>(
+      [...listed, ...other].map((p) => [p.key, p]),
+    );
+    for (const node of liveRows()) {
+      const { sidecarId, program } = node.project;
+      sections.get(programKey(sidecarId, program?.id ?? OTHER_PROGRAM_ID))
+        ?.nodes.push(node);
+    }
+    return [
+      ...listed,
+      ...other.filter((p) =>
+        p.nodes.length || listed.some((item) => item.sidecarId === p.sidecarId)
+      ),
+    ];
+  });
   type Section = "Active" | "Inactive" | "Discovered";
   const roots = (section: Section) =>
     section === "Active"
@@ -611,8 +665,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       </div>
     );
   }
-  function Branches(section: { name: Section }) {
-    const nodes = () => roots(section.name);
+  function Branches(section: { name: Section; group?: ProgramSection }) {
+    const nodes = () => section.group?.nodes ?? roots(section.name);
     const drop = () => reorder.drop(section.name);
     return (
       <div
@@ -644,6 +698,45 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           <DropMarker />
         </Show>
       </div>
+    );
+  }
+  function ProgramGroup(section: { value: ProgramSection }) {
+    const id = createUniqueId();
+    const { sidecarId, id: program } = section.value;
+    const intent = disclosure.bind("program", {
+      scope: sidecarId,
+      id: program,
+    });
+    const state = () =>
+      lamp(props.entities?.(sidecarId), entityKey("program", program));
+    return (
+      <section class="otk-program-group">
+        <SectionLabel
+          id={program}
+          label={section.value.name}
+          description={props.servers.length > 1
+            ? `${section.value.name} on ${
+              props.servers.find((s) => s.id === sidecarId)?.label ?? sidecarId
+            }`
+            : undefined}
+          open={intent.open()}
+          compact={collapsed()}
+          controls={id}
+          status={state()}
+          light={() => <StatusLight state={state()} />}
+          auto={section.value.auto}
+          onToggle={() => intent.set(!intent.open())}
+        />
+        <DisclosureFeedback
+          disclosure={intent}
+          actionLabel="Changing program disclosure"
+        />
+        <div id={id} hidden={!intent.open()}>
+          <Show when={intent.open()}>
+            <Branches name="Active" group={section.value} />
+          </Show>
+        </div>
+      </section>
     );
   }
   const orphanArchives = createMemo(() => {
@@ -1024,6 +1117,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       label="Projects"
       side="left"
       collapsed={collapsed()}
+      fillNarrow={programSections().length > 0}
       width={width()}
       bodyClass="otk-inbox-scroll otk-sidebar-list"
       viewport={(element) => {
@@ -1146,7 +1240,16 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       <span role="status" aria-live="polite" class="otk-project-order-status">
         {orderStatus()}
       </span>
-      <Branches name="Active" />
+      <Show
+        when={programSections().length}
+        fallback={<Branches name="Active" />}
+      >
+        <div class="otk-program-groups">
+          <For each={programSections()} keyed={(p) => p.key}>
+            {(p) => <ProgramGroup value={p()} />}
+          </For>
+        </div>
+      </Show>
       <For each={orphanArchives()} keyed={repositoryKey}>
         {(repo) => <ProjectGroup archive={repo()} />}
       </For>
