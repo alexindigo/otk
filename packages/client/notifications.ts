@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestAgeText } from "./format.ts";
+import type { FailureTarget } from "@otk/protocol";
 export interface NotificationLocation {
   readonly project: { readonly name: string; readonly color?: string };
-  readonly task: string;
-  readonly session: string;
+  readonly task?: string;
+  readonly session?: string;
 }
 export interface NoteSession {
   readonly sidecar: string;
@@ -26,6 +27,10 @@ export interface Note {
     | "info"
     | "server";
   readonly sessionRef?: NoteSession;
+  /** App operations never use attention channel or viewed-session policy. */
+  readonly operation?: Readonly<FailureTarget & { taskID?: string }>;
+  readonly lifetime?: "sticky" | "timed";
+  readonly createdAt?: number;
   /** A delivery snapshot borrowed from the target's project and task owners. */
   readonly location?: NotificationLocation;
   readonly title: string;
@@ -78,7 +83,10 @@ export class NotificationHub {
     readonly policy: NotificationPolicy,
     readonly run: (command: string, args?: unknown) => Promise<unknown>,
     readonly error: (error: unknown, note?: Note, action?: NoteAction) => void,
-    readonly locate?: (target: NoteSession) => NotificationLocation | undefined,
+    readonly locate?: (
+      target: NoteSession,
+      operation?: Note["operation"],
+    ) => NotificationLocation | undefined,
   ) {}
   registerChannel(channel: NotificationChannel): () => void {
     if (!channel.id || this.#channels.has(channel.id)) {
@@ -102,10 +110,12 @@ export class NotificationHub {
   }
   #publish(input: Note, fresh: boolean, dismissed?: ReadonlySet<string>): Note {
     this.retract(input.id);
-    const location = (input.sessionRef && this.locate?.(input.sessionRef)) ??
-      input.location;
+    const location = input.location ??
+      (input.sessionRef && this.locate?.(input.sessionRef, input.operation));
     const note: Note = Object.freeze({
       ...input,
+      createdAt: input.createdAt ?? Date.now(),
+      operation: input.operation && Object.freeze({ ...input.operation }),
       detail: input.detail === undefined
         ? undefined
         : structuredClone(input.detail),
@@ -175,7 +185,8 @@ export class NotificationHub {
   removeSidecar(sidecar: string, preserve?: (note: Note) => boolean): void {
     for (const active of this.#notes.values()) {
       if (
-        active.note.sessionRef?.sidecar === sidecar && !preserve?.(active.note)
+        (active.note.sessionRef?.sidecar === sidecar ||
+          active.note.operation?.sidecarId === sidecar) && !preserve?.(active.note)
       ) {
         this.retract(active.note.id);
       }

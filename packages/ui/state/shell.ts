@@ -111,6 +111,7 @@ export function createShellState(
     build?: string;
     policy?: import("@otk/protocol").ClientRequestPolicy;
     confirm(message: string): Promise<boolean>;
+    reportOperation: import("@otk/client").OperationReportPort;
     promptCommitted?(message: import("@otk/protocol").UserMessage): void;
   },
 ): ShellState {
@@ -574,6 +575,7 @@ export function createShellState(
     factory: solidState,
     presence: () => ({ focused: focused(), visible: visible() }),
     confirm: o.confirm,
+    reportOperation: o.reportOperation,
   });
   const transcriptScopes = createTranscriptScopes({ resources, session });
   createEffect(() => {

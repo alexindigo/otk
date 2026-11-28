@@ -10,7 +10,7 @@ import "./TranscriptGap.css" with { type: "text" };
 const labels = {
   idle: "Earlier messages not loaded",
   loading: "Loading earlier messages...",
-  failed: "Couldn't load earlier messages",
+  failed: "Earlier messages not loaded",
 } as const;
 
 export default function TranscriptGap(props: {
@@ -31,7 +31,6 @@ export default function TranscriptGap(props: {
         node={() => <GapIcon />}
         header={() => (
           <RecordRow
-            failed={failed()}
             actions={loading() ? [] : [{
               key: "bridge",
               label: failed() ? "Retry" : "Load",

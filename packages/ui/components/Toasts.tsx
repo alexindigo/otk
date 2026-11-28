@@ -9,7 +9,7 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
-import { CloseIcon } from "./ChromeIcons.tsx";
+import { ActivityIcon, AlertIcon, CheckIcon, CloseIcon } from "./ChromeIcons.tsx";
 import {
   type EntityStateStore,
   lamp,
@@ -23,8 +23,10 @@ import { entityKey } from "@otk/protocol";
 import type { ToastsModel } from "../features/notify/toast.ts";
 import Toast from "./surface/Toast.tsx";
 import RequestAge from "./RequestAge.tsx";
-import FailureContent from "./FailureContent.tsx";
-import { feedbackState } from "./feedback-state.ts";
+import { FailureDetailsFacts } from "./FailureContent.tsx";
+import Clock from "./Clock.tsx";
+import Disclosure from "./Disclosure.tsx";
+import ScrollRegion from "./ScrollRegion.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import ActionButton from "./ActionButton.tsx";
 import { sessionTargetOpenControl } from "./session-open.ts";
@@ -112,7 +114,7 @@ export default function Toasts(
             return value && (value.tone === "info" ? "info" : "error");
           };
           const session = () =>
-            !failure() && props.entities && note().sessionRef;
+            !note().operation && props.entities && note().sessionRef;
           const sessionOpen = () => {
             const offers = note().actions.filter(({ command }) =>
               command === "session.open"
@@ -128,43 +130,39 @@ export default function Toasts(
               label,
               item().delivery.current,
             );
-          const name = () =>
-            note().body ?? (sessionOpen() ? note().title : undefined);
-          const nameText = () => (
-            <span class="otk-toast-target otk-control-label" title={name()}>
-              {name()}
-            </span>
-          );
           const detail = createMemo(() => props.detail?.(note()));
           const location = () => note().location;
-          const locationLine = (heading: string, href?: string) => (
+          const heading = () => failure()?.heading ?? note().title;
+          const body = () => failure()?.reason ?? (!sessionOpen() ? note().body : undefined);
+          const name = () => failure()?.target.label ?? note().body;
+          const strong = () => (
+            <strong class="otk-toast-title otk-control-label" title={heading()}>
+              {heading()}
+            </strong>
+          );
+          const targetLabel = (label: () => string) => (
+            <Show when={sessionOpen()} fallback={<span class="otk-control-label">{label()}</span>}>
+              {(action) => (
+                <ActionButton
+                  class="otk-toast-target otk-control-label"
+                  href={failure()?.target.href}
+                  action={openControl(action().args, label())}
+                  title={`Open ${label()}`}
+                  unoffered={<span>{label()}</span>}
+                >
+                  {label()}
+                </ActionButton>
+              )}
+            </Show>
+          );
+          const locationLine = () => (
             <Show when={location()}>
               {(loc) => {
-                const project = () =>
-                  loc().project;
+                const project = () => loc().project;
                 const sessionLabel = () => notificationSessionLabel(loc());
-                const targetLabel = (label: string) => (
-                  <Show when={sessionOpen()} fallback={<span>{label}</span>}>
-                    {(action) => (
-                      <ActionButton
-                        class="otk-toast-target"
-                        href={href}
-                        action={openControl(action().args, label)}
-                        title={`Open ${label}`}
-                        unoffered={<span>{label}</span>}
-                      >
-                        {label}
-                      </ActionButton>
-                    )}
-                  </Show>
-                );
                 return (
                   <MetaRow whole intrinsic class="otk-toast-location">
-                    <MetaItem rank={2}>
-                      <strong class="otk-toast-title" title={heading}>
-                        {heading}
-                      </strong>
-                    </MetaItem>
+                    <MetaItem rank={2}>{strong()}</MetaItem>
                     <MetaItem
                       rank={0}
                       required
@@ -178,13 +176,13 @@ export default function Toasts(
                         </span>
                       </span>
                     </MetaItem>
-                    <MetaItem
-                      rank={1}
-                      class="otk-toast-task"
-                      title={loc().task}
-                    >
-                      {sessionLabel() ? loc().task : targetLabel(loc().task)}
-                    </MetaItem>
+                    <Show when={loc().task}>
+                      {(task) => (
+                        <MetaItem rank={1} class="otk-toast-task" title={task()}>
+                          {sessionLabel() ? task() : targetLabel(task)}
+                        </MetaItem>
+                      )}
+                    </Show>
                     <Show when={sessionLabel()}>
                       {(label) => (
                         <MetaItem
@@ -192,7 +190,7 @@ export default function Toasts(
                           class="otk-toast-session"
                           title={label()}
                         >
-                          {targetLabel(label())}
+                          {targetLabel(label)}
                         </MetaItem>
                       )}
                     </Show>
@@ -201,141 +199,85 @@ export default function Toasts(
               }}
             </Show>
           );
-          const feedback = () => {
-            const semantics = feedbackState({
-              feedback: {
-                kind: note().kind === "error" ? "error" : "info",
-                text: note().title,
-              },
-            });
-            // Toast owns its surface paint; feedback owns the announcement.
-            return {
-              role: semantics.role,
-              "aria-atomic": semantics["aria-atomic"],
-              "aria-label": location()
-                ? `${note().title}: ${notificationBody(note())}`
-                : note().title,
-            };
-          };
+          const urgent = () => note().kind === "server" ||
+            note().lifetime === "sticky" && !!note().operation ||
+            note().kind === "error" && !note().operation;
+          const focusHome = () => (more?.isConnected ? more : stack)?.focus({ preventScroll: true });
           return (
             <Toast
               id={note().id}
               kind={note().kind}
-              lead={!!(session() || failure())}
               signal={signal()}
               onHold={(held) => props.model.hold(note().id, held)}
             >
               <div class="otk-toast-row">
-                <Show when={session()}>
-                  {(ref) => (
-                    <span class="otk-toast-lead">
+                <span class="otk-toast-lead">
+                  <Show when={session()} fallback={
+                    urgent() || note().kind === "error" ? <AlertIcon />
+                      : note().kind === "done" ? <CheckIcon /> : <ActivityIcon />
+                  }>
+                    {(ref) => (
                       <StatusLight
                         state={lamp(
                           props.entities?.(ref().sidecar),
                           entityKey("session", ref().session),
                         )}
                       />
-                    </span>
-                  )}
-                </Show>
-                <Show
-                  when={failure()}
-                  fallback={
-                    <div
-                      class="otk-toast-line"
-                      role={feedback().role}
-                      aria-atomic={feedback()["aria-atomic"]}
-                      aria-label={feedback()["aria-label"]}
-                    >
-                      <Show
-                        when={location()}
-                        fallback={
-                          <>
-                            <strong
-                              class="otk-toast-title otk-control-label"
-                              title={note().title}
-                            >
-                              {note().title}
-                            </strong>
-                            <Show when={name()}>
-                              {(body) => (
-                                <Show
-                                  when={sessionOpen()}
-                                  fallback={nameText()}
-                                >
-                                  {(action) => (
-                                    <ActionButton
-                                      class="otk-toast-target otk-control-label"
-                                      action={openControl(
-                                        action().args,
-                                        body(),
-                                      )}
-                                      title={`Open ${body()}`}
-                                      unoffered={nameText()}
-                                    >
-                                      {body()}
-                                    </ActionButton>
-                                  )}
-                                </Show>
-                              )}
-                            </Show>
-                          </>
-                        }
-                      >
-                        {locationLine(note().title)}
+                    )}
+                  </Show>
+                </span>
+                <div class="otk-toast-line" role={urgent() ? "alert" : "status"} aria-atomic="true"
+                  aria-label={[heading(), notificationBody(note()), body()].filter(Boolean).join(": ")}>
+                  <Show when={location()} fallback={
+                    <>{strong()}
+                      <Show when={name() && name() !== body() ? name() : undefined}>
+                        {(label) => targetLabel(label)}
                       </Show>
-                    </div>
-                  }
-                >
-                  {(value) => (
-                    <FailureContent
-                      compact
-                      subgrid
-                      class="otk-toast-failure"
-                      placement="toast"
-                      occurrence={note().id}
-                      focusHome={() =>
-                        (more?.isConnected ? more : stack)?.focus({
-                          preventScroll: true,
-                        })}
-                      signal={false}
-                      failure={value()}
-                      heading={location() &&
-                        locationLine(value().heading, value().target.href)}
-                      announcement={feedback()}
-                      controls={!location() && sessionOpen() && (
-                        <Show when={sessionOpen()}>
-                          {(action) => (
-                            <div class="otk-toast-failure-action">
-                              <ActionButton
-                                class="otk-toast-action otk-control-label"
-                                action={openControl(
-                                  action().args,
-                                  value().target.label ?? action().label,
-                                )}
-                                title={action().description}
-                              >
-                                {action().label}
-                              </ActionButton>
-                            </div>
-                          )}
-                        </Show>
-                      )}
-                    />
-                  )}
-                </Show>
+                    </>
+                  }>
+                    {locationLine()}
+                  </Show>
+                </div>
                 <button
                   {...tooltip("This notification - remove it from the stack.")}
                   type="button"
                   class="otk-icon-button otk-toast-close"
                   aria-label="Dismiss notification"
-                  onClick={() => item().delivery.dismiss()}
+                  onClick={(event) => {
+                    const keyboard = event.detail === 0;
+                    item().delivery.dismiss();
+                    if (keyboard) focusHome();
+                  }}
                 >
                   <CloseIcon />
                 </button>
-                <Show when={detail()}>
-                  {(content) => <div class="otk-toast-more">{content()}</div>}
-                </Show>
+                <div class="otk-toast-more">
+                  <Show when={body()}>{(text) => <p class="otk-toast-body">{text()}</p>}</Show>
+                  <Disclosure
+                    kind="failureDetails"
+                    variant="label"
+                    identity={{ scope: note().id, id: "toast" }}
+                    label="Details"
+                    hasContent={() => true}
+                    focusHome={focusHome}
+                  >
+                    {() => (
+                      <ScrollRegion axis="y" class="otk-toast-details">
+                        <Show when={location()}>{() => <p>{notificationBody(note())}</p>}</Show>
+                        <Show when={failure()}>
+                          {(value) => (
+                            <>
+                              <Show when={value().recovery}>{(text) => <p>{text()}</p>}</Show>
+                              <FailureDetailsFacts failure={value()} />
+                            </>
+                          )}
+                        </Show>
+                        {detail()}
+                        <Show when={note().createdAt}>{(time) => <Clock at={time()} />}</Show>
+                      </ScrollRegion>
+                    )}
+                  </Disclosure>
+                </div>
                 <Show when={note().context || actions().length}>
                   <div class="otk-toast-more otk-toast-foot">
                     <RequestAge class="otk-toast-age" value={note().context} />

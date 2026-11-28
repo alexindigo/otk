@@ -17,6 +17,8 @@ export function serverNote(
     return {
       id: `server/${id}`,
       kind: "server",
+      operation: { sidecarId: id, label: owner },
+      lifetime: "sticky",
       title: problem.title,
       body: problem.refusal ?? problem.body,
       dismissalKey: problem.key,
