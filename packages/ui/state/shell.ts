@@ -89,6 +89,7 @@ export interface ShellState {
   listInteraction(project: ProjectSelection, task?: string): ListInteraction;
   disclosures: Disclosures;
   work: ShellWork;
+  liveClock: import("../components/live-clock.ts").LiveClock;
   toggles: Toggles;
   resources: ServerResources;
   session: ClientSession;
@@ -235,6 +236,10 @@ export function createShellState(
   );
   const [workNow, setWorkNow] = createSignal<number>();
   const workClock = createWorkClock(setWorkNow);
+  const liveClock = {
+    now: () => workNow() ?? Date.now(),
+    retain: workClock.retain,
+  };
   onCleanup(workClock.stop);
   const workModels = new WeakMap<
     TranscriptOwner,
@@ -297,8 +302,7 @@ export function createShellState(
           ) revision = next;
           return revision;
         },
-        now: () => workNow() ?? Date.now(),
-        retainClock: workClock.retain,
+        clock: liveClock,
       });
       workModels.set(transcript, model);
     }
@@ -735,6 +739,7 @@ export function createShellState(
     listInteraction: listScopes.get,
     disclosures,
     work,
+    liveClock,
     toggles,
     resources,
     session,

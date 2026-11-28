@@ -480,8 +480,8 @@ const headerFixture = () =>
     ["LiveCount.css", ".otk-live-count{gap:var(--space-2)}"],
     ["LiveWork.css", ".otk-live-work-trigger{display:flex}"],
     [
-      "LiveLink.css",
-      ".otk-live-link{flex:1 1 0;min-inline-size:var(--space-6)}",
+      "DotRail.css",
+      ".otk-dot-rail{flex:1 1 0;min-inline-size:var(--space-6)}",
     ],
     ["Subagents.css", ".otk-subagent-row{grid-template-columns:subgrid}"],
   ]);
@@ -507,9 +507,9 @@ Deno.test("UI convention: composer header rejects duplicated spacing and positio
   const files = headerFixture();
   files.set("LiveWork.css", ".otk-live-work-trigger{gap:var(--space-2)}");
   files.set(
-    "LiveLink.css",
-    files.get("LiveLink.css") +
-      ".otk-live-link-light{position:absolute}@keyframes otk-live-link-travel{to{left:0}}",
+    "DotRail.css",
+    files.get("DotRail.css") +
+      ".otk-dot-rail-light{position:absolute}@keyframes otk-live-link-travel{to{left:0}}",
   );
   files.set(
     "Subagents.css",
@@ -518,7 +518,7 @@ Deno.test("UI convention: composer header rejects duplicated spacing and positio
   );
   assertEquals(composerHeaderErrors(files), [
     ".otk-live-work-trigger: trigger must not own lamp spacing",
-    ".otk-live-link-light: link must stay in flow",
+    ".otk-dot-rail-light: link must stay in flow",
     "otk-live-link-travel: unexpected left",
     ".otk-subagent-row>.otk-subagent-time: row layout must not use margin-inline-start",
   ]);
