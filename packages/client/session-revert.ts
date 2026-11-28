@@ -286,6 +286,21 @@ export function createSessionRevert(options: {
     ) return;
     return state?.branches.find((branch) => savedBranchMatches(branch, record));
   };
+  // A manifest can prove preservation without a body projection. Only replace
+  // the rollback's native preview when the archive owner has all exact records.
+  const applySavedCopy = (
+    state: SessionRevertState,
+    record: RevertInfo,
+    copy: NonNullable<ReturnType<typeof savedCopy>>,
+  ) => {
+    state.phase = "saved";
+    const messages = new Map(
+      copy.messages.map((message) => [message.id, message]),
+    );
+    if (record.messageIDs.every((id) => messages.has(id))) {
+      state.messages = record.messageIDs.map((id) => messages.get(id)!);
+    }
+  };
   const save = (target: Selection, record: RevertInfo): Promise<void> => {
     const capturedKey = `${target.sidecarId}/${target.sessionID}`;
     const captureKey = JSON.stringify([capturedKey, record.boundaryID]);
@@ -327,11 +342,7 @@ export function createSessionRevert(options: {
             }),
           );
         }
-        if (copy) {
-          state.messages = record.messageIDs.map((id) =>
-            copy.messages.find((m) => m.id === id)!
-          );
-        }
+        if (copy) applySavedCopy(state, record, copy);
       });
       completion.resolve();
     }, (cause) => {
@@ -438,12 +449,7 @@ export function createSessionRevert(options: {
       });
     }
     if (copy && flow().phase !== "restoring") {
-      update((state) => {
-        state.phase = "saved";
-        state.messages = record.messageIDs.map((id) =>
-          copy.messages.find((m) => m.id === id)!
-        );
-      });
+      update((state) => applySavedCopy(state, record, copy));
     } else if (flow().phase === "saved") {
       update((state) => {
         state.phase = "staged";

@@ -49,7 +49,10 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "savedBranches.list": { kind: "read", pending: "Listing saved branches" },
   "savedBranches.summary": { kind: "read", pending: "Checking saved branch" },
   "savedBranches.read": { kind: "read", pending: "Reading saved branch" },
-  "savedBranches.importStatus": { kind: "read", pending: "Checking saved branch import" },
+  "savedBranches.importStatus": {
+    kind: "read",
+    pending: "Checking saved branch import",
+  },
   "history.attachments": { kind: "read", pending: "Preparing attachments" },
   "find.files": { kind: "read", pending: "Finding files" },
   "agents.list": { kind: "read", pending: "Loading agents" },

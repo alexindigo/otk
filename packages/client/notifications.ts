@@ -292,7 +292,11 @@ export class NotificationHub {
           }
           this.#dismiss(active, id);
           const action = active.note.dismissAction;
-          if (action) void Promise.resolve(this.run(action.command, action.args)).catch((cause) => this.error(cause, active.note, action));
+          if (action) {
+            void Promise.resolve(this.run(action.command, action.args)).catch((
+              cause,
+            ) => this.error(cause, active.note, action));
+          }
         }
       },
       invoke: (action) => invoke(action),

@@ -8,6 +8,7 @@ import {
   scrollTranscript,
 } from "../../pages/transcript.ts";
 import { messages } from "../../pages/composer.ts";
+import { archiveFault, heldSend } from "./archive-fixture.ts";
 
 test.use({ profile: "revert-native", viewport: { width: 1280, height: 800 } });
 const boundaryText =
@@ -26,6 +27,7 @@ for (
     { tag: ["@revert", "@isolated"] },
     async ({ isolatedState: state, page }, info) => {
       test.setTimeout(180_000);
+      const archive = await archiveFault(page);
       const source = await state.native<{ id: string }>("/session", "POST", {
         title: "Revert ownership contract",
       });
@@ -56,21 +58,6 @@ for (
         await page.getByRole("button", { name: "Confirm revert", exact: true })
           .click();
       };
-      const storage = async (fail: boolean) => {
-        await page.evaluate((fail) => {
-          const saved = Reflect.get(globalThis, "style8Storage") ??
-            Storage.prototype.setItem;
-          Reflect.set(globalThis, "style8Storage", saved);
-          Storage.prototype.setItem = fail
-            ? function (this: Storage, key: string, value: string) {
-              if (key.startsWith("otk.branch-history")) {
-                throw new DOMException("full", "QuotaExceededError");
-              }
-              saved.call(this, key, value);
-            }
-            : saved;
-        }, fail);
-      };
       const position = () =>
         group.locator(".otk-record-row-label").evaluate((el) => {
           const r = el.getBoundingClientRect();
@@ -78,7 +65,7 @@ for (
         });
       if (
         contract === "geometry" || contract === "cancel-and-other-client"
-      ) await storage(true);
+      ) archive.fail();
       await request();
       if (contract === "geometry") {
         // No scroll/reveal helper after Confirm: the owning viewport must reveal it.
@@ -91,7 +78,7 @@ for (
           "title",
           boundaryText,
         );
-        await storage(false);
+        archive.recover();
         await group.getByRole("button", { name: "Retry", exact: true }).click();
         await expect(group).toHaveAttribute("data-phase", "saved");
         const saved = await position();
@@ -113,10 +100,13 @@ for (
           "Keep this replacement draft",
         );
         await page.locator("textarea[name=prompt]").press("Enter");
-        const choice = page.locator(".otk-permanence-choice");
+        const choice = heldSend(page);
         await expect(choice).toBeVisible();
-        // Every composer notice, including this explicit Send choice, grows in
-        // flow. Its dock still begins exactly at the transcript edge.
+        await expect(
+          choice.getByRole("button", { name: "Dismiss notification" }),
+        )
+          .toBeVisible();
+        // D87 moves the hold out of the composer. It must not move the dock.
         await expect(page.locator(".otk-composer-feedback")).toHaveCSS(
           "position",
           "relative",
@@ -124,12 +114,8 @@ for (
         const transcript = await page.locator(".otk-messages").boundingBox();
         const dock = await page.locator(".otk-composer-dock").boundingBox();
         expect(transcript!.y + transcript!.height).toBe(dock!.y);
-        const choiceBox = await choice.boundingBox();
-        const inputBox = await page.locator(".otk-composer-input")
-          .boundingBox();
-        expect(choiceBox!.y + choiceBox!.height).toBeLessThanOrEqual(
-          inputBox!.y,
-        );
+        await expect(page.locator(".otk-permanence-choice")).toHaveCount(0);
+        await expect(choice).toBeInViewport();
         for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
           await state.product("prefs.set", { key: "theme", value: theme });
           await expect(page.locator("html")).toHaveAttribute(
@@ -154,7 +140,7 @@ for (
             el.getBoundingClientRect().top
           ),
         ).toBe(top);
-        await storage(false);
+        archive.recover();
         await group.getByRole("button", {
           name: "Restore conversation",
           exact: true,

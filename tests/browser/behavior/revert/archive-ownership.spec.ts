@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { randomUUID } from "node:crypto";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -41,17 +42,15 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
     messageID: boundary.id,
   });
   expect(entry).not.toBeNull();
-  await page.evaluate((second) => {
-    const key = Object.keys(localStorage).find((k) =>
-      k.startsWith("otk.branch-history.v1/")
-    )!;
-    localStorage.setItem(
-      key.slice(0, key.lastIndexOf("/") + 1) + second.id,
-      JSON.stringify(second),
-    );
-  }, {
+  const id = randomUUID();
+  const scope = encodeURIComponent(JSON.stringify([
+    new URL("/api/", state.url).href,
+    source.id,
+  ]));
+  const key = `otk.branch-history.v1/${scope}/${id}`;
+  const legacy = {
     schema: 1,
-    id: "other-archive",
+    id,
     created: Date.now() + 1,
     session: archive.session,
     boundary: boundary.id,
@@ -68,7 +67,10 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
     pending: false,
     replaced: false,
     bytes: 0,
-  });
+  };
+  await page.evaluate(({ key, legacy }) => {
+    localStorage.setItem(key, JSON.stringify(legacy));
+  }, { key, legacy });
   await page.reload();
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -82,6 +84,10 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
   const branches = saved.getByRole("navigation", { name: "Saved branches" })
     .getByRole("button");
   await expect(branches).toHaveCount(2);
+  await expect.poll(() =>
+    page.evaluate((key) => localStorage.getItem(key), key)
+  )
+    .toBeNull();
   await branches.nth(1).click();
   await expect(saved).toContainText("Original archive prompt");
   await expect(saved.getByRole("button", { name: "Reuse prompt", exact: true }))
@@ -127,9 +133,12 @@ test("revert.blocked-storage-getter-keeps-shell-and-live-history-usable", {
   const input = page.locator("textarea[name=prompt]");
   await input.fill("Do not discard my replacement");
   await input.press("Enter");
-  await expect(page.locator(".otk-permanence-choice")).toContainText(
-    "Sending makes the revert permanent",
-  );
+  const hold = page.locator(".otk-toast").filter({
+    has: page.getByRole("button", { name: "Send anyway", exact: true }),
+  });
+  await expect(hold).toHaveCount(1);
+  await expect(hold.getByRole("button", { name: "Dismiss notification" }))
+    .toBeVisible();
   await expect(input).toHaveValue("Do not discard my replacement");
   expect((await state.product("session.get", { sessionID: source.id })).revert)
     .toBeTruthy();
