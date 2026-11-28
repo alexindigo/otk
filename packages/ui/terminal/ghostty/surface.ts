@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT
 import { copyText, readText } from "../../clipboard.ts";
-import { isMacPlatform, observeResize } from "./platform.ts";
+import {
+  createTerminalLayout,
+  isMacPlatform,
+  observeTerminalLayout,
+  terminalFrame,
+  terminalListeners,
+  terminalRepeat,
+  terminalTimeout,
+  terminalTypography,
+} from "./platform.ts";
 import {
   collectWrappedTerminalLinkLine,
   extractTerminalLinks,
@@ -119,16 +128,6 @@ async function loadTerminalFontFamily(
     // Font loading can fail; resolve the existing monospace fallback.
   }
   return (environment?.resolve ?? terminalFontFamily)(family);
-}
-
-function terminalTypography(mount: HTMLElement) {
-  const style = getComputedStyle(mount);
-  return {
-    // An unmounted surface has no used font size and cannot paint yet.
-    fontSize: parseFloat(style.fontSize) || 1,
-    lineHeight: parseFloat(style.lineHeight) || 0,
-    ratio: globalThis.devicePixelRatio || 1,
-  };
 }
 
 function shouldBlinkTerminalCursor(state: {
@@ -644,15 +643,11 @@ export class GhosttyTerminalSurface {
   private readonly stopObservingResize: () => void;
   private readonly scrollbarThumb: HTMLDivElement;
   private snapshot: GhosttySnapshot | null = null;
-  private frame = 0;
-  private synchronizedRenderTimer:
-    | ReturnType<typeof globalThis.setTimeout>
-    | null = null;
-  private cursorTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private readonly frame = terminalFrame();
+  private readonly synchronizedRenderTimer = terminalTimeout();
+  private readonly cursorTimer = terminalTimeout();
   private compositionInputToSuppress: string | null = null;
-  private compositionSuppressionTimer:
-    | ReturnType<typeof globalThis.setTimeout>
-    | null = null;
+  private readonly compositionSuppressionTimer = terminalTimeout();
   private cursorOn = true;
   private renderedCursorY: number | null = null;
   private forceFullRender = true;
@@ -662,8 +657,7 @@ export class GhosttyTerminalSurface {
   private scrollbarPointerOffset = 0;
   private disposed = false;
   private paintedRevision = -1;
-  private resizeNotifyTimer: ReturnType<typeof globalThis.setTimeout> | null =
-    null;
+  private readonly resizeNotifyTimer = terminalTimeout();
   private originY = CONTENT_PADDING;
   private mountHeight = 0;
   private selectionEnd: { x: number; y: number } | null = null;
@@ -673,9 +667,7 @@ export class GhosttyTerminalSurface {
     start: { x: number; y: number };
     end: { x: number; y: number };
   } | null = null;
-  private selectionScrollTimer:
-    | ReturnType<typeof globalThis.setInterval>
-    | null = null;
+  private readonly selectionScrollTimer = terminalRepeat();
   private selectionScrollDelta = 0;
   private selectionPointer: { x: number; y: number } | null = null;
   private mouseReportingPointerId: number | null = null;
@@ -693,8 +685,7 @@ export class GhosttyTerminalSurface {
   private hoverPointer: { x: number; y: number } | null = null;
   private linkHoverCandidate: TerminalLinkWithRange | null = null;
   private linkHoverChangedAt = 0;
-  private linkHoverTimer: ReturnType<typeof globalThis.setTimeout> | null =
-    null;
+  private readonly linkHoverTimer = terminalTimeout();
   private linkRowStability: Array<{
     row: GhosttySnapshot["rowData"][number];
     changedAt: number;
@@ -733,7 +724,9 @@ export class GhosttyTerminalSurface {
   } | null = null;
   private lastMouseMotionData: Uint8Array | null = null;
   private mouseAnyEventTracking = false;
-  private dprMedia: MediaQueryList | null = null;
+  private readonly inputListeners = terminalListeners();
+  private readonly environmentListeners = terminalListeners();
+  private releaseDpr: (() => void) | undefined;
   // Watch reduced motion changes to restart blink cycles that have no remaining timer.
   private readonly reducedMotionMedia = globalThis.matchMedia?.(
     "(prefers-reduced-motion: reduce)",
@@ -753,6 +746,7 @@ export class GhosttyTerminalSurface {
     fontFamily: string,
     typography: ReturnType<typeof terminalTypography>,
     typeProbe: HTMLElement,
+    private readonly layout: ReturnType<typeof createTerminalLayout>,
     options: GhosttyTerminalSurfaceOptions,
   ) {
     this.mount = mount;
@@ -773,14 +767,19 @@ export class GhosttyTerminalSurface {
     this.typeProbe = typeProbe;
     this.installEvents();
     this.watchDevicePixelRatio();
-    this.reducedMotionMedia?.addEventListener(
-      "change",
-      this.onReducedMotionChange,
+    if (this.reducedMotionMedia) {
+      this.environmentListeners.listen(
+        this.reducedMotionMedia,
+        ["change", this.onReducedMotionChange],
+      );
+    }
+    this.environmentListeners.listen(
+      document.fonts,
+      ["loadingdone", this.onFontsLoaded],
     );
-    document.fonts.addEventListener("loadingdone", this.onFontsLoaded);
-    // An app text-size change can leave the viewport's own dimensions intact.
-    this.stopObservingResize = observeResize(
-      [mount, typeProbe],
+    this.stopObservingResize = observeTerminalLayout(
+      mount,
+      typeProbe,
       () => this.fit(),
     );
   }
@@ -844,12 +843,9 @@ export class GhosttyTerminalSurface {
       fontFamily,
       typography.lineHeight,
     );
-    const grid = terminalGridSize(
-      mount.clientWidth,
-      mount.clientHeight,
-      metrics,
-      CONTENT_PADDING,
-    );
+    const layout = createTerminalLayout(mount, canvas, scrollbar);
+    const { width, height } = layout.size();
+    const grid = terminalGridSize(width, height, metrics, CONTENT_PADDING);
     const core = await GhosttyTerminalCore.create(
       grid.cols,
       grid.rows,
@@ -869,6 +865,7 @@ export class GhosttyTerminalSurface {
       fontFamily,
       typography,
       typeProbe,
+      layout,
       options,
     );
     surface.fit();
@@ -898,9 +895,9 @@ export class GhosttyTerminalSurface {
     if (this.disposed) return;
     this.core.write(
       data,
-      this.synchronizedRenderTimer === null
-        ? undefined
-        : () => this.cancelSynchronizedRenderTimer(),
+      this.synchronizedRenderTimer.active
+        ? this.synchronizedRenderTimer.cancel
+        : undefined,
     );
     this.synchronizeMouseTrackingState();
     this.cursorOn = true;
@@ -910,7 +907,7 @@ export class GhosttyTerminalSurface {
 
   resetAndWrite(data: string | Uint8Array): void {
     if (this.disposed) return;
-    this.cancelSynchronizedRenderTimer();
+    this.synchronizedRenderTimer.cancel();
     this.lastMouseMotionData = null;
     this.core.resetAndWrite(data);
     this.synchronizeMouseTrackingState();
@@ -957,8 +954,7 @@ export class GhosttyTerminalSurface {
 
   fit(): boolean {
     if (this.disposed || !this.visible) return false;
-    const width = this.mount.clientWidth;
-    const height = this.mount.clientHeight;
+    const { width, height } = this.layout.size();
     if (width <= 0 || height <= 0) {
       this.hasSize = false;
       this.forceFullRender = true;
@@ -1075,11 +1071,7 @@ export class GhosttyTerminalSurface {
    */
   private notifyResize(): void {
     this.resizeNotified = true;
-    if (this.resizeNotifyTimer !== null) {
-      globalThis.clearTimeout(this.resizeNotifyTimer);
-    }
-    this.resizeNotifyTimer = globalThis.setTimeout(() => {
-      this.resizeNotifyTimer = null;
+    this.resizeNotifyTimer.schedule(() => {
       if (!this.disposed) {
         this.options.onResize(this.measuredCols, this.measuredRows);
       }
@@ -1088,11 +1080,10 @@ export class GhosttyTerminalSurface {
 
   // Pointer release and Run both need to settle the grid before sending input.
   private readonly flushResize = () => {
-    if (this.disposed || this.resizeNotifyTimer === null) return;
+    if (this.disposed || !this.resizeNotifyTimer.active) return;
     this.fit();
-    if (this.resizeNotifyTimer === null) return;
-    globalThis.clearTimeout(this.resizeNotifyTimer);
-    this.resizeNotifyTimer = null;
+    if (!this.resizeNotifyTimer.active) return;
+    this.resizeNotifyTimer.cancel();
     this.options.onResize(this.measuredCols, this.measuredRows);
   };
 
@@ -1213,7 +1204,7 @@ export class GhosttyTerminalSurface {
     ) {
       return null;
     }
-    const bounds = this.canvas.getBoundingClientRect();
+    const bounds = this.layout.canvasBounds();
     return {
       right: bounds.left + CONTENT_PADDING +
         (viewportEnd.x + 1) * this.metrics.width,
@@ -1256,26 +1247,16 @@ export class GhosttyTerminalSurface {
     this.retireInput();
     this.clearHoveredLink();
     this.stopObservingResize();
-    document.fonts.removeEventListener("loadingdone", this.onFontsLoaded);
-    this.dprMedia?.removeEventListener("change", this.onDevicePixelRatioChange);
-    this.dprMedia = null;
-    this.reducedMotionMedia?.removeEventListener(
-      "change",
-      this.onReducedMotionChange,
-    );
-    if (this.selectionScrollTimer !== null) {
-      globalThis.clearInterval(this.selectionScrollTimer);
-    }
-    if (this.resizeNotifyTimer !== null) {
-      globalThis.clearTimeout(this.resizeNotifyTimer);
-      this.resizeNotifyTimer = null;
+    this.environmentListeners.release();
+    this.releaseDpr = undefined;
+    this.selectionScrollTimer.cancel();
+    if (this.resizeNotifyTimer.active) {
+      this.resizeNotifyTimer.cancel();
       this.options.onResize(this.measuredCols, this.measuredRows);
     }
     this.cancelRender();
-    if (this.compositionSuppressionTimer !== null) {
-      globalThis.clearTimeout(this.compositionSuppressionTimer);
-    }
-    this.removeEvents();
+    this.compositionSuppressionTimer.cancel();
+    this.inputListeners.release();
     this.core.dispose();
     if (
       this.canvas.parentElement === this.mount ||
@@ -1499,12 +1480,15 @@ export class GhosttyTerminalSurface {
   };
 
   private watchDevicePixelRatio(): void {
-    this.dprMedia?.removeEventListener("change", this.onDevicePixelRatioChange);
+    this.releaseDpr?.();
     // Resolution queries track only their initial ratio; re-arm after every change.
-    this.dprMedia = globalThis.matchMedia(
+    const query = globalThis.matchMedia(
       `(resolution: ${globalThis.devicePixelRatio}dppx)`,
     );
-    this.dprMedia.addEventListener("change", this.onDevicePixelRatioChange);
+    this.releaseDpr = this.environmentListeners.listen(
+      query,
+      ["change", this.onDevicePixelRatioChange],
+    );
   }
 
   private primeCopy(selection: string): void {
@@ -1568,9 +1552,8 @@ export class GhosttyTerminalSurface {
     // Some engines report the matching input with an empty inputType. Even a
     // retired completion must consume its own duplicate, not create fresh input.
     this.compositionInputToSuppress = data;
-    this.compositionSuppressionTimer = globalThis.setTimeout(() => {
+    this.compositionSuppressionTimer.schedule(() => {
       this.compositionInputToSuppress = null;
-      this.compositionSuppressionTimer = null;
     }, 100);
     if (admitted) this.sendInput(() => data);
   };
@@ -1599,10 +1582,7 @@ export class GhosttyTerminalSurface {
   };
 
   private clearCompositionInputSuppression(): void {
-    if (this.compositionSuppressionTimer !== null) {
-      globalThis.clearTimeout(this.compositionSuppressionTimer);
-      this.compositionSuppressionTimer = null;
-    }
+    this.compositionSuppressionTimer.cancel();
     this.compositionInputToSuppress = null;
   }
 
@@ -1775,7 +1755,7 @@ export class GhosttyTerminalSurface {
     }
     this.clearHoveredLink();
     this.selectionPointer = { x: event.clientX, y: event.clientY };
-    const bounds = this.canvas.getBoundingClientRect();
+    const bounds = this.layout.canvasBounds();
     const top = Math.max(bounds.top, 0) + CONTENT_PADDING;
     const bottom = Math.min(bounds.bottom, globalThis.innerHeight) -
       CONTENT_PADDING;
@@ -1836,14 +1816,11 @@ export class GhosttyTerminalSurface {
   private setSelectionAutoscroll(delta: number): void {
     this.selectionScrollDelta = delta;
     if (delta === 0) {
-      if (this.selectionScrollTimer !== null) {
-        globalThis.clearInterval(this.selectionScrollTimer);
-        this.selectionScrollTimer = null;
-      }
+      this.selectionScrollTimer.cancel();
       return;
     }
-    if (this.selectionScrollTimer !== null) return;
-    this.selectionScrollTimer = globalThis.setInterval(() => {
+    if (this.selectionScrollTimer.active) return;
+    this.selectionScrollTimer.schedule(() => {
       if (this.disposed || this.selectionScrollDelta === 0) return;
       this.scrollViewport(this.selectionScrollDelta);
       const pointer = this.selectionPointer;
@@ -1899,10 +1876,7 @@ export class GhosttyTerminalSurface {
     }
     this.linkHoverCandidate = link;
     this.linkHoverChangedAt = changedAt;
-    if (this.linkHoverTimer !== null) {
-      globalThis.clearTimeout(this.linkHoverTimer);
-      this.linkHoverTimer = null;
-    }
+    this.linkHoverTimer.cancel();
     this.options.onLinkHover(null);
     if (this.disposed || !this.visible || this.linkHoverCandidate !== link) {
       return;
@@ -1916,8 +1890,7 @@ export class GhosttyTerminalSurface {
         this.options.onLinkHover(link.text);
         return;
       }
-      this.linkHoverTimer = globalThis.setTimeout(() => {
-        this.linkHoverTimer = null;
+      this.linkHoverTimer.schedule(() => {
         if (
           this.disposed || !this.visible || this.linkHoverCandidate !== link ||
           this.linkHoverChangedAt !== changedAt
@@ -2094,7 +2067,7 @@ export class GhosttyTerminalSurface {
     if (event.button !== 0) return;
     const state = this.readScrollbarState();
     if (state === null) return;
-    const bounds = this.scrollbar.getBoundingClientRect();
+    const bounds = this.layout.scrollbarBounds();
     const geometry = terminalScrollbarGeometry(state, bounds.height);
     if (geometry === null) return;
     event.preventDefault();
@@ -2115,7 +2088,7 @@ export class GhosttyTerminalSurface {
     event.preventDefault();
     this.scrollbarToPointer(
       event.clientY,
-      this.scrollbar.getBoundingClientRect(),
+      this.layout.scrollbarBounds(),
     );
   };
 
@@ -2160,88 +2133,45 @@ export class GhosttyTerminalSurface {
   };
 
   private installEvents(): void {
-    this.input.addEventListener("keydown", this.onKeyDown);
-    this.input.addEventListener("keyup", this.onKeyUp);
+    const { listen } = this.inputListeners;
     // App shortcuts stop propagation at window, so observe the same capture target.
-    globalThis.addEventListener("keyup", this.onWindowKeyUp, { capture: true });
-    globalThis.addEventListener("keydown", this.onWindowKeyDown, {
-      capture: true,
-    });
-    this.input.addEventListener("focus", this.onFocus);
-    this.input.addEventListener("blur", this.onBlur);
-    this.input.addEventListener("input", this.onInput);
-    this.input.addEventListener("paste", this.onPaste);
-    this.input.addEventListener("copy", this.onCopyEvent);
-    this.input.addEventListener("compositionstart", this.onCompositionStart);
-    this.input.addEventListener("compositionend", this.onCompositionEnd);
-    this.canvas.addEventListener("pointerdown", this.onPointerDown);
-    this.canvas.addEventListener("pointermove", this.onPointerMove);
-    this.canvas.addEventListener("pointerleave", this.onPointerLeave);
-    this.canvas.addEventListener("pointerup", this.onPointerUp);
-    this.canvas.addEventListener("pointercancel", this.onPointerUp);
-    this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
-    this.canvas.addEventListener("mousedown", this.onMouseDown);
-    this.canvas.addEventListener("mouseup", this.onMouseUp);
-    this.scrollbar.addEventListener("pointerdown", this.onScrollbarPointerDown);
-    this.scrollbar.addEventListener("pointermove", this.onScrollbarPointerMove);
-    this.scrollbar.addEventListener("pointerup", this.onScrollbarPointerUp);
-    this.scrollbar.addEventListener("pointercancel", this.onScrollbarPointerUp);
-    this.scrollbar.addEventListener("keydown", this.onScrollbarKeyDown);
-    globalThis.addEventListener("pointerup", this.flushResize, true);
-    globalThis.addEventListener(
-      "pointercancel",
-      this.flushResize,
-      true,
+    listen(
+      globalThis,
+      ["keyup", this.onWindowKeyUp, { capture: true }],
+      ["keydown", this.onWindowKeyDown, { capture: true }],
+      ["pointerup", this.flushResize, { capture: true }],
+      ["pointercancel", this.flushResize, { capture: true }],
     );
-  }
-
-  private removeEvents(): void {
-    this.input.removeEventListener("keydown", this.onKeyDown);
-    this.input.removeEventListener("keyup", this.onKeyUp);
-    globalThis.removeEventListener("keyup", this.onWindowKeyUp, {
-      capture: true,
-    });
-    globalThis.removeEventListener("keydown", this.onWindowKeyDown, {
-      capture: true,
-    });
-    this.input.removeEventListener("focus", this.onFocus);
-    this.input.removeEventListener("blur", this.onBlur);
-    this.input.removeEventListener("input", this.onInput);
-    this.input.removeEventListener("paste", this.onPaste);
-    this.input.removeEventListener("copy", this.onCopyEvent);
-    this.input.removeEventListener("compositionstart", this.onCompositionStart);
-    this.input.removeEventListener("compositionend", this.onCompositionEnd);
-    this.canvas.removeEventListener("pointerdown", this.onPointerDown);
-    this.canvas.removeEventListener("pointermove", this.onPointerMove);
-    this.canvas.removeEventListener("pointerleave", this.onPointerLeave);
-    this.canvas.removeEventListener("pointerup", this.onPointerUp);
-    this.canvas.removeEventListener("pointercancel", this.onPointerUp);
-    this.canvas.removeEventListener("wheel", this.onWheel);
-    this.canvas.removeEventListener("mousedown", this.onMouseDown);
-    this.canvas.removeEventListener("mouseup", this.onMouseUp);
-    this.scrollbar.removeEventListener(
-      "pointerdown",
-      this.onScrollbarPointerDown,
+    listen(
+      this.input,
+      ["keydown", this.onKeyDown],
+      ["keyup", this.onKeyUp],
+      ["focus", this.onFocus],
+      ["blur", this.onBlur],
+      ["input", this.onInput],
+      ["paste", this.onPaste],
+      ["copy", this.onCopyEvent],
+      ["compositionstart", this.onCompositionStart],
+      ["compositionend", this.onCompositionEnd],
     );
-    this.scrollbar.removeEventListener(
-      "pointermove",
-      this.onScrollbarPointerMove,
+    listen(
+      this.canvas,
+      ["pointerdown", this.onPointerDown],
+      ["pointermove", this.onPointerMove],
+      ["pointerleave", this.onPointerLeave],
+      ["pointerup", this.onPointerUp],
+      ["pointercancel", this.onPointerUp],
+      ["wheel", this.onWheel, { passive: false }],
+      ["mousedown", this.onMouseDown],
+      ["mouseup", this.onMouseUp],
     );
-    this.scrollbar.removeEventListener("pointerup", this.onScrollbarPointerUp);
-    this.scrollbar.removeEventListener(
-      "pointercancel",
-      this.onScrollbarPointerUp,
-    );
-    this.scrollbar.removeEventListener("keydown", this.onScrollbarKeyDown);
-    globalThis.removeEventListener(
-      "pointerup",
-      this.flushResize,
-      true,
-    );
-    globalThis.removeEventListener(
-      "pointercancel",
-      this.flushResize,
-      true,
+    listen(
+      this.scrollbar,
+      ["pointerdown", this.onScrollbarPointerDown],
+      ["pointermove", this.onScrollbarPointerMove],
+      ["pointerup", this.onScrollbarPointerUp],
+      ["pointercancel", this.onScrollbarPointerUp],
+      ["keydown", this.onScrollbarKeyDown],
     );
   }
 
@@ -2261,7 +2191,10 @@ export class GhosttyTerminalSurface {
     this.requestRender();
   }
 
-  private scrollbarToPointer(clientY: number, bounds: DOMRect): void {
+  private scrollbarToPointer(
+    clientY: number,
+    bounds: Pick<DOMRectReadOnly, "top" | "height">,
+  ): void {
     const state = this.readScrollbarState();
     if (state === null) return;
     const offset = terminalScrollbarOffsetAtPointer(
@@ -2277,7 +2210,7 @@ export class GhosttyTerminalSurface {
     const state = this.readScrollbarState();
     const geometry = state === null ? null : terminalScrollbarGeometry(
       state,
-      Math.max(0, this.mount.clientHeight - CONTENT_PADDING * 2),
+      Math.max(0, this.layout.size().height - CONTENT_PADDING * 2),
     );
     this.scrollbar.hidden = geometry === null;
     if (state === null || geometry === null) return;
@@ -2299,48 +2232,26 @@ export class GhosttyTerminalSurface {
 
   private requestRender(): void {
     if (this.disposed || !this.visible || !this.hasSize) return;
-    if (this.deferSynchronizedRender() || this.frame !== 0) return;
-    this.frame = globalThis.requestAnimationFrame(() => {
-      this.frame = 0;
-      this.renderFrame();
-    });
+    if (this.deferSynchronizedRender() || this.frame.active) return;
+    this.frame.schedule(() => this.renderFrame());
   }
 
   private cancelRender(): void {
-    this.cancelSynchronizedRenderTimer();
-    if (this.frame !== 0) {
-      globalThis.cancelAnimationFrame(this.frame);
-      this.frame = 0;
-    }
-    if (this.cursorTimer !== null) {
-      globalThis.clearTimeout(this.cursorTimer);
-      this.cursorTimer = null;
-    }
-  }
-
-  private cancelSynchronizedRenderTimer(): void {
-    if (this.synchronizedRenderTimer === null) return;
-    globalThis.clearTimeout(this.synchronizedRenderTimer);
-    this.synchronizedRenderTimer = null;
+    this.synchronizedRenderTimer.cancel();
+    this.frame.cancel();
+    this.cursorTimer.cancel();
   }
 
   private deferSynchronizedRender(): boolean {
     if (!this.core.isSynchronizedOutput()) {
-      this.cancelSynchronizedRenderTimer();
+      this.synchronizedRenderTimer.cancel();
       return false;
     }
     // A frame queued before the opening marker would now consume partial rows.
-    if (this.frame !== 0) {
-      globalThis.cancelAnimationFrame(this.frame);
-      this.frame = 0;
-    }
-    if (this.cursorTimer !== null) {
-      globalThis.clearTimeout(this.cursorTimer);
-      this.cursorTimer = null;
-    }
-    if (this.synchronizedRenderTimer === null) {
-      this.synchronizedRenderTimer = globalThis.setTimeout(() => {
-        this.synchronizedRenderTimer = null;
+    this.frame.cancel();
+    this.cursorTimer.cancel();
+    if (!this.synchronizedRenderTimer.active) {
+      this.synchronizedRenderTimer.schedule(() => {
         this.core.endSynchronizedOutput();
         this.renderFrame();
       }, SYNCHRONIZED_OUTPUT_RENDER_TIMEOUT_MS);
@@ -2350,11 +2261,9 @@ export class GhosttyTerminalSurface {
 
   private renderFrame(): void {
     if (this.disposed || !this.visible) return;
-    if (this.frame !== 0) {
-      globalThis.cancelAnimationFrame(this.frame);
-      this.frame = 0;
-    }
-    if (this.mount.clientWidth === 0 || this.mount.clientHeight === 0) {
+    this.frame.cancel();
+    const { width, height } = this.layout.size();
+    if (width === 0 || height === 0) {
       this.hasSize = false;
       this.forceFullRender = true;
       this.cancelRender();
@@ -2439,11 +2348,9 @@ export class GhosttyTerminalSurface {
   }
 
   private scheduleCursorBlink(): void {
-    if (this.cursorTimer !== null) globalThis.clearTimeout(this.cursorTimer);
-    this.cursorTimer = null;
+    this.cursorTimer.cancel();
     if (!this.blinkEnabled()) return;
-    this.cursorTimer = globalThis.setTimeout(() => {
-      this.cursorTimer = null;
+    this.cursorTimer.schedule(() => {
       this.cursorOn = !this.cursorOn;
       this.requestRender();
     }, CURSOR_BLINK_INTERVAL_MS);
@@ -2479,7 +2386,7 @@ export class GhosttyTerminalSurface {
   }
 
   private cellAt(clientX: number, clientY: number): { x: number; y: number } {
-    const bounds = this.canvas.getBoundingClientRect();
+    const bounds = this.layout.canvasBounds();
     return {
       x: Math.max(
         0,
@@ -2562,7 +2469,7 @@ export class GhosttyTerminalSurface {
       return null;
     }
     const cell = terminalGridCellAt({
-      bounds: this.canvas.getBoundingClientRect(),
+      bounds: this.layout.canvasBounds(),
       clientX,
       clientY,
       cols: this.cols,
@@ -2619,7 +2526,7 @@ export class GhosttyTerminalSurface {
     event: MouseEvent,
   ): void {
     this.sendInput(() => {
-      const bounds = this.canvas.getBoundingClientRect();
+      const bounds = this.layout.canvasBounds();
       const data = this.core.encodeMouse({
         action,
         button,
