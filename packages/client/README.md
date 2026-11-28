@@ -306,7 +306,9 @@ and Undo retain interrupt/boundary identities. Successful action settlement is
 independent of later visit bookkeeping. `Rpc.feedback(owner)` borrows request
 state and retains classified local feedback by target across view replacement;
 it never renders method names or exception prose. `RequestTracker.subscribe`
-observes these state transitions without a second pending map.
+observes these state transitions without a second pending map. Feature-owned
+archive RPCs keep their normal receipts and rejected results, but only
+BranchHistory presents the composed preservation or recovery outcome.
 
 Request metadata `settles` names the native request a mutation answers
 (`permission`, or `input` for questions and forms, which share V2 form

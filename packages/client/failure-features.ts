@@ -600,10 +600,12 @@ export function createRequestFeedback(
       // A new local/admission rejection is its own outcome, not a replacement
       // result for older work. Keep it visible until its owner clears it.
       if (local) return local;
-      const operations = tracker.operations(owner).filter((operation) =>
-        metadata.get(operation.state.method)?.kind === "mutation" &&
-        !isQuestionResponse(operation.state.method)
-      );
+      const operations = tracker.operations(owner).filter(({ state }) => {
+        const description = metadata.get(state.method);
+        return description?.kind === "mutation" &&
+          description.presentation !== "feature-owned" &&
+          !isQuestionResponse(state.method);
+      });
       const operation =
         operations.findLast((operation) =>
           metadata.get(operation.state.method)?.presentation !== "bookkeeping"
