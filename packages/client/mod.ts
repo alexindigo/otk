@@ -155,6 +155,7 @@ export * from "./notification-presentation.ts";
 export * from "./notification-policy.ts";
 export * from "./notification-triggers.ts";
 export * from "./inbox.ts";
+export { observeTime } from "./clock.ts";
 export { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 export * from "./tabs.ts";
 export {
@@ -209,6 +210,7 @@ export {
   type SessionListRow,
   type SessionTreeItem,
   sessionTreeView,
+  snapshotSessionContents,
 } from "./session-tree.ts";
 export * from "./forms.ts";
 export * from "./request-lifetime.ts";
@@ -217,6 +219,12 @@ export {
   projectBranchPresentation,
   projectTree,
   projectTreeKey,
+} from "./project-tree.ts";
+export {
+  createProjectOrderAnnouncement,
+  projectRepository,
+  projectRepositoryKey,
+  projectSections,
 } from "./project-tree.ts";
 export {
   type AncestorLane,

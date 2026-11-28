@@ -6,7 +6,9 @@ export type FocusModality = "pointer" | "keyboard";
 export type SelectionFocusGroup = "project" | "tab" | "session" | "crumb";
 type FocusHome = () => HTMLTextAreaElement | undefined;
 
-function available(node: HTMLElement | null | undefined): node is HTMLElement {
+export function canFocus(
+  node: HTMLElement | null | undefined,
+): node is HTMLElement {
   return !!node?.isConnected && !node.closest("[inert], :disabled") &&
     node.checkVisibility({ visibilityProperty: true });
 }
@@ -15,9 +17,14 @@ export function focusControl(
   node: HTMLElement | null | undefined,
   options?: FocusOptions,
 ) {
-  if (!available(node)) return false;
+  if (!canFocus(node)) return false;
   node.focus(options);
   return node.ownerDocument.activeElement === node;
+}
+
+/** Let the current render publish replacement controls before returning focus. */
+export function afterFocusLayout(apply: () => void): void {
+  queueMicrotask(apply);
 }
 
 type SelectionItem = {
@@ -119,7 +126,7 @@ export function createFocusOwner(): FocusOwner {
     navigationChanged() {
       const current = ++revision;
       // Resolve the live controls after the accepted selection has rendered.
-      queueMicrotask(() => {
+      afterFocusLayout(() => {
         if (current !== revision || !doc || protectedFocus()) return;
         const active = doc.activeElement;
         const last = previous?.control.deref();
@@ -179,7 +186,7 @@ export function createFocusOwner(): FocusOwner {
         task = undefined;
         if (!canRestore()) return;
         const last = previous?.control.deref();
-        if (last && nativeTextField(last) && available(last)) {
+        if (last && nativeTextField(last) && canFocus(last)) {
           if (
             (last instanceof HTMLInputElement ||
               last instanceof HTMLTextAreaElement) &&

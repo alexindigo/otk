@@ -115,7 +115,7 @@ export function createShellState(
       }),
   });
   const { sidecars, entry } = resources;
-  const listScopes = createListScopes();
+  const listScopes = createListScopes(solidState);
   const toggles = createToggles(resources.setPreference);
   const layout = () => toggles.state.prefs.shellLayout;
   const expanded = (collapsed: boolean | undefined) =>
