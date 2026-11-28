@@ -58,6 +58,15 @@ export interface SessionRevertState {
   failure?: PublicFailure;
 }
 type RevertFlow = SessionRevertState & { preview?: Message[] };
+// A post-Restore archival failure belongs to the retired stage, even when
+// another client stages the same message boundary before capture finishes.
+const ownsStageRecovery = (
+  record: RevertInfo | undefined,
+  recovery: BranchHistoryState["recovery"],
+) =>
+  !!recovery && !recovery.restored &&
+  recovery.boundaryID === record?.boundaryID;
+
 /** One projection for the rollback owner and its borrowed request feedback. */
 export function revertPresentation(
   state: SessionRevertState,
@@ -77,7 +86,7 @@ export function revertPresentation(
   const ownsRecord = !!state.record && !state.dismissed;
   const copyRecovery = history?.recovery;
   const recordRecovery = ownsRecord &&
-    copyRecovery?.boundaryID === state.record?.boundaryID;
+    ownsStageRecovery(state.record, copyRecovery);
   const failure = (recordRecovery ? branch : undefined) ??
     errorFeedback(state.error);
   const recordFailure = ownsRecord && failure?.failure
@@ -444,7 +453,7 @@ export function createSessionRevert(options: {
       });
     }
     const copy = savedCopy(record);
-    if (history?.recovery?.boundaryID === record.boundaryID && !copy) {
+    if (history && ownsStageRecovery(record, history.recovery) && !copy) {
       update((state) => {
         state.phase = history.pending ? "saving" : "failed";
         state.error = history.error;
