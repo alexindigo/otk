@@ -16,6 +16,7 @@ import Surface from "./Surface.tsx";
 import { selection } from "../selection.ts";
 import { hoverIntent } from "../hover-intent.ts";
 import { focusControl } from "../../keyboard/focus.ts";
+import { tooltip } from "../tooltip.ts";
 
 export type PopoverOpenReason = "pointer" | "keyboard";
 export interface PopoverControl {
@@ -58,6 +59,9 @@ export default function Popover(props: {
   triggerLabel?: string;
   busy?: boolean;
   description?: string;
+  tooltip?: string;
+  /** Passive Popover used only by the shared action-help host. */
+  tooltipOnly?: boolean;
   applied?: string;
   triggerColor?: string;
   trigger?: Element;
@@ -179,12 +183,14 @@ export default function Popover(props: {
     for (const release of releaseOrigin) release();
     releaseOrigin = [];
     activateOrigin = [];
-    origin?.dispatchEvent(
-      new CustomEvent("otk-context-retain", {
-        bubbles: true,
-        detail: { release: releaseOrigin, activate: activateOrigin },
-      }),
-    );
+    if (!props.tooltipOnly) {
+      origin?.dispatchEvent(
+        new CustomEvent("otk-context-retain", {
+          bubbles: true,
+          detail: { release: releaseOrigin, activate: activateOrigin },
+        }),
+      );
+    }
     setPoint(at);
     const next = {
       host: origin?.closest<HTMLDialogElement>("dialog:modal") ?? root()!,
@@ -207,7 +213,9 @@ export default function Popover(props: {
       stopWatching?.();
       const element = panel;
       const detached = new MutationObserver(() => {
-        if (!element.isConnected && element === panel) release();
+        if (element !== panel) return;
+        if (!element.isConnected) release();
+        else if (props.tooltipOnly && !origin?.isConnected) panel.hidePopover();
       });
       detached.observe(document, { childList: true, subtree: true });
       // The optional application dispatcher owns Escape when injected. Isolated
@@ -221,16 +229,19 @@ export default function Popover(props: {
         event.stopPropagation();
         dismiss(undefined, "keyboard");
       };
-      if (!ports.keyboard) document.addEventListener("keydown", escape, true);
+      if (!props.tooltipOnly && !ports.keyboard) {
+        document.addEventListener("keydown", escape, true);
+      }
       stopWatching = () => {
         detached.disconnect();
-        if (!ports.keyboard) {
+        if (!props.tooltipOnly && !ports.keyboard) {
           document.removeEventListener("keydown", escape, true);
         }
       };
     });
   };
   onSettled(() => {
+    if (props.tooltipOnly || !props.preview) return;
     hover = hoverIntent(root()!, {
       open: preview,
       close: () => {
@@ -250,15 +261,17 @@ export default function Popover(props: {
     contains: (target) =>
       panel?.matches(":popover-open") && panel.contains(target),
   });
-  ownedCommand(ports, {
-    id: closeId,
-    title: `Close ${props.label}`,
-    category: "Controls",
-    run: () => dismiss(undefined, "keyboard"),
-  });
-  onSettled(() =>
-    ports.keyboard?.layer(closeId, () => panel.matches(":popover-open"), 31)
-  );
+  if (!props.tooltipOnly) {
+    ownedCommand(ports, {
+      id: closeId,
+      title: `Close ${props.label}`,
+      category: "Controls",
+      run: () => dismiss(undefined, "keyboard"),
+    });
+    onSettled(() =>
+      ports.keyboard?.layer(closeId, () => panel.matches(":popover-open"), 31)
+    );
+  }
   const triggerLabel = () =>
     `${props.triggerLabel ?? props.label}${
       props.applied ? `, ${props.applied}` : ""
@@ -338,7 +351,7 @@ export default function Popover(props: {
   }
   return (
     <span
-      class={rootClass(props.class)}
+      class={props.tooltipOnly ? "otk-tooltip-host" : rootClass(props.class)}
       ref={setRoot}
       data-copy-source={props.copySource}
       data-open={String(open())}
@@ -357,8 +370,10 @@ export default function Popover(props: {
           })}
           aria-label={triggerLabel()}
           aria-busy={props.busy ? "true" : "false"}
-          aria-description={props.description}
-          title={props.preview ? undefined : triggerLabel()}
+          {...tooltip(
+            [props.tooltip, props.description].filter(Boolean).join(" "),
+            props.preview,
+          )}
           aria-describedby={props.preview
             ? anchor
             : props.triggerAttributes?.["aria-describedby"]}
@@ -400,11 +415,14 @@ export default function Popover(props: {
               "otk-popover-bounds-end": props.place === "bounds-end",
               "otk-popover-point": !!point() && !point()!.width &&
                 !point()!.height,
+              "otk-popover-tooltip": props.tooltipOnly,
             }]}
             id={anchor}
-            popover="auto"
-            role={props.panelRole}
-            aria-label={props.title ?? props.label}
+            popover={props.tooltipOnly ? "manual" : "auto"}
+            role={props.tooltipOnly ? "tooltip" : props.panelRole}
+            aria-label={props.tooltipOnly
+              ? undefined
+              : props.title ?? props.label}
             style={{ "position-anchor": anchor }}
             ref={(el) => {
               panel = el;
@@ -431,8 +449,10 @@ export default function Popover(props: {
             <Surface
               layout="popover"
               density={props.density}
+              scrollable={!props.tooltipOnly}
               title={props.title ? <h2>{props.title}</h2> : undefined}
               titleAction={props.titleAction}
+              description={props.preview ? props.tooltip : undefined}
             >
               {props.children}
             </Surface>

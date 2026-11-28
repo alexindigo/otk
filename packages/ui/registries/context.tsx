@@ -3,6 +3,7 @@ import "../theme.css" with { type: "text" };
 import { createContext, type Element, useContext } from "solid-js";
 import { DockRegistry, PartRegistry, ToolRegistry } from "./renderers.ts";
 import { PromptRegistry } from "./prompt.ts";
+import TooltipHost from "../components/surface/TooltipHost.tsx";
 import {
   type ComposerDockDefinition,
   DialogRegistry,
@@ -44,6 +45,7 @@ export function UiProvider(
   return (
     <Context value={props.registries}>
       {props.children}
+      <TooltipHost />
     </Context>
   );
 }
