@@ -98,14 +98,26 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
   const path = page.locator(
     `${toast(sessions[7].id)} .otk-permission-compact .otk-path`,
   );
+  const details = page.locator(toast(sessions[7].id)).getByRole("button", {
+    name: "Details",
+    exact: true,
+  });
+  await details.click();
   await expect(path).toHaveAttribute("title", longCommand);
   expect(await path.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
     true,
   );
+  await details.click();
   const measurements = [];
-  const stage = page.locator(".otk-transcript-stage");
+  const frame = page.locator(".otk-app");
   for (const width of [600, 1280]) {
     await page.setViewportSize({ width, height: 800 });
+    const back = page.getByRole("button", {
+      name: "Back to conversation",
+      exact: true,
+    });
+    if (await back.isVisible()) await back.click();
+    await expect(page.locator(".otk-main")).not.toHaveAttribute("inert");
     await expect(page.locator(".otk-toast")).toHaveCount(3);
     const newestCard = page.locator(toast(sessions[7].id));
     const allowOnce = newestCard.getByRole("button", {
@@ -155,8 +167,8 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
       };
     });
     expect(geometry.contained).toBe(true);
-    const bounds = (await stage.boundingBox())!;
-    const gutter = await cssLength(stage, "--overlay-gutter");
+    const bounds = (await frame.boundingBox())!;
+    const gutter = await cssLength(frame, "--overlay-gutter");
     expect.soft(
       Math.abs(bounds.y + bounds.height - gutter - geometry.cardBottom),
       `${width}px: overflow must not displace the bottom toast`,
@@ -167,7 +179,8 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
       .toBeLessThanOrEqual(1);
     expect(geometry.actionRight).toBeLessThanOrEqual(1);
     for (const delta of geometry.actionCenters) {
-      expect(delta).toBeLessThanOrEqual(1);
+      expect(delta, `${width}px: ${JSON.stringify(geometry)}`)
+        .toBeLessThanOrEqual(1);
     }
     measurements.push({ width, ...geometry });
   }
@@ -203,7 +216,8 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
     );
   const notes = (...indices: number[]) =>
     indices.map((index) => `local/${sessions[index - 1].id}`);
-  await expect.poll(visible).toEqual(notes(6, 5, 4));
+  // Refilling the page adds cards at its free edge without moving survivors.
+  await expect.poll(visible).toEqual(notes(4, 5, 6));
   await page.getByRole("button", { name: "3 more need you", exact: true })
     .click();
   await expect.poll(visible).toEqual(notes(3, 2, 1));
@@ -218,6 +232,12 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
     await expect.poll(visible).toEqual(notes(...remaining));
   }
   await expect(page.locator(".otk-toast")).toHaveCount(0);
+  // The narrow geometry proof returned from the full-width panel sheet.
+  // Reopen the session list to check its canonical lamps, without visiting a row.
+  await state.product("layout.patch", {
+    rightCollapsed: false,
+    rightView: "sessions",
+  });
   for (const session of sessions) {
     await expect(
       page.locator(

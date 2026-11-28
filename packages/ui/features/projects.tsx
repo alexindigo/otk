@@ -16,7 +16,6 @@ import { useCommandPorts } from "../keyboard/context.tsx";
 import PreferenceControls, {
   SettingsToggle,
 } from "../components/PreferenceControls.tsx";
-import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import { registerProjectSettings } from "./project-settings.tsx";
 import { retainForReload } from "../state/reload.tsx";
 
@@ -32,7 +31,7 @@ export function registerProjectDialogs(dialogs: DialogRegistry): void {
 }
 function AddProject(props: DialogProps) {
   const shell = useShellPorts();
-  const { commands } = useCommandPorts();
+  const { commands, reportOperation } = useCommandPorts();
   const [server, setServer] = createSignal(
     shell.servers().find((s) => s.status === "connected")?.id ?? "local",
   );
@@ -55,6 +54,7 @@ function AddProject(props: DialogProps) {
   };
   const picker = createProjectPicker({
     connection,
+    reportOperation,
     scan: (id, signal) =>
       shell.connection(id).rpc.call("projects.scan", {}, signal),
     add: (id, directory) =>
@@ -116,7 +116,7 @@ function AddProject(props: DialogProps) {
           <p class="otk-muted">Scanning directories...</p>
         </Show>
         <Show when={picker.state.error}>
-          <FeedbackStatus feedback={picker.state.error || undefined} />
+          <p class="otk-muted">Directories unavailable</p>
         </Show>
         <For each={picker.state.paths} keyed={false}>
           {(directory) => (

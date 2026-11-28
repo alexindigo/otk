@@ -12,7 +12,10 @@ interface OpenDialog {
 
 /** A single owner for registered dialogs, including external feature dialogs. */
 export default function DialogHost(
-  props: { onChange?(id: string): void },
+  props: {
+    onChange?(id: string): void;
+    onModal?(element?: HTMLDialogElement): void;
+  },
 ): import("solid-js").Element {
   const { dialogs } = useUiRegistries(), ports = useCommandPorts();
   const [opened, setOpened] = createSignal<OpenDialog>();
@@ -77,6 +80,7 @@ export default function DialogHost(
               : definition.title ?? definition.id}
             actions={definition.actions?.(dialogProps)}
             onClosed={dialogProps.close}
+            onModal={props.onModal}
             onClose={() => {
               if (opened() !== owner) return;
               if (definition.dismiss) {

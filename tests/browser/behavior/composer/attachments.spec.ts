@@ -177,7 +177,13 @@ test("composer.oversize-combined-files-retain-draft-without-send", {
   await expect(chips(page)).toHaveCount(3);
   await expect(pendingChips(page)).toHaveCount(0);
   await send(page).click();
-  await expect(page.locator(".otk-composer-notice [role=alert]")).toBeVisible();
+  const toast = page.locator(".otk-toast");
+  await expect(toast).toHaveCount(1);
+  await expect(toast.getByRole("button", { name: "Dismiss notification" }))
+    .toBeVisible();
+  await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
+    0,
+  );
   expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
     .toHaveLength(0);
   await expect(chips(page)).toHaveCount(3);

@@ -226,16 +226,16 @@ test(
         animations: "disabled",
       });
     }
-    await expect(page.getByRole("button", {
-      name: "Retry",
-      exact: true,
-    })).toBeInViewport({ timeout: 20_000 });
+    const toast = page.locator(".otk-toast").filter({
+      hasText: "not been observed",
+    });
+    await expect(toast).toHaveCount(1, { timeout: 20_000 });
     const pane = page.getByRole("region", { name: "Transcript", exact: true });
-    const action = page.getByRole("button", {
+    const action = toast.getByRole("button", {
       name: "Retry",
       exact: true,
     });
-    const bounds = await pane.boundingBox(),
+    const bounds = await page.locator(".otk-app").boundingBox(),
       button = await action.boundingBox();
     expect(button!.x).toBeGreaterThanOrEqual(bounds!.x);
     expect(button!.x + button!.width).toBeLessThanOrEqual(
@@ -247,14 +247,17 @@ test(
       ),
     ).toBeLessThan(2);
     await expect(receipt).toHaveAttribute("data-send-state", "failed");
-    await expect(receipt).toContainText("not been observed");
+    await expect(receipt).not.toContainText("not been observed");
     const failed = await receipt.locator(".otk-user-bubble").boundingBox();
     expect(Math.abs(failed!.y - before!.y)).toBeLessThan(1);
     await expect(receipt.locator(".otk-failure-target")).toHaveCount(0);
-    await expect(receipt.locator("[aria-expanded]")).toHaveCount(1);
-    const failure = await receipt.locator(".otk-send-failure").boundingBox();
-    expect(Math.abs(failure!.x + failure!.width - failed!.x - failed!.width))
-      .toBeLessThan(1);
+    await expect(receipt.locator("[aria-expanded]")).toHaveCount(0);
+    await expect(toast.getByRole("button", { name: "Details", exact: true }))
+      .toBeInViewport();
+    const failure = await toast.boundingBox();
+    expect(failure!.x + failure!.width).toBeLessThanOrEqual(
+      bounds!.x + bounds!.width,
+    );
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
       await expect(page.locator("html")).toHaveAttribute(
@@ -275,6 +278,7 @@ test(
     await reply(state, page, session.id, "The accepted response is retained.");
     await expect(page.locator(`[data-message="${messageID}"]`)).toHaveCount(1);
     await expect(receipt).toHaveAttribute("data-send-state", "committed");
+    await expect(toast).toHaveCount(0);
     expect(
       await receipt.evaluate((element) =>
         element ===

@@ -20,11 +20,15 @@ export default function SessionError(
 ) {
   const feedback = createMemo(() => {
     const observation = props.state && sessionErrorObservation(props.state);
+    if (
+      observation?.source === "http" ||
+      observation?.failure?.facts?.origin === "composer" &&
+        observation.failure.code !== "native.execution" &&
+        !(observation.source === "event" && observation.failure.facts.record)
+    ) return;
     const sameFailure = props.diagnosticID &&
       observation?.failure?.diagnosticID === props.diagnosticID;
-    const sameRequest = props.operationKey && observation?.source === "http" &&
-      observation.requestID === props.operationKey;
-    if (sameFailure || sameRequest) return;
+    if (sameFailure) return;
     const failure = sessionFailure(observation, props.error, {
       actionLabel: "Running session",
       target: props.target,

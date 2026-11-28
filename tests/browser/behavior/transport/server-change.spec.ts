@@ -218,7 +218,8 @@ for (const [theme, preference] of Object.entries(themes)) {
       await expect(toast).toHaveCount(1, { timeout: 20_000 });
       await expect(toast).toContainText("OTK was updated");
       await expect(toast).toContainText("Drafts are kept");
-      await expect(page.locator(footer)).toContainText("OTK was updated");
+      await expect(page.locator(footer)).toContainText("Reload available");
+      await expect(page.locator(footer)).not.toContainText("OTK was updated");
       expect(welcomes.at(-1)?.instance).not.toBe(instance);
       await expect(page.locator("html")).toHaveAttribute(
         "data-otk-theme",
@@ -323,9 +324,10 @@ for (const [theme, preference] of Object.entries(themes)) {
       await expect(toast).toContainText(
         "Still unreachable. Page not reloaded.",
       );
-      await expect(page.locator(footer)).toContainText(
+      await expect(page.locator(footer)).not.toContainText(
         "Still unreachable. Page not reloaded.",
       );
+      await expect(page.locator(footer)).toContainText("Reload available");
       await expect(page.locator("body")).toHaveAttribute(
         "data-mark",
         "same-page",

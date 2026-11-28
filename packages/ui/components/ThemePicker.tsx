@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
 import "./ThemePicker.css" with { type: "text" };
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import { createSignal, type Element, For, onSettled, Show } from "solid-js";
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
-import FieldFeedback from "./FieldFeedback.tsx";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import ActionSlot from "./ActionSlot.tsx";
 import { FormSelect } from "./Form.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
@@ -24,8 +23,10 @@ export default function ThemePicker(props: {
   const [selected, setSelected] = createSignal(
       props.theme.snapshot().committed,
     ),
-    [pending, setPending] = createSignal(false),
-    [error, setError] = createSignal<FailureValue>("");
+    [pending, setPending] = createSignal(false);
+  const report = useOperationReporter();
+  const fail = (cause: unknown) =>
+    report(cause, { actionLabel: "Saving theme" });
   let active = true, preview: ReturnType<ThemeEngine["preview"]> | undefined;
   retainForReload("theme-picker", {
     snapshot: selected,
@@ -72,14 +73,11 @@ export default function ThemePicker(props: {
       if (pending() || !props.ready) return;
       setPending(true);
       onSettled(() => status?.focus());
-      setError("");
       try {
         await props.onSave(selected());
         if (active) cancel();
       } catch (error) {
-        if (active) {
-          setError(failureValue(error, { actionLabel: "Saving theme" }));
-        }
+        fail(error);
       } finally {
         if (active) setPending(false);
       }
@@ -134,15 +132,10 @@ export default function ThemePicker(props: {
             if (!props.ready || pending()) return;
             setPending(true);
             onSettled(() => status?.focus());
-            setError("");
             try {
               await props.onSystemLightSave(id);
             } catch (error) {
-              if (active) {
-                setError(
-                  failureValue(error, { actionLabel: "Saving theme" }),
-                );
-              }
+              fail(error);
             } finally {
               if (active) {
                 setPending(false);
@@ -193,7 +186,6 @@ export default function ThemePicker(props: {
           </button>
         </ActionSlot>
       </footer>
-      <FieldFeedback action feedback={errorFeedback(error())} />
     </>
   );
 }

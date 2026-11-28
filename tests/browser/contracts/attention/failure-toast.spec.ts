@@ -20,7 +20,13 @@ test("attention.failure-toast-burst-grouping-and-mixed-overflow", {
   await expect(failure).toContainText("22 identical failures");
   await expect(failure).toContainText("Loading permission requests failed");
   await expect(failure).toContainText("The native session was not found");
-  await expect(failure).toContainText("Open the session to review");
+  await failure.getByRole("button", { name: "Details", exact: true }).click();
+  await expect(
+    failure.getByText("Open the session to review the pending request", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await failure.getByRole("button", { name: "Details", exact: true }).click();
   await expect(failure.getByRole("link", { name: "Failure fixture" }))
     .toHaveAttribute("href", "#/local/opcv2-ses_scene");
   for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
@@ -84,11 +90,14 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
   const toast = page.locator(".otk-toast");
   await expect(toast).toHaveCount(1);
   await toast.getByRole("button", { name: "Details", exact: true }).click();
-  const region = toast.locator(".otk-failure-detail-body");
-  expect(await region.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(
-    true,
-  );
-  await region.evaluate((el) => el.scrollTop = el.scrollHeight);
+  const region = toast.locator(".otk-toast-details");
+  await expect(region).toBeVisible();
+  const scrollport = toast.locator(".otk-popover-panel .otk-scroll");
+  expect(await scrollport.evaluate((el) => el.scrollHeight > el.clientHeight))
+    .toBe(
+      true,
+    );
+  await scrollport.evaluate((el) => el.scrollTop = el.scrollHeight);
   await expect(
     toast.getByRole("button", { name: "Dismiss notification", exact: true }),
   )
@@ -101,12 +110,11 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
   ).toBe(true);
   await expect(toast).toContainText("END OF REASON");
   const geometry = await toast.evaluate((el) => {
-    const header = el.querySelector(".otk-failure-heading")!
-      .getBoundingClientRect();
-    const actions = el.querySelector(".otk-failure-details")!
+    const card = el.getBoundingClientRect();
+    const panel = el.querySelector(".otk-popover-panel:popover-open")!
       .getBoundingClientRect();
     const walker = document.createTreeWalker(
-      el.querySelector(".otk-failure-detail-body")!,
+      el.querySelector(".otk-toast-details")!,
       NodeFilter.SHOW_TEXT,
     );
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -117,11 +125,12 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
       range.setEnd(node, index + 13);
       const end = range.getBoundingClientRect();
       return {
-        flowing: actions.top >= header.bottom,
+        separate: panel.right <= card.left || panel.left >= card.right ||
+          panel.bottom <= card.top,
         reachable: end.top >= 0 && end.bottom <= innerHeight,
       };
     }
-    return { flowing: false, reachable: false };
+    return { separate: false, reachable: false };
   });
-  expect(geometry).toEqual({ flowing: true, reachable: true });
+  expect(geometry).toEqual({ separate: true, reachable: true });
 });

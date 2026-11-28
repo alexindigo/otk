@@ -25,7 +25,7 @@ test("composer.public-ui-sync-async-paste-drop-refusals-retain-input", {
   tag: ["@composer", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
   const prompt = page.locator(".otk-prompt");
-  const alert = prompt.getByRole("alert");
+  const alert = page.locator('.otk-toast[data-kind="error"]');
   for (const mode of ["sync", "async"]) {
     for (const kind of ["paste", "drop"]) {
       await page.goto(`${state.url}/?interaction-failures`);
@@ -48,6 +48,7 @@ test("composer.public-ui-sync-async-paste-drop-refusals-retain-input", {
       }, kind);
       await expect(alert).toHaveCount(1);
       await expect(alert).toContainText("OTK has no further details");
+      await expect(prompt.getByRole("alert")).toHaveCount(0);
       await expect(prompt.locator("textarea")).toHaveValue(
         "Retain this unsent input",
       );

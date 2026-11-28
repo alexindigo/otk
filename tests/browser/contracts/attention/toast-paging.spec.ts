@@ -17,7 +17,9 @@ test("attention.toasts.page-survives-dismiss", {
   const stack = page.getByRole("region", { name: "Notifications" });
   const more = stack.locator(".otk-toasts-more");
   const cards = stack.locator(".otk-toast");
-  const reasons = cards.locator(".otk-failure-main-reason .otk-failure-reason");
+  const reasons = cards.locator(".otk-toast-body").filter({
+    hasText: /^(Distinct failure \d+|The native session was not found)$/,
+  });
   await more.click();
   await expect(reasons).toHaveText([
     "Distinct failure 3",
@@ -52,9 +54,9 @@ test("attention.toasts.page-survives-dismiss", {
   }).click();
   await expect(count).toHaveAttribute("data-note-count", "6");
   await expect(reasons).toHaveText([
+    "The native session was not found",
     "Distinct failure 3",
     "Distinct failure 1",
-    "The native session was not found",
   ]);
   await expect(more).toHaveText("1 more failure, 2 more need you");
 });

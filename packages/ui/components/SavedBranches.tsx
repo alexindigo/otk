@@ -15,7 +15,6 @@ import {
 import type { Preferences } from "@otk/protocol";
 import { ComposerNoticeRow } from "./ComposerNotice.tsx";
 import { RevertIcon } from "./ChromeIcons.tsx";
-import OperationFeedback from "./OperationFeedback.tsx";
 import Message from "./Message.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import VirtualList from "./VirtualList.tsx";
@@ -35,9 +34,9 @@ export function RevertSendChoice(
     <Show when={choice()}>
       {(pending) => (
         <div class="otk-permanence-choice">
-          <Show when={props.feedback}>
-            {(value) => <OperationFeedback feedback={value()} />}
-          </Show>
+          <ComposerNoticeRow>
+            Sending makes the revert permanent
+          </ComposerNoticeRow>
           <ComposerNoticeRow>
             <FittedActions
               items={[
@@ -84,10 +83,6 @@ export function SavedBranchNotice(
   },
 ) {
   const state = () => props.owner.state;
-  const dismiss = (diagnosticID: string | undefined) =>
-    diagnosticID && !state().recovery && !state().permanence && !state().choice
-      ? () => props.owner.dismissError(diagnosticID)
-      : undefined;
   const perform = (action: () => void) => {
     try {
       action();
@@ -97,14 +92,6 @@ export function SavedBranchNotice(
   };
   return (
     <>
-      <Show when={props.feedback}>
-        {(value) => (
-          <OperationFeedback
-            feedback={value()}
-            onDismiss={dismiss(value().diagnosticID)}
-          />
-        )}
-      </Show>
       <Show
         when={props.recoveryVisible !== false && state().recovery &&
           !state().permanence}

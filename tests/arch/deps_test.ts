@@ -1087,13 +1087,11 @@ Deno.test("notification registry is feature/channel agnostic and notification ac
   const hub = await Deno.readTextFile(
     new URL("packages/client/notifications.ts", root),
   );
-  assertEquals(imports(hub), ["./format.ts"]);
-  const context = new Source(hub).all.find((node) =>
-    node.type === "ImportDeclaration" && node.source.value === "./format.ts"
+  assertEquals(imports(hub), ["./format.ts", "@otk/protocol"]);
+  const types = new Source(hub).all.filter((node) =>
+    node.type === "ImportDeclaration"
   );
-  assert(
-    context?.type === "ImportDeclaration" && context.importKind === "type",
-  );
+  assert(types.every((node) => node.importKind === "type"));
   assert(
     !/Notification\b|AudioContext|document\b|window\b|solid-js|localStorage|\"(?:toast|os|sound|badge)\"/
       .test(hub),

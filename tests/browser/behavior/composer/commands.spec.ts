@@ -46,9 +46,18 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
     await expect(page.getByRole("button", { name: "Check send", exact: true }))
       .toBeVisible();
     try {
-      await expect(page.locator(".otk-composer-notice")).toContainText(
+      const uncertainty = page.locator(".otk-toast").filter({
+        hasText: "did not provide a way to confirm its message",
+      });
+      await expect(uncertainty).toHaveCount(1);
+      await expect(page.locator(".otk-composer-notice")).not.toContainText(
         "did not provide a way to confirm its message",
       );
+      await uncertainty.getByRole("button", { name: "Dismiss notification" })
+        .click();
+      await expect(
+        page.getByRole("button", { name: "Check send", exact: true }),
+      ).toBeVisible();
     } finally {
       const requests = frames.sent.map(({ frame }) => frame).filter((frame) =>
         ["session.command", "session.prompt", "projects.visit", "tasks.create"]
@@ -79,6 +88,14 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   // skill is a plugin record. Its prose needs the measured viewport after
   // disclosure, not just a mounted header and body shell.
   if (state.controller.info!.version.startsWith("2.")) {
+    const skillUncertainty = page.locator(".otk-toast").filter({
+      hasText:
+        "opencode completed the skill, but did not provide a way to confirm its message",
+    });
+    await expect(skillUncertainty).toHaveCount(1);
+    await skillUncertainty.getByRole("button", { name: "Dismiss notification" })
+      .click();
+    await expect(skillUncertainty).toHaveCount(0);
     const skill = '[data-native-record="opencode-v2/skill"]';
     await readRecordBody(page, skill);
     await expect(page.locator(`${skill} .otk-tool-body`)).toContainText(

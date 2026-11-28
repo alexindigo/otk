@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 import type { ComponentProps } from "@solidjs/web";
 import "./ListPicker.css" with { type: "text" };
 import {
@@ -482,7 +481,7 @@ export default function ListPicker<T = string>(props: {
                 when={props.error && !props.loading &&
                   props.status === undefined}
               >
-                <FeedbackStatus compact error={props.error} />
+                <p class="otk-picker-empty">Choices unavailable</p>
               </Show>
               {props.footer}
             </div>

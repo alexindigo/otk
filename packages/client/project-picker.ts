@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import {
+  type FailureValue,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
 import type { Selection } from "./session.ts";
@@ -37,6 +42,7 @@ export function createProjectPicker(options: {
   openSession?(selection: Selection): void;
   close(): void;
   factory?: StateFactory;
+  reportOperation?: OperationReportPort;
 }): ProjectPickerOwner {
   let current: ProjectPickerState = {
     connected: false,
@@ -75,12 +81,12 @@ export function createProjectPicker(options: {
     }).catch((error: unknown) => {
       connect();
       if (alive && at === generation) {
-        update({
-          error: failureValue(error, {
-            action: "projects.scan",
-            target: { sidecarId },
-          }),
+        const failure = failureValue(error, {
+          action: "projects.scan",
+          target: { sidecarId },
         });
+        if (failure) options.reportOperation?.(operationFailure(failure));
+        update({ error: failure });
       }
     }).finally(() => {
       if (alive && at === generation) {

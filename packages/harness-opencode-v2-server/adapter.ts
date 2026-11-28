@@ -1286,7 +1286,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const projects = await this.digest?.projects?.(generation, signal);
     const inventories: (() => void)[] = [];
     const coverage = new Set<string>();
-    const errors: { code: string; message: string }[] = [];
+    const errors = new Map<string, { code: string; message: string }>();
     const owners = new Set([
       ...Object.keys(active),
       ...this.#running.keys(),
@@ -1359,7 +1359,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         } catch (error) {
           signal.throwIfAborted();
           this.diagnostic(error);
-          errors.push({
+          errors.set(kind, {
             code: `inventory.${kind}`,
             message: kind === "permission"
               ? "Could not refresh pending permissions."
@@ -1531,7 +1531,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       // Request ownership still changes when its session metadata read is
       // unavailable or its native location disappears from the loaded inventory.
       for (const id of changedOwners) this.#refreshAttention(id);
-      for (const error of errors) this.#sink?.error?.(error);
+      for (const error of errors.values()) this.#sink?.error?.(error);
     };
   }
   async #event(

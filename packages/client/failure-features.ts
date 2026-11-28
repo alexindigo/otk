@@ -11,6 +11,7 @@ import {
   type FailurePresentation,
   FailurePresenter,
   type Feedback,
+  FeedbackFailure,
   type FeedbackOwner,
   GENERIC_FAILURE_REASON,
   inheritFailureOccurrence,
@@ -226,14 +227,68 @@ export function isFeedback(value: unknown): value is Feedback {
   return !!value && typeof value === "object" && "kind" in value &&
     "text" in value;
 }
+declare const operationReport: unique symbol;
+/** A producer submits facts, not a delivery. Only the notification owner
+ * converts this capability to a card. */
+export type OperationReport = {
+  readonly [operationReport]: true;
+  readonly cause: unknown;
+  readonly facts?: FailureFacts;
+  readonly occurrence?: string;
+  readonly taskID?: string;
+  readonly severity?: "recovery" | "quiet";
+  /** A producer reporting a burst of equivalent independent failures opts in. */
+  readonly group?: true;
+  readonly recover?: { readonly label: string; run(): void | Promise<void> };
+};
+export type OperationReportPort = (
+  report: OperationReport,
+) => void | (() => void);
+
+export function operationFailure(
+  cause: unknown,
+  input: Omit<OperationReport, "cause" | typeof operationReport> = {},
+): OperationReport {
+  return { cause, ...input } as OperationReport;
+}
+
+export function operationFailureNote(
+  report: OperationReport,
+): Note | undefined {
+  const grouped = report.group && !report.recover && !report.occurrence;
+  const note = failureNote(report.cause, report.facts, !grouped);
+  if (!note) return;
+  const failure = notificationFailure(note)!;
+  const target = failure.value.facts?.target;
+  const occurrence = report.occurrence ?? failure.value.diagnosticID;
+  return {
+    ...note,
+    id: grouped
+      ? `operation/${note.id}`
+      : `operation/${target?.sidecarId ?? "local"}/${occurrence}`,
+    operation: { ...target, taskID: report.taskID },
+    dismissalKey: grouped ? note.dismissalKey : occurrence,
+    lifetime: report.severity === "quiet" ? "timed" : "sticky",
+  };
+}
 /** Notification surfaces borrow the same owner and rule as inline feedback. */
 export function failureNote(
   cause: unknown,
   context?: FailureFacts,
+  isolate = false,
 ): Note | undefined {
   if (cause instanceof RequestReleased || isCancellation(cause)) return;
-  if (isFeedback(cause) && cause.failure) {
-    cause = new RequestFailure(cause.failure.value);
+  if (cause instanceof FeedbackFailure) cause = cause.feedback;
+  if (isFeedback(cause)) {
+    if (cause.failure) cause = new RequestFailure(cause.failure.value);
+    else if (cause.kind === "error" || cause.kind === "info") {
+      cause = new RequestFailure(inheritFailureOccurrence(cause, {
+        code: "action.local",
+        retry: "new-intent",
+        diagnosticID: cause.diagnosticID ?? randomID(),
+        facts: { ...context, reason: cause.text },
+      }));
+    } else return;
   }
   const failure: PublicFailure = cause instanceof RequestFailure
     ? contextualFailure(cause.failure, context)
@@ -242,7 +297,10 @@ export function failureNote(
       (id, error) => console.error("Action diagnostic", id, error),
       context,
     );
-  const feedback = shipped.present(failure, { surface: "notification" });
+  const placement = { surface: "notification" } as const;
+  const feedback = isolate
+    ? shipped.describe(failure, placement)
+    : shipped.present(failure, placement);
   // Delivery compares public facts. The notification itself owns occurrence.
   const { occurrence: _occurrence, ...value } = feedback.failure!;
   const target = failure.facts?.target;
@@ -285,9 +343,12 @@ export function storageFailureNote(
     }
     : undefined;
   if (!failure) return;
-  const note = failureNote(new RequestFailure(failure), {
-    target: { sidecarId },
-  });
+  const note = operationFailureNote(
+    operationFailure(new RequestFailure(failure), {
+      facts: { target: { sidecarId } },
+      severity: state.degraded ? "recovery" : "quiet",
+    }),
+  );
   return note &&
     {
       ...note,

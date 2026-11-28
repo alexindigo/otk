@@ -368,8 +368,8 @@ function TerminalContent(
           </div>
         }
       >
-        <Show when={model.state.error || model.terminals.state.error}>
-          {(feedback) => <PaneState feedback={feedback() || undefined} />}
+        <Show when={model.terminals.state.error}>
+          <PaneState>Terminals unavailable</PaneState>
         </Show>
         <Show
           when={model.terminals.listState === "items"}
@@ -417,7 +417,12 @@ function TerminalContent(
 function OpenTerminal(
   props: { connection: SidecarConnection; session: string; box: TerminalBox },
 ) {
-  const shell = useShellPorts(), { commands } = useCommandPorts();
+  const shell = useShellPorts(),
+    { commands, reportOperation } = useCommandPorts();
+  const target = {
+    sidecarId: shell.selection()?.sidecarId,
+    sessionID: props.session,
+  };
   const [destination, setDestination] = createSignal<HTMLElement>();
   let dock!: HTMLDivElement,
     alive = true,
@@ -454,6 +459,8 @@ function OpenTerminal(
     },
     solidState,
     props.box,
+    undefined,
+    reportOperation && { target, report: reportOperation },
   );
   onSettled(() => {
     void model.start();

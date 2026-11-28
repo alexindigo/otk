@@ -232,9 +232,14 @@ test("composer.custody-uncertain-retry-checks-the-original-native-send", {
   });
   await expect(prompt(page)).toHaveValue("");
   await prompt(page).fill("Unrelated next input");
-  await entry.getByRole("button", { name: "Retry", exact: true }).click();
+  const toast = page.locator(".otk-toast").filter({
+    hasText: "not been observed",
+  });
+  await expect(toast).toHaveCount(1);
+  await toast.getByRole("button", { name: "Retry", exact: true }).click();
   frames.release();
   await expect(entry).toHaveAttribute("data-send-state", "committed");
+  await expect(toast).toHaveCount(0);
   await expect(prompt(page)).toHaveValue("Unrelated next input");
   const sent = frames.sent.filter(({ frame }) =>
     frame.method === "session.prompt"
