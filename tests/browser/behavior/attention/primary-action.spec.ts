@@ -31,6 +31,8 @@ for (const kind of ["question", "permission"] as const) {
     );
     const primary = dock.locator("[data-primary-action]");
     await expect(primary).toBeVisible();
+    await expect(dock.getByText("Your draft is kept", { exact: true }))
+      .toBeVisible();
     if (kind === "question") {
       await dock.getByRole("button", { name: /Typed/ }).click();
       await expect(dock.getByRole("tab")).toHaveCount(0);

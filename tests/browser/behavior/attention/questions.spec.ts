@@ -110,7 +110,7 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   await expect(page.locator(".otk-question-options button").first()).not
     .toContainText("1.");
   await expect(
-    page.getByRole("button", { name: "Skip question", exact: true }),
+    page.getByRole("button", { name: "Skip", exact: true }),
   ).toHaveAccessibleDescription("Question - skip it without answering.");
   await expect(
     page.getByRole("button", { name: "Dismiss locally", exact: true }),
@@ -135,9 +135,10 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   await expect(page.locator(primary)).toHaveText("Next");
   await page.locator(primary).click();
   await expect(page.locator(primary)).toHaveText("Review");
-  await expect(active.locator("p").first()).toHaveText(
-    "Choose details (select all that apply)",
-  );
+  await expect(page.locator(".otk-question-dock .otk-surface-description"))
+    .toHaveText(
+      "Choose details Choose any.",
+    );
   await tabs.nth(1).click();
   await page.keyboard.press("2");
   await expect(active.locator("button").nth(1)).toHaveAttribute(
@@ -202,7 +203,7 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   await prompt(page, "Ask again, to reject");
   await expect(page.locator(".otk-question-dock")).toBeVisible();
   await expect(tabs).toHaveCount(0);
-  await page.getByRole("button", { name: "Skip question", exact: true })
+  await page.getByRole("button", { name: "Skip", exact: true })
     .click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);
   await openLatestWork(page);

@@ -150,6 +150,14 @@ export const ShieldCheckIcon = () => (
     <path d="m8 12 3 3 5-6" />
   </Icon>
 );
+export const RadioMarkIcon = (props: { checked: boolean; class?: string }) => (
+  <Icon class={props.class}>
+    <circle cx="12" cy="12" r="9.45" />
+    <Show when={props.checked}>
+      <circle cx="12" cy="12" r="5.1" fill="currentColor" stroke="none" />
+    </Show>
+  </Icon>
+);
 export const TaskStatusIcon = (props: { checked: boolean; class?: string }) => (
   <Icon class={props.class}>
     <rect x="3" y="3" width="18" height="18" rx="2" />

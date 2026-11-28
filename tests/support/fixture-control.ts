@@ -159,6 +159,7 @@ export const profiles = {
   "contract-messages-running-layout": "neutral",
   "contract-reconnect": "neutral",
   "contract-initial-question": "neutral",
+  "contract-empty-question": "neutral",
   "contract-permission-feedback": "neutral",
   "contract-question-feedback": "neutral",
   "contract-task-pending": "neutral",

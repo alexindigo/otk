@@ -62,7 +62,8 @@ for (const width of [1280, 420]) {
       const session = await seed(state, "In-flow takeover");
       await openSession(state, page, session.id);
       await state.product("layout.patch", {
-        leftCollapsed: true,
+        leftCollapsed: width !== 420,
+        leftWidth: 200,
         rightCollapsed: true,
       });
       const earlier = "The earlier response ends here.";
@@ -115,20 +116,88 @@ for (const width of [1280, 420]) {
       await expect(dock).toBeVisible();
       await expectVisibleTail(page);
 
+      if (kind !== "permission" && width === 420) {
+        await expect(dock.locator(".otk-takeover-where")).toBeHidden();
+        const row = await dock.locator(".otk-takeover-header").evaluate(
+          (header) => {
+            const bounds = header.getBoundingClientRect();
+            const title = header.querySelector("h2")!.getBoundingClientRect();
+            const toggle = header.querySelector(".otk-takeover-collapse")!
+              .getBoundingClientRect();
+            const lamp = header.querySelector(".otk-status-light")!
+              .getBoundingClientRect();
+            return {
+              right: Math.abs(bounds.right - toggle.right),
+              centers: Math.max(...[title, lamp].map((box) =>
+                Math.abs(
+                  box.top + box.height / 2 - toggle.top - toggle.height / 2,
+                )
+              )),
+            };
+          },
+        );
+        expect(row.right).toBeLessThanOrEqual(1);
+        expect(row.centers).toBeLessThanOrEqual(1);
+      }
+
       if (kind === "question") {
         const port = transcript(page);
+        // Start End while the dock is compact, then expand it on the first
+        // scroll frame. The real control changes the transcript's allocation
+        // while the browser is still moving to its original end target.
+        await dock.getByRole("button", { name: "Hide the question" }).press(
+          "Enter",
+        );
+        await port.evaluate((element) => {
+          element.addEventListener("scrollend", () => {
+            element.dataset.pageUpSettled = "true";
+          }, { once: true });
+        });
         await port.press("PageUp");
         await expect.poll(async () => (await geometry(page)).distance)
-          .toBeGreaterThan(1);
+          .toBeGreaterThan(200);
+        await expect(port).toHaveAttribute("data-page-up-settled", "true");
+        const before = (await geometry(page)).height;
+        await port.evaluate((element) => {
+          const expand = document.querySelector<HTMLButtonElement>(
+            '.otk-question-dock [aria-label="Show the question"]',
+          )!;
+          element.addEventListener("keydown", () => {
+            element.addEventListener("scroll", () => expand.click(), {
+              once: true,
+            });
+          }, { once: true });
+        });
         await port.press("End");
+        await expect(dock.getByRole("button", { name: "Hide the question" }))
+          .toBeVisible();
+        expect((await geometry(page)).height).toBeGreaterThan(before);
         await expectVisibleTail(page);
       } else if (kind === "long-question") {
+        const body = dock.locator(".otk-surface-body");
+        const description = dock.locator(".otk-surface-description");
+        const start = await description.boundingBox();
         const scrollers = await dock.locator(".otk-scroll").evaluateAll((
           nodes,
         ) =>
-          nodes.filter((el) => el.scrollHeight - el.clientHeight > 1).length
+          nodes.filter((el) => el.scrollHeight - el.clientHeight > 1)
+            .map((el) => el.classList.contains("otk-surface-body"))
         );
-        expect(scrollers).toBe(1);
+        expect(scrollers).toEqual([true]);
+        const options = body.locator("button[data-question-row]");
+        await options.first().focus();
+        for (let i = 1; i < 14; i++) await page.keyboard.press("ArrowDown");
+        await expect(options.last()).toBeFocused();
+        const visible = await options.last().evaluate((row) => {
+          const port = row.closest(".otk-surface-body")!
+            .getBoundingClientRect();
+          const box = row.getBoundingClientRect();
+          return box.top >= port.top - .5 && box.bottom <= port.bottom + .5;
+        });
+        expect(visible).toBe(true);
+        expect(await body.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+        await expect(description).toBeVisible();
+        expect(await description.boundingBox()).toEqual(start);
       }
     });
   }

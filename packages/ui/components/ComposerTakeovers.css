@@ -12,8 +12,8 @@
   max-height: 100%;
   box-sizing: border-box;
 }
-/* The dock's padding supplies the pane gutters in both positions. */
-.otk-composer-dock > :is(.otk-composer-activity-slot, .otk-composer-feedback, .otk-composer-reopen, .otk-composer-frame) {
+/* The dock supplies the gutters and constrains each row to one shared lane. */
+.otk-composer-dock > * {
   inline-size: min(100%, var(--lane-width));
   margin-inline: auto;
   box-sizing: border-box;

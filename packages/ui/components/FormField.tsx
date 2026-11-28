@@ -120,7 +120,7 @@ export function FormChoices(props: {
               aria-label="Custom answer"
               name="question-answer"
               rows={1}
-              placeholder="Your answer..."
+              placeholder="Type your own answer"
               value={props.own}
               onInput={(event) => props.onText(event.currentTarget.value)}
             />

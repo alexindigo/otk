@@ -74,6 +74,7 @@
   --form-control-size: calc(32 * var(--otk-unit));
   --send-button-size: calc(32 * var(--otk-unit));
   --takeover-max-share: 50cqb;
+  --takeover-signal: var(--otk-lamp-blocked);
   --choice-row-block: calc(6 * var(--otk-unit));
   --control-height: var(--control-size);
   --control-border: 0px;
@@ -394,7 +395,7 @@ small {
   content: "";
   grid-area: 2 / 1;
   height: 2px;
-  margin-inline: var(--space-2);
+  margin-inline: var(--selection-underline-inset, var(--space-2));
   border-radius: 2px;
   background: transparent;
 }
@@ -413,7 +414,7 @@ small {
 }
 :root [data-otk-selection=vertical].is-selected::before,
 :root [data-otk-selection=horizontal].is-selected::after {
-  background: var(--otk-fg);
+  background: var(--selection-underline-color, var(--otk-fg));
 }
 b,
 strong,

@@ -274,8 +274,32 @@ export function createShellNavigation(o: {
       fail(error);
     });
   };
+  // ServerResources owns the entries and accepts/rejects their frames. Its
+  // last-good index alone does not say which connection supplied the baseline.
+  const indexBaselines = new Map<string, number>();
   const releaseLocations = resources.observe({
-    frame(id, frame) {
+    removed(id) {
+      indexBaselines.delete(id);
+    },
+    frame(id, frame, accepted) {
+      if (
+        frame.t === "welcome" ||
+        (!accepted &&
+          (frame.t === "index.snapshot" || frame.t === "index.patch"))
+      ) {
+        indexBaselines.delete(id);
+      } else if (frame.t === "index.snapshot") {
+        const server = resources.server(id);
+        if (server?.status === "connected" || server?.attaching) {
+          // View-acknowledging transports publish a baseline before reporting
+          // connected, which is when sidecars advances connectionVersion.
+          indexBaselines.set(
+            id,
+            (server.connectionVersion ?? 0) +
+              (server.status === "connected" ? 0 : 1),
+          );
+        }
+      }
       if (id === LOCAL_SIDECAR && frame.t === "prefs") {
         locations = frame.prefs.shellLayout.projectLocations ?? [];
         locationsReady = true;
@@ -447,6 +471,24 @@ export function createShellNavigation(o: {
         opened,
       },
     );
+  function restoredDestination(
+    target: Selection,
+    connection: number,
+  ): TaskDestination | undefined {
+    if (indexBaselines.get(target.sidecarId) !== connection) return;
+    const entry = resources.entry(target.sidecarId, target.sessionID);
+    const hierarchy = entry?.hierarchy;
+    // Do not resolve ancestry from URL shape or infer assignment from an
+    // empty task list. Only the published, canonical unassigned route is local.
+    if (
+      !entry?.directory || entry.deleted ||
+      hierarchy?.ancestry !== "complete" ||
+      hierarchy.taskID || hierarchy.membership?.kind !== "unassigned" ||
+      hierarchy.rootID !== hierarchy.membership.rootID ||
+      hierarchy.rootID !== (target.rootID ?? target.sessionID)
+    ) return;
+    return { directory: entry.directory, hierarchy };
+  }
   function resolveSessionRoute(
     attempt: NonNullable<typeof pendingRoute>,
   ): void {
@@ -462,6 +504,9 @@ export function createShellNavigation(o: {
       (resources.server(id)?.connectionVersion ?? 0) === connection;
     void (async () => {
       const destination = attempt.destination ??
+        (cause === "restore"
+          ? restoredDestination(target, connection)
+          : undefined) ??
         await rpc.call("tasks.destination", { sessionID: target.sessionID });
       if (!current()) return;
       const task = destination?.task;
@@ -945,8 +990,11 @@ export function createShellNavigation(o: {
         })
         : undefined;
       if (discard === false || revisionAtInvocation !== revision) return false;
+      // Settings can supersede the pending lookup without changing the URL.
+      const hash = navigation.current()?.hash ?? "";
+      const acceptedServer = (route(hash) ?? projectRoute(hash))?.sidecarId;
       if (
-        (session.state.selection?.sidecarId === id ||
+        (acceptedServer === id || session.state.selection?.sidecarId === id ||
           pendingRoute?.target.sidecarId === id ||
           store.state.project?.sidecarId === id) &&
         !navigation.open("", "replace")
@@ -1045,6 +1093,7 @@ export function createShellNavigation(o: {
       releaseHistory();
       releaseLocations();
       releaseConnection();
+      indexBaselines.clear();
       acceptedLocations.clear();
     },
   };

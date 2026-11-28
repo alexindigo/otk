@@ -2,7 +2,6 @@
 /* Box: the composer's look. Height: whatever the content needs, up to the
    dock's share of the centre column; only the body's own scroller scrolls. */
 .otk-takeover {
-  --takeover-signal: var(--otk-lamp-blocked);
   --overlay-bg: var(--otk-bg-elevated);
   --overlay-border: color-mix(in srgb, var(--takeover-signal) 42%, var(--otk-border));
   --overlay-radius: var(--radius-composer);

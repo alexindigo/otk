@@ -33,6 +33,7 @@ export default function Takeover(props: {
         layout="fill"
         title={props.title}
         description={props.description}
+        hideBody={props.collapsed && !!props.description}
         actions={props.collapsed || !props.actions
           ? undefined
           : <ContentSlot content={props.actions} />}

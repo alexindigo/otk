@@ -7,7 +7,7 @@ import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import "./QuestionDock.css" with { type: "text" };
 import Takeover from "./surface/Takeover.tsx";
-import Tabs from "./Tabs.tsx";
+import { TabPanels, TabStrip } from "./Tabs.tsx";
 import QuestionAnswers from "./QuestionAnswers.tsx";
 import { FormChoices } from "./FormField.tsx";
 import type { DockRegistry } from "../registries/renderers.ts";
@@ -298,34 +298,39 @@ function Request(
   const questionPanel = (index: number) => {
     const q = form.questions[index];
     return (
-      <>
-        <p class="otk-question-text">
-          {q.text}
-          {q.multiple ? " (select all that apply)" : ""}
-        </p>
-        <FormChoices
-          options={q.options.map((option) => ({
-            ...option,
-            value: option.label,
-          }))}
-          selected={(value) => form.state.drafts[index].picked.includes(value)}
-          onPick={(option) => form.pick(index, option)}
-          custom={q.custom}
-          multiple={q.multiple}
-          own={form.state.drafts[index].own}
-          ownChosen={form.isOwnChosen(index)}
-          onOwn={() => form.chooseOwn(index)}
-          onText={(text) => form.typeOwn(index, text)}
-          row={(element, option) => {
-            rowRefs[index][option] = element;
-          }}
-          input={(element) => {
-            ownFields[index] = element;
-          }}
-        />
-      </>
+      <FormChoices
+        options={q.options.map((option) => ({
+          ...option,
+          value: option.label,
+        }))}
+        selected={(value) => form.state.drafts[index].picked.includes(value)}
+        onPick={(option) => form.pick(index, option)}
+        custom={q.custom}
+        multiple={q.multiple}
+        own={form.state.drafts[index].own}
+        ownChosen={form.isOwnChosen(index)}
+        onOwn={() => form.chooseOwn(index)}
+        onText={(text) => form.typeOwn(index, text)}
+        row={(element, option) => {
+          rowRefs[index][option] = element;
+        }}
+        input={(element) => {
+          ownFields[index] = element;
+        }}
+      />
     );
   };
+  const tabs = [
+    ...form.questions.map((q, index) => ({
+      label: q.header || `Question ${index + 1}`,
+      panel: () => questionPanel(index),
+    })),
+    { label: "Review", panel: () => <QuestionAnswers items={answers()} /> },
+  ];
+  const question = () => form.questions[step()];
+  const topic = () => onReview() ? "Review" : question()?.header;
+  const description = () =>
+    onReview() ? "Check your answers" : question()?.text;
   return (
     <section
       class="otk-question-dock"
@@ -352,11 +357,48 @@ function Request(
           )
           : props.notice}
         collapsed={collapsed()}
+        description={
+          <p
+            class={["otk-question-text", { "otk-question-peek": collapsed() }]}
+          >
+            {description()}
+            <Show when={!collapsed() && question()?.multiple}>
+              {" "}
+              <span class="otk-muted">Choose any.</span>
+            </Show>
+          </p>
+        }
         title={
           <TakeoverHeader
             entityKey={`session:${props.request.sessionID}`}
             title="The agent asks"
             where={props.where}
+            topic={
+              <Show
+                when={form.hasReview && !pending()}
+                fallback={
+                  <span
+                    class="otk-question-topic otk-control-label"
+                    title={topic()}
+                  >
+                    {topic()}
+                  </span>
+                }
+              >
+                <TabStrip
+                  variant="steps"
+                  compact
+                  label="Questions"
+                  tooltip={(tab) =>
+                    tab.label === "Review"
+                      ? "Answer review - show your answers before sending them."
+                      : `Question ${tab.label} - show this question and its answer choices.`}
+                  tabs={tabs}
+                  selected={step()}
+                  onSelect={goTo}
+                />
+              </Show>
+            }
             childTitle={props.childTitle}
             collapsed={collapsed()}
             onCollapse={form.setCollapsed}
@@ -364,17 +406,6 @@ function Request(
         }
         actions={() => (
           <div class="otk-question-actions">
-            <PrimaryAction
-              state={primaryState()}
-              class="otk-primary otk-pill"
-              ref={(element) => {
-                advance = element;
-              }}
-              onInvoke={() => void answer()}
-              tooltip={onReview()
-                ? "Question answers - send the reviewed answers to the agent."
-                : "Question - continue to the next question or review your answers before sending."}
-            />
             <button
               type="button"
               class="otk-pill"
@@ -382,55 +413,44 @@ function Request(
               onClick={() => void reject()}
               {...tooltip("Question - skip it without answering.")}
             >
-              Skip question
-            </button>
-            <button
-              type="button"
-              class="otk-pill otk-question-submit"
-              hidden={pending() || !form.hasReview || onReview()}
-              onClick={() => void submit()}
-              {...tooltip("Question answers - send the answers given so far.")}
-            >
-              Send answers so far
+              Skip
             </button>
             <RequestDismiss onDismiss={props.onDismiss} />
+            <div class="otk-question-send">
+              <button
+                type="button"
+                class="otk-pill otk-question-submit"
+                hidden={pending() || !form.hasReview ||
+                  form.primary() === "send"}
+                onClick={() => void submit()}
+                {...tooltip(
+                  "Question answers - send the answers given so far.",
+                )}
+              >
+                Send answers so far
+              </button>
+              <PrimaryAction
+                state={primaryState()}
+                class="otk-primary otk-pill otk-question-primary"
+                ref={(element) => {
+                  advance = element;
+                }}
+                onInvoke={() => void answer()}
+                tooltip={form.primary() === "send"
+                  ? "Question - send your answer to the agent."
+                  : "Question - continue to the next question or review your answers before sending."}
+              />
+            </div>
           </div>
         )}
       >
-        <Show
-          when={!pending()}
-          fallback={<QuestionAnswers items={answers()} />}
-        >
+        <Show when={!collapsed()}>
           <Show
-            when={!collapsed()}
-            fallback={
-              <p class="otk-question-text otk-question-peek">
-                {onReview()
-                  ? "Review your answers"
-                  : form.questions[step()]?.text}
-              </p>
-            }
+            when={!pending()}
+            fallback={<QuestionAnswers items={answers()} />}
           >
             <Show when={form.hasReview} fallback={questionPanel(0)}>
-              <Tabs
-                label="Questions"
-                tooltip={(tab) =>
-                  tab.label === "Confirm"
-                    ? "Answer review - show your answers before sending them."
-                    : `Question ${tab.label} - show this question and its answer choices.`}
-                tabs={[
-                  ...form.questions.map((q, index) => ({
-                    label: q.header || `Question ${index + 1}`,
-                    panel: () => questionPanel(index),
-                  })),
-                  {
-                    label: "Confirm",
-                    panel: () => <QuestionAnswers items={answers()} />,
-                  },
-                ]}
-                selected={step()}
-                onSelect={goTo}
-              />
+              <TabPanels borrowed tabs={tabs} selected={step()} />
             </Show>
           </Show>
         </Show>
