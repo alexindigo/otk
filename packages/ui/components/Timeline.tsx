@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import "./Timeline.css" with { type: "text" };
 import {
   createEffect,
@@ -28,6 +29,7 @@ function PromptRow(props: {
   return (
     <li>
       <SidebarRow
+        tooltip="Prompt - jump to this message in the conversation."
         flat
         frame={{
           selected: props.selected,
@@ -37,7 +39,6 @@ function PromptRow(props: {
         }}
         action={{
           class: "otk-timeline-reveal",
-          title: props.target.text,
           onClick: props.onReveal,
         }}
         label={
@@ -126,6 +127,9 @@ export default function Timeline(props: {
             fallback={<ProgressStatus text="Loading prompts..." />}
           >
             <button
+              {...tooltip(
+                "Earlier prompts - load the previous page of this timeline.",
+              )}
               type="button"
               class="otk-timeline-older"
               onClick={() => void perform(props.onOlder)}

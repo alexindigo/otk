@@ -6,6 +6,7 @@ import ConnectionLight from "./ConnectionLight.tsx";
 import ConnectionStatus from "./ConnectionStatus.tsx";
 import { connectionLabel } from "./connection-light.ts";
 import { ControlIcon } from "./ControlValue.tsx";
+import { tooltip } from "./tooltip.ts";
 export default function ConnectionBadge(props: {
   sidecar: SidecarState;
   label?: boolean;
@@ -48,7 +49,11 @@ export default function ConnectionBadge(props: {
           class="otk-connection-heading otk-server-status"
           data-connection={props.sidecar.id}
           aria-label={connectionLabel(props.sidecar)}
-          title={connectionLabel(props.sidecar)}
+          {...tooltip(
+            `${props.sidecar.label} connection - open server settings. Current status: ${
+              connectionLabel(props.sidecar)
+            }.`,
+          )}
           onClick={() => props.onSettings?.()}
         >
           {identity()}

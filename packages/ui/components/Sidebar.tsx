@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { EmptyState } from "./View.tsx";
 import "./Sidebar.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
@@ -98,6 +99,9 @@ export default function Sidebar(
                   sidecar().status === "setup required"}
               >
                 <button
+                  {...tooltip(
+                    "Directory grouping - switch between grouped and flat session lists.",
+                  )}
                   type="button"
                   onClick={() =>
                     void settings()}
@@ -117,6 +121,9 @@ export default function Sidebar(
                         {shortDirectory(group().directory)}
                       </h3>
                       <button
+                        {...tooltip(
+                          "New session - start a conversation in this directory.",
+                        )}
                         type="button"
                         class="otk-legacy-new-session"
                         aria-label={`New session in ${group().directory}`}
@@ -137,6 +144,9 @@ export default function Sidebar(
                     >
                       {(entry) => (
                         <button
+                          {...tooltip(
+                            `Session ${entry().title} - open this conversation.`,
+                          )}
                           type="button"
                           {...selection({
                             class: "otk-legacy-session-row",
@@ -196,6 +206,7 @@ export default function Sidebar(
         </Show>
       </ScrollRegion>
       <button
+        {...tooltip("Server settings - open connection and session settings.")}
         type="button"
         class="otk-settings-entry"
         onClick={() => void settings()}

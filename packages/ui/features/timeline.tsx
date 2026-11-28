@@ -15,6 +15,7 @@ export function registerTimelinePanel(
   registry.register({
     id: "timeline",
     title: "Timeline",
+    description: "Timeline - show prompts in order.",
     icon: TimelineIcon,
     component: () => {
       const shell = useShellPorts();

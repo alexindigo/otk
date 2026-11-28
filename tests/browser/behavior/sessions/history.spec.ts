@@ -250,7 +250,11 @@ async function targets(page: Page, backLabel: string, forwardLabel: string) {
     ]] as const
   ) {
     await expect(control).toHaveAccessibleName(label);
-    await expect(control).toHaveAttribute("title", label);
+    await expect(control).toHaveAccessibleDescription(
+      control === back
+        ? /Session history - return to the previous session/
+        : /Session history - reopen the next session/,
+    );
     if (label === earlier || label === later) {
       await expect(control).toBeDisabled();
     } else await expect(control).toBeEnabled();

@@ -11,6 +11,7 @@ export function registerActivityPanel(
   registry.register({
     id: "activity",
     title: "Activity",
+    description: "Activity - show permission and request activity.",
     icon: ActivityIcon,
     capability: "permissions",
     component: () => {

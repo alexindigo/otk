@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import {
   collectionState,
   createInlineRename,
@@ -84,11 +85,7 @@ import CommandMenu from "./CommandMenu.tsx";
 import SidebarRail from "./SidebarRail.tsx";
 import { contextTarget } from "./context-target.ts";
 import { TreeNode } from "./Tree.tsx";
-import ChromeMeta, {
-  MetaItem,
-  metaList,
-  SectionHeader,
-} from "./ChromeMeta.tsx";
+import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
 import SidebarTimer from "./SidebarTimer.tsx";
 import DisclosureFeedback from "./DisclosureFeedback.tsx";
 import { connectionFeedback } from "./connection-light.ts";
@@ -149,6 +146,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   const add = ownedCommand(ports, {
     id: "project.add",
     title: "Add project",
+    description: "Add project - choose a directory and create a session there.",
     category: "Projects",
     context: { kind: "projects", order: 0 },
     enabled: () =>
@@ -158,6 +156,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   ownedCommand(ports, {
     id: "projects.inactive",
     title: "Show inactive projects",
+    description:
+      "Inactive projects - show or hide projects with no current activity.",
     category: "Projects",
     context: {
       kind: "projects",
@@ -186,6 +186,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   });
   const width = resize.width;
   const open = ownedAction("project.open", props.onOpen, {
+    description: "Project - open its selected or default session.",
     arguments: {
       type: "object",
       properties: {
@@ -244,6 +245,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     }
   }, {
     arguments: renameArgs,
+    description: "Project name - open the inline name editor.",
     context: { kind: "project", title: () => "Rename", order: -20 },
     enabled: (_ctx, input) =>
       !!input && props.projectRename?.state.pendingTitle === undefined &&
@@ -258,6 +260,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     if (target) await props.projectRename?.reset(target);
   }, {
     arguments: renameArgs,
+    description: "Project name - restore the detected name.",
     context: { kind: "project", title: () => "Reset name", order: -10 },
     enabled: (_ctx, input) => !!input && !!resetRow(input),
   });
@@ -1361,6 +1364,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         compact={collapsed()}
         selected={selected()}
         label={`Worktrees in ${project().displayName}`}
+        tooltip={`Worktrees - ${
+          row.item.intent.open() ? "hide" : "show"
+        } this project's worktrees.`}
         open={row.item.intent.open()}
         hasChildren={row.item.hasChildren}
         showEmptyToggle={row.item.detachedArchive}
@@ -1409,9 +1415,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             label={status() === "none"
               ? `Open project ${name()}`
               : `${lampLabel()}: open session in ${name()}`}
-            title={status() === "none"
-              ? `Open project ${project().directory}`
-              : `${lampLabel()}: open session in ${project().directory}`}
+            tooltip={status() === "none"
+              ? `Project ${name()} - open its selected or default session.`
+              : `Project ${name()} - open a session with this status: ${lampLabel()}.`}
             onClick={() =>
               void (status() === "none"
                 ? open(project())
@@ -1425,6 +1431,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         )}
         header={() => (
           <SidebarRow
+            tooltip={hints.tooltip(open.commandId)}
             editing={editing()}
             mainRef={(element) => {
               openButton = element;
@@ -1437,11 +1444,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               }${duplicate() ? ` on ${project().label}` : ""}${
                 project().annotation ? `, ${project().annotation}` : ""
               }`,
-              title: `${metaList([project().directory, project().label])}${
-                projectGroup(project()) === "discovered"
-                  ? ""
-                  : ` - ${lampLabel()}`
-              }${project().annotation ? `, ${project().annotation}` : ""}`,
               onClick: () => void open(project()),
             }}
             avatar={project().artwork === "avatar" &&
@@ -1505,6 +1507,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                   class="otk-project-menu"
                   triggerClass="otk-project-menu-trigger"
                   label={`Project menu for ${name()}`}
+                  tooltip={`Project actions - open the menu for ${name()}.`}
                   trigger="⋯"
                   targets={() => [target()]}
                   beforeRun={() => setRowError("")}
@@ -1588,7 +1591,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             type="button"
             class="otk-icon-button otk-add-project"
             aria-label="Add project"
-            title="Add project"
+            {...tooltip(hints.tooltip(add.commandId))}
             onClick={() =>
               void add().catch((error) =>
                 setError(failureValue(error, { actionLabel: "Adding project" }))
@@ -1606,7 +1609,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               type="button"
               class="otk-inbox-search"
               aria-label="Search commands"
-              title={hints.title("palette.open", "Search commands")}
+              {...tooltip(hints.tooltip("palette.open"))}
               onClick={() => void commands.run("palette.open")}
             >
               <ControlIcon>
@@ -1623,7 +1626,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             type="button"
             class="otk-icon-button otk-settings-entry"
             aria-label="Settings"
-            title="Settings and server connections"
+            {...tooltip(hints.tooltip("settings.open"))}
             onClick={() => void commands.run("settings.open")}
           >
             <SettingsIcon />
@@ -1632,7 +1635,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             type="button"
             class="otk-icon-button otk-keys-entry"
             aria-label="Keyboard shortcuts"
-            title={hints.title("help.keys", "Keyboard shortcuts")}
+            {...tooltip(hints.tooltip("help.keys"))}
             onClick={() => void commands.run("help.keys")}
           >
             <KeyboardIcon />
@@ -1677,6 +1680,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                 class="otk-inbox-resizer"
                 role="separator"
                 aria-label="Project column width"
+                {...tooltip(
+                  "Project column width - drag or use the arrow keys to resize it.",
+                )}
                 aria-orientation="vertical"
                 tabindex={props.ready ? 0 : -1}
                 aria-valuemin={bounds.min}
@@ -1730,6 +1736,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           class="otk-discovered-section"
           headerClass="otk-discovered-toggle"
           label="Discovered"
+          tooltip={`Discovered projects - ${
+            discoveredOpen() ? "hide" : "show"
+          } projects found on the server.`}
           description={`Discovered projects, ${discovered().length}`}
           count={discovered().length}
           compact={collapsed()}
@@ -1760,6 +1769,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           class="otk-inactive-section"
           headerClass="otk-inactive-toggle"
           label="Inactive"
+          tooltip={hints.tooltip("projects.inactive")}
           count={inactiveRows().length}
           open={inactiveOpen()}
           onOpen={(value) =>

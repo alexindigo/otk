@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import "./RightPanel.css" with { type: "text" };
@@ -80,7 +81,9 @@ export default function RightPanel(props: {
               })}
               data-otk-selection={input.rail ? "vertical" : "horizontal"}
               role="tab"
-              title={view().title}
+              {...tooltip(
+                view().description ?? `${view().title} - show this panel.`,
+              )}
               aria-label={view().title}
               aria-controls="otk-panel-content"
               data-panel-view={view().id}
@@ -169,6 +172,9 @@ export default function RightPanel(props: {
             ref={native.ref}
             role="separator"
             aria-label="Right panel width"
+            {...tooltip(
+              "Right panel width - drag or use the arrow keys to resize it.",
+            )}
             aria-orientation="vertical"
             tabindex={props.ready ? 0 : -1}
             aria-valuemin={bounds.min}
