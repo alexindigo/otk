@@ -33,11 +33,8 @@ for (const kind of ["question", "permission"] as const) {
     await expect(primary).toBeVisible();
     if (kind === "question") {
       await dock.getByRole("button", { name: /Typed/ }).click();
-      await primary.click();
-      await expect(dock.getByRole("tab", { name: "Confirm" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
+      await expect(dock.getByRole("tab")).toHaveCount(0);
+      await expect(primary).toHaveText("Send answer");
     }
     const original = await primary.elementHandle();
     // Hold the native permission reply before the owner can clear the request.
