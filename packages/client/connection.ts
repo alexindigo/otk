@@ -36,11 +36,14 @@ import {
   type ContinuityMemory,
   graceElapsed,
   lost,
+  newPageBuild,
   outdated,
   reached,
   refused,
   type ServerContinuity,
+  type ServerIdentity,
   UNREACHABLE_GRACE_MS,
+  type UpdateReason,
   welcomed,
 } from "./server-continuity.ts";
 
@@ -170,6 +173,7 @@ export class SidecarConnection {
   #controller?: AbortController;
   #retry?: ReturnType<typeof setTimeout>;
   #silence?: ReturnType<typeof setTimeout>;
+  #cancelAttachment?: () => void;
   #grace?: () => void;
   #cancelCheck?: () => void;
   #checking?: AbortController;
@@ -196,9 +200,7 @@ export class SidecarConnection {
     confirmsViews?: true;
     recovered: boolean;
     welcome?: {
-      state: ServerContinuity;
-      memory: ContinuityMemory;
-      connection: RecoveredConnection;
+      identity: ServerIdentity & { instance: string };
     };
   };
   #recoveredListeners = new Set<(connection: RecoveredConnection) => void>();
@@ -285,15 +287,23 @@ export class SidecarConnection {
           attachment.acknowledgedEpoch !== this.#view.epoch))
     ) return;
     attachment.recovered = true;
+    this.#cancelAttachment?.();
+    this.#cancelAttachment = undefined;
     this.#clearGrace();
     this.#attempt = 0;
-    this.#memory = welcome.memory;
-    this.#publishReached(welcome.state);
+    const identity = welcome.identity;
+    const previous = this.#memory.current?.instance;
+    const result = welcomed(this.#continuity, this.#memory, identity);
+    this.#memory = result.memory;
+    this.#publishReached(result.state);
     if (this.#attachment !== attachment) return;
     this.sink.status("connected");
     for (const listener of this.#recoveredListeners) {
       if (this.#attachment !== attachment) break;
-      listener(welcome.connection);
+      listener({
+        instance: identity.instance,
+        replaced: previous !== undefined && previous !== identity.instance,
+      });
     }
   }
   get attachments(): import("@otk/protocol").AttachmentPolicy | undefined {
@@ -397,6 +407,13 @@ export class SidecarConnection {
     const current = () =>
       this.#controller === controller && !controller.signal.aborted &&
       !this.#stopped;
+    // HTTP bootstrap, opening a socket, and accepting its view are one
+    // attempt. A ping (or any other traffic) only proves socket liveness.
+    this.#cancelAttachment = afterDelay(UNREACHABLE_GRACE_MS, () => {
+      if (!current()) return;
+      this.#retire();
+      this.#schedule();
+    });
     this.sink.status(this.#attempt === 0 ? "connecting" : "reconnecting");
     try {
       const auth = authStatus(
@@ -414,6 +431,8 @@ export class SidecarConnection {
       this.#policy = clientRequestPolicyFrom(auth.requests.policy);
       this.http.policy(this.#policy);
       if (auth.setupRequired || !auth.authenticated) {
+        this.#cancelAttachment?.();
+        this.#cancelAttachment = undefined;
         this.#clearGrace();
         this.#publishReached(reached(this.#continuity));
         this.requests.authenticationRequired();
@@ -450,7 +469,15 @@ export class SidecarConnection {
       socket.onmessage = ({ data }) => {
         const attachment = this.#attachment;
         if (!current() || socket !== this.#socket || !attachment) return;
-        const frame: ServerFrame = JSON.parse(data);
+        let frame: ServerFrame;
+        try {
+          frame = JSON.parse(data);
+          if (!frame || typeof frame.t !== "string") throw new TypeError();
+        } catch {
+          this.#retire();
+          this.#schedule();
+          return;
+        }
         // List invalidations belong to their directory, not the selection
         // that observed the change. Inbox patches and settlement edges have
         // their own revision fences across view changes.
@@ -480,36 +507,33 @@ export class SidecarConnection {
             build: frame.sidecar?.build,
           };
           if (frame.protocol !== PROTOCOL_VERSION) {
-            this.#protocolMismatch(facts);
+            this.#refuseAttachment("protocol", facts);
             return;
           }
+          let capabilities: Set<CapabilityName>;
           try {
+            if (
+              typeof frame.sidecar?.instance !== "string" ||
+              typeof frame.requests?.window?.id !== "string"
+            ) throw new TypeError();
+            capabilities = new Set(welcomeCapabilities(frame));
             this.#messages = messagePolicy(frame.messages);
             this.#attachments = frame.attachments;
             this.#policy = clientRequestPolicyFrom(frame.requests.policy);
           } catch {
-            this.#protocolMismatch(facts);
+            this.#refuseAttachment("welcome", facts);
             return;
           }
-          const result = welcomed(this.#continuity, this.#memory, {
-            build: frame.sidecar.build,
-            instance: frame.sidecar.instance,
-          });
           attachment.welcome = {
-            ...result,
-            connection: {
+            identity: {
+              build: frame.sidecar.build,
               instance: frame.sidecar.instance,
-              replaced: this.#memory.current?.instance !== undefined &&
-                this.#memory.current.instance !== frame.sidecar.instance,
             },
           };
           attachment.confirmsViews = frame.viewAcknowledgements;
-          if (result.state.kind === "updated") {
-            this.#publishReached(result.state);
-          }
           if (!current()) return;
           this.#welcomed = true;
-          this.#capabilities = new Set(welcomeCapabilities(frame));
+          this.#capabilities = capabilities;
           this.http.policy(this.#policy);
           this.#reconcileView();
           for (const id of this.#subscriptions) {
@@ -525,7 +549,7 @@ export class SidecarConnection {
           this.#settlePage();
         }
         if (frame.t === "error" && frame.code === "protocol") {
-          this.#protocolMismatch({
+          this.#refuseAttachment("protocol", {
             protocol: frame.protocol,
             build: frame.build,
           });
@@ -678,11 +702,22 @@ export class SidecarConnection {
       ...this.#continuity,
       outage: { since: outage.since, check: { kind: "checking", attempts } },
     });
-    const ok = await this.http.reachable(check.signal);
+    const health = await this.http.health(check.signal, !!this.#memory.page);
     if (this.#checking !== check) return;
     this.#checking = undefined;
-    if (ok) this.#publishReached(this.#continuity);
-    else this.#scheduleCheck(this.#continuity, outage.since, attempts);
+    if (health.kind === "reachable") {
+      if (
+        health.identity && newPageBuild(this.#memory, health.identity.build)
+      ) {
+        // A serving-origin health response identifies reloadable assets, but
+        // does not adjudicate wire compatibility. Keep attempting attachment.
+        this.#publishReached(outdated(
+          this.#continuity,
+          "attachment",
+          health.identity,
+        ));
+      } else this.#publishReached(this.#continuity);
+    } else this.#scheduleCheck(this.#continuity, outage.since, attempts);
   }
   #stopChecks(): void {
     this.#cancelCheck?.();
@@ -720,6 +755,8 @@ export class SidecarConnection {
     this.#selectionGeneration++;
     this.#page = "waiting";
     this.#attachment = undefined;
+    this.#cancelAttachment?.();
+    this.#cancelAttachment = undefined;
     this.#controller?.abort();
     this.#controller = undefined;
     clearTimeout(this.#retry);
@@ -735,13 +772,16 @@ export class SidecarConnection {
       socket.close();
     }
   }
-  #protocolMismatch(facts: { protocol?: number; build?: string }): void {
+  #refuseAttachment(
+    reason: Extract<UpdateReason, "protocol" | "welcome">,
+    facts: { protocol?: number; build?: string },
+  ): void {
     // Retire transport, not captured mutation/input custody. Reload owns that.
     this.#stopped = true;
     this.#retire();
     this.requests.clientOutdated();
     this.#clearGrace();
-    this.#publishReached(outdated(this.#continuity, facts));
+    this.#publishReached(outdated(this.#continuity, reason, facts));
     this.sink.status("client outdated");
   }
   async reload(): Promise<void> {

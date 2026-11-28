@@ -17,6 +17,18 @@ export type ServerCheck =
     | { readonly kind: "checking" }
     | { readonly kind: "back" }
   );
+export type UpdateReason = "assets" | "protocol" | "welcome" | "attachment";
+type Updated = {
+  kind: "updated";
+  reason: UpdateReason;
+  build?: string;
+  protocol?: number;
+  refused?: string;
+};
+export type ServerCardCheck = ServerCheck | {
+  readonly kind: "updated";
+  readonly reason: UpdateReason;
+};
 export type ServerContinuity =
   & (
     | { kind: "away" | "unreachable"; since: number; refused?: string }
@@ -25,7 +37,7 @@ export type ServerContinuity =
       restarted?: { instance: string; updated: boolean };
       refused?: string;
     }
-    | { kind: "updated"; build?: string; protocol?: number; refused?: string }
+    | Updated
   )
   & { outage?: { readonly since: number; readonly check: ServerCheck } };
 
@@ -37,7 +49,10 @@ export interface ContinuityMemory {
 }
 
 export function lost(state: ServerContinuity, now: number): ServerContinuity {
-  return state.kind === "live" ? { kind: "away", since: now } : state;
+  return state.kind === "live" ||
+      (state.kind === "updated" && state.reason === "assets")
+    ? { kind: "away", since: now }
+    : state;
 }
 
 export function graceElapsed(state: ServerContinuity): ServerContinuity {
@@ -56,10 +71,11 @@ export function welcomed(
   seen: ServerIdentity,
 ): { state: ServerContinuity; memory: ContinuityMemory } {
   const next = { ...memory, current: seen };
-  if (state.kind === "updated") return { state, memory: next };
-  const expected = memory.page?.build ?? memory.baseline?.build;
-  if (memory.page && expected && seen.build && seen.build !== expected) {
-    return { state: outdated(state, { build: seen.build }), memory: next };
+  if (newPageBuild(memory, seen.build)) {
+    return {
+      state: outdated(state, "assets", { build: seen.build }),
+      memory: next,
+    };
   }
   if (!memory.baseline) {
     return { state: { kind: "live" }, memory: { ...next, baseline: seen } };
@@ -76,11 +92,24 @@ export function welcomed(
   };
 }
 
+/** Only a different build on the serving origin can be reached by page reload. */
+export function newPageBuild(
+  memory: ContinuityMemory,
+  build?: string,
+): boolean {
+  const expected = memory.page?.build ?? memory.baseline?.build;
+  return !!(memory.page && expected && build && build !== expected);
+}
+
 export function outdated(
   state: ServerContinuity,
+  reason: UpdateReason,
   facts: { build?: string; protocol?: number },
-): ServerContinuity {
-  return state.kind === "updated" ? state : { kind: "updated", ...facts };
+): Updated {
+  return state.kind === "updated" && state.reason === reason &&
+      state.build === facts.build && state.protocol === facts.protocol
+    ? state
+    : { kind: "updated", reason, ...facts };
 }
 
 export function refused(
@@ -101,6 +130,7 @@ export function serverProblem(
   body: string;
   refusal?: string;
   key: string;
+  check?: ServerCardCheck;
   outage?: NonNullable<ServerContinuity["outage"]>;
 } | undefined {
   if (state?.kind === "updated") {
@@ -108,7 +138,10 @@ export function serverProblem(
       title: `${label} was updated`,
       body: "Drafts are kept",
       refusal: state.refused,
-      key: `updated:${state.build ?? `protocol-${state.protocol}`}`,
+      key: `updated:${state.reason}:${
+        state.build ?? `protocol-${state.protocol}`
+      }`,
+      check: { kind: "updated", reason: state.reason },
     };
   }
   if (state?.outage) {
@@ -124,6 +157,7 @@ export function serverProblem(
         : "Checking connection",
       refusal: state.refused,
       key: `unreachable:${since}`,
+      check,
       outage: state.outage,
     };
   }

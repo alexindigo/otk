@@ -41,6 +41,8 @@ class Socket {
         requests,
         sidecar: {
           version: "test",
+          instance: "instance",
+          build: "build",
           harness: {
             kind: "test",
             version: "1",
@@ -92,6 +94,7 @@ Deno.test("incompatible hello and welcome publish OTK was updated with an owner-
       },
       { t: "error", code: "protocol" },
       { t: "welcome", protocol: 999 },
+      { t: "welcome", protocol: PROTOCOL_VERSION },
     ]
   ) {
     const socket = new Socket();
@@ -130,6 +133,9 @@ Deno.test("incompatible hello and welcome publish OTK was updated with an owner-
       assertEquals(latest?.error, undefined);
       assertEquals(continuity, {
         kind: "updated",
+        reason: frame.t === "welcome" && frame.protocol === PROTOCOL_VERSION
+          ? "welcome"
+          : "protocol",
         protocol: "protocol" in frame ? frame.protocol : undefined,
         build: "build" in frame ? frame.build : undefined,
       });

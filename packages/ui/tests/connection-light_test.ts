@@ -39,7 +39,10 @@ Deno.test("the footer borrows its lamp and action from the same outage", () => {
     tooltip: "OTK is back - reload this page. Your drafts stay.",
   });
   assertEquals(connectionState(back), "connected");
-  assertEquals(serverReload(state({ kind: "updated" }))?.ready, true);
+  assertEquals(
+    serverReload(state({ kind: "updated", reason: "protocol" }))?.ready,
+    true,
+  );
   assertEquals(
     serverReload(state({ kind: "away", since: 1, refused: "Still offline" }))
       ?.label,
