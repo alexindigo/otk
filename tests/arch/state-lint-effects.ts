@@ -7,6 +7,10 @@ import {
   terminalSchedule,
 } from "./state-lint-terminal.ts";
 import { type t } from "./syntax.ts";
+import {
+  transcriptLayout,
+  transcriptSchedule,
+} from "./state-lint-transcript-effects.ts";
 
 type Port = readonly [
   file: string,
@@ -266,7 +270,7 @@ export function layoutEffect(s: ViewSource, n: t.Node): string | undefined {
       : undefined;
   if (
     operation && !owns(layout, s, n, operation) &&
-    !terminalLayout(s, n, operation)
+    !terminalLayout(s, n, operation) && !transcriptLayout(s, n, operation)
   ) return operation;
 }
 
@@ -285,7 +289,8 @@ export function schedulerEffect(s: ViewSource, n: t.Node): string | undefined {
     : undefined;
   if (
     operation && !owns(lifetime, s, n, operation) &&
-    !terminalSchedule(s, n, operation) && !terminalListener(s, n, operation)
+    !terminalSchedule(s, n, operation) && !terminalListener(s, n, operation) &&
+    !transcriptSchedule(s, n, operation)
   ) return operation;
 }
 

@@ -16,6 +16,32 @@ import type {
 } from "./types.ts";
 import { lineBreakCount, sourceLine } from "./lines.ts";
 import { HIGHLIGHT_GROUP_ROWS, plainLanguage } from "./policy.ts";
+import { createPresentationDeadline } from "@otk/client";
+
+/** Admit the latest source in each 50ms capture window, not every prefix. */
+export function highlightCaptureWindow<T>(publish: (desired: T) => void) {
+  const deadline = createPresentationDeadline();
+  let desired: T | undefined;
+  let stopped = false;
+  return {
+    submit(value: T) {
+      if (stopped) return;
+      desired = value;
+      if (!deadline.active) {
+        deadline.arm(50, () => {
+          const next = desired as T;
+          desired = undefined;
+          publish(next);
+        });
+      }
+    },
+    stop() {
+      stopped = true;
+      deadline.cancel();
+      desired = undefined;
+    },
+  };
+}
 const diagnosed = new WeakSet<Error>();
 /** Enhancements have diagnostics, never user-action feedback or transcript state. */
 function diagnostic(cause: unknown, stage: string, lang?: string): Error {

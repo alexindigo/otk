@@ -11,7 +11,11 @@ import {
 import type { SourceRow } from "../highlight/lines.ts";
 import { HIGHLIGHT_GROUP_ROWS } from "../highlight/policy.ts";
 import type { HighlightToken } from "../highlight/types.ts";
-const OVERSCAN = "100% 0px";
+import {
+  observeSourceGroup,
+  observeSourceSelection,
+  sourceSelected,
+} from "../highlight/source-demand.ts";
 
 function Row(props: { row: SourceRow; children: Element; key?: number }) {
   return (
@@ -116,29 +120,21 @@ export default function CodeGroup(props: {
   const projection = createMemo(() => {
     const tokens = props.tokens, warm = visible();
     selectionVersion();
-    const selection = document.getSelection();
-    if (
-      element && selection &&
-      (element.contains(selection.anchorNode) ||
-        element.contains(selection.focusNode))
-    ) return held;
+    if (element && sourceSelected(element)) return held;
     held = warm ? tokens : undefined;
     return held;
   });
   onSettled(() => {
-    const observer = new IntersectionObserver((entries) => {
-      const warm = entries.some((entry) =>
-        entry.target === element && entry.isIntersecting
-      );
+    const releaseDemand = observeSourceGroup(element, (warm) => {
       setVisible(warm);
       props.onDemand(warm);
-    }, { rootMargin: OVERSCAN, scrollMargin: OVERSCAN });
-    const select = () => setSelectionVersion((value) => value + 1);
-    observer.observe(element);
-    document.addEventListener("selectionchange", select);
+    });
+    const releaseSelection = observeSourceSelection(() =>
+      setSelectionVersion((value) => value + 1)
+    );
     return () => {
-      observer.disconnect();
-      document.removeEventListener("selectionchange", select);
+      releaseDemand();
+      releaseSelection();
       props.onDemand(false);
     };
   });

@@ -685,7 +685,7 @@ export function areaOf(path: string): string {
     return "Notifications";
   }
   if (
-    /(?:\/Work|\/work[-.]|\/Tool|\/tools\/|\/Message|\/Transcript|\/Turn|\/Code|\/Diff|\/Markdown|highlight\/)/
+    /(?:\/Work|\/work[-.]|\/Tool(?!tip)|\/tools\/|\/Message|\/Transcript|\/Turn|\/Code|\/[Dd]iff|\/Markdown|\/Reasoning|highlight\/)/
       .test(path)
   ) return "Work/transcript";
   if (
