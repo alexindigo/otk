@@ -40,6 +40,7 @@ import Surface from "../../components/surface/Surface.tsx";
 import { contextTarget } from "../../components/context-target.ts";
 import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
 import { solidState } from "../../state/binding.ts";
+import { terminalFrame } from "../../terminal/effects.ts";
 import {
   createTerminalPanel,
   type TerminalPanelModel,
@@ -122,12 +123,13 @@ function PendingRow(props: {
   cancel: ActionControl;
 }) {
   let runButton: HTMLElement | undefined;
+  const frame = terminalFrame();
   createEffect(() => props.ready() && props.run.id, (id) => {
     if (!id) return;
-    const frame = requestAnimationFrame(() => {
+    frame.schedule(() => {
       runButton?.focus({ preventScroll: true });
     });
-    return () => cancelAnimationFrame(frame);
+    return frame.cancel;
   });
   const lines = () => props.run.text.split("\n");
   return (
@@ -420,11 +422,10 @@ function OpenTerminal(
   let dock!: HTMLDivElement,
     alive = true,
     dialog: { close(): void } | undefined;
-  let focusFrame = 0, pendingPrompt: (() => void) | undefined;
+  const focusFrame = terminalFrame();
+  let pendingPrompt: (() => void) | undefined;
   const focus = () => {
-    cancelAnimationFrame(focusFrame);
-    focusFrame = requestAnimationFrame(() => {
-      focusFrame = 0;
+    focusFrame.schedule(() => {
       if (!alive) return;
       // Deliver the selection even if a replacement modal now owns focus.
       if (pendingPrompt) {
@@ -488,7 +489,7 @@ function OpenTerminal(
     });
     return () => {
       alive = false;
-      cancelAnimationFrame(focusFrame);
+      focusFrame.cancel();
       dialog?.close();
       model.dispose();
     };
