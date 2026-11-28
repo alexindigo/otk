@@ -22,6 +22,14 @@ for (const interruption of ["restart", "disconnect"] as const) {
     });
     await openSession(state, page, a.id);
     await openSession(state, page, b.id);
+    // The URL is accepted before task membership and the view lease settle.
+    // Cut the actual B attachment, not A's still-active prior view.
+    const currentCrumb = page.locator(".otk-session-crumb[aria-current=page]");
+    await expect(currentCrumb).toHaveAttribute("data-crumb", b.id);
+    await expect.poll(() =>
+      frames.sent.map(({ frame }) => frame).reverse()
+        .find((f) => f.t === "view.settled")?.sessionID
+    ).toBe(b.id);
 
     const identity = (frame: Frame) =>
       frame.sidecar as { build: string; instance: string };
@@ -51,8 +59,9 @@ for (const interruption of ["restart", "disconnect"] as const) {
 
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${a.id}$`));
-    await expect(page.locator(".otk-session-crumb[aria-current]"))
-      .toContainText("Back to this session");
+    // D69/D86: the last committed view stays visible while the accepted
+    // history route waits for authoritative task membership on the new socket.
+    await expect(currentCrumb).toHaveAttribute("data-crumb", b.id);
     expect(outgoing().some((f) => f.t === "view" && f.selected === a.id))
       .toBe(false);
     const connection = page.locator(
@@ -94,6 +103,8 @@ for (const interruption of ["restart", "disconnect"] as const) {
     })
       .toBe(true);
     await expect(connection).toHaveAttribute("aria-label", /: connected;/);
+    await expect(currentCrumb).toHaveAttribute("data-crumb", a.id);
+    await expect(currentCrumb).toHaveText("Back to this session");
     await expect(page.getByRole("region", { name: "Transcript", exact: true }))
       .toContainText("Session A transcript");
     expect(documents).toBe(1);

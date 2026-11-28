@@ -806,6 +806,10 @@ export default function Shell(
     saveLayout,
     panelPresentation: presentation.mode,
   });
+  const dockHost = {
+    connection: (id: string) => sidecars.connection(id),
+    selection: () => session.state.selection,
+  };
   return (
     <>
       <CommandProvider
@@ -818,6 +822,7 @@ export default function Shell(
         <ShellProvider
           reload={reload}
           ports={{
+            ...dockHost,
             now,
             theme: props.theme,
             toggles,
@@ -854,7 +859,6 @@ export default function Shell(
               openMenu: (element) => openFileMenu?.(element),
               fail,
             },
-            connection: (id) => sidecars.connection(id),
             inbox,
             approvals,
             reportFailure: fail,
@@ -887,7 +891,6 @@ export default function Shell(
             listInteraction,
             disclosures,
             work,
-            selection: () => session.state.selection,
           }}
         >
           <div
@@ -1207,6 +1210,7 @@ export default function Shell(
                                   })}
                                 >
                                   <SessionView
+                                    dockHost={dockHost}
                                     initialLoad={initialLoad()}
                                     presence={session.state.presence}
                                     projectLabel={project() &&

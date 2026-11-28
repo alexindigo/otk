@@ -27,7 +27,12 @@ test("menus.native-area-picker-approval-and-activity-consumers", {
     .toHaveText("scripted");
   for (
     const [area, expected] of [
-      [".otk-inbox-scroll", [["Add project", "Collapse projects"], appActions]],
+      // D84: programs are managed above projects in the sidebar.
+      [".otk-inbox-scroll", [[
+        "Add project",
+        "New program",
+        "Collapse projects",
+      ], appActions]],
       [".otk-panel-content", [panelActions, appActions.slice(1)]],
       [".otk-messages", [[
         "Pin as task",

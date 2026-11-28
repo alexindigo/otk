@@ -632,12 +632,13 @@ export default function ProjectTabs(props: {
         </div>
       </Show>
       <Show
-        when={trail().crumbs.some((crumb) =>
-          props.rename?.matches({
-            sidecarId: props.project.sidecarId,
-            sessionID: crumb.id,
-          }, "chip")
-        )}
+        when={props.rename?.state.invalid &&
+          trail().crumbs.some((crumb) =>
+            props.rename?.matches({
+              sidecarId: props.project.sidecarId,
+              sessionID: crumb.id,
+            }, "chip")
+          )}
       >
         <div class="otk-crumb-feedback">
           <TitleFeedback

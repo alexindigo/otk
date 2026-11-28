@@ -51,7 +51,7 @@ import { metaList } from "./ChromeMeta.tsx";
 import { bindFeedback } from "../state/feedback.ts";
 import { useSessionPorts } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
-import { useShellPorts } from "../shell/context.tsx";
+import type { ComposerDockHost } from "../registries/shell.ts";
 import { workOpenAction, workOpenTarget } from "../features/work.tsx";
 import type { ShellWork } from "../state/shell.ts";
 import SessionError from "./SessionError.tsx";
@@ -144,6 +144,7 @@ export default function SessionView(props: {
   forkNote?: import("@otk/client").ForkNote;
   onDismissForkNote?(): void;
   connected: boolean;
+  dockHost?: ComposerDockHost;
   displayMenu?: Element;
   prefs: Preferences;
   permissions: PermissionRequest[];
@@ -167,14 +168,14 @@ export default function SessionView(props: {
 }): Element {
   const writeDraft = props.onDraft;
   const sessionPorts = useSessionPorts();
-  const shell = useShellPorts();
   const { composerDocks } = useUiRegistries();
   const docks = createMemo(() =>
-    composerDocks.available(sessionPorts.supports)
+    props.dockHost ? composerDocks.available(sessionPorts.supports) : []
   );
-  const auxiliaryVisible = createMemo(() =>
-    docks().some((dock) => dock.visible(sessionPorts, shell))
-  );
+  const auxiliaryVisible = createMemo(() => {
+    const host = props.dockHost;
+    return !!host && docks().some((dock) => dock.visible(sessionPorts, host));
+  });
   const blank = () => props.presence === "empty" && !auxiliaryVisible();
   const feedbackOwner = sessionPorts?.feedback;
   const requestFeedback = bindFeedback(() => feedbackOwner);
