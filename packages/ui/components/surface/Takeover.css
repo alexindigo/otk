@@ -2,17 +2,22 @@
 /* Box: the composer's look. Height: whatever the content needs, up to the
    dock's share of the centre column; only the body's own scroller scrolls. */
 .otk-takeover {
+  --takeover-signal: var(--otk-lamp-blocked);
   --overlay-bg: var(--otk-bg-elevated);
-  --overlay-border: var(--otk-border);
+  --overlay-border: color-mix(in srgb, var(--takeover-signal) 42%, var(--otk-border));
   --overlay-radius: var(--radius-composer);
   --overlay-shadow: var(--otk-composer-shadow);
   display: flex;
   flex-direction: column;
   width: 100%;
   max-width: var(--lane-width);
-  max-height: 100%;
+  max-block-size: var(--takeover-block-limit, 100%);
   min-height: 0;
   margin-inline: auto;
+  container: takeover / inline-size;
+}
+.otk-takeover:focus-within {
+  --overlay-border: var(--otk-focus);
 }
 .otk-takeover.is-noticed {
   --overlay-radius: 0 0 var(--radius-composer) var(--radius-composer);

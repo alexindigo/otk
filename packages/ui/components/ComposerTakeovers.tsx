@@ -126,21 +126,19 @@ export default function ComposerTakeovers(
           <div class="otk-composer-reopen">
             <RequestReopen />
           </div>
-          <div class="otk-composer-frame" hidden={!hasComposer()}>
-            <ScrollRegion
-              class={["otk-composer", {
-                "is-suspended": active(),
-              }]}
-              data-takeover={active() ? "true" : "false"}
-              inert={active()}
-              hidden={!hasComposer()}
-            >
-              <div class="otk-composer-body">
-                {hasComposer() && props.children?.(active)}
-              </div>
-            </ScrollRegion>
-          </div>
-          <div class="otk-composer-takeover-layer">
+          <div class="otk-composer-slot">
+            <div class="otk-composer-frame" hidden={!hasComposer() || active()}>
+              <ScrollRegion
+                class="otk-composer"
+                data-takeover={active() ? "true" : "false"}
+                inert={active()}
+                hidden={!hasComposer()}
+              >
+                <div class="otk-composer-body">
+                  {hasComposer() && props.children?.(active)}
+                </div>
+              </ScrollRegion>
+            </div>
             <For each={available()} keyed={(item) => item.id}>
               {(item) =>
                 item().component({

@@ -73,6 +73,8 @@
   --control-size: calc(28 * var(--otk-unit));
   --form-control-size: calc(32 * var(--otk-unit));
   --send-button-size: calc(32 * var(--otk-unit));
+  --takeover-max-share: 50cqb;
+  --choice-row-block: calc(6 * var(--otk-unit));
   --control-height: var(--control-size);
   --control-border: 0px;
   --control-inner-size: calc(var(--control-height) - 2 * var(--control-border));
