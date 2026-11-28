@@ -241,7 +241,7 @@ async function nativeProjectRequest<T>(
 }
 
 test("projects.native-settings-follow-external-edits", {
-  tag: ["@projects"],
+  tag: ["@projects", "@visual"],
 }, async ({ isolatedState: state, page, browser }, info) => {
   const traffic = await wire(page);
   const session = await nativeProjectSession(state);
