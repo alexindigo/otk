@@ -96,6 +96,22 @@ export interface ReplyAgentSource {
   model?: AssistantMessage["model"];
 }
 
+/** One footer projection: the primary slot and the optional overflow slots. */
+export interface ReplyAgentSummary {
+  readonly leading?: ReplyAgentSource;
+  readonly additional: readonly ReplyAgentSource[];
+}
+
+export function replyAgentSummary(
+  message: Message,
+  segments: TranscriptReply["segments"],
+): ReplyAgentSummary {
+  const [leading, ...additional] = message.role === "assistant"
+    ? replyAgents(segments)
+    : [];
+  return { leading, additional };
+}
+
 /** Model call identity is independent of whether the call has visible prose. */
 export function replyAgents(
   segments: TranscriptReply["segments"],
@@ -166,7 +182,7 @@ export interface MessagePresentation {
     outcome?: OutcomeTime;
   };
   usage?: FooterUsage;
-  agents?: ReplyAgentSource[];
+  agentSummary?: ReplyAgentSummary;
   facts: string[];
 }
 /** Presentation authority is separate from native lifecycle evidence. Frozen
@@ -179,8 +195,8 @@ export function messagePresentation(
   footer?: { segments: TranscriptReply["segments"]; showCost?: boolean },
 ): MessagePresentation {
   const usage = footerUsage(summary);
-  const agents = message.role === "assistant" && footer
-    ? replyAgents(footer.segments)
+  const agentSummary = footer
+    ? replyAgentSummary(message, footer.segments)
     : undefined;
   const streaming = mode === "live" && message.role === "assistant" &&
     !isAssistantTerminal(message);
@@ -201,7 +217,7 @@ export function messagePresentation(
           : {}),
       },
       usage,
-      agents,
+      agentSummary,
       facts: [],
     };
   }
@@ -215,7 +231,7 @@ export function messagePresentation(
     streaming: false,
     progress: false,
     facts,
-    agents,
+    agentSummary,
     ...(usage.timing?.state === "known" ||
         message.role !== "user" && message.outcomeTime
       ? {
