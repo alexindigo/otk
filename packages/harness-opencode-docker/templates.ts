@@ -7,7 +7,7 @@ export const SHIPPED_TEMPLATE = {
   label: "opencode + Claude Code (Debian)",
   image:
     "docker.io/library/buildpack-deps@sha256:43871fe79d288129dd83926d17113fc25c44a1ef5aef1244cea470c2cf7457a7",
-  network: "host",
+  network: "pasta",
   opencode: {
     version: OPENCODE_VERSION,
     url:

@@ -156,7 +156,7 @@ export async function dockerSidecar(
         fake: {
           package: "aisdk:@ai-sdk/openai-compatible",
           settings: {
-            baseURL: `http://127.0.0.1:${provider.port}/v1`,
+            baseURL: `http://${provider.hostname}:${provider.port}/v1`,
             apiKey: "fixture",
           },
           models: { scripted: { name: "scripted" } },

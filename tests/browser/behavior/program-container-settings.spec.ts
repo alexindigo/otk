@@ -39,7 +39,7 @@ test(
     await expect(templates).toContainText(
       "OpenCode 2.2.6, Claude Code 2.1.323",
     );
-    await expect(templates).toContainText("Network: host");
+    await expect(templates).toContainText("Network: pasta");
     await expect(templates).toContainText("Mounts:");
     await expect(templates.getByRole("button")).toHaveCount(0);
     await expect(toggle).not.toBeChecked();

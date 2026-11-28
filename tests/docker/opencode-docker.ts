@@ -53,7 +53,16 @@ Deno.test("Other starts the container on restart with live shared config and pri
       "remove fixture project",
       () => Deno.remove(project, { recursive: true }),
     );
-    const fake = new FakeLlm();
+    // Pasta has a private loopback; the fake model endpoint lives on the VM LAN.
+    const interfaces = await new Deno.Command("ip", {
+      args: ["-o", "-4", "addr", "show", "scope", "global"],
+    }).output();
+    assert(interfaces.success);
+    const lan = new TextDecoder().decode(interfaces.stdout).match(
+      /\binet (10\.\d+\.\d+\.\d+)\//,
+    )?.[1];
+    assert(lan, "The disposable Docker VM must have a private LAN address");
+    const fake = new FakeLlm(lan);
     const a = await dockerSidecar(fake, project, false);
     const home = Deno.env.get("HOME")!;
     const sharedDirs = [];
@@ -226,7 +235,13 @@ Deno.test("Other starts the container on restart with live shared config and pri
     left = await connect(a.app.url);
     assertEquals(await cacheState(), cacheBefore);
     await transcript(left, original.id, "dock-test output A");
-    const inside = await verifyTerminal(a.app.url, left, original.id, project);
+    const inside = await verifyTerminal(
+      a.app.url,
+      left,
+      original.id,
+      project,
+      a.name,
+    );
 
     const aID = await a.list();
     assert(aID);
@@ -288,6 +303,7 @@ async function verifyTerminal(
   client: WsClient,
   sessionID: string,
   project: string,
+  hostname: string,
 ) {
   const transport = new TerminalSocket({
     base: new URL(url + "/api/"),
@@ -323,16 +339,23 @@ async function verifyTerminal(
     await waitFor(() => connected, Boolean, 10_000);
     const predicate = container ? "test -f" : "test ! -f";
     attachment.input(
-      new TextEncoder().encode(`${predicate} /run/.containerenv && pwd\r`),
+      new TextEncoder().encode(
+        `${predicate} /run/.containerenv && pwd${
+          container ? " && hostname" : ""
+        }\r`,
+      ),
     );
     await waitFor(
       () => output,
-      (text) =>
-        text.replace(
+      (text) => {
+        const lines = text.replace(
           // deno-lint-ignore no-control-regex -- Remove terminal mode changes before matching a complete output line.
           /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/g,
           "",
-        ).replaceAll("\r", "").split("\n").includes(project),
+        ).replaceAll("\r", "").split("\n");
+        return lines.includes(project) &&
+          (!container || lines.includes(hostname));
+      },
       12_000,
     );
     attachment.close();

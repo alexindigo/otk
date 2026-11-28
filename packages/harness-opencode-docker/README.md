@@ -3,8 +3,9 @@
 Owns one rootless Podman container around the stock OpenCode V2 harness. OTK
 starts it, waits for authenticated readiness, supplies the stock adapter with a
 private registration, restarts an unexpectedly exited container and stops it on
-shutdown. Session identifiers are unchanged. The terminal panel stays on the
-host. This is an x86-64 Linux home pilot, not an isolation boundary for
+shutdown. Session identifiers are unchanged. Terminals open on the host by
+default; **New terminal in container** opens a shell named `otk-oc-<key>`.
+This is an x86-64 Linux home pilot, not an isolation boundary for
 untrusted tools or templates.
 
 The shipped `opencode-debian` template pins the Debian image, OpenCode 2.2.6 and
@@ -16,7 +17,7 @@ Keep the top-level settings above the release tables in TOML:
 name = "home" # home.toml
 label = "Home workspaces"
 image = "docker.io/library/buildpack-deps@sha256:43871fe79d288129dd83926d17113fc25c44a1ef5aef1244cea470c2cf7457a7"
-network = "host" # Or "pasta" to publish only to loopback.
+network = "pasta" # Shipped default. "host" still shares the host network.
 mounts = ["~/Projects", "~/Documents", "~/Builds", "~/TemporaryFiles"]
 shared = ["~/.config/opencode", "~/.local/share/opencode-v2-plugins", "~/.local/state/opencode-v2"]
 readonly = []
@@ -36,6 +37,13 @@ sha256 = "604d29a6869409106b6a1110bdadcc8b72e8654a5a865d23258f938a696e348e"
 ```
 
 `mounts`, `shared`, and `readonly` bind existing directories at the same paths.
+The shipped `pasta` network gives each container its own IPv4 address in its
+network namespace and publishes only OpenCode's server port on host loopback.
+Host LAN services are reachable by their normal DNS names and addresses; no
+name overrides are installed. Services bound only to host loopback are not
+reachable in this mode. Pasta can map them to its gateway with `--map-gw`,
+which OTK does not turn on. Existing templates keep their network mode.
+
 The first workspace is the working directory. Both `mounts` and `shared` are
 **read-write**; edits and rename-replacements to shared configuration appear on
 both sides. `opencode_config`, if set, must name a file inside a mounted
