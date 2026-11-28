@@ -15,6 +15,7 @@ export default function SidebarRail(props: {
   leading?: Element;
   /** A registered panel may already own its content's scroll boundary. */
   body?: Element;
+  bodyID?: string;
   footer?: Element;
   resizer?: Element;
   bodyClass?: string;
@@ -38,6 +39,7 @@ export default function SidebarRail(props: {
       {props.leading}
       {props.body ?? (
         <ScrollRegion
+          id={props.bodyID}
           ref={props.viewport}
           class={`otk-rail-body ${props.bodyClass ?? ""}`}
         >

@@ -127,6 +127,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   ready: boolean;
   projectsReady?: boolean;
   history?: import("solid-js").Element;
+  regionID?: string;
   collapseToggle?: import("solid-js").Element;
   ref?(element: HTMLElement): void;
   onOpen(project: ProjectSelection): void;
@@ -1494,6 +1495,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       class={`otk-project-inbox${reorder.active() ? " is-reordering" : ""}`}
       label="Projects"
       side="left"
+      bodyID={props.regionID}
       collapsed={collapsed()}
       fillNarrow={programSections().length > 0}
       width={width()}

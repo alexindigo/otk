@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { tooltip } from "../components/tooltip.ts";
 import { bindSourceSelectionCopy, copyText } from "../clipboard.ts";
 import {
   attentionCount,
@@ -103,14 +102,11 @@ import TranscriptSettings from "../components/TranscriptSettings.tsx";
 import DialogHost from "../components/DialogHost.tsx";
 import ProjectInbox from "../components/ProjectInbox.tsx";
 import HistoryButtons from "../components/HistoryButtons.tsx";
+import { SurfaceDisclosure } from "../components/Disclosure.tsx";
 import RightPanel from "../components/RightPanel.tsx";
 import ProjectTabs from "../components/ProjectTabs.tsx";
 import ProjectLocation from "../features/project-chip.tsx";
-import {
-  ArrowLeftIcon,
-  PanelLeftIcon,
-  PanelRightIcon,
-} from "../components/ChromeIcons.tsx";
+import {} from "../components/ChromeIcons.tsx";
 import { SessionProvider } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import { sessionPorts } from "./session-ports.ts";
@@ -758,6 +754,18 @@ export default function Shell(
     };
   });
   const saveLayout = resources.layout;
+  const paneTarget = { projects: "otk-projects-body", panel: "otk-panel-body" };
+  const panePort = (side: keyof typeof paneTarget) => ({
+    get expanded() {
+      return side === "projects"
+        ? !layout().leftCollapsed
+        : !layout().rightCollapsed;
+    },
+    target: paneTarget[side],
+    setExpanded: () => {
+      void commands.run(`layout.${side}.toggle`).catch(fail);
+    },
+  });
   for (const side of ["projects", "panel"] as const) {
     const collapsed = () =>
       side === "projects" ? layout().leftCollapsed : layout().rightCollapsed;
@@ -771,12 +779,14 @@ export default function Shell(
       category: "Layout",
       context: { kind: side, title, order: 100 },
       enabled: () => toggles.state.ready,
-      run: () =>
-        saveLayout(
+      run: () => {
+        const expanded = collapsed();
+        return saveLayout(
           side === "projects"
-            ? { leftCollapsed: !collapsed() }
-            : { rightCollapsed: !collapsed() },
-        ),
+            ? { leftCollapsed: !expanded }
+            : { rightCollapsed: !expanded },
+        );
+      },
     }));
   }
   registerWorkCommands({ commands }, {
@@ -892,27 +902,23 @@ export default function Shell(
             data-right-collapsed={String(layout().rightCollapsed)}
           >
             <ProjectInbox
+              regionID={paneTarget.projects}
               ref={setLeftRail}
               disclosure={disclosures}
               collapseToggle={
                 <Show when={toggles.state.ready}>
-                  <button
-                    type="button"
+                  <SurfaceDisclosure
+                    mode="pane"
+                    face="left"
+                    port={panePort("projects")}
                     class="otk-icon-button otk-corner otk-corner-left"
-                    aria-label={layout().leftCollapsed
+                    label={layout().leftCollapsed
                       ? "Expand projects"
                       : "Collapse projects"}
-                    aria-expanded={layout().leftCollapsed ? "false" : "true"}
-                    {...tooltip(
-                      `Projects - ${
-                        layout().leftCollapsed ? "show" : "hide"
-                      } the Projects column.`,
-                    )}
-                    onClick={() =>
-                      void commands.run("layout.projects.toggle").catch(fail)}
-                  >
-                    <PanelLeftIcon />
-                  </button>
+                    hint={`Projects - ${
+                      layout().leftCollapsed ? "show" : "hide"
+                    } the Projects column.`}
+                  />
                 </Show>
               }
               history={
@@ -1351,35 +1357,25 @@ export default function Shell(
                 </div>
               </main>
               <RightPanel
+                regionID={paneTarget.panel}
                 presentation={presentation.mode()}
                 collapseToggle={
                   <Show when={toggles.state.ready}>
-                    <button
+                    <SurfaceDisclosure
                       ref={(el) => panelToggle = el}
-                      type="button"
-                      class={[
-                        "otk-corner otk-corner-right otk-panel-collapse",
-                        sheet() ? "otk-corner-back" : "otk-icon-button",
-                      ]}
-                      aria-label={panelToggleTitle()}
-                      aria-expanded={layout().rightCollapsed ? "false" : "true"}
-                      {...tooltip(
-                        `${panelToggleTitle()} - ${
-                          layout().rightCollapsed
-                            ? "show the right panel"
-                            : "return to the main session view"
-                        }.`,
-                      )}
-                      onClick={() =>
-                        void commands.run("layout.panel.toggle").catch(fail)}
-                    >
-                      <Show when={sheet()} fallback={<PanelRightIcon />}>
-                        <ArrowLeftIcon />
-                        <span class="otk-control-label">
-                          {panelToggleTitle()}
-                        </span>
-                      </Show>
-                    </button>
+                      mode="pane"
+                      face={sheet() ? "back" : "right"}
+                      port={panePort("panel")}
+                      class={`otk-corner otk-corner-right otk-panel-collapse ${
+                        sheet() ? "otk-corner-back" : "otk-icon-button"
+                      }`}
+                      label={panelToggleTitle()}
+                      hint={`${panelToggleTitle()} - ${
+                        layout().rightCollapsed
+                          ? "show the right panel"
+                          : "return to the main session view"
+                      }.`}
+                    />
                   </Show>
                 }
                 layout={layout()}

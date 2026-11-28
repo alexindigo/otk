@@ -129,10 +129,11 @@ export function styleBoundaryErrors(files: Map<string, string>): string[] {
           }
         }
       }
+      const importedControl = source.imported(node.name);
       if (
         /\/Disclosure(?:Toggle)?\.tsx$/.test(
-          source.imported(node.name)?.module ?? "",
-        )
+          importedControl?.module ?? "",
+        ) && importedControl?.name !== "SurfaceDisclosure"
       ) classes.forEach((c) => disclosures.add(c));
       if (
         node.name.type !== "JSXIdentifier" ||

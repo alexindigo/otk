@@ -77,8 +77,11 @@ export class TerminalBox {
     return this.runs.request(text, "confirm");
   }
   toggle(): void {
-    if (this.#mode === "closed") this.#set("docked");
-    else this.close();
+    this.setVisible(this.#mode === "closed");
+  }
+  setVisible(visible: boolean): void {
+    if (!visible) this.close();
+    else if (this.#mode === "closed") this.#set("docked");
   }
   expand(): void {
     if (this.#mode === "docked") this.#set("expanded");
