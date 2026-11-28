@@ -179,7 +179,7 @@ test.describe("plain HTTP", () => {
     },
   );
   test(
-    "messages.code-block-copy-failure-is-quiet",
+    "messages.code-block-copy-failure-reports-once-and-allows-retry",
     { tag: "@messages" },
     async ({ isolatedState: state, page }) => {
       const code = await plain(state, page);
@@ -192,7 +192,7 @@ test.describe("plain HTTP", () => {
         })
       );
       await button(code).click();
-      const { close } = await expectOtkNotice(page, {
+      const { close, card } = await expectOtkNotice(page, {
         title: "Copy code failed",
         reason: "The browser refused access to the clipboard.",
         recovery: /Select the code and press Ctrl\+C/,
@@ -200,6 +200,10 @@ test.describe("plain HTTP", () => {
         lifetime: "sticky",
       });
       await expect(button(code)).not.toHaveAccessibleDescription(/Ctrl\+C/);
+      await expect(button(code)).toBeEnabled();
+      await expect(
+        code.getByRole("button", { name: "Copy code failed", exact: true }),
+      ).toHaveCount(0);
       await expect(code.getByRole("alert")).toHaveCount(0);
       await expect(code.locator(".otk-failure-signal")).toHaveCount(0);
       expect((await code.boundingBox())!.height).toEqual(height);
@@ -207,12 +211,14 @@ test.describe("plain HTTP", () => {
         Reflect.deleteProperty(document, "execCommand")
       );
       await close.click();
+      await expect(card).toHaveCount(0);
       await button(code).click();
       await expect(button(code)).toBeVisible();
       await expect(page.locator("html")).toHaveAttribute(
         "data-copied",
         "plain HTTP\n  indented",
       );
+      await expect(card).toHaveCount(0);
     },
   );
 });

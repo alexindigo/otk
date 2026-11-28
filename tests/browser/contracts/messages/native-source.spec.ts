@@ -117,14 +117,24 @@ test("messages.native-source-loads-exactly-when-its-fold-opens", {
   });
   const retry = failed.getByRole("button", { name: "Retry", exact: true });
   await expect(retry).toBeVisible();
+  const unavailable = failed.getByText("Source unavailable", { exact: true });
+  await expect(unavailable).toBeVisible();
+  await expect(failed).not.toContainText(
+    "This source reference is no longer valid",
+  );
   await expect(failed.locator(".otk-native-preview")).toHaveCount(0);
-  // A failed result is kept too: a remount shows it without reading again.
+  const note = await card.getAttribute("data-note");
+  // A failed result is kept too: a remount shows it without reading or reporting again.
   await againToggle.click();
   await open(againToggle);
   await expect(retry).toBeVisible();
   await shoot("failed");
   expect(await page.evaluate("window.sourceReads.length")).toBe(1);
   await expect(card).not.toContainText("identical failures");
+  await expect(unavailable).toBeVisible();
+  await expect(failed.locator(".otk-native-preview")).toHaveCount(0);
+  await expect(card).toHaveCount(1);
+  await expect(card).toHaveAttribute("data-note", note!);
   // Retry is the only re-read; restored transport loads the exact source.
   await page.evaluate("window.sourceMode='pass'");
   await retry.click();

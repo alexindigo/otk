@@ -21,28 +21,39 @@ test("messages.constrained-toasts-keep-detail-and-actions-reachable", {
     });
     await expect(toast).toHaveAttribute("data-note", "other");
     const heading = toast.getByText("Target other", { exact: true });
-    const lastDetail = toast.getByText("Detail 14 for other", { exact: true });
+    const open = toast.getByRole("button", {
+      name: "Open session",
+      exact: true,
+    });
+    const panel = toast.locator(".otk-popover-panel:popover-open");
+    const start = panel.getByText("Fixture · Other", { exact: true });
+    const firstDetail = panel.getByText("Detail 1 for other", { exact: true });
+    const lastDetail = panel.getByText("Detail 14 for other", { exact: true });
     await expect(heading).toBeInViewport();
-    await expect(lastDetail).not.toBeInViewport();
+    await expect(panel).toHaveCount(0);
     const before = await toast.boundingBox();
     await trigger.click();
-    const details = toast.locator(".otk-popover-panel:popover-open");
-    await expect(details).toBeVisible();
+    await expect(panel).toBeVisible();
+    await expect(start).toBeInViewport();
     await expect(lastDetail).not.toBeInViewport();
-    await details.getByText("Detail 1 for other", { exact: true }).hover();
+    await start.hover();
     await page.mouse.wheel(0, 2000);
     await expect(lastDetail).toBeInViewport();
-    await expect(details.getByText("Detail 1 for other", { exact: true }))
-      .not.toBeInViewport();
+    await expect(firstDetail).not.toBeInViewport();
     expect(await toast.boundingBox()).toEqual(before);
     await page.screenshot({
       path: info.outputPath(`toast-constrained-${theme}.png`),
     });
+    await page.mouse.wheel(0, -2000);
+    await expect(start).toBeInViewport();
     await page.keyboard.press("Escape");
+    await expect(panel).toHaveCount(0);
     await expect(trigger).toBeFocused();
-    await toast.getByRole("button", { name: "Open session", exact: true })
-      .click();
+    await expect(heading).toBeInViewport();
+    await expect(open).toBeInViewport();
+    await open.click();
     await expect(page.locator("[data-toast-view]")).toHaveText("other");
+    await expect(close).toBeInViewport();
     await close.click();
     await expect(toast).toHaveCount(0);
     await expect(stack.locator('[data-note="refused"]')).toHaveCount(1);
@@ -180,14 +191,23 @@ test("messages.public-ui-action-controls-never-end-silently", {
     kind: "error",
   });
   await expect(action("Open unobserved").getByRole("alert")).toHaveCount(0);
+  await expect(action("Open unobserved")).not.toContainText(
+    "The fixture view did not open.",
+  );
   await unobserved.close.click();
   await button("Open failing").click();
   await expectOtkNotice(page, {
     title: "Open failing failed",
     reason: "OTK has no further details",
+    recovery: "Choose the fixture again",
     lifetime: "sticky",
     kind: "error",
+    inspectDetails: async (details) => {
+      await expect(details).not.toContainText("fixture rejection");
+    },
   });
+  await expect(action("Open failing").locator(".otk-feedback-status"))
+    .toHaveCount(0);
   await expect(button("Open failing")).toBeEnabled();
   // Unavailable is disabled with its reason; a self-target is not offered.
   await expect(button("Open closed")).toBeDisabled();
@@ -208,55 +228,51 @@ test(
     const url = new URL(state.url);
     url.searchParams.set("action-toasts", "");
     await page.goto(url.href);
-    const toast = (id: string) => page.locator(`.otk-toast[data-note="${id}"]`);
-    await expect(
-      toast("current").getByRole("button", {
-        name: "Open session",
-        exact: true,
-      }),
-    ).toHaveCount(0);
-    await toast("refused").getByRole("button", {
-      name: "Open session",
-      exact: true,
-    }).click();
-    const refused = () =>
-      expectOtkNotice(page, {
+    const stack = page.getByRole("region", { name: "Notifications" });
+    const toast = (id: string) => stack.locator(`[data-note="${id}"]`);
+    const view = page.locator("[data-toast-view]");
+    const name = { name: "Open session", exact: true };
+    const open = (id: string) => toast(id).getByRole("button", name);
+    const expectCurrent = async (id: string, label: string) => {
+      await expect(view).toHaveText(id);
+      await expect(toast(id).getByText(`Fixture · ${label}`, { exact: true }))
+        .toBeVisible();
+      await expect(open(id)).toHaveCount(0);
+      await expect(toast(id).getByRole("link", name)).toHaveCount(0);
+    };
+    const expectRefusal = async (id: string) => {
+      const failure = await expectOtkNotice(page, {
         title: "Open session failed",
         reason:
           "The requested view did not open. Your current view and input were kept.",
         kind: "error",
         lifetime: "sticky",
+        inspectDetails: async (details) => {
+          await expect(details.getByText("Open session", { exact: true }))
+            .toBeVisible();
+        },
       });
-    const rejected = await refused();
-    await expect(toast("refused")).not.toContainText("did not open");
-    await rejected.close.click();
-    await expect(page.locator("[data-toast-view]")).toHaveText("current");
-    await toast("other").getByRole("button", {
-      name: "Open session",
-      exact: true,
-    }).click();
-    await expect(page.locator("[data-toast-view]")).toHaveText("other");
-    await expect(
-      toast("other").getByRole("button", { name: "Open session", exact: true }),
-    ).toHaveCount(0);
+      await expect(failure.card.getByRole("link", name))
+        .toHaveAttribute("href", `#/local/${id}`);
+      await expect(toast(id)).not.toContainText("did not open");
+      await failure.close.click();
+    };
+    await expectCurrent("current", "Current");
+    await open("refused").click();
+    await expectRefusal("refused");
+    await expect(view).toHaveText("current");
+    await open("other").click();
+    await expectCurrent("other", "Other");
     await page.getByRole("button", { name: "Hide session view", exact: true })
       .click();
     await expect(page.locator("[data-toast-settings]")).toBeVisible();
-    await toast("other").getByRole("button", {
-      name: "Open session",
-      exact: true,
-    }).click();
-    const notShown = await refused();
-    await expect(toast("other")).not.toContainText("did not open");
-    await notShown.close.click();
-    await expect(page.locator("[data-toast-view]")).toHaveCount(0);
+    await open("other").click();
+    await expectRefusal("other");
+    await expect(view).toHaveCount(0);
     await page.getByRole("button", { name: "Allow session view", exact: true })
       .click();
-    await toast("other").getByRole("button", {
-      name: "Open session",
-      exact: true,
-    }).click();
-    await expect(page.locator("[data-toast-view]")).toHaveText("other");
+    await open("other").click();
+    await expectCurrent("other", "Other");
     await expect(page.locator("[data-toast-settings]")).toHaveCount(0);
   },
 );
