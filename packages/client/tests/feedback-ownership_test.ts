@@ -187,3 +187,47 @@ Deno.test("late bookkeeping preserves a local Send outcome until a new primary i
     await visit;
   }
 });
+
+Deno.test("saved-branch requests leave presentation to archive recovery", async () => {
+  const rpc = new Rpc(() => {}), owner = "tstv1-one";
+  rpc.requests.connect({
+    id: crypto.randomUUID(),
+    expiresAt: Date.now() + 60000,
+  }, 64);
+  const sink = rpc.feedback(owner);
+  try {
+    const operation = rpc.start("savedBranches.begin", {
+      profile: crypto.randomUUID(),
+      id: crypto.randomUUID(),
+      sessionID: owner,
+      boundary: "earlier-prompt",
+      created: 1,
+    });
+    const result = operation.result.catch((cause) => cause);
+    const pending = sink.current();
+    rpc.receive({
+      t: "request.result",
+      ref: operation.state.ref,
+      seq: 1,
+      outcome: {
+        ok: false,
+        error: {
+          code: "archive.unavailable",
+          retry: "none",
+          diagnosticID: "rpc",
+        },
+      },
+    });
+    const cause = await result;
+    assertEquals(cause instanceof RequestFailure, true);
+    assertEquals(operation.state.error?.diagnosticID, "rpc");
+
+    sink.fail({ kind: "error", text: "Keep without a saved copy" });
+    assertEquals(sink.current()?.text, "Keep without a saved copy");
+    sink.clear();
+    assertEquals(sink.current(), undefined, "No duplicate transport failure");
+    assertEquals(pending, undefined, "No generic archive progress notice");
+  } finally {
+    rpc.requests.stop();
+  }
+});
