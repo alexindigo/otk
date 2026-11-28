@@ -287,6 +287,8 @@
   grid-template-rows: 1fr var(--tree-icon-size) 1fr;
 }
 .otk-tree-row.has-span-trigger {
+  /* A nested record trail measures against the heading, not itself. */
+  container: record-row / inline-size;
   --tree-trail-min: min-content;
 }
 .otk-tree-frame > .otk-tree-trail-slot {

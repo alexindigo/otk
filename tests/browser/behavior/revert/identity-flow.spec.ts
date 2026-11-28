@@ -155,8 +155,9 @@ test("revert.identity-confirmation-preservation-and-in-flow-geometry", {
   await capture("staging");
   frames.release();
   frames.hold((frame, request) =>
-    frame.t === "request.result" && request?.method === "history.messages"
+    frame.t === "request.result" && request?.method === "savedBranches.capture"
   );
+  await expect.poll(() => frames.held.length).toBeGreaterThan(0);
   await expect(page.locator(".otk-revert-group")).toContainText("Saving copy");
   await expect(input).toHaveValue("Boundary prompt restored to the composer");
   await capture("saving");

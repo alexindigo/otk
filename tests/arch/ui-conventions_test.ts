@@ -78,6 +78,17 @@ Deno.test("UI convention: one Work owner per fact and intent", async () => {
   assertEquals(workLogErrors(await productionSources()), []);
 });
 
+Deno.test("UI convention: only disclosure groups reserve a tree continuation gap", async () => {
+  const css = await Deno.readTextFile(
+    "packages/ui/components/ActivityGroup.css",
+  );
+  assertEquals(
+    rules(css).filter(({ declarations }) => declarations.has("--tree-row-gap"))
+      .map(({ selector }) => selector),
+    [".otk-activity-group.has-disclosure"],
+  );
+});
+
 function stopGlyphErrors(files: ReadonlyMap<string, string>): string[] {
   return [...files].flatMap(([path, text]) => {
     if (

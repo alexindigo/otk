@@ -4,12 +4,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import {
-  prompt,
-  revealAcquired,
-  scrollTranscript,
-} from "../../pages/transcript.ts";
-import { messages } from "../../pages/composer.ts";
+import { revealAcquired, scrollTranscript } from "../../pages/transcript.ts";
+import { messages, prompt as promptInput } from "../../pages/composer.ts";
+import { send } from "../../pages/primary-action.ts";
 import { pick, rightClick } from "../../pages/menus.ts";
 import { archiveFault, heldSend } from "./archive-fixture.ts";
 
@@ -47,7 +44,11 @@ test("revert.review-flow", {
       "Full reply to " + text.slice(0, 30) +
       ".\n\nThe complete earlier record stays readable after reverting.",
     ]);
-    await prompt(page, text);
+    // Issue 2.143 guards Enter immediately after apostrophe input. This
+    // journey needs the exact prompt bytes, not the keyboard admission path.
+    await promptInput(page).fill(text);
+    await expect(send(page)).toHaveAccessibleName("Send");
+    await send(page).click();
     await expect(page.locator(".otk-messages")).toContainText(
       "Full reply to " + text.slice(0, 30),
     );
@@ -188,8 +189,9 @@ test("revert.review-flow", {
   await expect(group).toContainText("Reverting");
   frames.release();
   frames.hold((frame, req) =>
-    frame.t === "request.result" && req?.method === "history.messages"
+    frame.t === "request.result" && req?.method === "savedBranches.capture"
   );
+  await expect.poll(() => frames.held.length).toBeGreaterThan(0);
   await expect(group).toContainText("Saving copy");
   await capture("saving");
   frames.release();
