@@ -609,12 +609,20 @@ export class EntityStates {
     const counts = this.#own.get(id);
     const session = this.#states.get(entityKey("session", id));
     const run = session?.evidence?.nativeRun ? session.evidence.run : undefined;
+    // The shell roster already contains only current work owned by this session.
+    // Its clock contributes without turning shell work into a model execution.
+    let start = run?.endedAt === undefined ? run?.startedAt : undefined;
+    for (const shell of session?.shells?.items ?? []) {
+      if (shell.startedAt !== undefined) {
+        start = Math.min(start ?? Infinity, shell.startedAt);
+      }
+    }
     return {
       counts: counts ? { ...counts } : own("none", false),
       dependencies: session?.dependencies ?? 0,
       graced: this.#graced.has(id) ? 1 : 0,
       requests: this.#graced.get(id) ?? [],
-      runStartedAt: run?.endedAt === undefined ? run?.startedAt : undefined,
+      runStartedAt: start,
     };
   }
   /** Move the existing contribution before applying any change in its value. */
