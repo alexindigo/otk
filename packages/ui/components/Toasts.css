@@ -16,12 +16,9 @@
 }
 .otk-toast-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--control-size);
+  grid-template-columns: var(--control-size) minmax(0, 1fr) var(--control-size);
   align-items: start;
   gap: var(--space-1) var(--space-2);
-}
-.otk-toast.has-lead .otk-toast-row {
-  grid-template-columns: var(--control-size) minmax(0, 1fr) var(--control-size);
 }
 .otk-toast-lead {
   display: grid;
@@ -55,11 +52,8 @@
   text-decoration: underline;
 }
 .otk-toast-more {
-  grid-column: 1 / -1;
+  grid-column: 2 / -1;
   min-inline-size: 0;
-}
-.otk-toast.has-lead .otk-toast-more {
-  grid-column-start: 2;
 }
 .otk-toast-foot,
 .otk-toast-foot-actions {
@@ -73,15 +67,6 @@
 }
 .otk-toast-action {
   font-size: var(--text-meta);
-}
-.otk-toast-row > .otk-toast-failure {
-  grid-column: 1 / 3;
-  --failure-heading-size: var(--control-size);
-  --failure-heading-align: center;
-}
-.otk-toast-failure-action {
-  text-align: end;
-  min-inline-size: 0;
 }
 .otk-toasts-pager {
   /* The paging control borrows the cards' width; it never widens the cards. */
@@ -106,7 +91,7 @@
 @container transcript-stage (inline-size < 28rem) {
   .otk-toasts.is-layer {
     justify-self: var(--toast-narrow-alignment, center);
-    max-inline-size: 50vi;
+    max-inline-size: stretch;
   }
 }
 .otk-toast-location {
@@ -130,4 +115,14 @@
 .otk-toast-location .otk-toast-target {
   display: inline-block;
   color: inherit;
+}
+.otk-toast-body,
+.otk-toast-details p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.otk-toast-details {
+  display: grid;
+  gap: var(--space-1);
+  max-block-size: 32vb;
 }

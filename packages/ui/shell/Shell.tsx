@@ -167,6 +167,7 @@ export default function Shell(
     policy: props.policy,
     build: props.build,
     confirm: confirmCommand,
+    reportOperation: (report) => notifications.report(report),
     promptCommitted: (message) => recentModel(message),
   });
   const {
@@ -192,7 +193,6 @@ export default function Shell(
     fail: (cause) => navigation.fail(cause),
   });
   const settings = () => navigation.state.settings;
-  const error = () => navigation.state.error;
   const project = () => navigation.state.project;
   const { fail, navigate, openProject } = navigation;
   const target = (direction: "back" | "forward") =>
@@ -371,9 +371,6 @@ export default function Shell(
       ] as const,
     () => notifications.update(),
   );
-  createEffect(() => error(), (text) => {
-    if (text) notifications.error(text);
-  });
   for (
     const command of [
       {
@@ -760,6 +757,7 @@ export default function Shell(
       <CommandProvider
         commands={commands}
         keyboard={keyboard}
+        reportOperation={notifications.report}
         failureOwned={(cause) =>
           resources.ownsFailure?.(cause) || terminalRunFailureOwned(cause)}
       >

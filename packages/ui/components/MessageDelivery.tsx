@@ -30,7 +30,8 @@ export default function MessageDelivery(
             singleLine
             feedback={value().feedback
               ? {
-                ...value().feedback!,
+                kind: "info",
+                text: "Awaiting message confirmation",
                 action: {
                   label: "Reload this session's latest messages",
                   description:

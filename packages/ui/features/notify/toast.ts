@@ -70,7 +70,10 @@ export function registerToastChannel(
     },
     deliver(note, delivery) {
       cancelExpiry(note.id);
-      if (note.kind === "info" || note.kind === "done") {
+      if (
+        note.lifetime === "timed" ||
+        !note.lifetime && (note.kind === "info" || note.kind === "done")
+      ) {
         const expiry = { delivery };
         timers.set(note.id, expiry);
         schedule(expiry);

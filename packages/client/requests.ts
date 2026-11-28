@@ -120,6 +120,7 @@ export class RequestTracker {
   }
   #pending = new Map<string, Pending>();
   #listeners = new Set<() => void>();
+  #operationListeners = new Set<(state: Readonly<OperationState>) => void>();
   #window?: RequestWindow;
   #batch = 0;
   #connected = false;
@@ -259,6 +260,13 @@ export class RequestTracker {
     }
   }
   #publish(item: Pending): void {
+    for (const listener of this.#operationListeners) {
+      try {
+        listener(item.state);
+      } catch (cause) {
+        this.options.diagnostic?.(cause);
+      }
+    }
     this.#save();
     for (const listener of new Set([...item.listeners, ...this.#listeners])) {
       try {
@@ -775,6 +783,10 @@ export class RequestTracker {
   subscribe(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+  observeOperations(listener: (state: Readonly<OperationState>) => void): () => void {
+    this.#operationListeners.add(listener);
+    return () => this.#operationListeners.delete(listener);
   }
   dismissFeedback(state: Readonly<OperationState>): void {
     const item = this.#pending.get(state.ref.key);

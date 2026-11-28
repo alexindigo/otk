@@ -68,7 +68,6 @@ import {
   revertPresentation,
   revertRecordKey,
   savedBranchMatches,
-  sessionComposerFeedback,
   sessionResult,
   type SessionUsageOwner,
   type TranscriptOwner,
@@ -201,14 +200,10 @@ export default function SessionView(props: {
   const projection = () => props.transcript?.state ?? fallback();
   const messageIDs = createMemo(() => new Set(projection().messageIDs));
   const hasRecord = (id: string) => messageIDs().has(id);
-  const feedback = createMemo(() =>
-    sessionComposerFeedback(
-      props.diagnostics,
-      failureTarget(),
-      rollbackPresentation().feedback,
-      hasRecord,
-    )
-  );
+  const feedback = createMemo(() => {
+    const value = rollbackPresentation().feedback;
+    return value?.failure || value?.kind === "error" ? undefined : value;
+  });
   const rollbackState = () => rollbackPresentation().state;
   const revertRecords = createRevertRecordProjection();
   const displayedRecords = createMemo(() =>
@@ -811,7 +806,8 @@ export default function SessionView(props: {
                           >
                             <PaneState
                               feedback={{
-                                ...errorFeedback(props.error)!,
+                                kind: "info",
+                                text: "Messages unavailable",
                                 action: {
                                   label: "Retry messages",
                                   description:
@@ -867,7 +863,8 @@ export default function SessionView(props: {
                             >
                               <PaneState
                                 feedback={{
-                                  ...errorFeedback(props.error)!,
+                                  kind: "info",
+                                  text: "Messages unavailable",
                                   action: {
                                     label: "Retry messages",
                                     description:

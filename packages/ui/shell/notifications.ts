@@ -5,17 +5,20 @@ import {
   type Disclosures,
   type EntityStateStore,
   type EntryChanges,
-  failureNote,
   LOCAL_SIDECAR,
   type Note,
   notificationFailure,
   NotificationHub,
   notificationPolicy,
   NotificationTriggers,
+  operationFailure,
+  operationFailureNote,
+  type OperationReportPort,
   oldestPermission,
   permissionNoteDetail,
   permissionVisible,
   requestIdle,
+  RequestFailure,
   type Selection,
   serverNote,
   type ServerResources,
@@ -108,10 +111,19 @@ export function applicationNotifications(input: {
       title,
       actions: [],
     });
-  const fail = (error: unknown, facts?: FailureFacts) => {
-    const note = failureNote(error, facts);
-    if (note) hub.publish(note);
+  const receiptsByOccurrence = new Map<string, Note>();
+  const report: OperationReportPort = (value) => {
+    const note = operationFailureNote(value);
+    if (!note || receiptsByOccurrence.has(note.id)) return;
+    const target = note.operation;
+    const location = target && input.locate?.({
+      sidecar: target.sidecarId ?? LOCAL_SIDECAR,
+      session: target.sessionID ?? "",
+    }, target);
+    receiptsByOccurrence.set(note.id, hub.publish({ ...note, location }));
   };
+  const fail = (error: unknown, facts?: FailureFacts) =>
+    report(operationFailure(error, { facts }));
   const target = (sidecarId: string, sessionID: string) => ({
     sidecarId,
     sessionID,
@@ -311,21 +323,25 @@ export function applicationNotifications(input: {
     os,
     update,
     info: (text: string) => message(text),
+    report,
     error: fail,
     servers: servers.update,
     receive(sidecar: string, frame: ServerFrame) {
       if (!observed.has(sidecar)) {
-        observed.set(
+        const offEntries = input.observeEntries(
           sidecar,
-          input.observeEntries(
-            sidecar,
-            (changes) => triggers.entriesChanged(sidecar, changes),
-          ),
+          (changes) => triggers.entriesChanged(sidecar, changes),
         );
+        const offRequests = input.connection(sidecar).requests.observeOperations((state) => {
+          if (state.phase === "failed" && state.error) {
+            fail(new RequestFailure(state.error), { target: { sidecarId: sidecar } });
+          }
+        });
+        observed.set(sidecar, () => { offEntries(); offRequests(); });
       }
       if (frame.t === "welcome") {
         triggers.reset(sidecar);
-        hub.removeSidecar(sidecar, (note) => !!notificationFailure(note));
+        hub.removeSidecar(sidecar, (note) => !!note.operation || !!notificationFailure(note));
       }
       if (frame.t === "error") {
         fail(frame, {
@@ -341,6 +357,9 @@ export function applicationNotifications(input: {
       }
     },
     remove(sidecar: string) {
+      for (const [key, receipt] of receiptsByOccurrence) {
+        if (receipt.operation?.sidecarId === sidecar) receiptsByOccurrence.delete(key);
+      }
       servers.remove(sidecar);
       hub.retract(`storage/${sidecar}`);
       observed.get(sidecar)?.();
@@ -362,6 +381,7 @@ export function applicationNotifications(input: {
       };
     },
     stop() {
+      receiptsByOccurrence.clear();
       triggers.stop();
       for (const stop of observed.values()) stop();
       observed.clear();

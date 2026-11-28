@@ -3,6 +3,7 @@ import {
   errorFeedback,
   type FailureValue,
   failureValue,
+  operationFailure,
 } from "./failure-features.ts";
 import type { ProjectLocation, TaskRecord } from "@otk/protocol";
 import {
@@ -154,6 +155,7 @@ export function createShellNavigation(o: {
   confirm(message: string): boolean | Promise<boolean>;
   environment?: NavigationEnvironment;
   factory?: StateFactory;
+  reportOperation?: import("./failure-features.ts").OperationReportPort;
 }): ShellNavigation {
   const { resources, actions, guard, session } = o;
   const store = (o.factory ?? createState)<ShellNavigationState>({
@@ -170,6 +172,10 @@ export function createShellNavigation(o: {
     return entry && !entry.page ? projectRoute(entry.hash) : undefined;
   };
   const fail = (error: unknown): void => {
+    if (o.reportOperation) {
+      o.reportOperation(operationFailure(error));
+      return;
+    }
     if (resources.ownsFailure?.(error)) return;
     store.update((draft) => {
       draft.error = failureValue(error);
@@ -529,7 +535,12 @@ export function createShellNavigation(o: {
             navigate({ sidecarId, sessionID: created.id });
           }
         } catch (error) {
-          if (intent === revision) fail(error);
+          if (o.reportOperation) {
+            o.reportOperation(operationFailure(error, {
+              facts: { actionLabel: "Creating session", target: { sidecarId, directory } },
+              taskID: task?.id,
+            }));
+          } else if (intent === revision) fail(error);
         }
       },
     );

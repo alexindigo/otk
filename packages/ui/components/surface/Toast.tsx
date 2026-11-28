@@ -6,14 +6,13 @@ import Surface from "./Surface.tsx";
 export default function Toast(props: {
   id: string;
   kind: string;
-  lead?: boolean;
   signal?: "error" | "info";
   onHold?(held: boolean): void;
   children: Element;
 }): Element {
   return (
     <article
-      class={["otk-toast", { "has-lead": props.lead }]}
+      class="otk-toast"
       data-note={props.id}
       data-kind={props.kind}
       onMouseEnter={() => props.onHold?.(true)}
