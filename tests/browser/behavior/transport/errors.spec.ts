@@ -17,10 +17,23 @@ async function errorConsumer(
   expect(snapshot.error).toBeTruthy();
   expect(snapshot.errorState).toBeDefined();
   const current = snapshot.errorState!;
-  await expect(page.locator(".otk-session-error")).toHaveAttribute(
-    "data-error-revision",
-    String(current.revision),
+  const nativeRecord = current.observations.some((item) =>
+    item.source === "event"
   );
+  const indicator = page.locator(".otk-session-error");
+  if (nativeRecord) {
+    await expect(indicator).toHaveAttribute(
+      "data-error-revision",
+      String(current.revision),
+    );
+  } else {
+    // The fixture injects an HTTP observation, not a browser-owned request.
+    // D87 does not invent an app operation or duplicate external evidence.
+    await expect(indicator).toHaveCount(0);
+    await expect(
+      page.getByRole("region", { name: "Notifications" }).getByRole("alert"),
+    ).toHaveCount(0);
+  }
   // Both exposed diagnostics must agree with the same normal query snapshot.
   await expect.poll(() =>
     frames.received.some((frame) => {
@@ -49,6 +62,7 @@ async function errorConsumer(
     { entries: { id: string; attention: { error?: string } }[] }
   >()).entries.find((entry) => entry?.id === id)!;
   expect(entry.attention.error).toBe(snapshot.error);
+  if (!nativeRecord) return snapshot;
   await expect(
     page.locator(`[data-session="${id}"] [aria-label="Session error"]`),
   ).toHaveAttribute("title", "The agent reported a session failure");
@@ -104,10 +118,7 @@ async function reload(
   expect(await page.evaluate(() => performance.timeOrigin)).toBeGreaterThan(
     origin,
   );
-  await expect(page.locator(".otk-session-error")).toHaveAttribute(
-    "data-error-revision",
-    String(expected.errorState!.revision),
-  );
+  await expect(page.locator("textarea[name=prompt]")).toBeVisible();
   const reloaded = await errorConsumer(state, page, frames, id);
   expect(reloaded.errorState).toEqual(expected.errorState);
   expect(reloaded.error).toBe(expected.error);
@@ -161,7 +172,10 @@ for (const kind of ["http", "event", "late-http"] as const) {
             sessionID: session.nativeID,
           });
         }
-        await expect(page.locator(".otk-session-error")).toBeVisible();
+        await expect.poll(async () =>
+          (await state.product("session.get", { sessionID: session.id }))
+            .errorState?.observations.length
+        ).toBe(1);
         let snapshot = await errorConsumer(state, page, frames, session.id);
         expect(snapshot.errorState!.observations).toHaveLength(1);
         const observation = snapshot.errorState!.observations[0];
