@@ -172,9 +172,21 @@ export function applicationNotifications(input: {
       : undefined;
     if (value.recover) recovery.set(note.id, value.recover);
     if (value.discard) recovery.set(`${note.id}/discard`, value.discard);
+    const dismissAction = value.dismiss && {
+      label: "Dismiss notification",
+      command: "notification.recover-operation",
+      args: `${note.id}/dismiss`,
+    };
+    if (dismissAction && value.dismiss) {
+      recovery.set(dismissAction.args, {
+        label: dismissAction.label,
+        run: value.dismiss,
+      });
+    }
     const next = {
       ...note,
       location,
+      dismissAction,
       actions: [
         ...note.actions,
         ...(reveal ? [reveal] : []),
@@ -198,9 +210,16 @@ export function applicationNotifications(input: {
       hub.publish(next);
     receiptsByOccurrence.set(note.id, published);
     return () => {
+      if (
+        receiptsByOccurrence.get(note.id)?.dismissalKey !== note.dismissalKey
+      ) {
+        return;
+      }
+      receiptsByOccurrence.delete(note.id);
       recovery.delete(note.id);
       recovery.delete(`${note.id}/discard`);
-      if (receiptsByOccurrence.has(note.id)) hub.retract(note.id);
+      recovery.delete(`${note.id}/dismiss`);
+      hub.retract(note.id);
     };
   };
   const enrich = (sidecar: string) => {

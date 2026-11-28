@@ -140,6 +140,77 @@ function localSend() {
   };
 }
 
+Deno.test("an interrupted local send is not checkpointed again and its draft survives reload", async () => {
+  const drafts = createDrafts();
+  const key = "server/opcv2-root";
+  const value: Draft = { input: "Unsent text", chips: [], mode: "normal" };
+  drafts.writer(key)(value);
+  const capture = drafts.captureSend(key, value);
+  const outcome = capture.take("message", () => {})!;
+  const first = fixture(undefined, undefined, "missing");
+  assertEquals(
+    (await first.owner.restore(
+      {
+        id: "interrupted",
+        messageID: "message",
+        phase: "preparing",
+        forwarded: false,
+        attempted: false,
+      },
+      undefined,
+      { outcome },
+    )).kind,
+    "refused",
+  );
+  assertEquals(first.notices.size, 1);
+
+  const second = fixture(undefined, undefined, "missing");
+  for (const saved of first.owner.snapshot()) await second.owner.restore(saved);
+  const restored = createDrafts();
+  restored.restore(drafts.snapshot());
+  assertEquals(restored.current(key), value);
+  assertEquals(restored.pendingSends(), []);
+  assertEquals(second.notices.size, 0);
+  first.owner.stop();
+  second.owner.stop();
+});
+
+Deno.test("a restored queue entry for a missing session never runs or rearms", async () => {
+  const owner = fixture(undefined, undefined, "missing");
+  const missing = Promise.withResolvers<boolean>();
+  let actions = 0;
+  const outcome = owner.owner.restore(
+    {
+      id: "queued",
+      phase: "queued",
+      messageID: "queued-message",
+      forwarded: false,
+      attempted: false,
+    },
+    undefined,
+    undefined,
+    () => {
+      actions++;
+      return Promise.resolve(null);
+    },
+    {
+      prompt: { sessionID: "opcv2-root", parts: [], mode: "normal" },
+      ready: () => "unknown",
+      missingOnRestore: () => missing.promise,
+    },
+  );
+  assertEquals(owner.notices.size, 0);
+  missing.resolve(true);
+  assertEquals((await outcome).kind, "refused");
+  assertEquals(owner.notices.size, 1);
+  assertEquals(owner.owner.snapshot(), []);
+  owner.notices.get("queued")?.dismiss?.();
+  assertEquals(owner.notices.size, 0);
+  assertEquals(owner.owner.presentation("queued-message"), undefined);
+  assertEquals(actions, 0);
+  owner.owner.stop();
+});
+
 Deno.test("an idle handoff that the native queues keeps its identity and cannot be recalled or dispatched twice", async () => {
   let runnable = false, running = true, turns = 0;
   let wake = () => {};

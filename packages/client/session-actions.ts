@@ -8,7 +8,7 @@ import type {
   PromptInput,
   PromptPart,
 } from "@otk/protocol";
-import { entityKey } from "@otk/protocol";
+import { entityKey, isSessionID } from "@otk/protocol";
 import { sessionEvidence, sessionRunning } from "./entity-state.ts";
 import type { SessionActivity } from "./primary-action.ts";
 import type { CurrentClient } from "./current.ts";
@@ -40,6 +40,7 @@ import {
   type PendingSend,
 } from "./pending-send.ts";
 import { refusedSend, type SendOutcome } from "./send-outcome.ts";
+import { RequestFailure } from "./failures.ts";
 
 export interface SessionActions {
   delivery(target: Selection): SessionDelivery;
@@ -332,7 +333,7 @@ export function createSessionActions(o: {
     prompt,
     ready() {
       if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
-        return "runnable";
+        return "unavailable";
       }
       const connection = resources.sidecars.connection(target.sidecarId);
       if (!resources.linked(target.sidecarId) || compacting(target)) {
@@ -349,6 +350,21 @@ export function createSessionActions(o: {
           : "wait";
       }
       return evidence ? "runnable" : "unknown";
+    },
+    async missingOnRestore() {
+      if (!isSessionID(target.sessionID)) return true;
+      if (resources.entry(target.sidecarId, target.sessionID)) return false;
+      try {
+        await resources.sidecars.connection(target.sidecarId).rpc.call(
+          "session.get",
+          { sessionID: target.sessionID, purpose: "send" },
+          { presentation: "delivery" },
+        );
+        return false;
+      } catch (cause) {
+        return cause instanceof RequestFailure &&
+          cause.failure.facts?.status === 404;
+      }
     },
   });
   const resumeOperation = (

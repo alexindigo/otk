@@ -58,7 +58,9 @@ const waitForIdle = Symbol("wait for native idle");
 export interface QueueAdmission {
   readonly prompt: PromptInput;
   /** Current facts, not the selected tab or any later editable input. */
-  ready(): "wait" | "runnable" | "steer" | "unknown";
+  ready(): "wait" | "runnable" | "steer" | "unknown" | "unavailable";
+  /** A cold catalog is not proof of absence. Check the exact restored target. */
+  missingOnRestore?(): Promise<boolean>;
 }
 export interface DeliveryReceipt {
   id: string;
@@ -190,6 +192,13 @@ export function createSessionDelivery(input: {
     record.retractFailure = undefined;
     if (!input.reportOperation) input.notice?.(record.id);
   };
+  const retireFailure = (record: Record) => {
+    if (!current(record) || record.phase !== "failed") return;
+    records.delete(record.id);
+    clearNotice(record);
+    if (record.messageID) transcript?.cancelSend?.(record.messageID);
+    changed();
+  };
   const nativePrompt = (record: Record) => {
     const id = record.messageID;
     const message = id
@@ -228,19 +237,29 @@ export function createSessionDelivery(input: {
     }
     const shown = presentFailure(record.failure, { surface: "notification" });
     const recovery = record.custody?.recovery?.();
+    const dismiss = record.failure.code === "send.not-submitted"
+      ? () => retireFailure(record)
+      : undefined;
     const recover = (run: () => void) => () => {
       run();
-      clearNotice(record);
-      changed();
+      if (dismiss) dismiss();
+      else {
+        clearNotice(record);
+        changed();
+      }
     };
     const action = record.phase === "unconfirmed" && !record.stopUnconfirmed
       ? { label: "Check send", run: () => check(record) }
       : recovery
-      ? { label: "Recover draft", run: recovery.run }
+      ? {
+        label: "Recover draft",
+        run: dismiss ? recover(recovery.run) : recovery.run,
+      }
       : undefined;
     return {
       ...shown,
       action,
+      dismiss,
       secondaryAction: recovery &&
         { label: "Discard draft", run: recover(recovery.discard) },
     };
@@ -252,6 +271,7 @@ export function createSessionDelivery(input: {
       facts: { target: input.target },
       recover: value.action,
       discard: value.secondaryAction,
+      dismiss: value.dismiss,
     };
     return input.reportOperation(
       value.failure?.value.code === "send.not-submitted"
@@ -334,6 +354,15 @@ export function createSessionDelivery(input: {
     publishFailure(record);
     changed();
     schedule();
+  };
+  const interruptedBeforeDispatch = (record: Record, reason: string) => {
+    record.action = undefined;
+    record.exchange.resolve();
+    fail(record, {
+      kind: "refused",
+      reason,
+      failure: sendFailure(record, "send.not-submitted", reason),
+    });
   };
   const attempt = (record: Record) => {
     if (
@@ -462,6 +491,7 @@ export function createSessionDelivery(input: {
     !terminal(record) && (record.phase !== "started" || !settledTurn(record));
   const eligibility = (record: Record): ReturnType<QueueAdmission["ready"]> => {
     const ready = record.queue?.ready() ?? "runnable";
+    if (ready === "unavailable") return ready;
     if (ready === "wait" || ready === "unknown" && record.phase === "queued") {
       return "wait";
     }
@@ -487,7 +517,12 @@ export function createSessionDelivery(input: {
       scheduled = false;
       for (const record of records.values()) {
         if (!record.action || record.withdrawal) continue;
-        if (eligibility(record) === "wait") break;
+        const ready = eligibility(record);
+        if (ready === "wait") break;
+        if (ready === "unavailable") {
+          interruptedBeforeDispatch(record, "The session is unavailable.");
+          continue;
+        }
         launch(record);
         break;
       }
@@ -515,6 +550,10 @@ export function createSessionDelivery(input: {
       }
       if (record.forwarded) return;
       const ready = record.queue?.ready();
+      if (ready === "unavailable") {
+        interruptedBeforeDispatch(record, "The session is unavailable.");
+        throw new Error("The send is no longer pending.");
+      }
       if (
         ready === "wait" || ready === "unknown" && record.phase === "queued"
       ) {
@@ -914,17 +953,30 @@ export function createSessionDelivery(input: {
           )
           : undefined);
       if (existing) return existing.done.promise;
-      const record = install(saved, custody, action, queue);
+      const record = install(saved, custody, undefined, queue);
       record.taken = !!custody;
       if (action && queue && !saved.forwarded) {
-        schedule();
+        const resume = (missing: boolean) => {
+          if (
+            !current(record) || resolved(record) || terminal(record) ||
+            record.withdrawal
+          ) return;
+          if (missing) {
+            interruptedBeforeDispatch(record, "The session is unavailable.");
+          } else {
+            record.action = action;
+            schedule();
+          }
+        };
+        if (queue.ready() === "unavailable") resume(true);
+        else if (queue.missingOnRestore) {
+          void queue.missingOnRestore().then(resume, () => resume(false));
+        } else resume(false);
       } else if (!saved.forwarded) {
-        const reason = "The page reloaded before this message was sent.";
-        fail(record, {
-          kind: "refused",
-          reason,
-          failure: sendFailure(record, "send.not-submitted", reason),
-        });
+        interruptedBeforeDispatch(
+          record,
+          "The page reloaded before this message was sent.",
+        );
       } else {
         if (result) {
           record.action = () => result;
@@ -957,7 +1009,9 @@ export function createSessionDelivery(input: {
     },
     snapshot: () =>
       [...records.values()].flatMap((r) =>
-        r.phase === "started" || r.phase === "withdrawn" ? [] : [{
+        // A definite outcome has already settled draft custody. Keep its
+        // live notice, never a send to restore or a notification to replay.
+        r.phase === "started" || terminal(r) ? [] : [{
           id: r.id,
           messageID: r.messageID,
           entry: r.entry,

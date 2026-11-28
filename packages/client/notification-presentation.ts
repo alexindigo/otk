@@ -10,7 +10,11 @@ export function notificationSessionLabel(
 
 export function notificationBody(note: Note): string | undefined {
   const location = note.location;
-  if (!location) return note.body;
+  if (!location) {
+    return note.operation?.sessionID
+      ? note.operation.label || "Unknown session"
+      : note.body;
+  }
   return metaList([
     location.project.name,
     location.task,

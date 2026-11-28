@@ -142,14 +142,22 @@ export default function Toasts(
             };
             const session = () =>
               !note().operation && props.entities && note().sessionRef;
+            const unknownSession = () =>
+              note().location || note().operation?.label
+                ? undefined
+                : note().operation?.sessionID;
             const sessionOpen = () => {
+              if (unknownSession()) return;
               const offers = note().actions.filter(({ command }) =>
                 command === "session.open"
               );
               return offers.find((action) => action.default) ?? offers[0];
             };
             const actions = () =>
-              note().actions.filter((action) => action !== sessionOpen());
+              note().actions.filter((action) =>
+                action !== sessionOpen() &&
+                !(unknownSession() && action.command === "session.open")
+              );
             const openControl = (args: unknown, label: string) =>
               sessionTargetOpenControl(
                 commands,
@@ -174,12 +182,15 @@ export default function Toasts(
                 ? `${text.slice(0, 137)}...`
                 : text;
             };
-            // A synthetic error presentation falls back to "OTK". It is
-            // not a label for the session captured by an explicit Open offer.
-            const name = () =>
-              sessionOpen() && !failure()?.value.facts?.target
-                ? note().body
-                : failure()?.target.label ?? note().body;
+            const name = () => {
+              if (unknownSession()) return notificationBody(note());
+              // The synthetic "OTK" fallback is not a label for an explicit
+              // Open offer's captured session.
+              if (sessionOpen() && !failure()?.value.facts?.target) {
+                return note().body;
+              }
+              return failure()?.target.label ?? note().body;
+            };
             const subject = () => {
               const label = failure()?.value.facts?.target?.label;
               const loc = location();
@@ -290,8 +301,10 @@ export default function Toasts(
             const hold = () =>
               props.model.hold(note().id, cardHeld || detailsOpen());
             const detailsLocation = () =>
-              location() ? notificationBody(note()) : failure()?.target.label ||
-                (sessionOpen() ? note().body : undefined) || "OTK";
+              location() ? notificationBody(note()) : unknownSession() ||
+                failure()?.target.label ||
+                (sessionOpen() ? note().body : undefined) ||
+                "OTK";
             return (
               <Toast
                 id={note().id}
