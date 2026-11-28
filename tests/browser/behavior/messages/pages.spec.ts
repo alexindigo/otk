@@ -1,16 +1,45 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession, wire } from "../../fixtures/wire.ts";
+import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import {
   openWork,
   prompt,
   revealAcquired,
   scrollTranscript,
   settledNativeReply,
+  wheelTranscript,
 } from "../../pages/transcript.ts";
+import type { Page } from "@playwright/test";
 import type { MessagePage } from "@otk/protocol";
 test.use({ profile: "messages-tools" });
+
+function holdOlderPages(capture: Awaited<ReturnType<typeof wire>>, id: string) {
+  capture.hold((frame, request) => {
+    // Chunk frames name the request separately from terminal results.
+    const key = frame.ref?.key ?? (frame.request as Frame["ref"])?.key;
+    const source = request ??
+      capture.sent.find(({ frame }) =>
+        key !== undefined && frame.ref?.key === key
+      )?.frame;
+    return source?.method === "session.messages" &&
+      source.params?.sessionID === id && !!source.params?.before;
+  });
+}
+
+function pageBody(frame: Frame): MessagePage | undefined {
+  const body = frame.t === "load.chunk"
+    ? (frame.data as { page?: MessagePage } | undefined)?.page
+    : (frame.outcome as { result?: MessagePage } | undefined)?.result;
+  if (body?.items?.length) return body;
+}
+
+async function waitForHeldPage(capture: Awaited<ReturnType<typeof wire>>) {
+  await expect.poll(() => capture.held.some(({ frame }) => !!pageBody(frame)), {
+    message: "native older page body is waiting at the wire gate",
+  }).toBe(true);
+}
+
 test("messages.native-newest10-offpage-undo-cursors-live-reload", {
   tag: ["@messages", "@revert"],
 }, async ({ isolatedState: state, page }) => {
@@ -106,11 +135,22 @@ test("messages.native-newest10-offpage-undo-cursors-live-reload", {
   await expect(page.locator(".otk-message-flow")).toContainText(
     "The cursor keeps every earlier step.",
   );
+  // Exercise the ordering where the reader reaches the top before the older
+  // bodies arrive. Gate only the original before-cursor frames on reload.
+  holdOlderPages(capture, session.id);
   await page.reload();
   await expect(page.locator(".otk-message-flow")).toContainText(
     "The cursor keeps every earlier step.",
   );
-  await page.locator(".otk-messages").evaluate((e) => e.scrollTop = 0);
+  await waitForHeldPage(capture);
+  await expect(page.locator(".otk-message-flow")).toHaveAttribute(
+    "data-message-count",
+    "10",
+  );
+  // A gesture still expresses reader intent when the newest ten fit at zero.
+  await wheelTranscript(page, -120);
+  await scrollTranscript(page, false);
+  capture.release();
   await expect(page.locator(".otk-message-flow")).toContainText(
     "Boundary prompt outside newest ten",
   );
@@ -157,6 +197,179 @@ test("messages.native-newest10-offpage-undo-cursors-live-reload", {
     })
   ).toBe(true);
 });
+
+test("messages.native-early-page-prepend-keeps-reader-row", {
+  tag: ["@messages"],
+}, async ({ isolatedState: state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Reader position across two prepends",
+    // Three native pages: ten newest, ten earlier, and five at the head.
+    messages: Array.from({ length: 25 }, (_, i) => ({
+      parts: [{
+        type: "text",
+        text: `Reader prompt ${i}\n\nSecond paragraph of prompt ${i}.`,
+      }],
+    })),
+  });
+  await page.setViewportSize({ width: 1280, height: 680 });
+  const capture = await wire(page);
+  holdOlderPages(capture, session.id);
+  // openSession waits for aria-busy=false, which can belong to the gated read.
+  await page.goto(`${state.url}/#/local/${session.id}`);
+  const flow = page.locator(".otk-message-flow");
+  await expect(flow).toHaveAttribute("data-message-count", "10");
+  await waitForHeldPage(capture);
+  // Turn off tail-follow through reader input without reaching the top yet.
+  await page.evaluate(() => document.fonts.ready.then(() => true));
+  await expect.poll(() =>
+    page.locator(".otk-messages").evaluate((pane) => pane.scrollTop)
+  ).toBeGreaterThan(120);
+  await wheelTranscript(page, -120);
+
+  for (const [before, after] of [[10, 20], [20, 25]]) {
+    if (before !== 10) {
+      await scrollTranscript(page, false);
+      await waitForHeldPage(capture);
+    }
+    const witness = await watchPrepend(page, before, after, after === 25);
+    expect(witness.key, `reader before ${before} -> ${after}`).toBeTruthy();
+    if (before === 10) {
+      expect(witness.top).toBeGreaterThan(1);
+      expect(witness.end - witness.top).toBeGreaterThan(1);
+    } else {
+      expect(witness.top).toBe(0);
+    }
+
+    // Deliver this page unchanged and keep the gate armed for the next one.
+    for (const { deliver } of capture.held.splice(0)) deliver();
+    const samples = await page.evaluate(() =>
+      (globalThis as PrependWindow).prependSamples
+    );
+    expect(samples.at(-1)?.count).toBe(after);
+    for (const [index, sample] of samples.entries()) {
+      const context = `${before} -> ${after}, frame ${index}: ${
+        JSON.stringify(sample)
+      }`;
+      expect(sample.key, context).toBe(witness.key);
+      expect(Math.abs(sample.y - witness.y), context).toBeLessThanOrEqual(1);
+      expect(sample.sameRow, context).toBe(true);
+    }
+    expect(samples.at(-1)!.blank, `blank range after ${after} rows`)
+      .toBeLessThanOrEqual(1);
+  }
+  await expect(page.getByRole("region", { name: "Transcript", exact: true }))
+    .toHaveAttribute("aria-busy", "false");
+  capture.release();
+});
+
+interface PrependFrame {
+  count: number;
+  key: string | null;
+  y: number;
+  top: number;
+  end: number;
+  blank: number;
+  busy: string | null;
+  sameRow: boolean;
+}
+
+type PrependWindow = typeof globalThis & {
+  prependSamples: Promise<PrependFrame[]>;
+};
+
+/** Observe actual viewport intersections without scrolling, focusing or pinning rows. */
+function watchPrepend(
+  page: Page,
+  before: number,
+  after: number,
+  final: boolean,
+) {
+  return page.evaluate(async ({ before, after, final }) => {
+    const pane = document.querySelector<HTMLElement>(".otk-messages")!;
+    const flow = pane.querySelector<HTMLElement>(".otk-message-flow")!;
+    const anchor: { row?: HTMLElement } = {};
+    const read = (): PrependFrame => {
+      const bounds = pane.getBoundingClientRect();
+      const visible = (rect: DOMRect) =>
+        Math.min(rect.bottom, bounds.bottom) - Math.max(rect.top, bounds.top);
+      const list = flow.querySelector('[aria-label="Transcript messages"]');
+      const row = Array.from(
+        list?.querySelectorAll<HTMLElement>(":scope > [data-virtual-key]") ??
+          [],
+      ).find((row) => {
+        // Row wrappers include trailing whitespace; only painted prompt
+        // content can establish the first visible reading identity.
+        const bubble = row.querySelector(".otk-user-bubble");
+        return bubble && visible(bubble.getBoundingClientRect()) > 0;
+      });
+      const blank = Array.from(
+        list?.querySelectorAll(":scope > .otk-virtual-space") ?? [],
+        (spacer) => visible(spacer.getBoundingClientRect()),
+      );
+      const end = pane.scrollHeight - pane.clientHeight;
+      const naturalEnd = Math.max(
+        0,
+        flow.getBoundingClientRect().bottom - bounds.top - pane.clientTop +
+          pane.scrollTop - pane.clientHeight,
+      );
+      return {
+        count: Number(flow.dataset.messageCount),
+        key: row?.dataset.virtualKey ?? null,
+        y: row?.getBoundingClientRect().top ?? 0,
+        top: pane.scrollTop,
+        end,
+        blank: row
+          ? Math.max(0, end - naturalEnd, ...blank)
+          : pane.clientHeight,
+        busy: pane.getAttribute("aria-busy"),
+        sameRow: !anchor.row || row === anchor.row,
+      };
+    };
+    // The posted task runs after the rendering callbacks, not midway through
+    // an rAF turn in which the app may still commit its window/compensation.
+    const painted = () =>
+      new Promise<PrependFrame>((resolve) => {
+        requestAnimationFrame(() => {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = () => {
+            channel.port1.close();
+            channel.port2.close();
+            resolve(read());
+          };
+          channel.port2.postMessage(null);
+        });
+      });
+    await document.fonts.ready;
+    let baseline = await painted(), stable = 0;
+    while (stable < 2) {
+      const sample = await painted();
+      stable = sample.count === before && sample.key &&
+          JSON.stringify(sample) === JSON.stringify(baseline)
+        ? stable + 1
+        : 0;
+      baseline = sample;
+    }
+    anchor.row = Array.from(flow.querySelectorAll<HTMLElement>(
+      '[aria-label="Transcript messages"] > [data-virtual-key]',
+    )).find((row) => row.dataset.virtualKey === baseline.key);
+    (globalThis as PrependWindow).prependSamples = (async () => {
+      const samples: PrependFrame[] = [];
+      let stable = 0, previous = baseline;
+      while (stable < 2) {
+        const sample = await painted();
+        samples.push(sample);
+        stable =
+          sample.count === after && (!final || sample.busy === "false") &&
+            JSON.stringify(sample) === JSON.stringify(previous)
+            ? stable + 1
+            : 0;
+        previous = sample;
+      }
+      return samples;
+    })();
+    return baseline;
+  }, { before, after, final });
+}
 
 test(
   "messages.native-102-step-ledger-offpage-copy",
