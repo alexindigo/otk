@@ -9,6 +9,7 @@ import {
 } from "@otk/client";
 import { createMemo, type Element, Show } from "solid-js";
 import { useCommandPorts } from "../keyboard/context.tsx";
+import { focusControl } from "../keyboard/focus.ts";
 import { useUiRegistries } from "../registries/context.tsx";
 import { useShellPorts } from "../shell/context.tsx";
 import {
@@ -22,6 +23,7 @@ import { ChevronIcon } from "./ChromeIcons.tsx";
 import ActionButton from "./ActionButton.tsx";
 import ChromeMeta, { MetaItem, MetaRow } from "./ChromeMeta.tsx";
 import Clock from "./Clock.tsx";
+import { DisclosureFocusHome } from "./Disclosure.tsx";
 import { ControlIcon } from "./ControlValue.tsx";
 import PaneState from "./PaneState.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
@@ -41,6 +43,7 @@ function WorkTurnHeader(props: {
   previous: ActionControl;
   next: ActionControl;
   reply: ActionControl;
+  replyRef(element: HTMLElement): void;
   onFeedback: Report;
 }): Element {
   const step = (action: ActionControl, left: boolean, label: string) => (
@@ -61,6 +64,7 @@ function WorkTurnHeader(props: {
       {step(props.previous, true, "Previous reply")}
       <ActionButton
         action={props.reply}
+        ref={props.replyRef}
         class="otk-work-turn-identity"
         label="Show reply"
         title="Show reply"
@@ -171,6 +175,8 @@ export default function WorkPanelView(): Element {
       ),
     };
   });
+  let workHome: HTMLElement | undefined;
+  const focusHome = () => focusControl(workHome, { preventScroll: true });
   return (
     <div
       class="otk-work-panel"
@@ -219,6 +225,7 @@ export default function WorkPanelView(): Element {
                 recovery: "Try showing the reply again.",
               })}
               onFeedback={onFeedback}
+              replyRef={(element) => workHome = element}
             />
             <Show when={read()?.mountKey} keyed>
               {(_key) => (
@@ -230,25 +237,27 @@ export default function WorkPanelView(): Element {
                   <ContentIdentityProvider
                     value={identity()}
                   >
-                    <WorkRunList
-                      work={work()!}
-                      reply={reply()!}
-                      selected={shown()?.run}
-                      prefs={prefs()}
-                      directory={entry()?.directory}
-                      permissions={session()
-                        ? shell.connection(session()!.sidecarId).attention
-                          .permissions(
-                            session()!.sessionID,
-                            (id) => shell.entry(session()!.sidecarId, id),
-                            true,
-                          )
-                        : []}
-                      streaming={!!display()?.streaming}
-                      onOpenChild={(id) => run("session.child", id)}
-                      childAction={child}
-                      onFeedback={onFeedback}
-                    />
+                    <DisclosureFocusHome value={focusHome}>
+                      <WorkRunList
+                        work={work()!}
+                        reply={reply()!}
+                        selected={shown()?.run}
+                        prefs={prefs()}
+                        directory={entry()?.directory}
+                        permissions={session()
+                          ? shell.connection(session()!.sidecarId).attention
+                            .permissions(
+                              session()!.sessionID,
+                              (id) => shell.entry(session()!.sidecarId, id),
+                              true,
+                            )
+                          : []}
+                        streaming={!!display()?.streaming}
+                        onOpenChild={(id) => run("session.child", id)}
+                        childAction={child}
+                        onFeedback={onFeedback}
+                      />
+                    </DisclosureFocusHome>
                   </ContentIdentityProvider>
                 </TranscriptRecords>
               )}
