@@ -44,6 +44,15 @@ export type RevertPhase =
   | "saved"
   | "failed"
   | "restoring";
+interface RevertRecord {
+  record: RevertInfo;
+  phase: "staged" | "saving" | "saved" | "failed";
+  messages?: Message[];
+  dismissed?: boolean;
+  copyRemoved?: boolean;
+  error?: FailureValue;
+  failure?: PublicFailure;
+}
 export interface SessionRevertState {
   phase?: RevertPhase;
   record?: RevertInfo;
@@ -56,8 +65,22 @@ export interface SessionRevertState {
   error?: FailureValue;
   key?: string;
   failure?: PublicFailure;
+  /** The staged record's own status and messages, even during another intent. */
+  recordState?: Readonly<RevertRecord>;
 }
-type RevertFlow = SessionRevertState & { preview?: Message[] };
+interface RevertOperation {
+  phase: "confirming" | "staging" | "restoring" | "failed";
+  confirmation?: SessionRevertState["confirmation"];
+  preview?: Message[];
+  pending?: RevertIntent;
+  error?: FailureValue;
+  key?: string;
+  failure?: PublicFailure;
+}
+interface RevertFlow {
+  intent?: RevertOperation;
+  staged?: RevertRecord;
+}
 // A post-Restore archival failure belongs to the retired stage, even when
 // another client stages the same message boundary before capture finishes.
 const ownsStageRecovery = (
@@ -74,6 +97,8 @@ export function revertPresentation(
   history?: BranchHistoryState,
 ): {
   state: SessionRevertState;
+  recordState: SessionRevertState;
+  confirmationMessageID?: string;
   recordFailure?: Feedback;
   recordStatus?: string;
   branchFeedback?: Feedback;
@@ -82,13 +107,25 @@ export function revertPresentation(
   noticeRecovery: boolean;
   feedback?: Feedback;
 } {
+  const staged = state.recordState;
+  const recordState: SessionRevertState = !staged
+    ? state
+    : state.pending
+    ? { ...staged, phase: state.phase, pending: state.pending }
+    : staged;
+  const confirmationMessageID = state.phase === "confirming" ||
+      state.phase === "failed" &&
+        state.confirmation?.messageID !== state.record?.boundaryID
+    ? state.confirmation?.messageID
+    : undefined;
   const branch = errorFeedback(history?.error);
-  const ownsRecord = !!state.record && !state.dismissed;
+  const ownsRecord = !!recordState.record && !recordState.dismissed;
   const copyRecovery = history?.recovery;
   const recordRecovery = ownsRecord &&
-    ownsStageRecovery(state.record, copyRecovery);
+    ownsStageRecovery(recordState.record, copyRecovery);
   const failure = (recordRecovery ? branch : undefined) ??
-    errorFeedback(state.error);
+    (confirmationMessageID ? undefined : errorFeedback(state.error)) ??
+    errorFeedback(recordState.error);
   const recordFailure = ownsRecord && failure?.failure
     ? placeFailure(failure.failure.value, {
       surface: "record",
@@ -115,11 +152,13 @@ export function revertPresentation(
     feedback?.kind === "pending" && !feedback.failure;
   return {
     state,
+    recordState,
+    confirmationMessageID,
     recordFailure,
     recordStatus: recordFailure &&
         (recordRecovery ||
           recordFailure.failure?.value.code.startsWith("branch-history.")) &&
-        state.phase === "failed"
+        recordState.phase === "failed"
       ? "Copy not saved"
       : recordFailure?.failure?.heading,
     branchFeedback,
@@ -210,35 +249,52 @@ export function createSessionRevert(options: {
   let operation: AbortController | undefined;
   let previewRead: AbortController | undefined;
   const settlements = new Map<string, Promise<void>>();
-  const flow = () => flows.get(key) ?? { phase: "idle" as const };
+  const flowAt = (targetKey: string) => {
+    let value = flows.get(targetKey);
+    if (!value) flows.set(targetKey, value = {});
+    return value;
+  };
+  const flow = () => flowAt(key);
   const publish = () =>
     store.update((state) => {
       for (const field of Object.keys(state)) {
         Reflect.deleteProperty(state, field);
       }
-      const { preview, ...value } = flow();
-      Object.assign(state, value);
-      if (state.phase === "confirming" || state.confirmation && !state.record) {
-        state.messages = preview;
-      }
-      // Capture outcomes may arrive during native reconciliation. The active
-      // mutation owns its phase until that publication wait has settled.
-      if (state.pending) {
-        state.phase = state.pending === "restore" || state.pending === "redo"
-          ? "restoring"
-          : "staging";
-      }
+      const { staged, intent } = flow();
+      const recordState = staged && { ...staged };
+      Object.assign(state, recordState, { recordState });
+      state.phase = recordState?.phase ?? "idle";
+      if (!intent) return;
+      const { preview, ...operation } = intent;
+      // Publish the intent first for the flat compatibility view. Absent
+      // intent feedback must not fall through to record feedback.
+      const phase = !intent.pending
+        ? intent.phase
+        : intent.pending === "restore" || intent.pending === "redo"
+        ? "restoring"
+        : "staging";
+      Object.assign(state, operation, {
+        error: intent.error,
+        failure: intent.failure,
+        messages: !intent.pending || !recordState
+          ? preview ?? recordState?.messages
+          : recordState.messages,
+        phase,
+      });
     });
-  const updateAt = (
+  const setIntent = (intent?: RevertOperation) => {
+    flow().intent = intent;
+    publish();
+  };
+  const updateRecord = (
     targetKey: string,
-    change: (state: RevertFlow) => void,
+    staged: RevertRecord,
+    change: (state: RevertRecord) => void,
   ) => {
-    const next = { ...flows.get(targetKey) };
-    change(next);
-    flows.set(targetKey, next);
+    if (flows.get(targetKey)?.staged !== staged) return;
+    change(staged);
     if (targetKey === key) publish();
   };
-  const update = (change: (state: RevertFlow) => void) => updateAt(key, change);
   const dismissalKey = (target: Selection, boundaryID: string) =>
     "otk.revert-dismiss.v1/" +
     encodeURIComponent(
@@ -256,16 +312,31 @@ export function createSessionRevert(options: {
       return false;
     }
   };
+  const matchingStage = (stage: RevertRecord | undefined, record: RevertInfo) =>
+    stage?.record.boundaryID === record.boundaryID &&
+    stage.record.messageIDs.length === record.messageIDs.length &&
+    stage.record.messageIDs.every((id, i) => id === record.messageIDs[i]);
   const setStage = (
-    state: SessionRevertState,
     target: Selection,
     record: RevertInfo,
+    messages: Message[],
   ) => {
-    if (state.record?.boundaryID !== record.boundaryID) {
-      state.dismissed = dismissed(target, record.boundaryID);
-      state.copyRemoved = undefined;
+    const previous = flow().staged;
+    if (previous && matchingStage(previous, record)) {
+      previous.record = record;
+      if (previous.phase !== "saved" && messages.length) {
+        previous.messages = messages;
+      }
+      publish();
+      return;
     }
-    state.record = record;
+    flow().staged = {
+      record,
+      messages,
+      phase: "staged",
+      dismissed: dismissed(target, record.boundaryID),
+    };
+    publish();
   };
   const retirePreview = () => {
     previewRead?.abort();
@@ -273,69 +344,66 @@ export function createSessionRevert(options: {
   };
   const reset = () => {
     retirePreview();
-    update((state) => {
-      state.pending = undefined;
-      state.key = undefined;
-      if (state.phase === "staging" || state.phase === "restoring") {
-        state.phase = state.record ? "staged" : "idle";
-      }
-    });
     generation++;
     operation?.abort();
     operation = undefined;
     pending = false;
+    setIntent();
   };
-  const captures = new Map<string, Promise<void>>();
-  const savedCopy = (
-    record: RevertInfo,
-    target = options.session.state.selection,
-  ) => {
+  const captures = new Set<RevertRecord>();
+  const historyFor = (target = options.session.state.selection) => {
     const state = options.branchHistory?.state;
     if (
       state?.target &&
       (state.target.sidecarId !== target?.sidecarId ||
         state.target.sessionID !== target?.sessionID)
     ) return;
-    return state?.branches.find((branch) => savedBranchMatches(branch, record));
+    return state;
   };
-  // A manifest can prove preservation without a body projection. Only replace
-  // the rollback's native preview when the archive owner has all exact records.
-  const applySavedCopy = (
-    state: SessionRevertState,
+  const savedCopy = (
     record: RevertInfo,
-    copy: NonNullable<ReturnType<typeof savedCopy>>,
-  ) => {
-    state.phase = "saved";
-    const messages = new Map(
-      copy.messages.map((message) => [message.id, message]),
+    target = options.session.state.selection,
+  ) =>
+    historyFor(target)?.branches.find((branch) =>
+      savedBranchMatches(branch, record)
     );
-    if (record.messageIDs.every((id) => messages.has(id))) {
-      state.messages = record.messageIDs.map((id) => messages.get(id)!);
-    }
+  const applyCopy = (state: RevertRecord, messages: Message[]) => {
+    state.phase = "saved";
+    state.copyRemoved = undefined;
+    state.error = undefined;
+    state.failure = undefined;
+    // A manifest proves preservation, but cannot replace a native preview
+    // until every body in the boundary's exact identity set is hydrated.
+    const bodies = new Map(messages.map((message) => [message.id, message]));
+    if (!state.record.messageIDs.every((id) => bodies.has(id))) return;
+    const exact = state.record.messageIDs.map((id) => bodies.get(id)!);
+    if (
+      state.messages?.length !== exact.length ||
+      exact.some((message, i) => message !== state.messages?.[i])
+    ) state.messages = exact;
   };
-  const save = (target: Selection, record: RevertInfo): Promise<void> => {
+  const save = (target: Selection, staged: RevertRecord) => {
     const capturedKey = `${target.sidecarId}/${target.sessionID}`;
-    const captureKey = JSON.stringify([capturedKey, record.boundaryID]);
-    const running = captures.get(captureKey);
-    if (running) return running;
-    if (!options.branchHistory) return Promise.resolve();
-    if (options.branchHistory.preservationWarning?.()) return Promise.resolve();
-    const completion = Promise.withResolvers<void>();
-    captures.set(captureKey, completion.promise);
-    updateAt(capturedKey, (state) => {
+    const history = options.branchHistory;
+    if (captures.has(staged) || !history || history.preservationWarning?.()) {
+      return;
+    }
+    const { record } = staged;
+    captures.add(staged);
+    updateRecord(capturedKey, staged, (state) => {
       state.phase = "saving";
       state.copyRemoved = undefined;
       state.error = undefined;
       state.failure = undefined;
     });
     void Promise.resolve().then(() =>
-      options.branchHistory!.prepare(target, record.boundaryID, record)
+      history.prepare(target, record.boundaryID, record)
     ).then(async () => {
       const copy = savedCopy(record, target);
       if (
         copy && key === capturedKey &&
-        flow().record?.boundaryID === record.boundaryID &&
-        !flow().messages?.some((message) => message.id === record.boundaryID)
+        flow().staged === staged &&
+        !staged.messages?.some((message) => message.id === record.boundaryID)
       ) {
         try {
           await options.branchHistory?.hydrateRollback?.(target, copy.id);
@@ -343,15 +411,16 @@ export function createSessionRevert(options: {
           options.branchHistory?.fail?.(cause);
         }
       }
-      updateAt(capturedKey, (state) => {
-        if (state.record?.boundaryID !== record.boundaryID) return;
-        if (key !== capturedKey) {
+      updateRecord(capturedKey, staged, (state) => {
+        if (state.copyRemoved) return;
+        if (key !== capturedKey || !historyFor(target)) {
           state.phase = "staged";
           return;
         }
         const copy = savedCopy(record, target);
-        state.phase = copy ? "saved" : "failed";
-        if (!copy) {
+        if (copy) applyCopy(state, copy.messages);
+        else {
+          state.phase = "failed";
           state.error = failureValue(
             new RequestFailure({
               code: "branch-history.missing",
@@ -366,12 +435,10 @@ export function createSessionRevert(options: {
             }),
           );
         }
-        if (copy) applySavedCopy(state, record, copy);
       });
-      completion.resolve();
     }, (cause) => {
-      updateAt(capturedKey, (state) => {
-        if (state.record?.boundaryID !== record.boundaryID) return;
+      updateRecord(capturedKey, staged, (state) => {
+        if (state.copyRemoved || state.phase === "saved") return;
         state.phase = "failed";
         state.error = failureValue(cause);
         if (state.error && !options.branchHistory?.ownsFailure?.(cause)) {
@@ -383,13 +450,42 @@ export function createSessionRevert(options: {
           ? cause.failure
           : undefined;
       });
-      completion.resolve();
     }).finally(() => {
-      if (captures.get(captureKey) === completion.promise) {
-        captures.delete(captureKey);
-      }
+      captures.delete(staged);
     });
-    return completion.promise;
+  };
+  const observeCopy = (target: Selection, staged: RevertRecord) => {
+    const { record } = staged;
+    const history = historyFor(target);
+    if (!history) return;
+    const copy = history.branches.find((branch) =>
+      savedBranchMatches(branch, record)
+    );
+    if (copy) {
+      updateRecord(key, staged, (state) => applyCopy(state, copy.messages));
+    } else if (ownsStageRecovery(record, history.recovery)) {
+      updateRecord(key, staged, (state) => {
+        state.phase = history.pending ? "saving" : "failed";
+        state.error = history.error;
+        state.failure = errorFeedback(history.error)?.failure?.value;
+      });
+    } else if (
+      staged.phase === "saved" ||
+      staged.failure?.code.startsWith("branch-history.") && !history.error
+    ) {
+      updateRecord(key, staged, (state) => {
+        state.phase = "staged";
+        state.copyRemoved = true;
+        state.error = undefined;
+        state.failure = undefined;
+      });
+    } else if (
+      !pending && staged.phase === "staged" && !staged.copyRemoved &&
+      options.session.state.continuity === "ready" &&
+      !options.session.state.loading
+    ) {
+      save({ ...target }, staged);
+    }
   };
   const observe = () => {
     const next = identity();
@@ -412,24 +508,27 @@ export function createSessionRevert(options: {
       observedCommit = fact;
       options.branchHistory?.committed?.(target, fact.boundaryID, fact.at);
     }
-    if (pending) return;
-    const candidate = options.branchHistory?.state;
-    const history = !candidate?.target ||
-        candidate.target.sidecarId === target.sidecarId &&
-          candidate.target.sessionID === target.sessionID
-      ? candidate
-      : undefined;
+    if (pending) {
+      // Do not adopt a different native record until the mutation's own
+      // reconciliation. The still-current record can receive copy updates.
+      const staged = flow().staged;
+      if (record && staged && matchingStage(staged, record)) {
+        observeCopy(target, staged);
+      }
+      return;
+    }
     if (!record) {
       if (
         options.session.state.continuity === "ready" &&
         !options.session.state.loading
       ) {
-        if (flow().record) {
-          flows.set(key, { phase: "idle" });
+        if (flow().staged) {
+          flow().staged = undefined;
           publish();
         }
         if (
-          !closedStage && history?.branches.some((branch) => branch.pending)
+          !closedStage &&
+          historyFor(target)?.branches.some((branch) => branch.pending)
         ) {
           closedStage = true;
           options.branchHistory?.stageEnded?.(target);
@@ -438,62 +537,24 @@ export function createSessionRevert(options: {
       return;
     }
     closedStage = false;
-    if (flow().record?.boundaryID !== record.boundaryID) {
-      retirePreview();
-      update((state) => {
-        setStage(state, target, record);
-        state.phase = "staged";
-        state.confirmation = undefined;
-        state.preview = undefined;
-        state.error = undefined;
-        state.failure = undefined;
-        state.messages = options.session.state.content.messages.filter((m) =>
+    if (!matchingStage(flow().staged, record)) {
+      setStage(
+        target,
+        record,
+        options.session.state.content.messages.filter((m) =>
           record.messageIDs.includes(m.id)
-        );
-      });
+        ),
+      );
     }
-    const copy = savedCopy(record);
-    if (history && ownsStageRecovery(record, history.recovery) && !copy) {
-      update((state) => {
-        state.phase = history.pending ? "saving" : "failed";
-        state.error = history.error;
-        state.failure = errorFeedback(history.error)?.failure?.value;
-      });
-      return;
-    }
-    if (
-      !copy && flow().failure?.code.startsWith("branch-history.") &&
-      !history?.error
-    ) {
-      update((state) => {
-        state.phase = "staged";
-        state.copyRemoved = true;
-        state.error = undefined;
-        state.failure = undefined;
-      });
-    }
-    if (copy && flow().phase !== "restoring") {
-      update((state) => applySavedCopy(state, record, copy));
-    } else if (flow().phase === "saved") {
-      update((state) => {
-        state.phase = "staged";
-        state.copyRemoved = true;
-      });
-    } else if (
-      flow().phase === "staged" &&
-      !flow().copyRemoved &&
-      options.session.state.continuity === "ready" &&
-      !options.session.state.loading
-    ) {
-      void save({ ...target }, record);
-    }
+    const staged = flow().staged;
+    if (staged) observeCopy(target, staged);
   };
   const release = options.session.subscribe(observe);
   const releaseHistory = options.branchHistory?.subscribe?.(observe);
   const candidates = () => {
-    const state = flow();
-    const retained = state.record
-      ? savedCopy(state.record)?.messages ?? state.messages ?? []
+    const staged = flow().staged;
+    const retained = staged
+      ? savedCopy(staged.record)?.messages ?? staged.messages ?? []
       : [];
     return [
       ...new Map(
@@ -510,14 +571,8 @@ export function createSessionRevert(options: {
   };
   const cancelConfirmation = () => {
     retirePreview();
-    if (!flow().confirmation) return;
-    update((state) => {
-      state.confirmation = undefined;
-      state.phase = state.record ? "staged" : "idle";
-      state.preview = undefined;
-      state.error = undefined;
-      state.failure = undefined;
-    });
+    if (!flow().intent?.confirmation) return;
+    setIntent();
     observe();
   };
   const waitFor = (
@@ -581,16 +636,18 @@ export function createSessionRevert(options: {
     );
     const controller = operation = new AbortController();
     let nativeCleared = false;
+    const confirmed = kind === "restore" || kind === "redo"
+      ? undefined
+      : flow().intent;
+    let intent: RevertOperation = {
+      confirmation: confirmed?.confirmation,
+      preview: confirmed?.preview,
+      pending: kind,
+      phase: kind === "restore" || kind === "redo" ? "restoring" : "staging",
+      key: (stopping ? interrupt : change)?.intent?.key,
+    };
     pending = true;
-    update((state) => {
-      state.pending = kind;
-      state.phase = kind === "restore" || kind === "redo"
-        ? "restoring"
-        : "staging";
-      state.error = undefined;
-      state.failure = undefined;
-      state.key = (stopping ? interrupt : change)?.intent?.key;
-    });
+    setIntent(intent);
     try {
       if (stopping) {
         await options.actions.abort(captured, interrupt);
@@ -602,9 +659,8 @@ export function createSessionRevert(options: {
         );
       }
       if (!active()) return;
-      update((state) => {
-        state.key = change?.intent?.key;
-      });
+      intent = { ...intent, key: change?.intent?.key };
+      setIntent(intent);
       const result = kind === "revert" || kind === "undo" || kind === "code"
         ? await options.actions.revert(
           captured,
@@ -617,15 +673,16 @@ export function createSessionRevert(options: {
       nativeCleared = (kind === "restore" || kind === "redo") && !result.revert;
       if (!active()) return;
       if (result.revert) {
-        const kept = [...flow().preview ?? [], ...candidates()];
-        update((state) => {
-          setStage(state, captured, result.revert!);
-          const visible = new Map(kept.map((message) => [message.id, message]));
-          state.messages = result.revert!.messageIDs.flatMap((id) => {
+        const kept = [...intent.preview ?? [], ...candidates()];
+        const visible = new Map(kept.map((message) => [message.id, message]));
+        setStage(
+          captured,
+          result.revert,
+          result.revert.messageIDs.flatMap((id) => {
             const message = visible.get(id);
             return message ? [message] : [];
-          });
-        });
+          }),
+        );
       }
       // RPC completion admits the mutation. The selected transcript remains
       // authoritative, including a resync that is still reading its messages.
@@ -653,26 +710,21 @@ export function createSessionRevert(options: {
       if (transaction && entry) {
         transaction!.recall(historyDraft(entry));
       }
-      update((state) => {
-        state.phase = result.revert ? "staged" : "idle";
-        state.confirmation = undefined;
-        state.preview = undefined;
-      });
     } catch (error) {
       observe();
       if (alive && generation === current) {
-        update((state) => {
-          state.phase = "failed";
-          state.error = failureValue(error);
-          if (state.error) {
-            options.reportOperation?.(operationFailure(state.error, {
-              facts: { actionLabel: "Reverting conversation", target },
-            }));
-          }
-          state.failure = error instanceof RequestFailure
-            ? error.failure
-            : undefined;
-        });
+        const failure = failureValue(error);
+        intent = {
+          ...intent,
+          phase: "failed",
+          error: failure,
+          failure: error instanceof RequestFailure ? error.failure : undefined,
+        };
+        if (failure) {
+          options.reportOperation?.(operationFailure(failure, {
+            facts: { actionLabel: "Reverting conversation", target },
+          }));
+        }
       }
     } finally {
       // Confirmed mutation settlement outlives the selected view's publication
@@ -682,9 +734,11 @@ export function createSessionRevert(options: {
       if (alive && generation === current) {
         pending = false;
         operation = undefined;
-        update((state) => {
-          state.pending = undefined;
-        });
+        setIntent(
+          intent.phase === "failed"
+            ? { ...intent, pending: undefined }
+            : undefined,
+        );
         observe();
       }
       if (settlements.get(draftKey) === settled.promise) {
@@ -713,12 +767,10 @@ export function createSessionRevert(options: {
         messages = preview(messageID);
       }
       if (!messages) return;
-      update((state) => {
-        state.phase = "confirming";
-        state.confirmation = { kind, messageID };
-        state.preview = JSON.parse(JSON.stringify(messages));
-        state.error = undefined;
-        state.failure = undefined;
+      setIntent({
+        phase: "confirming",
+        confirmation: { kind, messageID },
+        preview: JSON.parse(JSON.stringify(messages)),
       });
     } catch (error) {
       if (!read.signal.aborted) throw error;
@@ -738,8 +790,9 @@ export function createSessionRevert(options: {
     },
     revertTo: (id, code) => request(code ? "code" : "revert", id),
     async confirm() {
-      const confirmation = flow().confirmation;
-      if (!confirmation || pending) return;
+      const intent = flow().intent;
+      if (!intent?.confirmation || pending) return;
+      const { confirmation } = intent;
       const current = preview(confirmation.messageID);
       if (!current) {
         cancelConfirmation();
@@ -747,10 +800,12 @@ export function createSessionRevert(options: {
       }
       if (
         JSON.stringify(current.map((m) => m.id)) !==
-          JSON.stringify(flow().preview?.map((m) => m.id))
+          JSON.stringify(intent.preview?.map((m) => m.id))
       ) {
-        update((state) => {
-          state.preview = JSON.parse(JSON.stringify(current));
+        setIntent({
+          phase: "confirming",
+          confirmation,
+          preview: JSON.parse(JSON.stringify(current)),
         });
         return;
       }
@@ -765,9 +820,10 @@ export function createSessionRevert(options: {
       }) ?? Promise.resolve();
     },
     dismiss() {
-      const target = options.session.state.selection, record = flow().record;
-      if (!target || !record) return;
-      update((state) => {
+      const target = options.session.state.selection, staged = flow().staged;
+      if (!target || !staged) return;
+      const { record } = staged, targetKey = key;
+      updateRecord(targetKey, staged, (state) => {
         state.dismissed = true;
       });
       try {
@@ -776,7 +832,7 @@ export function createSessionRevert(options: {
           "true",
         );
       } catch {
-        update((state) => {
+        updateRecord(targetKey, staged, (state) => {
           state.error = failureValue(
             new RequestFailure({
               code: "revert.dismiss-storage",
