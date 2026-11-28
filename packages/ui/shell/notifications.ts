@@ -443,11 +443,14 @@ export function applicationNotifications(input: {
       invoke: (target: Selection) => input.branches?.cancelSend(target),
     },
   ].map(({ key, label, invoke }) =>
-    input.commands.register({
+    input.commands.register<string>({
       id: `branch.held.${key}`,
       title: label,
       category: "Conversation",
-      run(args) {
+      arguments: { type: "string" },
+      enabled: (_context, id) =>
+        !!input.branches?.heldChoices().some((attempt) => attempt.id === id),
+      run(_context, args) {
         const attempt = input.branches?.heldChoices().find(({ id }) =>
           id === args
         );
