@@ -33,9 +33,13 @@ export async function expectPrompt(box: Page | Locator, text: string | RegExp) {
 
 export function selectionOffsets(box: Locator) {
   return box.evaluate((element) => {
-    const selection = getSelection();
+    const selection = element.ownerDocument.getSelection();
     if (!selection?.rangeCount) return [-1, -1];
     const selected = selection.getRangeAt(0);
+    if (
+      !element.contains(selected.startContainer) ||
+      !element.contains(selected.endContainer)
+    ) return [-1, -1];
     return [
       [selected.startContainer, selected.startOffset],
       [selected.endContainer, selected.endOffset],
