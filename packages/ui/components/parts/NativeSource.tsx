@@ -9,8 +9,7 @@ import {
   Show,
 } from "solid-js";
 import type { Preferences } from "@otk/protocol";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
-import FeedbackStatus from "../FeedbackStatus.tsx";
+import { useOperationReporter } from "../../keyboard/context.tsx";
 import {
   transcriptDisclosureIdentity,
   useNativeSource,
@@ -23,7 +22,7 @@ import Disclosure, { useDisclosure } from "../Disclosure.tsx";
 type Loaded =
   | { state: "loading" }
   | { state: "ready"; text: string; bytes: number; truncated: boolean }
-  | { state: "failed"; failure: FailureValue };
+  | { state: "failed" };
 
 /** Source inspection has its own identity-scoped choice and category default.
  * A plugin reference is read only while the fold is open. */
@@ -38,28 +37,27 @@ export default function NativeSource(props: {
   const state = useDisclosure("source", identify, input);
   const open = () => hasContent() && state.open();
   const read = useNativeSource();
+  const report = useOperationReporter();
   const resource = createMemo(() =>
     open() && props.reference ? read?.(props.reference) : undefined
   );
   const [revision, setRevision] = createSignal(0);
   // An explicit choice or the category default can open the fold; either reads.
   createEffect(() => [open(), resource()] as const, ([expanded, owner]) => {
-    if (!expanded || !owner) return;
+    if (!expanded) return;
+    if (!owner) {
+      if (!read && props.reference) report(new Error("Missing source reader"), {
+        actionLabel: "Reading source",
+        reason: "This view has no source reader.",
+        recovery: "Open the conversation in its own view.",
+      }, { severity: "quiet", occurrence: `source-reader/${identify().scope}/${identify().id}` });
+      return;
+    }
     const off = owner.subscribe(() => setRevision((v) => v + 1));
     const release = owner.retain();
     onCleanup(() => {
       off();
       release();
-    });
-  });
-  // Only the feature-authored missing-reader feedback is memoized. Ready and
-  // pending Source values remain borrowed directly from the resource owner.
-  const unavailable = createMemo(() => {
-    if (read || !props.reference) return;
-    return failureValue(new Error("Source is unavailable here"), {
-      actionLabel: "Load source",
-      reason: "This view has no source reader",
-      recovery: "Open the conversation in its own view",
     });
   });
   const shown = (): Loaded | undefined => {
@@ -71,7 +69,6 @@ export default function NativeSource(props: {
     if (!value) {
       return {
         state: "failed",
-        failure: unavailable() ?? "",
       };
     }
     return value.state === "ready"
@@ -119,22 +116,10 @@ export default function NativeSource(props: {
                       return value?.state === "failed" ? value : undefined;
                     })()}
                   >
-                    {(value) => (
-                      <FeedbackStatus
-                        feedback={(() => {
-                          const feedback = errorFeedback(value().failure);
-                          return feedback && {
-                            ...feedback,
-                            action: resource()
-                              ? {
-                                label: "Retry",
-                                run: () => resource()?.retry(),
-                              }
-                              : undefined,
-                          };
-                        })()}
-                      />
-                    )}
+                    <small class="otk-muted">Source unavailable</small>
+                    <Show when={resource()}>
+                      <button type="button" onClick={() => resource()?.retry()}>Retry</button>
+                    </Show>
                   </Show>
                   <Show
                     when={(() => {

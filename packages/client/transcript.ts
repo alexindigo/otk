@@ -21,6 +21,7 @@ import {
   type FailureValue,
   failureValue,
   feedbackError,
+  operationFailure,
 } from "./failure-features.ts";
 import type { ContentOp, ContentSession, Message, Part } from "@otk/protocol";
 import { isAttentionOp, isCancellation } from "@otk/protocol";
@@ -193,13 +194,24 @@ export function createTranscript(
   entities?: EntityStateStore,
   disclosures?: Disclosures,
   retireScope?: (scope: string) => void,
+  reportOperation?: import("./failure-features.ts").OperationReportPort,
 ): TranscriptOwner {
+  const reportNotices = (info: ContentSession) => {
+    for (const notice of info.notices ?? []) {
+      reportOperation?.(operationFailure(new RequestFailure(notice), {
+        facts: { target: { ...target, directory: info.directory, label: info.title } },
+        severity: "quiet",
+      }));
+    }
+  };
   const requests = connection(target.sidecarId).attention;
   const requestEntry = (id: string) => entry(target.sidecarId, id);
   const projection = createTranscriptProjection();
   const acquired = createAcquiredRange();
   const deliveryDiagnostics = new ContentDeliveryDiagnostics("browser");
   const sources = createNativeSources({
+    target,
+    reportOperation,
     messages: () => projection.state.messagesByID,
     load: (ref, signal) =>
       connection(target.sidecarId).rpc.call("source.get", {
@@ -287,6 +299,7 @@ export function createTranscript(
       }
       draft.info = page.session;
     });
+    reportNotices(page.session);
     if (readFacts) readStage("ready", readFacts.generation, page.items.length);
     queueMicrotask(reserve);
   };
@@ -807,6 +820,7 @@ export function createTranscript(
       draft.loading = false;
       draft.continuity = "ready";
     });
+    if (info) reportNotices(info);
     // Head repair's caller will run the batch. Otherwise only an on-screen
     // transcript bridges automatically, after newest waiters can settle.
     if (

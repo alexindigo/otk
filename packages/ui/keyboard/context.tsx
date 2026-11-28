@@ -45,13 +45,14 @@ export function useCommandPorts(): CommandPorts {
 }
 
 /** Browser-owned intent adapters capture target and action before awaiting. */
-export function useOperationReporter() {
+export function useOperationReporter(): (
+  cause: unknown,
+  facts?: FailureFacts,
+  options?: { occurrence?: string; severity?: "recovery" | "quiet"; taskID?: string },
+) => void {
   const { reportOperation } = useCommandPorts();
-  return (
-    cause: unknown,
-    facts?: FailureFacts,
-    options?: { occurrence?: string; severity?: "recovery" | "quiet"; taskID?: string },
-  ) => reportOperation?.(operationFailure(cause, { ...options, facts }));
+  return (cause, facts, options) =>
+    reportOperation?.(operationFailure(cause, { ...options, facts }));
 }
 
 /** Register this item's own selection and control; the shell decides when to move focus. */

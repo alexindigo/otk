@@ -269,8 +269,16 @@ export function failureNote(
 ): Note | undefined {
   if (cause instanceof RequestReleased || isCancellation(cause)) return;
   if (cause instanceof FeedbackFailure) cause = cause.feedback;
-  if (isFeedback(cause) && cause.failure) {
-    cause = new RequestFailure(cause.failure.value);
+  if (isFeedback(cause)) {
+    if (cause.failure) cause = new RequestFailure(cause.failure.value);
+    else if (cause.kind === "error" || cause.kind === "info") {
+      cause = new RequestFailure(inheritFailureOccurrence(cause, {
+        code: "action.local",
+        retry: "new-intent",
+        diagnosticID: cause.diagnosticID ?? randomID(),
+        facts: { ...context, reason: cause.text },
+      }));
+    } else return;
   }
   const failure: PublicFailure = cause instanceof RequestFailure
     ? contextualFailure(cause.failure, context)

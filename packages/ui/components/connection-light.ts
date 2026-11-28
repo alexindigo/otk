@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type ConnectionInput,
-  errorFeedback,
   type Feedback,
   LOCAL_SIDECAR,
   SERVER_RELOAD_LABEL,
@@ -23,9 +22,7 @@ export const CONNECTION_STATES = {
 } as const;
 export function connectionLabel(connection?: ConnectionInput): string {
   return connection
-    ? `${connection.label}: ${connection.status}; agent service ${connection.harness}${
-      connection.error ? `; ${connection.error}` : ""
-    }`
+    ? `${connection.label}: ${connection.status}; agent service ${connection.harness}`
     : CONNECTION_STATES.disconnected.label;
 }
 /** Present the connection owner's state, never invent another retry lifetime. */
@@ -42,7 +39,7 @@ export function connectionFeedback(
   if (problem) {
     return {
       kind: "info",
-      text: problem.refusal ?? problem.title,
+      text: "Reload available",
       action: reload && { label: SERVER_RELOAD_LABEL, run: reload },
     };
   }
@@ -50,13 +47,10 @@ export function connectionFeedback(
     connection.status === "client outdated" ||
     connection.status === "protocol mismatch"
   ) {
-    return connection.feedback ?? { kind: "info", text: "OTK was updated" };
+    return { kind: "info", text: "OTK was updated" };
   }
   if (connection.error) {
-    return connection.feedback ?? errorFeedback(connection.error, {
-      actionLabel: "Connecting",
-      target: { label: connection.label },
-    });
+    return { kind: "info", text: "Connection unavailable" };
   }
   if (connection.status === "reconnecting") {
     return { kind: "info", text: "Reconnecting to OTK..." };

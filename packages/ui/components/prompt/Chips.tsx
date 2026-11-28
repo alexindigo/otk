@@ -4,14 +4,11 @@ import "./Chips.css" with { type: "text" };
 import { createUniqueId, For, Show } from "solid-js";
 import type { Chip } from "./model.ts";
 import { ownedAction } from "../../keyboard/context.tsx";
-import { errorFeedback } from "@otk/client";
 import FieldFeedback from "../FieldFeedback.tsx";
 import { CloseIcon } from "../ChromeIcons.tsx";
 function title(chip: Chip): string | undefined {
   const part = chip.part;
-  return chip.error
-    ? chip.error.text
-    : (part.kind === "file" && part.source !== "path" ? part.name : undefined);
+  return part.kind === "file" && part.source !== "path" ? part.name : undefined;
 }
 function thumbnail(chip: Chip): string | undefined {
   const part = chip.part;
@@ -43,7 +40,7 @@ export default function Chips(
         <For each={props.chips} keyed={(chip) => chip.id}>
           {(chip) => (
             <div
-              class={["otk-prompt-chip", { "has-error": !!chip().error }]}
+              class={["otk-prompt-chip", { "has-error": !!chip().validation }]}
               aria-busy={chip().pending ? "true" : "false"}
             >
               <button
@@ -56,7 +53,7 @@ export default function Chips(
                 )}
                 type="button"
                 class="otk-control-grow"
-                aria-describedby={chip().error ? feedbackID(chip()) : undefined}
+                aria-describedby={chip().validation ? feedbackID(chip()) : undefined}
                 onClick={() => void open(chip())}
               >
                 <Show when={thumbnail(chip())}>
@@ -87,10 +84,10 @@ export default function Chips(
       </div>
       <For each={props.chips} keyed={(chip) => chip.id}>
         {(chip) => (
-          <Show when={chip().error}>
+          <Show when={chip().validation === "upload-size"}>
             <FieldFeedback
               id={feedbackID(chip())}
-              feedback={errorFeedback(chip().error)}
+              validation="Choose a smaller attachment."
             />
           </Show>
         )}

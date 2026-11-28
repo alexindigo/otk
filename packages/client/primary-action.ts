@@ -157,7 +157,7 @@ export function composerAction(
         ? kind === "send" ? "Reconnecting - message kept" : "Reconnect to send"
         : !facts.supported
         ? "Sending is not supported here"
-        : facts.chips.some((chip) => chip.error)
+        : facts.chips.some((chip) => chip.error || chip.validation)
         ? "Remove or retry the failed attachment"
         : facts.chips.some((chip) => chip.pending)
         ? "Waiting for attachment"

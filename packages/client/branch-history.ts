@@ -16,7 +16,7 @@ import { sessionKey } from "./index.ts";
 import { hasDraftContent } from "./draft-content.ts";
 import { historyDraft } from "./prompt-history.ts";
 import { RequestFailure } from "./failures.ts";
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import { type FailureValue, failureValue, operationFailure, type OperationReportPort } from "./failure-features.ts";
 import type { FeedbackOwner } from "./failures.ts";
 import type { Selection } from "./session.ts";
 import { createState, type StateFactory } from "./state.ts";
@@ -216,6 +216,7 @@ export function createBranchHistory(options: {
   supportsHistory?(target: Selection): boolean;
   title?(target: Selection): string | undefined;
   feedback?(target: Selection): FeedbackOwner;
+  reportOperation?: OperationReportPort;
   drafts: Drafts;
   page(
     target: Selection,
@@ -382,6 +383,7 @@ export function createBranchHistory(options: {
       },
     });
     failures.set(draftKey(t), error);
+    options.reportOperation?.(operationFailure(error));
     options.feedback?.(t).fail(error);
     if (same(selected, t)) {
       store.update((s) => {
@@ -877,6 +879,7 @@ export function createBranchHistory(options: {
       });
       publishRecovery(t);
       failures.set(key, error);
+      options.reportOperation?.(operationFailure(error));
       options.feedback?.(t).fail(error);
       if (same(selected, t)) {
         store.update((s) => {
@@ -1220,12 +1223,13 @@ export function createBranchHistory(options: {
     },
     reuse,
     fail(cause) {
+      const error = failureValue(cause, {
+        actionLabel: "Using a saved earlier conversation",
+        target: selected && { sidecarId: selected.sidecarId, sessionID: selected.sessionID },
+      });
+      if (error) options.reportOperation?.(operationFailure(error));
       store.update((s) => {
-        s.error = failureValue(cause, {
-          actionLabel: "Using a saved earlier conversation",
-          target: selected &&
-            { sidecarId: selected.sidecarId, sessionID: selected.sessionID },
-        });
+        s.error = error;
       });
     },
     dismissError(diagnosticID) {
@@ -1308,6 +1312,7 @@ export function connectBranchHistory(options: {
   drafts: Drafts;
   attachments(parts: PromptPart[], sidecarId: string): Promise<PromptPart[]>;
   factory?: StateFactory;
+  reportOperation?: OperationReportPort;
 }): BranchHistory {
   const { resources, transcripts } = options;
   const rpc = (target: Selection) =>
@@ -1317,6 +1322,7 @@ export function connectBranchHistory(options: {
     drafts: options.drafts,
     attachments: options.attachments,
     factory: options.factory,
+    reportOperation: options.reportOperation,
     supportsHistory: (target) =>
       resources.declares(target.sidecarId, "history"),
     server: (target) =>

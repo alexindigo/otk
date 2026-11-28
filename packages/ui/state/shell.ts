@@ -203,6 +203,7 @@ export function createShellState(
     (id) => resources.inbox(id).entities,
     disclosures,
     (scope) => panel.retire(scope),
+    o.reportOperation,
   );
   const [workNow, setWorkNow] = createSignal<number>();
   const workClock = createWorkClock(setWorkNow);
@@ -408,6 +409,7 @@ export function createShellState(
   );
   const forkNotes = createForkNotes(solidState);
   const branchHistory = connectBranchHistory({
+    reportOperation: o.reportOperation,
     storage,
     drafts,
     factory: solidState,
@@ -481,6 +483,7 @@ export function createShellState(
   }
   const rename = createSessionRename({
     rename: actions.rename,
+    reportOperation: o.reportOperation,
     title: (target) =>
       resources.entry(target.sidecarId, target.sessionID)?.title,
     factory: solidState,
@@ -488,6 +491,7 @@ export function createShellState(
   reload.register("rename", rename);
   const projectRename = createProjectRename({
     update: (target, name) => resources.updateProject(target, { name }),
+    reportOperation: o.reportOperation,
     label: (target) =>
       resources.checkoutLabel(target.sidecarId, target.directory),
     factory: solidState,
@@ -500,6 +504,7 @@ export function createShellState(
     },
   });
   const revert = createSessionRevert({
+    reportOperation: o.reportOperation,
     session,
     actions,
     drafts,

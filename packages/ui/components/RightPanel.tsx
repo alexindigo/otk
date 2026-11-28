@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import "./RightPanel.css" with { type: "text" };
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import { ControlIcon } from "./ControlValue.tsx";
-import { createMemo, createSignal, type Element, For, Show } from "solid-js";
+import { createMemo, type Element, For, Show } from "solid-js";
 import {
   type CapabilityName,
   type Preferences,
@@ -35,7 +34,8 @@ export default function RightPanel(props: {
   const active = createMemo(() =>
     views().find((v) => v.id === props.layout.rightView) ?? views()[0]
   );
-  const [error, setError] = createSignal<FailureValue>("");
+  const report = useOperationReporter();
+  const fail = (cause: unknown) => report(cause, { actionLabel: "Saving panel layout" });
   const bounds = SHELL_WIDTHS.right;
   const collapsed = () => props.layout.rightCollapsed;
   const sheet = () => props.presentation === "sheet";
@@ -44,21 +44,16 @@ export default function RightPanel(props: {
     ready: () => props.ready && !collapsed() && !sheet(),
     direction: -1,
     bounds,
-    save: async (rightWidth) => {
-      await props.onLayout({ rightWidth });
-      setError("");
-    },
-    fail: (error) =>
-      setError(failureValue(error, { actionLabel: "Saving panel layout" })),
+    save: (rightWidth) => props.onLayout({ rightWidth }),
+    fail,
   });
   const width = resize.width;
   const native = nativeAttributes(() => resize.handlers);
   const save = async (patch: Partial<Preferences["shellLayout"]>) => {
     try {
       await props.onLayout(patch);
-      setError("");
     } catch (error) {
-      setError(failureValue(error, { actionLabel: "Saving panel layout" }));
+      fail(error);
     }
   };
   function Views(input: { rail: boolean }) {
@@ -135,16 +130,10 @@ export default function RightPanel(props: {
           fallback={
             <ScrollRegion class="otk-panel-rail-body">
               <Views rail />
-              <Show when={error()}>
-                <FeedbackStatus feedback={errorFeedback(error())} />
-              </Show>
             </ScrollRegion>
           }
         >
           <div class="otk-panel-body">
-            <Show when={error()}>
-              <FeedbackStatus feedback={errorFeedback(error())} />
-            </Show>
             <Show
               when={!props.layout.rightCollapsed && active()}
               keyed

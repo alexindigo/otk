@@ -20,17 +20,16 @@ import {
   commandHints,
   ownedCommand,
   useCommandPorts,
+  useOperationReporter,
 } from "../keyboard/context.tsx";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
 import { useSessionPorts } from "../registries/session.tsx";
 import { MoreIcon, SendIcon, SettingsIcon, StopIcon } from "./ChromeIcons.tsx";
 import {
-  actionFeedback,
   composerLabel,
   type ComposerSource,
   createComposerAction,
   effectiveSelection,
-  type Feedback,
 } from "@otk/client";
 import ComposerNotice, { ComposerActionNotice } from "./ComposerNotice.tsx";
 import OperationFeedback from "./OperationFeedback.tsx";
@@ -61,8 +60,8 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   const collapsed = () => !!props.joinRequired && !joined();
   const editable = () => !collapsed() && !props.suspended;
   const pending = () => primaryState().sending;
-  const [feedback, setFeedback] = createSignal<Feedback>(),
-    [lastRefusal, setRefusal] = createSignal<
+  const report = useOperationReporter();
+  const [lastRefusal, setRefusal] = createSignal<
       {
         reason: string;
         source: ComposerSource;
@@ -132,7 +131,10 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     },
     fail: (error) => {
       if (session?.feedback) session.feedback.fail(error);
-      else if (active) setFeedback(actionFeedback(error));
+      report(error, {
+        actionLabel: "Using the composer",
+        target: session?.failureTarget?.(),
+      });
     },
     acceptFiles: async (files) => {
       if (editable()) {
@@ -230,7 +232,6 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     begin: () => {
       setRefusal(undefined);
       session?.feedback?.clear();
-      setFeedback(undefined);
     },
   });
   const activate = (source: ComposerSource) =>
@@ -401,11 +402,11 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
         )}
       </Show>
       <Show
-        when={!refusal() && !session?.feedback && (pending() || feedback())}
+        when={!refusal() && !session?.feedback && pending()}
       >
         <ComposerNotice>
           <OperationFeedback
-            feedback={feedback() ?? { kind: "pending", text: "Sending" }}
+            feedback={{ kind: "pending", text: "Sending" }}
             focusHome={ctx.focus}
           />
         </ComposerNotice>

@@ -108,8 +108,8 @@ export class NotificationHub {
   publish(input: Note): Note {
     return this.#publish(input, true);
   }
-  #publish(input: Note, fresh: boolean, dismissed?: ReadonlySet<string>): Note {
-    this.retract(input.id);
+  #publish(input: Note, fresh: boolean, dismissed?: ReadonlySet<string>, previous?: ActiveNote): Note {
+    if (!previous) this.retract(input.id);
     const location = input.location ??
       (input.sessionRef && this.locate?.(input.sessionRef, input.operation));
     const note: Note = Object.freeze({
@@ -147,7 +147,17 @@ export class NotificationHub {
       ),
     };
     this.#notes.set(note.id, active);
+    if (previous) {
+      // The toast channel can change its data in place. Retire the previous
+      // delivery capability before handing it a new one.
+      for (const id of previous.deliveries.keys()) {
+        if (id !== "toast") this.#channels.get(id)?.retract(note.id);
+      }
+    }
     this.#route(active, fresh);
+    if (previous?.deliveries.has("toast") && !active.deliveries.has("toast")) {
+      this.#channels.get("toast")?.retract(note.id);
+    }
     return note;
   }
   replace(previous: Note, input: Note): Note | undefined {
@@ -158,6 +168,9 @@ export class NotificationHub {
         false,
         previous.id === input.id && previous.dismissalKey === input.dismissalKey
           ? active.dismissed
+          : undefined,
+        input.id === previous.id && input.dismissalKey === previous.dismissalKey
+          ? active
           : undefined,
       )
       : undefined;

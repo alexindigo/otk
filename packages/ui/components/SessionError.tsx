@@ -23,9 +23,7 @@ export default function SessionError(
     if (observation?.source === "http") return;
     const sameFailure = props.diagnosticID &&
       observation?.failure?.diagnosticID === props.diagnosticID;
-    const sameRequest = props.operationKey && observation?.source === "http" &&
-      observation.requestID === props.operationKey;
-    if (sameFailure || sameRequest) return;
+    if (sameFailure) return;
     const failure = sessionFailure(observation, props.error, {
       actionLabel: "Running session",
       target: props.target,

@@ -19,6 +19,7 @@ export function createSession(
   entities?: Parameters<typeof clientSession>[7],
   disclosures?: Parameters<typeof clientSession>[8],
   retireTranscriptScope?: Parameters<typeof clientSession>[9],
+  reportOperation?: Parameters<typeof clientSession>[10],
 ): ClientSession {
   const session = clientSession(
     connection,
@@ -31,6 +32,7 @@ export function createSession(
     entities,
     disclosures,
     retireTranscriptScope,
+    reportOperation,
   );
   if (catalogConnection) {
     createEffect(() => {

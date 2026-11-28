@@ -74,4 +74,40 @@ test("transport.send-refusal-does-not-consume-draft-or-native-history", {
   await expect(input).toHaveValue(draft);
   await expect(nativeRecord).toContainText("Retained native failure");
 });
+
+test("transport.operation-toast-theme-captures", {
+  tag: ["@transport", "@isolated", "@visual"],
+}, async ({ isolatedState: state, page }, info) => {
+  const frames = await wire(page);
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await openSession(state, page, "tstv1-core");
+  await page.clock.install();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+  for (const [index, theme] of ["otk-dark", "otk-light", "otk-light-stone"].entries()) {
+    await state.product("prefs.set", { key: "theme", value: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    frames.fault({ t: "error", code: "fixture", message: "Could not read the project index" });
+    const cards = page.locator(".otk-toast");
+    const error = cards.filter({ hasText: "Could not read the project index" });
+    await expect(error).toHaveCount(1);
+    await error.getByRole("button", { name: "Details", exact: true }).click();
+    await expect(error.getByText("Diagnostic ID", { exact: true })).toBeVisible();
+    await page.screenshot({ path: info.outputPath(`${theme}-sticky-details.png`), fullPage: true });
+    frames.fault({ t: "storage", state: { degraded: false, gap: index + 1 } });
+    const done = cards.filter({ hasText: "Storage is available again" });
+    await expect(done).toBeVisible();
+    await page.screenshot({ path: info.outputPath(`${theme}-timed-info.png`), fullPage: true });
+    await page.setViewportSize({ width: 680, height: 820 });
+    await expect(cards).toHaveCount(2);
+    await page.screenshot({ path: info.outputPath(`${theme}-narrow.png`), fullPage: true });
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await page.mouse.move(1, 1);
+    await page.clock.fastForward(6100);
+    await expect(done).toHaveCount(0);
+    await expect(error).toBeVisible();
+    await error.getByRole("button", { name: "Dismiss notification" }).click();
+    await expect(cards).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath(`${theme}-dismissed.png`), fullPage: true });
+  }
+});
 });

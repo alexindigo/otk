@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import { errorFeedback, failureValue, type Feedback } from "@otk/client";
 import "./KeysHelp.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { createSignal, For, onSettled, Show } from "solid-js";
 import { comboFromEvent, type Keymap } from "../keyboard/keys.ts";
-import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
+import { ownedCommand, useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
 import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
 export default function KeysHelp(props: {
@@ -16,7 +15,7 @@ export default function KeysHelp(props: {
 }): import("solid-js").Element {
   const [revision, setRevision] = createSignal(0),
     [editing, setEditing] = createSignal(""),
-    [error, setError] = createSignal<string | Feedback>(""),
+    [error, setError] = createSignal(""),
     [pending, setPending] = createSignal(false);
   let active = true;
   let status: { focus(): void } | undefined, resetButton!: HTMLButtonElement;
@@ -32,6 +31,7 @@ export default function KeysHelp(props: {
     return props.keymap.list();
   };
   const ports = useCommandPorts();
+  const report = useOperationReporter();
   const save = async (value: Record<string, string>) => {
     if (pending() || !props.ready) return;
     setPending(true);
@@ -41,11 +41,7 @@ export default function KeysHelp(props: {
       await props.onSave(value);
       if (active) setEditing("");
     } catch (error) {
-      if (active) {
-        setError(
-          failureValue(error, { actionLabel: "Saving keyboard shortcuts" }),
-        );
-      }
+      report(error, { actionLabel: "Saving keyboard shortcuts" });
     } finally {
       if (active) setPending(false);
     }
@@ -201,9 +197,7 @@ export default function KeysHelp(props: {
       </ActionSlot>
       <FieldFeedback
         action
-        feedback={errorFeedback(error(), {
-          actionLabel: "Saving keyboard shortcuts",
-        })}
+        validation={error()}
       />
     </>
   );

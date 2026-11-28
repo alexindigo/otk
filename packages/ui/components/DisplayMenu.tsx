@@ -6,8 +6,7 @@ import PreferenceControls, {
 } from "./PreferenceControls.tsx";
 import { SettingsIcon } from "./ChromeIcons.tsx";
 import Popover from "./surface/Popover.tsx";
-import { errorFeedback, type FailureValue } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
+import type { FailureValue } from "@otk/client";
 export interface DisplayMenuProps extends PreferenceControlsProps {
   error: string | FailureValue;
 }
@@ -36,11 +35,7 @@ export function DisplayPreferences(
     <div class="otk-display-preferences">
       <PreferenceControls {...props} />
       <Show when={props.error}>
-        <FeedbackStatus
-          feedback={errorFeedback(props.error, {
-            actionLabel: "Saving display preferences",
-          })}
-        />
+        <p class="otk-muted">Display preferences unavailable</p>
       </Show>
     </div>
   );

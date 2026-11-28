@@ -2,7 +2,6 @@
 import "./TitleEditor.css" with { type: "text" };
 import { createUniqueId, type Element, onSettled, Show } from "solid-js";
 import type { InlineRenameField } from "@otk/client";
-import { errorFeedback } from "@otk/client";
 import FieldFeedback from "./FieldFeedback.tsx";
 import { focusControl } from "../keyboard/focus.ts";
 
@@ -34,9 +33,6 @@ export function TitleFeedback(
       id={props.id}
       fullReason={props.expanded}
       validation={props.owner.state.invalid}
-      feedback={props.owner.state.error
-        ? errorFeedback(props.owner.state.error)
-        : undefined}
     />
   );
 }
@@ -72,7 +68,7 @@ export default function TitleEditor(
         placeholder={props.placeholder}
         readonly={props.owner.state.pendingTitle !== undefined}
         aria-describedby={errorID}
-        aria-invalid={props.owner.state.error || props.owner.state.invalid
+        aria-invalid={props.owner.state.invalid
           ? "true"
           : undefined}
         maxlength={props.maxLength}

@@ -109,7 +109,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
             ? "Reading image..."
             : "Saving project settings..."}
           pending={editor.state.pending || editor.state.reading}
-          feedback={editor.state.error || null}
           onSubmit={async () => {
             await editor.save();
           }}

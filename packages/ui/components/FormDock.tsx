@@ -11,8 +11,6 @@ import {
   createForm,
   createPrimaryAction,
   errorFeedback,
-  type FailureValue,
-  failureValue,
   forgetForm,
 } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
@@ -31,7 +29,7 @@ import type {
   TakeoverDefinition,
 } from "../registries/shell.ts";
 import { useSessionPorts } from "../registries/session.tsx";
-import { ownedAction } from "../keyboard/context.tsx";
+import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
 import "./QuestionDock.css" with { type: "text" };
 import "./FormDock.css" with { type: "text" };
 export function registerGlobalForms(
@@ -202,11 +200,11 @@ export default function FormDock(
   const form = createForm(props.request, solidState, props.retention);
   const [collapsed, collapse] = createSignal(false),
     [pending, setPending] = createSignal(false),
-    [error, setError] = createSignal<FailureValue>(""),
     [attempted, attempt] = createSignal(false),
     [decline, setDecline] = createSignal(false),
     [message, setMessage] = createSignal("");
   let alive = true;
+  const report = useOperationReporter();
   const derived = () => form.derive();
   bindDirtyInput(() => ({
     dirty: Object.values(form.state.drafts).some((draft) => draft.touched),
@@ -223,7 +221,6 @@ export default function FormDock(
       return;
     }
     setPending(true);
-    setError("");
     const settled = props.retention?.settlement("form", props.request.id);
     try {
       if (cancel) await props.onCancel(feedback);
@@ -232,14 +229,10 @@ export default function FormDock(
       forgetForm(props.request.id);
       if (alive) props.onDirty?.(false);
     } catch (cause) {
-      if (alive) {
-        setError(
-          failureValue(cause, {
+      report(cause, {
             actionLabel: "Sending form response",
             target: props.failureTarget,
-          }),
-        );
-      }
+      });
     } finally {
       if (alive) setPending(false);
     }
@@ -472,9 +465,6 @@ export default function FormDock(
               </Show>
             </div>
           </Show>
-        </Show>
-        <Show when={error()}>
-          <FeedbackStatus feedback={errorFeedback(error())} />
         </Show>
       </Takeover>
     </section>

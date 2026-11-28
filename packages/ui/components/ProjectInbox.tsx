@@ -6,8 +6,6 @@ import {
   createProjectOrderAnnouncement,
   type Disclosures,
   type DisclosureState,
-  errorFeedback,
-  type FailureValue,
   failureValue,
   type ProjectBranch,
   projectBranchPresentation,
@@ -26,7 +24,6 @@ import {
   UNKNOWN_REPOSITORY,
 } from "@otk/protocol";
 import { type EntityStateStore, label as stateLabel, lamp } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
 import { EmptyState } from "./View.tsx";
 import "./ProjectInbox.css" with { type: "text" };
@@ -84,6 +81,7 @@ import {
   ownedCommand,
   selectionFocus,
   useCommandPorts,
+  useOperationReporter,
 } from "../keyboard/context.tsx";
 import CommandMenu from "./CommandMenu.tsx";
 import { contextMenuAtCenter } from "./ContextMenu.tsx";
@@ -93,7 +91,6 @@ import { afterFocusLayout } from "../keyboard/focus.ts";
 import { TreeNode } from "./Tree.tsx";
 import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
 import SidebarTimer from "./SidebarTimer.tsx";
-import DisclosureFeedback from "./DisclosureFeedback.tsx";
 import { connectionFeedback } from "./connection-light.ts";
 import TitleEditor, { TitleFeedback } from "./TitleEditor.tsx";
 import SectionLabel, { OTHER_PROGRAM } from "./SectionLabel.tsx";
@@ -147,7 +144,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     id: "inactive",
   });
   const inactiveOpen = inactiveDisclosure.open;
-  const [error, setError] = createSignal<FailureValue>("");
+  const report = useOperationReporter();
+  const failLayout = (cause: unknown) => report(cause, { actionLabel: "Saving project layout" });
   const ports = useCommandPorts(), { commands } = ports;
   const add = ownedCommand(ports, {
     id: "project.add",
@@ -183,12 +181,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     ready: () => props.ready && !collapsed(),
     direction: 1,
     bounds,
-    save: async (leftWidth) => {
-      await props.onLayout({ leftWidth });
-      setError("");
-    },
-    fail: (error) =>
-      setError(failureValue(error, { actionLabel: "Saving project layout" })),
+    save: (leftWidth) => props.onLayout({ leftWidth }),
+    fail: failLayout,
   });
   const width = resize.width;
   const open = ownedAction("project.open", props.onOpen, {
@@ -359,7 +353,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   const programButtons = new Map<string, HTMLButtonElement>();
   const rowErrors = new Map<string, (cause: unknown) => void>();
   const orderStatus = createProjectOrderAnnouncement(solidState);
-  const [programError, setProgramError] = createSignal<FailureValue>("");
   const connectedProgram = (sidecar: string) =>
     props.ready && props.mutateProgram && props.programs?.(sidecar).ready &&
     props.servers.some((s) => s.id === sidecar && s.status === "connected");
@@ -409,7 +402,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     failure: (cause, target) =>
       failureValue(cause, {
         actionLabel: target.id ? "Renaming program" : "Creating program",
+        target: { sidecarId: target.sidecarId, label: target.title },
       }),
+    reportOperation: ports.reportOperation,
   });
   const creating = () =>
     !!programEditor.state.editing && !programEditor.state.editing.id;
@@ -603,7 +598,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       const origin = key && focusButtons.get(key);
       if (!key || !row || !origin) return;
       setPickerKey(key);
-      setProgramError("");
       picker?.open(
         { bottomRight: headings.get(key) ?? origin, origin, returnTo: origin },
         ports.keyboard?.focusOwner.modality() === "pointer"
@@ -865,9 +859,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     failure: (key, cause) => {
       const present = rowErrors.get(key);
       if (present) present(cause);
-      else {setProgramError(
-          failureValue(cause, { actionLabel: "Moving a program or project" }),
-        );}
+      else report(cause, { actionLabel: "Moving a program or project" });
     },
   });
   const archivedRows = (repo: ProjectRow) =>
@@ -1129,10 +1121,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             : undefined}
           onToggle={() => intent.set(!intent.open())}
         />
-        <DisclosureFeedback
-          disclosure={intent}
-          actionLabel="Changing program disclosure"
-        />
         <div id={id} hidden={!intent.open()}>
           <Show when={intent.open()}>
             <Branches name="Active" group={section.value} />
@@ -1203,13 +1191,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     const change = (value: boolean) => {
       setExpanded(collapsed() || value);
       if (collapsed()) {
-        void props.onLayout({ leftCollapsed: false }).catch((error) =>
-          setError(
-            failureValue(error, {
-              actionLabel: "Opening archived projects",
-            }),
-          )
-        );
+        void props.onLayout({ leftCollapsed: false }).catch(failLayout);
       }
     };
     return (
@@ -1252,7 +1234,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       section?: Exclude<ReorderScope, "Programs">;
     },
   ) {
-    const [rowError, setRowError] = createSignal<FailureValue>("");
     const rowErrorID = `project-error-${createUniqueId()}`;
     const node = () => row.item.node;
     const project = () => node().project;
@@ -1340,11 +1321,10 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                 contextTarget(target)(element);
                 if (movable()) {
                   rowErrors.set(reorderKey, (cause) =>
-                    setRowError(
-                      failureValue(cause, {
-                        actionLabel: "Saving project order",
-                      }),
-                    ));
+                    report(cause, {
+                      actionLabel: "Saving project order",
+                      target: project(),
+                    }));
                 }
               },
               class: `${surface} otk-project-row otk-sidebar-selection${
@@ -1470,9 +1450,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                   tooltip={`Project actions - open the menu for ${name()}.`}
                   trigger="⋯"
                   targets={() => [target()]}
-                  beforeRun={() => setRowError("")}
-                  onError={setRowError}
-                  feedbackID={rowErrorID}
                 />
               )
               : undefined}
@@ -1480,25 +1457,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         )}
         feedback={() => (
           <SidebarFeedback>
-            <Show
-              when={renaming()}
-              fallback={
-                <Show when={rowError()}>
-                  <div
-                    id={rowErrorID}
-                    class="otk-project-error"
-                  >
-                    <FeedbackStatus
-                      compact
-                      feedback={errorFeedback(rowError())}
-                    />
-                  </div>
-                </Show>
-              }
-            >
+            <Show when={renaming()}>
               <Show
-                when={props.projectRename!.state.invalid ||
-                  props.projectRename!.state.error}
+                when={props.projectRename!.state.invalid}
               >
                 <TitleFeedback
                   owner={props.projectRename!}
@@ -1507,11 +1468,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                 />
               </Show>
             </Show>
-            <DisclosureFeedback
-              disclosure={row.item.intent}
-              actionLabel="Saving project tree"
-              class="otk-project-disclosure-error"
-            />
           </SidebarFeedback>
         )}
       />
@@ -1553,9 +1509,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             aria-label="Add project"
             {...tooltip(hints.tooltip(add.commandId))}
             onClick={() =>
-              void add().catch((error) =>
-                setError(failureValue(error, { actionLabel: "Adding project" }))
-              )}
+              void add().catch((cause) => report(cause, { actionLabel: "Adding project" }))}
           >
             <PlusIcon />
           </button>
@@ -1621,13 +1575,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               )}
             </For>
           </div>
-          <Show when={error()}>
-            <FeedbackStatus
-              class="otk-inbox-error"
-              compact
-              feedback={errorFeedback(error())}
-            />
-          </Show>
         </footer>
       }
       resizer={
@@ -1703,17 +1650,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           count={projectLists().discoveredCount}
           compact={collapsed()}
           open={discoveredOpen()}
-          onOpen={(value) =>
-            void toggleDiscovered(value).catch((error) =>
-              setError(
-                failureValue(error, { actionLabel: "Saving project layout" }),
-              )
-            )}
-        />
-        <DisclosureFeedback
-          disclosure={discoveredDisclosure}
-          actionLabel="Saving project tree"
-          class="otk-project-disclosure-error"
+          onOpen={(value) => void toggleDiscovered(value).catch(failLayout)}
         />
         <section
           aria-label="Discovered projects"
@@ -1732,14 +1669,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           tooltip={hints.tooltip("projects.inactive")}
           count={projectLists().inactiveCount}
           open={inactiveOpen()}
-          onOpen={(value) =>
-            void inactiveDisclosure.set(value).catch((error) =>
-              setError(
-                failureValue(error, {
-                  actionLabel: "Changing inactive projects",
-                }),
-              )
-            )}
+          onOpen={(value) => void inactiveDisclosure.set(value).catch(failLayout)}
         />
         <Show when={inactiveOpen()}>
           <section aria-label="Inactive projects" class="otk-inactive-projects">
@@ -1773,10 +1703,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
         onPick={(id) => {
           const row = pickerRow();
           if (row) {
-            void assign(row, id).catch((error) =>
-              setProgramError(
-                failureValue(error, { actionLabel: "Moving project" }),
-              )
+            void assign(row, id).catch((cause) =>
+              report(cause, { actionLabel: "Moving project", target: row })
             );
           }
         }}
@@ -1793,9 +1721,6 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           );
         }}
       />
-      <Show when={programError()}>
-        <FeedbackStatus compact feedback={errorFeedback(programError())} />
-      </Show>
     </SidebarRail>
   );
 }
