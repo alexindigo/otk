@@ -65,9 +65,11 @@ for (const kind of ["permission", "question"] as const) {
         lease: state.lease.lease,
         action: "release",
       });
+      const failure = page.locator('.otk-toast[data-kind="error"]');
+      await expect(failure).toHaveCount(1);
+      await expect(failure).toBeVisible();
       await expect(page.locator(".otk-takeover-notice [role=alert]"))
-        .toBeVisible();
-      await expect(page.locator("[role=alert]:visible")).toHaveCount(1);
+        .toHaveCount(0);
       if (kind === "question") {
         await expect(page.locator("textarea[name=question-answer]"))
           .toHaveValue("Keep my own answer");

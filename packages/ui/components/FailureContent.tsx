@@ -22,7 +22,12 @@ export function FailureDetailsFacts(
 ): Element {
   return (
     <>
-      <Show when={props.failure.value.diagnosticID !== "validation"}>
+      <Show
+        when={props.failure.value.diagnosticID !== "validation"}
+        fallback={
+          <p class="otk-failure-diagnostic">No diagnostic ID supplied</p>
+        }
+      >
         <div class="otk-failure-diagnostic">
           <span>Diagnostic ID</span>
           <code

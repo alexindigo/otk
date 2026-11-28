@@ -327,10 +327,10 @@ retry. Conflict feedback borrows a passive captured/admitted target projection;
 reading its facts cannot initialize native work through the equal-join operation
 getter.
 
-`Rpc.ownsFailure(cause)` identifies a structured failure only when that exact
-diagnostic belongs to an installed target feedback sink. Transient command
-surfaces can defer to it without swallowing unrelated local failures. Server
-resources expose the same optional query across their connections.
+The request owner retains the exact diagnostic and captured target across view
+replacement. The application notification owner correlates that diagnostic with
+other observations of the same operation. Server resources expose the same
+optional query across their connections.
 
 `requestAttention` decorates the existing project/task/session projections from
 tracked mutation state. Pending work retains working lights and mandatory
@@ -378,6 +378,13 @@ the editable next input separate from the captured attempt. Client-owned
 `FeedbackFailure` passes classified action/target/reason/recovery copy through
 the existing failure feedback path, never arbitrary transport exception prose.
 
+`operationFailure(cause, report)` captures the occurrence, target, severity and
+optional owned recovery intent. The application's notification composition
+converts it to a delivery, independent of attention preferences and OS alerts.
+Keep request, resource, draft and native history state with their producers;
+never use them as a second operation-error renderer. Releases and cancellations
+are silent. Dismissal doesn't change operation, draft or session state.
+
 `FailurePresenter` derives action, linked target, reason and optional recovery
 from public facts. Opaque `facts.action` keys resolve through the selected core
 and bootstrap descriptions; they are never fallback display copy.
@@ -416,15 +423,12 @@ create input attention or badges, and paging does not dismiss evidence. This
 adds no history surface, raw Details view or new persistence lifetime; those
 decisions remain open.
 
-When a producer supplies `FailureFacts.record`, that transcript identity owns
-the single full presentation in its session view. FP1 scopes placement by
-surface, view and origin: composer-origin failures use only target-bound
-feedback; native session failures use only the session indicator. Each is a
-short linked reference; a different server/session view and notification
-surfaces keep the full facts. `describe/present(failure, "record")` always
-renders full facts. `sessionFailure` never drops an observation for presentation
-reasons. Group counts and diagnostic identity stay with the same owner; this
-does not choose cross-session grouping or a new persistence lifetime.
+When a native outcome supplies `FailureFacts.record`, that transcript identity
+owns the full record presentation. Composer and session indicators may keep
+short links to it; they don't also render operation errors. A request-side
+failure is still an operation notification even if its intent has a transcript
+reference. `describe/present(failure, "record")` renders the native facts. Group
+counts and diagnostic identity stay with the existing presenter.
 
 Session composer feedback projects current retained composer failures into the
 same value the notice actually renders. Local feedback wins, cleared or foreign

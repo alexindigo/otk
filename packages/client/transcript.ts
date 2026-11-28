@@ -196,6 +196,11 @@ export function createTranscript(
   retireScope?: (scope: string) => void,
   reportOperation?: import("./failure-features.ts").OperationReportPort,
 ): TranscriptOwner {
+  const reportReadFailure = (cause: unknown, actionLabel: string) => {
+    reportOperation?.(
+      operationFailure(cause, { facts: { actionLabel, target } }),
+    );
+  };
   const reportNotices = (info: ContentSession) => {
     for (const notice of info.notices ?? []) {
       reportOperation?.(operationFailure(new RequestFailure(notice), {
@@ -355,6 +360,7 @@ export function createTranscript(
         : error;
       if (!pending?.streamed) early.reject(cause);
       else if (!signal.aborted && boundaryRead === pending) {
+        reportReadFailure(cause, "Loading messages");
         if (readFacts) readStage("ready", readFacts.generation);
         setState((draft) => {
           draft.load = undefined;
@@ -930,6 +936,7 @@ export function createTranscript(
       finishCoverage();
     } catch (error) {
       if (!current(id, request)) return;
+      reportReadFailure(error, "Loading messages");
       buffer = [];
       bufferBytes = 0;
       fetching = false;
@@ -1829,6 +1836,7 @@ export function createTranscript(
         }
       } catch (error) {
         if (current(id, request)) {
+          reportReadFailure(error, "Loading earlier messages");
           setState((draft) => {
             draft.paging = false;
             draft.error = failureValue(error);

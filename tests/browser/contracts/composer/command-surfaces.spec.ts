@@ -225,7 +225,12 @@ test(
     // Export remains unsupported by both native adapters.
     await prompt(page).fill("/export");
     await prompt(page).press("Enter");
-    await expect(page.locator(".otk-composer-dock [role=alert]")).toBeVisible();
+    const failure = page.locator('.otk-toast[data-kind="error"]');
+    await expect(failure).toHaveCount(1);
+    await expect(failure).toBeVisible();
+    await expect(page.locator(".otk-composer-dock [role=alert]")).toHaveCount(
+      0,
+    );
     await expect(prompt(page)).toHaveValue("/export");
     expect(
       frames.sent.slice(before).filter(({ frame }) =>

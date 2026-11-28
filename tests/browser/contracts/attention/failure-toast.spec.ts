@@ -20,7 +20,13 @@ test("attention.failure-toast-burst-grouping-and-mixed-overflow", {
   await expect(failure).toContainText("22 identical failures");
   await expect(failure).toContainText("Loading permission requests failed");
   await expect(failure).toContainText("The native session was not found");
-  await expect(failure).toContainText("Open the session to review");
+  await failure.getByRole("button", { name: "Details", exact: true }).click();
+  await expect(
+    failure.getByText("Open the session to review the pending request", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await failure.getByRole("button", { name: "Details", exact: true }).click();
   await expect(failure.getByRole("link", { name: "Failure fixture" }))
     .toHaveAttribute("href", "#/local/opcv2-ses_scene");
   for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
@@ -84,7 +90,7 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
   const toast = page.locator(".otk-toast");
   await expect(toast).toHaveCount(1);
   await toast.getByRole("button", { name: "Details", exact: true }).click();
-  const region = toast.locator(".otk-failure-detail-body");
+  const region = toast.locator(".otk-toast-details");
   expect(await region.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(
     true,
   );
@@ -101,12 +107,12 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
   ).toBe(true);
   await expect(toast).toContainText("END OF REASON");
   const geometry = await toast.evaluate((el) => {
-    const header = el.querySelector(".otk-failure-heading")!
+    const header = el.querySelector(".otk-toast-title")!
       .getBoundingClientRect();
-    const actions = el.querySelector(".otk-failure-details")!
+    const actions = el.querySelector(".otk-toast-details")!
       .getBoundingClientRect();
     const walker = document.createTreeWalker(
-      el.querySelector(".otk-failure-detail-body")!,
+      el.querySelector(".otk-toast-details")!,
       NodeFilter.SHOW_TEXT,
     );
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {

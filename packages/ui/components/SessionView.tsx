@@ -210,9 +210,14 @@ export default function SessionView(props: {
   const feedback = createMemo(() => {
     const value = rollbackPresentation().feedback;
     const state = props.diagnostics;
-    const native = state?.observations.filter((observation) =>
-      observation.failure?.code === "native.execution"
-    );
+    const native = state?.observations.filter((observation) => {
+      const source = observation.failure?.facts?.record?.messageID;
+      // A report can refer to a real record. Borrow that navigation only after
+      // acquisition; the operation's explanation always belongs to its toast.
+      if (observation.source === "http") return !!source && hasRecord(source);
+      return observation.failure?.code === "native.execution" ||
+        observation.source === "event" && !!source;
+    });
     return sessionComposerFeedback(
       state && { ...state, observations: native! },
       failureTarget(),

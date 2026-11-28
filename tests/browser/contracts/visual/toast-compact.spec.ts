@@ -275,6 +275,21 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
       await expect.poll(() =>
         page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio])
       ).toEqual([1000 / zoom, 900 / zoom, zoom]);
+      const back = page.getByRole("button", {
+        name: "Back to conversation",
+        exact: true,
+      });
+      if (await back.isVisible()) {
+        await expect(cards).toHaveCount(3);
+        await expect(
+          cards.first().getByRole("button", {
+            name: "Dismiss notification",
+            exact: true,
+          }),
+        ).toBeInViewport();
+        await back.click();
+      }
+      await expect(page.locator(".otk-main")).not.toHaveAttribute("inert");
       await assertAboveDock(`browser zoom ${zoom * 100}%`);
       await assertBottom(`browser zoom ${zoom * 100}%`, 3);
     }
@@ -307,7 +322,7 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
     "data-signal",
     "error",
   );
-  await expect(failure.locator(".otk-toast-lead")).toHaveCount(0);
+  await expect(failure.locator(".otk-toast-lead svg")).toHaveCount(1);
   await name.click();
   await expect(page).toHaveURL(new RegExp(`${b.id}$`));
   await expect(done).toHaveCount(0);

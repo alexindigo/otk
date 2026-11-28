@@ -132,10 +132,15 @@ for (const kind of ["link", "image"] as const) {
       kind === "link" ? "#address-probe a" : "#address-probe img",
     );
     await pick(page, `Copy ${kind} address`);
-    await expect(page.getByRole("alert")).toContainText(
+    const notice = page.locator(".otk-toast").filter({
+      hasText: `Copy ${kind} address failed`,
+    });
+    await expect(notice).toHaveCount(1);
+    await notice.getByRole("button", { name: "Details", exact: true }).click();
+    await expect(notice).toContainText(
       kind === "link" ? "browser's link menu" : "Open image",
     );
-    await expect(page.getByRole("alert")).not.toContainText(
+    await expect(notice).not.toContainText(
       "Select the source text",
     );
   });
@@ -195,7 +200,9 @@ test("browser.insecure-origin-renders-opens-sends-and-copies", {
     document.execCommand = () => false;
   });
   await page.getByRole("button", { name: "Copy reply", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("Copy");
-  await expect(page.getByRole("alert")).toContainText("clipboard");
-  await expect(page.getByRole("alert")).toContainText("Ctrl+C");
+  const notice = page.locator(".otk-toast").filter({ hasText: "Copy failed" });
+  await expect(notice).toHaveCount(1);
+  await expect(notice).toContainText("clipboard");
+  await notice.getByRole("button", { name: "Details", exact: true }).click();
+  await expect(notice).toContainText("Ctrl+C");
 });

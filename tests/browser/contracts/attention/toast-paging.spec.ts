@@ -17,7 +17,9 @@ test("attention.toasts.page-survives-dismiss", {
   const stack = page.getByRole("region", { name: "Notifications" });
   const more = stack.locator(".otk-toasts-more");
   const cards = stack.locator(".otk-toast");
-  const reasons = cards.locator(".otk-failure-main-reason .otk-failure-reason");
+  const reasons = cards.locator(".otk-toast-body").filter({
+    hasText: /^Distinct failure \d+$/,
+  });
   await more.click();
   await expect(reasons).toHaveText([
     "Distinct failure 3",

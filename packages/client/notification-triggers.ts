@@ -496,6 +496,9 @@ export class NotificationTriggers {
       const failures = (entry.observations?.length
         ? entry.observations
         : [terminalObservation])
+        .filter((observation) =>
+          observation?.source !== "http"
+        )
         .map((observation) =>
           sessionFailure(
             observation,
@@ -514,9 +517,7 @@ export class NotificationTriggers {
               },
             },
           )
-        ).filter((value) =>
-          value !== undefined
-        );
+        ).filter((value) => value !== undefined);
       const latest = failures.at(-1);
       if (latest) {
         failure = failureNote(

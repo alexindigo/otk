@@ -147,7 +147,21 @@ export default function Toasts(
               (!sessionOpen() ? note().body : undefined);
             return text !== heading() ? text : undefined;
           };
+          const preview = () => {
+            const text = body();
+            return text && text.length > 140
+              ? `${text.slice(0, 137)}...`
+              : text;
+          };
           const name = () => failure()?.target.label ?? note().body;
+          const subject = () => {
+            const label = failure()?.value.facts?.target?.label;
+            const loc = location();
+            return loc && label &&
+                ![loc.project.name, loc.task, loc.session].includes(label)
+              ? label
+              : undefined;
+          };
           const strong = () => (
             <strong class="otk-toast-title otk-control-label" title={heading()}>
               {heading()}
@@ -219,8 +233,7 @@ export default function Toasts(
               }}
             </Show>
           );
-          const urgent = () =>
-            note().kind === "server" ||
+          const urgent = () => note().kind === "server" ||
             note().lifetime === "sticky" && !!note().operation ||
             note().kind === "error" && !note().operation;
           return (
@@ -230,140 +243,165 @@ export default function Toasts(
               signal={signal()}
               onHold={(held) => props.model.hold(note().id, held)}
             >
-              <div class="otk-toast-row">
-                <span class="otk-toast-lead">
-                  <Show
-                    when={session()}
-                    fallback={urgent() || note().kind === "error"
-                      ? <AlertIcon />
-                      : note().kind === "done"
-                      ? <CheckIcon />
-                      : <ActivityIcon />}
-                  >
-                    {(ref) => (
-                      <StatusLight
-                        state={lamp(
-                          props.entities?.(ref().sidecar),
-                          entityKey("session", ref().session),
+              <Disclosure
+                kind="failureDetails"
+                variant="label"
+                identity={{ scope: note().id, id: "toast" }}
+                label="Details"
+                hasContent={() => true}
+                focusHome={() => focusControl(stack)}
+                layout={(slots) => (
+                  <div class="otk-toast-row" ref={slots.frame}>
+                    <span class="otk-toast-lead">
+                      <Show
+                        when={session()}
+                        fallback={urgent() || note().kind === "error"
+                          ? <AlertIcon />
+                          : note().kind === "done"
+                          ? <CheckIcon />
+                          : <ActivityIcon />}
+                      >
+                        {(ref) => (
+                          <StatusLight
+                            state={lamp(
+                              props.entities?.(ref().sidecar),
+                              entityKey("session", ref().session),
+                            )}
+                          />
                         )}
-                      />
-                    )}
-                  </Show>
-                </span>
-                <div
-                  class="otk-toast-line"
-                  role={urgent() ? "alert" : "status"}
-                  aria-atomic="true"
-                  aria-label={[heading(), notificationBody(note()), body()]
-                    .filter(Boolean).join(": ")}
-                >
-                  <Show
-                    when={location()}
-                    fallback={
-                      <>
-                        {strong()}
-                        <Show
-                          when={name() && name() !== body()
-                            ? name()
-                            : undefined}
-                        >
-                          {(label) => targetLabel(label)}
-                        </Show>
-                      </>
-                    }
-                  >
-                    {locationLine()}
-                  </Show>
-                </div>
-                <button
-                  {...tooltip("This notification - remove it from the stack.")}
-                  type="button"
-                  class="otk-icon-button otk-toast-close"
-                  aria-label="Dismiss notification"
-                  onClick={(event) => {
-                    const keyboard = event.detail === 0;
-                    const buttons = [
-                      ...(stack?.querySelectorAll<HTMLButtonElement>(
-                        ".otk-toast-close",
-                      ) ?? []),
-                    ];
-                    const index = buttons.indexOf(event.currentTarget);
-                    const next = buttons[index + 1] ?? buttons[index - 1];
-                    item().delivery.dismiss();
-                    if (keyboard) {
-                      focusControl(
-                        next?.isConnected
-                          ? next
-                          : more?.isConnected
-                          ? more
-                          : stack,
-                      );
-                    }
-                  }}
-                >
-                  <CloseIcon />
-                </button>
-                <div class="otk-toast-more">
-                  <Show when={body()}>
-                    {(text) => <p class="otk-toast-body">{text()}</p>}
-                  </Show>
-                  <Disclosure
-                    kind="failureDetails"
-                    variant="label"
-                    identity={{ scope: note().id, id: "toast" }}
-                    label="Details"
-                    hasContent={() => true}
-                    focusHome={() => focusControl(stack)}
-                  >
-                    {() => (
-                      <ScrollRegion axis="y" class="otk-toast-details">
-                        <Show when={location()}>
-                          <p>{notificationBody(note())}</p>
-                        </Show>
-                        <Show when={failure()}>
-                          {(value) => (
-                            <>
-                              <Show when={value().recovery}>
-                                {(text) => <p>{text()}</p>}
-                              </Show>
-                              <FailureDetailsFacts failure={value()} />
-                            </>
-                          )}
-                        </Show>
-                        {detail()}
-                        <Show when={note().createdAt}>
-                          {(time) => <Clock at={time()} />}
-                        </Show>
-                      </ScrollRegion>
-                    )}
-                  </Disclosure>
-                </div>
-                <Show when={note().context || actions().length}>
-                  <div class="otk-toast-more otk-toast-foot">
-                    <RequestAge class="otk-toast-age" value={note().context} />
-                    <Show when={actions().length}>
-                      <div class="otk-toast-foot-actions">
-                        <For each={actions()}>
-                          {(action) => (
-                            <button
-                              class="otk-toast-action otk-control-label"
-                              type="button"
-                              {...tooltip(
-                                action.description ??
-                                  `${action.label} - perform this notification action.`,
-                              )}
-                              onClick={() =>
-                                void item().delivery.invoke(action)}
+                      </Show>
+                    </span>
+                    <div
+                      class="otk-toast-line"
+                      role={urgent() ? "alert" : "status"}
+                      aria-atomic="true"
+                      aria-label={[heading(), notificationBody(note()), body()]
+                        .filter(Boolean).join(": ")}
+                    >
+                      <Show
+                        when={location()}
+                        fallback={
+                          <>
+                            {strong()}
+                            <Show
+                              when={name() && name() !== body()
+                                ? name()
+                                : undefined}
                             >
-                              {action.label}
-                            </button>
-                          )}
-                        </For>
+                              {(label) => targetLabel(label)}
+                            </Show>
+                          </>
+                        }
+                      >
+                        {locationLine()}
+                      </Show>
+                    </div>
+                    <button
+                      {...tooltip(
+                        "This notification - remove it from the stack.",
+                      )}
+                      type="button"
+                      class="otk-icon-button otk-toast-close"
+                      aria-label="Dismiss notification"
+                      onClick={(event) => {
+                        const keyboard = event.detail === 0;
+                        const buttons = [
+                          ...(stack?.querySelectorAll<HTMLButtonElement>(
+                            ".otk-toast-close",
+                          ) ?? []),
+                        ];
+                        const index = buttons.indexOf(event.currentTarget);
+                        const next = buttons[index + 1] ?? buttons[index - 1];
+                        item().delivery.dismiss();
+                        if (keyboard) {
+                          focusControl(
+                            next?.isConnected
+                              ? next
+                              : more?.isConnected
+                              ? more
+                              : stack,
+                          );
+                        }
+                      }}
+                    >
+                      <CloseIcon />
+                    </button>
+                    <Show
+                      when={subject() || preview() ||
+                        (failure()?.count ?? 0) > 1}
+                    >
+                      <div class="otk-toast-more">
+                        <Show when={subject()}>
+                          {(text) => <p class="otk-toast-body">{text()}</p>}
+                        </Show>
+                        <Show when={preview()}>
+                          {(text) => <p class="otk-toast-body">{text()}</p>}
+                        </Show>
+                        <Show when={(failure()?.count ?? 0) > 1}>
+                          <p class="otk-toast-body">
+                            {failure()!.count} identical failures
+                          </p>
+                        </Show>
                       </div>
                     </Show>
+                    <div class="otk-toast-more" hidden={!slots.open()}>
+                      {slots.region()}
+                    </div>
+                    <Show when={note().context || actions().length}>
+                      <div class="otk-toast-more otk-toast-foot">
+                        <RequestAge
+                          class="otk-toast-age"
+                          value={note().context}
+                        />
+                        <Show when={actions().length}>
+                          <div class="otk-toast-foot-actions">
+                            <For each={actions()}>
+                              {(action) => (
+                                <button
+                                  class="otk-toast-action"
+                                  type="button"
+                                  {...tooltip(
+                                    action.description ??
+                                      `${action.label} - perform this notification action.`,
+                                  )}
+                                  onClick={() =>
+                                    void item().delivery.invoke(action)}
+                                >
+                                  {action.label}
+                                </button>
+                              )}
+                            </For>
+                          </div>
+                        </Show>
+                      </div>
+                    </Show>
+                    <div class="otk-toast-disclosure">{slots.trigger()}</div>
                   </div>
-                </Show>
-              </div>
+                )}
+              >
+                {() => (
+                  <ScrollRegion axis="y" class="otk-toast-details">
+                    <Show when={location()}>
+                      <p>{notificationBody(note())}</p>
+                    </Show>
+                    <Show when={failure()}>
+                      {(value) => (
+                        <>
+                          <p>{value().reason}</p>
+                          <Show when={value().recovery}>
+                            {(text) => <p>{text()}</p>}
+                          </Show>
+                          <FailureDetailsFacts failure={value()} />
+                        </>
+                      )}
+                    </Show>
+                    {detail()}
+                    <Show when={note().createdAt}>
+                      {(time) => <Clock at={time()} />}
+                    </Show>
+                  </ScrollRegion>
+                )}
+              </Disclosure>
             </Toast>
           );
         }}

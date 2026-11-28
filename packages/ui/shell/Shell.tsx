@@ -31,6 +31,8 @@ import {
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
+  type OperationReport,
+  type OperationReportPort,
   shellTitle,
 } from "@otk/client";
 
@@ -141,6 +143,18 @@ export default function Shell(
   const { parts, panels, tools } = useUiRegistries();
   const confirmCommand = (message: string): Promise<boolean> =>
     confirmAction(commands, message);
+  // Checkpoint restoration can settle a saved operation during construction.
+  const startupReports = new Map<OperationReport, { retire?: () => void }>();
+  const operationPort: { publish?: OperationReportPort } = {};
+  const reportOperation: OperationReportPort = (report) => {
+    if (operationPort.publish) return operationPort.publish(report);
+    const item: { retire?: () => void } = {};
+    startupReports.set(report, item);
+    return () => {
+      startupReports.delete(report);
+      item.retire?.();
+    };
+  };
   const {
     reload,
     resources,
@@ -167,7 +181,7 @@ export default function Shell(
     policy: props.policy,
     build: props.build,
     confirm: confirmCommand,
-    reportOperation: (report) => notifications.report(report),
+    reportOperation,
     promptCommitted: (message) => recentModel(message),
   });
   const {
@@ -321,6 +335,11 @@ export default function Shell(
     locate: resources.notificationLocation,
     observeEntries: resources.observeEntries,
   });
+  operationPort.publish = notifications.report;
+  for (const [report, item] of startupReports) {
+    item.retire = notifications.report(report) || undefined;
+  }
+  startupReports.clear();
   createEffect(
     () =>
       toggles.state.prefs["notify.badge"]

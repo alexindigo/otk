@@ -23,7 +23,8 @@ export default function SessionError(
     if (
       observation?.source === "http" ||
       observation?.failure?.facts?.origin === "composer" &&
-        observation.failure.code !== "native.execution"
+        observation.failure.code !== "native.execution" &&
+        !(observation.source === "event" && observation.failure.facts.record)
     ) return;
     const sameFailure = props.diagnosticID &&
       observation?.failure?.diagnosticID === props.diagnosticID;

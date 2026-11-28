@@ -7,12 +7,7 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
-import {
-  createForm,
-  createPrimaryAction,
-  errorFeedback,
-  forgetForm,
-} from "@otk/client";
+import { createForm, createPrimaryAction, forgetForm } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import type { FormAnswer, FormRequest } from "@otk/protocol";
@@ -408,10 +403,7 @@ export default function FormDock(
                         derived().issues[field().key]}
                     >
                       <FeedbackStatus
-                        feedback={errorFeedback(derived().issues[field().key], {
-                          actionLabel: "Sending form response",
-                          target: props.failureTarget,
-                        })}
+                        validation={derived().issues[field().key]}
                       />
                     </Show>
                   </div>

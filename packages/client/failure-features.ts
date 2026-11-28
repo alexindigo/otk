@@ -237,6 +237,8 @@ export type OperationReport = {
   readonly occurrence?: string;
   readonly taskID?: string;
   readonly severity?: "recovery" | "quiet";
+  /** A producer reporting a burst of equivalent independent failures opts in. */
+  readonly group?: true;
   readonly recover?: { readonly label: string; run(): void | Promise<void> };
 };
 export type OperationReportPort = (
@@ -253,16 +255,19 @@ export function operationFailure(
 export function operationFailureNote(
   report: OperationReport,
 ): Note | undefined {
-  const note = failureNote(report.cause, report.facts, true);
+  const grouped = report.group && !report.recover && !report.occurrence;
+  const note = failureNote(report.cause, report.facts, !grouped);
   if (!note) return;
   const failure = notificationFailure(note)!;
   const target = failure.value.facts?.target;
   const occurrence = report.occurrence ?? failure.value.diagnosticID;
   return {
     ...note,
-    id: `operation/${target?.sidecarId ?? "local"}/${occurrence}`,
+    id: grouped
+      ? `operation/${note.id}`
+      : `operation/${target?.sidecarId ?? "local"}/${occurrence}`,
     operation: { ...target, taskID: report.taskID },
-    dismissalKey: occurrence,
+    dismissalKey: grouped ? note.dismissalKey : occurrence,
     lifetime: report.severity === "quiet" ? "timed" : "sticky",
   };
 }

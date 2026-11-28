@@ -95,7 +95,6 @@ export default function SectionLabel(props: {
               controls={props.controls}
               label={props.description ?? props.label}
               title={hints.title(command.id, command.title)}
-              onFeedback={() => {/* DisclosureFeedback owns save failure. */}}
             >
               <Show when={!props.compact}>
                 <span class="otk-section-chevron" aria-hidden="true">
