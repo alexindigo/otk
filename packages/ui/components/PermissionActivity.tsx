@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { For, Show } from "solid-js";
 import type {
   PermissionActivity as Activity,
@@ -35,6 +36,7 @@ export default function PermissionActivity(props: {
             ...errorFeedback(props.value.error)!,
             action: {
               label: "Retry activity",
+              description: "Permission activity - retry loading these events.",
               run: () => void props.onRetry(),
             },
           }
@@ -102,7 +104,13 @@ export default function PermissionActivity(props: {
         </For>
       </ol>
       <Show when={props.value.before && !props.value.loading}>
-        <button type="button" onClick={() => void props.onMore()}>
+        <button
+          {...tooltip(
+            "Earlier activity - load the previous page of permission events.",
+          )}
+          type="button"
+          onClick={() => void props.onMore()}
+        >
           Load earlier activity
         </button>
       </Show>

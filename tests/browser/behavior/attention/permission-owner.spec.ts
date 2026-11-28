@@ -184,12 +184,14 @@ for (
         .toHaveText(/^Session idle 12d(?: \d+(?:\.\d+)?[hms])*$/);
       await expect(
         page.getByRole("button", { name: "Allow once", exact: true }),
-      ).toHaveAttribute("title", "Allow once (1 when focused)");
+      ).toHaveAccessibleDescription(
+        /^Permission - grant only this request\. \(1 when focused\)/,
+      );
       await expect(
         page.getByRole("button", { name: "Allow once", exact: true }),
       )
         .toHaveAccessibleDescription(
-          /^Resumes work paused 12d(?: \d+(?:\.\d+)?[hms])* ago$/,
+          /Resumes work paused 12d(?: \d+(?:\.\d+)?[hms])* ago$/,
         );
       for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
         await state.product("prefs.set", { key: "theme", value: theme });
