@@ -4,15 +4,6 @@ export function isMacPlatform(platform: string): boolean {
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
 
-function observeResize(
-  elements: readonly Element[],
-  resize: () => void,
-): () => void {
-  const observer = new ResizeObserver(resize);
-  for (const element of elements) observer.observe(element);
-  return () => observer.disconnect();
-}
-
 export function terminalTypography(mount: HTMLElement) {
   const style = getComputedStyle(mount);
   return {
@@ -52,57 +43,10 @@ export function observeTerminalLayout(
   fit: () => void,
 ): () => void {
   // A text-size change need not change the viewport box.
-  return observeResize([mount, typeProbe], fit);
-}
-
-/** One cancellable native schedule slot. Clear one-shots before invoking the
- * callback so a reentrant callback can schedule its own next lifetime. */
-function scheduledEffect<Handle>(
-  start: (run: () => void, delay: number) => Handle,
-  stop: (id: Handle) => void,
-  repeating = false,
-) {
-  let id: Handle | undefined;
-  const cancel = () => {
-    if (id === undefined) return;
-    stop(id);
-    id = undefined;
-  };
-  return {
-    get active() {
-      return id !== undefined;
-    },
-    cancel,
-    schedule(run: () => void, delay = 0) {
-      cancel();
-      id = start(() => {
-        if (!repeating) id = undefined;
-        run();
-      }, delay);
-    },
-  };
-}
-
-export function terminalTimeout() {
-  return scheduledEffect(
-    (run, delay) => globalThis.setTimeout(run, delay),
-    (id) => globalThis.clearTimeout(id),
-  );
-}
-
-export function terminalRepeat() {
-  return scheduledEffect(
-    (run, delay) => globalThis.setInterval(run, delay),
-    (id) => globalThis.clearInterval(id),
-    true,
-  );
-}
-
-export function terminalFrame() {
-  return scheduledEffect(
-    (run) => globalThis.requestAnimationFrame(run),
-    (id) => globalThis.cancelAnimationFrame(id),
-  );
+  const observer = new ResizeObserver(fit);
+  observer.observe(mount);
+  observer.observe(typeProbe);
+  return () => observer.disconnect();
 }
 
 type TerminalEventMap =
