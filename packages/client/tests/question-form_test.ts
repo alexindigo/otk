@@ -63,9 +63,7 @@ Deno.test("question request state survives view replacement until successful rep
     form.typeOwn(1, "Unsent");
     form.next();
     assertEquals(form.primary(), "send");
-    form.setCollapsed(true);
     const reopened = createQuestionForm(input);
-    assertEquals(reopened.state.collapsed, true);
     assertEquals(reopened.state.step, reopened.review);
     assertEquals(reopened.answers(), [["One"], ["Unsent"]]);
     // The restored view has its own observable store, not a mutable alias.
@@ -74,7 +72,6 @@ Deno.test("question request state survives view replacement until successful rep
     forgetQuestionForm(input.id);
     const fresh = createQuestionForm(input);
     assertEquals(fresh.state.step, 0);
-    assertEquals(fresh.state.collapsed, false);
     assertEquals(fresh.answers(), [[], []]);
   } finally {
     forgetQuestionForm(input.id);

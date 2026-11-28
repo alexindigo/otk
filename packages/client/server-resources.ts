@@ -222,6 +222,7 @@ export function createServerResources(o: {
   factory?: StateFactory;
   error?: (error: unknown) => void;
   diagnostic?: (error: unknown) => void;
+  retirePermissionActivityDisclosures?(sidecarId: string): void;
   /** One release input for catalog warm-up. Until decision 30, acquisition is page-ready. */
   pageReady?: (
     project: ProjectSelection,
@@ -1406,6 +1407,7 @@ export function createServerResources(o: {
       inboxes.delete(id);
       approvalModels.get(id)?.stop();
       approvalModels.delete(id);
+      o.retirePermissionActivityDisclosures?.(id);
       projections.get(id)?.stop();
       projections.delete(id);
       for (const [key, model] of tabModels) {
@@ -1482,7 +1484,10 @@ export function createServerResources(o: {
       for (const owner of frecencies.values()) owner.stop();
       catalogs.clear();
       frecencies.clear();
-      for (const model of approvalModels.values()) model.stop();
+      for (const [id, model] of approvalModels) {
+        model.stop();
+        o.retirePermissionActivityDisclosures?.(id);
+      }
       for (const model of tabModels.values()) model.stop();
       approvalModels.clear();
       for (const projection of projections.values()) projection.stop();

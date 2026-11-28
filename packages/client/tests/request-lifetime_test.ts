@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { RequestLifetimes } from "../request-lifetime.ts";
+import {
+  requestDisclosureIdentity,
+  RequestLifetimes,
+} from "../request-lifetime.ts";
+import {
+  createDisclosures,
+  permissionActivityDisclosureScope,
+} from "../disclosure.ts";
 import { createQuestionForm } from "../question-form.ts";
 import { createForm } from "../forms.ts";
 import { createState, type StateFactory } from "../state.ts";
@@ -9,6 +16,60 @@ import type {
   PermissionRequest,
   QuestionRequest,
 } from "@otk/protocol";
+
+Deno.test("only the retired request loses its retained fold choices", async () => {
+  const folds = createDisclosures({});
+  const owner = (server: string) =>
+    new RequestLifetimes(undefined, (scope) => folds.retire({ scope }), server);
+  const a = owner("left"), b = owner("right");
+  const form: FormRequest = {
+    id: "location-request",
+    owner: { kind: "location", directory: "/project" },
+    directory: "/project",
+    title: "Form",
+    fields: [],
+  };
+  for (const server of [a, b]) {
+    server.receive({ op: "question.upsert", request: question });
+    server.receive({ op: "permission.upsert", request: permission });
+    server.receive({ op: "form.upsert", request: form });
+  }
+  const left = requestDisclosureIdentity(a.server, "question", question);
+  const right = requestDisclosureIdentity(b.server, "question", question);
+  const moved = requestDisclosureIdentity(a.server, "question", {
+    ...question,
+    sessionID: "other",
+  });
+  const location = requestDisclosureIdentity(a.server, "form", form);
+  const live = requestDisclosureIdentity(a.server, "permission", permission);
+  const history = {
+    scope: permissionActivityDisclosureScope(a.server),
+    id: "1",
+  };
+  await folds.bind("takeover", left).set(false);
+  await folds.bind("takeover", right).set(false);
+  await folds.bind("takeover", location).set(false);
+  await folds.bind("formDecline", location).set(true);
+  await folds.bind("permissionScope", live).set(true);
+  await folds.bind("permissionActivityScope", history).set(true);
+  a.dismiss("question", question.id);
+  a.show("question", question.id);
+  a.receive({ op: "question.upsert", request: { ...question } });
+  assertEquals(folds.bind("takeover", left).open(), false);
+  a.receive({
+    op: "question.upsert",
+    request: { ...question, sessionID: "other" },
+  });
+  assertEquals(folds.bind("takeover", moved).open(), true);
+  assertEquals(folds.bind("takeover", left).open(), true);
+  assertEquals(folds.bind("takeover", right).open(), false);
+  a.settlement("form", form.id)();
+  assertEquals(folds.bind("takeover", location).open(), true);
+  assertEquals(folds.bind("formDecline", location).open(), false);
+  a.retireSessions((id) => id === permission.sessionID);
+  assertEquals(folds.bind("permissionScope", live).open(), false);
+  assertEquals(folds.bind("permissionActivityScope", history).open(), true);
+});
 
 Deno.test("notification and dock acquire the same scoped permission inventory", async () => {
   const owner = new RequestLifetimes();

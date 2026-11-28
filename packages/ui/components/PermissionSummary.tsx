@@ -4,6 +4,10 @@ import CodeBlock from "./CodeBlock.tsx";
 import { For, Match, Show, Switch } from "solid-js";
 import Disclosure from "./Disclosure.tsx";
 import type { PermissionDetail, PermissionRequest } from "@otk/protocol";
+import {
+  permissionActivityDisclosureScope,
+  requestDisclosureIdentity,
+} from "@otk/client";
 
 const detailOf = <K extends PermissionDetail["kind"]>(
   detail: PermissionDetail,
@@ -16,7 +20,8 @@ export default function PermissionSummary(
   props: {
     request: PermissionRequest;
     compact?: boolean;
-    placement?: string;
+    server?: string;
+    occurrence?: number;
     focusHome?(): void;
   },
 ) {
@@ -78,9 +83,20 @@ export default function PermissionSummary(
       <div class="otk-permission-patterns">
         <Disclosure
           tooltip="Permission scope - show or hide what the requested grant covers."
-          kind="permissionScope"
+          kind={props.occurrence === undefined
+            ? "permissionScope"
+            : "permissionActivityScope"}
           variant="label"
-          identity={{ scope: props.request.id, id: props.placement ?? "dock" }}
+          identity={props.occurrence === undefined
+            ? requestDisclosureIdentity(
+              props.server,
+              "permission",
+              props.request,
+            )
+            : {
+              scope: permissionActivityDisclosureScope(props.server),
+              id: String(props.occurrence),
+            }}
           label="Requested scope"
           meta={() => (
             <span class="otk-control-label">
