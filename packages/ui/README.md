@@ -700,14 +700,16 @@ remain unmuted. The client supplies both applied values and selected variant
 row; choosing Default can show a configured variant while the Default row
 retains its pointer and names that applied value in secondary text.
 
-`registerAutoApprovePrompt` contributes a28px Auto-approve shield, selected
+`registerAutoApprovePrompt` contributes a 28px Auto-approve shield, selected
 before the variable-width pickers in application composition to lead the footer.
 Its enabled state uses the theme's action-text accent through the shared
 `toggle({on})` binding: `is-on` and `aria-pressed`, without selection marks. Its
-accessible name and state tooltip remain stable. The shell selects the same
-server-owned approval resource for session ports, tabs and panels.
-`permission.auto` captures its writable session at invocation, has the
-Mod+Shift+A binding and remains discoverable in palette/Keys; enabling asks
+accessible name remains stable. The shield menu chooses Use project setting,
+Auto-accept, or Always ask for the root session and its helpers. The project
+default is edited in Project settings; native rules always take priority. The
+shell selects the same server-owned approval resource for session ports, tabs
+and panels. `permission.auto` captures its writable session at invocation, has
+the Mod+Shift+A binding and remains discoverable in palette/Keys; enabling asks
 before superseding dirty permission feedback. The browser never runs an approval
 loop or clears the form optimistically. Helpers remain read-only and inherit
 their session's policy. Auto policy is shown only by the composer footer, with
@@ -723,8 +725,9 @@ panel registry. Its thin adapter forwards idempotent selection to the client
 owner through an identity-bound mounted Activity lease; unmount releases it. Row
 titles borrow `ShellPorts.entry(server,id)`, never a full-index search.
 PermissionActivity receives data/actions, shows manual and automatic reply
-outcomes with the same PermissionSummary as approval surfaces, and offers
-earlier-page loading. The panel host knows no permission implementation.
+outcomes with the same PermissionSummary as approval surfaces and the deciding
+rule for automatic replies, and offers earlier-page loading. The panel host
+knows no permission implementation.
 
 The add-project adapter binds the client `createProjectPicker` owner to selected
 sidecar/welcome metadata and typed scan/add RPC ports. The owner holds scan

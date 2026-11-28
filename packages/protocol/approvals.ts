@@ -5,20 +5,39 @@ export const approvalsRequestMetadata: Readonly<
   Record<string, RequestMetadata>
 > = {
   "permission.auto": { kind: "mutation", pending: "Saving auto-approve" },
+  "permission.project.get": {
+    kind: "read",
+    pending: "Loading project permission policy",
+  },
+  "permission.project.set": {
+    kind: "mutation",
+    pending: "Saving project permission policy",
+    presentation: "feature-owned",
+  },
   "permission.activity": { kind: "read", pending: "Loading activity" },
 };
 import type { PermissionReply } from "./rpc.ts";
 import type { PermissionRequest } from "./content.ts";
-import type { SessionLookup } from "./session-tree.ts";
 import type { PublicFailure } from "./requests.ts";
+import type { ProjectEditTarget } from "./project-edit.ts";
 
-/** Explicit session policies only; descendants inherit through the session index. */
+/** OpenCode owns allow/block. This is the answer to a native ask. */
+export type ApprovalDecision =
+  & { enabled: boolean }
+  & (
+    | { scope: "session" | "project"; id: string }
+    | { scope: "default"; id?: undefined }
+  );
 export interface ApprovalSnapshot {
+  /** Legacy receipt compatibility: explicit session enables only. */
   enabled: string[];
   revision: number;
+  decisions?: Record<string, ApprovalDecision>;
+  projectRevision?: number;
 }
 export interface ApprovalRequestReceipts {
-  "approval-policy": ApprovalSnapshot;
+  "approval-policy": { enabled: string[]; revision: number };
+  "approval-project-policy": { enabled: boolean };
 }
 export interface PermissionActivity {
   id: number;
@@ -26,6 +45,7 @@ export interface PermissionActivity {
   reply: PermissionReply["reply"];
   source: "manual" | "auto";
   owner?: string;
+  rule?: ApprovalDecision;
   message?: string;
   time: number;
   outcome: "started" | "confirmed" | "failed";
@@ -39,8 +59,16 @@ export interface PermissionActivityPage {
 }
 export interface ApprovalRpcMethods {
   "permission.auto": {
-    params: { sessionID: string; enabled: boolean };
-    result: ApprovalSnapshot;
+    params: { sessionID: string; enabled: boolean | null };
+    result: ApprovalRequestReceipts["approval-policy"];
+  };
+  "permission.project.get": {
+    params: ProjectEditTarget;
+    result: { enabled: boolean };
+  };
+  "permission.project.set": {
+    params: ProjectEditTarget & { enabled: boolean; expected: boolean };
+    result: { enabled: boolean };
   };
   "permission.activity": {
     params: { sessionID: string; before?: number };
@@ -52,29 +80,4 @@ export function canAutoApprove(
   session: { parentID?: string; deleted?: unknown } | undefined,
 ): boolean {
   return !!session && !session.parentID && !session.deleted;
-}
-/** One policy projection shared by the server, browser marks and command owner. */
-export function autoApproveOwner(
-  sessionID: string,
-  enabled: readonly string[],
-  lookup: SessionLookup,
-  cache?: Map<string, string | undefined>,
-): string | undefined {
-  const path: string[] = [], seen = new Set<string>(), keys = new Set(enabled);
-  let id: string | undefined = sessionID, owner: string | undefined;
-  while (id && !seen.has(id)) {
-    if (keys.has(id)) {
-      owner = id;
-      break;
-    }
-    if (cache?.has(id)) {
-      owner = cache.get(id);
-      break;
-    }
-    seen.add(id);
-    path.push(id);
-    id = lookup(id)?.parentID;
-  }
-  for (const id of path) cache?.set(id, owner);
-  return owner;
 }

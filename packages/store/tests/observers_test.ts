@@ -176,7 +176,7 @@ test("permission changes publish final keys once per committed write scope and n
       );
     });
     assertEquals(changes, [
-      { kind: "policy", session: "root", enabled: false },
+      { kind: "policy", scope: "session", id: "root", enabled: false },
       {
         kind: "activity",
         sessions: ["root"],
@@ -229,7 +229,7 @@ test("permission journal returns committed intent identity despite observer fail
       "confirmed",
     );
     assertEquals(changes, [
-      { kind: "policy", session: "s", enabled: true },
+      { kind: "policy", scope: "session", id: "s", enabled: true },
       {
         kind: "activity",
         sessions: ["s", "parent"],

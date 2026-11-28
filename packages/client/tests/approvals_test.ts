@@ -40,6 +40,11 @@ const welcome: ServerFrame = {
   },
 };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const enabledBy = (id: string) => ({
+  id,
+  scope: "session" as const,
+  enabled: true,
+});
 
 Deno.test("approval resource follows authoritative policy, coalesces activity and rejects stale reads and RPC acknowledgements", async () => {
   const reads: {
@@ -61,7 +66,11 @@ Deno.test("approval resource follows authoritative policy, coalesces activity an
   model.receive(welcome);
   model.receive({
     t: "approvals",
-    approvals: { enabled: ["root"], revision: 1 },
+    approvals: {
+      enabled: ["root"],
+      revision: 1,
+      decisions: { root: enabledBy("root"), child: enabledBy("root") },
+    },
   });
   assertEquals(model.owner("child"), "root");
   assertEquals(model.owner("outside"), undefined);
@@ -72,7 +81,11 @@ Deno.test("approval resource follows authoritative policy, coalesces activity an
   assertEquals(reads.length, 1);
   model.receive({
     t: "approvals",
-    approvals: { enabled: ["root"], revision: 2 },
+    approvals: {
+      enabled: ["root"],
+      revision: 2,
+      decisions: { root: enabledBy("root"), child: enabledBy("root") },
+    },
   });
   model.receive({ t: "approval.activity", sessions: ["root", "child"] });
   reads[0].value.resolve({ entries: [], before: 20 });
@@ -128,7 +141,11 @@ Deno.test("approval resource follows authoritative policy, coalesces activity an
   model.receive(welcome);
   model.receive({
     t: "approvals",
-    approvals: { enabled: ["other"], revision: 0 },
+    approvals: {
+      enabled: ["other"],
+      revision: 0,
+      decisions: { other: enabledBy("other") },
+    },
   });
   await tick();
   const current = reads.at(-1)!;

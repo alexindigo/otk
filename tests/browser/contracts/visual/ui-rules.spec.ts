@@ -276,11 +276,15 @@ test.describe("native selected values", () => {
       });
       const toggle = page.locator(".otk-auto-approve-toggle");
       await toggle.click();
+      await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+        .click();
       await expect(toggle).toHaveAttribute("aria-pressed", "true");
       await expect(toggle).toHaveClass(/is-on/);
       await expect(toggle).not.toHaveClass(/is-selected/);
       await audit(page, info, "native-values-" + theme);
       await toggle.click();
+      await page.getByRole("menuitem", { name: "Always ask", exact: true })
+        .click();
       await expect(toggle).toHaveAttribute("aria-pressed", "false");
     }
   });

@@ -109,6 +109,100 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 
+test("approval v2 state upgrades without converting missing choices to explicit asks", async () => {
+  const root = await fixture();
+  const legacy = new OtkDb(root, [{
+    ...permissionMigrations,
+    migrations: permissionMigrations.migrations.slice(0, 2),
+  }], { busyms: 5000 });
+  legacy.connection.prepare("INSERT INTO permission_auto VALUES(?)").run(
+    "tstv1-root",
+  );
+  legacy.connection.prepare(
+    "INSERT INTO permission_activity(session,request_id,request,reply,source,owner,time,outcome) VALUES(?,?,?,?,?,?,?,?)",
+  ).run(
+    "tstv1-root",
+    "old",
+    JSON.stringify(request("old", "tstv1-root")),
+    "once",
+    "auto",
+    "tstv1-root",
+    1,
+    "confirmed",
+  );
+  legacy.connection.exec(
+    "INSERT INTO permission_activity_family VALUES('tstv1-root',1)",
+  );
+  legacy.close();
+  const db = new OtkDb(root, [permissionMigrations], { busyms: 5000 });
+  const store = new PermissionStore(db);
+  const index = new IndexStore();
+  const capability = {
+    listPermissions: () => Promise.resolve([]),
+    replyPermission: () => Promise.resolve(),
+  };
+  const feature = new PermissionFeature(store, index, capability);
+  try {
+    index.reset([
+      entry("tstv1-root"),
+      {
+        ...entry("tstv1-helper", "tstv1-root"),
+        projectID: "other",
+        directory: "/another/checkout",
+      },
+      entry("tstv1-project"),
+      { ...entry("tstv1-other"), projectID: "other" },
+      { ...entry("tstv1-global"), projectID: "global" },
+      entry("tstv1-orphan", "tstv1-unknown"),
+    ]);
+    assertEquals(store.policies().session, new Map([["tstv1-root", true]]));
+    assertEquals(store.policies().project, new Map());
+    assertEquals(
+      store.list(["tstv1-root"], undefined, 1)[0].owner,
+      "tstv1-root",
+    );
+    store.setProject("p", true);
+    store.setProject("other", false);
+    store.setProject("global", true);
+    const decision = (id: string) => feature.decision(`tstv1-${id}`);
+    assertEquals(decision("helper"), {
+      scope: "session",
+      id: "tstv1-root",
+      enabled: true,
+    });
+    assertEquals(decision("project"), {
+      scope: "project",
+      id: "p",
+      enabled: true,
+    });
+    assertEquals(decision("other"), {
+      scope: "project",
+      id: "other",
+      enabled: false,
+    });
+    for (const id of ["global", "orphan", "unknown"]) {
+      assertEquals(decision(id), { scope: "default", enabled: false });
+    }
+    store.setAuto("tstv1-root", false);
+    assertEquals(decision("root"), {
+      scope: "session",
+      id: "tstv1-root",
+      enabled: false,
+    });
+    assertEquals(decision("helper"), decision("root"));
+    store.setAuto("tstv1-root", null);
+    assertEquals(decision("root"), decision("project"));
+    assertEquals(
+      decision("helper"),
+      decision("other"),
+      "A helper without a session override uses its own project, not the root's",
+    );
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
 test("permission owner returns terminal rejection for replies it did not dispatch", async () => {
   const db = new OtkDb(await fixture(), [
     permissionMigrations,
