@@ -26,6 +26,7 @@ import TimeText from "./TimeText.tsx";
 import TimeValue from "./TimeValue.tsx";
 import { TreeNode } from "./Tree.tsx";
 import VirtualList from "./VirtualList.tsx";
+import WorkFailureGroup from "./WorkFailureGroup.tsx";
 import { type WorkRun, workRunKey, type WorkRuns } from "./work-log.ts";
 
 function WorkTimeBar(props: {
@@ -180,6 +181,55 @@ export default function WorkRunList(props: {
         <WorkTimeBar extent={timing()?.extent} />
       </div>
     );
+    const lead = () => (rowFacts().tool?.icon ?? WorkLogIcon)();
+    const layout = (
+      withPreview: boolean,
+    ): NonNullable<import("./Disclosure.tsx").DisclosureProps["layout"]> =>
+    ({ trigger, region, open, frame }) => (
+      <TreeNode
+        ref={frame}
+        trigger={{ variant: "span", element: trigger }}
+        bodyVisible={open()}
+        trail={trail}
+        detail={withPreview ? detail : undefined}
+        region={region}
+      />
+    );
+    const children = () => partView(() => [...records(), ...thoughts()]);
+    const standard = () => (
+      <Show
+        when={input.run.partIDs.length > 1}
+        fallback={partView(records, {
+          get label() {
+            return input.run.label;
+          },
+          get tone() {
+            return input.run.failed ? "danger" : undefined;
+          },
+          required: () => input.run.failed,
+          trail,
+          detail,
+          get extra() {
+            return thoughts().length ? () => partView(thoughts) : undefined;
+          },
+        })}
+      >
+        <Disclosure
+          tooltip={`Work run ${input.run.label} - show or hide its tool and activity records.`}
+          kind="activity"
+          variant="label"
+          label={input.run.label}
+          identity={identify({ owner: input.run.key })}
+          input={{ category: "work", required: () => input.run.failed }}
+          tone={input.run.failed ? "danger" : undefined}
+          lead={lead}
+          hasContent={() => true}
+          layout={layout(true)}
+        >
+          {children}
+        </Disclosure>
+      </Show>
+    );
     const selected = () => props.selected === input.run.key;
     let row: HTMLDivElement | undefined;
     createEffect(selected, (active) => {
@@ -199,46 +249,17 @@ export default function WorkRunList(props: {
         data-work-run={input.run.key}
         data-work-source={rowFacts().source}
       >
-        <Show
-          when={input.run.partIDs.length > 1}
-          fallback={partView(records, {
-            get label() {
-              return input.run.label;
-            },
-            get tone() {
-              return input.run.failed ? "danger" : undefined;
-            },
-            required: () => input.run.failed,
-            trail,
-            detail,
-            get extra() {
-              return thoughts().length ? () => partView(thoughts) : undefined;
-            },
-          })}
-        >
-          <Disclosure
-            tooltip={`Work run ${input.run.label} - show or hide its tool and activity records.`}
-            kind="activity"
-            variant="label"
-            label={input.run.label}
-            identity={identify({ owner: input.run.key })}
-            input={{ category: "work", required: () => input.run.failed }}
-            tone={input.run.failed ? "danger" : undefined}
-            lead={rowFacts().tool?.icon ?? WorkLogIcon}
-            hasContent={() => true}
-            layout={({ trigger, region, open, frame }) => (
-              <TreeNode
-                ref={frame}
-                trigger={{ variant: "span", element: trigger }}
-                bodyVisible={open()}
-                trail={trail}
-                detail={detail}
-                region={region}
-              />
-            )}
-          >
-            {() => partView(() => [...records(), ...thoughts()])}
-          </Disclosure>
+        <Show when={input.run.repeatedFailure} fallback={standard()}>
+          {(failure) => (
+            <WorkFailureGroup
+              run={input.run}
+              failure={failure()}
+              lead={lead}
+              layout={layout(false)}
+            >
+              {children()}
+            </WorkFailureGroup>
+          )}
         </Show>
       </div>
     );

@@ -4,8 +4,8 @@ import {
   assertNotStrictEquals,
   assertStrictEquals,
 } from "@std/assert";
-import type { TranscriptReply } from "@otk/client";
-import type { Part } from "@otk/protocol";
+import { toolFailureEvidence, type TranscriptReply } from "@otk/client";
+import type { ExternalCall, Part } from "@otk/protocol";
 import type { PartPresentation } from "../registries/renderers.ts";
 import {
   createWorkModel,
@@ -50,6 +50,103 @@ function workFixture() {
 const readFacts = {
   merge: { key: "tool:read", verb: "Read", noun: "file", plural: "files" },
 };
+
+function failureFixture() {
+  const fixture = workFixture();
+  const fail = (id: string, patch: Partial<ExternalCall> = {}) => {
+    const call: ExternalCall = {
+      tool: "external",
+      name: "execute",
+      summary: "Execute",
+      callID: id,
+      status: "error",
+      error: "File not found",
+      time: {},
+      ...patch,
+    };
+    fixture.add({ kind: "tool", id, call }, {
+      work: {},
+      required: true,
+      run: {
+        label: "Execute",
+        failureReason: call.error,
+        toolError: { tool: call.name, ...toolFailureEvidence(call)! },
+      },
+    });
+  };
+  return {
+    ...fixture,
+    fail,
+    project: () => workRuns({ ...fixture, terminal: false, now: 0 }),
+  };
+}
+
+Deno.test("consecutive identical failures keep all 49 records in one Work run", () => {
+  const { add, fail, project } = failureFixture();
+  const ids = Array.from({ length: 49 }, (_, i) => `attempt-${i}`);
+  for (const id of ids) {
+    fail(id);
+    add({ kind: "step", id: id + "-end", phase: "finish" });
+  }
+  const work = project();
+  assertEquals(work.failed.map((run) => run.partIDs), [ids]);
+  assertEquals(
+    work.failed[0].repeatedFailure?.caption,
+    "Execute failed: File not found x49",
+  );
+  assertEquals(work.virtualKeys, ["run:attempt-0", "bookkeeping"]);
+  assertEquals(work.row("attempt-0")?.records.map((part) => part.id), ids);
+  assertEquals(ids.map(work.runOf), ids.map(() => "attempt-0"));
+  assertEquals(work.actions, 49);
+  assertEquals(work.failedText, ", 49 failed");
+});
+
+Deno.test("different tools, failure kinds, messages and intervening records break failure groups", () => {
+  const { add, fail, project } = failureFixture();
+  fail("a1");
+  fail("a2");
+  fail("b1", { name: "fetch" });
+  fail("a3");
+  fail("denied", { status: "denied" });
+  fail("a4");
+  fail("different-message", { error: "file not found" });
+  fail("a5");
+  // Visibility preferences must not make two nonconsecutive failures identical.
+  add({ kind: "meta", id: "intervening-record" }, { hidden: true });
+  fail("a6");
+  fail("a7");
+  assertEquals(project().failed.map((run) => run.partIDs), [
+    ["a1", "a2"],
+    ["b1"],
+    ["a3"],
+    ["denied"],
+    ["a4"],
+    ["different-message"],
+    ["a5"],
+    ["a6", "a7"],
+  ]);
+});
+
+Deno.test("streaming growth keeps the first record key and leaves prior projections intact", () => {
+  const { fail, project } = failureFixture();
+  fail("first");
+  const single = project();
+  fail("second");
+  const pair = project();
+  fail("third");
+  const triple = project();
+  assertEquals(triple.failed.map((run) => run.partIDs), [[
+    "first",
+    "second",
+    "third",
+  ]]);
+  assertEquals(pair.failed.map((run) => run.partIDs), [["first", "second"]]);
+  assertEquals(single.failed.map((run) => run.partIDs), [["first"]]);
+  for (const work of [single, pair, triple]) {
+    assertEquals(work.failed[0].key, "first");
+    assertEquals(work.virtualKeys, ["run:first"]);
+  }
+});
 
 Deno.test("boundary parts are never work runs", () => {
   const interrupted: Part = {

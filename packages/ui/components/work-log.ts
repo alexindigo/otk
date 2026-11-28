@@ -56,8 +56,20 @@ export interface WorkRun {
   failed: boolean;
   failure?: PublicFailure;
   failureReason?: string;
+  repeatedFailure?: {
+    summary: string;
+    /** The count is kept visible even when the summary is truncated. */
+    readonly multiplier: string;
+    readonly caption: string;
+    occurrences: WorkFailureOccurrence[];
+  };
   child?: string;
   agent?: string;
+}
+interface WorkFailureOccurrence {
+  key: string;
+  label: string;
+  failureReason: string;
 }
 export interface WorkSegment {
   run: string;
@@ -186,6 +198,7 @@ interface WorkRecord {
   facts: WorkRunFacts;
   failed: boolean;
   failure?: PublicFailure;
+  position: number;
 }
 
 function deriveWorkRuns(
@@ -218,13 +231,14 @@ function deriveWorkRuns(
     panelFacts.set(part.id, next);
     return next;
   };
+  let position = 0;
   for (const part of parts) {
     const value = presentation(part);
     byID.set(part.id, part);
     partFacts.set(part.id, value);
-    if (value.hidden) continue;
     const kind = workLogBookkeeping(part);
     if (kind || passiveRecord(value.activity)) {
+      if (value.hidden) continue;
       bookkeeping.push(part);
       recorded.set(
         part.id,
@@ -235,15 +249,19 @@ function deriveWorkRuns(
       );
       continue;
     }
-    if (!value.work) continue;
+    // Bookkeeping does not interrupt a run across native step/message boundaries.
+    // All other records (even hidden ones) preserve the original adjacency.
+    position++;
+    if (value.hidden || !value.work) continue;
     const facts = value.run ?? { label: value.activity?.title ?? part.kind };
     const record = {
       id: part.id,
       time: value.work,
       facts,
+      position,
       failure: value.failure,
-      failed:
-        !!(value.failure || value.required || value.activity?.tone === "error"),
+      failed: !!(facts.toolError || value.failure || value.required ||
+        value.activity?.tone === "error"),
     };
     records.push(record);
     if (facts.merge?.keep === "latest") latest.set(facts.merge.key, record);
@@ -251,10 +269,19 @@ function deriveWorkRuns(
 
   const runs: WorkRun[] = [], strip: WorkRun[] = [], thinking: WorkRun[] = [];
   const runByPart = new Map<string, string>();
-  let previousMerge: string | undefined, actions = 0, live: WorkRun | undefined;
-  for (const { id, time: { start, end }, facts, failed, failure } of records) {
-    const { lane = "action", label, merge, child, agent, failureReason } =
-      facts;
+  let previous: WorkRecord | undefined, actions = 0;
+  let live: WorkRun | undefined;
+  for (const record of records) {
+    const { id, time: { start, end }, facts, failed, failure } = record;
+    const {
+      lane = "action",
+      label,
+      merge,
+      child,
+      agent,
+      failureReason,
+      toolError,
+    } = facts;
     if (merge?.keep === "latest" && latest.get(merge.key)?.id !== id) continue;
     const active = !terminal && start !== undefined && end === undefined;
     if (lane === "thinking") {
@@ -274,18 +301,51 @@ function deriveWorkRuns(
       };
       strip.push(run);
       thinking.push(run);
-      previousMerge = undefined;
+      previous = undefined;
       continue;
     }
     actions++;
     let run = runs.at(-1);
+    // Exact tool name, failure kind and message; call inputs, IDs and clocks
+    // are occurrence facts, not identity. Never merge a failure with a successful run.
+    const priorError = previous?.facts.toolError;
+    const repeats = toolError && priorError && previous &&
+      previous.position + 1 === record.position &&
+      toolError.tool === priorError.tool &&
+      toolError.kind === priorError.kind &&
+      toolError.message === priorError.message;
     if (
-      run && merge && merge.key === previousMerge && merge.keep !== "latest"
+      run && (repeats || !toolError && !priorError && merge &&
+          merge.key === previous?.facts.merge?.key && merge.keep !== "latest")
     ) {
       run.partIDs.push(id);
-      run.label = `${merge.verb} ${
-        countLabel(run.partIDs.length, merge.noun, merge.plural)
-      }`;
+      if (repeats) {
+        const group = run.repeatedFailure ??= {
+          summary: `${toolError.tool[0]?.toUpperCase() ?? ""}${
+            toolError.tool.slice(1)
+          } failed: ${toolError.message}`,
+          get multiplier() {
+            return `x${this.occurrences.length}`;
+          },
+          get caption() {
+            return `${this.summary} ${this.multiplier}`;
+          },
+          occurrences: [{
+            key: run.key,
+            label: run.label,
+            failureReason: priorError.message,
+          }],
+        };
+        group.occurrences.push({
+          key: id,
+          label,
+          failureReason: toolError.message,
+        });
+      } else if (merge) {
+        run.label = `${merge.verb} ${
+          countLabel(run.partIDs.length, merge.noun, merge.plural)
+        }`;
+      }
       run.end = run.end === undefined || end === undefined
         ? undefined
         : Math.max(run.end, end);
@@ -325,7 +385,7 @@ function deriveWorkRuns(
     }
     if (run.live) live = run;
     runByPart.set(id, run.key);
-    previousMerge = merge?.key;
+    previous = record;
   }
 
   const segments = strip.map((run) =>
@@ -336,8 +396,12 @@ function deriveWorkRuns(
     )
   );
   const failed = runs.filter((run) => run.failed);
+  const failures = failed.reduce(
+    (count, run) => count + (run.repeatedFailure?.occurrences.length ?? 1),
+    0,
+  );
   const actionText = countLabel(actions, "action");
-  const failedText = failed.length ? `, ${failed.length} failed` : undefined;
+  const failedText = failures ? `, ${failures} failed` : undefined;
   const count = actionText + (failedText ?? "");
   const timing = workTiming(runs, live, now);
   const virtualRuns = new Map(runs.map((run) => [workRunKey(run.key), run]));
@@ -357,10 +421,12 @@ function deriveWorkRuns(
     const run = virtualRuns.get(workRunKey(id));
     if (!run) return;
     const records = run.partIDs.map((id) => byID.get(id)!);
-    const tools = records.flatMap((part) => {
-      const value = toolOf(part);
-      return value ? [value] : [];
-    });
+    const tools = (run.repeatedFailure ? records.slice(0, 1) : records).flatMap(
+      (part) => {
+        const value = toolOf(part);
+        return value ? [value] : [];
+      },
+    );
     const tool = tools.length === 1 ? tools[0].preview : undefined;
     const command = tool?.copy?.command;
     const preview = tools.length
@@ -383,7 +449,9 @@ function deriveWorkRuns(
     rowFacts.set(id, value);
     return value;
   };
-  const labels = runs.map((run) => run.label + (run.failed ? " (failed)" : ""));
+  const labels = runs.map((run) =>
+    run.repeatedFailure?.caption ?? run.label + (run.failed ? " (failed)" : "")
+  );
   return {
     runs,
     segments: compactSegments(segments),
