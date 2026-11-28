@@ -3,6 +3,10 @@ import { expect } from "../../fixtures/evidence.ts";
 import { notificationTest as test } from "../../fixtures/notifications.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
+import {
   closeSettings,
   reply,
   seed,
@@ -121,19 +125,27 @@ test(
       .toBe(false);
     await focusNotifications(page);
     await settings(page);
+    const neighbours = await noticeGeometry(page, [
+      ".otk-notification-settings",
+      'input[name="notify.os"]',
+      'input[name="notify.sound"]',
+    ]);
     await page.locator('input[name="notify.os"]').click();
     await expect.poll(() => notes(page, "permissionRequests")).toBe(1);
     await expect(page.locator('input[name="notify.os"]')).toBeChecked();
-    await expect(page.locator(".otk-notification-browser")).toContainText(
-      "Blocked by browser",
-    );
+    await expect(page.locator('input[name="notify.os"]'))
+      .toHaveAccessibleDescription(
+        /Blocked by browser/,
+      );
+    await expectNoticeGeometry(page, neighbours);
     await page.reload();
     await focusNotifications(page);
     await settings(page);
     await expect(page.locator('input[name="notify.os"]')).toBeChecked();
-    await expect(page.locator(".otk-notification-browser")).toContainText(
-      "Blocked by browser",
-    );
+    await expect(page.locator('input[name="notify.os"]'))
+      .toHaveAccessibleDescription(
+        /Blocked by browser/,
+      );
     await closeSettings(page);
     const restore = await hideNotifications(page);
     await finish(state, b.id);
@@ -175,9 +187,10 @@ test("attention.notification-unavailable-real-constructor-falls-back-in-page", {
   await expect(page.locator(toast(b.id))).toBeVisible();
   await restore();
   await settings(page);
-  await expect(page.locator(".otk-notification-browser")).toContainText(
-    "unavailable",
-  );
+  await expect(page.locator('input[name="notify.os"]'))
+    .toHaveAccessibleDescription(
+      /unavailable/,
+    );
 });
 test(
   "attention.notification-real-web-audio-gesture-graphs-frequencies-analyser-and-reload",
