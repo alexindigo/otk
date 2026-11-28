@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { focusControl } from "../keyboard/focus.ts";
+import { afterFocusChange, focusControl } from "../keyboard/focus.ts";
 import "./VirtualList.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import ContentSlot from "./ContentSlot.tsx";
@@ -109,8 +109,25 @@ export function ContentWindow<T>(props: {
     </Show>
   );
 }
-const frame = () =>
-  new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+/** Read-only native coordinates for the measured window, in physical pixels. */
+const windowGeometry = {
+  bounds(element: HTMLElement) {
+    return element.getBoundingClientRect();
+  },
+  position(element: HTMLElement) {
+    return element.scrollTop;
+  },
+  inset(element: HTMLElement) {
+    return element.clientTop;
+  },
+  height(element: HTMLElement) {
+    return element.clientHeight;
+  },
+};
+
+function windowMetrics(root: HTMLElement, width: number): string {
+  return `${getComputedStyle(root).fontSize}:${width}`;
+}
 
 /** Measured identity geometry, shared by lists, transcripts and part collections. */
 export default function VirtualList(props: {
@@ -166,9 +183,10 @@ export default function VirtualList(props: {
   }`;
   // Retained numeric sizes are valid only under the metrics that produced them.
   // This also fences caches borrowed after an unmounted window changes scale.
-  let metrics = `${getComputedStyle(document.documentElement).fontSize}:${
-    props.viewport?.()?.clientWidth ?? parent?.element()?.clientWidth ?? 0
-  }`;
+  let metrics = windowMetrics(
+    document.documentElement,
+    props.viewport?.()?.clientWidth ?? parent?.element()?.clientWidth ?? 0,
+  );
   const model = createWindow(
     measurements(path),
     (key) => `${metrics}:${props.measurementKey?.(key) ?? key}`,
@@ -182,7 +200,7 @@ export default function VirtualList(props: {
   const contextLeases = new Map<string, number>();
   const [selected, setSelected] = createSignal<string[]>([]),
     [reveals, setReveals] = createSignal<string[]>([]);
-  const [attachments, setAttachments] = createSignal<string[]>([]);
+  const [pinRevision, setPinRevision] = createSignal(0);
   const [reflow, setReflow] = createSignal<string[]>([]);
   const renewFootprint = (keys: readonly string[]) => {
     const included = new Set(props.keys);
@@ -200,6 +218,16 @@ export default function VirtualList(props: {
   let focusMoves: MutationObserver | undefined;
   let focusedControl: HTMLElement | undefined;
   let currentKeys: readonly string[] | undefined, disposed = false;
+  // In-flight browser paint waits are strictly local to this measured window.
+  const frameWaits = new Map<number, () => void>();
+  const frame = () =>
+    new Promise<void>((resolve) => {
+      const id = requestAnimationFrame(() => {
+        frameWaits.delete(id);
+        resolve();
+      });
+      frameWaits.set(id, resolve);
+    });
   let positionOwner: ViewportPosition | undefined;
   const measuring = new Map<string, number>();
   let cancelMeasurement: (() => void) | undefined;
@@ -212,25 +240,27 @@ export default function VirtualList(props: {
     (ready() && (all() ?? props.keys).every((key) => elements.has(key)));
   materializers.add(materializedReady);
   const viewport = () => props.viewport?.() ?? parent?.element() ?? container;
-  const origin = () =>
-    borrowed
-      ? container.getBoundingClientRect().top -
-        viewport().getBoundingClientRect().top + viewport().scrollTop -
-        viewport().clientTop
-      : 0;
+  const origin = () => {
+    if (!borrowed) return 0;
+    const top = windowGeometry.bounds(container).top, root = viewport();
+    return top - windowGeometry.bounds(root).top +
+      windowGeometry.position(root) - windowGeometry.inset(root);
+  };
   const position = () => viewport().scrollTop - origin();
   const rowStart = (key: string) => {
-    const element = elements.get(key), root = viewport();
+    const element = elements.get(key);
     if (element?.isConnected) {
-      return element.getBoundingClientRect().top -
-        root.getBoundingClientRect().top + root.scrollTop - root.clientTop;
+      const root = viewport();
+      return windowGeometry.bounds(element).top -
+        windowGeometry.bounds(root).top +
+        windowGeometry.position(root) - windowGeometry.inset(root);
     }
     const offset = model.offset(key);
     return offset === undefined ? undefined : origin() + offset;
   };
   const anchorable = (key: string) => props.anchorable?.(key) !== false;
   const logicalAnchor = (eligible = anchorable) => {
-    const root = viewport(), bounds = root.getBoundingClientRect();
+    const root = viewport(), bounds = windowGeometry.bounds(root);
     const candidates = [...elements].flatMap(([key, element]) => {
       if (
         !eligible(key) || !element.isConnected || measuring.has(key) ||
@@ -238,13 +268,16 @@ export default function VirtualList(props: {
       ) {
         return [];
       }
-      const rect = element.getBoundingClientRect();
+      const rect = windowGeometry.bounds(element);
       if (
-        !rect.height || rect.bottom <= bounds.top + root.clientTop ||
-        rect.top >= bounds.top + root.clientTop + root.clientHeight ||
+        !rect.height ||
+        rect.bottom <= bounds.top + windowGeometry.inset(root) ||
+        rect.top >=
+          bounds.top + windowGeometry.inset(root) +
+            windowGeometry.height(root) ||
         Math.abs(rect.height - model.size(key)) > .01
       ) return [];
-      const offset = bounds.top + root.clientTop - rect.top;
+      const offset = bounds.top + windowGeometry.inset(root) - rect.top;
       return [{ key, offset }];
     }).sort((a, b) => Math.max(0, -a.offset) - Math.max(0, -b.offset));
     return candidates[0];
@@ -270,7 +303,7 @@ export default function VirtualList(props: {
   const pin = (key: string) => {
     const count = attachmentLeases.get(key) ?? 0;
     attachmentLeases.set(key, count + 1);
-    if (!count) setAttachments([...attachmentLeases.keys()]);
+    if (!count) setPinRevision((revision) => revision + 1);
     const releaseParent = parent?.pin?.();
     let live = true;
     return () => {
@@ -280,7 +313,7 @@ export default function VirtualList(props: {
       if (count) attachmentLeases.set(key, count);
       else {
         attachmentLeases.delete(key);
-        if (!disposed) setAttachments([...attachmentLeases.keys()]);
+        if (!disposed) setPinRevision((revision) => revision + 1);
       }
       releaseParent?.();
     };
@@ -297,9 +330,10 @@ export default function VirtualList(props: {
       transaction(() => {
         if (metricsDirty) {
           metricsDirty = false;
-          const nextMetrics = `${
-            getComputedStyle(document.documentElement).fontSize
-          }:${viewport().clientWidth}`;
+          const nextMetrics = windowMetrics(
+            document.documentElement,
+            viewport().clientWidth,
+          );
           if (nextMetrics !== metrics) {
             // Only a lane/font change revokes previously acquired extents.
             if (intrinsic()) {
@@ -434,18 +468,18 @@ export default function VirtualList(props: {
   // visible mounted row whose extent equals its measurement ties both to one
   // identity, so demand loading never retires the rows in view.
   const rangePosition = () => {
-    const root = viewport(), bounds = root.getBoundingClientRect();
-    const edge = bounds.top + root.clientTop;
+    const root = viewport();
+    const edge = windowGeometry.bounds(root).top + windowGeometry.inset(root);
     let local: number | undefined, nearest = Infinity;
     for (const [key, element] of elements) {
       const start = model.offset(key);
       if (start === undefined || !model.measured(key) || !element.isConnected) {
         continue;
       }
-      const rect = element.getBoundingClientRect();
+      const rect = windowGeometry.bounds(element);
       if (
         !rect.height || rect.bottom <= edge ||
-        rect.top >= edge + root.clientHeight ||
+        rect.top >= edge + windowGeometry.height(root) ||
         Math.abs(rect.height - model.size(key)) > .01 ||
         Math.abs(rect.top - edge) >= nearest
       ) continue;
@@ -457,7 +491,7 @@ export default function VirtualList(props: {
   const sync = () => {
     if (disposed || !container) return;
     const local = rangePosition(), root = viewport();
-    const available = root.clientHeight + Math.min(0, local);
+    const available = windowGeometry.height(root) + Math.min(0, local);
     const remaining = model.total() - Math.max(0, local);
     setTop(Math.max(0, local));
     setHeight(
@@ -475,12 +509,13 @@ export default function VirtualList(props: {
   const pins = () => {
     // Range and consumer retention observe the same measurement-lease revision.
     void version();
+    void pinRevision();
     return [
       ...props.pinned ?? [],
       ...contexts(),
       ...selected(),
       ...reveals(),
-      ...attachments(),
+      ...attachmentLeases.keys(),
       ...reflow(),
       ...measuring.keys(),
       ...focus() ? [focus()!] : [],
@@ -656,7 +691,7 @@ export default function VirtualList(props: {
           start,
           end: anchor ? start : start + model.size(key),
           measured: !!element?.isConnected && !measuring.has(key) &&
-            Math.abs(element.getBoundingClientRect().height - model.size(key)) <
+            Math.abs(windowGeometry.bounds(element).height - model.size(key)) <
               .01,
           anchor: { id: path, key, start: base },
         };
@@ -822,8 +857,9 @@ export default function VirtualList(props: {
     container.addEventListener("otk-viewport-reveal", revealElement);
     container.addEventListener("keydown", selectAll);
     document.addEventListener("selectionchange", selection);
-    focusMoves = new MutationObserver(retainMovedFocus);
-    focusMoves.observe(container, { childList: true });
+    const focusObserver = new MutationObserver(retainMovedFocus);
+    focusObserver.observe(container, { childList: true });
+    focusMoves = focusObserver;
     sync();
     remember();
     setReady(true);
@@ -831,7 +867,7 @@ export default function VirtualList(props: {
     return () => {
       remember();
       observer?.disconnect();
-      focusMoves?.disconnect();
+      focusObserver.disconnect();
       focusMoves = undefined;
       focusedControl = undefined;
       unregister();
@@ -901,6 +937,11 @@ export default function VirtualList(props: {
   }
   onCleanup(() => {
     disposed = true;
+    for (const [id, resolve] of frameWaits) {
+      cancelAnimationFrame(id);
+      resolve();
+    }
+    frameWaits.clear();
     cancelMeasurement?.();
     releaseParentMeasurement?.();
     releaseGeometryMeasurement?.();
@@ -939,10 +980,10 @@ export default function VirtualList(props: {
         data-acquired-count={props.keys.length}
         onFocusIn={(event) => acceptFocus(event.target)}
         onFocusOut={() =>
-          queueMicrotask(() => {
-            if (!container.isConnected) return;
+          afterFocusChange(document, (active) => {
+            if (disposed || !container.isConnected) return;
             retainMovedFocus(focusMoves?.takeRecords() ?? []);
-            acceptFocus(document.activeElement);
+            acceptFocus(active);
           })}
       >
         <div class="otk-virtual-measure" aria-hidden="true">
