@@ -11,5 +11,8 @@ Deno.test("dialog preference saves preserve their rejection without changing pub
     failure,
   );
   assertEquals(toggles.state.prefs.theme, before);
-  assertEquals(toggles.state.error, "");
+  assertEquals(
+    await assertRejects(() => toggles.set("theme", "linen")),
+    failure,
+  );
 });

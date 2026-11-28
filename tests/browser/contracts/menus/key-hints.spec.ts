@@ -82,9 +82,10 @@ test.describe("live hints", () => {
         `${reboundTitle} Queues after current work`,
       );
       await page.keyboard.press("Control+q");
-      await expect(page.locator("[data-interrupt-confirmation]")).toHaveText(
-        "Ctrl+Q again to interrupt",
-      );
+      await expect(page.locator("[data-interrupt-confirmation]"))
+        .toHaveAccessibleDescription(
+          /Ctrl\+Q again to interrupt/,
+        );
       expect((await state.observe<{ aborts: number }>()).aborts).toBe(0);
       await page.keyboard.press("Control+q");
       await expect(page.locator("[data-interrupt-confirmation]")).toHaveCount(

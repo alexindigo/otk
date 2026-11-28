@@ -9,7 +9,6 @@ import {
   createCurrentClient,
   createDisclosures,
   createDrafts,
-  createForkNotes,
   createInputGuard,
   createListScopes,
   createProjectRename,
@@ -26,7 +25,6 @@ import {
   type DraftRecovery,
   type Drafts,
   type DurableStore,
-  type ForkNotes,
   type InputGuard,
   keyedReload,
   type ListInteraction,
@@ -101,7 +99,6 @@ export interface ShellState {
   rename: SessionRename;
   projectRename: import("@otk/client").ProjectRename;
   revert: SessionRevert;
-  forkNotes: ForkNotes;
   guard: InputGuard;
   navigation: ShellNavigation;
   interact(): void;
@@ -126,6 +123,7 @@ export function createShellState(
     index,
     factory: solidState,
     error: (error) => navigation.fail(error),
+    reportOperation: o.reportOperation,
     retirePermissionActivityDisclosures: (id) =>
       disclosures.retire({ scope: permissionActivityDisclosureScope(id) }),
     sidecars: (receive) =>
@@ -463,7 +461,6 @@ export function createShellState(
     () => session.state.selection,
     (id) => sidecars.connection(id),
   );
-  const forkNotes = createForkNotes(solidState);
   const branchHistory = connectBranchHistory({
     reportOperation: o.reportOperation,
     storage,
@@ -484,11 +481,6 @@ export function createShellState(
     branchHistory,
     revertReady: (target) => revert.ready(target),
     factory: solidState,
-    submitted: (target, action) =>
-      forkNotes.submission(
-        sessionKey(target.sidecarId, target.sessionID),
-        action,
-      ),
   });
   const restoreSend = (
     target: import("@otk/client").Selection,
@@ -609,7 +601,6 @@ export function createShellState(
     actions,
     guard,
     drafts,
-    forkNotes,
     session,
     factory: solidState,
     presence: () => ({ focused: focused(), visible: visible() }),
@@ -754,7 +745,6 @@ export function createShellState(
     rename,
     projectRename,
     revert,
-    forkNotes,
     guard,
     navigation,
   };

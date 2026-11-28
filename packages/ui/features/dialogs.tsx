@@ -82,7 +82,6 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
         <DisplayPreferences
           prefs={shell.toggles.state.prefs}
           ready={shell.toggles.state.ready}
-          error={shell.toggles.state.error}
           onSet={(key, value) => commands.run("prefs.set", { key, value })}
         />
       );

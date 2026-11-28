@@ -29,12 +29,9 @@ import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import {
   draftHasInput,
-  observeTime,
   recordKindDisclosure,
-  remaining,
   sessionComposerFeedback,
 } from "@otk/client";
-import TimeText from "./TimeText.tsx";
 import { activeProgressRecord } from "@otk/client";
 import { PathProvider } from "./PathProvider.tsx";
 import Prompt from "./Prompt.tsx";
@@ -42,8 +39,7 @@ import ComposerTakeovers from "./ComposerTakeovers.tsx";
 import type { Preferences } from "@otk/protocol";
 import RevertGroup, { RevertConfirmation } from "./RevertGroup.tsx";
 import SavedBranches, { SavedBranchNotice } from "./SavedBranches.tsx";
-import { ForkFact } from "./ForkNote.tsx";
-import ComposerNotice, { ComposerActionNotice } from "./ComposerNotice.tsx";
+import ComposerNotice from "./ComposerNotice.tsx";
 import OperationFeedback from "./OperationFeedback.tsx";
 import DraftRecoveryNotice from "./DraftRecoveryNotice.tsx";
 import PaneState from "./PaneState.tsx";
@@ -139,12 +135,9 @@ export default function SessionView(props: {
   paging: boolean;
   exhausted: boolean;
   error?: string | FailureValue;
-  sessionError?: string;
   diagnostics?: SessionErrorState;
   draft: Draft;
   composerSuspended?: boolean;
-  forkNote?: import("@otk/client").ForkNote;
-  onDismissForkNote?(): void;
   connected: boolean;
   dockHost?: ComposerDockHost;
   displayMenu?: Element;
@@ -157,7 +150,6 @@ export default function SessionView(props: {
   branchHistory?: import("@otk/client").BranchHistory;
   strip?: import("@otk/client").RevertStrip;
   busy: boolean;
-  retryState?: { attempt: number; message?: string; next?: number };
   onOlder(): Promise<void>;
   onRetry(): Promise<void>;
   onDraft(value: DraftChange): Draft;
@@ -201,7 +193,6 @@ export default function SessionView(props: {
       target: failureTarget(),
     });
   let noticeControl: { focus(): void } | undefined;
-  const [activationNotice, setActivationNotice] = createSignal<string>();
   const revealLifetime = new AbortController();
   onCleanup(() => revealLifetime.abort());
   const highlightLease = createMemo(() =>
@@ -248,6 +239,14 @@ export default function SessionView(props: {
     );
   });
   const rollbackState = () => rollbackPresentation().recordState;
+  const composerStatus = () => {
+    const current = feedback();
+    return current?.kind === "pending" || current?.kind === "connection"
+      ? current
+      : undefined;
+  };
+  const recordFeedback = () => composerStatus() ? undefined : feedback();
+  const composerProgress = () => composerStatus()?.text;
   const revertRecords = createRevertRecordProjection();
   const displayedRecords = createMemo(() =>
     revertRecords(projection(), rollbackState())
@@ -458,13 +457,13 @@ export default function SessionView(props: {
     props.loading || props.paging ||
     props.continuity === "loading" || props.continuity === "missing";
   const noticed = () =>
-    !!props.forkNote || !!feedback() || !!activationNotice() ||
+    !!recordFeedback() ||
     !!props.draftRecoveries?.length ||
     rollbackPresentation().noticeRecovery ||
     !!props.branchHistory?.state.choice ||
     !!rollbackPresentation().branchFeedback;
   // The slot's identity is its mounted lifetime, not each feedback publication.
-  const notice = () => (
+  const notice = (takeover = false) => (
     <ComposerNotice>
       <Show when={props.branchHistory}>
         {(owner) => (
@@ -478,14 +477,7 @@ export default function SessionView(props: {
           </>
         )}
       </Show>
-      <Show when={activationNotice()}>
-        {(text) => <ComposerActionNotice text={text()} />}
-      </Show>
-      <Show
-        when={feedback()?.kind !== "pending" || !activationNotice()
-          ? feedback()
-          : undefined}
-      >
+      <Show when={takeover ? feedback() : recordFeedback()}>
         {(value) => (
           <OperationFeedback
             feedback={value()}
@@ -498,21 +490,7 @@ export default function SessionView(props: {
       <For each={props.draftRecoveries}>
         {(recovery) => <DraftRecoveryNotice recovery={recovery} />}
       </For>
-      <Show when={props.forkNote}>
-        {(note) => (
-          <ForkFact
-            note={note()}
-            onDismiss={() => props.onDismissForkNote?.()}
-          />
-        )}
-      </Show>
     </ComposerNotice>
-  );
-  const [now, setNow] = createSignal(Date.now());
-  onSettled(() =>
-    observeTime(1000, (at) => {
-      if (props.retryState) setNow(at);
-    })
   );
   const older = ownedAction("session.page", () => props.onOlder());
   const retry = ownedAction("session.refetch", () => props.onRetry());
@@ -930,11 +908,7 @@ export default function SessionView(props: {
                       </Show>
                       <SessionError
                         state={diagnostics()}
-                        error={diagnostics() === props.diagnostics
-                          ? props.sessionError
-                          : undefined}
                         target={failureTarget()}
-                        operationKey={feedback()?.identity}
                         diagnosticID={feedback()?.diagnosticID}
                         composer={feedback()}
                         hasRecord={hasRecord}
@@ -943,30 +917,6 @@ export default function SessionView(props: {
                             revealFailure(cause)
                           )}
                       />
-                      <Show when={props.retryState}>
-                        {(retry) => (
-                          <div class="otk-retry-banner" role="status">
-                            <strong>
-                              Retrying · attempt {retry().attempt}
-                            </strong>
-                            <Show when={retry().message}>
-                              {(message) => <p title={message()}>{message()}
-                              </p>}
-                            </Show>
-                            <Show when={retry().next !== undefined}>
-                              <span>
-                                Next attempt in{" "}
-                                <TimeText
-                                  time={remaining(
-                                    retry().next! - now(),
-                                    "second",
-                                  )}
-                                />
-                              </span>
-                            </Show>
-                          </div>
-                        )}
-                      </Show>
                       <Show
                         when={!props.transcript ||
                           props.transcript.state.temperature === "screen"}
@@ -1280,8 +1230,11 @@ export default function SessionView(props: {
             <ComposerTakeovers
               hasDraft={draftHasInput(props.draft)}
               focusNotice={() => noticeControl?.focus()}
-              notice={noticed() ? notice : undefined}
               suspended={props.composerSuspended}
+              notice={noticed() ? () => notice() : undefined}
+              takeoverNotice={noticed() || !!feedback()
+                ? () => notice(true)
+                : undefined}
             >
               {(suspended) => (
                 <div class={["otk-composer-stack", {}]}>
@@ -1300,7 +1253,7 @@ export default function SessionView(props: {
                       captureSend={props.captureSend}
                       onSubmit={props.onPrompt}
                       onStop={props.onStop}
-                      onActivationNotice={setActivationNotice}
+                      progress={composerProgress}
                     />
                   </div>
                 </div>

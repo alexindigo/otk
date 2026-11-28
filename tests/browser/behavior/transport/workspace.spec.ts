@@ -5,6 +5,10 @@ import { expectPublicSession } from "../../pages/auth.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt, sendPrompt } from "../../pages/composer.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 import { scrollTranscript, wheelTranscript } from "../../pages/transcript.ts";
 
 const markdown = [
@@ -163,10 +167,21 @@ test("transport.interrupt-confirmation", {
     "data-status",
     "busy",
   );
+  const before = await noticeGeometry(page, [
+    ".otk-messages",
+    ".otk-composer",
+    ".otk-prompt-field",
+    ".otk-send-button",
+  ]);
   await page.keyboard.press("Escape");
-  await expect(
-    page.locator(".otk-prompt [data-interrupt-confirmation][role=status]"),
-  ).toHaveText("Esc again to interrupt");
+  await expect(composerSend(page)).toHaveAttribute(
+    "data-interrupt-confirmation",
+    "",
+  );
+  await expect(composerSend(page)).toHaveAccessibleDescription(
+    /Esc again to interrupt/,
+  );
+  await expectNoticeGeometry(page, before);
   await expect(composerSend(page)).toHaveAccessibleName("Stop");
   await expect(composerSend(page)).toBeEnabled();
   await page.keyboard.press("Escape");

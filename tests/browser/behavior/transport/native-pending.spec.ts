@@ -169,8 +169,10 @@ test.describe("native shell", () => {
     await expect(page.locator(shell)).toContainText(
       "request-native-once",
     );
-    await expect(page.locator(".otk-operation-feedback.is-pending"))
-      .toBeVisible();
+    await expect(composerSend(page)).toHaveAttribute("aria-busy", "true");
+    await expect(composerSend(page)).toHaveAccessibleDescription(
+      /Running command/,
+    );
     await input.fill("New draft survives the old receipt");
     frames.close();
     await expect.poll(() =>
@@ -192,8 +194,7 @@ test.describe("native shell", () => {
       lease: state.lease.lease,
       action: "release",
     });
-    await expect(page.locator(".otk-operation-feedback.is-pending"))
-      .toHaveCount(0);
+    await expect(composerSend(page)).toHaveAttribute("aria-busy", "false");
     try {
       await expect(composerSend(page)).toBeEnabled();
     } finally {

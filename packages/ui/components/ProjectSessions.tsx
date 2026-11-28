@@ -368,8 +368,7 @@ export default function ProjectSessions(
               )}
               feedback={() => (
                 <Show
-                  when={renaming() &&
-                    (props.rename!.state.invalid || props.rename!.state.error)}
+                  when={renaming() && props.rename!.state.invalid}
                 >
                   <SidebarFeedback>
                     <TitleFeedback owner={props.rename!} id={feedbackID} />

@@ -125,12 +125,14 @@ test(
       .toBe(false);
     await focusNotifications(page);
     await settings(page);
+    const browserControl = page.locator('input[name="notify.os"]');
+    await browserControl.scrollIntoViewIfNeeded();
     const neighbours = await noticeGeometry(page, [
       ".otk-notification-settings",
       'input[name="notify.os"]',
       'input[name="notify.sound"]',
     ]);
-    await page.locator('input[name="notify.os"]').click();
+    await browserControl.click();
     await expect.poll(() => notes(page, "permissionRequests")).toBe(1);
     await expect(page.locator('input[name="notify.os"]')).toBeChecked();
     await expect(page.locator('input[name="notify.os"]'))
