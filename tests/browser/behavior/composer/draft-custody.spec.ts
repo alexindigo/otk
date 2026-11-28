@@ -236,9 +236,13 @@ test("composer.custody-uncertain-retry-checks-the-original-native-send", {
     hasText: "not been observed",
   });
   await expect(toast).toHaveCount(1);
-  await toast.getByRole("button", { name: "Retry", exact: true }).click();
+  await toast.getByRole("button", { name: "Check send", exact: true }).click();
   frames.release();
-  await expect(entry).toHaveAttribute("data-send-state", "committed");
+  await expect(
+    page.locator("[data-message][data-role=user]").filter({
+      hasText: "Submitted once before uncertainty",
+    }),
+  ).toHaveCount(1);
   await expect(toast).toHaveCount(0);
   await expect(prompt(page)).toHaveValue("Unrelated next input");
   const sent = frames.sent.filter(({ frame }) =>

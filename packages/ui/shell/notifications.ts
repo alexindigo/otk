@@ -171,6 +171,7 @@ export function applicationNotifications(input: {
       }
       : undefined;
     if (value.recover) recovery.set(note.id, value.recover);
+    if (value.discard) recovery.set(`${note.id}/discard`, value.discard);
     const next = {
       ...note,
       location,
@@ -184,6 +185,13 @@ export function applicationNotifications(input: {
             args: note.id,
           }]
           : []),
+        ...(value.discard
+          ? [{
+            label: value.discard.label,
+            command: "notification.recover-operation",
+            args: `${note.id}/discard`,
+          }]
+          : []),
       ],
     };
     const published = (previous && hub.replace(previous, next)) ??
@@ -191,6 +199,7 @@ export function applicationNotifications(input: {
     receiptsByOccurrence.set(note.id, published);
     return () => {
       recovery.delete(note.id);
+      recovery.delete(`${note.id}/discard`);
       if (receiptsByOccurrence.has(note.id)) hub.retract(note.id);
     };
   };
@@ -529,13 +538,10 @@ export function applicationNotifications(input: {
       });
       hub.publish({
         id: key,
-        kind: feedback.failure ? "error" : "info",
+        kind: "info",
         title: feedback.text,
         dismissOnView: false,
         lifetime: actions.length > 0 ? "sticky" : undefined,
-        detail: feedback.failure
-          ? { kind: "failure", value: feedback.failure }
-          : undefined,
         actions,
       });
     },

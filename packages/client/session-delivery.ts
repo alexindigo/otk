@@ -17,7 +17,12 @@ import { refusedSend, type SendOutcome } from "./send-outcome.ts";
 import type { ClientIntent, Operation } from "./requests.ts";
 import type { DraftRecovery } from "./drafts.ts";
 import type { Feedback } from "./failures.ts";
-import { presentFailure } from "./failure-features.ts";
+import {
+  operationFailure,
+  operationNotice,
+  type OperationReportPort,
+  presentFailure,
+} from "./failure-features.ts";
 
 export const SEND_OBSERVATION_MS = 10_000;
 type Phase =
@@ -49,10 +54,11 @@ export interface SendDispatch {
   ): Promise<SubmissionReceipt | null>;
 }
 type Action = (dispatch: SendDispatch) => Promise<SubmissionReceipt | null>;
+const waitForIdle = Symbol("wait for native idle");
 export interface QueueAdmission {
   readonly prompt: PromptInput;
   /** Current facts, not the selected tab or any later editable input. */
-  ready(): "wait" | "runnable" | "native";
+  ready(): "wait" | "runnable" | "steer" | "unknown";
 }
 export interface DeliveryReceipt {
   id: string;
@@ -91,6 +97,7 @@ interface Record extends SavedSend {
   nativeWait?: boolean;
   recorded?: boolean;
   stopUnconfirmed?: boolean;
+  retractFailure?: () => void;
 }
 type Withdrawal = {
   messageID: string;
@@ -142,6 +149,7 @@ export function createSessionDelivery(input: {
   interruptLateStart?(): void;
   committed?(message: UserMessage): void;
   notice?: Notice;
+  reportOperation?: OperationReportPort;
   working?(): boolean;
   observeReady?(listener: () => void): () => void;
   factory?: StateFactory;
@@ -178,7 +186,9 @@ export function createSessionDelivery(input: {
   const clearNotice = (record: Record) => {
     if (!record.failure) return;
     record.failure = undefined;
-    input.notice?.(record.id);
+    record.retractFailure?.();
+    record.retractFailure = undefined;
+    if (!input.reportOperation) input.notice?.(record.id);
   };
   const nativePrompt = (record: Record) => {
     const id = record.messageID;
@@ -235,8 +245,30 @@ export function createSessionDelivery(input: {
         { label: "Discard draft", run: recover(recovery.discard) },
     };
   };
-  const publishFailure = (record: Record) =>
-    input.notice?.(record.id, feedback(record));
+  const notifyFailure = (id: string, value: SendNotice) => {
+    if (!input.reportOperation) return input.notice?.(id, value);
+    const options = {
+      occurrence: `send/${input.target.sessionID}/${id}`,
+      facts: { target: input.target },
+      recover: value.action,
+      discard: value.secondaryAction,
+    };
+    return input.reportOperation(
+      value.failure?.value.code === "send.not-submitted"
+        ? operationNotice("warning", "Prompt not sent", {
+          ...options,
+          cause: value,
+        })
+        : operationFailure(value, options),
+    );
+  };
+  const publishFailure = (record: Record) => {
+    const value = feedback(record);
+    if (value) {
+      record.retractFailure = notifyFailure(record.id, value) ||
+        record.retractFailure;
+    }
+  };
 
   const check = (record: Record): Promise<void> => {
     if (!current(record) || resolved(record) || terminal(record)) {
@@ -373,7 +405,9 @@ export function createSessionDelivery(input: {
     ) {
       record.phase = "started";
       record.custody?.outcome({ kind: "started", messageID: message.id });
-      record.done.resolve({ kind: "started", messageID: message.id });
+      if (record.entry || record.exchangeFinished) {
+        record.done.resolve({ kind: "started", messageID: message.id });
+      }
       if (record.stopUnconfirmed) input.interruptLateStart?.();
       changed();
     }
@@ -428,14 +462,15 @@ export function createSessionDelivery(input: {
     !terminal(record) && (record.phase !== "started" || !settledTurn(record));
   const eligibility = (record: Record): ReturnType<QueueAdmission["ready"]> => {
     const ready = record.queue?.ready() ?? "runnable";
-    if (ready === "wait") return ready;
+    if (ready === "wait" || ready === "unknown" && record.phase === "queued") {
+      return "wait";
+    }
     for (const previous of records.values()) {
       if (previous === record) break;
       if (!blocks(previous)) continue;
-      // A native queue orders already forwarded inputs itself. A local head,
-      // or an entry that needs native session selection, is an ordering barrier.
+      // Only the explicitly requested steer may join a forwarded turn.
       if (
-        ready === "native" && previous.forwarded &&
+        ready === "steer" && previous.forwarded &&
         previous.phase !== "unconfirmed"
       ) continue;
       return "wait";
@@ -454,6 +489,7 @@ export function createSessionDelivery(input: {
         if (!record.action || record.withdrawal) continue;
         if (eligibility(record) === "wait") break;
         launch(record);
+        break;
       }
     });
   }
@@ -478,6 +514,12 @@ export function createSessionDelivery(input: {
         throw new Error("The send is no longer pending.");
       }
       if (record.forwarded) return;
+      const ready = record.queue?.ready();
+      if (
+        ready === "wait" || ready === "unknown" && record.phase === "queued"
+      ) {
+        throw waitForIdle;
+      }
       take(record, intent);
       record.forwarded = true;
       record.phase = "dispatching";
@@ -554,6 +596,17 @@ export function createSessionDelivery(input: {
           void check(record);
         }
       } catch (cause) {
+        if (cause === waitForIdle && current(record) && !record.withdrawal) {
+          take(record);
+          record.action = action;
+          record.phase = "queued";
+          record.done.resolve({
+            kind: "accepted",
+            messageID: record.messageID!,
+          });
+          changed();
+          return;
+        }
         record.exchangeFinished = true;
         if (resolved(record) && record.messageID) {
           record.done.resolve({
@@ -579,12 +632,16 @@ export function createSessionDelivery(input: {
             kind: "failed",
             certainty: definite ? "definite" : "uncertain",
             reason: failure?.facts?.reason ??
-              "The message could not be confirmed.",
+              (failure?.code === "session.busy"
+                ? "Another turn started first. Your message was not sent."
+                : definite
+                ? "The message was not sent."
+                : "The message could not be confirmed."),
             failure,
           });
         }
       } finally {
-        record.exchange.resolve();
+        if (!record.action) record.exchange.resolve();
         schedule();
       }
     })();
@@ -598,12 +655,11 @@ export function createSessionDelivery(input: {
     const id = record.messageID!;
     const work = Promise.resolve().then(async (): Promise<Withdrawal> => {
       let state: WithdrawReceipt["state"] = "absent";
-      if (record.forwarded) {
-        if (!record.nativeWait && !recall) await record.exchange.promise;
+      if (!recall && record.forwarded) {
+        if (!record.nativeWait) await record.exchange.promise;
         if (
           record.phase === "started" ||
-          transcript?.projection.startedExact(id) ||
-          recall && record.phase === "confirmed"
+          transcript?.projection.startedExact(id)
         ) state = "started";
         else if (
           record.result?.state === "unconfirmed" ||
@@ -665,18 +721,6 @@ export function createSessionDelivery(input: {
         const outcome = { kind: "started", messageID } as const;
         record.custody?.outcome(outcome);
         record.done.resolve(outcome);
-      } else if (recall) {
-        input.notice?.(
-          `${record.id}/recall`,
-          presentFailure(
-            sendFailure(
-              record,
-              "send.recall",
-              "The queued prompt could not be recalled. Its draft is still kept.",
-            ),
-            { surface: "notification" },
-          ),
-        );
       } else {
         record.stopUnconfirmed = true;
         fail(record, {
@@ -761,7 +805,7 @@ export function createSessionDelivery(input: {
       } catch (cause) {
         const outcome = refusedSend(cause);
         if (outcome.kind === "canceled") return Promise.resolve(outcome);
-        input.notice?.(
+        notifyFailure(
           id,
           presentFailure(
             outcome.failure ?? {
@@ -795,7 +839,7 @@ export function createSessionDelivery(input: {
           forwarded: false,
           attempted: false,
           prompt: queue?.prompt,
-          mode: queue?.prompt.delivery,
+          mode: queue?.prompt.delivery === "steer" ? "steer" : undefined,
         },
         custody,
         action,
@@ -825,16 +869,22 @@ export function createSessionDelivery(input: {
         r.messageID === messageID
       );
       if (!record || record.phase === "withdrawn") return;
-      const recallable = record.phase === "queued" && record.mode !== "steer" &&
-        !!record.custody && (!record.forwarded || record.nativeWait);
+      const recallable = record.phase === "queued" && !record.forwarded &&
+        !!record.custody;
       return {
         phase: record.phase,
         label: record.phase === "queued"
-          ? record.mode === "steer" ? "Steering" : "Queued"
+          ? !record.forwarded || record.mode !== "steer"
+            ? "Queued"
+            : record.queue?.prompt.delivery === "steer"
+            ? "Steering"
+            : "Sending"
           : record.phase === "preparing" || record.phase === "dispatching"
           ? "Sending"
           : record.phase === "failed"
-          ? "Not sent"
+          ? record.failure?.code === "session.busy"
+            ? "Not sent: session busy"
+            : "Not sent"
           : undefined,
         ...(recallable
           ? {
@@ -842,7 +892,7 @@ export function createSessionDelivery(input: {
             recall: () => {
               if (
                 current(record) && record.phase === "queued" &&
-                record.mode !== "steer"
+                !record.forwarded
               ) void withdrawOne(record, true);
             },
           }
@@ -869,9 +919,11 @@ export function createSessionDelivery(input: {
       if (action && queue && !saved.forwarded) {
         schedule();
       } else if (!saved.forwarded) {
+        const reason = "The page reloaded before this message was sent.";
         fail(record, {
           kind: "refused",
-          reason: "The page reloaded before this message was sent.",
+          reason,
+          failure: sendFailure(record, "send.not-submitted", reason),
         });
       } else {
         if (result) {

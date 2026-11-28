@@ -415,6 +415,22 @@ for (const heldClass of ["native", "prepared-local"] as const) {
         "effect:second",
         "settled:second",
       ]);
+      if (heldClass === "native") {
+        let seq = 0;
+        for (const event of events) {
+          if (event.ref.key !== events[0].ref.key || !("seq" in event)) {
+            continue;
+          }
+          if (event.t === "request.accepted") {
+            seq = event.seq;
+          } else {
+            // A durable effect fence or checkpoint must not create a hole in
+            // a live recipient's cursor (which would require a resume round trip).
+            assertEquals(event.seq === seq || event.seq === seq + 1, true);
+            seq = event.seq;
+          }
+        }
+      }
     } finally {
       held.resolve();
       await coordinator.stop();

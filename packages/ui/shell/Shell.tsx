@@ -137,8 +137,7 @@ export default function Shell(
   const reportOperation = operationPort.report;
   const sendPort: {
     publish?: ReturnType<typeof applicationNotifications>["send"];
-    pending: Parameters<ReturnType<typeof applicationNotifications>["send"]>[];
-  } = { pending: [] };
+  } = {};
   const {
     reload,
     resources,
@@ -167,10 +166,8 @@ export default function Shell(
     confirm: confirmCommand,
     reportOperation,
     promptCommitted: (message) => recentModel(message),
-    sendNotice: (...args) => {
-      if (sendPort.publish) sendPort.publish(...args);
-      else sendPort.pending.push(args);
-    },
+    sendNotice: (target, id, feedback) =>
+      sendPort.publish?.(target, id, feedback),
   });
   const {
     sidecars,
@@ -330,7 +327,6 @@ export default function Shell(
   });
   operationPort.attach(notifications.report);
   sendPort.publish = notifications.send;
-  for (const args of sendPort.pending.splice(0)) notifications.send(...args);
   createEffect(
     () =>
       toggles.state.prefs["notify.badge"]

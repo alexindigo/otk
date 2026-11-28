@@ -9,7 +9,7 @@ import type {
   PromptPart,
 } from "@otk/protocol";
 import { entityKey } from "@otk/protocol";
-import { sessionRunning } from "./entity-state.ts";
+import { sessionEvidence, sessionRunning } from "./entity-state.ts";
 import type { SessionActivity } from "./primary-action.ts";
 import type { CurrentClient } from "./current.ts";
 import { liveSessionInfo, sessionKey } from "./index.ts";
@@ -161,6 +161,7 @@ export function createSessionActions(o: {
     if (!value) {
       value = createSessionDelivery({
         target: { ...target },
+        reportOperation: o.reportOperation,
         factory: o.factory,
         title: () => resources.entry(target.sidecarId, target.sessionID)?.title,
         transcript: () => session.transcripts?.get(target),
@@ -308,6 +309,7 @@ export function createSessionActions(o: {
         (await resources.sidecars.connection(origin).rpc.call(
           "history.attachments",
           { refs },
+          { presentation: "delivery" },
         )).items,
     );
   };
@@ -336,17 +338,17 @@ export function createSessionActions(o: {
       if (!resources.linked(target.sidecarId) || compacting(target)) {
         return "wait";
       }
-      const running = working(target);
-      if (!running) return "runnable";
-      if (!connection.supports("promptDelivery")) return "wait";
-      if (prompt.delivery === "steer") return "native";
-      const last = session.transcripts?.get(target)?.state.latestPrompt;
-      const sameSelection = (!prompt.agent || prompt.agent === last?.agent) &&
-        (!prompt.model ||
-          prompt.model.provider === last?.model?.provider &&
-            prompt.model.model === last.model.model) &&
-        (prompt.variant ?? "default") === (last?.variant ?? "default");
-      return sameSelection ? "native" : "wait";
+      const evidence = sessionEvidence(
+        resources.inbox(target.sidecarId).entities,
+        entityKey("session", target.sessionID),
+      );
+      if (evidence?.nativeRun || evidence?.continuation || evidence?.retry) {
+        return prompt.delivery === "steer" &&
+            connection.supports("promptDelivery")
+          ? "steer"
+          : "wait";
+      }
+      return evidence ? "runnable" : "unknown";
     },
   });
   const resumeOperation = (
@@ -370,6 +372,14 @@ export function createSessionActions(o: {
     const fresh = "group" in source ? source : undefined;
     return submission(target, fresh?.group)(
       async (options, dispatch, messageID, track) => {
+        for (const part of request.parts) {
+          if (
+            part.kind === "file" && part.source === "upload" &&
+            typeof part.dataBase64 !== "string"
+          ) {
+            throw new Error(`Attach ${part.name} again before sending.`);
+          }
+        }
         const parts = await attachments(request.parts, target.sidecarId);
         const transcript = session.transcripts?.get(target);
         const pending = transcript?.projection.entry(messageID)?.send;
@@ -383,7 +393,11 @@ export function createSessionActions(o: {
           });
         }
         dispatch();
-        const operation = rpc.start("session.prompt", { ...request, parts }, {
+        const operation = rpc.start("session.prompt", {
+          ...request,
+          parts,
+          delivery: request.delivery === "steer" ? "steer" : "idle",
+        }, {
           ...options,
           presentation: "delivery",
         });
@@ -420,6 +434,7 @@ export function createSessionActions(o: {
         return sends.length ? [{ target, sends }] : [];
       }),
     restoreSend(target, saved, custody) {
+      if (saved.entry) session.transcripts?.restoreTarget(target);
       const owner = delivery(target);
       const operation = resumeOperation(target, saved.intent);
       const { prompt, intent, messageID } = saved;

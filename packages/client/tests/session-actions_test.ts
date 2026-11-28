@@ -737,7 +737,7 @@ Deno.test("session actions prompt captures invocation target and enters submissi
       sessionID: "selected",
       messageID: captured.messageID,
       mode: "normal",
-      delivery: "queue",
+      delivery: "idle",
       parts: [
         {
           kind: "file",

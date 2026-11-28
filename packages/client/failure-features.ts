@@ -234,6 +234,7 @@ type OperationReportOptions = {
   readonly taskID?: string;
   readonly severity?: "recovery" | "quiet";
   readonly recover?: { readonly label: string; run(): void | Promise<void> };
+  readonly discard?: { readonly label: string; run(): void | Promise<void> };
 };
 type OperationNoticeKind = "conflict" | "warning" | "info";
 /** A producer submits facts, not a delivery. Only the notification owner
@@ -324,7 +325,7 @@ export function operationFailureNote(
     };
   }
   const grouped = report.kind === "failure" && report.group &&
-    !report.recover &&
+    !report.recover && !report.discard &&
     !report.occurrence;
   const note = failureNote(report.cause, report.facts, !grouped);
   if (!note) return;

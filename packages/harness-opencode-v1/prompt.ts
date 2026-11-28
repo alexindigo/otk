@@ -68,14 +68,28 @@ export function prompt(
     async prompt(input, operation) {
       const dir = await directory.resolve(input.sessionID);
       const parts = await mapPromptParts(input.parts, dir, operation, policy);
+      const native = ids.decode(input.sessionID);
+      if (input.delivery === "idle") {
+        const status = await client.json<Record<string, { type: string }>>(
+          "/session/status",
+          { query: { directory: dir }, signal: operation?.signal },
+        );
+        if (status[native] && status[native].type !== "idle") {
+          throw new OperationFailure(
+            "rejected",
+            "session.busy",
+            new Error(
+              "The session began other work before the prompt could be sent.",
+            ),
+          );
+        }
+      }
       const origin = operation?.key.origin;
       const messageID = input.messageID ?? submissionID();
       submitted?.(input.sessionID, messageID, origin);
       const key = `${input.sessionID}/${messageID}`;
       const request = client.request(
-        `/session/${
-          encodeURIComponent(ids.decode(input.sessionID))
-        }/prompt_async`,
+        `/session/${encodeURIComponent(native)}/prompt_async`,
         {
           method: "POST",
           ...(operation

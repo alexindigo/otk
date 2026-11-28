@@ -186,7 +186,8 @@ export interface PromptInput {
   messageID?: string;
   parts: PromptPart[];
   mode: "normal" | "shell";
-  delivery?: PromptDelivery;
+  /** OTK drained a local send on idle; the native adapter rechecks that fence. */
+  delivery?: PromptDelivery | "idle";
   agent?: string;
   model?: ModelRef;
   variant?: string;

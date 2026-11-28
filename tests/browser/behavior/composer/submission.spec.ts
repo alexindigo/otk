@@ -45,13 +45,19 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
           "Submission owner probe",
         );
         await page.locator('[data-command="server.command:probe"]').click();
-        if (unconfirmed) {
-          await expect(page.locator("dialog[open]")).toContainText(
-            "did not provide a way to confirm its message",
-          );
-          await page.keyboard.press("Escape");
-        }
         await expect(page.locator("dialog[open]")).toHaveCount(0);
+        if (unconfirmed) {
+          const uncertainty = page.locator(".otk-toast").filter({
+            hasText: "did not provide a way to confirm its message",
+          });
+          await expect(uncertainty).toHaveCount(turn + 1);
+          await expect(
+            uncertainty.getByRole("button", {
+              name: "Check send",
+              exact: true,
+            }),
+          ).toHaveCount(turn + 1);
+        }
       } else {
         if (path === "shell") {
           await prompt(page).press("!");
@@ -77,9 +83,11 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
               hasText: "did not provide a way to confirm its message",
             }),
           ).toHaveCount(turn + 1);
-          await expect(page.locator(".otk-composer-notice")).not.toContainText(
-            "did not provide a way to confirm its message",
-          );
+          await expect(
+            page.locator(".otk-composer-notice").filter({
+              hasText: "did not provide a way to confirm its message",
+            }),
+          ).toHaveCount(0);
         } else await expect(prompt(page)).toHaveValue("");
       }
       if (path === "shell") {
