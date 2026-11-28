@@ -183,7 +183,7 @@ export interface ViewportPosition {
     id: string,
     change: (anchor: WindowAnchor) => WindowAnchor | undefined,
   ): void;
-  subscribe(change: () => void): () => void;
+  subscribe(change: (demandTop?: number) => void): () => void;
   navigate(
     target: () => ViewportTarget | undefined,
     options?: ViewportNavigation,
@@ -276,7 +276,7 @@ function createRangeTrack(viewport: HTMLElement) {
 
 function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const geometries = new Map<string, ViewportGeometry>();
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(demandTop?: number) => void>();
   const snapshotListeners = new Set<(snapshot: ViewportSnapshot) => void>();
   const flows = new Map<HTMLElement, number>();
   let measurements = new Set<() => void>();
@@ -416,7 +416,12 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       publishing = false;
       if (materializing && !disposed) {
         materializing = false;
-        for (const change of listeners) change();
+        // Measure the natural tail before moving there. Using the clamped DOM
+        // top for this demand can retire the tail descendants that must settle.
+        const demandTop = owner.following() && !bridge && !insertion()
+          ? capture().maximum
+          : undefined;
+        for (const change of listeners) change(demandTop);
       }
       if (disposed || pending || changing || leases) return;
       const facts = capture();
