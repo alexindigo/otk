@@ -51,7 +51,7 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
   const legacy = {
     schema: 1,
     id,
-    created: Date.now() + 1,
+    created: 1,
     session: archive.session,
     boundary: boundary.id,
     messages: archive.items.map((m) => ({
@@ -88,12 +88,33 @@ test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
     page.evaluate((key) => localStorage.getItem(key), key)
   )
     .toBeNull();
-  await branches.nth(1).click();
-  await expect(saved).toContainText("Original archive prompt");
-  await expect(saved.getByRole("button", { name: "Reuse prompt", exact: true }))
-    .toHaveCount(1);
+  const messages = saved.getByRole("list", { name: "Saved branch messages" });
+  const original = messages.locator(`[data-message="${boundary.id}"]`);
+  const imported = messages.locator(`[data-message="${boundary.id}-other"]`);
+  // 2.65: summaries can paint before the selected copy's body is read from
+  // otk.db. The varying metadata above the list is not a body witness.
   await branches.nth(0).click();
-  await expect(saved).toContainText("Original archive prompt");
+  await expect(branches.nth(0)).toHaveAttribute("aria-current", "page");
+  await messages.scrollIntoViewIfNeeded();
+  await expect(original).toContainText("Original archive prompt");
+  await expect(imported).toHaveCount(0);
+  const reuse = messages.getByRole("button", {
+    name: "Reuse prompt",
+    exact: true,
+  });
+  await expect(reuse).toHaveCount(1);
+  await branches.nth(1).click();
+  await expect(branches.nth(1)).toHaveAttribute("aria-current", "page");
+  await messages.scrollIntoViewIfNeeded();
+  await expect(imported).toContainText("Original archive prompt");
+  await expect(original).toHaveCount(0);
+  await expect(reuse).toHaveCount(1);
+  await branches.nth(0).click();
+  await expect(branches.nth(0)).toHaveAttribute("aria-current", "page");
+  await messages.scrollIntoViewIfNeeded();
+  await expect(original).toContainText("Original archive prompt");
+  await expect(imported).toHaveCount(0);
+  await expect(reuse).toHaveCount(1);
   expect(errors).toEqual([]);
 });
 
