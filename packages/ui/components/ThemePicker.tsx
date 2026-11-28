@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
 import "./ThemePicker.css" with { type: "text" };
 import { selection } from "./selection.ts";
@@ -104,6 +105,9 @@ export default function ThemePicker(props: {
         <For each={choices} keyed={(choice) => choice.id}>
           {(choice) => (
             <button
+              {...tooltip(
+                `Theme ${choice().label} - preview it without saving.`,
+              )}
               type="button"
               data-theme-choice={choice().id}
               data-otk-selection="vertical"
@@ -121,6 +125,7 @@ export default function ThemePicker(props: {
       <label class="otk-system-light">
         Light theme used by System
         <FormSelect
+          tooltip="System light theme - choose the theme to apply when the system uses light mode."
           name="systemLightTheme"
           label="Light theme used by System"
           value={props.systemLightTheme}
@@ -158,7 +163,15 @@ export default function ThemePicker(props: {
         </Show>
       </label>
       <footer class="otk-theme-actions">
-        <button type="button" onClick={() => void close()}>Cancel</button>
+        <button
+          {...tooltip(
+            "Theme preview - discard the preview and keep the saved theme.",
+          )}
+          type="button"
+          onClick={() => void close()}
+        >
+          Cancel
+        </button>
         <ActionSlot
           pending={pending()}
           pendingLabel={`Saving ${
@@ -170,6 +183,7 @@ export default function ThemePicker(props: {
           }}
         >
           <button
+            {...tooltip("Theme preview - save it as your active theme.")}
             ref={(element) => saveButton = element}
             type="button"
             hidden={!props.ready}

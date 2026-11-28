@@ -10,6 +10,7 @@ import { focusControl } from "../../keyboard/focus.ts";
 export default function Menu(props: {
   label: string;
   triggerLabel?: string;
+  tooltip?: string;
   title?: string;
   titleAction?: (bind: (button: HTMLElement) => void) => Element;
   size?: "content" | "fit";
@@ -91,6 +92,7 @@ export default function Menu(props: {
     <Popover
       label={props.label}
       triggerLabel={props.triggerLabel}
+      tooltip={props.tooltip}
       title={props.title}
       titleAction={titleContent()}
       trigger={props.trigger}

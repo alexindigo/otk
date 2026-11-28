@@ -246,7 +246,9 @@ test(
       buffer: Buffer.from("Area attachment bytes"),
     });
     await expect(
-      page.locator('.otk-prompt-chip button[title="area-attachment.txt"]'),
+      page.locator(
+        '.otk-prompt-chip button[aria-description$="area-attachment.txt"]',
+      ),
     ).toBeVisible();
     await expect(page.locator(".otk-prompt-chip")).not.toContainText("reading");
     await openSession(state, page, created.at(-1)!.id);

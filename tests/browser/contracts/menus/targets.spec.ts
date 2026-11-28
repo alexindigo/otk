@@ -321,7 +321,8 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
     await page.keyboard.press(arrow);
     await keyboardItem(panel.getByRole("menuitem").nth(last ? -1 : 0));
     await page.keyboard.press("Escape");
-    await expect(page.locator(":popover-open")).toHaveCount(0);
+    await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+      .toHaveCount(0);
     await page.keyboard.press("Enter");
     const first = panel.getByRole("menuitem").first();
     await keyboardItem(first);
@@ -337,6 +338,7 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
       await keyboardItem(first);
     }
     await page.keyboard.press("Escape");
-    await expect(page.locator(":popover-open")).toHaveCount(0);
+    await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
+      .toHaveCount(0);
   }
 });

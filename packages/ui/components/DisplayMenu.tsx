@@ -19,6 +19,7 @@ export default function DisplayMenu(
       class="otk-display-menu"
       triggerClass="otk-display-trigger"
       label="Display options"
+      tooltip="Display preferences - open appearance and layout options."
       title="Display preferences"
       trigger={<SettingsIcon />}
     >

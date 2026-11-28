@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../components/tooltip.ts";
 import { For, onCleanup, Show } from "solid-js";
 import type { ProjectEditor } from "@otk/client";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
@@ -76,6 +77,9 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
           <p>Discard unsaved changes? Any save already sent will finish.</p>
           <div class="otk-control-row">
             <button
+              {...tooltip(
+                "Unsaved project settings - return to editing without losing changes.",
+              )}
               type="button"
               onClick={() =>
                 editor.keepEditing()}
@@ -86,6 +90,9 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
               type="button"
               onClick={() =>
                 props.close()}
+              {...tooltip(
+                "Unsaved project settings - discard these edits and close the dialog.",
+              )}
             >
               Discard changes
             </button>
@@ -97,6 +104,7 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
           spacious
           title="Project settings"
           submitLabel="Save changes"
+          tooltip="Project settings - save this project's name, icon and color changes."
           pendingLabel={editor.state.reading
             ? "Reading image..."
             : "Saving project settings..."}
@@ -133,6 +141,9 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                   type="button"
                   onClick={() =>
                     iconInput.click()}
+                  {...tooltip(
+                    "Project icon - choose an image file for this project.",
+                  )}
                 >
                   Upload image
                 </button>
@@ -148,7 +159,11 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                   }}
                 />
                 <Show when={editor.state.values.icon}>
-                  <button type="button" onClick={() => editor.edit("icon", "")}>
+                  <button
+                    {...tooltip("Project icon - clear the uploaded image.")}
+                    type="button"
+                    onClick={() => editor.edit("icon", "")}
+                  >
                     Remove icon
                   </button>
                 </Show>
@@ -160,6 +175,7 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
               <legend>Color</legend>
               <div class="otk-control-row">
                 <button
+                  {...tooltip("Project color - use the default color.")}
                   type="button"
                   data-otk-selection="horizontal"
                   {...selection({
@@ -173,6 +189,9 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 <For each={editor.state.colors} keyed={(color) => color.value}>
                   {(color) => (
                     <button
+                      {...tooltip(
+                        `Project color - use ${color().label} for this project.`,
+                      )}
                       type="button"
                       data-otk-selection="horizontal"
                       {...selection({
@@ -181,7 +200,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                         class: "otk-project-color",
                       })}
                       aria-label={`${color().label} color`}
-                      title={color().label}
                       onClick={() => editor.edit("color", color().value)}
                     >
                       <SelectionContent>

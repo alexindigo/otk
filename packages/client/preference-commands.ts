@@ -37,6 +37,7 @@ export function registerPreferenceCommands(commands: CommandHub, actions: {
         title: `${
           action === "toggle" ? "Toggle" : "Cycle"
         } ${label.toLowerCase()}`,
+        description: definition.description,
         category: "Display",
         enabled: actions.ready,
         run: () => {
