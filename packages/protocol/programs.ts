@@ -4,6 +4,15 @@ import type { ProjectMoveTarget } from "./project-order.ts";
 /** Aggregate identity of the final, unassigned section ("Other"). */
 export const OTHER_PROGRAM_ID = "none";
 
+/** Server-scoped startup setting; not an inbox/membership identity. */
+export const OTHER_CONTAINER_PROGRAM = "other";
+
+export interface ProgramContainer {
+  program: typeof OTHER_CONTAINER_PROGRAM;
+  container: boolean;
+  template: string;
+}
+
 export interface Program {
   id: string;
   name: string;

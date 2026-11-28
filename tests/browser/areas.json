@@ -286,7 +286,7 @@
     },
     {
       "id": 22,
-      "pattern": "^packages/harness(-opencode-v1|-opencode-v2-server)?/",
+      "pattern": "^packages/harness(-opencode-v1|-opencode-v2-server|-opencode-docker)?/",
       "areas": ["harness", "messages", "sessions", "transport"],
       "milestone": true
     },

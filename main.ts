@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fromFileUrl } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 import {
   config as loadConfig,
   type CoreServer,
@@ -8,7 +8,7 @@ import {
   latestTerminal,
   type ServiceConfig,
 } from "./core/mod.ts";
-import { startApplication } from "./application.ts";
+import { readProgramContainer, startApplication } from "./application.ts";
 import {
   harnessDb,
   OpencodeV1Adapter,
@@ -28,7 +28,13 @@ import {
   OpencodeV2ServerAdapter,
   opencodeV2SessionID,
 } from "@otk/harness-opencode-v2-server";
-import { selectHarness } from "./harness-selection.ts";
+import {
+  createDockerHarness,
+  dockerPaths,
+  loadContainerTemplates,
+} from "@otk/harness-opencode-docker";
+import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
+import { selectStartupHarness } from "./harness-selection.ts";
 let memo: ServiceConfig | undefined;
 export function config(): ServiceConfig {
   return memo ??= loadConfig({
@@ -58,20 +64,37 @@ export async function start(
   signal?: AbortSignal,
   diagnostic: DiagnosticSink = diagnosticsLog(cfg.log.level),
 ): Promise<CoreServer> {
-  const selected = await selectHarness(
+  const env = Deno.env.toObject();
+  const setting = readProgramContainer(cfg, OTHER_CONTAINER_PROGRAM);
+  const templates = await loadContainerTemplates(OTHER_CONTAINER_PROGRAM, env);
+  const selected = await selectStartupHarness(
     cfg.harness,
-    Deno.env.toObject(),
+    env,
+    templates,
+    setting,
     signal,
   );
-  if (selected.kind === "opencode-v2-server") {
+  if ("templateError" in selected && selected.templateError) {
+    diagnostic("warn", selected.templateError);
+  }
+  if (selected.kind !== "opencode-v1") {
+    const docker = selected.kind === "opencode-in-docker"
+      ? selected.config
+      : undefined;
+    const native = selected.kind === "opencode-v2-server"
+      ? { serviceFile: selected.file, db: harnessDb(cfg) }
+      : dockerPaths(selected.config);
     const index = new IndexStore(diagnostics?.section);
     const digest = new DigestBridge({
       reads: opencodeV2ReadCodecs,
-      statePath: cfg.state.path,
+      // Stock and container OpenCode instances have separate native inventories.
+      statePath: docker
+        ? join(cfg.state.path, "container-digests", docker.instance)
+        : cfg.state.path,
       provider: "opencode-v2-server",
       native: {
-        serviceFile: selected.file,
-        db: harnessDb(cfg),
+        serviceFile: native.serviceFile,
+        db: native.db,
         requestms: cfg.harness.requestms,
         attachments: cfg.attachments,
       },
@@ -131,31 +154,40 @@ export async function start(
     });
     leaseTurnDetail(index, digest, diagnostic, signal);
     let dispatchReportAt = 0;
-    const backend = new OpencodeV2ServerAdapter(
-      {
-        serviceFile: selected.file,
-        harness: cfg.harness,
-        messages: cfg.messages,
-        digest: cfg.digest,
-        catalogs: cfg.catalogs,
-        attachments: cfg.attachments,
-      },
-      selected.service,
-      (error) => diagnostic("warn", "opencode V2", error),
-      fetch,
-      digest,
-      (pressure) => {
-        diagnostics?.dispatch?.(pressure);
-        diagnostics?.section(
-          `native:dispatch:${pressure.activeType ?? "idle"}`,
-          pressure.handlerMs,
-        );
-        if (Date.now() - dispatchReportAt >= 10_000) {
-          dispatchReportAt = Date.now();
-          diagnostic("info", "native dispatch", pressure);
-        }
-      },
-    );
+    const makeInner = () =>
+      new OpencodeV2ServerAdapter(
+        {
+          serviceFile: native.serviceFile,
+          harness: cfg.harness,
+          messages: cfg.messages,
+          digest: cfg.digest,
+          catalogs: cfg.catalogs,
+          attachments: cfg.attachments,
+        },
+        selected.kind === "opencode-v2-server" ? selected.service : undefined,
+        (error) => diagnostic("warn", "opencode V2", error),
+        fetch,
+        digest,
+        (pressure) => {
+          diagnostics?.dispatch?.(pressure);
+          diagnostics?.section(
+            `native:dispatch:${pressure.activeType ?? "idle"}`,
+            pressure.handlerMs,
+          );
+          if (Date.now() - dispatchReportAt >= 10_000) {
+            dispatchReportAt = Date.now();
+            diagnostic("info", "native dispatch", pressure);
+          }
+        },
+      );
+    const backend = docker
+      ? createDockerHarness({
+        config: docker,
+        statePath: cfg.state.path,
+        makeInner,
+        log: (level, message) => diagnostic(level, message),
+      })
+      : makeInner();
     return await startApplication(
       cfg,
       backend,
@@ -170,7 +202,9 @@ export async function start(
         discoveryProject: (directory, active) =>
           digest.discoveryProject(directory, active),
         sources: [digestProgressSource(digest)],
-        upgrade: async (store) => {
+        // A docker instance has independent native state, not a takeover of
+        // the host service. Nothing starts its digest before core.start().
+        upgrade: docker ? undefined : async (store) => {
           try {
             await createOpencodeV2Upgrade(digest, {
               source: (value) => {

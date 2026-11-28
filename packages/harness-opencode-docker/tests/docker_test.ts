@@ -7,6 +7,7 @@ import {
 } from "@std/assert";
 import { join, relative } from "@std/path";
 import type { Harness, HarnessSink } from "@otk/harness";
+import { OperationFailure } from "@otk/protocol";
 import { dockerConfig } from "../config.ts";
 import {
   type ContainerTemplate,
@@ -25,6 +26,64 @@ const info = (version = "2.2.6") => Response.json({ version, pid: 1 });
 const sink = {} as HarnessSink;
 const binaries = { opencode: "/verified/opencode", claude: "/verified/claude" };
 const releases = () => Promise.resolve(binaries);
+
+Deno.test("docker login hint augments only structured provider-auth prompt rejection", () =>
+  withFixture(async ({ root, config }) => {
+    let failure: OperationFailure;
+    const backend = inner();
+    const harness = createDockerHarness({
+      config,
+      releases,
+      statePath: root,
+      choosePort: () => 41414,
+      fetcher: () => Promise.resolve(info()),
+      makeInner: () => ({
+        ...backend,
+        capabilities: {
+          prompt: {
+            prompt: () => Promise.reject(failure),
+            abort: () => Promise.resolve(),
+          },
+        },
+      }),
+      runner: (args, opts) => {
+        if (args[0] === "container") return Promise.resolve(failed("", 1));
+        if (args[0] === "run") return Promise.resolve(ok(newID));
+        if (args[0] === "wait") return whenAborted(opts?.signal);
+        return Promise.resolve(ok());
+      },
+    });
+    const prompt = () =>
+      harness.capabilities.prompt!.prompt({
+        sessionID: "x",
+        parts: [],
+        mode: "normal",
+      });
+    await harness.core.start(sink);
+    try {
+      const shape = { detail: { kind: "ProviderAuthError" } };
+      failure = new OperationFailure("rejected", "native.rejected", shape, {
+        reason: "Connect provider",
+        status: 403,
+      });
+      const hinted = await assertRejects(prompt, OperationFailure);
+      assertEquals(hinted.diagnosticID, failure.diagnosticID);
+      assertEquals(hinted.cause, shape);
+      assertEquals(hinted.facts?.status, 403);
+      assertEquals(
+        hinted.facts?.reason,
+        "Connect provider\nLog in: podman exec -it otk-oc-work opencode auth login; podman exec -it otk-oc-work claude auth login --claudeai",
+      );
+      failure = new OperationFailure("rejected", "native.rejected", {
+        detail: { kind: "UnauthorizedError" },
+      }, { reason: "ProviderAuthError" });
+      assertEquals(await assertRejects(prompt, OperationFailure), failure);
+      failure = new OperationFailure("unknown", "native.unknown", shape);
+      assertEquals(await assertRejects(prompt, OperationFailure), failure);
+    } finally {
+      await harness.core.stop();
+    }
+  }));
 
 async function withFixture(
   run: (value: Awaited<ReturnType<typeof fixture>>) => Promise<void>,

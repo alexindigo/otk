@@ -57,9 +57,11 @@ export type {
   ProjectOrderFrame,
 } from "./project-order.ts";
 export {
+  OTHER_CONTAINER_PROGRAM,
   OTHER_PROGRAM_ID,
   type Program,
   type ProgramAssign,
+  type ProgramContainer,
   type ProgramCreate,
   type ProgramMembership,
   type ProgramMove,
