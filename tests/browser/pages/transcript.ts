@@ -852,8 +852,8 @@ export function compactionBoundary(state: TestState) {
       title: title("opencode-v2/compaction"),
       queued: title("opencode-v2/compaction"),
       queuedLabel: "Session compaction queued",
-      running: "Session compaction started",
-      completed: /^Session compacted(?: by provider)?(?: - .* in - .* out)?$/,
+      running: "Compacting context",
+      completed: /^Context compacted(?: by provider)?$/,
     }
     : {
       selector: '[data-native-record="opencode-v1/compaction-summary"]',
@@ -862,9 +862,9 @@ export function compactionBoundary(state: TestState) {
       title: title("opencode-v1/compaction-summary"),
       // Before its summary exists, a queued compaction is its marker record.
       queued: title("opencode-v1/compaction"),
-      queuedLabel: "Session compaction",
-      running: "Session compaction",
-      completed: "Session compacted",
+      queuedLabel: "Compacting context",
+      running: "Compacting context",
+      completed: "Context compacted",
     };
 }
 

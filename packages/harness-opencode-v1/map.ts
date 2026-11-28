@@ -55,6 +55,10 @@ export function mapIndex(session: Session): SessionMetadata {
   };
 }
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
+const compactTokenCount = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  maximumFractionDigits: 1,
+});
 /** Native termination evidence is separate from endpoint availability. */
 export function assistantSettled(
   info: Pick<Info, "time" | "error" | "finish">,
@@ -125,6 +129,17 @@ export function deriveMessage(
     };
   }
   if (info.summary === true) {
+    const state = info.error?.name === "MessageAbortedError"
+      ? "cancelled"
+      : info.error
+      ? "failed"
+      : info.time.completed === undefined
+      ? "running"
+      : "completed";
+    const tokens = reportedTokens(info.tokens);
+    const input = (tokens.input ?? 0) + (tokens.cache.read ?? 0) +
+      (tokens.cache.write ?? 0);
+    const output = (tokens.output ?? 0) + (tokens.reasoning ?? 0);
     const summaryParts = parts.some((part) => part.type === "text")
       ? parts
       : [...parts, {
@@ -137,11 +152,6 @@ export function deriveMessage(
     common.parts = summaryParts.map((part) => {
       if (part.type !== "text") return partMapper(part);
       const row = recordPart(part);
-      const state = info.error
-        ? "failed"
-        : info.time.completed === undefined
-        ? "running"
-        : "completed";
       row.activity = {
         kindLabel: "compaction",
         layout: "boundary",
@@ -156,12 +166,21 @@ export function deriveMessage(
             terminal: state !== "running",
           },
         },
-        title: info.error
-          ? "Session compaction failed"
-          : info.time.completed === undefined
-          ? "Session compaction"
-          : "Session compacted",
-        tone: info.error ? "error" : "normal",
+        title: state === "failed"
+          ? "Compaction failed"
+          : state === "cancelled"
+          ? "Compaction cancelled"
+          : state === "running"
+          ? "Compacting context"
+          : "Context compacted",
+        tone: state === "failed" ? "error" : "normal",
+        detail: state === "failed"
+          ? info.error?.data.message
+          : state === "completed" && input + output > 0
+          ? `${compactTokenCount.format(input)} to ${
+            compactTokenCount.format(output)
+          } tokens`
+          : undefined,
         body: markdown(part.text ?? ""),
         parameters: [
           { key: "state", label: "State", value: state },
@@ -176,6 +195,8 @@ export function deriveMessage(
         ],
       };
       row.name = "opencode-v1/compaction-summary";
+      // An unsuccessful attempt retains Source but has no copyable summary.
+      if (info.error) row.content = undefined;
       return row;
     });
     return { ...common, role: "context", time: { created: info.time.created } };

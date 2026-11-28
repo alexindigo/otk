@@ -229,9 +229,8 @@ test.describe("V2 records", () => {
     const compaction = page.locator(
       '[data-native-record="opencode-v2/compaction"]',
     );
-    await expect(compaction).toContainText(
-      "Session compacted - 439.7K in - 2.9K out",
-    );
+    await expect(compaction).toContainText("Context compacted");
+    await expect(compaction).toContainText("439.7K to 2.9K tokens");
     await compaction.locator(".otk-tool-toggle").click();
     await expect(compaction.locator("strong")).toHaveText("Compaction summary");
     await expect(page.locator('[data-native-record="opencode-v2/retry"]'))
