@@ -56,12 +56,26 @@ test("visual.tooltips-cover-visible-actions", {
   tag: ["@visual", "@isolated", "@contracts"],
 }, async ({ isolatedState: state, page }, info) => {
   await page.goto(state.url);
-  const search = page.getByRole("button", { name: "Search commands" });
+  const search = page.getByRole("button", {
+    name: "Search commands",
+    includeHidden: true,
+  });
   await expect(search).toBeVisible();
   const popup = page.locator(".otk-popover-tooltip:popover-open");
-  await expect(search).toHaveAccessibleDescription(
-    /Command search - open the searchable list/,
-  );
+  const palette = page.getByRole("dialog", { name: "Commands" });
+  const searchHelp =
+    "Command search - open the searchable list of actions and navigation.";
+  const assertPaletteShortcut = async (key: string) => {
+    await expect(palette).toBeVisible();
+    const row = palette.locator('[data-command="palette.open"]');
+    const kbd = row.locator("kbd");
+    await expect(kbd).toBeVisible();
+    await expect(kbd).toHaveText(key);
+    const description = `${searchHelp} (${await kbd.innerText()})`;
+    await expect(search).toHaveAttribute("aria-description", description);
+    await expect(row).toHaveAccessibleDescription(description);
+  };
+  await expect(search).toHaveAccessibleDescription(`${searchHelp} (Ctrl+K)`);
   await search.hover();
   await expect(popup).toHaveText(
     await search.getAttribute("aria-description") ?? "",
@@ -85,8 +99,8 @@ test("visual.tooltips-cover-visible-actions", {
   await expect(popup).toHaveCount(0);
   await expect(search).toBeFocused();
   await assertHelp(page, "welcome");
-  await search.click();
-  await expect(page.getByRole("dialog", { name: "Commands" })).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await assertPaletteShortcut("Ctrl+K");
   await assertHelp(page, "command palette");
   await page.keyboard.press("Escape");
   await state.product("prefs.set", { key: "theme", value: "otk-light" });
@@ -112,9 +126,9 @@ test("visual.tooltips-cover-visible-actions", {
     key: "keymap",
     value: { "palette.open": "Ctrl+j" },
   });
-  await expect(search).toHaveAccessibleDescription(/\(Ctrl\+j\)$/);
+  await expect(search).toHaveAccessibleDescription(`${searchHelp} (Ctrl+J)`);
   await page.keyboard.press("Control+j");
-  await expect(page.getByRole("dialog", { name: "Commands" })).toBeVisible();
+  await assertPaletteShortcut("Ctrl+J");
   await assertHelp(page, "remapped palette");
 });
 

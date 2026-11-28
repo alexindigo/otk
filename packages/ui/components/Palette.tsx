@@ -105,7 +105,7 @@ export default function Palette(
                     </span>
                     <small>{row().cmd.category}</small>
                   </span>
-                  <kbd>{row().keys.join(" or ")}</kbd>
+                  <kbd>{hints.keys(row().cmd.id)}</kbd>
                 </SelectionContent>
               </button>
             </li>

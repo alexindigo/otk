@@ -48,7 +48,7 @@ test.describe("live hints", () => {
       )
         .toHaveAttribute(
           "aria-description",
-          "Command search - open the searchable list of actions and navigation. (Ctrl+j)",
+          "Command search - open the searchable list of actions and navigation. (Ctrl+J)",
         );
       await page.keyboard.press("Escape");
       await page.reload();
@@ -78,7 +78,7 @@ test.describe("live hints", () => {
       await expect(lamp).toHaveAttribute("data-state", "working");
       await page.keyboard.press("Control+q");
       await expect(page.locator("[data-interrupt-confirmation]")).toHaveText(
-        "Ctrl+q again to interrupt",
+        "Ctrl+Q again to interrupt",
       );
       expect((await state.observe<{ aborts: number }>()).aborts).toBe(0);
       await page.keyboard.press("Control+q");
