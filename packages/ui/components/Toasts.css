@@ -2,17 +2,21 @@
 .otk-toasts {
   position: fixed;
   inset: var(--overlay-gutter);
-  margin-inline-start: auto;
   z-index: var(--layer-toast);
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  align-items: stretch;
-  gap: var(--space-2);
-  /* The widest row sizes the stack; every card stretches to that edge. */
-  inline-size: max-content;
-  max-inline-size: stretch;
+  align-items: flex-end;
   pointer-events: none;
+}
+.otk-toast-stack {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: flex-end;
+  gap: var(--space-2);
+  min-block-size: 0;
+  max-inline-size: 100%;
 }
 .otk-toast-row {
   display: grid;
@@ -83,6 +87,7 @@
 .otk-toasts-pager {
   /* The paging control borrows the cards' width; it never widens the cards. */
   contain: inline-size;
+  align-self: stretch;
   display: flex;
   justify-content: flex-end;
   flex: none;
@@ -91,20 +96,6 @@
   pointer-events: auto;
   background: var(--overlay-bg);
   min-inline-size: 0;
-}
-.otk-toasts.is-layer {
-  position: static;
-  /* Stretch over the stage; the flex column packs cards against its end. */
-  justify-self: end;
-  margin: var(--overlay-gutter);
-  max-block-size: stretch;
-}
-/* Borrow inline space when narrow, but keep the owning row's block bounds. */
-@container transcript-stage (inline-size < 28rem) {
-  .otk-toasts.is-layer {
-    justify-self: var(--toast-narrow-alignment, center);
-    max-inline-size: stretch;
-  }
 }
 .otk-toast-location {
   --meta-row-gap: var(--space-2);
@@ -136,5 +127,25 @@
 .otk-toast-details {
   display: grid;
   gap: var(--space-1);
-  max-block-size: 32vb;
+  user-select: text;
+  pointer-events: auto;
+}
+.otk-toast-details-button {
+  min-block-size: var(--control-size);
+  padding-inline: var(--space-2);
+}
+.otk-toast-row :is(button, a[href]) {
+  pointer-events: auto;
+}
+.otk-toast-preview {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-block-size: 1lh;
+}
+.otk-toast-preview > .otk-toast-body {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

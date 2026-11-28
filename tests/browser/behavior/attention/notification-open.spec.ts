@@ -32,7 +32,7 @@ test(
     await expect(note).toContainText("Session done");
     await badge(page, 1);
     expect(
-      await note.locator(".otk-surface").evaluate((surface) => {
+      await note.locator(":scope > .otk-surface").evaluate((surface) => {
         const r = surface.getBoundingClientRect(),
           s = getComputedStyle(surface);
         return Array.from(

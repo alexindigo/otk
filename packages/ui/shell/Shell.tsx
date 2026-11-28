@@ -31,8 +31,7 @@ import {
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
-  type OperationReport,
-  type OperationReportPort,
+  sameView,
   shellTitle,
 } from "@otk/client";
 
@@ -84,7 +83,10 @@ import { registerSessionActionCommands } from "./commands/session-actions.ts";
 import { registerCodeBlockCommands } from "../features/code-blocks.tsx";
 import { registerFileCommands } from "../features/file-paths.tsx";
 import { registerWorkCommands } from "../features/work.tsx";
-import { applicationNotifications } from "./notifications.ts";
+import {
+  applicationNotifications,
+  operationReportsDuringStartup,
+} from "./notifications.ts";
 import { registerServerCommands } from "./commands/server.ts";
 import { permissionNotificationDetail } from "../features/permission-notification.tsx";
 import { CommandProvider } from "../keyboard/context.tsx";
@@ -143,18 +145,8 @@ export default function Shell(
   const { parts, panels, tools } = useUiRegistries();
   const confirmCommand = (message: string): Promise<boolean> =>
     confirmAction(commands, message);
-  // Checkpoint restoration can settle a saved operation during construction.
-  const startupReports = new Map<OperationReport, { retire?: () => void }>();
-  const operationPort: { publish?: OperationReportPort } = {};
-  const reportOperation: OperationReportPort = (report) => {
-    if (operationPort.publish) return operationPort.publish(report);
-    const item: { retire?: () => void } = {};
-    startupReports.set(report, item);
-    return () => {
-      startupReports.delete(report);
-      item.retire?.();
-    };
-  };
+  const operationPort = operationReportsDuringStartup();
+  const reportOperation = operationPort.report;
   const {
     reload,
     resources,
@@ -249,12 +241,6 @@ export default function Shell(
       : layout().rightCollapsed
       ? "Open right panel"
       : "Collapse right panel";
-  const [transcriptLayer, setTranscriptLayer] = createSignal<HTMLDivElement>();
-  const mountTranscriptLayer = (stage: HTMLDivElement) => {
-    setTranscriptLayer(stage);
-    return () =>
-      setTranscriptLayer((current) => current === stage ? undefined : current);
-  };
   const commands = new CommandHub(
     () => ({
       sidecar: session.state.selection?.sidecarId,
@@ -334,12 +320,18 @@ export default function Shell(
     entities: resources.entities,
     locate: resources.notificationLocation,
     observeEntries: resources.observeEntries,
+    revealRecord: async (target, messageID) => {
+      if (!sameView(session.state.selection, target)) {
+        await commands.run("session.open", target);
+      }
+      await leaveSheet();
+      // Never use the mounted reveal command for a different conversation.
+      if (sameView(session.state.selection, target)) {
+        await commands.run("transcript.reveal", { messageID });
+      }
+    },
   });
-  operationPort.publish = notifications.report;
-  for (const [report, item] of startupReports) {
-    item.retire = notifications.report(report) || undefined;
-  }
-  startupReports.clear();
+  operationPort.attach(notifications.report);
   createEffect(
     () =>
       toggles.state.prefs["notify.badge"]
@@ -1171,7 +1163,6 @@ export default function Shell(
                                 >
                                   <SessionView
                                     work={work}
-                                    mountTranscriptLayer={mountTranscriptLayer}
                                     sidecarId={target.sidecarId}
                                     revert={session.state.content.revert}
                                     rollback={revert}
@@ -1360,14 +1351,9 @@ export default function Shell(
               />
             </div>
             <Show when={root()}>
-              <Portal
-                mount={modalLayer() ??
-                  (sheet() ? root() : transcriptLayer() ?? root())}
-              >
+              {/* Native modal inertness changes custody, not the fixed frame anchor. */}
+              <Portal mount={modalLayer() ?? root()}>
                 <Toasts
-                  layout={!modalLayer() && !sheet() && transcriptLayer()
-                    ? "layer"
-                    : undefined}
                   model={notifications.toast}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}

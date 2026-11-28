@@ -7,6 +7,7 @@ import {
   type EntryChanges,
   LOCAL_SIDECAR,
   type Note,
+  notificationFailure,
   NotificationHub,
   notificationPolicy,
   NotificationTriggers,
@@ -36,6 +37,31 @@ import { attentionBadge } from "../features/notify/badge.ts";
 import { registerOsChannel } from "../features/notify/os.ts";
 import { registerSoundChannel } from "../features/notify/sound.ts";
 import { registerToastChannel } from "../features/notify/toast.ts";
+
+/** Checkpoint restoration may report before the delivery owner is attached. */
+export function operationReportsDuringStartup() {
+  const pending = new Map<OperationReport, { retire?: () => void }>();
+  let publish: OperationReportPort | undefined;
+  const report: OperationReportPort = (value) => {
+    if (publish) return publish(value);
+    const item: { retire?: () => void } = {};
+    pending.set(value, item);
+    return () => {
+      pending.delete(value);
+      item.retire?.();
+    };
+  };
+  return {
+    report,
+    attach(deliver: OperationReportPort) {
+      publish = deliver;
+      for (const [value, item] of pending) {
+        item.retire = deliver(value) || undefined;
+      }
+      pending.clear();
+    },
+  };
+}
 
 /** Retain delivery receipts, not a second copy of server continuity. */
 export function serverNotifications(hub: NotificationHub) {
@@ -87,6 +113,7 @@ export function applicationNotifications(input: {
   ): () => void;
   entities(sidecar: string): EntityStateStore;
   locate?: ServerResources["notificationLocation"];
+  revealRecord?(target: Selection, messageID: string): Promise<void>;
 }) {
   const context = () => {
     const selected = input.selection();
@@ -130,17 +157,33 @@ export function applicationNotifications(input: {
       sidecar: target.sidecarId ?? LOCAL_SIDECAR,
       session: target.sessionID ?? "",
     }, target);
+    const record = notificationFailure(note)?.value.facts?.record;
+    const reveal = record && target?.sessionID && input.revealRecord
+      ? {
+        label: "Show error",
+        command: "notification.reveal-record",
+        args: {
+          sidecarId: target.sidecarId ?? LOCAL_SIDECAR,
+          sessionID: target.sessionID,
+          messageID: record.messageID,
+        },
+      }
+      : undefined;
     if (value.recover) recovery.set(note.id, value.recover);
     const next = {
       ...note,
       location,
-      actions: value.recover
-        ? [...note.actions, {
-          label: value.recover.label,
-          command: "notification.recover-operation",
-          args: note.id,
-        }]
-        : note.actions,
+      actions: [
+        ...note.actions,
+        ...(reveal ? [reveal] : []),
+        ...(value.recover
+          ? [{
+            label: value.recover.label,
+            command: "notification.recover-operation",
+            args: note.id,
+          }]
+          : []),
+      ],
     };
     const published = (previous && hub.replace(previous, next)) ??
       hub.publish(next);
@@ -184,10 +227,18 @@ export function applicationNotifications(input: {
   });
   const hub = new NotificationHub(
     notificationPolicy(context),
-    (id, args) =>
-      id === "notification.recover-operation" && typeof args === "string"
-        ? Promise.resolve(recovery.get(args)?.run())
-        : input.commands.run(id, args),
+    (id, args) => {
+      if (id === "notification.recover-operation" && typeof args === "string") {
+        return Promise.resolve(recovery.get(args)?.run());
+      }
+      if (id === "notification.reveal-record" && input.revealRecord) {
+        const { sidecarId, sessionID, messageID } = args as Selection & {
+          messageID: string;
+        };
+        return input.revealRecord({ sidecarId, sessionID }, messageID);
+      }
+      return input.commands.run(id, args);
+    },
     (error, note, action) =>
       fail(error, {
         // The hub froze this originating action before invocation; never look

@@ -64,13 +64,6 @@
   content: "\00a0";
 }
 
-.otk-app[data-left-collapsed="true"] {
-  --toast-narrow-alignment: start;
-}
-.otk-app[data-right-collapsed="true"] {
-  --toast-narrow-alignment: end;
-}
-
 .otk-stage {
   flex: 1;
   min-inline-size: 0;

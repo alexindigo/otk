@@ -1,9 +1,32 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { NotificationHub } from "@otk/client";
-import { serverNotifications } from "../shell/notifications.ts";
+import { NotificationHub, operationFailure } from "@otk/client";
+import {
+  operationReportsDuringStartup,
+  serverNotifications,
+} from "../shell/notifications.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { registerToastChannel } from "../features/notify/toast.ts";
+
+Deno.test("startup operation reports keep retirement across attachment", () => {
+  const port = operationReportsDuringStartup();
+  const retired = port.report(
+    operationFailure(new Error("Retired before attachment")),
+  );
+  const buffered = port.report(operationFailure(new Error("Buffered")));
+  if (retired) retired();
+  const delivered: unknown[] = [], retracted: unknown[] = [];
+  port.attach(({ cause }) => {
+    delivered.push(cause);
+    return () => retracted.push(cause);
+  });
+  assertEquals(delivered.map(String), ["Error: Buffered"]);
+  if (buffered) buffered();
+  const live = port.report(operationFailure(new Error("Live")));
+  if (live) live();
+  assertEquals(delivered.map(String), ["Error: Buffered", "Error: Live"]);
+  assertEquals(retracted, delivered);
+});
 
 Deno.test("persistent server delivery dedupes retries and honors dismissal until the state changes", () => {
   const clock = new ManualClock();
@@ -87,6 +110,51 @@ Deno.test("toast hold preserves a transient and restarts a full six seconds", ()
     assertEquals(model.state.items.map(({ note }) => note.id), ["permission"]);
   } finally {
     toast.stop();
+    hub.stop();
+  }
+});
+
+Deno.test("a new episode in a held toast keeps its slot but not its old delivery", () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  const advance = (ms: number) => clock.advanceTo(clock.now() + ms);
+  const hub = new NotificationHub(
+    () => ({ channels: ["toast"] }),
+    () => Promise.resolve(),
+    (error) => {
+      throw error;
+    },
+  );
+  const { model, stop } = registerToastChannel(hub);
+  try {
+    hub.publish({
+      id: "storage",
+      dismissalKey: "down",
+      kind: "error",
+      title: "Unavailable",
+      actions: [],
+    });
+    const old = model.state.items[0].delivery;
+    model.hold("storage", true);
+    hub.publish({ id: "other", kind: "error", title: "Other", actions: [] });
+    hub.publish({
+      id: "storage",
+      dismissalKey: "up",
+      kind: "info",
+      title: "Restored",
+      actions: [],
+    });
+    old.dismiss();
+    advance(7000);
+    assertEquals(model.state.items.map(({ note }) => note.title), [
+      "Other",
+      "Restored",
+    ]);
+    model.hold("storage", false);
+    advance(6000);
+    assertEquals(model.state.items.map(({ note }) => note.title), ["Other"]);
+  } finally {
+    stop();
     hub.stop();
   }
 });

@@ -108,7 +108,10 @@ export class NotificationHub {
     return this.#notes.get(note.id)?.note === note;
   }
   publish(input: Note): Note {
-    return this.#publish(input, true);
+    // A new episode can occupy the same presentation slot. Keep the channel
+    // mounted without inheriting the previous episode's dismissal or actions.
+    const previous = input.dismissalKey ? this.#notes.get(input.id) : undefined;
+    return this.#publish(input, true, undefined, previous);
   }
   #publish(
     input: Note,

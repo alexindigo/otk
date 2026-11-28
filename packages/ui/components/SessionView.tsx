@@ -151,7 +151,6 @@ export default function SessionView(props: {
   strip?: import("@otk/client").RevertStrip;
   busy: boolean;
   retryState?: { attempt: number; message?: string; next?: number };
-  mountTranscriptLayer?(stage: HTMLDivElement): () => void;
   onOlder(): Promise<void>;
   onRetry(): Promise<void>;
   onDraft(value: DraftChange): Draft;
@@ -161,8 +160,6 @@ export default function SessionView(props: {
   activity: PromptProps["activity"];
   onStop: PromptProps["onStop"];
 }): Element {
-  let releaseTranscriptLayer: (() => void) | undefined;
-  onCleanup(() => releaseTranscriptLayer?.());
   const writeDraft = props.onDraft;
   const sessionPorts = useSessionPorts();
   const { composerDocks } = useUiRegistries();
@@ -212,9 +209,7 @@ export default function SessionView(props: {
     const state = props.diagnostics;
     const native = state?.observations.filter((observation) => {
       const source = observation.failure?.facts?.record?.messageID;
-      // A report can refer to a real record. Borrow that navigation only after
-      // acquisition; the operation's explanation always belongs to its toast.
-      if (observation.source === "http") return !!source && hasRecord(source);
+      if (observation.source === "http") return false;
       return observation.failure?.code === "native.execution" ||
         observation.source === "event" && !!source;
     });
@@ -750,14 +745,8 @@ export default function SessionView(props: {
             <div class="otk-session-content">
               <div
                 class={["otk-transcript-stage", {
-                  "has-bounded-viewport": !!props.transcript ||
-                    !!props.mountTranscriptLayer,
+                  "has-bounded-viewport": !!props.transcript,
                 }]}
-                ref={(element) => {
-                  releaseTranscriptLayer = props.mountTranscriptLayer?.(
-                    element,
-                  );
-                }}
               >
                 <Show when={props.branchHistory?.state.opened}>
                   <div class="otk-transcript-viewport">

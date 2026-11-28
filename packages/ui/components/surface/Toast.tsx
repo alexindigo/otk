@@ -1,30 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./Toast.css" with { type: "text" };
-import { type Element, onCleanup } from "solid-js";
+import { type Element, onSettled } from "solid-js";
 import Surface from "./Surface.tsx";
+import { bindToastHold } from "../../features/notify/hold.ts";
 
 export default function Toast(props: {
   id: string;
   kind: string;
   signal?: "error" | "info";
+  anchorName?: string;
+  vacant?: boolean;
   onHold?(held: boolean): void;
   children: Element;
 }): Element {
-  onCleanup(() => props.onHold?.(false));
+  let card!: HTMLElement;
+  onSettled(() => bindToastHold(card, (held) => props.onHold?.(held)));
   return (
     <article
-      class="otk-toast"
-      data-note={props.id}
-      data-kind={props.kind}
-      onMouseEnter={() => props.onHold?.(true)}
-      onMouseLeave={(event) =>
-        props.onHold?.(event.currentTarget.matches(":focus-within"))}
-      onFocusIn={() => props.onHold?.(true)}
-      onFocusOut={(event) => {
-        const next = event.relatedTarget;
-        if (next instanceof Node && event.currentTarget.contains(next)) return;
-        props.onHold?.(event.currentTarget.matches(":hover"));
-      }}
+      class={props.vacant ? "otk-toast-gap" : "otk-toast"}
+      inert={props.vacant}
+      aria-hidden={props.vacant ? "true" : undefined}
+      style={{ "anchor-name": props.anchorName }}
+      ref={card}
+      data-note={props.vacant ? undefined : props.id}
+      data-kind={props.vacant ? undefined : props.kind}
     >
       <Surface
         layout="fill"
