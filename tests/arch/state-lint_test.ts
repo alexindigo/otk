@@ -12,6 +12,85 @@ import {
 const path = "web/src/renamed/NewView.tsx";
 const on = (text: string, path = "web/src/renamed/NewView.tsx") =>
   inspect(new Map([[path, text]]));
+
+Deno.test("S8 checks operation provenance through aliases, casts and spreads", () => {
+  const findings = on(
+    `import {operationFailure as failure, type OperationReport} from '@otk/client';
+function C(p: {value: OperationReport, label: string}) {
+  const payload = p.value;
+  const attrs = { title: payload.facts?.reason };
+  return <section {...attrs}>{failure(new Error('hidden')) as any}{p.label}</section>;
+}`,
+  );
+  assertEquals(
+    findings.filter((d) => d.rule as string === "S8").map((d) => d.line),
+    [5, 5],
+  );
+  assertEquals(
+    on(
+      `function C(p: {label: string}) { return <input aria-label={p.label} />; }`,
+    ).filter((d) => d.rule as string === "S8"),
+    [],
+  );
+});
+
+Deno.test("S8 blocks raw exceptions in labels and imperative writes", () => {
+  const findings = on(`function C(element: HTMLElement) {
+  try { run(); } catch (cause) {
+    const raw = (cause as Error).message;
+    element.setAttribute('aria-label', raw);
+    return <span title={raw} aria-label="Status">{raw}</span>;
+  }
+}`);
+  assertEquals(findings.filter((d) => d.rule === "S8").map((d) => d.line), [
+    4,
+    5,
+    5,
+  ]);
+});
+
+Deno.test("S8 rejects additional delivery endpoints", () => {
+  const findings = on(`import {type NotificationHub} from '@otk/client';
+import Card from './surface/Toast.tsx';
+function C(hub: NotificationHub) {
+  const BrowserNotice = globalThis.Notification;
+  new BrowserNotice('failure');
+  hub.registerChannel({id: 'alternate'});
+  return <Card />;
+}`);
+  assertEquals(findings.filter((d) => d.rule === "S8").map((d) => d.line), [
+    5,
+    6,
+    7,
+  ]);
+});
+
+Deno.test("S8 accepts neutral and owned record projections, not cast operation copy", () => {
+  const findings = on(
+    `import {type OperationReport, type Feedback} from '@otk/client';
+function View(p: {report: OperationReport, nativeRecord: Feedback, field: string}) {
+  const exact = p.report.facts?.reason;
+  return <>
+    <Record feedback={p.nativeRecord} />
+    <Field validation={p.field} />
+    <p role="status">{p.report ? 'Unavailable' : 'Ready'}</p>
+    <Record feedback={exact as unknown as Feedback} placement="record" />
+    <Field validation={exact} />
+  </>;
+}`,
+  );
+  const violations = findings.filter((d) => d.rule === "S8");
+  assertEquals(violations.map((d) => d.line), [8, 9]);
+  assertEquals(render(violations, 1, () => {}, "report"), 1);
+  assertEquals(render([], 1, () => {}, "report"), 0);
+});
+
+Deno.test("S8 does not trust a counterfeit OS adapter name", () => {
+  const findings = on(
+    `export function registerOsChannel() { new Notification('outside its adapter'); }`,
+  );
+  assertEquals(findings.filter((d) => d.rule === "S8").length, 1);
+});
 function rejects(
   rule: string,
   text: string,

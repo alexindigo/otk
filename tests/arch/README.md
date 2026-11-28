@@ -355,7 +355,7 @@ staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
 including plain feature helpers and their direct re-exports. Tests, declaration
 files and generated/vendor artifacts are not view consumers. The checked-in
 `mode` is `report` for rollout: findings are not exemptions or a saved baseline.
-Parse and inventory failures are errors in both modes.
+Parse and inventory failures and S8 findings are errors in both modes.
 
 The seven checks cover copied domain state, raw evidence, event-driven mutation,
 duplicated semantic derivation, unmanaged layout, unmanaged browser lifetimes,
@@ -366,6 +366,12 @@ operation, with cleanup evidence for lifetime effects. D54 native-dialog checks
 still belong to the existing browser graph, including client dependencies. These
 checks cannot establish dynamic equivalence or prove an owner's verdict is
 correct. Add paired fixtures for each protected sink and owner port.
+
+S8 protects the notification boundary: operation reports and exception copy do
+not flow into JSX, attributes or DOM writes. Publish at the operation owner and
+use the shell's one toast host; native records, input validation and neutral
+availability remain separate. A type cast or a `placement` prop does not confer
+ownership. The staged-tree fixture exercises both accepted and rejected bytes.
 
 See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
 for the repo-local installer and report command.
