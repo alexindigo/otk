@@ -910,11 +910,35 @@ Deno.test("a resolved project intent does not interrupt kept input or repeat on 
   }
 });
 
-Deno.test("removing a direct-route server detaches even while its project metadata is unknown", async () => {
-  const f = fixture("#/remote/tstv1-loading");
+Deno.test("removing a direct-route server from Settings detaches before its destination resolves", async () => {
+  const f = fixture("");
+  const row = shellEntry("tstv1-loading");
+  const target = { sidecarId: "remote", sessionID: row.id };
+  const hash = "#/remote/tstv1-loading";
+  const held = Promise.withResolvers<TaskDestination>();
+  const rpc = f.resources.sidecars.connection(target.sidecarId).rpc;
+  const call = rpc.call.bind(rpc);
+  rpc.call = (method, params, options) =>
+    method === "tasks.destination"
+      ? held.promise as never
+      : call(method, params, options);
   try {
+    f.external(hash);
+    const at = f.navigation.state.history.at;
     assertEquals(f.navigation.state.project, undefined);
+    assertEquals(f.navigation.state.pendingSelection, target);
+    f.navigation.showSettings();
+    assertEquals(f.navigation.state.settings, true);
+    assertEquals(f.navigation.state.pendingSelection, undefined);
+    assertEquals(f.location.hash, hash);
     assertEquals(await f.navigation.removeServer("remote"), true);
+    assertEquals(f.location.hash, "");
+    assertEquals(f.navigation.state.settings, false);
+    held.resolve({
+      directory: row.directory,
+      hierarchy: projectSessionHierarchy([row], []).get(row.id)!,
+    });
+    await settled();
     assertEquals(
       f.session.state.selection,
       undefined,
@@ -923,12 +947,12 @@ Deno.test("removing a direct-route server detaches even while its project metada
     assertEquals(f.location.hash, "");
     assertEquals(
       f.navigation.state.history.at,
-      0,
+      at,
       "server removal replaces the release route",
     );
-    assert(
-      f.calls.findIndex((call) => call[0] === "open") <
-        f.calls.findIndex((call) => call[0] === "remove"),
+    assertEquals(
+      f.calls.filter(([kind]) => kind === "open" || kind === "remove"),
+      [["open", undefined], ["remove", "remote"]],
     );
   } finally {
     f.stop();
