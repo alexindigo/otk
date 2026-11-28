@@ -57,10 +57,10 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
     await expect.poll(() =>
       stream.held.some(({ frame }) => frame.t === "inbox.snapshot")
     ).toBe(true);
-    await expect(page.getByText("Loading sessions...", { exact: true }))
-      .toBeVisible();
-    await expect(page.getByText("Choose a session", { exact: true }))
-      .toHaveCount(0);
+    const hero = page.locator(".otk-pane-hero");
+    await expect(hero).toHaveAttribute("data-signal", "loading");
+    await expect(hero.getByRole("status")).toBeVisible();
+    await expect(hero.getByRole("status")).not.toContainText("No sessions yet");
   } finally {
     stream.release();
   }

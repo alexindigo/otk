@@ -22,6 +22,10 @@ textarea.otk-prompt-input {
   border-radius: 0;
   box-shadow: none;
 }
+/* Only the draft, not wrapped placeholder text, can grow the composer. */
+textarea.otk-prompt-input:placeholder-shown {
+  height: var(--prompt-input-min-height);
+}
 textarea.otk-prompt-input:focus-visible {
   outline: var(--prompt-input-outline, 2px solid var(--control-focus));
 }

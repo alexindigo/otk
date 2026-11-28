@@ -244,11 +244,12 @@ export function shellFixture(
     }
     return receive(id, frame);
   };
-  const session: Pick<client.ClientSession, "state" | "open"> = {
+  const session: Pick<client.ClientSession, "state" | "open" | "created"> = {
     state: {
       selection: { sidecarId: "local", sessionID: ids.selected },
       info: shellInfo(ids.selected),
       content: client.emptyContent(),
+      presence: "unknown",
       loading: false,
       paging: false,
       exhausted: false,
@@ -258,6 +259,7 @@ export function shellFixture(
       calls.push(["open", target]);
       session.state.selection = target;
     },
+    created() {},
   };
   const current = client.createCurrentClient(
     () => session.state.selection,

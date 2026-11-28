@@ -17,6 +17,7 @@ import { insertChip, serialize } from "../components/prompt/model.ts";
 import type { TerminalInfo } from "@otk/protocol";
 import type { SidecarConnection } from "@otk/client";
 import type { ThemeEngine } from "../theme/engine.ts";
+import { terminalSocketFor } from "../terminal/connections.ts";
 
 for (const mode of ["docked", "expanded"] as const) {
   Deno.test(`closing every shell leaves the terminal box ${mode}`, async () => {
@@ -155,6 +156,81 @@ Deno.test("removing a pending terminal selection prepares the authoritative fall
     panel.dispose();
   }
 });
+
+for (const restore of [true, false]) {
+  const source = restore ? "restoring" : "auto-creating";
+  Deno.test(`${source} a shell attaches without focusing it`, async () => {
+    const terminal = (id: string): TerminalInfo => ({
+      id,
+      title: id,
+      foreground: null,
+      cols: 80,
+      rows: 24,
+      status: "running",
+      exitCode: null,
+      startedAt: 0,
+    });
+    const list = restore ? [terminal("1")] : [];
+    const connection = {
+      base: new URL("http://fixture/api/"),
+      options: {
+        socket: () => ({ readyState: WebSocket.CONNECTING, close() {} }),
+      },
+      rpc: {
+        call(method: string) {
+          if (method === "terminal.list") return Promise.resolve(list);
+          if (method !== "terminal.create") throw new Error(method);
+          const info = terminal(String(list.length + 1));
+          list.push(info);
+          return Promise.resolve(info);
+        },
+      },
+    } as unknown as SidecarConnection;
+    const theme = {
+      subscribe: () => () => {},
+      snapshot: () => ({}),
+    } as unknown as ThemeEngine;
+    const focused: string[] = [];
+    const panel = createTerminalPanel(
+      connection,
+      "tstv1-a",
+      theme,
+      () => {},
+      undefined,
+      undefined,
+      (element) =>
+        Promise.resolve({
+          sink: { reset() {}, resize() {}, write() {}, meta() {} },
+          visible() {},
+          theme() {},
+          focus: () => focused.push(element.id),
+          paste() {},
+          submit() {},
+          erase() {},
+          selection: () => "",
+          bracketedPaste: () => false,
+          dispose() {},
+        }),
+    );
+    try {
+      await panel.start();
+      panel.mount("1", { id: "1" } as HTMLElement);
+      await Promise.resolve();
+      assertEquals(panel.terminals.state.retained, ["1"]);
+      assertEquals(focused, []);
+      panel.selectIndex(0);
+      assertEquals(focused, ["1"]);
+      await panel.create();
+      panel.mount("2", { id: "2" } as HTMLElement);
+      await Promise.resolve();
+      assertEquals(panel.terminals.state.selected, "2");
+      assertEquals(focused, ["1", "2"]);
+    } finally {
+      panel.dispose();
+      terminalSocketFor(connection).stop();
+    }
+  });
+}
 
 Deno.test("terminal Add to prompt preserves exact fenced selection and bounded label", () => {
   const text = "original output\n  indented\n";

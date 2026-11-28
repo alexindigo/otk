@@ -56,11 +56,17 @@ export async function uiRuleFailures(
           const wrapping = labels.map((el) => {
             const range = document.createRange();
             range.selectNodeContents(el);
+            // The font's glyph bounds can exceed the line box (e.g. a
+            // semibold hero heading). Compare text fragments to find wraps.
             const r = range.getBoundingClientRect(), c = getComputedStyle(el);
+            const fragment = Math.max(
+              0,
+              ...Array.from(range.getClientRects(), (rect) => rect.height),
+            );
             return {
               label: el.textContent,
               height: r.height,
-              line: parseFloat(c.lineHeight),
+              wrapped: r.height > fragment + 1,
               nowrap: c.whiteSpace === "nowrap",
             };
           });
@@ -204,9 +210,9 @@ export async function uiRuleFailures(
         Math.abs(slot.width - slot.height) > 1 || slot.position !== "static" ||
         slot.transform !== "none" || slot.centre.some((delta) => delta > 0.5)
       ).map((value) => ({ region: region.region, rule: 2, value })),
-      ...region.wrapping.filter((label) =>
-        !label.nowrap || !(label.height <= label.line + 1)
-      ).map((value) => ({ region: region.region, rule: 5, value })),
+      ...region.wrapping.filter((label) => !label.nowrap || label.wrapped).map((
+        value,
+      ) => ({ region: region.region, rule: 5, value })),
       ...region.toggles.filter((toggle) =>
         toggle.classOn !== toggle.on || toggle.selection
       ).map((value) => ({ region: region.region, rule: 6, value })),

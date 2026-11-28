@@ -3,7 +3,10 @@
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { completeUpload, holdUploads, upload } from "../../pages/composer.ts";
-import { send as composerPrimary } from "../../pages/primary-action.ts";
+import {
+  primarySlot,
+  send as composerPrimary,
+} from "../../pages/primary-action.ts";
 
 for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
   test(`composer.primary-action-visible-${theme}`, {
@@ -94,13 +97,13 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await send.focus();
     await expect(send).toBeFocused();
     const original = await send.elementHandle();
-    const emptyBox = await send.boundingBox();
+    const emptyBox = await primarySlot(send);
     await capture("empty");
     await input.fill("   ");
     await blocked("Write a message");
     await input.fill("A sendable draft");
     await expect(send).toBeEnabled();
-    expect(await send.boundingBox()).toEqual(emptyBox);
+    expect(await primarySlot(send)).toEqual(emptyBox);
     await capture("typed");
     await input.fill("");
     await blocked("Write a message");
@@ -142,7 +145,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     const stop = page.getByRole("button", { name: "Stop", exact: true });
     await expect(stop).toBeEnabled();
     await expect(stop).toBeFocused();
-    expect(await stop.boundingBox()).toEqual(emptyBox);
+    expect(await primarySlot(stop)).toEqual(emptyBox);
     const gaps = await stop.evaluate((node) => {
       const button = node.getBoundingClientRect();
       const icon = node.querySelector("rect")!.getBoundingClientRect();
@@ -207,12 +210,12 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     }).click();
     await page.setViewportSize({ width: 600, height: 800 });
     await expect(send).toBeInViewport();
-    expect((await send.boundingBox())!.width).toBe(emptyBox!.width);
+    expect((await send.boundingBox())!.width).toBe(emptyBox.width);
     await state.release(running.gate);
     await info.attach("send-control", {
       body: JSON.stringify({
         emptyBox,
-        finalBox: await send.boundingBox(),
+        finalBox: await primarySlot(send),
         sameNode: await send.evaluate(
           (node, original) => node === original,
           original,

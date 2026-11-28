@@ -30,20 +30,6 @@
   min-height: 0;
   padding: var(--lane-gutter);
 }
-.otk-welcome h1 {
-  font: 600 var(--text-display)/var(--line-display) var(--font-ui);
-}
-.otk-welcome p {
-  color: var(--secondary);
-}
-.otk-project-hero-detail {
-  display: grid;
-  align-items: center;
-  min-block-size: 1lh;
-}
-.otk-project-hero-detail p {
-  margin: 0;
-}
 .otk-auth-view {
   display: flex;
   flex: 1;

@@ -23,6 +23,9 @@ const measure = (page: Page) =>
         .getBoundingClientRect(),
       composer = document.querySelector(".otk-composer")!,
       box = composer.getBoundingClientRect();
+    const dock = composer.closest(".otk-composer-dock")!,
+      dockBounds = dock.getBoundingClientRect(),
+      pane = dock.parentElement!.getBoundingClientRect();
     const mirror = document.createElement("div"),
       caret = document.createElement("span");
     Object.assign(mirror.style, {
@@ -55,9 +58,9 @@ const measure = (page: Page) =>
       footerBottom: footer.bottom,
       composerTop: box.top,
       // WP1: the fixed runtime-status slot belongs to the dock, not the input.
-      dockTop:
-        document.querySelector(".otk-composer-dock")!.getBoundingClientRect()
-          .top,
+      dockTop: dockBounds.top,
+      above: dockBounds.top - pane.top,
+      below: pane.bottom - dockBounds.bottom,
       composerBottom: box.bottom,
       transcriptBottom:
         document.querySelector(".otk-messages")!.getBoundingClientRect().bottom,
@@ -82,6 +85,7 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   await page.evaluate(() => document.fonts.ready);
   const empty = await measure(page), growing = [];
   expect(empty.height).toBe(48);
+  expect(Math.abs(empty.above - empty.below)).toBeLessThanOrEqual(1);
   await prompt(page).focus();
   await page.keyboard.insertText("Draft line 1");
   for (let n = 1; n <= 14; n++) {
@@ -99,11 +103,14 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
     growing.push(geometry);
     expect(geometry.lineHeight).toBe(24);
     expect(geometry.resize).toBe("none");
-    expect(geometry.composerBottom).toBe(empty.composerBottom);
-    expect(geometry.footerTop).toBe(empty.footerTop);
-    expect(geometry.footerBottom).toBe(empty.footerBottom);
+    expect(Math.abs(geometry.above - geometry.below)).toBeLessThanOrEqual(1);
+    // The dock recentres as it grows; its footer does not move within it.
+    const shift = empty.below - geometry.below;
+    expect(geometry.composerBottom).toBe(empty.composerBottom + shift);
+    expect(geometry.footerTop).toBe(empty.footerTop + shift);
+    expect(geometry.footerBottom).toBe(empty.footerBottom + shift);
     expect(geometry.composerTop).toBe(
-      empty.composerTop - (geometry.height - empty.height),
+      empty.composerTop + shift - (geometry.height - empty.height),
     );
     expect(Math.abs(geometry.transcriptBottom - geometry.dockTop))
       .toBeLessThan(.5);
@@ -148,6 +155,8 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   await expect(prompt(page)).toHaveValue("");
   await expect.poll(async () => (await measure(page)).height).toBe(48);
   await reply(state, page, session.id, "Growing draft received.");
+  const docked = await measure(page);
+  expect(Math.abs(docked.below)).toBeLessThanOrEqual(1);
   expect(
     (await messages(state, session.id)).some((row) =>
       row.info.role === "user" &&
@@ -160,6 +169,10 @@ test("composer.native-grow-cap-caret-shrink-wrap-editor-send-and-takeover", {
   await expect(chips(page)).toContainText("200 lines");
   const retained = await prompt(page).inputValue();
   await expect.poll(async () => (await measure(page)).height).toBe(240);
+  const dockedGrowing = await measure(page);
+  expect(dockedGrowing.composerBottom).toBe(docked.composerBottom);
+  expect(dockedGrowing.footerTop).toBe(docked.footerTop);
+  expect(dockedGrowing.footerBottom).toBe(docked.footerBottom);
   await chips(page).locator("button").first().click();
   await expect(page.locator("textarea[name=editor]")).toHaveValue(lines(200));
   await page.keyboard.press("Escape");

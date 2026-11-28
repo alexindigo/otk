@@ -79,6 +79,8 @@
   --form-width: 32rem;
   --text-display: calc(24 * var(--otk-unit));
   --line-display: calc(32 * var(--otk-unit));
+  --text-hero: calc(40 * var(--otk-unit));
+  --line-hero: calc(48 * var(--otk-unit));
   --lane-gutter: calc(24 * var(--otk-unit));
   --overlay-gutter: calc(16 * var(--otk-unit));
   --popover-gutter: calc(8 * var(--otk-unit));
