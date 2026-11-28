@@ -1350,11 +1350,13 @@ suppression to protect handlers from missing input. Consumers continue to supply
 data and callbacks.
 
 Providers expose explicit port values, never their composition props object.
-`CommandProvider` preserves live `commands` and `keyboard` access without
-exposing `children` or unrelated props. Consumers may copy those ports without
-evaluating render factories or constructing another component lifetime. The
-architecture gate rejects provider props passthrough, including aliases and
-implicit copies.
+`CommandProvider` preserves live `commands`, `keyboard`, `failureOwned` and
+`reportOperation` access without exposing `children` or unrelated props.
+`failureOwned` identifies failures the command already reported; under D87,
+`reportOperation` forwards typed outcomes to the host's single notification
+owner. Consumers may copy the current ports without evaluating render factories
+or constructing another component lifetime. The architecture gate rejects
+provider props passthrough, including aliases and implicit copies.
 
 Native event bindings follow their component's DOM lifetime. The shared native
 compiler configuration disables delegated dispatch getters; forwarded attributes
