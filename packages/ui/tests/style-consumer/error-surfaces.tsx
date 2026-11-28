@@ -231,10 +231,7 @@ export default function ErrorSurfaces() {
             <ProjectChip
               directory="/home/tester/projects/error-review"
               name="error-review"
-              feedback={{
-                kind: "pending",
-                text: "Loading project settings...",
-              }}
+              pending
             />
           </header>
           <section data-review-region="record">

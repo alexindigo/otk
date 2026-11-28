@@ -126,7 +126,16 @@ export function createSessionDelivery(input: {
     stopUnconfirmed?: boolean;
   };
   const watches = new Map<string, Watch>();
+  const observations = new Map<string, () => void>();
   const observe = (id: string, outcome: SendOutcome) => {
+    if (
+      outcome.kind === "committed" || outcome.kind === "started" ||
+      outcome.kind === "withdrawn" || outcome.kind === "refused" ||
+      outcome.kind === "failed" && outcome.certainty === "definite"
+    ) {
+      observations.get(id)?.();
+      observations.delete(id);
+    }
     const watch = watches.get(id);
     if (!watch) return;
     if (
@@ -156,7 +165,8 @@ export function createSessionDelivery(input: {
         recovery:
           "Check the session's latest messages before sending it again.",
       };
-      input.reportOperation?.(
+      const retry = outcome.kind === "failed" ? outcome.retry : undefined;
+      const retire = input.reportOperation?.(
         operationFailure(
           new RequestFailure(
             outcome.failure ?? {
@@ -166,9 +176,14 @@ export function createSessionDelivery(input: {
               facts,
             },
           ),
-          { facts, occurrence: id },
+          {
+            facts,
+            occurrence: id,
+            recover: retry && { label: "Retry", run: retry },
+          },
         ),
       );
+      if (retire) observations.set(id, retire);
     }
     outcomes.delete(id);
     pending.resolve(outcome);

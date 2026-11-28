@@ -88,7 +88,7 @@ export default function ProjectChip(props: {
   repository?: CatalogRepository;
   onOpen?(): void;
   onEdit?(ready: () => void): void;
-  feedback?: { kind: "pending"; text: string };
+  pending?: boolean;
 }): Element {
   const name = () => props.name;
   const report = useOperationReporter();
@@ -154,8 +154,14 @@ export default function ProjectChip(props: {
         dismissOnAction={false}
         onOpen={props.onOpen}
         status={
-          <Show when={props.feedback}>
-            <FeedbackStatus compact feedback={props.feedback} />
+          <Show when={props.pending}>
+            <FeedbackStatus
+              compact
+              feedback={{
+                kind: "pending",
+                text: "Loading project settings...",
+              }}
+            />
           </Show>
         }
       >

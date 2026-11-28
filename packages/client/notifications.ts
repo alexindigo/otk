@@ -55,6 +55,8 @@ export interface NoteDelivery {
 }
 export interface NotificationChannel {
   readonly id: string;
+  /** This channel can replace a live delivery without remounting its surface. */
+  readonly updateInPlace?: boolean;
   available(): boolean;
   deliver(note: Note, delivery: NoteDelivery): void;
   retract(id: string): void;
@@ -152,16 +154,17 @@ export class NotificationHub {
       ),
     };
     this.#notes.set(note.id, active);
+    const preserved = [];
     if (previous) {
-      // The toast channel can change its data in place. Retire the previous
-      // delivery capability before handing it a new one.
       for (const id of previous.deliveries.keys()) {
-        if (id !== "toast") this.#channels.get(id)?.retract(note.id);
+        const channel = this.#channels.get(id);
+        if (channel?.updateInPlace) preserved.push(channel);
+        else channel?.retract(note.id);
       }
     }
     this.#route(active, fresh);
-    if (previous?.deliveries.has("toast") && !active.deliveries.has("toast")) {
-      this.#channels.get("toast")?.retract(note.id);
+    for (const channel of preserved) {
+      if (!active.deliveries.has(channel.id)) channel.retract(note.id);
     }
     return note;
   }

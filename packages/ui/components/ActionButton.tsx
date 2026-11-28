@@ -71,7 +71,7 @@ export default function ActionButton(props: {
   // the action opens a panel or dialog that needs to remember focus.
   const unavailableOrBusy = () => !!props.busy || !availability().available;
   const disabled = () => pending() || unavailableOrBusy();
-  const described = () => !!unavailable() || busy();
+  const described = () => !props.onFeedback && (!!unavailable() || busy());
   const activate = (event: MouseEvent | KeyboardEvent) => {
     if (disabled()) {
       event.preventDefault();
