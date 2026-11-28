@@ -23,9 +23,42 @@ export interface PreferenceControlsProps {
   onSet(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
 }
 
+/** A Settings toggle reflects its published value, not the browser's intent. */
+export function SettingsToggle(props: {
+  label: string;
+  name?: string;
+  description?: string;
+  checked: boolean;
+  disabled?: boolean;
+  role?: "switch";
+  onChange(value: boolean, restore: () => void): void;
+}): Element {
+  return (
+    <label class="otk-preference-toggle">
+      <Checkbox
+        name={props.name}
+        role={props.role}
+        title={props.description}
+        checked={props.checked}
+        disabled={props.disabled}
+        onChange={(event) => {
+          const field = event.currentTarget;
+          const value = field.checked;
+          const restore = () => field.checked = props.checked;
+          restore();
+          props.onChange(value, restore);
+        }}
+      />
+      <span class="otk-control-label" title={props.description ?? props.label}>
+        {props.label}
+      </span>
+    </label>
+  );
+}
+
 /** The browser owns native intent, never an optimistic preference snapshot. */
 export default function PreferenceControls(
-  props: PreferenceControlsProps & { group?: string },
+  props: PreferenceControlsProps & { group?: string; children?: Element },
 ): Element {
   const [error, setError] = createSignal<FailureValue>("");
   let alive = true;
@@ -48,16 +81,15 @@ export default function PreferenceControls(
   const change = (
     key: PreferenceKey,
     value: Preferences[PreferenceKey],
-    restore: () => void,
+    restore?: () => void,
   ) => {
-    restore();
     setError("");
     void set({ key, value }).catch((failure: unknown) => {
       if (alive) {
         setError(failureValue(failure, { actionLabel: "Saving preferences" }));
       }
     }).finally(() => {
-      if (alive) restore();
+      if (alive) restore?.();
     });
   };
   const rows = () => {
@@ -94,8 +126,7 @@ export default function PreferenceControls(
                             aria-label={row().label}
                             value={String(props.prefs[row().key])}
                             options={options()}
-                            onValue={(value) =>
-                              change(row().key, value, () => {})}
+                            onValue={(value) => change(row().key, value)}
                           />
                         }
                       >
@@ -114,8 +145,7 @@ export default function PreferenceControls(
                                     props.prefs[row().key] === option.value,
                                   kind: "pressed",
                                 })}
-                                onClick={() =>
-                                  change(row().key, option.value, () => {})}
+                                onClick={() => change(row().key, option.value)}
                               >
                                 <SelectionContent>
                                   {option.label}
@@ -128,32 +158,24 @@ export default function PreferenceControls(
                     </>
                   }
                 >
-                  <label class="otk-preference-toggle">
-                    <Checkbox
-                      name={row().key}
-                      checked={props.prefs[row().key] ===
-                        preferenceToggleValue(control(), true)}
-                      onChange={(event) => {
-                        const field = event.currentTarget,
-                          value = preferenceToggleValue(
-                            control(),
-                            field.checked,
-                          );
-                        change(row().key, value, () => {
-                          field.checked = props.prefs[row().key] ===
-                            preferenceToggleValue(control(), true);
-                        });
-                      }}
-                    />
-                    <span class="otk-control-label" title={row().label}>
-                      {row().label}
-                    </span>
-                  </label>
+                  <SettingsToggle
+                    name={row().key}
+                    label={row().label}
+                    checked={props.prefs[row().key] ===
+                      preferenceToggleValue(control(), true)}
+                    onChange={(checked, restore) =>
+                      change(
+                        row().key,
+                        preferenceToggleValue(control(), checked),
+                        restore,
+                      )}
+                  />
                 </Show>
               </div>
             );
           }}
         </For>
+        {props.children}
       </fieldset>
       <FieldFeedback
         action
