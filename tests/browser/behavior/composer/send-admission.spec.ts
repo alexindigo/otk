@@ -3,6 +3,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { seed } from "../../pages/attention.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { pick, rightClick } from "../../pages/menus.ts";
 
 test.use({ profile: "sessions-tasks" });
 
@@ -12,10 +13,16 @@ test("composer.send-admission-independent-of-phantom-promotion", {
   const session = await seed(state, "Send without tab promotion");
   const wireState = await wire(page);
   wireState.hold((frame, request) =>
-    frame.t === "request.result" && request?.method === "tasks.create"
+    frame.t === "request.result" && request?.method === "tasks.promote"
   );
   try {
     await openSession(state, page, session.id);
+    // 2.139/D86: pinning an existing root is a separate intent from New task
+    // and Send. Hold that real pending result rather than expecting Send to
+    // create an empty task or move the session.
+    await rightClick(page, `[data-crumb="${session.id}"]`);
+    await pick(page, "Pin as task");
+    await expect.poll(() => wireState.held.length).toBe(1);
     await state.queue(["Independent Send reached native"]);
     const input = page.locator("textarea[name=prompt]");
     await input.fill("Send while the task result is held");
@@ -29,6 +36,14 @@ test("composer.send-admission-independent-of-phantom-promotion", {
       wireState.sent.filter(({ frame }) => frame.method === "session.prompt"),
     )
       .toHaveLength(1);
+    expect(
+      wireState.sent.filter(({ frame }) => frame.method === "tasks.promote"),
+    )
+      .toHaveLength(1);
+    expect(
+      wireState.sent.filter(({ frame }) => frame.method === "tasks.create"),
+    )
+      .toHaveLength(0);
   } finally {
     wireState.release();
   }
