@@ -8,12 +8,10 @@ import SelectionContent from "./SelectionContent.tsx";
 import {
   createEffect,
   createMemo,
-  createSignal,
   createUniqueId,
   type Element,
   For,
   onCleanup,
-  onSettled,
   Show,
 } from "solid-js";
 import { dynamic } from "@solidjs/web";
@@ -85,6 +83,7 @@ export default function ProjectTabs(props: {
   /** Guarded navigation; its accepted route reconciles the session's owning tab. */
   onOpen(id: string): boolean;
   onEmpty(): boolean;
+  onSelectTask(id: TaskRecord["id"]): Promise<void>;
   onCreateSession(task?: TaskRecord): Promise<void>;
   actions: TaskActions;
 }): import("solid-js").Element {
@@ -94,7 +93,6 @@ export default function ProjectTabs(props: {
     () => props.model.holdOrder(),
     () => props.model,
   );
-  const reportOperation = useOperationReporter();
   const crumbFeedbackID = createUniqueId();
   const tasks = () => props.model.tasks();
   const active = () =>
@@ -103,28 +101,14 @@ export default function ProjectTabs(props: {
       t.id === props.model.state.selected.id
     );
   const entry = (id: string) => props.model.entry(id);
-  const run = (
-    action: Promise<unknown>,
-    actionLabel: string,
-    taskID?: string,
-    sessionID?: string,
-  ) => {
-    const target = { ...props.project, sessionID };
-    void action.catch((cause) =>
-      reportOperation(cause, { actionLabel, target }, { taskID })
-    );
-  };
   const select = ownedAction("tabs.select", (tab: InboxTab) => {
     if (tab.kind === "phantom") {
       if (props.onOpen(tab.id)) {
-        props.model.select({ kind: "session", id: tab.id });
+        props.model.select({ kind: "legacy", id: tab.id });
       }
       return;
     }
-    const id = props.model.sessionFor(tab.id);
-    if (id ? props.onOpen(id) : props.onEmpty()) {
-      props.model.select({ kind: "task", id: tab.id }, id);
-    }
+    return props.onSelectTask(tab.task.id);
   }, {
     arguments: {
       type: "object",
@@ -150,6 +134,7 @@ export default function ProjectTabs(props: {
   onCleanup(() => controlLifetime.abort());
   const controls = createTaskControls({
     commands,
+    reportOperation: useOperationReporter(),
     get signal() {
       return controlSignal();
     },
@@ -158,7 +143,9 @@ export default function ProjectTabs(props: {
     project: () => props.project,
     tasks,
     onEmpty: () => props.onEmpty(),
+    onOpen: (id) => props.onOpen(id),
   });
+  const run = controls.run;
   const pin = ownedAction("task.pin", controls.pin, {
     arguments: { type: "string" },
   });
@@ -211,6 +198,10 @@ export default function ProjectTabs(props: {
     context: { kind: "task", title: () => "Close task", destructive: true },
     enabled: (_ctx, target) => props.ready && !!target && taskAvailable(target),
   });
+  const addable = (target: SessionContextTarget) =>
+    target.sidecarId === props.project.sidecarId &&
+    props.model.entry(target.sessionID)?.hierarchy?.membership?.kind ===
+      "unassigned";
   ownedCommand(useCommandPorts(), {
     id: "task.add",
     title: "Add to task",
@@ -235,26 +226,21 @@ export default function ProjectTabs(props: {
         },
       },
       items: (target: SessionContextTarget & { taskID?: string }) =>
-        tasks().filter((task) =>
-          task.directory === target.directory &&
-          !task.sessions.includes(target.sessionID)
-        ).map(
-          (task) => ({
-            key: task.id,
-            title: `Add to task: ${task.name}`,
-            args: { ...target, taskID: task.id },
-          }),
-        ),
+        addable(target)
+          ? tasks().map(
+            (task) => ({
+              key: task.id,
+              title: `Add to task: ${task.name}`,
+              args: { ...target, taskID: task.id },
+            }),
+          )
+          : [],
       order: 20,
     },
     enabled: (_ctx, target?: SessionContextTarget & { taskID?: string }) =>
       props.ready &&
       !!target && (props.eligible?.(target) ?? true) &&
-      target?.sidecarId === props.project.sidecarId &&
-      tasks().some((task) =>
-        task.id === target.taskID && task.directory === target.directory &&
-        !task.sessions.includes(target.sessionID)
-      ),
+      addable(target) && tasks().some((task) => task.id === target.taskID),
     run: (_ctx, target: SessionContextTarget & { taskID?: string }) =>
       controls.add({
         task: tasks().find((task) => task.id === target.taskID)!,
@@ -294,21 +280,6 @@ export default function ProjectTabs(props: {
     tabs();
     return props.model.trail();
   });
-  const tabRows = createMemo(() =>
-    tabs().map((tab) => ({ ...tab, key: `${tab.kind}/${tab.id}` }))
-  );
-  let lane!: HTMLDivElement;
-  const [edges, setEdges] = createSignal({ previous: false, next: false });
-  const updateEdges = () =>
-    setEdges({
-      previous: lane.scrollLeft > 1,
-      next: lane.scrollLeft + lane.clientWidth < lane.scrollWidth - 1,
-    });
-  const revealActive = () => {
-    lane.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-      ?.scrollIntoView({ inline: "nearest", block: "nearest" });
-    updateEdges();
-  };
   const activeTabKey = createMemo(() =>
     JSON.stringify([
       props.project.sidecarId,
@@ -317,46 +288,6 @@ export default function ProjectTabs(props: {
       props.model.state.selected?.id,
     ])
   );
-  createEffect(
-    activeTabKey,
-    () =>
-      onSettled(() => {
-        if (lane?.isConnected) revealActive();
-      }),
-  );
-  onSettled(() => {
-    const observer = new ResizeObserver(revealActive);
-    observer.observe(lane);
-    revealActive();
-    return () => observer.disconnect();
-  });
-  const pageTabs = (direction: "previous" | "next") => {
-    const bounds = lane.getBoundingClientRect();
-    const tabs = [...lane.querySelectorAll<HTMLElement>(".otk-tab")];
-    const visible = tabs.filter((tab) => {
-      const box = tab.getBoundingClientRect();
-      return box.left >= bounds.left - 1 && box.right <= bounds.right + 1;
-    });
-    const boundary = direction === "next" ? visible.at(-1) : visible[0];
-    // Overlap pages when several tabs fit. A sole full tab cannot overlap
-    // itself: target its neighbour so paging still makes forward/back progress.
-    const target = visible.length === 1
-      ? tabs[tabs.indexOf(boundary!) + (direction === "next" ? 1 : -1)]
-      : boundary;
-    if (target) {
-      const box = target.getBoundingClientRect();
-      lane.scrollBy({
-        left: direction === "next"
-          ? box.left - bounds.left
-          : box.right - bounds.right,
-      });
-    } else {
-      lane.scrollBy({
-        left: direction === "next" ? lane.clientWidth : -lane.clientWidth,
-      });
-    }
-    updateEdges();
-  };
   const title = (id: string) =>
     props.session?.id === id
       ? props.session.title
@@ -407,35 +338,37 @@ export default function ProjectTabs(props: {
             name={folderName(props.project.directory)}
           />
         )}
-        <EdgeTriangle
-          direction="previous"
-          visible={edges().previous}
-          onClick={() => pageTabs("previous")}
-        />
         <ScrollRegion
-          ref={lane}
           axis="x"
           scrollbar="hidden"
           class="otk-task-list"
           role="tablist"
           aria-label="Tasks and active sessions"
-          onScroll={updateEdges}
-          onWheel={(event: WheelEvent) => {
-            if (
-              !event.ctrlKey && !event.metaKey &&
-              Math.abs(event.deltaY) > Math.abs(event.deltaX)
-            ) {
-              event.preventDefault();
-              const unit = event.deltaMode === 1
-                ? 16
-                : event.deltaMode === 2
-                ? lane.clientWidth
-                : 1;
-              lane.scrollBy({ left: event.deltaY * unit });
-            }
+          paging={{
+            item: ".otk-tab",
+            reveal: {
+              selector: '[role="tab"][aria-selected="true"]',
+              get key() {
+                return activeTabKey();
+              },
+            },
+            previous: (visible, page) => (
+              <EdgeTriangle
+                direction="previous"
+                visible={visible()}
+                onClick={page}
+              />
+            ),
+            next: (visible, page) => (
+              <EdgeTriangle
+                direction="next"
+                visible={visible()}
+                onClick={page}
+              />
+            ),
           }}
         >
-          <For each={tabRows()} keyed={(tab) => tab.key}>
+          <For each={tabs()} keyed={(tab) => `${tab.kind}/${tab.id}`}>
             {(tab) => {
               const renaming = () =>
                 tab().kind === "phantom" &&
@@ -455,14 +388,11 @@ export default function ProjectTabs(props: {
                   if (!editing()) {
                     const value = tab();
                     const taskID = value.kind === "task" ? value.id : undefined;
-                    const sessionID = taskID
-                      ? props.model.sessionFor(taskID)
-                      : value.id;
                     run(
                       select(value),
                       "Changing session tabs",
                       taskID,
-                      sessionID,
+                      value.kind === "phantom" ? value.id : undefined,
                     );
                   }
                 },
@@ -582,11 +512,6 @@ export default function ProjectTabs(props: {
             }}
           </For>
         </ScrollRegion>
-        <EdgeTriangle
-          direction="next"
-          visible={edges().next}
-          onClick={() => pageTabs("next")}
-        />
         <Show when={props.ready}>
           <Show when={separateTitle()}>
             {(title) => (

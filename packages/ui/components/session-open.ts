@@ -100,7 +100,7 @@ export function sessionTargetOpenControl(
 ): ActionControl {
   return observedOpen(
     commands,
-    "session.preview",
+    "session.open-target",
     target,
     target,
     label,

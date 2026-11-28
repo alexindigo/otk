@@ -251,7 +251,7 @@ Deno.test("session context transitions: current-place no-ops vanish, background 
   exists = connected = true;
   current = target;
   // Visible controls can still re-select, independently of context projection.
-  await commands.run("session.preview", target);
+  await commands.run("session.open-target", target);
   assertEquals(effects.at(-1), ["open", target]);
   assertEquals(titles(), ["Close session"]);
   await commands.runContext(

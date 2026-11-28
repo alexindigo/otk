@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { InboxBaseline, InboxSnapshot } from "@otk/protocol";
-import { entityKey, type EntityState } from "@otk/protocol";
+import {
+  entityKey,
+  type EntityState,
+  projectSessionHierarchy,
+} from "@otk/protocol";
 import { createInbox, type InboxChanges, type InboxRpc } from "../inbox.ts";
 import { createState, type StateFactory } from "../state.ts";
 import { createSessionTree } from "../session-tree.ts";
@@ -265,37 +269,52 @@ Deno.test("retired inbox recovery releases its read and cannot publish after ser
   await new Promise((yes) => setTimeout(yes, 0));
   assertEquals(model.state.inbox.pathTemplates, []);
 });
-Deno.test("Sessions grouping follows accepted task upserts applied in place", () => {
-  const model = createInbox({
-    call: () => Promise.reject(new Error("unused")),
-  });
-  model.receive({
-    t: "inbox.snapshot",
-    generation: "a",
-    revision: 0,
-    inbox: snapshot(),
-  });
-  const tree = createSessionTree();
-  const entries = [{
-    id: "s",
-    directory: "/p",
-    title: "Session",
-    timeCreated: 1,
-  }];
-  const group = () =>
-    tree.rows(entries, model.state.inbox.tasks, "/p").find((row) =>
-      row.kind === "session"
-    )?.group;
-  assertEquals(group(), "");
-  model.receive({
-    t: "inbox.patch",
-    generation: "a",
-    from: 0,
-    revision: 1,
-    ops: [
-      { op: "task.upsert", task: { ...snapshot().tasks[0], sessions: ["s"] } },
-    ],
-  });
-  // The accepted tasks array is the same object, edited by the reducer.
-  assertEquals(group(), "t");
+Deno.test("Sessions grouping joins independent hierarchy and in-place task publication", () => {
+  for (const rowFirst of [false, true]) {
+    const model = createInbox({
+      call: () => Promise.reject(new Error("unused")),
+    });
+    const baseline = snapshot();
+    const task = { ...baseline.tasks[0], name: "Renamed", sessions: ["s"] };
+    if (rowFirst) baseline.tasks = [];
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "a",
+      revision: 0,
+      inbox: baseline,
+    });
+    const tree = createSessionTree();
+    const entry = {
+      id: "s",
+      directory: "/p",
+      title: "Session",
+      timeCreated: 1,
+    };
+    const unassigned = projectSessionHierarchy([entry], []).get("s");
+    const assigned = projectSessionHierarchy([entry], [task]).get("s");
+    let entries = [{ ...entry, hierarchy: undefined as typeof assigned }];
+    const tasks = model.state.inbox.tasks;
+    const rows = () => tree.rows(entries, tasks, "/p");
+    const group = () => rows().find((row) => row.kind === "session")?.group;
+    assertEquals(group(), "membership-pending");
+    entries = [{ ...entry, hierarchy: rowFirst ? assigned : unassigned }];
+    assertEquals(group(), rowFirst ? "membership-pending" : "");
+    model.receive({
+      t: "inbox.patch",
+      generation: "a",
+      from: 0,
+      revision: 1,
+      ops: [{ op: "task.upsert", task }],
+    });
+    assertStrictEquals(model.state.inbox.tasks, tasks);
+    assertEquals(tasks, [task]);
+    assertEquals(
+      rows().find((row) => row.kind === "heading" && row.group === "t")?.title,
+      "Renamed",
+    );
+    assertEquals(group(), rowFirst ? "t" : "");
+    if (!rowFirst) entries = [{ ...entry, hierarchy: assigned }];
+    assertEquals(group(), "t");
+    model.stop();
+  }
 });

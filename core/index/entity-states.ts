@@ -147,7 +147,6 @@ export class EntityStates {
   #archiveOf = new Map<string, string>();
   #archiveLeaves = new Map<string, Set<string>>();
   /** D69/D70: one partition over native ancestry, independent of all views. */
-  #roots: ReadonlyMap<string, string> = new Map();
   #taskOf = new Map<string, string>();
   #members = new Map<string, Set<string>>();
   #taskTallies = new Map<string, Tally>();
@@ -166,6 +165,9 @@ export class EntityStates {
     readonly clock: EntityClock = systemClock,
     readonly onPermissionDeadline?: (id: string) => void,
     readonly openedByUser: (id: string) => boolean = () => false,
+    readonly membership: (
+      id: string,
+    ) => import("@otk/protocol").TaskMembership | undefined = () => undefined,
   ) {}
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
@@ -314,13 +316,10 @@ export class EntityStates {
     else this.#operations.delete(id);
   }
   /** Root record edits affect just those roots' trees. */
-  roots(next: ReadonlyMap<string, string>): void {
-    const before = this.#roots;
-    this.#roots = new Map(next);
+  membershipChanged(roots: Iterable<string>): void {
     const upserts: EntityState[] = [], removals: string[] = [];
     const dirty = new Set<string>();
-    for (const root of new Set([...before.keys(), ...next.keys()])) {
-      if (before.get(root) === next.get(root)) continue;
+    for (const root of roots) {
       for (const id of this.family.descendants(root)) {
         this.#assign(id, this.#contribution(id), dirty);
       }
@@ -596,11 +595,12 @@ export class EntityStates {
     const before = this.#taskOf.get(id);
     let next: string | undefined;
     if (this.#own.has(id)) {
-      const root = this.family.ancestors(id).findLast((key) => {
-        const entry = this.family.getMetadata(key);
-        return !!entry && !entry.deleted;
-      }) ?? id;
-      next = this.#roots.get(root) ?? taskEntityID("session", root);
+      const member = this.membership(id);
+      next = member?.kind === "assigned"
+        ? taskEntityID("task", member.taskID)
+        : member?.kind === "unassigned"
+        ? taskEntityID("session", member.rootID)
+        : `pending/${id}`;
     }
     if (before === next) return;
     const checkout = this.#checkoutOf.get(id);

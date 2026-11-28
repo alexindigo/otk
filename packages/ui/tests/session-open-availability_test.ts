@@ -99,11 +99,11 @@ Deno.test("session preview offers share self-target availability with entity car
     sidecarId: "one",
     sessionID: "current",
   };
-  assertEquals(hub.availability("session.preview", undefined, current), {
+  assertEquals(hub.availability("session.open-target", undefined, current), {
     available: true,
   });
   assertEquals(
-    hub.control("session.preview", current, {
+    hub.control("session.open-target", current, {
       target: current,
       shown: () => true,
       unshown: "No view opened",
@@ -116,7 +116,7 @@ Deno.test("session preview offers share self-target availability with entity car
     },
   );
   assertEquals(
-    hub.availability("session.preview", undefined, {
+    hub.availability("session.open-target", undefined, {
       sidecarId: "two",
       sessionID: "current",
     }),
@@ -124,7 +124,7 @@ Deno.test("session preview offers share self-target availability with entity car
   );
   viewing = false;
   assertEquals(
-    hub.control("session.preview", current, {
+    hub.control("session.open-target", current, {
       target: current,
       shown: () => true,
       unshown: "No view opened",

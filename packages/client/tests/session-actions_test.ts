@@ -8,6 +8,7 @@ import {
   shellInfo,
   shellTask,
 } from "./shell-fixture.ts";
+import { fixtureEntries } from "./supervision-fixture.ts";
 
 Deno.test("revert RPC never starts capture; preservation still precedes every shared submission and Compact", async () => {
   const f = shellFixture(), events: string[] = [];
@@ -397,19 +398,23 @@ Deno.test("renaming a phantom promotes once with the captured new name and retai
   f.entries("local", [root, shellEntry("other")]);
   const project = { sidecarId: "local", directory: "/p" };
   const tabs = f.resources.tabs(project);
-  tabs.preview(root.id);
+  tabs.observeSelection(root.id);
+  assertEquals(tabs.state.selected, { kind: "legacy", id: root.id });
+  assertEquals(tabs.taskFor(root.id), undefined);
   const held = Promise.withResolvers<unknown>();
   const entered = Promise.withResolvers<void>();
+  let persisted: ReturnType<typeof shellTask> | undefined;
   f.reply((_server, method, params) => {
     if (method === "session.rename") {
       entered.resolve();
       return held.promise;
     }
-    if (method === "tasks.create") {
-      return Promise.resolve({
+    if (method === "tasks.promote") {
+      persisted = {
         ...shellTask("persisted", [root.id]),
         name: (params as { name: string }).name,
-      });
+      };
+      return Promise.resolve(persisted);
     }
     return Promise.resolve(null);
   });
@@ -418,24 +423,35 @@ Deno.test("renaming a phantom promotes once with the captured new name and retai
     "New task name",
   );
   await entered.promise;
-  tabs.preview("other");
+  assertEquals(f.calls.some((call) => call[1] === "tasks.promote"), false);
+  tabs.observeSelection("other");
   held.resolve({ ...shellInfo(root.id), title: "New task name" });
   await renaming;
-  assertEquals(f.calls.filter((call) => call[1] === "tasks.create"), [[
-    "local",
-    "tasks.create",
-    { directory: "/p", name: "New task name", sessions: [root.id] },
-  ]]);
+  assertEquals(
+    f.calls.filter((call) =>
+      call[1] === "session.rename" || String(call[1]).startsWith("tasks.")
+    ),
+    [
+      ["local", "session.rename", {
+        sessionID: root.id,
+        title: "New task name",
+      }],
+      ["local", "tasks.promote", { sessionID: root.id, name: "New task name" }],
+    ],
+  );
   assertEquals(tabs.state.sessionID, "other");
+  assert(persisted);
   const restored = client.createTabs(() => {
     throw Error("No further promotion");
   });
   restored.update({
     directory: "/p",
-    entries: [{ ...root, status: "idle" }],
+    entries: fixtureEntries([{ ...root, status: "idle" as const }], [
+      persisted,
+    ]),
     inbox: {
       projects: [],
-      tasks: [{ ...shellTask("persisted", [root.id]), name: "New task name" }],
+      tasks: [persisted],
       seen: { [root.id]: 20 },
       finishes: { [root.id]: 20 },
       pathTemplates: [],
@@ -445,6 +461,7 @@ Deno.test("renaming a phantom promotes once with the captured new name and retai
     restored.tabs().map((tab) => [tab.kind, tab.title, tab.status]),
     [["task", "New task name", "none"]],
   );
+  assertEquals(restored.taskFor(root.id)?.id, "persisted");
   restored.stop();
   f.resources.stop();
 });
@@ -649,10 +666,9 @@ Deno.test("session actions prompt captures invocation target and enters submissi
   f.entries("local", [shellEntry("selected")]);
   const held = Promise.withResolvers<unknown>();
   const admitted = Promise.withResolvers<void>();
+  const promotion = Promise.withResolvers<ReturnType<typeof shellTask>>();
   f.reply((_id, method, params) => {
-    if (method === "tasks.create") {
-      return Promise.resolve(shellTask("task", ["selected"]));
-    }
+    if (method === "tasks.promote") return promotion.promise;
     if (method === "history.attachments") {
       admitted.resolve();
       return held.promise.then(() => ({
@@ -706,7 +722,8 @@ Deno.test("session actions prompt captures invocation target and enters submissi
   f.session.state.selection = { sidecarId: "remote", sessionID: "newer" };
   held.resolve(undefined);
   await sending;
-  assertEquals(f.calls.filter((call) => call[1] !== "tasks.create"), [
+  // The native Send and visit settle while legacy persistence is still held.
+  assertEquals(f.calls, [
     ["remote", "history.attachments", {
       refs: [{ messageID: "m", partID: "foreign" }],
     }],
@@ -739,7 +756,9 @@ Deno.test("session actions prompt captures invocation target and enters submissi
       variant: "high",
     }],
     ["local", "projects.visit", { directory: "/p", active: true }],
+    ["local", "tasks.promote", { sessionID: "selected", name: "selected" }],
   ]);
+  promotion.resolve(shellTask("task", ["selected"]));
   f.resources.stop();
 });
 
@@ -805,23 +824,34 @@ Deno.test("session actions location and membership share the scoped human task o
       summaryRevision: 0,
       inbox: { ...metadata, tasks },
     });
+  const foreign = shellTask("foreign-root", ["root"], "/other");
   tasks([
     shellTask("middle-task", ["middle"]),
-    shellTask("foreign-root", ["root"], "/other"),
+    foreign,
   ]);
   const target = { sidecarId: "local", sessionID: "leaf", rootID: "root" };
   assertEquals(
     actions.location(target, "leaf"),
-    "p, leaf",
-    "foreign metadata and helper-only records cannot define task identity",
+    "p, foreign-root",
+    "same-sidecar ownership crosses checkouts without changing the native label",
   );
+  assertEquals(actions.inTask(target), true);
+  tasks([foreign]);
+  assertEquals(actions.inTask(target), true);
+  assertEquals(actions.location(target, "missing"), "foreign-root");
+  f.entries("remote", [
+    shellEntry("root"),
+    shellEntry("middle", "/p", "root"),
+    shellEntry("leaf", "/p", "middle"),
+  ]);
+  assertEquals(actions.inTask({ ...target, sidecarId: "remote" }), false);
+  tasks([shellTask("middle-task", ["middle"])]);
+  assertEquals(actions.location(target, "leaf"), "p, leaf");
   assertEquals(
     actions.inTask(target),
     false,
     "helper-only membership cannot create an independent task",
   );
-  tasks([shellTask("foreign-root", ["root"], "/other")]);
-  assertEquals(actions.inTask(target), false);
   assertEquals(actions.location(target, "missing"), "");
   tasks([shellTask("human-root", ["root"])]);
   assertEquals(actions.location(target, "leaf"), "p, human-root");

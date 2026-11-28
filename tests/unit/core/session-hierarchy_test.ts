@@ -5,7 +5,7 @@ import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import type { TaskRecord } from "@otk/protocol";
 import type { SessionIdentity } from "@otk/harness";
 
-Deno.test("hierarchy separates global families, local anchors and nearest task ownership", () => {
+Deno.test("checkout anchors and legacy helper records cannot partition a task", () => {
   const owner = new SessionHierarchy(), identity = new ProjectIdentity();
   const tasks: TaskRecord[] = [{
     id: "task",
@@ -20,16 +20,13 @@ Deno.test("hierarchy separates global families, local anchors and nearest task o
     { id: "child", directory: "/tree", parentID: "root" },
     { id: "leaf", directory: "/tree", parentID: "child" },
   ]);
-  assertEquals(owner.node("leaf"), {
-    familyID: "root",
+  assertEquals(owner.node("leaf")?.anchorID, "child");
+  assertEquals(owner.node("leaf")?.membership, {
+    kind: "assigned",
+    taskID: "task",
+    taskDirectory: "/repo",
     rootID: "root",
-    ancestry: "complete",
-    anchorID: "child",
-    projectDirectory: "/tree",
-    mandatory: true,
-    followParent: false,
   });
-  assertEquals(owner.node("leaf", true)?.taskID, "task");
   tasks.push({
     ...tasks[0],
     id: "near",
@@ -37,8 +34,9 @@ Deno.test("hierarchy separates global families, local anchors and nearest task o
     sessions: ["child"],
   });
   owner.invalidate();
-  assertEquals(owner.node("leaf")?.taskID, "near");
-  assertEquals(owner.node("leaf", true)?.taskID, "near");
+  assertEquals(owner.node("leaf")?.taskID, "task");
+  assertEquals(owner.members("task"), ["root", "child", "leaf"]);
+  assertEquals(owner.members("near"), []);
   assertEquals(owner.owner("leaf", new Set(["root"])), "root");
   assertEquals(owner.ancestors("leaf"), ["child", "root"]);
 });
@@ -49,6 +47,7 @@ Deno.test("missing, late, deleted and cyclic ancestry never removes a mandatory 
   const child = { id: "child", directory: "/tree", parentID: "parent" };
   owner.entry(child);
   assertEquals(owner.node("child")?.ancestry, "unresolved");
+  assertEquals(owner.node("child")?.membership, { kind: "pending" });
   assertEquals(owner.node("child")?.rootID, undefined);
   assertEquals(owner.node("child")?.anchorID, "child");
   const reads: string[][] = [];
@@ -58,6 +57,11 @@ Deno.test("missing, late, deleted and cyclic ancestry never removes a mandatory 
   });
   assertEquals(reads, [["parent"]]);
   assertEquals(owner.node("child")?.rootID, "parent");
+  assertEquals(owner.node("child")?.membership, {
+    kind: "unassigned",
+    rootID: "parent",
+    visibility: "legacy",
+  });
   owner.remove("parent");
   assertEquals(owner.node("child")?.mandatory, true);
   assertEquals(owner.node("child")?.ancestry, "unresolved");

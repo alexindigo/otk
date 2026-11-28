@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import {
-  createInbox,
-  createTabs,
-  type InboxRpc,
-  type TabInput,
-} from "@otk/client";
+import { createInbox, type InboxRpc, type TabInput } from "@otk/client";
 import type { IndexEntry, TaskRecord } from "@otk/protocol";
+import { createTabs } from "./supervision-fixture.ts";
 
 type Session = Pick<IndexEntry, "id" | "directory" | "title">;
 const session = (id: string): Session => ({ id, directory: "/p", title: id });
@@ -57,7 +53,7 @@ Deno.test("tab readiness: explicit pin resolves new identity before any index in
   const rpc: InboxRpc = {
     call(method) {
       calls.push(method);
-      if (method === "tasks.create") {
+      if (method === "tasks.promote") {
         return Promise.resolve(task("new")) as never;
       }
       if (method === "session.get") {
@@ -73,7 +69,7 @@ Deno.test("tab readiness: explicit pin resolves new identity before any index in
   });
   tabs.update(current);
   assertEquals(await tabs.pin("new"), task("new"));
-  assertEquals(calls, ["session.get", "tasks.create"]);
+  assertEquals(calls, ["session.get", "tasks.promote"]);
   assertEquals(current.entries, []);
   assertEquals(tabs.state.selected, { kind: "task", id: "task-new" });
   current.entries = [entry("new")];
@@ -91,13 +87,13 @@ Deno.test("tab readiness: preview and task selection read current sources before
   });
   tabs.update(current);
   current = { ...current, entries: [entry("new"), entry("other")] };
-  tabs.preview("new");
+  tabs.observeSelection("new");
   assertEquals(tabs.state.preview, "new");
   current = { ...current, inbox: { ...current.inbox, tasks: [task("new")] } };
   tabs.select({ kind: "task", id: "task-new" });
   assertEquals(tabs.state.selected, { kind: "task", id: "task-new" });
   assertEquals(tabs.state.sessionID, "new");
-  tabs.preview("other");
+  tabs.observeSelection("other");
   assertEquals(tabs.state.preview, "other");
 });
 
@@ -119,13 +115,13 @@ Deno.test("tab readiness: explicit pin and background persistence share resoluti
   const first = tabs.pin("new"),
     second = tabs.ensureTask("new");
   await Promise.resolve();
-  tabs.preview("other");
+  tabs.observeSelection("other");
   assertEquals(lookups, 1);
   resolve(session("new"));
   await first;
   assertEquals(await second, task("new"));
   assertEquals(promotions, 1);
-  assertEquals(tabs.state.selected, { kind: "session", id: "other" });
+  assertEquals(tabs.state.selected, { kind: "legacy", id: "other" });
 });
 
 Deno.test("tab readiness: project changes during resolution cannot move selection or promotion to another project", async () => {
@@ -146,11 +142,11 @@ Deno.test("tab readiness: project changes during resolution cannot move selectio
     directory: "/q",
     entries: [{ ...entry("q"), directory: "/q" }],
   };
-  tabs.preview("q");
+  tabs.observeSelection("q");
   resolve(session("new"));
   await pending;
   assertEquals(promoted, [session("new")]);
-  assertEquals(tabs.state.selected, { kind: "session", id: "q" });
+  assertEquals(tabs.state.selected, { kind: "legacy", id: "q" });
 });
 
 Deno.test("tab readiness: failed or invalid metadata does not poison a later promotion", async () => {

@@ -169,13 +169,12 @@ export function createSessionActions(o: {
   const info = (): ContentSession | undefined =>
     liveSessionInfo(session.state.info, selectedEntry());
   const taskFor = (target: Selection, id = target.sessionID) => {
-    const value = resources.entry(target.sidecarId, id) ??
-      resources.entry(target.sidecarId, target.rootID ?? target.sessionID);
-    if (!value) return undefined;
-    const project = { sidecarId: target.sidecarId, directory: value.directory };
-    const tabs = resources.tabs(project);
-    tabs.update(resources.tabSnapshot(project));
-    return tabs.taskFor(id);
+    const member = resources.entry(target.sidecarId, id)?.hierarchy?.membership;
+    return member?.kind === "assigned"
+      ? resources.inbox(target.sidecarId).state.inbox.tasks.find((task) =>
+        task.id === member.taskID
+      )
+      : undefined;
   };
   const directory = async (target: Selection): Promise<string> => {
     const known = resources.entry(target.sidecarId, target.sessionID);
@@ -359,21 +358,18 @@ export function createSessionActions(o: {
       ),
     eligibility(target) {
       const entry = resources.entry(target.sidecarId, target.sessionID);
-      const member = resources.inbox(target.sidecarId).state.inbox.tasks.some((
-        task,
-      ) => task.sessions.includes(target.sessionID));
+      const membership = entry?.hierarchy?.membership;
+      const member = membership?.kind === "assigned" &&
+        membership.rootID === target.sessionID;
       const shown = session.state.selection?.sidecarId === target.sidecarId &&
         session.state.selection.sessionID === target.sessionID;
-      const tabs = entry &&
-        resources.tabs({
-          sidecarId: target.sidecarId,
-          directory: entry.directory,
-        });
+      const state = resources.entities(target.sidecarId).get(
+        entityKey("session", target.sessionID),
+      );
       return {
         live: !entry?.deleted,
         member,
-        close: shown ||
-          !!tabs?.tabs().some((tab) => tab.sessions.includes(target.sessionID)),
+        close: shown || state?.opened === true || member,
       };
     },
     async removeFromTask(target) {
@@ -383,16 +379,13 @@ export function createSessionActions(o: {
         sidecarId: target.sidecarId,
         directory: entry.directory,
       };
-      const task = resources.inbox(target.sidecarId).state.inbox.tasks.find((
-        task,
-      ) => task.sessions.includes(target.sessionID));
-      if (task) {
+      const task = taskFor(target);
+      if (
+        task && entry.hierarchy?.membership?.kind === "assigned" &&
+        entry.hierarchy.membership.rootID === target.sessionID
+      ) {
         await resources.taskActions(project).remove(task, target.sessionID);
       }
-      if (
-        session.state.selection?.sidecarId === target.sidecarId &&
-        session.state.selection.sessionID === target.sessionID
-      ) resources.tabs(project).preview(target.sessionID);
     },
     key() {
       const selected = session.state.selection;

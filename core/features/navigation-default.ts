@@ -16,6 +16,7 @@ export class NavigationDefault {
       scopes(directory: string, repository?: boolean): readonly string[];
       entries(directory: string): readonly IndexMetadata[];
       status(id: string): ProjectStatus;
+      open?(id: string): boolean;
     },
   ) {}
   async resolve(
@@ -33,15 +34,18 @@ export class NavigationDefault {
       scopes.includes(hierarchy.node(row.id)?.projectDirectory ?? "");
     const current = <T extends { id: string }>(row: T) =>
       entries().find((entry) => entry.id === row.id) ?? row;
+    const available = (id: string) =>
+      input.attention === true || this.source.open?.(id) !== false;
     const eligible = (row: { id: string; deleted?: unknown }) =>
-      belongs(row) && !current(row).deleted;
+      belongs(row) && available(row.id) && !current(row).deleted;
     const recent = (
       a: Pick<SessionMetadata, "id" | "timeUpdated">,
       b: Pick<SessionMetadata, "id" | "timeUpdated">,
     ) => b.timeUpdated - a.timeUpdated || b.id.localeCompare(a.id);
     const attention = () =>
       entries().filter((row) =>
-        !row.deleted && belongs(row) && this.source.status(row.id) !== "none"
+        !row.deleted && belongs(row) && available(row.id) &&
+        this.source.status(row.id) !== "none"
       ).sort((a, b) => {
         const x = this.source.status(a.id), y = this.source.status(b.id);
         return x === y ? recent(a, b) : urgentStatus(x, y) === x ? -1 : 1;

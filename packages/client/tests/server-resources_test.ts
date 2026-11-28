@@ -154,7 +154,7 @@ Deno.test("observers borrow live entity outcomes, not clocks or admission replay
   }
 });
 
-Deno.test("hierarchy preference reaches every server view before deferred bindings paint", () => {
+Deno.test("the retired hierarchy preference cannot change any server view", () => {
   const f = fixture((initial) => ({ ...createState(initial), update() {} }));
   const views: { tasksFollowParent?: boolean }[] = [];
   for (const connection of f.connections.values()) {
@@ -169,19 +169,18 @@ Deno.test("hierarchy preference reaches every server view before deferred bindin
       t: "prefs",
       prefs: { ...DEFAULT_PREFS, tasksFollowParent: true },
     });
-    assertEquals(views.length, 2);
-    assert(views.every((view) => view.tasksFollowParent === true));
+    assertEquals(views.length, 0);
     assertEquals(
       f.resources.tabSnapshot({ sidecarId: "local", directory: "/p" })
         .followParent,
-      true,
+      undefined,
     );
   } finally {
     f.resources.stop();
   }
 });
 
-Deno.test("turning parent-task inheritance off refreshes native hierarchy before a visible child can disappear", async () => {
+Deno.test("a legacy preference change cannot unassign a published cross-checkout helper", async () => {
   const f = fixture(), project = { sidecarId: "local", directory: "/p" };
   const connection = f.connections.get("local")!;
   const originalView = connection.view.bind(connection);
@@ -244,7 +243,16 @@ Deno.test("turning parent-task inheritance off refreshes native hierarchy before
           mandatory: false,
           followParent: inherited,
           ...(inherited
-            ? { taskID: "foreign", taskDirectory: "/foreign" }
+            ? {
+              taskID: "foreign",
+              taskDirectory: "/foreign",
+              membership: {
+                kind: "assigned" as const,
+                taskID: "foreign",
+                taskDirectory: "/foreign",
+                rootID: "root",
+              },
+            }
             : {}),
         },
       }],
@@ -286,22 +294,19 @@ Deno.test("turning parent-task inheritance off refreshes native hierarchy before
     assertEquals(
       current,
       false,
-      "the new view must precede the hierarchy read",
+      "the retired option never reaches the wire",
     );
     assertEquals(
       f.listReads.length,
-      2,
-      "preference changes replace active cached hierarchy",
+      1,
+      "legacy preference changes do not invalidate published membership",
     );
-    assertEquals(readPreferences, [true, false]);
-    meta.tasks = [];
-    baseline();
-    reply(1, false);
+    assertEquals(readPreferences, [false]);
     await tick();
     assertEquals(
       f.resources.sessionRows(project).filter((row) => row.kind === "session")
         .map((row) => [row.id, row.group]),
-      [["child", ""]],
+      [["child", "foreign"]],
     );
   } finally {
     f.resources.stop();
@@ -627,7 +632,7 @@ function fixture(
       if (method === "session.get") {
         return Promise.resolve(entry("missing")) as never;
       }
-      if (method === "tasks.create") {
+      if (method === "tasks.promote") {
         return Promise.resolve({
           id: "new-task",
           directory: "/p",
@@ -837,14 +842,18 @@ Deno.test("leaf Sessions demand keeps bounded exact native scopes and projects n
     "/tree",
     "/tree/src",
   ]);
+  const idle = {
+    id: "tstv1-idle",
+    directory: "/tree/src",
+    title: "Idle nested",
+    timeCreated: 1,
+  };
   for (const read of f.listReads) {
     read.resolve({
       items: read.input.directory === "/tree/src"
         ? [{
-          id: "tstv1-idle",
-          directory: "/tree/src",
-          title: "Idle nested",
-          timeCreated: 1,
+          ...idle,
+          hierarchy: projectSessionHierarchy([idle], inbox.tasks).get(idle.id),
         }]
         : [],
       older: null,
@@ -1236,7 +1245,15 @@ Deno.test("notification delivery projects the target's project, task and session
     sessions: [root.id],
     order: 1,
   };
-  f.receive("local", { t: "index.snapshot", rev: 0, entries: [root, child] });
+  const hierarchy = projectSessionHierarchy([root, child], [task]);
+  f.receive("local", {
+    t: "index.snapshot",
+    rev: 0,
+    entries: [root, child].map((row) => ({
+      ...row,
+      hierarchy: hierarchy.get(row.id),
+    })),
+  });
   f.receive("local", {
     t: "inbox.snapshot",
     generation: "notification-location",
@@ -1269,15 +1286,6 @@ Deno.test("notification delivery projects the target's project, task and session
     });
     assertEquals(notificationBody(note), "other · Search · Verify index");
   }
-  const hierarchy = projectSessionHierarchy([root, child], [task]);
-  f.receive("local", {
-    t: "index.patch",
-    rev: 1,
-    ops: [{
-      op: "upsert",
-      entry: { ...child, hierarchy: hierarchy.get(child.id) },
-    }],
-  });
   f.receive("local", {
     t: "inbox.patch",
     generation: "notification-location",
@@ -1502,13 +1510,12 @@ Deno.test("server resources cache per server and per server-directory with readi
   );
   assertNotStrictEquals(f.resources.taskActions(p), f.resources.taskActions(p));
   // No index row or view-sync effect: pin must still resolve authoritative metadata.
-  await f.resources.tabs(p).pin("missing");
+  assertEquals((await f.resources.tabs(p).pin("missing")).id, "new-task");
   assertEquals(f.calls.slice(0, 2), [
     ["local", "session.get", { sessionID: "missing" }],
-    ["local", "tasks.create", {
-      directory: "/p",
+    ["local", "tasks.promote", {
       name: "missing",
-      sessions: ["missing"],
+      sessionID: "missing",
     }],
   ]);
   f.resources.stop();
@@ -1645,16 +1652,52 @@ Deno.test("server resource tabs cache semantic snapshots while commands and sync
     sidecarId: "local",
     sessionID: "session",
   });
-  assertEquals(tabs.state.preview, "session");
+  assertEquals(tabs.state.selected, undefined);
+  assertEquals(tabs.state.preview, undefined);
+  assertEquals(tabs.tabs(), []);
+  const row = { ...entry(), attention: current.entries[0].attention };
+  const task = {
+    id: "assigned",
+    directory: "/p",
+    name: "Assigned",
+    order: 0,
+    sessions: [row.id],
+  };
+  f.receive("local", {
+    t: "index.patch",
+    rev: 2,
+    ops: [{
+      op: "upsert",
+      entry: {
+        ...row,
+        hierarchy: projectSessionHierarchy([row], [task]).get(row.id),
+      },
+    }],
+  });
+  f.receive("local", {
+    t: "inbox.patch",
+    generation: "fixture",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "task.upsert", task }],
+  });
+  f.resources.syncTabs(p, f.resources.tabSnapshot(p), {
+    sidecarId: "local",
+    sessionID: "session",
+    taskMember: true,
+  });
+  assertEquals(tabs.state.selected, { kind: "task", id: task.id });
+  assertEquals(tabs.state.sessionID, "session");
   const revision = tabs.state.revision;
   f.resources.syncTabs(p, f.resources.tabSnapshot(p), {
     sidecarId: "local",
     sessionID: "session",
+    taskMember: true,
   });
   assertEquals(
     tabs.state.revision,
     revision,
-    "unchanged inputs and already-selected preview publish no invalidation",
+    "unchanged inputs and already-selected member publish no invalidation",
   );
   f.resources.stop();
 });

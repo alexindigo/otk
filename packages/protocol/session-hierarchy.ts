@@ -10,11 +10,52 @@ export interface SessionHierarchyNode {
   anchorID: string;
   projectDirectory: string;
   taskID?: string;
+  /** Only proven roots with no task get the unchanged legacy visibility rule. */
+  membership?: TaskMembership;
   taskDirectory?: string;
   /** Name of the owning task, even when the task's checkout is not leased. */
   taskTitle?: string;
   mandatory: boolean;
   followParent: boolean;
+}
+export type TaskMembership = { kind: "pending" } | {
+  kind: "unassigned";
+  rootID: string;
+  visibility: "legacy";
+} | { kind: "assigned"; taskID: string; taskDirectory: string; rootID: string };
+
+/** An ordered task anchor is a destination only after the owner proves it. */
+export function isAssignedTaskRoot(
+  node: SessionHierarchyNode | undefined,
+  sessionID: string,
+  taskID: string,
+): boolean {
+  const member = node?.membership;
+  return node?.ancestry === "complete" && node.rootID === sessionID &&
+    member?.kind === "assigned" && member.taskID === taskID &&
+    member.rootID === sessionID;
+}
+
+/** The only session-backed tab eligibility: proven unassigned, legacy policy. */
+export function legacyUnassignedRoot(
+  member?: TaskMembership,
+): string | undefined {
+  return member?.kind === "unassigned" && member.visibility === "legacy"
+    ? member.rootID
+    : undefined;
+}
+
+/** The unassigned policy lives here until the replacement is decided.
+ * A missing parent, cycle or omitted node is never unassigned. */
+function membership(rootID?: string, task?: TaskRecord): TaskMembership {
+  return !rootID ? { kind: "pending" } : task
+    ? {
+      kind: "assigned",
+      taskID: task.id,
+      taskDirectory: task.directory,
+      rootID,
+    }
+    : { kind: "unassigned", rootID, visibility: "legacy" };
 }
 export interface HierarchySession {
   id: string;
@@ -44,11 +85,6 @@ export function projectSessionHierarchy(
   const explicit = new Map<string, TaskRecord>();
   for (const task of tasks) {
     for (const id of task.sessions) {
-      const project = options.project?.(task.directory) ?? task.directory;
-      if (
-        !options.followParent && projects.has(id) &&
-        projects.get(id) !== project
-      ) continue;
       if (!explicit.has(id)) explicit.set(id, task);
     }
   }
@@ -87,10 +123,8 @@ export function projectSessionHierarchy(
     }
     for (const id of path) families.set(id, family);
   }
-  // Local roots and nearest task owners are memoized separately from family
-  // identity. A checkout move cannot cut a native family edge.
+  // Checkout-local display anchors are not task ownership.
   const anchors = new Map<string, string>();
-  const owners = new Map<string, TaskRecord | undefined>();
   const walk = <T>(
     start: string,
     cache: Map<string, T>,
@@ -138,25 +172,13 @@ export function projectSessionHierarchy(
       localParent,
       (cycle) => cycle.sort()[0],
     );
-    const parent = (id: string) =>
-      options.followParent ? byID.get(id)?.parentID : localParent(id);
-    walk(
-      entry.id,
-      owners,
-      (id) => {
-        const task = explicit.get(id);
-        return task || !parent(id) || !byID.has(id)
-          ? { value: task }
-          : undefined;
-      },
-      parent,
-      () => undefined,
-    );
   }
   return new Map(entries.map((entry) => {
-    const owner = owners.get(entry.id);
+    const family = families.get(entry.id)!;
+    const owner = family.rootID ? explicit.get(family.rootID) : undefined;
     return [entry.id, {
-      ...families.get(entry.id)!,
+      ...family,
+      membership: membership(family.rootID, owner),
       anchorID: anchors.get(entry.id)!,
       projectDirectory: projects.get(entry.id)!,
       ...(owner

@@ -133,7 +133,7 @@ function fixture() {
   const rpc: InboxRpc = {
     call(method, params) {
       calls.push([method, params]);
-      if (method === "tasks.create") {
+      if (method === "tasks.promote") {
         if (failPromotion) return Promise.reject(new Error("Cannot promote"));
         const task: TaskRecord = {
           id: "task",
@@ -235,8 +235,8 @@ Deno.test("session submission reports failed promotion independently of native s
   await f.tabs.pin("original");
   assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
     "projects.visit",
-    "tasks.create",
-    "tasks.create",
+    "tasks.promote",
+    "tasks.promote",
   ]);
 });
 
@@ -261,7 +261,7 @@ Deno.test("session submission preserves action errors without visits and retries
   await f.tabs.pin("original");
   assertEquals(f.calls.map((value) => (value as unknown[])[0]), [
     "projects.visit",
-    "tasks.create",
+    "tasks.promote",
   ]);
 });
 

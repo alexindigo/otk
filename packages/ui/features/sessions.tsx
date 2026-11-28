@@ -57,7 +57,7 @@ export function registerSessionsPanel(
                     s.id === id && s.status === "connected"
                   )}
                 onOpen={(entry) =>
-                  commands.run("session.preview", {
+                  commands.run("session.open-target", {
                     sidecarId: entry.sidecarId,
                     sessionID: entry.id,
                   })}

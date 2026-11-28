@@ -30,6 +30,26 @@ export interface SessionInputs {
 /** The sole server-side interpreter of adapter evidence and OTK acknowledgements.
  * Population/digest freshness is intentionally not an activity input. */
 export class SessionSupervision {
+  /** A first publication or replay is not an occurrence. Compare the native
+   * evidence only for an already known identity and borrow the current verdict. */
+  newAttention(
+    entry: IndexMetadata,
+    previous: IndexMetadata,
+    verdict: Supervision,
+  ): boolean {
+    if (entry.deleted || !this.#fresh || entry.activityAuthority === "stale") {
+      return false;
+    }
+    const before = previous.activity, after = entry.activity;
+    const newKey = (kind: "work" | "inputs" | "permissions") =>
+      !!after?.[kind]?.fresh &&
+      after[kind].keys.some((id) => !before?.[kind]?.keys.includes(id));
+    return verdict.state === "working" && newKey("work") ||
+      verdict.state === "needsYou" && newKey("inputs") ||
+      newKey("permissions") && this.inputs(entry).permissions > 0 ||
+      !!verdict.settlement?.live && verdict.settlement.unseen &&
+        verdict.settlement.id > (before?.terminal ?? 0);
+  }
   #fresh = true;
   #permissions?: (id: string) => number;
   freshness(fresh: boolean): void {

@@ -101,7 +101,7 @@ test("project visits and inactive clocks are user-scoped, pause while inactive a
   }
 });
 
-test("tasks retain ordered sessions, reject duplicate memberships atomically, reorder and close only their grouping", async () => {
+test("tasks retain ordered sessions through reorder and close, and reject duplicate membership atomically", async () => {
   const db = new OtkDb(await fixture(), [tasksMigrations, finishesMigrations], {
     busyms: 5000,
   });
@@ -129,7 +129,9 @@ test("tasks retain ordered sessions, reject duplicate memberships atomically, re
     ]);
     new Finishes(db, () => 12).record("two");
     tasks.close(a.id);
-    assertEquals(tasks.list("/p").map((t) => t.id), [b.id]);
+    assertEquals(tasks.list("/p").map((t) => t.id), [b.id, a.id]);
+    assertEquals(tasks.get(a.id).closed, true);
+    assertEquals(tasks.get(a.id).sessions, ["three", "two"]);
     assertEquals(new Finishes(db).list(), { two: 12 });
     assertEquals(tasks.get(other.id).sessions, []);
   } finally {

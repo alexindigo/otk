@@ -45,33 +45,44 @@ test("sessions.foreign-helper-project-does-not-inherit-its-root-run", {
   );
 });
 
-test("sessions.helper-only-group-has-no-task-tab", {
-  tag: ["@sessions", "@contracts"],
-}, async ({ isolatedState: state, page }) => {
-  const task = await parentTask(state);
-  const { entries } = await state.observe<
-    { entries: { id: string; directory: string }[] }
-  >();
-  const directory = entries.find((entry) => entry.id === child)!.directory;
-  const helperOnly = await state.product("tasks.create", {
-    directory,
-    name: "Legacy helper-only group",
-    sessions: [child],
+test.describe("saved anchors after ancestry changes", () => {
+  test.use({ profile: "contract-menus-inbox" });
+  test("sessions.helper-only-group-has-no-task-tab", {
+    tag: ["@sessions", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    const human = "tstv1-r2-session-1", changed = "tstv1-otk";
+    const create = (name: string, sessionID: string) =>
+      state.product("tasks.create", {
+        directory: state.directory,
+        name,
+        sessions: [sessionID],
+      });
+    const task = await create("Parent task", human);
+    const helperOnly = await create("Legacy helper-only group", changed);
+    // Create valid saved roots first, then change the native ancestry. This
+    // reproduces the old row without asking today's RPC to accept a helper.
+    await state.controller.call("scenario", {
+      lease: state.lease.lease,
+      action: "hold",
+      sessionID: "tstv1-crumb-path",
+    });
+    await page.goto(`${state.url}/#/local/${human}/${changed}`);
+    await expect(page.locator(tabSelector(task.id))).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    for (const id of [helperOnly.id, human, changed]) {
+      await expect(page.locator(tabSelector(id))).toHaveCount(0);
+    }
+    await expect(page.locator(`[data-crumb=${changed}]`)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(
+      (await state.product("tasks.list", { directory: state.directory }))
+        .find(({ id }) => id === helperOnly.id)?.sessions,
+    ).toEqual([changed]);
   });
-  expect(helperOnly.sessions).toEqual([child]);
-  await page.goto(`${state.url}/#/local/${root}/${child}`);
-  await expect(page.locator(tabSelector(task.id))).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
-  await expect(page.locator(tabSelector(helperOnly.id)))
-    .toHaveCount(0);
-  await expect(page.locator(tabSelector(root))).toHaveCount(0);
-  await expect(page.locator(tabSelector(child))).toHaveCount(0);
-  await expect(page.locator(`[data-crumb=${child}]`)).toHaveAttribute(
-    "aria-current",
-    "page",
-  );
 });
 
 test("sessions.hierarchy-cross-checkout-mandatory-root-and-task-scope", {
@@ -185,12 +196,18 @@ test("sessions.hierarchy-cross-checkout-mandatory-root-and-task-scope", {
   await page.reload();
   await collapsed(page);
   await orientation(task.id, child, "Moved child");
+  // Observe the settlement on the task without viewing/acknowledging the
+  // helper's finish directly.
+  await page.getByRole("link", { name: "Execution", exact: true }).click();
+  await orientation(task.id, root, "Execution");
   await activity(state, child, "release");
   await expect(taskLamp).toHaveAttribute(
     "data-state",
     "finished",
   );
   await page.reload();
+  await orientation(task.id, root, "Execution");
+  await page.goto(`${state.url}/#/local/${root}/${child}`);
   await orientation(task.id, child, "Moved child");
   const parentLink = page.getByRole("link", { name: "Execution", exact: true });
   await parentLink.click();
@@ -219,44 +236,12 @@ test("sessions.hierarchy-cross-checkout-mandatory-root-and-task-scope", {
   const toggle = page.getByRole("checkbox", {
     name: "Tasks follow their parent across projects",
   });
-  await expect(toggle).not.toBeChecked();
-  const projects = page.getByRole("region", {
-    name: "Project settings",
-    exact: true,
-  });
-  await expect(
-    projects.getByRole("checkbox", {
-      name: "Tasks follow their parent across projects",
-    }),
-  ).toHaveCount(1);
-  await expect(
-    page.getByRole("region", { name: "Appearance settings", exact: true })
-      .getByRole("checkbox", {
-        name: "Tasks follow their parent across projects",
-      }),
-  ).toHaveCount(0);
-  // Controls wait for the authoritative preference broadcast, not optimistic DOM.
-  await toggle.click();
-  await expect(toggle).toBeChecked();
+  await expect(toggle).toHaveCount(0);
+  // Existing stored values are accepted but cannot fork task ownership.
+  await state.product("prefs.set", { key: "tasksFollowParent", value: true });
   await expect.poll(async () =>
     (await state.product("prefs.get", {})).tasksFollowParent
   ).toBe(true);
-  for (
-    const [theme, label] of [["otk-dark", "dark"], ["otk-light", "linen"], [
-      "otk-light-stone",
-      "stone",
-    ]]
-  ) {
-    await state.product("prefs.set", { key: "theme", value: theme });
-    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
-    await toggle.scrollIntoViewIfNeeded();
-    await toggle.focus();
-    await page.screenshot({
-      path: info.outputPath(`sh1-${label}-settings.png`),
-      fullPage: true,
-      animations: "disabled",
-    });
-  }
   await page.getByRole("button", { name: "Close settings", exact: true })
     .click();
   await visibleOnScreen(tab(task.id));

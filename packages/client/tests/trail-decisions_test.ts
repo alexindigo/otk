@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { createTabs } from "@otk/client";
-import { entityKey, type InboxSnapshot } from "@otk/protocol";
+import {
+  entityKey,
+  type InboxSnapshot,
+  projectSessionHierarchy,
+} from "@otk/protocol";
 import { shellEntry } from "./shell-fixture.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { EntityStates } from "../../../core/index/entity-states.ts";
@@ -49,38 +53,55 @@ Deno.test("D67 D66 D3 4.2 D58: ancestry and helpers use entity delivery and work
       }
       : {};
   }
-  const owner = new EntityStates(new SessionSupervision(), {
-    getMetadata: (id) => entries.find((entry) => entry.id === id),
-    ancestors: (id) =>
-      id === "nested"
-        ? ["active", "root"]
-        : entries.find((entry) => entry.id === id)?.parentID
-        ? [entries.find((entry) => entry.id === id)!.parentID!]
-        : [],
-    descendants: (id) =>
-      new Set(
-        id === "root"
-          ? entries.filter((entry) =>
-            entry.parentID === "root" || entry.id === "nested"
-          ).map((entry) => entry.id)
-          : id === "active"
-          ? ["nested"]
+  const nodes = projectSessionHierarchy(entries, []);
+  const owner = new EntityStates(
+    new SessionSupervision(),
+    {
+      getMetadata: (id) => entries.find((entry) => entry.id === id),
+      ancestors: (id) =>
+        id === "nested"
+          ? ["active", "root"]
+          : entries.find((entry) => entry.id === id)?.parentID
+          ? [entries.find((entry) => entry.id === id)!.parentID!]
           : [],
-      ),
-  }, () => {});
+      descendants: (id) =>
+        new Set(
+          id === "root"
+            ? entries.filter((entry) =>
+              entry.parentID === "root" || entry.id === "nested"
+            ).map((entry) => entry.id)
+            : id === "active"
+            ? ["nested"]
+            : [],
+        ),
+    },
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    (id) => nodes.get(id)?.membership,
+  );
   // D72: explicitly seen helpers leave the list even without parent delivery.
-  for (const entry of entries) owner.session(entry, 100);
+  const seen: Record<string, number> = { "cont-1": 100 };
+  for (const entry of entries) owner.session(entry, seen[entry.id] ?? 0);
   const inbox: InboxSnapshot = {
     projects: [],
     tasks: [],
-    seen: { "cont-1": 100 },
+    seen,
     finishes: {},
     pathTemplates: [],
     entities: Object.fromEntries(owner.values()),
   };
   const tabs = createTabs(() => Promise.reject(new Error("No promotion")));
-  tabs.update({ directory: "/p", entries, inbox });
-  tabs.preview("nested");
+  tabs.update({
+    directory: "/p",
+    entries: entries.map((entry) => ({
+      ...entry,
+      hierarchy: nodes.get(entry.id),
+    })),
+    inbox,
+  });
+  tabs.observeSelection("nested");
   assertEquals(
     tabs.crumbs().map((crumb) => [crumb.id, crumb.depth]),
     [["root", 0], ["active", 1], ["nested", 2]],
