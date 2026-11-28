@@ -12,6 +12,7 @@ import {
   errorFeedback,
   failureValue,
   operationFailure,
+  operationNotice,
   type OperationReportPort,
   presentFailure,
 } from "./failure-features.ts";
@@ -355,7 +356,10 @@ export function createSessionDelivery(input: {
               "The message is retained here. Copy it to the composer to send it.",
           },
         };
-        input.reportOperation?.(operationFailure(new RequestFailure(failure)));
+        input.reportOperation?.(operationNotice("warning", "Prompt not sent", {
+          cause: new RequestFailure(failure),
+          occurrence: entry.intent.key,
+        }));
         transcript?.send?.({
           ...entry,
           phase: "failed",

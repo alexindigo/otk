@@ -382,12 +382,16 @@ the editable next input separate from the captured attempt. Client-owned
 `FeedbackFailure` passes classified action/target/reason/recovery copy through
 the existing failure feedback path, never arbitrary transport exception prose.
 
-`operationFailure(cause, report)` captures the occurrence, target, severity and
-optional owned recovery intent. The application's notification composition
-converts it to a delivery, independent of attention preferences and OS alerts.
-Keep request, resource, draft and native history state with their producers;
-never use them as a second operation-error renderer. Releases and cancellations
-are silent. Dismissal doesn't change operation, draft or session state.
+`operationFailure(cause, report)` captures a failure or a structured conflict or
+unknown outcome from a shared catch. `operationNotice(kind, title, report)`
+publishes an observed conflict, warning or informational outcome. The
+notification owner supplies failure wording and keeps conflicts sticky, info
+timed and other notices sticky unless quiet. Both ports carry the captured
+occurrence, target and optional recovery into the same in-page channel,
+independent of attention preferences and OS alerts. Keep request, resource,
+draft and native history state with their producers; never use them as a second
+operation-error renderer. Releases and cancellations are silent. Dismissal
+doesn't change operation, draft or session state.
 
 `FailurePresenter` derives action, linked target, reason and optional recovery
 from public facts. Opaque `facts.action` keys resolve through the selected core

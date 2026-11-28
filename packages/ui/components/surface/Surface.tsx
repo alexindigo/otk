@@ -10,7 +10,7 @@ export default function Surface(props: {
   density?: "menu" | "composer" | "panel";
   layout?: "fill" | "popover" | "dialog";
   fullHeight?: boolean;
-  signal?: "error" | "info";
+  signal?: "error" | "warning" | "info";
   staticChildren?: boolean;
   scrollable?: boolean;
   hideBody?: boolean;
