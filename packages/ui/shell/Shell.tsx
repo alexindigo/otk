@@ -1248,7 +1248,7 @@ export default function Shell(
                             onSet={(key, value) =>
                               commands.run("prefs.set", { key, value })}
                           />
-                          <ProjectSettings />
+                          <ProjectSettings programs={resources.programs} />
                         </>
                       }
                       notifications={
