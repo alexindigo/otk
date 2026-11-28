@@ -91,21 +91,45 @@ export async function uiRuleFailures(
             });
           const icons = Array.from(
             root.querySelectorAll<HTMLElement>(
-              ".otk-icon-button,.otk-send-button,.otk-inbox-search,.otk-server-status,.otk-inactive-toggle,.otk-discovered-toggle,.otk-session-search,.otk-disclosure-toggle",
+              ".otk-icon-button,.otk-send-button,.otk-inbox-search,.otk-server-status,.otk-session-search,.otk-disclosure-button",
             ),
           ).filter(visible)
             .filter((el) => el.querySelector("svg,.otk-connection-light"))
             .map((el) => {
-              const r = (el.matches(".otk-disclosure-toggle")
-                  ? el.querySelector(".otk-disclosure-icon")!
-                  : el).getBoundingClientRect(),
-                i = el.querySelector("svg,.otk-connection-light")!
+              // 2.114: a Disclosure owns its square icon slot even when
+              // its trigger spans a row and the label sits beside the slot.
+              const slot = el.querySelector(":scope > .otk-disclosure-icon");
+              const r = (slot ?? el).getBoundingClientRect(),
+                i = (slot ?? el).querySelector("svg,.otk-connection-light")!
                   .getBoundingClientRect();
+              // 2.114 WP4: the +/- glyph stays centered on both axes, but a
+              // continuation slot reserves a separate block track for its stem.
+              const continuation = slot?.classList.contains("has-continuation");
+              const stem = continuation && slot
+                ? (() => {
+                  const style = getComputedStyle(slot);
+                  const tail = getComputedStyle(slot, "::after");
+                  const tracks = style.gridTemplateRows.split(" ").map(
+                    parseFloat,
+                  );
+                  return {
+                    centered: style.justifyItems === "center" &&
+                      Math.abs(i.width - i.height) <= 1,
+                    attached: tracks.length === 3 &&
+                      Math.abs(r.top + tracks[0] + tracks[1] - i.bottom) <= 1 &&
+                      tail.gridRowStart === "3" && tail.alignSelf === "start",
+                    dotted: tail.content === '""' &&
+                      tail.borderInlineStartStyle === "dotted" &&
+                      parseFloat(tail.borderInlineStartWidth) > 0 &&
+                      parseFloat(tail.blockSize) > 0 &&
+                      parseFloat(tail.blockSize) <= i.height,
+                  };
+                })()
+                : undefined;
               return {
                 label: el.getAttribute("aria-label") ?? el.textContent,
-                gaps: el.matches(
-                    ".otk-icon-button,.otk-send-button,.otk-disclosure-toggle",
-                  )
+                stem,
+                gaps: slot || el.matches(".otk-icon-button,.otk-send-button")
                   ? [
                     i.left - r.left,
                     r.right - i.right,
@@ -144,10 +168,22 @@ export async function uiRuleFailures(
             controls: controls.filter(visible).length,
             // Rule 3 binds secondary controls; the declared primary keeps its
             // own visible, reasoned and single contract below.
-            disabled: controls.filter((el) => el.matches(secondary)).length,
+            // D74 (Work log plan 1.2): retain the directional controls at
+            // their boundaries. Their exact availability is tested in Work.
+            disabled: controls.filter((el) =>
+              el.matches(secondary) && !el.matches(
+                [
+                  '#otk-panel-content[aria-label="Work log"] .otk-work-turn > button.otk-work-step:is([aria-label="Previous reply"],[aria-label="Next reply"])',
+                  // 2.107/2.108 retain unavailable project moves at section
+                  // boundaries; the project-order contract checks both ends.
+                  '[role="menuitem"][data-context-command-name="project.move"][aria-disabled="true"]',
+                ].join(","),
+              )
+            ).length,
             staticHints:
               Array.from(root.querySelectorAll("kbd")).filter(visible).filter(
-                (el) => !el.closest(".otk-palette-list,.otk-keys-list"),
+                (el) =>
+                  !el.closest(".otk-palette-list,.otk-keys-list"),
               ).length,
             wrapping,
             rings,
@@ -203,9 +239,13 @@ export async function uiRuleFailures(
         rule: 10,
         value,
       })),
-      ...region.icons.filter((icon) =>
-        Math.max(...icon.gaps) - Math.min(...icon.gaps) > 1
-      ).map((value) => ({ region: region.region, rule: 1, value })),
+      ...region.icons.filter(({ gaps, stem }) => {
+        if (!stem) return Math.max(...gaps) - Math.min(...gaps) > 1;
+        const [left, right, top, bottom] = gaps;
+        return Math.min(...gaps) < 0 || Math.abs(left - right) > 1 ||
+          Math.abs(top - bottom) > 1 || !stem.centered || !stem.attached ||
+          !stem.dotted;
+      }).map((value) => ({ region: region.region, rule: 1, value })),
       ...region.slots.filter((slot) =>
         Math.abs(slot.width - slot.height) > 1 || slot.position !== "static" ||
         slot.transform !== "none" || slot.centre.some((delta) => delta > 0.5)

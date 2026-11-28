@@ -2,7 +2,6 @@
 import { onCleanup, onSettled, Show } from "solid-js";
 import {
   attachmentFailure,
-  CommandHub,
   errorFeedback,
   operationFailure,
   presentFailure,
@@ -29,6 +28,8 @@ import { registerUnknownPart } from "../../components/parts/UnknownPart.tsx";
 import { UnknownPart } from "../../components/parts/UnknownPart.tsx";
 import Toasts from "../../components/Toasts.tsx";
 import { applicationNotifications } from "../../shell/notifications.ts";
+import { CommandProvider } from "../../keyboard/context.tsx";
+import { noticeSessionCommands } from "./notice-session.ts";
 import "./error-surfaces.css" with { type: "text" };
 
 const reason =
@@ -57,12 +58,13 @@ const server: SidecarState = {
   error: connection.text,
   ...{ feedback: connection },
 };
+const target = { sidecarId: "local", sessionID: "opcv2-ses_review" };
 const send = errorFeedback(
   "The model provider refused the request because the account has no remaining credit",
   {
     actionLabel: "Sending prompt",
     target: {
-      sessionID: "opcv2-ses_review",
+      ...target,
       label: "Error presentation review",
     },
     recovery: "Add credit to the provider account before sending again",
@@ -153,8 +155,9 @@ export default function ErrorSurfaces() {
     "The attachment could not be read",
     "unreadable-attachment.txt",
   );
+  const commands = noticeSessionCommands(target);
   const notifications = applicationNotifications({
-    commands: new CommandHub(),
+    commands,
     prefs: () => ({
       ...DEFAULT_PREFS,
       "notify.os": false,
@@ -359,7 +362,9 @@ export default function ErrorSurfaces() {
           </div>
         </aside>
       </div>
-      <Toasts model={notifications.toast} onMore={() => {}} />
+      <CommandProvider commands={commands}>
+        <Toasts model={notifications.toast} onMore={() => {}} />
+      </CommandProvider>
     </Show>
   );
 }

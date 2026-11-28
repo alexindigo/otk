@@ -158,6 +158,7 @@ test(
           automaticID: string;
         };
         entries: { id: string; directory: string }[];
+        emptyProject: string;
         lists: { entries: IndexEntry[]; inbox: InboxSnapshot };
         content: { sessionID: string };
       }
@@ -190,10 +191,6 @@ test(
       directory: state.directory,
       name: "Geometry task",
       sessions: ids,
-    });
-    const empty = await state.product("tasks.create", {
-      directory: state.directory,
-      name: "Empty task",
     });
     async function paint(theme: Theme) {
       const before = traffic.received.length;
@@ -301,8 +298,20 @@ test(
       await page.goto(state.url + "/#/local/tstv1-otk");
       await expect(page.locator(".otk-session-view")).toBeVisible();
       await test.step("1/empty-project-session-panes", async () => {
-        await page.locator(`[data-tab="${empty.id}"]`).click();
-        await expect(page.locator(".otk-welcome h1")).toBeVisible();
+        // D86: a task is not an empty project. Exercise the hero against an
+        // actually empty checkout, not an owner with existing sessions.
+        await state.product("projects.visit", {
+          directory: facts.emptyProject,
+          active: true,
+        });
+        await page.goto(
+          `${state.url}/#project/local/${
+            encodeURIComponent(facts.emptyProject)
+          }`,
+        );
+        const welcome = page.locator(".otk-welcome");
+        await expect(welcome.getByRole("heading", { level: 1 })).toBeVisible();
+        await expect(welcome).toContainText("No sessions yet.");
         for (const theme of manifest.themes) {
           await test.step(theme.id, async () => {
             await paint(theme);
@@ -629,7 +638,12 @@ test(
                         .evaluateAll((els) =>
                           els.map((el) => el.getAttribute("data-panel-view"))
                         ),
-                    ).toEqual(["sessions", "timeline", "external-view"]);
+                    ).toEqual([
+                      "sessions",
+                      "timeline",
+                      "work",
+                      "external-view",
+                    ]);
                     expect(
                       await page.locator(".otk-right-rail [data-panel-view]")
                         .evaluateAll((els) => {
@@ -816,8 +830,13 @@ test(
         ).toHaveText(
           "",
         );
-        await expect(page.locator(".otk-session-crumb[aria-current]"))
-          .toHaveAttribute("title", `Explore callers · ${state.directory}`);
+        const crumb = page.getByRole("link", { name: "Explore callers" });
+        await expect(crumb).toHaveAttribute("aria-current", "page");
+        await expect(crumb).toHaveAttribute("href", "#/local/tstv1-child");
+        // 2.170 uses shared action tooltip text instead of native title.
+        await expect(crumb).toHaveAccessibleDescription(
+          "Session breadcrumb - open this session in the conversation ancestry.",
+        );
         const handle = page.locator(".otk-inbox-resizer"),
           r = await handle.boundingBox();
         await page.mouse.move(r!.x + r!.width / 2, r!.y + 200);
@@ -966,13 +985,11 @@ test(
             await page.locator(
               ':popover-open [data-context-command="session.rename"]',
             ).click();
-            await page.getByRole("textbox", {
+            const editor = page.getByRole("textbox", {
               name: "Rename session",
               exact: true,
-            }).fill("Retained editor");
-            await page.keyboard.press("Enter");
-            await expect(page.locator(".otk-sidebar-row-feedback [role=alert]"))
-              .toBeVisible();
+            });
+            await editor.fill("Retained editor");
             await centers(
               page,
               ".otk-session-row.is-editing",
@@ -991,6 +1008,29 @@ test(
               ),
             ).toBe(true);
             await shot(`row-editing-${theme.id}-1280`);
+            await editor.press("Enter");
+            // D87 reports the failure in Notifications; 2.122 restores the
+            // confirmed title, including when the user opens the editor again.
+            const alert = page.getByRole("alert", {
+              name: /^Renaming session failed/,
+            });
+            const failure = page.locator(".otk-toast").filter({ has: alert });
+            await expect(alert).toBeVisible();
+            await failure.getByRole("button", {
+              name: "Dismiss notification",
+              exact: true,
+            }).click();
+            await expect(failure).toHaveCount(0);
+            await expect(editor).toHaveCount(0);
+            await page.locator('[data-session="tstv1-visual-1"]').click({
+              button: "right",
+            });
+            await page.locator(
+              ':popover-open [data-context-command="session.rename"]',
+            ).click();
+            await expect(editor).toHaveValue(
+              "Session 1 with a deliberately long name",
+            );
             await page.keyboard.press("Escape");
             await centers(
               page,
