@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type FailureValue, failureValue } from "./failure-features.ts";
 import {
+  type ApprovalDecision,
   type ApprovalSnapshot,
-  autoApproveOwner,
   canAutoApprove,
   type PermissionActivityPage,
+  type ProjectEditTarget,
   type ServerFrame,
   type SessionLookup,
 } from "@otk/protocol";
@@ -25,9 +26,19 @@ export interface ApprovalModel {
   subscribe(listener: (state: ApprovalState) => void): () => void;
   receive(frame: ServerFrame): void;
   owner(sessionID: string): string | undefined;
+  decision(sessionID: string): ApprovalDecision | undefined;
   canEnable(sessionID: string): boolean;
   activityFor(sessionID: string): ApprovalState["activity"];
-  setAuto(sessionID: string, enabled: boolean): Promise<void>;
+  setAuto(sessionID: string, enabled: boolean | null): Promise<void>;
+  project(
+    target: ProjectEditTarget,
+    signal: AbortSignal,
+  ): Promise<{ enabled: boolean }>;
+  setProject(
+    target: ProjectEditTarget,
+    enabled: boolean,
+    expected: boolean,
+  ): Promise<void>;
   selectActivity(sessionID: string): Promise<void>;
   retainActivity(sessionID: string): { release(): void };
   loadActivity(sessionID: string, more?: boolean): Promise<void>;
@@ -79,8 +90,10 @@ export function createApprovals(
     },
     subscribe: (listener) => revision.subscribe(() => listener(value)),
     owner(id) {
-      return autoApproveOwner(id, model.state.snapshot.enabled, lookup);
+      const decision = model.decision(id);
+      return decision?.enabled ? decision.id : undefined;
     },
+    decision: (id) => model.state.snapshot.decisions?.[id],
     canEnable: (id) => canAutoApprove(lookup(id)),
     activityFor(id) {
       const current = model.state.activity;
@@ -115,9 +128,16 @@ export function createApprovals(
       if (stopped || !value.ready) {
         throw new Error("Session approvals are unavailable");
       }
-      const generation = epoch;
-      const result = await rpc.call("permission.auto", { sessionID, enabled });
-      if (!stopped && generation === epoch) apply(result);
+      await rpc.call("permission.auto", { sessionID, enabled });
+    },
+    project: ({ directory, projectID }, signal) =>
+      rpc.call("permission.project.get", { directory, projectID }, signal),
+    async setProject(target, enabled, expected) {
+      await rpc.call("permission.project.set", {
+        ...target,
+        enabled,
+        expected,
+      });
     },
     selectActivity(id) {
       if (stopped) return Promise.resolve();

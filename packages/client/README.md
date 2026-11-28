@@ -1731,18 +1731,19 @@ activity when upstream supervision has already cleared it.
 
 `createApprovals(rpc, lookup, factory?)` is a per-sidecar authoritative policy
 and activity resource. Welcome invalidates older operations; `approvals` frames
-own explicit enabled IDs and revisions. `owner(sessionID)` uses the shared
-ancestor projection, and `setAuto` never applies an optimistic browser policy or
-lets a stale RPC result replace a newer broadcast. `retainActivity(sessionID)`
-returns an idempotent identity-bound release. At least one matching lease is
-required for selection, refresh or earlier-page reads. Last release aborts the
-read, fences its result/trailing refresh and releases journal rows, retaining
-only source-free selection/cursor state. Hidden invalidations and reconnects
-issue no Activity reads; reacquisition joins one latest first page. Metadata
-invalidations affect only their selected family; policy revisions do not refetch
-the journal. Old cleanup cannot retire a replacement family. The registered
-Activity adapter borrows this lease only while mounted and resolves row titles
-through the shell's keyed `entry` port.
+publish the server's effective decisions. `setAuto` sends an intent only; its
+receipt does not replace the publication. The project editor uses the same
+resource's policy revision and project read/write ports alongside its native
+settings resource. `retainActivity(sessionID)` returns an idempotent
+identity-bound release. At least one matching lease is required for selection,
+refresh or earlier-page reads. Last release aborts the read, fences its
+result/trailing refresh and releases journal rows, retaining only source-free
+selection/cursor state. Hidden invalidations and reconnects issue no Activity
+reads; reacquisition joins one latest first page. Metadata invalidations affect
+only their selected family; policy revisions do not refetch the journal. Old
+cleanup cannot retire a replacement family. The registered Activity adapter
+borrows this lease only while mounted and resolves row titles through the
+shell's keyed `entry` port.
 
 `approvalAttention(enabled, lookup, linked)` is the shared waiting-for-user
 projection for permission requests and index attention.

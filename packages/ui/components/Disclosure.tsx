@@ -31,7 +31,7 @@ import {
   PanelRightIcon,
   TerminalIcon,
 } from "./ChromeIcons.tsx";
-import { selection } from "./selection.ts";
+import { selection, toggle } from "./selection.ts";
 import type { ComponentProps } from "@solidjs/web";
 import "./Tree.css" with { type: "text" };
 import "./Disclosure.css" with { type: "text" };
@@ -149,6 +149,7 @@ type PopupFace =
     applied: boolean;
     busy?: boolean;
     preview?: boolean;
+    on?: boolean;
   };
 
 /** Browser-level rendering and keyboard policy, used by all disclosure presets. */
@@ -175,10 +176,16 @@ function DisclosureButton(props: {
     <button
       type="button"
       ref={(element) => props.ref?.(element)}
+      {...toggle({
+        on: props.popup?.on,
+        attributesOnly: true,
+      })}
       class={[
         props.fold ? "otk-disclosure-button" : undefined,
         props.class,
-        props.popup
+        props.popup?.on !== undefined
+          ? toggle({ on: props.popup.on }).class
+          : props.popup
           ? selection({
             kind: "candidate",
             selected: false,

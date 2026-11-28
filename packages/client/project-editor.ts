@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  type ProjectEditField,
   type ProjectEditSnapshot,
   type ProjectEditTarget,
   type ProjectPatch,
@@ -14,7 +13,11 @@ import {
   type OperationReportPort,
 } from "./failure-features.ts";
 import { RequestFailure } from "./failures.ts";
-import type { ProjectSettings } from "./project-settings.ts";
+import type {
+  ProjectSettingField as ProjectEditField,
+  ProjectSettings,
+} from "./project-settings.ts";
+export type { ProjectSettingField } from "./project-settings.ts";
 import type { ActionControl } from "./commands.ts";
 
 interface DraftField {
@@ -33,7 +36,7 @@ export interface ProjectSettingConflict {
   observed?: string;
 }
 export interface ProjectEditorState {
-  readonly values: Readonly<ProjectEditSnapshot["values"]>;
+  readonly values: Readonly<Record<ProjectEditField, string>>;
   readonly fields: readonly ProjectEditField[];
   readonly colors: ProjectEditSnapshot["colors"];
   readonly hints: ProjectEditSnapshot["hints"];
@@ -71,7 +74,7 @@ export interface ProjectEditor {
   dispose(): void;
 }
 
-const fields = ["name", "icon", "color", "startScript"] as const;
+const fields = ["name", "icon", "color", "startScript", "autoAccept"] as const;
 const entries = (draft: Draft) =>
   fields.flatMap((field) =>
     draft[field] ? [[field, draft[field]] as const] : []
@@ -82,8 +85,8 @@ export function createProjectEditor(o: {
   target: ProjectEditTarget;
   update(
     target: ProjectEditTarget,
-    patch: ProjectPatch,
-    expected: ProjectPatch,
+    patch: ProjectPatch & { autoAccept?: string },
+    expected: ProjectPatch & { autoAccept?: string },
   ): Promise<void>;
   factory?: StateFactory;
   sidecarId?: string;
@@ -117,7 +120,7 @@ export function createProjectEditor(o: {
           submission?.[field]?.value !== updated)
       ) {
         result[field] = {
-          updated,
+          updated: updated ?? "",
           supported,
           observed: entry.observedDuringSave === updated
             ? undefined
@@ -206,9 +209,12 @@ export function createProjectEditor(o: {
       const published = last();
       const conflict = conflicts(published);
       const dirty = Object.keys(draft).length !== 0;
-      const values = {} as ProjectEditSnapshot["values"];
+      const values = {} as Record<ProjectEditField, string>;
       for (const field of fields) {
-        values[field] = draft[field]?.value ?? published?.values[field] ?? "";
+        const value = draft[field]?.value ?? published?.values[field];
+        if (value !== undefined || field !== "autoAccept") {
+          values[field] = value ?? "";
+        }
       }
       return {
         values,
