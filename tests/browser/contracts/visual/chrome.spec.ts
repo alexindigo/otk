@@ -233,7 +233,15 @@ test(
     const tasks = await state.product("tasks.list", {
       directory: state.directory,
     });
-    expect(tasks.filter((t) => t.name === "Created Dark")).toHaveLength(1);
+    const created = tasks.filter((t) => t.name === "Created Dark");
+    expect(created).toHaveLength(1);
+    // D86: a successful task form creates and selects its first new root.
+    expect(created[0].sessions).toHaveLength(1);
+    const [first] = created[0].sessions;
+    await expect(page.locator(`[data-tab="${created[0].id}"]`))
+      .toHaveAttribute("aria-selected", "true");
+    await expect(page.locator(`[data-crumb="${first}"][aria-current=page]`))
+      .toBeVisible();
     const observed = await state.observe<
         {
           entries: {
@@ -245,13 +253,13 @@ test(
         }
       >(),
       entries = observed.entries.filter((e) => e.directory === state.directory),
-      ids = [
-        ...entries.filter((e) => e.id !== "tstv1-otk").map((e) => e.id),
-        "tstv1-otk",
-      ];
-    await state.product("tasks.sessions", {
-      id: tasks.find((t) => t.name === "Created Dark")!.id,
-      sessions: ids,
+      ids = entries.filter((e) => e.id !== first).map((e) => e.id);
+    expect(entries.find((entry) => entry.id === first)?.parentID)
+      .toBeUndefined();
+    // D70: adding the root assigns its whole subtree, not each descendant.
+    await state.product("tasks.addSession", {
+      id: created[0].id,
+      sessionID: "tstv1-visual-1",
     });
     await state.product("layout.patch", {
       leftCollapsed: true,

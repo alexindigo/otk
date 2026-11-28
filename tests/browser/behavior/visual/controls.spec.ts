@@ -270,7 +270,8 @@ test(
     await state.product("tasks.create", {
       directory: state.directory,
       name: "Native folding",
-      sessions: ids,
+      // D70 assigns the whole subtree through its unassigned root (D86).
+      sessions: [ids[0]],
     });
     await page.goto(`${state.url}/#/local/${ids[4]}`);
     await expect(page.locator(".otk-breadcrumb-row")).toBeVisible();

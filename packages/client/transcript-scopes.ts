@@ -36,7 +36,9 @@ export function createTranscriptScopes(
     const input = project && resources.inbox(project.sidecarId).state.ready
       ? resources.tabSnapshot(project)
       : undefined;
-    const interest = selected ?? pendingSelection;
+    // Demand metadata for the accepted route even while its task membership
+    // is pending. Body ownership below still follows the committed selection.
+    const interest = pendingSelection ?? selected;
     if (
       input === previous &&
       project?.sidecarId === previousProject?.sidecarId &&

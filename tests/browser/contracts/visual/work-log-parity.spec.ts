@@ -4,12 +4,10 @@ import { join } from "node:path";
 import type { Page, TestInfo } from "@playwright/test";
 import type {
   AssistantMessage,
-  Derived,
   Message,
   MessagePage,
   ProjectSummary,
   ServerFrame,
-  UsageSummary,
 } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -78,51 +76,17 @@ async function replay(
   frameMessage: (message: Message) => Message,
   revertAt?: number,
   projectDirectory?: string,
-  timedSession?: string,
 ) {
   await page.routeWebSocket("**/ws", (socket) => {
     const server = socket.connectToServer();
-    // Keep known duration paint while making host scheduling irrelevant.
-    const freezeTiming = (summary?: Derived<UsageSummary>) => {
-      if (summary?.state !== "known" || !summary.final) return;
-      const timing = summary.value.timing;
-      if (timing?.state !== "known") return;
-      const start = fixed.getTime() - 8_000;
-      summary.value.timing = {
-        state: "known",
-        start,
-        end: start + 1_200,
-        workingMs: 1_200,
-      };
-    };
     const pageItems = (page: MessagePage) => {
       page.items = page.items.map(frameMessage);
-      if (page.sessionID === timedSession) {
-        for (const turn of Object.values(page.turns)) {
-          freezeTiming(turn.summary);
-        }
-      }
       if (page.session.revert?.prompt && revertAt !== undefined) {
         page.session.revert.prompt.time = revertAt;
       }
     };
     server.onMessage((data) => {
       const frame = JSON.parse(data.toString()) as ServerFrame;
-      if (timedSession && frame.t === "index.snapshot") {
-        for (const entry of frame.entries) {
-          if (entry.id === timedSession) {
-            Object.values(entry.digest.turns).forEach(freezeTiming);
-          }
-        }
-      } else if (timedSession && frame.t === "index.patch") {
-        for (const op of frame.ops) {
-          if (op.op === "digest" && op.id === timedSession) {
-            Object.values(op.turns.upsert).forEach(freezeTiming);
-          } else if (op.op === "upsert" && op.entry.id === timedSession) {
-            Object.values(op.entry.digest.turns).forEach(freezeTiming);
-          }
-        }
-      }
       const nameProject = (value: ProjectSummary) => {
         if (value.directory === projectDirectory) {
           value.presentation = { id: "project", name: "Work review project" };
@@ -548,8 +512,46 @@ test.describe("saved and reverted metadata", () => {
           },
         };
       };
-      await replay(page, replayMessage, start, undefined, session.id);
+      await replay(page, replayMessage, start);
       await setup(state, page, session.id);
+      // 2.65 captures the native turn in otk.db, not the browser's decorated
+      // fixture frames. Match the exact completed source fact on both surfaces.
+      const workTime = async (input: string) => {
+        let workingMs: number | undefined;
+        await expect.poll(async () => {
+          const history = await state.product("history.messages", {
+            sessionID: session.id,
+          });
+          const prompt = history.items.find((item) =>
+            item.role === "user" && JSON.stringify(item.parts).includes(input)
+          );
+          if (!prompt) return undefined;
+          const turn = await state.product("history.messages", {
+            sessionID: session.id,
+            scope: {
+              messageIDs: history.items.filter((item) =>
+                item.id === prompt.id ||
+                (item.role === "assistant" && item.replyTo === prompt.id)
+              ).map((item) => item.id),
+            },
+          });
+          const summary = turn.turns[prompt.id]?.summary;
+          if (
+            summary?.state === "known" && summary.final &&
+            summary.value.timing?.state === "known"
+          ) workingMs = summary.value.timing.workingMs;
+          return summary;
+        }).toMatchObject({
+          state: "known",
+          final: true,
+          value: { timing: { state: "known" } },
+        });
+        // The short scripted turn must be shown in seconds to one decimal.
+        const tenths = Math.round(workingMs! / 100);
+        expect(tenths).toBeGreaterThanOrEqual(0);
+        expect(tenths).toBeLessThan(600);
+        return `Worked for ${tenths / 10}s`;
+      };
       const answer = "The saved earlier reply.";
       await state.queue([answer]);
       await prompt(page, "Keep this earlier conversation.");
@@ -560,7 +562,10 @@ test.describe("saved and reverted metadata", () => {
       const usage = page.locator(".otk-messages .otk-turn-usage > button");
       await expect(usage).toHaveAccessibleName(/^Turn usage: 1 model call/);
       const duration = page.locator(".otk-messages .otk-turn-time");
-      await expect(duration).toHaveText("Worked for 1.2s");
+      const originalDuration = await workTime(
+        "Keep this earlier conversation.",
+      );
+      await expect(duration).toHaveText(originalDuration);
       // Indexing may restart after a theme change. Check the live status at
       // each capture, not just once before entering the theme loop.
       const indexed = () =>
@@ -582,7 +587,7 @@ test.describe("saved and reverted metadata", () => {
       await prompt(page, "Replacement prompt");
       await settledNativeReply(state, session.id, "The replacement reply.");
       await expect(usage).toHaveAccessibleName(/^Turn usage: 1 model call/);
-      await expect(duration).toHaveText("Worked for 1.2s");
+      await expect(duration).toHaveText(await workTime("Replacement prompt"));
       await rightClick(page, ".otk-messages");
       await pick(page, "Saved conversation copies (1)");
       const saved = page.getByRole("region", {
@@ -591,7 +596,7 @@ test.describe("saved and reverted metadata", () => {
       });
       await expect(saved).toContainText(answer);
       await expect(saved.locator(".otk-turn-time")).toHaveText(
-        "Worked for 1.2s",
+        originalDuration,
       );
       await expect(saved.locator(".otk-work-strip")).toHaveCount(0);
       await capture(state, page, info, "saved", indexed);

@@ -535,17 +535,19 @@ export function createServerResources(o: {
     return context;
   };
   const sendView = () => {
-    const id = visible?.project.sidecarId ?? selected?.sidecarId;
     for (const sidecar of sidecars.state.list) {
-      const active = sidecar.id === id;
-      const rows = active && visible && rowDemand?.project.sidecarId === id &&
+      const active = sidecar.id === visible?.project.sidecarId;
+      const rows = active && visible &&
+          rowDemand?.project.sidecarId === sidecar.id &&
           rowDemand.project.directory === visible.project.directory
         ? rowDemand
         : undefined;
       sidecars.connection(sidecar.id).view({
         directory: active ? visible?.project.directory : undefined,
-        selected: active
-          ? selected?.sessionID ?? visible?.sessions[0]
+        selected: sidecar.id === selected?.sidecarId
+          ? selected.sessionID
+          : active
+          ? visible?.sessions[0]
           : undefined,
         crumbs: active ? crumbs : [],
         rows: rows?.rows ?? [],

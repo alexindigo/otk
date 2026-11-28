@@ -45,6 +45,7 @@ export async function inboxBrowserFixture(
     id: "tstv1-other-finished",
     title: "Other session",
   });
+  const newSessionTemplate = entries[0];
   let sink!: HarnessSink;
   const content = (entry: IndexEntry): ContentSession => ({
     id: entry.id,
@@ -183,10 +184,11 @@ export async function inboxBrowserFixture(
         ),
       createSession(input) {
         const entry = {
-          ...entries[0],
+          ...newSessionTemplate,
           id: `tstv1-${crypto.randomUUID()}`,
           directory: input.directory,
-          title: "New session",
+          title: input.title ?? "New session",
+          parentID: input.parentID,
         };
         entries.push(entry);
         sink.indexUpsert(entry);
