@@ -34,6 +34,7 @@ export default function Settings(props: {
   onClose(): void;
   notifications?: import("solid-js").Element;
   appearance?: import("solid-js").Element;
+  composer?: import("solid-js").Element;
   transcript?: import("solid-js").Element;
 }): import("solid-js").Element {
   const defaults = () =>
@@ -61,6 +62,15 @@ export default function Settings(props: {
       <ScrollRegion class="otk-settings-body">
         <div class="otk-settings-content">
           {props.appearance}
+          <Show when={props.composer}>
+            <section
+              class="otk-composer-settings"
+              aria-label="Composer settings"
+            >
+              <h2>Composer</h2>
+              {props.composer}
+            </section>
+          </Show>
           {props.transcript}
           {props.notifications}
           <For each={props.sidecars} keyed={(item) => item.id}>

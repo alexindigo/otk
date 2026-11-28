@@ -99,6 +99,7 @@ import Setup from "../components/Setup.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
 import Toasts from "../components/Toasts.tsx";
 import VisualSettings from "../components/VisualSettings.tsx";
+import PreferenceControls from "../components/PreferenceControls.tsx";
 import TranscriptSettings from "../components/TranscriptSettings.tsx";
 import DialogHost from "../components/DialogHost.tsx";
 import ProjectInbox from "../components/ProjectInbox.tsx";
@@ -1318,6 +1319,15 @@ export default function Shell(
                           prefs={toggles.state.prefs}
                           ready={toggles.state.ready}
                           browser={notifications.os}
+                          onSet={(key, value) =>
+                            commands.run("prefs.set", { key, value })}
+                        />
+                      }
+                      composer={
+                        <PreferenceControls
+                          group="composer"
+                          prefs={toggles.state.prefs}
+                          ready={toggles.state.ready}
                           onSet={(key, value) =>
                             commands.run("prefs.set", { key, value })}
                         />

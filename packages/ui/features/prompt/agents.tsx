@@ -44,6 +44,8 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
         variantPicker: ListPickerControl | undefined;
       const enabled = () =>
         !ctx.collapsed() && !ctx.props.suspended && ctx.props.connected;
+      const cycleInTextBox = () =>
+        ctx.focused() && ctx.prefs().composerTab === "switch-agent";
       for (
         const [id, title, delta] of [["agent.cycle", "Next agent", 1], [
           "agent.cycle.reverse",
@@ -101,14 +103,14 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
             key: "Tab",
             inPrompt: true,
             ctx: "prompt",
-          }, ctx.focused),
+          }, cycleInTextBox),
           ctx.keyboard.keymap.bind({
             id: "agent.cycle.reverse",
             command: "agent.cycle.reverse",
             key: "Shift+Tab",
             inPrompt: true,
             ctx: "prompt",
-          }, ctx.focused),
+          }, cycleInTextBox),
           ctx.keyboard.keymap.bind({
             id: "model.choose",
             command: "model.choose",
