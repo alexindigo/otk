@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ClientTabs, CommandHub, TaskActions } from "@otk/client";
-import type { TaskRecord } from "@otk/protocol";
+import type { FailureFacts, TaskRecord } from "@otk/protocol";
 
 /** Task control handlers outlive any particular menu or button presentation. */
 export function createTaskControls(ports: {
   commands: Pick<CommandHub, "run">;
+  reportOperation?(
+    cause: unknown,
+    facts: FailureFacts,
+    options: { taskID?: string },
+  ): void;
   signal: AbortSignal;
   actions(): TaskActions;
   model(): ClientTabs;
@@ -14,6 +19,18 @@ export function createTaskControls(ports: {
   onOpen?(sessionID: string): boolean;
 }) {
   return {
+    run(
+      action: Promise<unknown>,
+      actionLabel: string,
+      taskID?: string,
+      sessionID?: string,
+    ) {
+      const project = ports.project?.();
+      const target = project && { ...project, sessionID };
+      void action.catch((cause) =>
+        ports.reportOperation?.(cause, { actionLabel, target }, { taskID })
+      );
+    },
     pin: (id: string) => ports.model().pin(id),
     rename(task?: TaskRecord) {
       const actions = ports.actions(),

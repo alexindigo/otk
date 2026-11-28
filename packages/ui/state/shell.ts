@@ -495,35 +495,6 @@ export function createShellState(
       outcome && { outcome },
     );
   };
-  reload.register("transcripts", {
-    snapshot: () => session.transcripts.snapshot(),
-    restore(value) {
-      const unavailable = session.transcripts.restore(
-        value,
-        (target, send) => restoreSend(target, send, send.intent),
-        hasServer,
-      );
-      if (unavailable) {
-        queueMicrotask(() =>
-          navigation.fail(
-            new Error(
-              "Saved sends for removed servers are kept in this tab but cannot be checked.",
-            ),
-          )
-        );
-      }
-    },
-  });
-  void reload.ready.then(() => {
-    for (const { key, messageID, intent } of drafts.pendingSends()) {
-      const separator = key.indexOf("/");
-      const sidecarId = key.slice(0, separator);
-      if (separator < 0 || !hasServer(sidecarId)) continue;
-      restoreSend({ sidecarId, sessionID: key.slice(separator + 1) }, {
-        messageID,
-      }, intent);
-    }
-  });
   const rename = createSessionRename({
     rename: actions.rename,
     reportOperation: o.reportOperation,
@@ -624,6 +595,33 @@ export function createShellState(
     presence: () => ({ focused: focused(), visible: visible() }),
     confirm: o.confirm,
     reportOperation: o.reportOperation,
+  });
+  reload.register("transcripts", {
+    snapshot: () => session.transcripts.snapshot(),
+    restore(value) {
+      const unavailable = session.transcripts.restore(
+        value,
+        (target, send) => restoreSend(target, send, send.intent),
+        hasServer,
+      );
+      if (unavailable) {
+        navigation.fail(
+          new Error(
+            "Saved sends for removed servers are kept in this tab but cannot be checked.",
+          ),
+        );
+      }
+    },
+  });
+  void reload.ready.then(() => {
+    for (const { key, messageID, intent } of drafts.pendingSends()) {
+      const separator = key.indexOf("/");
+      const sidecarId = key.slice(0, separator);
+      if (separator < 0 || !hasServer(sidecarId)) continue;
+      restoreSend({ sidecarId, sessionID: key.slice(separator + 1) }, {
+        messageID,
+      }, intent);
+    }
   });
   const transcriptScopes = createTranscriptScopes({ resources, session });
   createEffect(() => {
