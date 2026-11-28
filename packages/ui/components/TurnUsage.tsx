@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TurnUsage.css" with { type: "text" };
-import { createSignal, onCleanup, Show } from "solid-js";
+import { onCleanup, Show } from "solid-js";
 import {
   type MessagePresentation,
   type TurnUsage as Usage,
@@ -17,10 +17,8 @@ export default function TurnUsage(props: {
   open?(): () => void;
   control?(control: { open(): void }): void;
 }): import("solid-js").Element {
-  const [opened, setOpened] = createSignal(false);
   let release: (() => void) | undefined;
   const close = () => {
-    setOpened(false);
     release?.();
     release = undefined;
   };
@@ -51,6 +49,7 @@ export default function TurnUsage(props: {
     >
       {(_available) => {
         let popover!: PopoverControl;
+        const expanded = () => popover?.expanded() ?? false;
         return (
           <Popover
             tooltip="Turn usage - pin this reply's token, time and cost breakdown open."
@@ -67,14 +66,15 @@ export default function TurnUsage(props: {
             }}
             trigger={summaryLabel()}
             onOpen={() => {
-              setOpened(true);
               release ??= props.open?.();
             }}
             onClose={close}
           >
             <UsageDetail
-              usage={opened() && !props.error?.() ? props.detail() : undefined}
-              error={opened() ? props.error?.() : undefined}
+              usage={expanded() && !props.error?.()
+                ? props.detail()
+                : undefined}
+              error={expanded() ? props.error?.() : undefined}
               showCost={props.showCost}
             />
           </Popover>

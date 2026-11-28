@@ -521,11 +521,19 @@ test("terminal.composer-toggle-detaches-without-closing-the-shell", {
       /retained-shell/,
     );
     const before = await state.product("terminal.list", { sessionID: id });
-    await page.locator(".otk-composer").getByRole("button", {
-      name: "Hide terminal",
+    const toggle = page.locator(".otk-composer [aria-expanded][aria-controls]")
+      .and(page.getByRole("button", { name: "Hide terminal", exact: true }));
+    const target = await toggle.getAttribute("aria-controls");
+    const region = page.locator(`[id=${JSON.stringify(target)}]`);
+    await expect(region).toHaveCount(1);
+    await toggle.press("ArrowLeft");
+    const show = page.getByRole("button", {
+      name: "Open terminal",
       exact: true,
-    })
-      .click();
+    });
+    await expect(show).toHaveAttribute("aria-expanded", "false");
+    await expect(show).toBeFocused();
+    await expect(region).toHaveCount(1);
     await expect(page.getByRole("region", { name: "Terminal", exact: true }))
       .toHaveCount(0);
     await expect.poll(() => wire.detaches).toBe(1);
@@ -534,8 +542,7 @@ test("terminal.composer-toggle-detaches-without-closing-the-shell", {
         info.id
       ),
     ).toEqual(before.map((info) => info.id));
-    await page.getByRole("button", { name: "Open terminal", exact: true })
-      .click();
+    await show.press("ArrowRight");
     await expect(viewport(page)).toHaveAttribute(
       "aria-label",
       /retained-shell/,

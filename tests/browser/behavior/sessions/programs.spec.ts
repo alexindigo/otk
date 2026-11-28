@@ -9,6 +9,10 @@ import type {
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
+import {
+  controlledRegion,
+  disclosureArrows,
+} from "../../contracts/disclosure-contract.ts";
 
 test.use({ profile: "contract-sessions-inbox" });
 const tags = { tag: ["@sessions", "@contracts", "@isolated"] };
@@ -60,13 +64,15 @@ test("sessions.programs-labels-and-collapsed-lamp", tags, async ({
     button = label.locator(".otk-section-toggle");
   const lamp = label.locator(".otk-status-light");
   const row = project(page, member.directories[0]);
+  await disclosureArrows(button, true);
+  const region = await controlledRegion(button);
   await expect(button).toHaveAttribute("aria-expanded", "true");
   await expect(lamp).toHaveCount(0);
   await expect(programs(page).last()).toHaveAttribute("data-program", "none");
   await expect(row).toBeVisible();
   const rollup = await row.getAttribute("data-rollup");
   const geometry = await label.evaluate((el) => {
-    const slot = el.querySelector(".otk-section-chevron")!;
+    const slot = el.querySelector(".otk-disclosure-icon")!;
     const icon = slot.querySelector("svg")!.getBoundingClientRect();
     const box = slot.getBoundingClientRect();
     const owner = document.getElementById(
@@ -89,6 +95,8 @@ test("sessions.programs-labels-and-collapsed-lamp", tags, async ({
   await expect(label).toHaveAttribute("data-rollup", rollup!);
   await expect(lamp).toHaveCount(1);
   await expect(row).toBeHidden();
+  await expect(region).toBeHidden();
+  await expect(region.getByRole("button")).toHaveCount(0);
   await page.reload();
   await expect(button).toHaveAttribute("aria-expanded", "false");
   await state.product("layout.patch", { leftCollapsed: true });
@@ -96,7 +104,11 @@ test("sessions.programs-labels-and-collapsed-lamp", tags, async ({
   await expect(lamp).toHaveCount(1);
   await button.click();
   await expect(row).toBeVisible();
-  await expect(label).toBeHidden();
+  await expect(button).toBeFocused();
+  await expect(button).toHaveAttribute("aria-expanded", "true");
+  await button.press("ArrowLeft");
+  await expect(row).toBeHidden();
+  await expect(button).toBeFocused();
 });
 
 test(

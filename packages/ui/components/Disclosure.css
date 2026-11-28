@@ -121,6 +121,12 @@
   justify-content: center;
   padding: 0;
 }
+.otk-disclosure-button.has-compact-meta > .otk-disclosure-icon {
+  grid-column: disclosure;
+}
+.otk-disclosure-button.has-compact-meta > .otk-disclosure-compact-meta {
+  grid-column: node;
+}
 :is(.otk-disclosure-button, .otk-disclosure-leaf).is-danger {
   color: var(--otk-danger);
 }

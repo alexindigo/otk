@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { tooltip } from "./tooltip.ts";
 import { type Element, For, Show } from "solid-js";
 import type { ComponentProps } from "@solidjs/web";
-import { META_SEPARATOR, metaParts, type TimeText as Time } from "@otk/client";
+import {
+  type DisclosureKind,
+  type DisclosureState,
+  META_SEPARATOR,
+  metaParts,
+  type TimeText as Time,
+} from "@otk/client";
 import TimeText from "./TimeText.tsx";
 import { TreeNode } from "./Tree.tsx";
-import SidebarRow from "./SidebarRow.tsx";
+import { BoundDisclosure } from "./Disclosure.tsx";
 import { MetaItem } from "./MetaRow.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
 import "./ChromeMeta.css" with { type: "text" };
@@ -55,34 +60,14 @@ export default function ChromeMeta(
   );
 }
 
-/** Labels and adjacent meta are separate slots, never concatenated copy. */
-function SectionHeaderLabel(props: { label: string }): Element {
-  return (
-    <span class="otk-control-label" title={props.label}>{props.label}</span>
-  );
-}
-
-export function SectionHeaderMeta(
-  props: { label: string; count?: number; metaClass?: string },
-): Element {
-  return (
-    <>
-      <SectionHeaderLabel label={props.label} />
-      <Show when={props.count !== undefined}>
-        <ChromeMeta class={props.metaClass}>{props.count}</ChromeMeta>
-      </Show>
-    </>
-  );
-}
-
 /** Section headers share the tree's disclosure and one label/meta row. */
 export function SectionHeader(props: {
   label: string;
   description?: string;
   tooltip?: string;
   count?: number;
-  open: boolean;
-  onOpen(open: boolean): void;
+  kind: DisclosureKind;
+  binding: DisclosureState | undefined;
   class?: string;
   headerClass?: string;
   metaClass?: string;
@@ -90,13 +75,14 @@ export function SectionHeader(props: {
   sidebar?: boolean;
   path?: readonly boolean[];
   hasChildren?: boolean;
+  controls?: string;
   leading?(): Element;
   sidebarMeta?(): Element;
-  attributes?: Record<string, unknown>;
-  body?(): Element;
+  data?: { "data-rollup"?: string; "data-unseen-count"?: number | null };
+  triggerRef?(element: HTMLButtonElement): void;
+  focusHome?(): void;
   feedback?(): Element;
 }): Element {
-  const native = nativeAttributes(() => props.attributes ?? {});
   const description = () =>
     props.description ??
       (props.count === undefined
@@ -104,106 +90,55 @@ export function SectionHeader(props: {
         : `${props.label}, ${props.count}`);
   const help = () =>
     props.tooltip ??
-      `${props.label} - ${props.open ? "hide" : "show"} these rows.`;
-  const sectionControl = (
-    toggleID: string,
-    className: string,
-    children: Element,
-  ) => (
-    <button
-      id={toggleID}
-      ref={native.ref}
-      {...native.attributes}
-      type="button"
-      class={[
-        "otk-section-header otk-tree-control",
-        props.headerClass,
-        className,
-      ]}
-      aria-label={description()}
-      {...tooltip(help())}
-      aria-expanded={props.open ? "true" : "false"}
-      onClick={() => props.onOpen(!props.open)}
-    >
-      {children}
-    </button>
-  );
+      `${props.label} - ${props.binding?.open() ? "hide" : "show"} these rows.`;
+  const eligible = () => props.hasChildren ?? true;
   return (
-    <TreeNode
-      compact={props.compact}
-      path={props.path}
-      selected={props.sidebar ? false : undefined}
-      toggleHeader={!props.compact || !!props.leading}
-      class={[
-        "otk-section-tree",
-        props.sidebar ? "otk-sidebar-tree" : "",
-        props.class,
-      ].filter(Boolean).join(" ")}
-      label={description()}
+    <BoundDisclosure
+      kind={props.kind}
+      binding={props.binding}
+      flat={!props.controls}
+      controls={props.controls}
+      variant={props.compact ? "compact" : "label"}
+      class={["otk-section-header", props.headerClass].filter(Boolean).join(
+        " ",
+      )}
+      hasContent={eligible}
+      label={props.label}
+      accessibleLabel={description()}
       tooltip={help()}
-      open={props.open}
-      hasChildren={props.hasChildren ?? true}
-      showEmptyToggle
-      onOpen={props.onOpen}
-      feedback={props.feedback}
-      body={props.body}
-      node={props.sidebar ? () => props.leading?.() : undefined}
-      frame={props.sidebar
-        ? ({ class: surface, toggleID, children }) => (
-          <Show when={!props.compact || props.leading}>
-            {sectionControl(toggleID, surface, children)}
+      data={props.data}
+      triggerRef={props.triggerRef}
+      focusHome={props.focusHome}
+      lead={props.leading}
+      compactMeta={props.compact ? props.leading : undefined}
+      labelContent={() => (
+        <span class="otk-control-label" data-row-title="">{props.label}</span>
+      )}
+      meta={() => (
+        <>
+          <Show when={props.count !== undefined}>
+            <MetaItem rank={1}>
+              <ChromeMeta class={props.metaClass}>{props.count}</ChromeMeta>
+            </MetaItem>
           </Show>
-        )
-        : undefined}
-      header={(_connected, toggleID) => (
-        <Show
-          when={props.sidebar}
-          fallback={
-            <Show when={!props.compact || props.leading}>
-              {sectionControl(
-                toggleID,
-                "",
-                (
-                  <>
-                    {props.leading?.()}
-                    <Show when={!props.compact}>
-                      <SectionHeaderMeta
-                        label={props.label}
-                        count={props.count}
-                        metaClass={props.metaClass}
-                      />
-                      <span
-                        class="otk-section-header-rule"
-                        aria-hidden="true"
-                      />
-                    </Show>
-                  </>
-                ),
-              )}
-            </Show>
-          }
-        >
-          <SidebarRow
-            label={
-              <span class="otk-section-row-label">
-                <SectionHeaderLabel label={props.label} />
-                <span class="otk-section-header-rule" aria-hidden="true" />
-              </span>
-            }
-            meta={
-              <>
-                <Show when={props.count !== undefined}>
-                  <MetaItem rank={1}>
-                    <ChromeMeta class={props.metaClass}>
-                      {props.count}
-                    </ChromeMeta>
-                  </MetaItem>
-                </Show>
-                {props.sidebarMeta?.()}
-              </>
-            }
-          />
-        </Show>
+          {props.sidebarMeta?.()}
+        </>
+      )}
+      layout={({ trigger, open, frame }) => (
+        <TreeNode
+          compact={props.compact}
+          path={props.path}
+          selected={props.sidebar ? false : undefined}
+          class={[
+            "otk-section-tree",
+            props.sidebar ? "otk-sidebar-tree" : "",
+            props.class,
+          ].filter(Boolean).join(" ")}
+          branch={eligible() ? open() ? "open" : "closed" : undefined}
+          trigger={{ variant: "span", element: trigger, hasBox: eligible }}
+          ref={frame}
+          feedback={props.feedback}
+        />
       )}
     />
   );

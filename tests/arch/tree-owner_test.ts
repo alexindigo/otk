@@ -101,7 +101,7 @@ Deno.test("the only live disclosure instance is owned by shell state", async () 
   assertEquals(owners, ["packages/ui/state/shell.ts"]);
 });
 
-Deno.test("flat and nested TreeNode paths share the same lanes and disclosure control", async () => {
+Deno.test("flat and nested TreeNode paths share lanes and borrow their trigger", async () => {
   const text = await Deno.readTextFile("packages/ui/components/Tree.tsx");
   const node = text.slice(text.indexOf("export function TreeNode"));
   assert(node.includes("path?: readonly boolean[]"));
@@ -109,8 +109,8 @@ Deno.test("flat and nested TreeNode paths share the same lanes and disclosure co
   const elements = source.all.filter((n) => n.type === "JSXOpeningElement")
     .map((n) => source.name(n.name));
   assertEquals(
-    elements.filter((name) => name === "DisclosureToggle").length,
-    1,
+    elements.filter((name) => name === "button" || name === "label").length,
+    0,
   );
   assertEquals(elements.filter((name) => name === "TreeLanes").length, 2);
   assert(node.includes("<TreeLanesContext value={region}>"));
