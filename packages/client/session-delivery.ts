@@ -131,6 +131,7 @@ export function createSessionDelivery(input: {
     if (
       outcome.kind === "committed" || outcome.kind === "started" ||
       outcome.kind === "withdrawn" || outcome.kind === "refused" ||
+      outcome.kind === "canceled" ||
       outcome.kind === "failed" && outcome.certainty === "definite"
     ) {
       observations.get(id)?.();
@@ -140,7 +141,7 @@ export function createSessionDelivery(input: {
     if (!watch) return;
     if (
       outcome.kind === "started" || outcome.kind === "withdrawn" ||
-      outcome.kind === "refused" ||
+      outcome.kind === "refused" || outcome.kind === "canceled" ||
       outcome.kind === "failed" && outcome.certainty === "definite"
     ) {
       watches.delete(id);

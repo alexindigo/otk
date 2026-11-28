@@ -31,6 +31,7 @@ import type { RestoreCapabilities } from "./capabilities/restore.ts";
 import type { DigestsCapabilities } from "./capabilities/digests.ts";
 import type { CatalogsCapabilities } from "./catalogs.ts";
 import type { FormsCapabilities } from "./capabilities/forms.ts";
+import type { SavedBranchesCapabilities } from "./saved-branches.ts";
 import type { ProjectEditCapabilities } from "./project-edit.ts";
 import {
   legacyResourcesCapabilities,
@@ -70,6 +71,7 @@ export interface CapabilityContracts
     RestoreCapabilities,
     DigestsCapabilities,
     CatalogsCapabilities,
+    SavedBranchesCapabilities,
     ProjectEditCapabilities {}
 export type CapabilityName = Extract<keyof CapabilityContracts, string>;
 export type Capabilities = Partial<CapabilityContracts>;

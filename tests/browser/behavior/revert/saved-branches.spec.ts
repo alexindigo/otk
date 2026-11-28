@@ -7,19 +7,28 @@ import { chips, messages, pendingChips, upload } from "../../pages/composer.ts";
 import { send } from "../../pages/primary-action.ts";
 import { contextMenu, dismiss, pick, rightClick } from "../../pages/menus.ts";
 import type { Locator, Page } from "@playwright/test";
+import { archiveFault, heldSend } from "./archive-fixture.ts";
 
-const plainReason =
-  "The earlier conversation couldn't be saved: storage is full.";
+const plainReason = "The earlier conversation couldn't be saved.";
+const archiveFailure = (page: Page) =>
+  page.locator(".otk-toast").filter({ hasText: plainReason });
+async function dismissArchiveFailure(page: Page) {
+  const toast = archiveFailure(page);
+  await expect(toast).toHaveCount(1);
+  await toast.getByRole("button", { name: "Dismiss notification" }).click();
+  await expect(toast).toHaveCount(0);
+}
 async function failureDetails(surface: Locator) {
-  await expect(surface.locator(".otk-failure-detail-body")).toHaveCount(0);
+  await expect(surface.locator(".otk-toast-details")).toHaveCount(0);
   await expect(surface).not.toContainText(/localStorage|\bbytes\b|5 MB/);
   await surface.getByRole("button", { name: "Details", exact: true }).click();
-  const details = surface.locator(".otk-failure-detail-body");
-  await expect(details).toContainText("Browser localStorage is full");
-  await expect(details).toContainText(/require [\d,]+ bytes/);
-  await expect(details).toContainText("UTF-16, including the key");
-  await expect(details).toContainText("about 5 MB per origin");
-  await expect(details).toContainText("cannot fit here");
+  const details = surface.locator(".otk-toast-details");
+  await expect(details).toContainText(
+    "Check the connection to the server, then Retry, or Keep without a saved copy.",
+  );
+  await expect(details).toContainText(
+    "The server did not confirm a durable copy",
+  );
   await expect(details).toContainText(
     "Older saved conversations were not removed",
   );
@@ -327,6 +336,7 @@ test(
     tag: ["@revert", "@messages", "@isolated"],
   },
   async ({ isolatedState: state, page }) => {
+    const archive = await archiveFault(page);
     const source = await state.native<{ id: string }>("/session", "POST", {
       title: "Quota-protected branch",
     });
@@ -340,41 +350,29 @@ test(
       "data-status",
       "idle",
     );
-    await page.evaluate(() => {
-      const original = Storage.prototype.setItem;
-      Storage.prototype.setItem = function (key, value) {
-        if (key.startsWith("otk.branch-history.v1/")) {
-          throw new DOMException("Storage is full", "QuotaExceededError");
-        }
-        return original.call(this, key, value);
-      };
-    });
+    archive.fail("savedBranches.capture");
     await page.locator(".otk-user-bubble").focus();
     await page.locator('[data-message-command="prompt.revert"]').click();
     await page.getByRole("button", { name: "Confirm revert", exact: true })
       .click();
-    const alert = page.getByRole("alert");
-    await expect(alert).toHaveCount(1);
-    await expect(alert).toContainText("Reverted from");
-    await expect(alert).not.toContainText("Quota-protected branch");
-    await expect(alert.locator(".otk-failure-target")).toHaveCount(0);
-    await expect(alert).toContainText("Copy not saved");
-    await expect(alert).not.toContainText(plainReason);
-    await expect(alert.getByRole("button", { name: "Retry", exact: true }))
+    const group = page.locator(".otk-revert-group");
+    const alert = archiveFailure(page);
+    await expect(page.getByRole("alert")).toHaveCount(1);
+    await expect(group).toContainText("Reverted from");
+    await expect(group).toHaveAttribute("data-phase", "failed");
+    await expect(group).not.toContainText("Quota-protected branch");
+    await expect(group.locator(".otk-failure-target")).toHaveCount(0);
+    await expect(group).not.toContainText(plainReason);
+    await expect(group.getByRole("button", { name: "Retry", exact: true }))
       .toBeVisible();
     await expect(alert).not.toContainText(/localStorage|\bbytes\b|5 MB/);
-    await alert.locator(".otk-record-group-toggle").click();
-    await expect(alert.locator(".otk-revert-reason")).toHaveCount(0);
-    await expect(alert.locator(".otk-failure-reason:visible")).toHaveCount(1);
+    await group.locator(".otk-record-group-toggle").click();
+    await expect(group.locator(".otk-revert-reason")).toHaveCount(0);
+    await expect(alert).toContainText(plainReason);
     await page.setViewportSize({ width: 760, height: 1000 });
-    await expect(alert.locator(".otk-revert-reason")).toHaveCount(0);
-    await expect(alert.locator(".otk-failure-reason:visible")).toHaveText(
-      plainReason,
-    );
+    await expect(group.locator(".otk-revert-reason")).toHaveCount(0);
+    await expect(alert).toContainText(plainReason);
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await expect(alert).toContainText(
-      "Free space, then Retry, or Keep without a saved copy.",
-    );
     await failureDetails(alert);
     expect(
       (await state.product("session.get", { sessionID: source.id })).revert,
@@ -383,43 +381,36 @@ test(
     const input = page.locator("textarea[name=prompt]");
     await input.fill("Replacement blocked by quota");
     await input.press("Enter");
-    const choice = page.locator(".otk-permanence-choice");
-    await expect(choice.getByRole("status")).toContainText(
-      "Sending makes the revert permanent",
-    );
-    await expect(alert).toHaveCount(1);
-    await expect(alert).toContainText("Copy not saved");
-    await expect(choice.locator(".otk-failure-target")).toHaveCount(0);
-    await expect(choice.locator(".otk-failure-summary-reason")).toHaveText(
-      "The replacement was not sent.",
-    );
-    await expect(alert.locator(".otk-failure-reason:visible")).toHaveText(
-      plainReason,
+    const choice = heldSend(page);
+    await expect(choice).toHaveCount(1);
+    await expect(choice).toContainText("Earlier conversation not saved");
+    await expect(choice).toContainText(
+      "Replacement not sent; your draft is still here.",
     );
     const details = choice.getByRole("button", {
       name: "Details",
       exact: true,
     });
     const instructions = choice.locator(
-      ".otk-failure-detail-body .otk-failure-recovery",
+      ".otk-toast-details",
     );
     await expect(instructions).toHaveCount(0);
     await details.click();
-    await expect(instructions).toHaveText(
-      "Save copy, Send anyway, or Cancel.",
+    await expect(instructions).toContainText(
+      "Retry, Send anyway, or Cancel.",
     );
     await expect(choice).not.toContainText(plainReason);
     await details.click();
-    await choice.getByRole("button", { name: "Save copy", exact: true })
+    await choice.getByRole("button", { name: "Retry", exact: true })
       .click();
-    await expect(choice.getByRole("button", { name: "Save copy", exact: true }))
+    await expect(choice.getByRole("button", { name: "Retry", exact: true }))
       .toBeEnabled();
     await details.click();
-    await expect(instructions).toHaveText(
-      "Save copy, Send anyway, or Cancel.",
+    await expect(instructions).toContainText(
+      "Retry, Send anyway, or Cancel.",
     );
     await expect(choice).not.toContainText(plainReason);
-    await expect(page.getByRole("button", { name: "Save copy", exact: true }))
+    await expect(choice.getByRole("button", { name: "Retry", exact: true }))
       .toBeVisible();
     await expect(page.getByRole("button", { name: "Send anyway", exact: true }))
       .toBeVisible();
@@ -447,6 +438,7 @@ test(
 test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
   tag: ["@revert", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
+  const archive = await archiveFault(page);
   const source = await state.native<{ id: string }>("/session", "POST", {
     title: "Restore copy recovery",
   });
@@ -460,24 +452,13 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
     "data-status",
     "idle",
   );
-  await page.evaluate(() => {
-    const original = Storage.prototype.setItem;
-    Reflect.set(globalThis, "restoreCopyStorage", () => {
-      Storage.prototype.setItem = original;
-    });
-    Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith("otk.branch-history")) {
-        throw new DOMException("full", "QuotaExceededError");
-      }
-      original.call(this, key, value);
-    };
-  });
+  archive.fail();
   await page.locator(".otk-user-bubble").focus();
   await page.locator('[data-message-command="prompt.revert"]').click();
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
   const group = page.locator(".otk-revert-group");
-  await expect(group).toContainText("Copy not saved");
+  await expect(group).toHaveAttribute("data-phase", "failed");
   await expect(group).not.toContainText("replacement was not sent");
   const input = page.locator("textarea[name=prompt]");
   await input.fill("Keep this edited replacement");
@@ -490,20 +471,21 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
       exact: true,
     }),
   ).toBeVisible();
-  await expect(page.locator(".otk-composer-notice")).toContainText(
+  const toast = archiveFailure(page);
+  await expect(toast).toContainText(
     "Saving the earlier conversation",
   );
-  await expect(
-    page.locator(".otk-composer-notice .otk-failure-summary-reason"),
-  ).toHaveText(plainReason + " The conversation was restored.");
-  await expect(page.locator(".otk-composer-notice")).not.toContainText(
+  await expect(toast).toContainText(
+    plainReason + " The conversation was restored.",
+  );
+  await expect(toast).not.toContainText(
     "replacement was not sent",
   );
   await expect(input).toHaveValue("Keep this edited replacement");
   await expect(page.locator(".otk-composer-notice")).not.toContainText(
     /\bRestore\b/,
   );
-  await failureDetails(page.locator(".otk-composer-notice"));
+  await failureDetails(toast);
   for (
     const [theme, id] of [["dark", "otk-dark"], ["linen", "otk-light"], [
       "stone",
@@ -545,10 +527,12 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
       path: test.info().outputPath(`restore-copy-failure-${theme}.png`),
       fullPage: true,
     });
-    await page.setViewportSize({ width: 760, height: 1000 });
-    await noClippedRecovery(page);
-    await page.setViewportSize({ width: 1440, height: 1000 });
   }
+  // D87's overlay may be dismissed without consuming the copy recovery.
+  await dismissArchiveFailure(page);
+  await page.setViewportSize({ width: 760, height: 1000 });
+  await noClippedRecovery(page);
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(
     page.getByRole("button", {
@@ -574,7 +558,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
   await page.locator('[data-message-command="prompt.revert"]').click();
   await page.getByRole("button", { name: "Confirm revert", exact: true })
     .click();
-  await expect(group).toContainText("Copy not saved");
+  await expect(group).toHaveAttribute("data-phase", "failed");
   await input.fill("Keep this edited replacement");
   await page.getByRole("button", { name: "Restore conversation", exact: true })
     .click();
@@ -586,7 +570,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
       exact: true,
     }),
   ).toBeVisible();
-  await page.evaluate(() => Reflect.get(globalThis, "restoreCopyStorage")());
+  archive.recover();
   await restoredNotice.getByRole("button", { name: "Retry", exact: true })
     .click();
   await expect(
@@ -604,6 +588,7 @@ test("revert.restore-copy-failure-offers-retry-and-explicit-unsaved-choice", {
 test("revert.dismissed-background-failure-keeps-recovery-and-send-consent", {
   tag: ["@revert", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
+  const archive = await archiveFault(page);
   const source = await state.native<{ id: string }>("/session", "POST", {
     title: "Background copy recovery",
   });
@@ -617,15 +602,7 @@ test("revert.dismissed-background-failure-keeps-recovery-and-send-consent", {
     "data-status",
     "idle",
   );
-  await page.evaluate(() => {
-    const original = Storage.prototype.setItem;
-    Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith("otk.branch-history")) {
-        throw new DOMException("full", "QuotaExceededError");
-      }
-      original.call(this, key, value);
-    };
-  });
+  archive.fail();
   await page.locator(".otk-user-bubble").focus();
   await page.locator('[data-message-command="prompt.revert"]').click();
   await page.getByRole("button", { name: "Confirm revert", exact: true })
@@ -645,9 +622,12 @@ test("revert.dismissed-background-failure-keeps-recovery-and-send-consent", {
       exact: true,
     }),
   ).toBeVisible();
-  await expect(notice).toContainText(plainReason);
-  await failureDetails(notice);
-  await expect(notice).not.toContainText("replacement was not sent");
+  await expect(archiveFailure(page)).toContainText(plainReason);
+  await failureDetails(archiveFailure(page));
+  await expect(archiveFailure(page)).not.toContainText(
+    "replacement was not sent",
+  );
+  await dismissArchiveFailure(page);
   await notice.getByRole("button", {
     name: "Keep without a saved copy",
     exact: true,
@@ -657,7 +637,7 @@ test("revert.dismissed-background-failure-keeps-recovery-and-send-consent", {
   const input = page.locator("textarea[name=prompt]");
   await input.fill("Explicit consent is still required");
   await input.press("Enter");
-  const choice = page.locator(".otk-permanence-choice");
+  const choice = heldSend(page);
   await expect(choice.getByRole("button", { name: "Send anyway", exact: true }))
     .toBeVisible();
   await choice.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -670,6 +650,7 @@ test(
     tag: ["@revert", "@isolated"],
   },
   async ({ isolatedState: state, page }) => {
+    const archive = await archiveFault(page);
     const source = await state.native<{ id: string }>("/session", "POST", {
       title: "Narrow recovery controls",
     });
@@ -686,15 +667,7 @@ test(
       "data-status",
       "idle",
     );
-    await page.evaluate(() => {
-      const original = Storage.prototype.setItem;
-      Storage.prototype.setItem = function (key, value) {
-        if (key.startsWith("otk.branch-history")) {
-          throw new DOMException("full", "QuotaExceededError");
-        }
-        original.call(this, key, value);
-      };
-    });
+    archive.fail();
     await page.locator(".otk-user-bubble").focus();
     await page.locator('[data-message-command="prompt.revert"]').click();
     await page.getByRole("button", { name: "Confirm revert", exact: true })
@@ -752,6 +725,7 @@ test(
     await expect(input).toHaveValue("Keep this narrow draft");
     // D74 / WL3: a closed sheet returns the conversation's width. Shrink the
     // exposed lane further to force the recovery action into the overflow.
+    await dismissArchiveFailure(page);
     await state.product("layout.patch", { leftWidth: 360 });
     await page.setViewportSize({ width: 620, height: 1000 });
     await expect(page.locator(".otk-project-inbox")).toHaveCSS(
