@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Page, WebSocketRoute } from "@playwright/test";
+import type { Locator, Page, WebSocketRoute } from "@playwright/test";
 import type {
   EntityState,
   ProjectOrderFrame,
@@ -222,6 +222,87 @@ test(
     );
   },
 );
+
+test("sessions.programs-drag", tags, async ({ page, isolatedState: state }) => {
+  const [a, b, c] = await openSidebar(page, state);
+  const { id: studio } = await state.product("programs.create", {
+    name: "Studio",
+    projects: [a.id],
+  });
+  const { id: lab } = await state.product("programs.create", {
+    name: "Lab",
+    projects: [b.id, c.id],
+  });
+  const places = () =>
+    programs(page).evaluateAll((elements) =>
+      elements.map((e) => e.getAttribute("data-program"))
+    );
+  const paths = (id: string) =>
+    members(page, id).evaluateAll((elements) =>
+      elements.map((e) => e.getAttribute("data-project"))
+    );
+  const [ap, bp, cp] = [a, b, c].map((row) => row.directories[0]);
+  const button = (id: string) =>
+    program(page, id).locator(".otk-section-toggle");
+  const point = async (loc: Locator, edge = false) => {
+    const { x, y, width, height } = (await loc.boundingBox())!;
+    return {
+      x: Math.round(x + width / 2),
+      y: Math.round(y + (edge ? 3 : height / 2)),
+    };
+  };
+  const drag = async (source: Locator, target: Locator, edge = false) => {
+    const from = await point(source), to = await point(target, edge);
+    await page.mouse.move(from.x, from.y);
+    await page.mouse.down();
+    await page.mouse.move(to.x, to.y, { steps: 8 });
+  };
+  await expect.poll(() => paths(lab)).toEqual([bp, cp]);
+  await drag(project(page, cp), button(studio));
+  await expect(program(page, studio)).toHaveClass(/is-drop-target/);
+  expect(await paths(studio)).toEqual([ap]);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(program(page, studio)).not.toHaveClass(/is-drop-target/);
+  expect(await paths(lab)).toEqual([bp, cp]);
+  await drag(project(page, cp), button(studio));
+  await page.mouse.up();
+  await expect.poll(() => paths(studio)).toEqual([ap, cp]);
+  await drag(project(page, bp), project(page, cp), true);
+  await expect(page.locator(".otk-project-drop")).toHaveCount(1);
+  await page.mouse.up();
+  await expect.poll(() => paths(studio)).toEqual([ap, bp, cp]);
+  await drag(button(lab), button(studio), true);
+  await expect(page.locator(".otk-project-drop")).toHaveCount(1);
+  await page.mouse.up();
+  await expect.poll(places).toEqual([lab, studio, "none"]);
+  await button(studio).focus();
+  await button(studio).press("Alt+ArrowUp");
+  await expect.poll(places).toEqual([studio, lab, "none"]);
+  await project(page, ap).locator(".otk-project-open").press("Alt+ArrowDown");
+  await expect.poll(() => paths(studio)).toEqual([bp, ap, cp]);
+  const touch = await page.context().newCDPSession(page);
+  try {
+    const from = await point(project(page, cp)), to = await point(button(lab));
+    await touch.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [from],
+    });
+    await expect(page.locator(".is-lifted")).toHaveCount(1);
+    await touch.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [to],
+    });
+    await expect(program(page, lab)).toHaveClass(/is-drop-target/);
+    await touch.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+    await expect.poll(() => paths(lab)).toEqual([cp]);
+  } finally {
+    await touch.detach();
+  }
+});
 
 test(
   "sessions.programs-no-reorder-on-load",
