@@ -4,7 +4,11 @@ import type {
   HelperDisposition,
   RunningShells,
 } from "./entity-state.ts";
-import type { ProjectStatus } from "./inbox.ts";
+import {
+  HELPER_LAMP_ORDER,
+  HELPER_LAMP_STATE,
+  type ProjectStatus,
+} from "./inbox.ts";
 import type {
   SessionSettlement,
   Supervision,
@@ -104,7 +108,6 @@ type SessionVerdict = {
   status: ProjectStatus;
   state: Supervision["state"];
   cause?: BlockedCause;
-  helper?: HelperDisposition;
 };
 type SessionRule = readonly [
   id: string,
@@ -115,15 +118,13 @@ const need = (cause: BlockedCause): SessionVerdict => ({
   status: "blocked",
   state: "needsYou",
   cause,
-  helper: "needsYou",
 });
 const working: SessionVerdict = {
   status: "working",
   state: "working",
-  helper: "running",
 };
 
-/** Ordered D35/D72/D76/D81 rules. Input facts are already owner-scoped and
+/** Ordered D35/D72/D81 rules. Input facts are already owner-scoped and
  * freshness-qualified. In particular settlement uncertainty is never work. */
 const sessionRules = [
   [
@@ -147,12 +148,12 @@ const sessionRules = [
   [
     "session.unseen-finish",
     (f) => f.unseen,
-    () => ({ status: "finished", state: "finishedUnseen", helper: "finished" }),
+    () => ({ status: "finished", state: "finishedUnseen" }),
   ],
   [
     "session.retained-open",
     (f) => f.helper && f.opened,
-    () => ({ status: "none", state: "none", helper: "opened" }),
+    () => ({ status: "none", state: "none" }),
   ],
   [
     "session.no-evidence",
@@ -165,6 +166,7 @@ export function sessionTransition(
   facts: SessionTransitionFacts,
 ): SessionVerdict & {
   rule: string;
+  helper?: HelperDisposition;
   unseen: boolean;
   settlement?: SessionSettlement;
 } {
@@ -184,11 +186,18 @@ export function sessionTransition(
   const settled = fresh && !deleted && !archived && !operation && !work &&
     facts.permissions === 0 && facts.questions === 0 && terminal > 0 &&
     confirmed === terminal && outcome;
+  // D91: keep every attended helper, plus grey helpers the user opened.
+  const helper =
+    !deleted && facts.helper && (verdict.status !== "none" || facts.opened)
+      ? HELPER_LAMP_ORDER.find((kind) =>
+        HELPER_LAMP_STATE[kind] === verdict.status
+      )
+      : undefined;
   return {
     ...verdict,
     rule,
     unseen: !deleted && unseen,
-    ...(!facts.helper ? { helper: undefined } : {}),
+    helper,
     ...(settled
       ? { settlement: { id: terminal, live: true, unseen, outcome: settled } }
       : {}),

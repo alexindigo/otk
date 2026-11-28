@@ -817,7 +817,12 @@ test("real metadata actions settle with their writes and replay original results
         scope: "subtree",
         sessionID: "tstv1-two",
       }),
-      { sessions: [], closed: ["tstv1-two"] },
+      { sessions: [] },
+    );
+    assert(
+      f.stores.seen.tokens().some(({ session, opened }) =>
+        session === "tstv1-two" && opened
+      ),
     );
     await execute("prefs.set", { key: "showCost", value: false });
     await execute("layout.patch", { rightCollapsed: false });

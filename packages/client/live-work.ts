@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createState } from "./state.ts";
 import {
+  type EntityLamp,
   type EntityState,
   HELPER_LAMP_ORDER,
   type HelperDisposition,
@@ -76,13 +77,17 @@ const helperLabels = {
   opened: { title: "Opened", singular: "opened", plural: "opened" },
 } as const;
 
-/** Display order and vocabulary shared by every form of the same counts. */
-export function helperCountParts(counts?: TaskHelpers["counts"]): readonly {
+interface HelperCountPart {
   kind: HelperDisposition;
   title: string;
   count: number;
   phrase: string;
-}[] {
+}
+
+/** Display order and vocabulary shared by every form of the same counts. */
+export function helperCountParts(
+  counts?: TaskHelpers["counts"],
+): readonly HelperCountPart[] {
   if (!counts) return [];
   return HELPER_LAMP_ORDER.flatMap((kind) => {
     const { title, singular, plural } = helperLabels[kind];
@@ -100,6 +105,29 @@ export function helperCountsLabel(
   return helperCountParts(counts).map(({ count, phrase }) =>
     `${count} ${phrase}`
   ).join(", ");
+}
+
+interface HelperRosterPart extends HelperCountPart {
+  ids: readonly string[];
+  lamp?: EntityLamp;
+}
+
+/** Decode the task owner's ordered roster, not the separately leased sessions.
+ * A helper row does not depend on a child entity being in the local window. */
+export function helperRoster(
+  helpers?: TaskHelpers,
+): readonly HelperRosterPart[] {
+  if (!helpers) return [];
+  let offset = 0;
+  return helperCountParts(helpers.counts).map((part) => {
+    const start = offset;
+    offset += part.count;
+    return {
+      ...part,
+      ids: helpers.ids.slice(start, offset),
+      lamp: helpers.lamps?.groups[part.kind],
+    };
+  });
 }
 
 /** One clock per published disposition; an earlier run cannot date a wait. */

@@ -484,6 +484,43 @@ test("D72 helpers acknowledge the published roster once and a newer run returns 
   }
 });
 
+test("D91 Clear acknowledges terminals without closing explicitly opened helpers", async () => {
+  const completed = row(success, { parentID: root, activity: run(20) });
+  const f = open(await fixture(), [row(root), completed, deliveredFailure]);
+  try {
+    for (const sessionID of [success, failure]) {
+      await f.rpc.dispatch("sessions.opened", { sessionID, opened: true });
+    }
+    assertEquals(
+      await f.rpc.dispatch("sessions.acknowledge", { scope: "helpers", task }),
+      {
+        sessions: [{ sessionID: success, terminal: 20 }],
+      },
+    );
+    assertEquals(f.state(success)?.state, "none");
+    assertEquals(f.state(failure)?.state, "none");
+    assertEquals(f.state(failure)?.outcome, "failed");
+    assertEquals(f.helpers()?.ids, [failure, success]);
+    assertEquals(f.helpers()?.counts.opened, 2);
+    assertEquals(
+      await f.rpc.dispatch("sessions.acknowledge", {
+        scope: "subtree",
+        sessionID: root,
+      }),
+      { sessions: [] },
+    );
+    assertEquals(f.helpers()?.ids, [failure, success]);
+    await f.rpc.dispatch("sessions.opened", {
+      sessionID: success,
+      opened: false,
+    });
+    assertEquals(f.helpers()?.ids, [failure]);
+    assertEquals(f.helpers()?.counts.opened, 1);
+  } finally {
+    f.close();
+  }
+});
+
 test("subtree acknowledgement covers its own run and all checkouts without settling a live permission", async () => {
   const f = open(await fixture(), [
     row(root, { activity: run(10) }),

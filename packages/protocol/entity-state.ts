@@ -39,6 +39,7 @@ export interface TaskHelpers {
   counts: Record<Exclude<HelperDisposition, "opened">, number> & {
     opened?: number;
   };
+  /** Concatenated in HELPER_LAMP_ORDER, with each group's length in counts. */
   ids: string[];
   /** The counted helpers only, not the entire ancestry task. */
   lamps?: {

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { activity, viewByUrl, visibleOnScreen } from "../../pages/sessions.ts";
+import {
+  activity,
+  sessionContext,
+  viewByUrl,
+  visibleOnScreen,
+} from "../../pages/sessions.ts";
 import { subagents } from "../../pages/crumbs.ts";
 
 test.use({ profile: "contract-sessions-hierarchy" });
@@ -133,12 +138,19 @@ test("sessions.working-inventory-ends-but-undelivered-trail-retains-helpers", {
   }
   await expect(crumb(helper)).toHaveCount(0);
   await expect(crumb(nested)).toHaveCount(0);
-  // D58/D72 still retire the unopened delivered helper. D76 retains only nested.
+  // D91 retains only the explicitly opened nested helper after delivery.
   await expect(inventory).toHaveAccessibleName("Subagents: 1 opened");
   await expect(agent(helper)).toHaveCount(0);
   await visibleOnScreen(agent(nested));
-  await page.getByRole("button", { name: "Clear finished", exact: true })
-    .click();
+  await expect(
+    page.getByRole("button", { name: "Clear finished", exact: true }),
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await state.product("layout.patch", {
+    rightCollapsed: false,
+    rightView: "sessions",
+  });
+  await sessionContext(page, `[data-session="${nested}"]`, "session.close");
   await expect(inventory).toHaveCount(0);
   await page.reload();
   await visibleOnScreen(crumb(root));
