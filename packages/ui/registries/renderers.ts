@@ -182,6 +182,7 @@ export interface PartProps {
   streaming: boolean;
   directory?: string;
   permissions: PermissionRequest[];
+  preparedTool?: { call: ToolCall; waiting: boolean };
   /** Legacy input; renderers measure their own available content width. */
   paneWidth?: number;
   onOpenChild(id: string): void;

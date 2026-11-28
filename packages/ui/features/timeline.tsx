@@ -7,7 +7,7 @@ import { useUiRegistries } from "../registries/context.tsx";
 import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
 import Timeline from "../components/Timeline.tsx";
 import { TimelineIcon } from "../components/ChromeIcons.tsx";
-import { messageFrames } from "../components/work-log.ts";
+import { messageFrames } from "../components/message-layout.ts";
 
 export function registerTimelinePanel(
   registry: SurfaceRegistry<PanelDefinition>,

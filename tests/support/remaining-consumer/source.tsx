@@ -61,8 +61,8 @@ export function mountSourceProbe() {
       return value;
     },
   }));
-  // D74: this standalone consumer supplies one fixed Work run. Only the
-  // registered part's source changes; no Work model or panel is under test.
+  // A single fixed Work run, not a second derivation. Only the registered
+  // part's source changes in this standalone public-API probe.
   const run = {
     key: workID,
     lane: "action" as const,
@@ -72,23 +72,37 @@ export function mountSourceProbe() {
     failed: false,
     ...time,
   };
-  const work = {
+  const work: NonNullable<Parameters<typeof Message>[0]["work"]> = {
     runs: {
       runs: [run],
       segments: [{
-        run: run.key,
-        lane: run.lane,
-        failed: run.failed,
-        live: run.live,
+        run: workID,
+        lane: "action",
+        failed: false,
+        live: false,
         weightMs: 1,
         title: run.label,
+        paint: { "is-live": false, "is-failed": false },
       }],
       actions: 1,
       failed: [],
       bookkeeping: [],
       trailingThoughts: [],
+      trailingRecords: [],
+      virtualKeys: [workID],
       summary: "Work log: 1 action",
-      runOf: (partID: string) => partID === workID ? workID : undefined,
+      actionText: "1 action",
+      retainTime: () => undefined,
+      liveElapsed: () => undefined,
+      rowTime: () => undefined,
+      row: () => undefined,
+      runAt: (key) => key === workID ? run : undefined,
+      sourceOf: () => undefined,
+      failureOf: () => undefined,
+      toolOf: () => undefined,
+      copyable: () => true,
+      recordedActivity: () => undefined,
+      runOf: (partID) => partID === workID ? workID : undefined,
     },
     shown: false,
     action: () => ({

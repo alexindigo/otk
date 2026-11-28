@@ -23,6 +23,7 @@ import {
   contentOwner,
   transcriptDisclosureIdentity,
   useContentIdentity,
+  useRecordPlacement,
 } from "../../features/transcript-context.tsx";
 
 export default function ToolFrame(props: {
@@ -38,6 +39,7 @@ export default function ToolFrame(props: {
 }): Element {
   const session = useOptionalSessionPorts();
   const parent = useContentIdentity();
+  const placement = useRecordPlacement();
   const failure = () => toolFailure(props.call);
   const identity = () => ({ ...parent, callID: props.call.callID });
   const identify = transcriptDisclosureIdentity();
@@ -50,13 +52,14 @@ export default function ToolFrame(props: {
   const hasContent = () => !!props.row?.extra || (props.hasContent?.() ?? true);
   const state = useDisclosure("tool", disclosure, input);
   const open = () => hasContent() && state.open();
-  ownedAction("tool.toggle", () => {
+  const toggle = () => {
     if (hasContent()) void state.set(!open());
-  });
+  };
+  ownedAction("tool.toggle", toggle);
   contentOwner(identity, {
     expanded: open,
     get toggle() {
-      return hasContent() ? () => void state.set(!open()) : undefined;
+      return hasContent() ? toggle : undefined;
     },
   });
   return (
@@ -66,6 +69,7 @@ export default function ToolFrame(props: {
           kind: "tool",
           data: {
             ...identity(),
+            placement,
             ...props.presentation?.copy,
             output: props.call.output,
           },

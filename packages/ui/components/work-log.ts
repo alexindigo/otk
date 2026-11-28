@@ -1,33 +1,48 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  Activity,
-  AssistantMessage,
-  Message,
-  Part,
-  PublicFailure,
-  TurnTiming,
-} from "@otk/protocol";
-import { TurnTimingAccumulator } from "@otk/protocol";
-import { isAssistantTerminal } from "@otk/protocol";
+import type { Part, PublicFailure } from "@otk/protocol";
+import { type Activity, isAssistantTerminal } from "@otk/protocol";
+import { agentSwatch } from "../theme/agent-color.ts";
 import {
   countLabel,
   elapsed,
-  foldRecords,
-  hasActiveRecord,
-  type RecordKindFold,
-  type TranscriptProjectionState,
+  metaList,
+  passiveRecord,
+  type TimeText,
   type TranscriptReply,
   UNKNOWN_TIME,
   workLogBookkeeping,
+  workRecordedActivity,
 } from "@otk/client";
-export { hasActiveRecord } from "@otk/client";
-export { createMessageLayout } from "./message-layout.ts";
 
 import type {
   PartPresentation,
+  ToolPresentation,
   WorkRunFacts,
   WorkTime,
 } from "../registries/renderers.ts";
+export interface PreparedWorkTool {
+  call: import("@otk/protocol").ToolCall;
+  preview: ToolPresentation;
+  waiting: boolean;
+}
+interface WorkRowFacts {
+  records: Part[];
+  thoughts: Part[];
+  source?: string;
+  waiting: boolean;
+  tool?: ToolPresentation;
+  changes?: ToolPresentation["changes"];
+  paint: { "is-failed": boolean; "is-running": boolean };
+  preview: { text: string; mono: boolean; summary?: string };
+}
+interface WorkRowTime {
+  duration?: TimeText;
+  extent?: {
+    x: number;
+    width: number;
+    thinking?: { x: number; width: number };
+  };
+}
 export interface WorkRun {
   key: string;
   lane: "thinking" | "action" | "delegation";
@@ -52,6 +67,8 @@ export interface WorkSegment {
   weightMs: number;
   title: string;
   agent?: string;
+  swatch?: string;
+  paint: { "is-live": boolean; "is-failed": boolean };
 }
 export interface WorkRuns {
   runs: WorkRun[];
@@ -61,23 +78,47 @@ export interface WorkRuns {
   live?: WorkRun;
   bookkeeping: Part[];
   trailingThoughts: string[];
+  trailingRecords: Part[];
   summary: string;
+  actionText: string;
+  failedText?: string;
+  retainTime(): (() => void) | undefined;
+  liveElapsed(): TimeText | undefined;
+  rowTime(id: string): WorkRowTime | undefined;
+  row(id: string): WorkRowFacts | undefined;
+  virtualKeys: string[];
+  runAt(key: string): WorkRun | undefined;
+  sourceOf(id: string): string | undefined;
+  failureOf(id: string): PublicFailure | undefined;
+  toolOf(part: Part): PreparedWorkTool | undefined;
+  copyable(): boolean;
+  recordedActivity(part: Part): Activity | undefined;
   runOf(partID: string): string | undefined;
 }
 export const WORK_STRIP_MAX_SEGMENTS = 60;
+
+export const workRunKey = (key: string) => `run:${key}`;
 
 interface RunInput {
   parts: readonly Part[];
   presentation: (part: Part) => PartPresentation;
   terminal: boolean;
+  segments?: TranscriptReply["segments"];
+  panelPresentation?: (part: Part) => PartPresentation;
+  prepareTool?: (part: Part) => PreparedWorkTool | undefined;
 }
 interface ModelInput {
   reply: (key: string) => TranscriptReply | undefined;
   replyKeys: () => readonly string[];
+  /** The transcript publication revision changes for a new or revised reply. */
+  replyRevision?: () => number;
   presentation: (part: Part) => PartPresentation;
   /** Change when preferences that affect the part presentation change. */
   presentationRevision?: () => unknown;
   now: () => number;
+  retainClock?: () => () => void;
+  panelPresentation?: RunInput["panelPresentation"];
+  prepareTool?: RunInput["prepareTool"];
 }
 
 export function workRuns(
@@ -103,18 +144,39 @@ export function createWorkModel(
       cached?.revision === reply.revision &&
       Object.is(cached.presentation, presentation)
     ) return cached.value;
-    const value = deriveWorkRuns({
-      parts: reply.message.parts,
-      presentation: input.presentation,
-      terminal: isAssistantTerminal(reply.message),
-    }, input.now);
+    const value = deriveWorkRuns(
+      {
+        parts: reply.message.parts,
+        presentation: input.presentation,
+        terminal: isAssistantTerminal(reply.message),
+        segments: reply.segments,
+        panelPresentation: input.panelPresentation,
+        prepareTool: input.prepareTool,
+      },
+      input.now,
+      input.retainClock,
+    );
     cache.set(reply, { revision: reply.revision, presentation, value });
     return value;
   };
+  let turnList:
+    | { revision: number; presentation: unknown; keys: string[] }
+    | undefined;
   return {
     runs,
-    turns: () =>
-      input.replyKeys().filter((key) => !!runs(key)?.segments.length),
+    turns() {
+      const revision = input.replyRevision?.();
+      const presentation = input.presentationRevision?.();
+      if (
+        revision !== undefined && turnList?.revision === revision &&
+        Object.is(turnList.presentation, presentation)
+      ) return turnList.keys;
+      const keys = input.replyKeys().filter((key) =>
+        !!runs(key)?.segments.length
+      );
+      if (revision !== undefined) turnList = { revision, presentation, keys };
+      return keys;
+    },
   };
 }
 
@@ -127,21 +189,50 @@ interface WorkRecord {
 }
 
 function deriveWorkRuns(
-  { parts, presentation, terminal }: RunInput,
+  {
+    parts,
+    presentation,
+    terminal,
+    segments: sources,
+    panelPresentation,
+    prepareTool,
+  }: RunInput,
   now: () => number,
+  retainClock?: () => () => void,
 ): WorkRuns {
   const bookkeeping: Part[] = [], records: WorkRecord[] = [];
   const latest = new Map<string, WorkRecord>();
+  const byID = new Map<string, Part>();
+  const sourceByID = new Map<string, string>();
+  for (const source of sources ?? []) {
+    for (const part of source.parts) sourceByID.set(part.id, source.messageID);
+  }
+  const recorded = new Map<string, Activity | undefined>();
+  const partFacts = new Map<string, PartPresentation>();
+  const panelFacts = new Map<string, PartPresentation>();
+  const presentPanel = (part: Part) => {
+    if (!panelPresentation) return partFacts.get(part.id)!;
+    const old = panelFacts.get(part.id);
+    if (old) return old;
+    const next = panelPresentation(part);
+    panelFacts.set(part.id, next);
+    return next;
+  };
   for (const part of parts) {
     const value = presentation(part);
+    byID.set(part.id, part);
+    partFacts.set(part.id, value);
     if (value.hidden) continue;
-    if (
-      workLogBookkeeping(part) ||
-      (value.activity?.fold &&
-        foldRecords([part], () => value.activity, () => false).visible
-            .length === 0)
-    ) {
+    const kind = workLogBookkeeping(part);
+    if (kind || passiveRecord(value.activity)) {
       bookkeeping.push(part);
+      recorded.set(
+        part.id,
+        workRecordedActivity(
+          kind,
+          presentPanel(part).activity,
+        ),
+      );
       continue;
     }
     if (!value.work) continue;
@@ -245,8 +336,53 @@ function deriveWorkRuns(
     )
   );
   const failed = runs.filter((run) => run.failed);
-  const count = countLabel(actions, "action") +
-    (failed.length ? `, ${failed.length} failed` : "");
+  const actionText = countLabel(actions, "action");
+  const failedText = failed.length ? `, ${failed.length} failed` : undefined;
+  const count = actionText + (failedText ?? "");
+  const timing = workTiming(runs, live, now);
+  const virtualRuns = new Map(runs.map((run) => [workRunKey(run.key), run]));
+  const rowFacts = new Map<string, WorkRowFacts>();
+  const preparedTools = new Map<string, PreparedWorkTool | undefined>();
+  const toolOf = (part: Part) => {
+    if (!prepareTool) return;
+    if (preparedTools.has(part.id)) return preparedTools.get(part.id);
+    const next = prepareTool(part);
+    preparedTools.set(part.id, next);
+    return next;
+  };
+  let copyable: boolean | undefined;
+  const readRow = (id: string): WorkRowFacts | undefined => {
+    const cached = rowFacts.get(id);
+    if (cached) return cached;
+    const run = virtualRuns.get(workRunKey(id));
+    if (!run) return;
+    const records = run.partIDs.map((id) => byID.get(id)!);
+    const tools = records.flatMap((part) => {
+      const value = toolOf(part);
+      return value ? [value] : [];
+    });
+    const tool = tools.length === 1 ? tools[0].preview : undefined;
+    const command = tool?.copy?.command;
+    const preview = tools.length
+      ? command ??
+        tools.map(({ preview }) => preview.target).filter(Boolean).join(", ")
+      : metaList(records.flatMap((part) => {
+        const activity = presentPanel(part).activity;
+        return [activity?.state?.label, activity?.detail].filter(Boolean);
+      }));
+    const value: WorkRowFacts = {
+      records,
+      thoughts: (run.thinkingIDs ?? []).map((id) => byID.get(id)!),
+      source: sourceByID.get(id),
+      waiting: tools.some(({ waiting }) => waiting),
+      tool: tools[0]?.preview,
+      changes: tool?.changes,
+      paint: { "is-failed": run.failed, "is-running": run.live },
+      preview: { text: preview, mono: !!command, summary: tool?.summary },
+    };
+    rowFacts.set(id, value);
+    return value;
+  };
   const labels = runs.map((run) => run.label + (run.failed ? " (failed)" : ""));
   return {
     runs,
@@ -256,9 +392,33 @@ function deriveWorkRuns(
     live,
     bookkeeping,
     trailingThoughts: thinking.map((thought) => thought.key),
+    trailingRecords: thinking.map((thought) => byID.get(thought.key)!),
     summary: `Work log: ${count}${
       labels.length ? `. ${labels.join("; ")}` : ""
     }`,
+    actionText,
+    failedText,
+    retainTime: () => live ? retainClock?.() : undefined,
+    ...timing,
+    row: readRow,
+    runAt: (key) => virtualRuns.get(key),
+    virtualKeys: [
+      ...virtualRuns.keys(),
+      ...(thinking.length ? ["thoughts"] : []),
+      ...(bookkeeping.length ? ["bookkeeping"] : []),
+    ],
+    sourceOf: (id) => sourceByID.get(id),
+    toolOf,
+    failureOf(id) {
+      const part = byID.get(id);
+      return part && presentPanel(part).failure;
+    },
+    copyable: () =>
+      copyable ??= parts.some((part) => {
+        const value = presentPanel(part);
+        return value.copyable ?? !!value.text;
+      }),
+    recordedActivity: (part) => recorded.get(part.id),
     runOf: (id) => runByPart.get(id),
   };
 }
@@ -267,13 +427,69 @@ function workDuration({ start, end }: WorkTime): number | undefined {
   if (start !== undefined && end !== undefined) return Math.max(0, end - start);
 }
 
+/** Clock projection is independent of reply identity, admission and selection. */
+function workTiming(
+  runs: readonly WorkRun[],
+  live: WorkRun | undefined,
+  now: () => number,
+) {
+  const byID = new Map(runs.map((run) => [run.key, run]));
+  let start = Infinity, knownEnd = -Infinity;
+  for (const run of runs) {
+    if (run.start !== undefined) {
+      start = Math.min(start, run.start - (run.thinkingMs ?? 0));
+    }
+    if (run.end !== undefined) knownEnd = Math.max(knownEnd, run.end);
+  }
+  return {
+    liveElapsed: () =>
+      live
+        ? elapsed(workDuration({ start: live.start, end: now() }) ?? 0)
+        : undefined,
+    rowTime(id: string): WorkRowTime | undefined {
+      const run = byID.get(id);
+      if (!run) return;
+      const at = live ? now() : undefined;
+      const end = at === undefined ? knownEnd : Math.max(knownEnd, at);
+      const finish = run.live ? at : run.end;
+      const duration = workDuration({ start: run.start, end: finish });
+      if (run.start === undefined || finish === undefined || !(start < end)) {
+        return {
+          duration: duration === undefined ? undefined : elapsed(duration),
+        };
+      }
+      const position = (time: number) => (100 * (time - start)) / (end - start);
+      const x = position(run.start);
+      const before = position(run.start - (run.thinkingMs ?? 0));
+      return {
+        duration: duration === undefined ? undefined : elapsed(duration),
+        extent: {
+          x,
+          width: Math.max(0, position(finish) - x),
+          thinking: run.thinkingMs
+            ? { x: before, width: x - before }
+            : undefined,
+        },
+      };
+    },
+  };
+}
+
 function workSegment(
   run: WorkRun,
   target: string,
   now: () => number,
 ): WorkSegment {
   const { lane, failed, live, label, start, end, agent } = run;
-  const value = { run: target, lane, failed, live, agent };
+  const value = {
+    run: target,
+    lane,
+    failed,
+    live,
+    agent,
+    swatch: agentSwatch(agent),
+    paint: { "is-live": live, "is-failed": failed },
+  };
   const title = (weight: number | undefined) =>
     `${label}, ${weight === undefined ? UNKNOWN_TIME : elapsed(weight).text}`;
   if (live) {
@@ -327,176 +543,4 @@ function compactSegments(segments: WorkSegment[]): WorkSegment[] {
     join(pair);
   }
   return segments;
-}
-export type { WorkTime } from "../registries/renderers.ts";
-export interface ReplyStart {
-  messageID: string;
-  turnID?: string;
-  timing?: TurnTiming;
-  outcomeTime?: import("@otk/protocol").OutcomeTime;
-  agent: string;
-  model?: AssistantMessage["model"];
-  time: AssistantMessage["time"];
-  continuation: boolean;
-}
-export interface PartGroup {
-  id: string;
-  parts: Part[];
-  work: boolean;
-  required?: boolean;
-  recordCounts?: RecordKindFold[];
-  workingMs?: number;
-  replyStart?: ReplyStart;
-}
-export interface PartFrame {
-  id: string;
-  parts: Part[];
-  transcript: boolean;
-}
-type FramedMessage = Pick<Message, "id" | "role" | "parts"> & {
-  origin?: Extract<Message, { role: "user" }>["origin"];
-};
-/** Provider context is visible content, never a user prompt or prompt action. */
-export function messageLayoutRole(
-  message: Pick<FramedMessage, "role" | "origin">,
-): "user" | "assistant" | "context" {
-  return message.role === "assistant"
-    ? "assistant"
-    : message.role === "user" && message.origin === undefined
-    ? "user"
-    : "context";
-}
-/** Feature-owned framing is separate from work grouping; mixed messages keep
- * ordinary adjacent content together without enclosing transcript markers. */
-export function partFrames(
-  parts: Part[],
-  presentation: (part: Part) => PartPresentation,
-  reply = false,
-): PartFrame[] {
-  const frames: PartFrame[] = [];
-  for (const part of parts) {
-    const value = presentation(part);
-    if (value.hidden) continue;
-    if (reply && value.work) continue;
-    const transcript = value.frame === "transcript",
-      previous = frames.at(-1);
-    if (!transcript && previous && !previous.transcript) {
-      previous.parts.push(part);
-    } else frames.push({ id: part.id, parts: [part], transcript });
-  }
-  return frames;
-}
-/** One presentation contract for transcript frames and prompt navigation. */
-export function messageFrames(
-  message: FramedMessage,
-  presentation: (part: Part) => PartPresentation,
-): {
-  frames: PartFrame[];
-  userBubble: boolean;
-  prompt: boolean;
-  copyable: boolean;
-} {
-  let copyable = false;
-  const frames = partFrames(message.parts, (part) => {
-    const value = presentation(part);
-    copyable ||= value.copyable ?? !!value.text;
-    return value;
-  }, message.role === "assistant");
-  const role = messageLayoutRole(message);
-  const userBubble = role === "user" &&
-    frames.some((frame) => !frame.transcript);
-  return {
-    copyable,
-    userBubble,
-    frames: frames.length || message.role === "user" ? frames : [{
-      id: message.id,
-      parts: [],
-      transcript: false,
-    }],
-    prompt: role === "user" && userBubble,
-  };
-}
-/** Layout groups follow feature contributions, never a central part-kind list. */
-export function partGroups(
-  parts: Part[],
-  presentation: (part: Part) => PartPresentation,
-  timingParts: readonly Part[] = parts,
-  replyStart?: (part: Part) => ReplyStart | undefined,
-): PartGroup[] {
-  const groups: PartGroup[] = [];
-  let work: PartGroup | undefined;
-  const markers: Activity[] = [];
-  for (const part of parts) {
-    const value = presentation(part);
-    if (value.hidden) continue;
-    if (value.work) {
-      const bookkeeping = workLogBookkeeping(part);
-      if (bookkeeping) {
-        if (bookkeeping === "step" && value.activity) {
-          markers.push(value.activity);
-        }
-        continue;
-      }
-      work ??= { id: part.id, parts: [], work: true };
-      work.parts.push(part);
-      if (value.required) work.required = true;
-    } else {groups.push({
-        id: part.id,
-        parts: [part],
-        work: false,
-        ...(value.prose ? { replyStart: replyStart?.(part) } : {}),
-        ...(value.required ? { required: true } : {}),
-      });}
-  }
-  if (work) {
-    if (markers.length) {
-      work.recordCounts = foldRecords(markers, (activity) =>
-        activity, () => false).folds;
-    }
-    const workingMs = segmentWorkingTime(work.parts, presentation, timingParts);
-    if (workingMs !== undefined) work.workingMs = workingMs;
-    groups.push(work);
-  }
-  return groups;
-}
-export const segmentWorkingTime = (
-  parts: readonly Part[],
-  presentation: (part: Part) => PartPresentation,
-  timingParts: readonly Part[] = parts,
-) => {
-  const own = parts.flatMap((part) => {
-    const timing = presentation(part).timing;
-    return timing ? [timing] : [];
-  });
-  if (!own.length) return;
-  return TurnTimingAccumulator.segment([
-    ...own.filter((timing) => !timing.waitsForUser),
-    ...timingParts.flatMap((part) => {
-      const timing = presentation(part).timing;
-      return timing?.waitsForUser ? [timing] : [];
-    }),
-  ]);
-};
-export { timingExplanation, workingTimeValue } from "@otk/client";
-/** One progress owner for the active turn, borrowing canonical queue membership. */
-export function activeProgressRecord(
-  { messageIDs, messagesByID, queuedIDs }: Pick<
-    TranscriptProjectionState,
-    "messageIDs" | "messagesByID" | "queuedIDs"
-  >,
-): string | undefined {
-  let record: string | undefined;
-  for (let i = messageIDs.length - 1; i >= 0; i--) {
-    const message = messagesByID[messageIDs[i]];
-    if (!message) break;
-    if (message.role === "user") {
-      if (queuedIDs.has(message.id)) continue;
-      break;
-    }
-    if (message.role === "assistant" && !isAssistantTerminal(message)) {
-      return undefined;
-    }
-    if (!record && hasActiveRecord(message)) record = message.id;
-  }
-  return record;
 }

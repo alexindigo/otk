@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type ActionControl, countLabel, elapsed } from "@otk/client";
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import type { ActionControl } from "@otk/client";
+import { createEffect, For, onCleanup, Show } from "solid-js";
 import { WorkLogIcon } from "./ChromeIcons.tsx";
 import { MetaItem, MetaRow } from "./ChromeMeta.tsx";
-import { agentSwatch } from "../theme/agent-color.ts";
-import type { WorkRuns, WorkSegment } from "./work-log.ts";
+import type { WorkRuns } from "./work-log.ts";
 import ActionButton from "./ActionButton.tsx";
 import { location } from "./selection.ts";
 import TimeText from "./TimeText.tsx";
@@ -17,20 +16,10 @@ export default function WorkStrip(props: {
   action(run?: string): ActionControl;
   onFeedback?: Parameters<typeof ActionButton>[0]["onFeedback"];
 }): import("solid-js").Element {
-  const [now, setNow] = createSignal(Date.now());
-  createEffect(() => !!props.runs.live, (live) => {
-    if (!live) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    onCleanup(() => clearInterval(timer));
+  createEffect(() => props.runs, (runs) => {
+    const release = runs.retainTime();
+    if (release) onCleanup(release);
   });
-  const segmentValue = <T extends "weightMs" | "title">(
-    segment: WorkSegment,
-    key: T,
-  ): WorkSegment[T] => {
-    if (segment.live) now();
-    return segment[key];
-  };
   return (
     <ActionButton
       location={location({
@@ -62,15 +51,16 @@ export default function WorkStrip(props: {
         <For each={props.runs.segments}>
           {(segment) => (
             <span
-              class={["otk-work-strip-segment", `is-${segment.lane}`, {
-                "is-live": segment.live,
-                "is-failed": segment.failed,
-              }]}
+              class={[
+                "otk-work-strip-segment",
+                `is-${segment.lane}`,
+                segment.paint,
+              ]}
               data-run={segment.run}
-              title={segmentValue(segment, "title")}
+              title={segment.title}
               style={{
-                "--work-weight": segmentValue(segment, "weightMs"),
-                "--work-agent-color": agentSwatch(segment.agent),
+                "--work-weight": segment.weightMs,
+                "--work-agent-color": segment.swatch,
               }}
             />
           )}
@@ -81,10 +71,10 @@ export default function WorkStrip(props: {
           when={props.runs.live}
           fallback={
             <MetaItem rank={1}>
-              {countLabel(props.runs.actions, "action")}
-              <Show when={props.runs.failed.length}>
+              {props.runs.actionText}
+              <Show when={props.runs.failedText}>
                 <span class="otk-work-strip-failed">
-                  , {props.runs.failed.length} failed
+                  {props.runs.failedText}
                 </span>
               </Show>
             </MetaItem>
@@ -96,7 +86,7 @@ export default function WorkStrip(props: {
                 {run().label}
               </span>
               <MetaItem rank={1}>
-                <TimeText time={elapsed(Math.max(0, now() - run().start!))} />
+                <TimeText time={props.runs.liveElapsed()!} />
               </MetaItem>
             </>
           )}

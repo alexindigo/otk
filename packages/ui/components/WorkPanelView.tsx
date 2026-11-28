@@ -2,12 +2,10 @@
 import {
   type ActionControl,
   collectionState,
-  countLabel,
+  messageOutcomeAt,
   messagePresentation,
   messageTimeValue,
-  sessionKey,
   sessionResult,
-  type TranscriptReply,
 } from "@otk/client";
 import { createMemo, type Element, Show } from "solid-js";
 import { useCommandPorts } from "../keyboard/context.tsx";
@@ -18,6 +16,7 @@ import {
   replySourceIncomplete,
   TranscriptRecords,
 } from "../features/transcript-context.tsx";
+import { replyCopyTarget } from "../features/content-target.ts";
 import { contextTarget } from "./context-target.ts";
 import { ChevronIcon } from "./ChromeIcons.tsx";
 import ActionButton from "./ActionButton.tsx";
@@ -29,6 +28,7 @@ import ProgressStatus from "./ProgressStatus.tsx";
 import TimeValue from "./TimeValue.tsx";
 import WorkRunList from "./WorkRunList.tsx";
 import type { WorkRuns } from "./work-log.ts";
+import { sessionOpenControl } from "./session-open.ts";
 import "./WorkPanelView.css" with { type: "text" };
 
 type Report = NonNullable<Parameters<typeof ActionButton>[0]["onFeedback"]>;
@@ -72,10 +72,10 @@ function WorkTurnHeader(props: {
         <MetaRow whole>
           <MetaItem rank={1} required>
             <ChromeMeta>
-              {countLabel(props.work.actions, "action")}
-              <Show when={props.work.failed.length}>
+              {props.work.actionText}
+              <Show when={props.work.failedText}>
                 <span class="otk-work-failed">
-                  {`, ${props.work.failed.length} failed`}
+                  {props.work.failedText}
                 </span>
               </Show>
             </ChromeMeta>
@@ -104,56 +104,24 @@ export default function WorkPanelView(): Element {
   const session = () => shell.selection();
   const prefs = () => shell.toggles.state.prefs;
   const records = () => shell.transcript.records?.();
-  const model = () => session() && shell.work.model(session()!);
-  const turns = createMemo(() => model()?.turns() ?? []);
-  const shown = createMemo(() => {
-    const selected = session();
-    if (!selected) return;
-    const latest = turns().at(-1);
-    return shell.work.panel.shown(
-      sessionKey(selected.sidecarId, selected.sessionID),
-      turns(),
-      latest ? model()?.runs(latest)?.live?.key : undefined,
-    );
-  });
-  const reply = () => {
-    const turn = shown()?.turn;
-    return turn ? records()?.state.repliesByID[turn] : undefined;
-  };
-  const work = () => {
-    const turn = shown()?.turn;
-    return turn ? model()?.runs(turn) : undefined;
-  };
+  const read = shell.work.read;
+  const shown = () => read()?.shown;
+  const reply = () => read()?.reply;
+  const work = () => read()?.runs;
   const entry = () => {
     const selected = session();
     return selected && shell.entry(selected.sidecarId, selected.sessionID);
-  };
-  const clock = () => {
-    const outcome = display()?.time?.outcome;
-    return outcome?.state === "known" ? outcome.at : undefined;
   };
   const display = createMemo(() => {
     const message = reply()?.message;
     return message &&
       messagePresentation(message, sessionResult(entry(), message));
   });
-  const title = (value: TranscriptReply) => {
-    const message = value.message;
-    const prompt = message.role === "assistant" && message.replyTo
-      ? records()?.state.messagesByID[message.replyTo]
-      : undefined;
-    for (const part of prompt?.parts ?? []) {
-      const text = parts.presentation(part, prefs()).text?.trim();
-      if (text) return text.split(/\r?\n/, 1)[0];
-    }
-    return "Reply";
-  };
   const run = (id: string, args?: unknown) =>
     void commands.run(id, args).catch((cause) => shell.reportFailure?.(cause));
   const target = () => ({ ...session(), label: entry()?.title });
   const child = (sessionID: string) =>
-    commands.control("session.child", sessionID, {
-      target: { ...target(), sessionID },
+    sessionOpenControl(commands, sessionID, entry()?.title ?? "", undefined, {
       shown: () => session()?.sessionID === sessionID,
       unshown: "The child session was not opened.",
       recovery: "Try opening the session again.",
@@ -189,24 +157,18 @@ export default function WorkPanelView(): Element {
     const value = reply()!;
     const owner = records()!;
     const preferences = prefs();
-    const copyable =
-      replySourceIncomplete(owner, value, shell.transcript.exhausted()) ||
-      value.message.parts.some((part) => {
-        const facts = parts.presentation(part, preferences);
-        return facts.copyable ?? !!facts.text;
-      });
     return {
       kind: "reply",
-      data: {
-        ...identity(),
-        source: copyable
-          ? () =>
-            owner.source(
-              value.message.id,
-              (part) => parts.presentation(part, preferences).text,
-            )
-          : undefined,
-      },
+      data: replyCopyTarget(
+        identity(),
+        replySourceIncomplete(owner, value, shell.transcript.exhausted()) ||
+          !!work()?.copyable(),
+        () =>
+          owner.source(
+            value.message.id,
+            (part) => parts.presentation(part, preferences).text,
+          ),
+      ),
     };
   });
   return (
@@ -244,10 +206,10 @@ export default function WorkPanelView(): Element {
         {(owner) => (
           <div class="otk-work-panel-reply" ref={replyTarget}>
             <WorkTurnHeader
-              title={title(reply()!)}
+              title={read()!.title}
               work={work()!}
               time={messageTimeValue(display()?.time)}
-              at={clock()}
+              at={messageOutcomeAt(display()?.time)}
               previous={step(-1, "Previous reply")}
               next={step(1, "Next reply")}
               reply={commands.control("work.reply", undefined, {
@@ -258,7 +220,7 @@ export default function WorkPanelView(): Element {
               })}
               onFeedback={onFeedback}
             />
-            <Show when={JSON.stringify([session(), shown()?.turn])} keyed>
+            <Show when={read()?.mountKey} keyed>
               {(_key) => (
                 <TranscriptRecords
                   interaction={owner().interaction}

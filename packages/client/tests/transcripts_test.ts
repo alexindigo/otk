@@ -138,7 +138,7 @@ const policy = {
   concurrency: 4,
 };
 
-Deno.test("work-log intent outlives step removal but not deletion of the reply", async () => {
+Deno.test("activity disclosure intent outlives step removal but not deletion of the reply", async () => {
   const f = fixture(policy);
   try {
     f.owner.setDemand({
