@@ -98,3 +98,17 @@ export function readPrimary(scope: Page | Locator): Promise<PrimaryFact[]> {
   const root = "mainFrame" in scope ? scope.locator(":root") : scope;
   return root.evaluate(primaryFacts, [PRIMARY_ACTION, PRIMARY_HOSTS] as const);
 }
+/** Slot geometry stays put even when the whole composer grows or docks. */
+export function primarySlot(button: Locator) {
+  return button.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    const toolbar = element.closest(".otk-prompt-actions")!
+      .getBoundingClientRect();
+    return {
+      width: box.width,
+      height: box.height,
+      left: box.left - toolbar.left,
+      top: box.top - toolbar.top,
+    };
+  });
+}

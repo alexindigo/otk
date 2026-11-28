@@ -80,6 +80,8 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
         above: bounds.top - pane.top,
         below: pane.bottom - bounds.bottom,
         inset: route.left - frame.left,
+        left: frame.left - pane.left,
+        right: pane.right - frame.right,
       };
     });
   for (
@@ -145,7 +147,7 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
   await state.queue(["First reply"]);
   await input.fill("Hello from the centred composer");
   const was = await input.elementHandle();
-  const inset = (await geometry()).inset;
+  const centred = await geometry();
   await sendPrompt(page);
   await expect(pane).not.toHaveClass(/\bis-empty\b/);
   await expect(
@@ -155,7 +157,10 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
   ).toBeVisible();
   await expect.poll(async () => Math.abs((await geometry()).below))
     .toBeLessThanOrEqual(1);
-  expect((await geometry()).inset).toBeCloseTo(inset, 0);
+  const docked = await geometry();
+  expect(docked.inset).toBeCloseTo(centred.inset, 0);
+  expect(Math.abs(docked.left - centred.left)).toBeLessThanOrEqual(1);
+  expect(Math.abs(docked.right - centred.right)).toBeLessThanOrEqual(1);
   expect(await input.evaluate((now, before) => now === before, was)).toBe(true);
   await expect(input).toBeFocused();
   await page.screenshot({ path: info.outputPath("sent-narrow-stone.png") });
