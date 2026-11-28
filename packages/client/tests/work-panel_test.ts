@@ -1,10 +1,36 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { WorkPanel } from "../work-panel.ts";
+import { ManualClock } from "../../../tests/support/manual-clock.ts";
+import { createWorkClock, WorkPanel } from "../work-panel.ts";
 
 const scope = "local/session";
 const older = "reply:first", latest = "reply:second", newer = "reply:third";
 const turns = [older, latest];
+
+Deno.test("Work clock publishes immediately, shares one timer, and releases it", () => {
+  const time = new ManualClock();
+  using _timers = time.install();
+  const samples: number[] = [];
+  const clock = createWorkClock((now) => samples.push(now));
+  assertEquals(time.pending, 0);
+  const strip = clock.retain();
+  const pane = clock.retain();
+  assertEquals([samples.length, time.pending], [1, 1]);
+  strip();
+  strip();
+  time.advanceTo(999);
+  assertEquals(samples.length, 1);
+  time.advanceTo(1000);
+  assertEquals(samples.length, 2);
+  pane();
+  assertEquals(time.pending, 0);
+  const reopened = clock.retain();
+  assertEquals([samples.length, time.pending], [3, 1]);
+  clock.stop();
+  reopened();
+  clock.retain()();
+  assertEquals([samples.length, time.pending], [3, 0]);
+});
 
 Deno.test("WorkPanel follows the latest reply with work by default", () => {
   const panel = new WorkPanel();

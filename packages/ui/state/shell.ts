@@ -20,6 +20,7 @@ import {
   createSessionRevert,
   createShellNavigation,
   createTranscriptScopes,
+  createWorkClock,
   type CurrentClient,
   type Disclosures,
   type DraftRecovery,
@@ -203,21 +204,8 @@ export function createShellState(
     (scope) => panel.retire(scope),
   );
   const [workNow, setWorkNow] = createSignal<number>();
-  let workTimer: ReturnType<typeof setInterval> | undefined, workReaders = 0;
-  const stopWorkClock = () => {
-    clearInterval(workTimer);
-    workTimer = undefined;
-  };
-  const retainWorkClock = () => {
-    if (++workReaders === 1) {
-      setWorkNow(Date.now());
-      workTimer = setInterval(() => setWorkNow(Date.now()), 1000);
-    }
-    return () => {
-      if (--workReaders === 0) stopWorkClock();
-    };
-  };
-  onCleanup(stopWorkClock);
+  const workClock = createWorkClock(setWorkNow);
+  onCleanup(workClock.stop);
   const workModels = new WeakMap<
     TranscriptOwner,
     ReturnType<typeof createWorkModel>
@@ -280,7 +268,7 @@ export function createShellState(
           return revision;
         },
         now: () => workNow() ?? Date.now(),
-        retainClock: retainWorkClock,
+        retainClock: workClock.retain,
       });
       workModels.set(transcript, model);
     }

@@ -19,6 +19,40 @@ type SelectionState = {
   choices: Record<string, (WorkChoice & { runTurn?: string }) | undefined>;
 };
 
+/** One tab-lifetime clock shared by live Work surfaces, idle with no readers. */
+export function createWorkClock(publish: (now: number) => void): {
+  retain(): () => void;
+  stop(): void;
+} {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let readers = 0;
+  let stopped = false;
+  const clear = () => {
+    clearInterval(timer);
+    timer = undefined;
+  };
+  const tick = () => publish(Date.now());
+  return {
+    retain() {
+      if (stopped) return () => {};
+      if (++readers === 1) {
+        tick();
+        timer = setInterval(tick, 1000);
+      }
+      let retained = true;
+      return () => {
+        if (!retained) return;
+        retained = false;
+        if (--readers === 0) clear();
+      };
+    },
+    stop() {
+      stopped = true;
+      clear();
+    },
+  };
+}
+
 /** Tab-lifetime selection, independent of the layout and transcript owners. */
 export class WorkPanel {
   #store: StateStore<SelectionState>;
