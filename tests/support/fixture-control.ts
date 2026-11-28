@@ -231,6 +231,7 @@ export interface Commands {
       | "summarize"
       | "tabs-pin"
       | "delivery-helpers"
+      | "foreign-helper-project"
       | "header-shells"
       | "helper-dispositions"
       | "helper-review"
@@ -463,6 +464,7 @@ export function request(value: unknown): ControlRequest {
           "summarize",
           "tabs-pin",
           "delivery-helpers",
+          "foreign-helper-project",
           "header-shells",
           "helper-dispositions",
           "helper-review",
