@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -144,6 +146,80 @@ test(
         ".otk-messages .otk-work-log, .otk-messages .otk-work-fold, .otk-messages [data-tool]",
       ),
     ).toHaveCount(0);
+  },
+);
+
+test(
+  "messages.work-panel.repeated-failures",
+  tags,
+  async ({ isolatedState: state, page }) => {
+    const session = await start(state, page);
+    // The release marker lives beside the leased project, not in its snapshots.
+    const marker = join(state.directory, "..", ".release-third-attempt");
+    const attempt = (n: number, command = `: attempt-${n}; exit 7`) =>
+      state.controller.call("queueScript", {
+        lease: state.lease.lease,
+        chunks: [],
+        tool: {
+          name: "bash",
+          input: { command, description: `Attempt ${n}` },
+        },
+      });
+    await attempt(1);
+    await attempt(2);
+    // V1 may dispatch a tool before the provider sends its finish chunk. Hold
+    // the actual command in the leased workspace, not the provider's response.
+    await attempt(
+      3,
+      `timeout 60s sh -c 'until test -f ${
+        JSON.stringify(marker)
+      }; do sleep .1; done' && : attempt-3 && exit 7`,
+    );
+    const answer = "All three attempts exited with code 7.";
+    await state.queue([answer]);
+    await prompt(page, "Try the failing command three times.");
+    const reply = page.locator('.otk-messages [data-role="assistant"]');
+    await expect(strips(page).last()).toHaveAccessibleName(/2 failed/, {
+      // This joins two native continuations; it is not a UI timing assertion.
+      timeout: 45_000,
+    });
+    await expect(reply.getByRole("alert")).toHaveCount(1);
+    const caption = /^\S+ failed: Exited with code 7 x[23]$/;
+    const trigger = reply.getByRole("button", { name: caption });
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await trigger.press("ArrowRight");
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    const regionID = await trigger.getAttribute("aria-controls");
+    const details = page.locator(`[id=${JSON.stringify(regionID)}]`);
+    await expect(details.getByRole("alert")).toHaveCount(2);
+    await expect(details.getByRole("alert").first()).toContainText("Attempt 1");
+    await expect(details.getByRole("alert").last()).toContainText("Attempt 2");
+
+    await writeFile(marker, "");
+    await settledNativeReply(state, session, answer);
+    await expect(trigger).toContainText("x3");
+    await expect(trigger).toHaveAttribute("aria-controls", regionID!);
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await expect(trigger).toBeFocused();
+    await expect(details.getByRole("alert")).toHaveCount(3);
+    await expect(details.getByRole("alert").last()).toContainText("Attempt 3");
+    await trigger.press("ArrowLeft");
+    await expect(details).toBeHidden();
+    await expect(reply.getByRole("alert")).toHaveCount(1);
+    await reply.getByRole("button", { name: "Show in Work log" }).click();
+
+    const row = rows(page);
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveClass(/\bis-selected\b/);
+    const logTrigger = row.getByRole("button", { name: caption });
+    await expect(logTrigger).toHaveAttribute("aria-expanded", "false");
+    await logTrigger.click();
+    const records = row.locator("[data-tool=bash]");
+    await expect(records).toHaveCount(3);
+    for (let i = 0; i < 3; i++) {
+      await expect(records.nth(i)).toContainText(`attempt-${i + 1}`);
+    }
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
   },
 );
 
