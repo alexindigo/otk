@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../../fixtures/evidence.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
 
@@ -94,25 +95,24 @@ test(
     await page.goto(`${state.url}/#/local/${native.id}`);
     // Style8 removed the duplicate banner. The sole Notifications presentation
     // retains FP1's entire action/target/reason/accessibility contract.
-    const failure = page.getByRole("region", {
-      name: "Notifications",
-      exact: true,
-    })
-      .locator(".otk-toast .otk-failure-content").filter({
-        hasText: "Opening session link failed",
-      });
-    await expect(failure).toHaveCount(1);
-    await expect(failure).toHaveAttribute("role", "alert");
-    await expect(failure).toHaveAccessibleName(
-      /^Opening session link failed for OTK:/,
+    const reason =
+      "This session link is from an older version. Open Sessions to choose a session.";
+    const { card } = await expectOtkNotice(page, {
+      title: "Opening session link failed",
+      kind: "error",
+      lifetime: "sticky",
+      reason,
+      inspectDetails: async (details) => {
+        await expect(details.locator(".otk-toast-details > p")).toHaveText([
+          "OTK",
+          reason,
+          "No diagnostic ID supplied",
+        ]);
+      },
+    });
+    await expect(card.getByRole("alert")).toHaveAccessibleName(
+      `Opening session link failed: ${reason}`,
     );
-    await expect(failure).toContainText("Opening session link failed");
-    await expect(failure.locator(".otk-failure-target")).toHaveText("OTK");
-    await expect(failure).toContainText(
-      "This session link is from an older version. Open Sessions to choose a session.",
-    );
-    // The compatibility reason already names the next step; do not invent another.
-    await expect(failure.locator(".otk-failure-recovery")).toHaveCount(0);
     expect(
       frames.sent.some(({ frame }) =>
         frame.params?.sessionID === native.id || frame.sessionID === native.id
