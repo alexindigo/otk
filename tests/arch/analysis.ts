@@ -2,6 +2,7 @@
 import { literal, nodes, parse, property, type t } from "./syntax.ts";
 
 type Binding = {
+  declaration: t.Identifier;
   scope: t.Node;
   value?: t.Node;
   suffix?: (string | t.Node)[];
@@ -9,6 +10,9 @@ type Binding = {
   module?: string;
   exportName?: string;
   written?: boolean;
+  mutable?: boolean;
+  callable?: t.FunctionDeclaration | t.FunctionExpression;
+  pattern?: { value: t.Node; keys: (string | t.Node)[] };
 };
 const functions = new Set([
   "FunctionDeclaration",
@@ -41,25 +45,9 @@ export class Source {
   readonly bindings = new Map<string, Binding[]>();
   constructor(readonly text: string, readonly path = "fixture.tsx") {
     this.tree = parse(text, path);
-    this.all = [...nodes(this.tree)];
-    for (const node of this.all) {
-      for (const [key, value] of Object.entries(node)) {
-        if (
-          [
-            "comments",
-            "leadingComments",
-            "trailingComments",
-            "innerComments",
-            "errors",
-          ].includes(key)
-        ) continue;
-        for (const child of Array.isArray(value) ? value : [value]) {
-          if (
-            child && typeof child === "object" && typeof child.type === "string"
-          ) this.parent.set(child, node);
-        }
-      }
-    }
+    this.all = [
+      ...nodes(this.tree, (child, parent) => this.parent.set(child, parent)),
+    ];
     for (const node of this.all) {
       if (node.type === "ImportDeclaration") {
         for (const specifier of node.specifiers) {
@@ -91,7 +79,19 @@ export class Source {
             scope = this.scope(scope);
           }
         }
-        this.bind(node.id, scope, node.init ?? undefined);
+        this.bind(
+          node.id,
+          scope,
+          node.init ?? undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            mutable:
+              (this.parent.get(node) as t.VariableDeclaration).kind !== "const",
+          },
+        );
       } else if (
         node.type === "FunctionDeclaration" ||
         node.type === "FunctionExpression" ||
@@ -103,6 +103,12 @@ export class Source {
           this.bind(
             node.id,
             node.type === "FunctionExpression" ? node : this.scope(node),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { callable: node },
           );
         }
         for (const param of node.params) this.bind(param, node);
@@ -165,10 +171,20 @@ export class Source {
     imported?: string,
     module?: string,
     exportName?: string,
+    extra: Pick<Binding, "mutable" | "callable" | "pattern"> = {},
   ): void {
     if (pattern.type === "Identifier") {
       const entries = this.bindings.get(pattern.name) ?? [];
-      entries.push({ scope, value, suffix, imported, module, exportName });
+      entries.push({
+        declaration: pattern,
+        scope,
+        value,
+        suffix,
+        imported,
+        module,
+        exportName,
+        ...extra,
+      });
       this.bindings.set(pattern.name, entries);
     } else if (pattern.type === "AssignmentPattern") {
       // A default is conditional on an unknown caller/property value. Neither
@@ -187,19 +203,41 @@ export class Source {
             scope,
             key === undefined ? undefined : value,
             key === undefined ? undefined : [...suffix ?? [], key],
+            undefined,
+            undefined,
+            undefined,
+            extra,
           );
         } else this.bind(item.argument, scope);
       }
     } else if (pattern.type === "ArrayPattern") {
-      for (const item of pattern.elements) if (item) this.bind(item, scope);
+      pattern.elements.forEach((item, i) => {
+        if (item) {
+          this.bind(
+            item,
+            scope,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            value
+              ? {
+                ...extra,
+                pattern: { value, keys: [...suffix ?? [], String(i)] },
+              }
+              : extra,
+          );
+        }
+      });
     }
   }
   binding(name: string, at: t.Node): Binding | undefined {
+    const bindings = this.bindings.get(name);
+    if (!bindings) return;
     let current: t.Node | undefined = at;
     while (current) {
-      const found = this.bindings.get(name)?.findLast((item) =>
-        item.scope === current
-      );
+      const found = bindings.findLast((item) => item.scope === current);
       if (found) return found;
       current = this.parent.get(current);
     }
@@ -219,6 +257,14 @@ export class Source {
       ) ?? [];
     return fields.every((field): field is string => field !== undefined)
       ? fields
+      : undefined;
+  }
+  /** Unlike diagnostic spelling, an origin stops at uncertain writes. */
+  origin(node: t.Identifier | t.JSXIdentifier): Binding | undefined {
+    const binding = this.binding(node.name, node);
+    return binding && !binding.mutable && !binding.written &&
+        this.initialized(binding, node)
+      ? binding
       : undefined;
   }
   value(
@@ -406,9 +452,16 @@ export class Source {
 /** Shared recursive inventory. Dependency boundaries also cover test consumers;
  * ownership policies use the production-only projection below. */
 export async function sourceInventory(
-  { root = new URL("../../", import.meta.url), tests = false }: {
+  {
+    root = new URL("../../", import.meta.url),
+    tests = false,
+    directories,
+    include,
+  }: {
     root?: URL;
     tests?: boolean;
+    directories?: string[];
+    include?: (path: string) => boolean;
   } = {},
 ): Promise<Map<string, string>> {
   const files = new Map<string, string>();
@@ -426,13 +479,18 @@ export async function sourceInventory(
         directory,
       );
       if (entry.isDirectory) await read(url, path + "/");
-      else if (/\.(?:[cm]?[jt]sx?|css)$/.test(entry.name)) {
+      else if (
+        (include ?? ((path) => /\.(?:[cm]?[jt]sx?|css)$/.test(path)))(path)
+      ) {
+        if (include && !entry.isFile) {
+          throw new Error(`Expected ordinary source file: ${path}`);
+        }
         files.set(path, await Deno.readTextFile(url));
       }
     }
   }
   for (
-    const directory of [
+    const directory of directories ?? [
       "packages/",
       "core/",
       "web/src/",
@@ -441,7 +499,7 @@ export async function sourceInventory(
   ) {
     await read(new URL(directory, root), directory);
   }
-  for (const path of ["main.ts", "application.ts"]) {
+  for (const path of directories ? [] : ["main.ts", "application.ts"]) {
     files.set(path, await Deno.readTextFile(new URL(path, root)));
   }
   return files;
