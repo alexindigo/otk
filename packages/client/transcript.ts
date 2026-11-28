@@ -199,7 +199,9 @@ export function createTranscript(
   const reportNotices = (info: ContentSession) => {
     for (const notice of info.notices ?? []) {
       reportOperation?.(operationFailure(new RequestFailure(notice), {
-        facts: { target: { ...target, directory: info.directory, label: info.title } },
+        facts: {
+          target: { ...target, directory: info.directory, label: info.title },
+        },
         severity: "quiet",
       }));
     }

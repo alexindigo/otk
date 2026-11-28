@@ -108,7 +108,12 @@ export class NotificationHub {
   publish(input: Note): Note {
     return this.#publish(input, true);
   }
-  #publish(input: Note, fresh: boolean, dismissed?: ReadonlySet<string>, previous?: ActiveNote): Note {
+  #publish(
+    input: Note,
+    fresh: boolean,
+    dismissed?: ReadonlySet<string>,
+    previous?: ActiveNote,
+  ): Note {
     if (!previous) this.retract(input.id);
     const location = input.location ??
       (input.sessionRef && this.locate?.(input.sessionRef, input.operation));
@@ -199,7 +204,8 @@ export class NotificationHub {
     for (const active of this.#notes.values()) {
       if (
         (active.note.sessionRef?.sidecar === sidecar ||
-          active.note.operation?.sidecarId === sidecar) && !preserve?.(active.note)
+          active.note.operation?.sidecarId === sidecar) &&
+        !preserve?.(active.note)
       ) {
         this.retract(active.note.id);
       }

@@ -98,10 +98,16 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
   const path = page.locator(
     `${toast(sessions[7].id)} .otk-permission-compact .otk-path`,
   );
+  const details = page.locator(toast(sessions[7].id)).getByRole("button", {
+    name: "Details",
+    exact: true,
+  });
+  await details.click();
   await expect(path).toHaveAttribute("title", longCommand);
   expect(await path.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
     true,
   );
+  await details.click();
   const measurements = [];
   const stage = page.locator(".otk-transcript-stage");
   for (const width of [600, 1280]) {

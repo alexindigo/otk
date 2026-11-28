@@ -34,7 +34,9 @@ export function RevertSendChoice(
     <Show when={choice()}>
       {(pending) => (
         <div class="otk-permanence-choice">
-          <ComposerNoticeRow>Sending makes the revert permanent</ComposerNoticeRow>
+          <ComposerNoticeRow>
+            Sending makes the revert permanent
+          </ComposerNoticeRow>
           <ComposerNoticeRow>
             <FittedActions
               items={[

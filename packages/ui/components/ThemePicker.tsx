@@ -25,7 +25,8 @@ export default function ThemePicker(props: {
     ),
     [pending, setPending] = createSignal(false);
   const report = useOperationReporter();
-  const fail = (cause: unknown) => report(cause, { actionLabel: "Saving theme" });
+  const fail = (cause: unknown) =>
+    report(cause, { actionLabel: "Saving theme" });
   let active = true, preview: ReturnType<ThemeEngine["preview"]> | undefined;
   retainForReload("theme-picker", {
     snapshot: selected,

@@ -7,18 +7,17 @@ import {
   type EntryChanges,
   LOCAL_SIDECAR,
   type Note,
-  notificationFailure,
   NotificationHub,
   notificationPolicy,
   NotificationTriggers,
+  oldestPermission,
   operationFailure,
   operationFailureNote,
   type OperationReportPort,
-  oldestPermission,
   permissionNoteDetail,
   permissionVisible,
-  requestIdle,
   RequestFailure,
+  requestIdle,
   type Selection,
   serverNote,
   type ServerResources,
@@ -115,7 +114,9 @@ export function applicationNotifications(input: {
   const localReceipts = new WeakSet<object>();
   const report: OperationReportPort = (value) => {
     const { cause } = value;
-    const object = cause !== null && typeof cause === "object" ? cause : undefined;
+    const object = cause !== null && typeof cause === "object"
+      ? cause
+      : undefined;
     if (object && localReceipts.has(object)) return;
     const note = operationFailureNote(value);
     if (!note || receiptsByOccurrence.has(note.id)) return;
@@ -130,15 +131,25 @@ export function applicationNotifications(input: {
   const enrich = (sidecar: string) => {
     for (const [key, previous] of receiptsByOccurrence) {
       const target = previous.operation;
-      if (!target || target.sidecarId !== sidecar || !hub.current(previous)) continue;
-      const location = input.locate?.({ sidecar, session: target.sessionID ?? "" }, target);
-      if (!location || previous.location?.task && previous.location.session ||
-          JSON.stringify(location) === JSON.stringify(previous.location)) continue;
-      const next = hub.replace(previous, { ...previous, location: {
-        project: previous.location?.project ?? location.project,
-        task: previous.location?.task ?? location.task,
-        session: previous.location?.session ?? location.session,
-      } });
+      if (!target || target.sidecarId !== sidecar || !hub.current(previous)) {
+        continue;
+      }
+      const location = input.locate?.({
+        sidecar,
+        session: target.sessionID ?? "",
+      }, target);
+      if (
+        !location || previous.location?.task && previous.location.session ||
+        JSON.stringify(location) === JSON.stringify(previous.location)
+      ) continue;
+      const next = hub.replace(previous, {
+        ...previous,
+        location: {
+          project: previous.location?.project ?? location.project,
+          task: previous.location?.task ?? location.task,
+          session: previous.location?.session ?? location.session,
+        },
+      });
       if (next) receiptsByOccurrence.set(key, next);
     }
   };
@@ -350,14 +361,23 @@ export function applicationNotifications(input: {
       if (!observed.has(sidecar)) {
         const offEntries = input.observeEntries(
           sidecar,
-          (changes) => { triggers.entriesChanged(sidecar, changes); enrich(sidecar); },
+          (changes) => {
+            triggers.entriesChanged(sidecar, changes);
+            enrich(sidecar);
+          },
         );
-        const offRequests = input.connection(sidecar).requests.observeOperations((state) => {
-          if (state.phase === "failed" && state.error) {
-            fail(new RequestFailure(state.error), { target: { sidecarId: sidecar } });
-          }
+        const offRequests = input.connection(sidecar).requests
+          .observeOperations((state) => {
+            if (state.phase === "failed" && state.error) {
+              fail(new RequestFailure(state.error), {
+                target: { sidecarId: sidecar },
+              });
+            }
+          });
+        observed.set(sidecar, () => {
+          offEntries();
+          offRequests();
         });
-        observed.set(sidecar, () => { offEntries(); offRequests(); });
       }
       if (frame.t === "welcome") {
         triggers.reset(sidecar);
@@ -378,7 +398,9 @@ export function applicationNotifications(input: {
     },
     remove(sidecar: string) {
       for (const [key, receipt] of receiptsByOccurrence) {
-        if (receipt.operation?.sidecarId === sidecar) receiptsByOccurrence.delete(key);
+        if (receipt.operation?.sidecarId === sidecar) {
+          receiptsByOccurrence.delete(key);
+        }
       }
       servers.remove(sidecar);
       hub.retract(`storage/${sidecar}`);

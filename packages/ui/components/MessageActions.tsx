@@ -12,12 +12,7 @@ import {
 import type { ContextAction } from "@otk/client";
 import type { ContentTarget } from "../features/transcript-context.tsx";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
-import {
-  CheckIcon,
-  CopyIcon,
-  ForkIcon,
-  RevertIcon,
-} from "./ChromeIcons.tsx";
+import { CheckIcon, CopyIcon, ForkIcon, RevertIcon } from "./ChromeIcons.tsx";
 import { RunIcon } from "./tools/ToolIcons.tsx";
 
 const actions = {

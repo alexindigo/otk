@@ -8,10 +8,10 @@ import {
   contextualFailure,
   failureFeedback,
   type FailurePlacement,
-  FeedbackFailure,
   type FailurePresentation,
   FailurePresenter,
   type Feedback,
+  FeedbackFailure,
   type FeedbackOwner,
   GENERIC_FAILURE_REASON,
   inheritFailureOccurrence,
@@ -247,7 +247,9 @@ export function operationFailure(
   return { cause, ...input } as OperationReport;
 }
 
-export function operationFailureNote(report: OperationReport): Note | undefined {
+export function operationFailureNote(
+  report: OperationReport,
+): Note | undefined {
   const note = failureNote(report.cause, report.facts, true);
   if (!note) return;
   const failure = notificationFailure(note)!;
@@ -333,10 +335,12 @@ export function storageFailureNote(
     }
     : undefined;
   if (!failure) return;
-  const note = operationFailureNote(operationFailure(new RequestFailure(failure), {
-    facts: { target: { sidecarId } },
-    severity: state.degraded ? "recovery" : "quiet",
-  }));
+  const note = operationFailureNote(
+    operationFailure(new RequestFailure(failure), {
+      facts: { target: { sidecarId } },
+      severity: state.degraded ? "recovery" : "quiet",
+    }),
+  );
   return note &&
     {
       ...note,

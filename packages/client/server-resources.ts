@@ -173,7 +173,10 @@ export interface ServerResources {
   duplicateProjectName(name: string): boolean;
   checkoutLabel(sidecarId: string, directory: string): string;
   projectLabel(sidecarId: string, directory: string): string;
-  notificationLocation(target: NoteSession, operation?: import("./notifications.ts").Note["operation"]): NotificationLocation | undefined;
+  notificationLocation(
+    target: NoteSession,
+    operation?: import("./notifications.ts").Note["operation"],
+  ): NotificationLocation | undefined;
   updateProject(
     target: ProjectSelection & ProjectEditTarget,
     patch: ProjectPatch,
@@ -1181,10 +1184,14 @@ export function createServerResources(o: {
       const project = { sidecarId: sidecar, directory };
       const model = tabs(project);
       model.update(tabInput(project));
-      const title = session ? sessionTitle(session, entry?.title ?? operation?.label) : undefined;
+      const title = session
+        ? sessionTitle(session, entry?.title ?? operation?.label)
+        : undefined;
       const task = operation?.taskID
         ? model.tasks().find(({ id }) => id === operation.taskID)?.name
-        : session ? model.taskTitleFor(session) : undefined;
+        : session
+        ? model.taskTitleFor(session)
+        : undefined;
       return {
         project: projects.projectIdentity(directory),
         task: task ?? (!operation ? title : undefined),

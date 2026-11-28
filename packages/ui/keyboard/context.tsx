@@ -48,7 +48,11 @@ export function useCommandPorts(): CommandPorts {
 export function useOperationReporter(): (
   cause: unknown,
   facts?: FailureFacts,
-  options?: { occurrence?: string; severity?: "recovery" | "quiet"; taskID?: string },
+  options?: {
+    occurrence?: string;
+    severity?: "recovery" | "quiet";
+    taskID?: string;
+  },
 ) => void {
   const { reportOperation } = useCommandPorts();
   return (cause, facts, options) =>

@@ -339,7 +339,11 @@ export function createSessionRevert(options: {
         if (state.record?.boundaryID !== record.boundaryID) return;
         state.phase = "failed";
         state.error = failureValue(cause);
-        if (state.error) options.reportOperation?.(operationFailure(state.error, { facts: { target } }));
+        if (state.error) {
+          options.reportOperation?.(
+            operationFailure(state.error, { facts: { target } }),
+          );
+        }
         state.failure = cause instanceof RequestFailure
           ? cause.failure
           : undefined;
@@ -630,9 +634,11 @@ export function createSessionRevert(options: {
         update((state) => {
           state.phase = "failed";
           state.error = failureValue(error);
-          if (state.error) options.reportOperation?.(operationFailure(state.error, {
-            facts: { actionLabel: "Reverting conversation", target },
-          }));
+          if (state.error) {
+            options.reportOperation?.(operationFailure(state.error, {
+              facts: { actionLabel: "Reverting conversation", target },
+            }));
+          }
           state.failure = error instanceof RequestFailure
             ? error.failure
             : undefined;

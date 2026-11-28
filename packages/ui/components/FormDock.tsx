@@ -230,8 +230,8 @@ export default function FormDock(
       if (alive) props.onDirty?.(false);
     } catch (cause) {
       report(cause, {
-            actionLabel: "Sending form response",
-            target: props.failureTarget,
+        actionLabel: "Sending form response",
+        target: props.failureTarget,
       });
     } finally {
       if (alive) setPending(false);

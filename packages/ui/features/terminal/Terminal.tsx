@@ -417,8 +417,12 @@ function TerminalContent(
 function OpenTerminal(
   props: { connection: SidecarConnection; session: string; box: TerminalBox },
 ) {
-  const shell = useShellPorts(), { commands, reportOperation } = useCommandPorts();
-  const target = { sidecarId: shell.selection()?.sidecarId, sessionID: props.session };
+  const shell = useShellPorts(),
+    { commands, reportOperation } = useCommandPorts();
+  const target = {
+    sidecarId: shell.selection()?.sidecarId,
+    sessionID: props.session,
+  };
   const [destination, setDestination] = createSignal<HTMLElement>();
   let dock!: HTMLDivElement,
     alive = true,

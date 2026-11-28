@@ -12,7 +12,8 @@ export default function DraftRecoveryNotice(
     <OperationFeedback
       feedback={{
         kind: "info",
-        text: recovery().kind === "uncertain" || recovery().cause === "stop-unconfirmed"
+        text: recovery().kind === "uncertain" ||
+            recovery().cause === "stop-unconfirmed"
           ? "Submitted draft kept separately."
           : `${
             recovery().cause === "withdrawn"

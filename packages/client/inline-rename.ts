@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type FailureValue, operationFailure, type OperationReportPort } from "./failure-features.ts";
+import {
+  type FailureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 export interface InlineRenameState<T> {
@@ -65,7 +69,8 @@ export function createInlineRename<T extends { title: string }>(o: {
         state.error = undefined;
       }),
     snapshot: () =>
-      store.state.pendingTitle === undefined && (!store.state.error || !!o.reportOperation)
+      store.state.pendingTitle === undefined &&
+        (!store.state.error || !!o.reportOperation)
         ? { editing, input: store.state.input }
         : {},
     restore(value) {

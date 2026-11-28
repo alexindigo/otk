@@ -16,7 +16,12 @@ import { sessionKey } from "./index.ts";
 import { hasDraftContent } from "./draft-content.ts";
 import { historyDraft } from "./prompt-history.ts";
 import { RequestFailure } from "./failures.ts";
-import { type FailureValue, failureValue, operationFailure, type OperationReportPort } from "./failure-features.ts";
+import {
+  type FailureValue,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 import type { FeedbackOwner } from "./failures.ts";
 import type { Selection } from "./session.ts";
 import { createState, type StateFactory } from "./state.ts";
@@ -1225,7 +1230,8 @@ export function createBranchHistory(options: {
     fail(cause) {
       const error = failureValue(cause, {
         actionLabel: "Using a saved earlier conversation",
-        target: selected && { sidecarId: selected.sidecarId, sessionID: selected.sessionID },
+        target: selected &&
+          { sidecarId: selected.sidecarId, sessionID: selected.sessionID },
       });
       if (error) options.reportOperation?.(operationFailure(error));
       store.update((s) => {

@@ -16,6 +16,7 @@ import {
 } from "../../features/transcript-context.tsx";
 import { TreeItem, TreeNode } from "../Tree.tsx";
 import { WorkLogIcon } from "../ChromeIcons.tsx";
+import ActionButton from "../ActionButton.tsx";
 import { sourcePreview } from "./native-source-preview.ts";
 import Disclosure, { useDisclosure } from "../Disclosure.tsx";
 
@@ -46,11 +47,16 @@ export default function NativeSource(props: {
   createEffect(() => [open(), resource()] as const, ([expanded, owner]) => {
     if (!expanded) return;
     if (!owner) {
-      if (!read && props.reference) report(new Error("Missing source reader"), {
-        actionLabel: "Reading source",
-        reason: "This view has no source reader.",
-        recovery: "Open the conversation in its own view.",
-      }, { severity: "quiet", occurrence: `source-reader/${identify().scope}/${identify().id}` });
+      if (!read && props.reference) {
+        report(new Error("Missing source reader"), {
+          actionLabel: "Reading source",
+          reason: "This view has no source reader.",
+          recovery: "Open the conversation in its own view.",
+        }, {
+          severity: "quiet",
+          occurrence: `source-reader/${identify().scope}/${identify().id}`,
+        });
+      }
       return;
     }
     const off = owner.subscribe(() => setRevision((v) => v + 1));
@@ -118,7 +124,21 @@ export default function NativeSource(props: {
                   >
                     <small class="otk-muted">Source unavailable</small>
                     <Show when={resource()}>
-                      <button type="button" onClick={() => resource()?.retry()}>Retry</button>
+                      {(owner) => (
+                        <ActionButton
+                          action={{
+                            availability: () => ({ available: true }),
+                            subscribe: (listener) =>
+                              owner().subscribe(listener),
+                            run: () => {
+                              owner().retry();
+                              return Promise.resolve({ kind: "shown" });
+                            },
+                          }}
+                        >
+                          Retry
+                        </ActionButton>
+                      )}
                     </Show>
                   </Show>
                   <Show

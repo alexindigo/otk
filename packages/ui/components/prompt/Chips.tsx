@@ -53,7 +53,9 @@ export default function Chips(
                 )}
                 type="button"
                 class="otk-control-grow"
-                aria-describedby={chip().validation ? feedbackID(chip()) : undefined}
+                aria-describedby={chip().validation
+                  ? feedbackID(chip())
+                  : undefined}
                 onClick={() => void open(chip())}
               >
                 <Show when={thumbnail(chip())}>

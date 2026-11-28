@@ -17,13 +17,18 @@ export interface FailureFeedbackRow {
 }
 
 /** Safe facts shared by the native record and the notification card. */
-export function FailureDetailsFacts(props: { failure: FailurePresentation }): Element {
+export function FailureDetailsFacts(
+  props: { failure: FailurePresentation },
+): Element {
   return (
     <>
       <Show when={props.failure.value.diagnosticID !== "validation"}>
         <div class="otk-failure-diagnostic">
           <span>Diagnostic ID</span>
-          <code class="otk-control-label" title={props.failure.value.diagnosticID}>
+          <code
+            class="otk-control-label"
+            title={props.failure.value.diagnosticID}
+          >
             {props.failure.value.diagnosticID}
           </code>
         </div>

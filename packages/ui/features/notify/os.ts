@@ -12,7 +12,10 @@ export type BrowserNotificationStatus =
   | "denied"
   | "unavailable";
 /** Browser permission is independent from the host's requested preference. */
-export function registerOsChannel(hub: NotificationHub, report?: OperationReportPort): {
+export function registerOsChannel(
+  hub: NotificationHub,
+  report?: OperationReportPort,
+): {
   state: { status: BrowserNotificationStatus };
   subscribe(
     listener: (state: { status: BrowserNotificationStatus }) => void,

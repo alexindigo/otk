@@ -27,7 +27,11 @@ import Message, { type MessageControl } from "./Message.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
-import { recordKindDisclosure, remaining } from "@otk/client";
+import {
+  recordKindDisclosure,
+  remaining,
+  sessionComposerFeedback,
+} from "@otk/client";
 import TimeText from "./TimeText.tsx";
 import { activeProgressRecord } from "@otk/client";
 import { PathProvider } from "./PathProvider.tsx";
@@ -178,10 +182,11 @@ export default function SessionView(props: {
     label: props.info?.title,
   });
   const report = useOperationReporter();
-  const revealFailure = (cause: unknown) => report(cause, {
-    actionLabel: "Revealing messages",
-    target: failureTarget(),
-  });
+  const revealFailure = (cause: unknown) =>
+    report(cause, {
+      actionLabel: "Revealing messages",
+      target: failureTarget(),
+    });
   let noticeControl: { focus(): void } | undefined;
   const [activationNotice, setActivationNotice] = createSignal<string>();
   const revealLifetime = new AbortController();
@@ -204,7 +209,16 @@ export default function SessionView(props: {
   const hasRecord = (id: string) => messageIDs().has(id);
   const feedback = createMemo(() => {
     const value = rollbackPresentation().feedback;
-    return value?.failure || value?.kind === "error" ? undefined : value;
+    const state = props.diagnostics;
+    const native = state?.observations.filter((observation) =>
+      observation.failure?.code === "native.execution"
+    );
+    return sessionComposerFeedback(
+      state && { ...state, observations: native! },
+      failureTarget(),
+      value?.failure || value?.kind === "error" ? undefined : value,
+      hasRecord,
+    );
   });
   const rollbackState = () => rollbackPresentation().state;
   const revertRecords = createRevertRecordProjection();
@@ -421,9 +435,7 @@ export default function SessionView(props: {
           <OperationFeedback
             feedback={value()}
             onReveal={(messageID) =>
-              void reveal({ messageID }).catch((cause) =>
-                revealFailure(cause)
-              )}
+              void reveal({ messageID }).catch((cause) => revealFailure(cause))}
             control={(control) => noticeControl = control}
           />
         )}

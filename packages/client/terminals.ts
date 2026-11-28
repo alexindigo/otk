@@ -2,7 +2,12 @@
 import { type CollectionState, collectionState } from "./collection-state.ts";
 import type { FailureTarget, TerminalInfo } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
-import { type FailureValue, failureValue, operationFailure, type OperationReportPort } from "./failure-features.ts";
+import {
+  type FailureValue,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 export interface TerminalMeta {
@@ -550,7 +555,10 @@ export class SessionTerminals {
     } catch (cause) {
       if (this.#alive && this.#read === read) {
         this.operations?.report(operationFailure(cause, {
-          facts: { actionLabel: "Loading terminals", target: this.operations.target },
+          facts: {
+            actionLabel: "Loading terminals",
+            target: this.operations.target,
+          },
         }));
         this.#update((state) => {
           state.error = failureValue(cause);

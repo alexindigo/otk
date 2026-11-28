@@ -6,7 +6,12 @@ import type {
   ProjectPatch,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
-import { type FailureValue, failureValue, operationFailure, type OperationReportPort } from "./failure-features.ts";
+import {
+  type FailureValue,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 export interface ProjectEditorState extends ProjectEditSnapshot {
   dirty: boolean;
   pending: boolean;
@@ -87,10 +92,10 @@ export function createProjectEditor(
         } catch (cause) {
           if (alive && attempt === imageAttempt) {
             const error = failureValue(cause, {
-                actionLabel: "Reading project icon",
-                target: { sidecarId: o.sidecarId, directory: target.directory },
-                reason: "The image could not be read.",
-                recovery: "Choose the image again or use another image.",
+              actionLabel: "Reading project icon",
+              target: { sidecarId: o.sidecarId, directory: target.directory },
+              reason: "The image could not be read.",
+              recovery: "Choose the image again or use another image.",
             });
             if (error) o.reportOperation?.(operationFailure(error));
             publish({ error });
@@ -153,15 +158,15 @@ export function createProjectEditor(
         } catch (cause) {
           if (alive) {
             const error = failureValue(cause, {
-                actionLabel: "Saving project settings",
-                target: {
-                  sidecarId: o.sidecarId,
-                  directory: target.directory,
-                  label: values.name || target.directory,
-                },
-                reason: "Project settings could not be saved.",
-                recovery:
-                  "Keep your changes and try saving again, or reopen settings to check native values.",
+              actionLabel: "Saving project settings",
+              target: {
+                sidecarId: o.sidecarId,
+                directory: target.directory,
+                label: values.name || target.directory,
+              },
+              reason: "Project settings could not be saved.",
+              recovery:
+                "Keep your changes and try saving again, or reopen settings to check native values.",
             });
             if (error) o.reportOperation?.(operationFailure(error));
             publish({ error });

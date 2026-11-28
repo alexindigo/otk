@@ -145,7 +145,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   });
   const inactiveOpen = inactiveDisclosure.open;
   const report = useOperationReporter();
-  const failLayout = (cause: unknown) => report(cause, { actionLabel: "Saving project layout" });
+  const failLayout = (cause: unknown) =>
+    report(cause, { actionLabel: "Saving project layout" });
   const ports = useCommandPorts(), { commands } = ports;
   const add = ownedCommand(ports, {
     id: "project.add",
@@ -1509,7 +1510,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             aria-label="Add project"
             {...tooltip(hints.tooltip(add.commandId))}
             onClick={() =>
-              void add().catch((cause) => report(cause, { actionLabel: "Adding project" }))}
+              void add().catch((cause) =>
+                report(cause, { actionLabel: "Adding project" })
+              )}
           >
             <PlusIcon />
           </button>
@@ -1669,7 +1672,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           tooltip={hints.tooltip("projects.inactive")}
           count={projectLists().inactiveCount}
           open={inactiveOpen()}
-          onOpen={(value) => void inactiveDisclosure.set(value).catch(failLayout)}
+          onOpen={(value) =>
+            void inactiveDisclosure.set(value).catch(failLayout)}
         />
         <Show when={inactiveOpen()}>
           <section aria-label="Inactive projects" class="otk-inactive-projects">

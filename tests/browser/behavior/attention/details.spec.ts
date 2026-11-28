@@ -18,6 +18,7 @@ test(
     const compare = async (kind: string, target: string) => {
       const note = page.locator(toast(b.id));
       await expect(note).toContainText("Allow once");
+      await note.getByRole("button", { name: "Details", exact: true }).click();
       const summary = note.locator(".otk-permission-summary");
       await expect(summary).toContainText(kind);
       await expect(summary).toContainText(target);
