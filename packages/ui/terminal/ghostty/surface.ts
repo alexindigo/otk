@@ -233,9 +233,22 @@ function terminalCellText(cell: GhosttyCell): string {
 function terminalRowText(
   row: GhosttySnapshot["rowData"][number],
   trimRight: boolean,
+  readCell = terminalCellText,
 ): string {
-  const text = row.cells.map(terminalCellText).join("");
+  const text = row.cells.map(readCell).join("");
   return trimRight ? text.trimEnd() : text;
+}
+
+function terminalReadout(rows: GhosttySnapshot["rowData"]): string {
+  return rows.map((row, index) => {
+    const continues = rows[index + 1]?.isWrapContinuation;
+    const text = terminalRowText(row, !continues, (cell) => {
+      const visible = terminalCellText(cell);
+      if (!cell.invisible || !visible) return visible;
+      return cell.wide === GHOSTTY_CELL_WIDE.wide ? "  " : " ";
+    });
+    return continues ? text : text + "\n";
+  }).join("").trimEnd();
 }
 
 function terminalColumnOffset(
@@ -2367,16 +2380,10 @@ export class GhosttyTerminalSurface {
     const revision = this.core.revision;
     const contentChanged = this.paintedRevision !== revision;
     this.snapshot = this.core.snapshot();
-    // The accessible alternative is the same viewport snapshot drawn below,
-    // not another terminal buffer or a source of transport authority.
+    // Announce logical lines from the painted viewport, not its visual wraps.
     this.canvas.setAttribute(
       "aria-label",
-      this.snapshot.rowData.map((row) =>
-        row.cells.map((cell) => cell.invisible ? " " : cell.text || " ").join(
-          "",
-        ).trimEnd()
-      ).join("\n").trimEnd() ||
-        "Terminal output",
+      terminalReadout(this.snapshot.rowData) || "Terminal output",
     );
     if (!this.blinkEnabled()) this.cursorOn = true;
     // Move the origin only on full repaint; dirty-row updates cannot mix origins.
