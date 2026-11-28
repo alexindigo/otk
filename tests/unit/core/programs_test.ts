@@ -152,6 +152,13 @@ test("program and Other entities follow D78 project evidence through moves", () 
     descendants: () => new Set(),
   }, () => {});
   try {
+    const status = (id: string) => states.get(entityKey("program", id))?.state;
+    // Program membership can arrive before ProjectSummaries publishes leaves.
+    states.checkout("/local", 1);
+    states.programs(new Map([["local", ["/local"]]]));
+    assertEquals(status("local"), "blocked");
+    states.drop("/local");
+    assertEquals(status("local"), "none");
     states.project("/red", ["/red/child"]);
     states.project("/yellow", []);
     states.project("/green", []);
@@ -180,7 +187,6 @@ test("program and Other entities follow D78 project evidence through moves", () 
       0,
       2,
     );
-    const status = (id: string) => states.get(entityKey("program", id))?.state;
     states.programs(
       new Map([["main", ["/red", "/yellow", "/green"]], ["none", []]]),
     );
