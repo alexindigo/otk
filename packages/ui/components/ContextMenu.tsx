@@ -218,6 +218,7 @@ export default function ContextMenu(
   return (
     <CommandMenu
       label="Context menu"
+      size="fit"
       class="otk-context-menu"
       targets={() => targets}
       beforeRun={() => returnFocus()}

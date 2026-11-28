@@ -658,6 +658,9 @@ export default function Shell(
     open: navigation.openSessionInTask,
     pin: navigation.pin,
     close: navigation.close,
+    closeNested: navigation.closeNested,
+    hasNested: (target) =>
+      actions.familyEntries(target).some(({ id }) => id !== target.sessionID),
   }));
   onCleanup(
     registerCodeBlockCommands(commands, (id) => sidecars.connection(id)),
