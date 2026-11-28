@@ -1707,10 +1707,10 @@ export function connectBranchHistory(options: {
   const imports = new Set<string>();
   const importedGeneration = new Map<string, number>();
   const reconcileConnections = () => {
-    for (const entry of resources.sidecars.state.list) {
-      const { id, connectionVersion } = entry;
+    for (const { id } of resources.sidecars.state.list) {
+      const connectionVersion = resources.connectionKey(id);
       if (
-        entry.status !== "connected" || connectionVersion === undefined ||
+        !resources.connected(id) || connectionVersion === undefined ||
         !resources.declares(id, "savedBranches") ||
         importedGeneration.get(id) === connectionVersion
       ) continue;
