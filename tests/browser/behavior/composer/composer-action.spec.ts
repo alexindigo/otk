@@ -9,6 +9,7 @@ import { send } from "../../pages/primary-action.ts";
 import {
   expectNoticeGeometry,
   noticeGeometry,
+  settleComposerLayout,
 } from "../../pages/notice-geometry.ts";
 
 async function waitForProvider(state: TestState, prompt: string) {
@@ -48,6 +49,7 @@ for (const source of ["enter", "click"] as const) {
       const stops = () =>
         frames.sent.filter(({ frame }) => frame.method === "session.abort");
       const refusal = async (reason: string) => {
+        await settleComposerLayout(page);
         const draft = await input.inputValue(), sent = sends().length;
         for (let i = 0; i < 2; i++) {
           const before = await noticeGeometry(page, [

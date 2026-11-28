@@ -8,6 +8,7 @@ import { auditUiRules } from "../../pages/ui-rules.ts";
 import {
   expectNoticeGeometry,
   noticeGeometry,
+  settleComposerLayout,
 } from "../../pages/notice-geometry.ts";
 
 const tag = ["@transport", "@isolated", "@composer"];
@@ -409,6 +410,7 @@ for (const [theme, preference] of Object.entries(themes)) {
           : null;
         if (viewport === "narrow") await expect(name).toHaveCount(0);
         const beforeSettings = await settings.boundingBox();
+        await settleComposerLayout(page);
         const before = await noticeGeometry(page, [
           ".otk-inbox-footer",
           ".otk-project-tabs",
