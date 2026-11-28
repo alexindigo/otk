@@ -3,7 +3,7 @@ import "./Reasoning.css" with { type: "text" };
 import { Show } from "solid-js";
 import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
 import type { Part } from "@otk/protocol";
-import { elapsed } from "@otk/client";
+import { segmentTime } from "@otk/client";
 import TimeText from "./TimeText.tsx";
 import Blocks from "./Blocks.tsx";
 import ActivityIndicator from "./ActivityIndicator.tsx";
@@ -33,11 +33,13 @@ export default function Reasoning(
     return (
       <>
         {props.part.time.end === undefined ? "Thinking..." : "Thought for"}
-        <Show when={props.part.time.end !== undefined}>
-          {" "}
-          <TimeText
-            time={elapsed(props.part.time.end! - props.part.time.start)}
-          />
+        <Show when={segmentTime(props.part.time)}>
+          {(time) => (
+            <>
+              {" "}
+              <TimeText time={time()} />
+            </>
+          )}
         </Show>
       </>
     );
