@@ -127,6 +127,8 @@ export function createShellState(
     save: ({ scope: sidecarId, id }, open) =>
       resources.treeCollapse({ sidecarId, kind, id }, !open),
   });
+  const programKey = ({ scope, id }: { scope: string; id: string }) =>
+    `otk.disclosure.program:${JSON.stringify([scope, id])}`;
   const disclosures = createDisclosures({
     factory: solidState,
     durable: {
@@ -141,6 +143,16 @@ export function createShellState(
           ),
         save: ({ scope: sidecarId, id: directory }, open) =>
           resources.projectCollapse({ sidecarId, directory }, !open),
+      },
+      program: {
+        read: (identity) => {
+          const value = storage?.getItem(programKey(identity));
+          return value == null ? undefined : value === "open";
+        },
+        save: (identity, open) => {
+          storage?.setItem(programKey(identity), open ? "open" : "closed");
+          return Promise.resolve();
+        },
       },
       discovered: {
         read: () => expanded(layout().discoveredCollapsed),

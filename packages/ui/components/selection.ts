@@ -32,6 +32,8 @@ export function selection(input: {
   selected: boolean;
   kind: "selected" | "current" | "pressed" | "candidate";
   candidate?: boolean;
+  /** Applied selections can use a different mark from the next action. */
+  markSelected?: boolean;
   /** Keyboard/hover focus without committing the selected pointer. */
   highlighted?: boolean;
   /** A backend-applied value, rather than a stable user choice. */
@@ -47,7 +49,9 @@ export function selection(input: {
     class: [
       input.class,
       "otk-selection-item",
-      input.selected || input.candidate ? "is-selected" : "",
+      (input.selected && input.markSelected !== false) || input.candidate
+        ? "is-selected"
+        : "",
       input.highlighted ? "is-highlighted" : "",
       input.applied ? "is-applied" : "",
     ].filter(Boolean).join(" "),

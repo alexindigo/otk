@@ -18,9 +18,10 @@ export default function Dialog(props: {
 }): Element {
   const ports = useCommandPorts();
   let dialog!: HTMLDialogElement;
+  const closeTitle = `Close ${props.title}`;
   const close = ownedCommand(ports, {
     id: `${props.id}.close`,
-    title: `Close ${props.title}`,
+    title: closeTitle,
     category: "Dialogs",
     run: () => props.onClose(),
   });
@@ -75,7 +76,8 @@ export default function Dialog(props: {
             type="button"
             class="otk-icon-button"
             onClick={() => void close()}
-            aria-label={`Close ${props.title}`}
+            aria-label={closeTitle}
+            title={closeTitle}
           >
             <CloseIcon />
           </button>

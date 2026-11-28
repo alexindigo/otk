@@ -46,6 +46,8 @@ export default function TitleEditor(
     label: string;
     maxLength?: number;
     feedbackID?: string;
+    placeholder?: string;
+    cancelOnBlur?: boolean;
   },
 ) {
   const title = () =>
@@ -66,6 +68,9 @@ export default function TitleEditor(
       <input
         ref={(element) => input = element}
         aria-label={props.label}
+        title={props.label}
+        placeholder={props.placeholder}
+        readonly={props.owner.state.pendingTitle !== undefined}
         aria-describedby={errorID}
         aria-invalid={props.owner.state.error || props.owner.state.invalid
           ? "true"
@@ -82,7 +87,13 @@ export default function TitleEditor(
               if (
                 input.isConnected && document.activeElement !== input &&
                 props.owner.state.editing === editing
-              ) void props.owner.commit(title(), "blur");
+              ) {
+                if (props.cancelOnBlur) {
+                  if (props.owner.state.pendingTitle === undefined) {
+                    props.owner.cancel();
+                  }
+                } else void props.owner.commit(title(), "blur");
+              }
             })
           );
         }}

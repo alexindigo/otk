@@ -88,3 +88,13 @@
   justify-self: end;
   position-try-fallbacks: none;
 }
+.otk-popover-panel.otk-popover-picker {
+  width: min(19rem, var(--popover-bound-width));
+}
+@media (width < 600px) {
+  .otk-popover-panel.otk-popover-picker {
+    --popover-gutter: var(--space-3);
+    --popover-inline-start: var(--popover-bound-left);
+    width: var(--popover-bound-width);
+  }
+}
