@@ -2,7 +2,8 @@
 import { tooltip } from "../components/tooltip.ts";
 import { createUniqueId, For, Show } from "solid-js";
 import type { ProjectEditor, ProjectSettingConflict } from "@otk/client";
-import type { ProjectEditField } from "@otk/protocol";
+import type { ProjectSettingField as ProjectEditField } from "@otk/client";
+import { SettingsToggle } from "../components/PreferenceControls.tsx";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
 import Form, { FormInput, FormTextarea } from "../components/Form.tsx";
 import { nativeFilePicker } from "../components/native-attributes.ts";
@@ -228,7 +229,7 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
           spacious
           title="Project settings"
           submitLabel="Save changes"
-          tooltip="Project settings - save this project's name, icon and color changes."
+          tooltip="Project settings - save changes for this project."
           pendingLabel={editor.state.reading
             ? "Reading image..."
             : "Saving project settings..."}
@@ -349,6 +350,17 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
               </div>
             </fieldset>
             {review("color", "project color")}
+          </Show>
+          <Show when={has("autoAccept")}>
+            <SettingsToggle
+              label="Auto-accept permissions"
+              role="switch"
+              checked={editor.state.values.autoAccept === "on"}
+              tooltip="Auto-accept permissions - allow each pending request once, even with no browser tab open. Native rules and session overrides take priority."
+              onChange={(value) =>
+                editor.edit("autoAccept", value ? "on" : "off")}
+            />
+            {review("autoAccept", "auto-accept permissions")}
           </Show>
           <Show when={has("startScript")}>
             <label>

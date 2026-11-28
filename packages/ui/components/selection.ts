@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Binary on/off state is distinct from choosing an item in a collection. */
-export function toggle(input: { on: boolean; class?: string }): {
-  class: string;
-  "aria-pressed": "true" | "false";
-} {
+type ToggleSemantics = { "aria-pressed"?: "true" | "false" };
+export function toggle(
+  input: { on?: boolean; attributesOnly: true },
+): ToggleSemantics;
+export function toggle(
+  input: { on?: boolean; class?: string },
+): ToggleSemantics & { class: string };
+export function toggle(
+  input: { on?: boolean; class?: string; attributesOnly?: true },
+): ToggleSemantics & { class?: string } {
+  const pressed = input.on === undefined
+    ? undefined
+    : input.on
+    ? "true"
+    : "false";
+  if (input.attributesOnly) return { "aria-pressed": pressed };
+  if (pressed === undefined) return { class: input.class ?? "" };
   return {
     class: [input.class, "otk-toggle", input.on ? "is-on" : ""].filter(Boolean)
       .join(" "),
-    "aria-pressed": input.on ? "true" : "false",
+    "aria-pressed": pressed,
   };
 }
 

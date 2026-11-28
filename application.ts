@@ -223,11 +223,13 @@ export async function startApplication(
       )
       : undefined;
     if (approvals) sources.push(approvals);
-    sources.push(new RequestAttention(index, (id) => !!approvals?.owner(id)));
+    sources.push(
+      new RequestAttention(index, (id) => !!approvals?.automatic(id)),
+    );
     if (approvals) {
       inbox.approvalAttention((id) => {
         const entry = index.getMetadata(id);
-        if (!entry || approvals.owner(id)) return 0;
+        if (!entry || approvals.automatic(id)) return 0;
         return entry.attention.permissions;
       }, (changed) =>
         approvals.listen((frame) => {

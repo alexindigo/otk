@@ -17,6 +17,7 @@ export default function Menu(props: {
   place?: "bounds-end";
   trigger?: Element;
   triggerClass?: string;
+  triggerOn?: boolean;
   class?: string;
   control?(control: PopoverControl): void;
   dismissOnAction?: boolean;
@@ -97,6 +98,7 @@ export default function Menu(props: {
       titleAction={titleContent()}
       trigger={props.trigger}
       triggerClass={props.triggerClass}
+      triggerOn={props.triggerOn}
       size={props.size ?? "content"}
       place={props.place}
       density="menu"

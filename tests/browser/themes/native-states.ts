@@ -101,6 +101,10 @@ export async function nativeStates({
       .toBeVisible();
     for (const enabled of [false, true]) {
       await page.locator(".otk-auto-approve-toggle").click();
+      await page.getByRole("menuitem", {
+        name: enabled ? "Auto-accept" : "Always ask",
+        exact: true,
+      }).click();
       await expect(page.locator(".otk-auto-approve-toggle")).toHaveAttribute(
         "aria-pressed",
         String(enabled),

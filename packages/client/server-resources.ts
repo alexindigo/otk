@@ -986,10 +986,24 @@ export function createServerResources(o: {
       const active = () =>
         !!server(sidecarId) &&
         sidecars.connection(sidecarId) === connection;
+      const policy = approvals(sidecarId);
       const source = createProjectSettings({
         target: { directory, projectID },
-        read: (signal) =>
-          connection.rpc.call("project.settings", { directory }, signal),
+        async read(signal) {
+          const snapshot = await connection.rpc.call("project.settings", {
+            directory,
+          }, signal);
+          if (
+            !snapshot.projectID || snapshot.projectID === "global" ||
+            !declares(sidecarId, "permissions")
+          ) return snapshot;
+          const { enabled } = await policy.project(snapshot, signal);
+          return {
+            ...snapshot,
+            fields: [...snapshot.fields, "autoAccept"],
+            values: { ...snapshot.values, autoAccept: enabled ? "on" : "off" },
+          };
+        },
         clock() {
           const catalog = lease?.state.catalog;
           const project = catalog?.values.project;
@@ -998,6 +1012,7 @@ export function createServerResources(o: {
               catalog?.generation ?? ""
             }`,
             revision: project?.revision ?? 0,
+            policyRevision: policy.state.snapshot.projectRevision,
             availability: !active() || !linked(sidecarId)
               ? "unavailable"
               : lease && !catalog || project?.state === "digesting"
@@ -1008,7 +1023,9 @@ export function createServerResources(o: {
         watch(listener) {
           const stopCatalog = lease?.subscribe(listener);
           const stopConnection = sidecars.subscribe(listener);
+          const stopApproval = policy.subscribe(listener);
           return () => {
+            stopApproval();
             stopConnection();
             stopCatalog?.();
             lease?.release();
@@ -1037,13 +1054,27 @@ export function createServerResources(o: {
           sidecarId,
           reportOperation: options.reportOperation,
           factory,
-          async update(target, patch, expected) {
+          async update(
+            target,
+            { autoAccept, ...patch },
+            { autoAccept: previous, ...expected },
+          ) {
             if (!active()) throw new Error("The project server changed");
-            await connection.rpc.call("project.update", {
-              ...target,
-              patch,
-              expected,
-            });
+            if (Object.keys(patch).length) {
+              await connection.rpc.call("project.update", {
+                ...target,
+                patch,
+                expected,
+              });
+            }
+            if (autoAccept !== undefined) {
+              if (!active()) throw new Error("The project server changed");
+              await policy.setProject(
+                target,
+                autoAccept === "on",
+                previous === "on",
+              );
+            }
           },
         });
       } catch (cause) {

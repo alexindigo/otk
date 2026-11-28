@@ -11,8 +11,9 @@
   gap: var(--space-2);
   flex-wrap: wrap;
 }
-.otk-preference-toggle {
+label.otk-preference-toggle {
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
