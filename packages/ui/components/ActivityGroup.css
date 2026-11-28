@@ -2,7 +2,7 @@
 .otk-record-group {
   --tree-height: var(--control-size);
 }
-.otk-activity-group {
+.otk-activity-group.has-disclosure {
   --tree-row-gap: var(--message-gap, var(--space-6));
 }
 .otk-record-group-count,

@@ -59,7 +59,9 @@ for (
           .click();
       };
       const position = () =>
-        group.locator(".otk-record-row-label").evaluate((el) => {
+        // D65: the tree disclosure owns the record title. The trailing
+        // RecordRow owns only status and actions and has no title here.
+        group.locator(".otk-revert-heading-content").evaluate((el) => {
           const r = el.getBoundingClientRect();
           return { x: r.x, width: r.width };
         });

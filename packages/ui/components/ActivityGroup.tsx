@@ -181,7 +181,7 @@ export default function ActivityGroup(props: {
               regionId={props.meta ? regionId : undefined}
               layout={({ trigger, region, open, frame }) => (
                 <TreeNode
-                  class="otk-activity-group"
+                  class="otk-activity-group has-disclosure"
                   heading={rowHeading}
                   ref={frame}
                   trigger={{ variant: "span", element: trigger }}

@@ -55,9 +55,6 @@
 .otk-record-row-actions {
   margin-inline-start: var(--space-2);
 }
-.otk-record-row.is-intrinsic .otk-record-row-actions {
-  max-inline-size: 100%;
-}
 .otk-record-row.is-outgoing > .otk-record-row-grid {
   grid-template: "actions main" / auto minmax(0, 1fr);
 }
