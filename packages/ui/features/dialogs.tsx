@@ -56,7 +56,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
       <>
         <ActionButton
           class="otk-pill"
-          title="Cancel"
+          tooltip="Confirmation - close without taking the requested action."
           action={dialogAction(close)}
           autofocus={input.destructive}
         >
@@ -66,7 +66,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
           class={input.destructive
             ? "otk-confirm-danger otk-pill"
             : "otk-primary otk-pill"}
-          title={input.action}
+          tooltip="Confirmation - take the action described here."
           action={dialogAction(() => {
             input.resolve(true);
             close();

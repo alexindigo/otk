@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "../tooltip.ts";
 import { focusControl } from "../../keyboard/focus.ts";
 import "./Dialog.css" with { type: "text" };
 import { type Element, onSettled } from "solid-js";
-import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
+import {
+  commandHints,
+  ownedCommand,
+  useCommandPorts,
+} from "../../keyboard/context.tsx";
 import { CloseIcon } from "../ChromeIcons.tsx";
 import Surface from "./Surface.tsx";
 
@@ -17,11 +22,14 @@ export default function Dialog(props: {
   children: Element;
 }): Element {
   const ports = useCommandPorts();
+  const hints = commandHints(ports);
   let dialog!: HTMLDialogElement;
   const closeTitle = `Close ${props.title}`;
   const close = ownedCommand(ports, {
     id: `${props.id}.close`,
     title: closeTitle,
+    description:
+      `${props.title} - close this dialog and return to the originating control.`,
     category: "Dialogs",
     run: () => props.onClose(),
   });
@@ -75,9 +83,9 @@ export default function Dialog(props: {
           <button
             type="button"
             class="otk-icon-button"
+            {...tooltip(hints.tooltip(close.commandId))}
             onClick={() => void close()}
             aria-label={closeTitle}
-            title={closeTitle}
           >
             <CloseIcon />
           </button>

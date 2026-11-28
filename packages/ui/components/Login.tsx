@@ -15,6 +15,7 @@ export default function Login(
       <Form
         title={metaList(["Log in", props.label])}
         submitLabel="Log in"
+        tooltip="Sign in - connect to this server using these credentials."
         pendingLabel="Signing in..."
         onSubmit={(data) =>
           props.onLogin({

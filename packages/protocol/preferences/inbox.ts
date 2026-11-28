@@ -11,6 +11,8 @@ export function registerInboxPreferences(registry: PreferenceRegistry): void {
   registry.register({
     key: "tasksFollowParent",
     label: "Tasks follow their parent across projects",
+    description:
+      "Show a task with its parent even when it runs in another project.",
     default: false,
     validate: booleanPreference,
     settings: { group: "projects", order: 0, control: { kind: "toggle" } },
