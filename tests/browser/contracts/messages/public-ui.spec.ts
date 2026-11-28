@@ -2,6 +2,7 @@
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
+import { wheelViewport } from "../../pages/transcript.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 test.use({ profile: "contract-messages-public-ui" });
@@ -50,9 +51,17 @@ test("messages.constrained-toasts-keep-detail-and-actions-reachable", {
     await expect(panel).toHaveCount(0);
     await expect(trigger).toBeFocused();
     await expect(heading).toBeInViewport();
+    const cardTrack = toast.getByRole("scrollbar", { name: "Vertical scroll" });
+    // The card body has its own scrollport at this height, separate from
+    // the Details panel. Reach the footer through that scrollport.
+    const cardBody = toast.locator(".otk-surface-body:has(> .otk-toast-row)");
+    await wheelViewport(cardBody, 400, trigger);
     await expect(open).toBeInViewport();
     await open.click();
     await expect(page.locator("[data-toast-view]")).toHaveText("other");
+    // Opening the session removes the footer action but preserves the card's
+    // reader position. Wheel the card back to its header to dismiss it.
+    await wheelViewport(cardBody, -400, cardTrack);
     await expect(close).toBeInViewport();
     await close.click();
     await expect(toast).toHaveCount(0);
