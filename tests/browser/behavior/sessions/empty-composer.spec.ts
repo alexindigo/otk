@@ -171,3 +171,97 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
   });
   await coldEmpty(() => page.goto(`${state.url}/#/local/${existing.id}`));
 });
+
+test("sessions.empty-composer-yields-to-a-visible-terminal-and-recentres", {
+  tag: ["@sessions", "@composer", "@terminal"],
+}, async ({ state, page }, info) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Empty session with a terminal",
+  });
+  await openSession(state, page, session.id);
+
+  const pane = page.getByRole("region", { name: "Session", exact: true });
+  const input = prompt(page);
+  const composer = pane.locator(".otk-composer-dock");
+  const terminal = pane.getByRole("region", { name: "Terminal", exact: true });
+  const canvas = terminal.locator("canvas");
+  const centred = () =>
+    composer.evaluate((dock) => {
+      const pane = dock.parentElement!.getBoundingClientRect();
+      const bounds = dock.getBoundingClientRect();
+      return Math.abs((bounds.top - pane.top) - (pane.bottom - bounds.bottom));
+    });
+
+  await expect(pane).toHaveClass(/\bis-empty\b/);
+  await expect.poll(centred).toBeLessThanOrEqual(1);
+  const original = await input.elementHandle();
+  await input.focus();
+  const focus = await input.evaluateHandle((field) => {
+    const state = { blurred: false };
+    field.addEventListener("blur", () => state.blurred = true, { once: true });
+    return state;
+  });
+  for (const draft of ["", "Keep this draft and caret"]) {
+    await input.fill(draft);
+    const caret = draft ? 5 : 0;
+    await input.evaluate(
+      (field, caret) =>
+        (field as HTMLTextAreaElement).setSelectionRange(caret, caret),
+      caret,
+    );
+    const sameComposer = async () => {
+      await expect(input).toHaveValue(draft);
+      expect(
+        await input.evaluate((field, original) => {
+          const { selectionStart, selectionEnd } = field as HTMLTextAreaElement;
+          return { same: field === original, selectionStart, selectionEnd };
+        }, original),
+      ).toEqual({ same: true, selectionStart: caret, selectionEnd: caret });
+      await expect(input).toBeFocused();
+      expect(await focus.jsonValue()).toEqual({ blurred: false });
+    };
+
+    const toggle = (name: string) =>
+      composer.getByRole("button", { name, exact: true }).click();
+    await toggle("Open terminal");
+    await expect(terminal).toBeVisible();
+    await expect(canvas).not.toHaveAttribute("aria-label", "Terminal output");
+    await expect(pane).not.toHaveClass(/\bis-empty\b/);
+    await expect.poll(() =>
+      composer.evaluate((dock) => {
+        const session = dock.parentElement!;
+        const content = session.querySelector(".otk-session-content")!
+          .getBoundingClientRect();
+        const pane = session.getBoundingClientRect();
+        const bounds = dock.getBoundingClientRect();
+        const terminal = session.querySelector(".otk-terminal")!
+          .getBoundingClientRect();
+        return {
+          docked: Math.abs(pane.bottom - bounds.bottom) <= 1,
+          split: Math.abs(terminal.height - content.height / 2) <= 2,
+        };
+      })
+    ).toEqual({ docked: true, split: true });
+    const height = (await canvas.boundingBox())!.height;
+    expect(height, "base-size terminal canvas, not half of the centring track")
+      .toBeGreaterThanOrEqual(176);
+    console.log(`EMPTY-SESSION-TERMINAL-CANVAS ${height}px`);
+    await sameComposer();
+    if (!draft) {
+      await page.screenshot({
+        path: info.outputPath("terminal-empty-wide-dark.png"),
+      });
+    }
+
+    await toggle("Hide terminal");
+    await expect(terminal).toHaveCount(0);
+    await expect(pane).toHaveClass(/\bis-empty\b/);
+    await expect.poll(centred).toBeLessThanOrEqual(1);
+    await sameComposer();
+    if (draft) {
+      await page.screenshot({
+        path: info.outputPath("terminal-closed-draft-wide-dark.png"),
+      });
+    }
+  }
+});

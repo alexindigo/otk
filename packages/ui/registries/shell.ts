@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Element } from "solid-js";
+import type { SidecarConnection } from "@otk/client";
 import type { CapabilityName } from "@otk/protocol";
 import type { SessionPorts } from "./session.tsx";
 
@@ -51,9 +52,15 @@ export interface GlobalSurfaceDefinition {
   capability?: CapabilityName;
   component(): Element;
 }
+export interface ComposerDockHost {
+  selection(): { sidecarId: string } | undefined;
+  connection(id: string): SidecarConnection;
+}
 export interface ComposerDockDefinition {
   id: string;
   capability?: CapabilityName;
+  /** Reactive: whether this contribution occupies space in the session pane. */
+  visible(session: SessionPorts, host: ComposerDockHost): boolean;
   component(): Element;
 }
 /** Open collections; consumers select features, machinery knows no implementations. */
