@@ -3,6 +3,7 @@ import { Show } from "solid-js";
 import {
   permissionTool,
   toolFailure,
+  toolFailureEvidence,
   toolWaitingForPermission,
 } from "@otk/client";
 import type {
@@ -47,7 +48,8 @@ export function registerToolPart(
       );
     },
     ({ call }, prefs, context) => {
-      const failureReason = toolFailure(call);
+      const evidence = toolFailureEvidence(call);
+      const failureReason = evidence?.message;
       const required = !!failureReason;
       const work = admitsTool(prefs.toolDetails, call, required)
         ? call.time
@@ -66,6 +68,8 @@ export function registerToolPart(
             lane: p.category === "delegation" ? "delegation" : undefined,
             agent: p.entity?.label,
             failureReason,
+            toolError: evidence &&
+              { ...evidence, tool: call.sourceName ?? toolName },
             label: description || [p.verb, p.target].filter(Boolean).join(" "),
             merge: p.runs
               ? { key: `tool:${toolName}`, verb: p.verb, ...p.runs }

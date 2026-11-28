@@ -500,7 +500,7 @@ export function placeFailure(
 /** D74: a run has a short inline witness; the panel owns its full record. */
 export function workFailureFeedback(
   run: { label: string; failure?: PublicFailure; failureReason?: string },
-  show: () => void,
+  show?: () => void,
 ): Feedback {
   const heading = `${run.label} failed`;
   const feedback = (run.failure && placeFailure(run.failure, "record")) ??
@@ -510,7 +510,7 @@ export function workFailureFeedback(
     ...feedback,
     text: reason === heading ? heading : `${heading}: ${reason}`,
     failure: { ...feedback.failure!, heading },
-    action: {
+    action: show && {
       label: "Show in Work log",
       description: "Failure record - open it in the Work log.",
       run: show,

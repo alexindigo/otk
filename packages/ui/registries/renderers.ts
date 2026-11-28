@@ -19,6 +19,14 @@ export interface WorkRunFacts {
   label: string;
   agent?: string;
   failureReason?: string;
+  /** Stable failure identity declared by the tool record presenter. */
+  toolError?: {
+    tool: string;
+    kind: NonNullable<
+      ReturnType<typeof import("@otk/client").toolFailureEvidence>
+    >["kind"];
+    message: string;
+  };
   merge?: {
     key: string;
     verb: string;
