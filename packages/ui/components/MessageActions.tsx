@@ -60,7 +60,7 @@ export default function MessageActions(props: {
     const { id } = action;
     setPending(id);
     try {
-      await ports.commands.run(id, props.target);
+      await ports.commands.runContext(action);
       if (active && id.endsWith(".copy")) {
         confirmation.copied(id);
       }
