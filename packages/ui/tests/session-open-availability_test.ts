@@ -87,6 +87,8 @@ Deno.test("session preview offers share self-target availability with entity car
   let viewing = true;
   const hub = commands(() => ({ sidecar: "one", session: "current", viewing }));
   registerSessionTargetCommands(hub, {
+    hasNested: () => false,
+    closeNested: () => Promise.resolve(false),
     current: () => ({ sidecarId: "one", sessionID: "current" }),
     exists: () => true,
     connected: () => true,

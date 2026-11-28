@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test as ordinary } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
+import { prompt } from "../../pages/composer.ts";
 import {
   activity,
   contextMenu,
@@ -154,4 +155,77 @@ ordinary("sessions.native-close-preserves-record-and-reopens", {
   expect((await state.native<{ id: string }>(`/session/${s.id}`)).id).toBe(
     s.nativeID,
   );
+});
+
+ordinary("sessions.close-all-nested-keeps-parent-records-and-drafts", {
+  tag: ["@sessions"],
+}, async ({ state, page }) => {
+  const create = (title: string, parentID?: string) =>
+    state.native<{ id: string; nativeID: string }>("/session", "POST", {
+      title,
+      ...(parentID ? { parentID } : {}),
+    });
+  const parent = await create("Planning session");
+  const child = await create("Review helper", parent.nativeID);
+  const grandchild = await create("Test helper", child.nativeID);
+  const row = (id: string) => `[data-session=${JSON.stringify(id)}]`;
+  const crumb = (id: string) =>
+    page.locator(`[data-crumb=${JSON.stringify(id)}]`);
+  const item = page.getByRole("menuitem", {
+    name: "Close All Nested Sessions",
+    exact: true,
+  });
+  const join = page.getByRole("button", {
+    name: "Join the conversation",
+    exact: true,
+  });
+  const frames = await wire(page);
+  await page.setViewportSize({ width: 1500, height: 900 });
+  await openSession(state, page, parent.id);
+  await openSession(state, page, child.id);
+  await join.click();
+  await prompt(page).fill("Keep the child draft");
+  await openSession(state, page, grandchild.id);
+  await join.click();
+  await prompt(page).fill("Keep the grandchild draft");
+  await sessionContext(page, row(grandchild.id));
+  await expect(item).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(crumb(parent.id)).toBeVisible();
+  await expect(crumb(child.id)).toBeVisible();
+  await expect(crumb(grandchild.id)).toBeVisible();
+  const disclosure = page.getByRole("button", {
+    name: "Child sessions of Planning session",
+  });
+  await disclosure.click();
+  await expect(page.locator(row(grandchild.id))).toHaveCount(0);
+  await sessionContext(page, row(parent.id));
+  await expect(item).toHaveAccessibleDescription(/keep.*draft/i);
+  const label = item.getByText("Close All Nested Sessions", { exact: true });
+  expect(await label.evaluate((node) => node.scrollWidth <= node.clientWidth))
+    .toBe(true);
+  await item.click();
+  await expect(page).toHaveURL(new RegExp(`${parent.id}$`));
+  await expect(crumb(parent.id)).toHaveAttribute("aria-current", "page");
+  await expect(crumb(child.id)).toHaveCount(0);
+  await expect(crumb(grandchild.id)).toHaveCount(0);
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "sessions.opened" && frame.params?.opened === false
+    ).map(({ frame }) => frame.params!.sessionID).sort(),
+  ).toEqual([child.id, grandchild.id].sort());
+  await page.reload();
+  await expect(crumb(parent.id)).toHaveAttribute("aria-current", "page");
+  await expect(crumb(child.id)).toHaveCount(0);
+  await expect(crumb(grandchild.id)).toHaveCount(0);
+  await disclosure.click();
+  await openSession(state, page, child.id);
+  await join.click();
+  await expect(prompt(page)).toHaveValue("Keep the child draft");
+  await openSession(state, page, grandchild.id);
+  await join.click();
+  await expect(prompt(page)).toHaveValue("Keep the grandchild draft");
+  for (const id of [parent.id, child.id, grandchild.id]) {
+    expect((await state.product("session.get", { sessionID: id })).id).toBe(id);
+  }
 });

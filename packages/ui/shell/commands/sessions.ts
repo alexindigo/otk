@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { CommandContext, CommandHub, Selection } from "@otk/client";
+import type { SessionContextTarget } from "../../features/session-context.ts";
 /** Navigation feature owns the command contracts; the consumer owns the guards. */
 export function registerSessionCommands(commands: CommandHub, actions: {
   available(input?: { sidecarId: string; directory: string }): boolean;
@@ -93,6 +94,8 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
   open(target: Selection): boolean | Promise<boolean>;
   pin(target: Selection): Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
+  closeNested(target: Selection): Promise<boolean>;
+  hasNested(target: Selection): boolean;
   eligible?(target: Selection): { live: boolean; close: boolean };
 }): () => void {
   const shown = (
@@ -182,6 +185,21 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
           actions.eligible?.(target).close !== false;
       },
       run: (_ctx, target?: Selection) => actions.close(target),
+    }),
+    commands.register({
+      id: "session.close-nested",
+      arguments: { type: "object" },
+      title: "Close All Nested Sessions",
+      description:
+        "Nested sessions - close their open views and keep their conversations and drafts.",
+      category: "Session",
+      context: { kind: "session", order: 51 },
+      availability: (_ctx, target?: SessionContextTarget) =>
+        target?.origin === "row" && actions.exists(target) &&
+          actions.connected(target) && actions.hasNested(target)
+          ? { available: true }
+          : { available: false, reason: "No nested sessions", hidden: true },
+      run: (_ctx, target: SessionContextTarget) => actions.closeNested(target),
     }),
   ];
   return () => releases.forEach((release) => release());

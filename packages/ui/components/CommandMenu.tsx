@@ -26,6 +26,7 @@ import "./CommandMenu.css" with { type: "text" };
 export default function CommandMenu(props: {
   label: string;
   class?: string;
+  size?: "content" | "fit";
   trigger?: Element;
   tooltip?: string;
   triggerClass?: string;
@@ -141,6 +142,7 @@ export default function CommandMenu(props: {
   };
   return (
     <Menu
+      size={props.size}
       label={props.label}
       tooltip={props.tooltip}
       class={props.class}
