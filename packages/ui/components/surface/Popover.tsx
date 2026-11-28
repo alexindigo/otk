@@ -86,6 +86,7 @@ export default function Popover(props: {
   trigger?: Element;
   /** Caller-owned style on the trigger, without selecting its internal wrapper. */
   triggerClass?: string;
+  triggerOn?: boolean;
   triggerAttributes?: Pick<
     ComponentProps<"button">,
     "name" | "aria-describedby" | "aria-invalid"
@@ -435,6 +436,7 @@ export default function Popover(props: {
                   : props.triggerAttributes?.["aria-describedby"],
                 applied: !!props.applied,
                 busy: props.busy,
+                on: props.triggerOn,
                 preview: props.preview,
                 style: faceStyle(),
               }}

@@ -67,6 +67,24 @@ export default function PermissionActivity(props: {
                 <Clock at={entry().time} />
               </header>
               <p class="otk-muted">{props.title(entry().request.sessionID)}</p>
+              <Show when={entry().rule}>
+                {(rule) => (
+                  <p
+                    class="otk-muted"
+                    {...tooltip(
+                      rule().id
+                        ? `Deciding ${rule().scope}: ${rule().id}`
+                        : undefined,
+                    )}
+                  >
+                    {rule().scope === "project"
+                      ? "Project auto-accept"
+                      : `Session auto-accept: ${
+                        props.title(rule().id ?? entry().request.sessionID)
+                      }`}
+                  </p>
+                )}
+              </Show>
               <PermissionSummary
                 request={entry().request}
                 server={props.server}

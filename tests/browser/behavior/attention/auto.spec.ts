@@ -40,6 +40,8 @@ hiddenTest(
     await openSession(state, observer, other.id);
     await state.product("prefs.set", { key: "notify.os", value: true });
     await page.locator(".otk-auto-approve-toggle").click();
+    await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+      .click();
     await expect(page.locator(".otk-auto-approve-toggle")).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -170,6 +172,8 @@ test(
     const toggle = page.locator(".otk-auto-approve-toggle");
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
     await toggle.click();
+    await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+      .click();
     await expect(toggle).toHaveAttribute("aria-pressed", "true");
     await expect(second.locator(".otk-auto-approve-toggle")).toHaveAttribute(
       "aria-pressed",
@@ -194,8 +198,9 @@ test(
     });
     await state.queue(["Automatic browser reply finished"]);
     await prompt(page, "Run the automatically approved command");
-    await reply(page, root.id, "Automatic browser reply finished");
+    // Establish native completion of the tool before measuring reply paint.
     await file(state, "browser-auto.txt", "browser-auto");
+    await reply(page, root.id, "Automatic browser reply finished");
     await page.locator('[data-panel-view="activity"]').click();
     const activity = page.locator(".otk-permission-activity"),
       rows = activity.locator("[data-activity]");
@@ -284,6 +289,8 @@ test(
       { timeout: 60_000 },
     ).toBe(true);
     await toggle.click();
+    await page.getByRole("menuitem", { name: "Always ask", exact: true })
+      .click();
     await expect(toggle).toHaveAttribute("aria-pressed", "false");
     await expect(rows).toHaveCount(2);
     await expect(

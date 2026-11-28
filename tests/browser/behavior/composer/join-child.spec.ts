@@ -60,11 +60,14 @@ test("composer.join-delivered-child-and-send", {
   const shield = page.getByRole("button", { name: "Auto-approve" });
   await expect(shield).toHaveAttribute("aria-pressed", "false");
   await expect(shield).toHaveAccessibleDescription(
-    /permission request once for Project planning and its helpers/,
+    /request once for Project planning and its helpers/,
   );
   await shield.click();
+  await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+    .click();
   await expect(shield).toHaveAttribute("aria-pressed", "true");
   await shield.click();
+  await page.getByRole("menuitem", { name: "Always ask", exact: true }).click();
   await expect(shield).toHaveAttribute("aria-pressed", "false");
   await page.mouse.move(0, 0);
   await page.screenshot({

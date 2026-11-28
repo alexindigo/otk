@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProjectEditSnapshot, ProjectEditTarget } from "@otk/protocol";
+import type {
+  ProjectEditField,
+  ProjectEditSnapshot,
+  ProjectEditTarget,
+} from "@otk/protocol";
 import { createState } from "./state.ts";
+
+export type ProjectSettingField = ProjectEditField | "autoAccept";
+export type ProjectSettingsValue =
+  & Omit<ProjectEditSnapshot, "values" | "fields">
+  & {
+    values: ProjectEditSnapshot["values"] & { autoAccept?: "on" | "off" };
+    fields: ProjectSettingField[];
+  };
 
 /** Complete, demand-only native settings. The catalog supplies a clock, not data. */
 export interface ProjectSettingsPublication {
   availability: "ready" | "updating" | "unavailable" | "retargeted";
-  snapshot?: ProjectEditSnapshot;
+  snapshot?: ProjectSettingsValue;
   cause?: unknown;
 }
 export interface ProjectSettings {
@@ -19,6 +31,7 @@ export interface ProjectSettingsClock {
   /** Socket and native catalog generation. Neither can borrow retired results. */
   generation: string;
   revision: number;
+  policyRevision?: number;
   availability: "ready" | "updating" | "unavailable";
 }
 
@@ -26,7 +39,7 @@ export function createProjectSettings(o: {
   target: Pick<ProjectEditTarget, "directory"> & Partial<ProjectEditTarget>;
   clock(): ProjectSettingsClock;
   watch(listener: () => void): () => void;
-  read(signal: AbortSignal): Promise<ProjectEditSnapshot>;
+  read(signal: AbortSignal): Promise<ProjectSettingsValue>;
 }): ProjectSettings {
   const store = createState<ProjectSettingsPublication>({
     availability: "updating",
@@ -107,6 +120,7 @@ export function createProjectSettings(o: {
     if (
       next.generation === clock?.generation &&
       next.revision === clock.revision &&
+      next.policyRevision === clock.policyRevision &&
       next.availability === clock.availability
     ) return;
     if (
