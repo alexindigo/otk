@@ -6,9 +6,8 @@ import { property } from "./syntax.ts";
 export function disclosureErrors(path: string, text: string): string[] {
   const source = new Source(text, path);
   const errors: string[] = [];
-  const leaf = /\/(?:Reasoning|ToolOutput|UnknownPart)\.tsx$/.test(
-    path,
-  );
+  // S9's production-source contract runs in state-lint_test.ts. This check
+  // protects the older registration defaults and visible metadata contract.
   for (const node of source.all) {
     if (
       node.type === "TSInterfaceDeclaration" &&
@@ -28,14 +27,6 @@ export function disclosureErrors(path: string, text: string): string[] {
       errors.push("tool registrations cannot bypass category defaults");
     }
     if (
-      leaf && node.type === "CallExpression" &&
-      ["createSignal", "createStore"].includes(
-        source.imported(node.callee)?.name ?? "",
-      )
-    ) {
-      errors.push("inline disclosures borrow the transcript interaction owner");
-    }
-    if (
       path.endsWith("/MetadataPart.ts") && node.type === "ObjectProperty" &&
       property(node.key) === "hidden"
     ) {
@@ -52,7 +43,7 @@ Deno.test("inline disclosures use one retained category/default owner", async ()
     }
   }
 });
-Deno.test("disclosure gate rejects forced registration defaults and private state", () => {
+Deno.test("disclosure defaults reject forced registration choices and hidden metadata", () => {
   for (
     const [path, source] of [
       [
@@ -62,10 +53,6 @@ Deno.test("disclosure gate rejects forced registration defaults and private stat
       [
         "/components/tools/TaskTool.tsx",
         "const present = () => ({ expanded: true });",
-      ],
-      [
-        "/components/tools/ToolOutput.tsx",
-        'import { createSignal as state } from "solid-js"; const [open] = state(false);',
       ],
       [
         "/components/parts/MetadataPart.ts",

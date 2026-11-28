@@ -46,14 +46,13 @@ available. The entity pill itself pins its details instead of navigating.
 Every style fix adds its check to `tests/arch/ui-conventions_test.ts`. A
 component's stylesheet owns its internal classes; a consumer uses public props,
 class slots or its own grid track, never a selector reaching into a child. The
-syntax-aware style-boundary check inventories native classes, state bindings and
-every DisclosureToggle caller, rather than naming a few consumers.
-DisclosureToggle's `tree` variant owns the compact box; Tree positions its slot.
-Surface likewise owns its fill/popover layout and signal variants. Containers
-own their chrome: a frame renders its heading and actions at every item count,
-including an explicit empty body. Tabs is an item collection without chrome
-slots. The terminal frame uses Surface's `panel` density, independent of the
-shells its tab strip and panels render.
+syntax-aware style-boundary check inventories native classes and state bindings.
+`Disclosure` owns the compact box; Tree positions its slot. Surface likewise
+owns its fill/popover layout and signal variants. Containers own their chrome: a
+frame renders its heading and actions at every item count, including an explicit
+empty body. Tabs is an item collection without chrome slots. The terminal frame
+uses Surface's `panel` density, independent of the shells its tab strip and
+panels render.
 
 Projects, Sessions and their section headers pass lamps, labels and feedback to
 `TreeNode`. `Tree` owns the shared row grid and all lane paint; `--tree-indent`
@@ -212,23 +211,22 @@ absent next step has no empty row or replacement advice; all inline and toast
 consumers borrow that same optional-recovery presentation.
 
 FailureContent owns the neutral reason and recovery text, available action and
-initially collapsed DisclosureToggle Details disclosure. Its record placement
-borrows the surrounding row's action/target heading rather than repeating it.
-Standalone feedback retains its heading. DisclosureToggle owns a control-height
-square gutter and the shared disclosure-layout grid: headings, reasons, actions
-and Details labels share its content edge, independently of whether a signal is
-painted. Toast messages borrow that same grid and failure content borrows its
-subgrid without size containment. Record tree feedback can borrow the artwork
-and label tracks directly. Error colour belongs to the shared FailureSignal
-stripe, never paragraph paint; Toast instead owns that signal at its surface
-edge. Compact callers and containers at or below 320px show the heading and
-controls, with complete reasons inside Details. The shared ScrollRegion bounds
-expanded details; target labels and diagnostic IDs truncate with full-value
-titles. FeedbackStatus normalizes text-only errors through the client presenter
-too. ConnectionBadge owns the lamp, optional label/action and ConnectionStatus
-grid on every surface. A containing title replaces its label; otherwise the
-single state line shares that label's column. Quiet connection copy borrows
-ChromeMeta.
+initially collapsed Details disclosure. Its record placement borrows the
+surrounding row's action/target heading rather than repeating it. Standalone
+feedback retains its heading. `Disclosure` owns a control-height square gutter
+and the shared disclosure-layout grid: headings, reasons, actions and Details
+labels share its content edge, independently of whether a signal is painted.
+Toast messages borrow that same grid and failure content borrows its subgrid
+without size containment. Record tree feedback can borrow the artwork and label
+tracks directly. Error colour belongs to the shared FailureSignal stripe, never
+paragraph paint; Toast instead owns that signal at its surface edge. Compact
+callers and containers at or below 320px show the heading and controls, with
+complete reasons inside Details. The shared ScrollRegion bounds expanded
+details; target labels and diagnostic IDs truncate with full-value titles.
+FeedbackStatus normalizes text-only errors through the client presenter too.
+ConnectionBadge owns the lamp, optional label/action and ConnectionStatus grid
+on every surface. A containing title replaces its label; otherwise the single
+state line shares that label's column. Quiet connection copy borrows ChromeMeta.
 
 FailurePresenter receives the current view and suppresses that session's target
 on every inline surface; notifications and genuinely cross-session targets keep
@@ -263,7 +261,7 @@ welcome and project landing presentations, with the same four rows while a
 project is loading, empty or unavailable. A known empty session instead uses
 equal transcript and spacer tracks around the same composer dock. A read failure
 notifies separately from the neutral pane state. Permission scope and failure
-Details use the same DisclosureToggle, which owns its tracks, gap and inline
+Details use the same `Disclosure`, which owns its tracks, gap and inline
 padding. Tree guides end at the junction cell; no box/artwork paints a
 background mask. Folded interval meta borrows ChromeMeta's shared metaList join,
 also used by tool/footer meta. All metadata stays plain muted; failure breakouts
@@ -1171,6 +1169,14 @@ and always-mounted ARIA region. For transcript labels, TreeNode places the box,
 artwork and caption on its lane subgrid and starts the child branch at the box;
 sibling actions and facts remain independent. Standalone folds use Disclosure's
 own layout, not the tree lanes.
+
+Use the shared `Disclosure` or `BoundDisclosure` for any new fold; use the
+existing pane/terminal adapters or `Popover` for surface triggers. A consumer
+can place a trigger with layout slots and publish child eligibility, but does
+not add `aria-expanded`, a custom box or a second expanded signal. For an
+anchored picker, read expansion from Popover's published control handle, not
+from `onOpen`/`onClose` mirrors. D85 S9 checks this on the staged tree and in
+G0.
 
 Project branches come from the client's server-scoped topology projection. Their
 boxes precede lamps and names. Per-project collapse intents persist in
