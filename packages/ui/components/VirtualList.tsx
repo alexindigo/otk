@@ -194,6 +194,7 @@ export default function VirtualList(props: {
     measurements(`${path}/inline`),
   );
   const [top, setTop] = createSignal(0), [height, setHeight] = createSignal(0);
+  let tailDemand: { local: number; viewportHeight: number } | undefined;
   const [version, setVersion] = createSignal(0),
     [ready, setReady] = createSignal(false);
   const [focus, setFocus] = createSignal<string>(),
@@ -362,6 +363,7 @@ export default function VirtualList(props: {
         let changed = false,
           released = false,
           pending = !ready() || !currentKeys;
+        const previousTotal = model.total();
         for (const [key, count] of measuring) {
           if (count > 0) continue;
           const element = elements.get(key);
@@ -379,6 +381,14 @@ export default function VirtualList(props: {
             measuring.delete(key);
             released = true;
           } else pending = true;
+        }
+        if (changed && tailDemand) {
+          // The window still reflects the previous model's tail interval.
+          // Translate it before exposing smaller measured counts to <For>.
+          // Otherwise a contraction can render an empty window before the
+          // owner's next demand and destroy the rows we just measured.
+          tailDemand.local += model.total() - previousTotal;
+          fitDemand(tailDemand.local, tailDemand.viewportHeight);
         }
         if (changed || released) refresh();
         if (
@@ -460,16 +470,28 @@ export default function VirtualList(props: {
       anchor: logicalAnchor(),
     });
   };
-  const sync = () => {
+  const sync = (demandTop?: number) => {
     if (disposed || !container) return;
     // Connected rows whose bounds still match this window's measurements are
     // valid range witnesses while unrelated descendants hold geometry leases.
-    const witness = logicalAnchor(anchorable, true);
-    const local = witness
+    const witness = demandTop === undefined && logicalAnchor(anchorable, true);
+    const local = demandTop !== undefined
+      // At the tail a mounted descendant can be taller than its pending
+      // measurement. Translate from the bottom; using a DOM top in the
+      // estimated prefix can place the entire window past its last row.
+      ? model.total() + demandTop - origin() -
+        container.getBoundingClientRect().height
+      : witness
       ? model.offset(witness.key)! + witness.offset
       : position();
-    const root = viewport();
-    const available = windowGeometry.height(root) + Math.min(0, local);
+    const viewportHeight = windowGeometry.height(viewport());
+    tailDemand = demandTop === undefined
+      ? undefined
+      : { local, viewportHeight };
+    fitDemand(local, viewportHeight);
+  };
+  const fitDemand = (local: number, viewportHeight: number) => {
+    const available = viewportHeight + Math.min(0, local);
     const remaining = model.total() - Math.max(0, local);
     setTop(Math.max(0, local));
     setHeight(
@@ -722,9 +744,9 @@ export default function VirtualList(props: {
       },
       retain: (anchor) => pin(anchor.key),
     });
-    const releasePosition = positionOwner.subscribe(() => {
+    const releasePosition = positionOwner.subscribe((demandTop) => {
       selection();
-      sync();
+      sync(demandTop);
     });
     const releaseSnapshot = positionOwner.subscribeSnapshot(() => {
       remember();
