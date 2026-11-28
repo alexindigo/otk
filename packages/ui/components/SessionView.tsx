@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import { randomID } from "@otk/protocol";
-import { EmptyState } from "./View.tsx";
 import "./SessionView.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { isCancellation } from "@otk/protocol";
@@ -45,6 +44,8 @@ import ComposerNotice, { ComposerActionNotice } from "./ComposerNotice.tsx";
 import OperationFeedback from "./OperationFeedback.tsx";
 import DraftRecoveryNotice from "./DraftRecoveryNotice.tsx";
 import PaneState from "./PaneState.tsx";
+import PaneHero from "./PaneHero.tsx";
+import { metaList } from "./ChromeMeta.tsx";
 import { bindFeedback } from "../state/feedback.ts";
 import { useSessionPorts } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
@@ -67,6 +68,7 @@ import {
   sessionResult,
   type SessionUsageOwner,
   type TranscriptOwner,
+  type TranscriptPresence,
 } from "@otk/client";
 import {
   followViewport,
@@ -97,7 +99,7 @@ import { contextTarget } from "./context-target.ts";
 import VirtualList, { type VirtualListControl } from "./VirtualList.tsx";
 import TranscriptGap from "./TranscriptGap.tsx";
 import { activityRecord } from "./activity-record.ts";
-/** Acquisition status for the host's fixed status slot, never the message flow. */
+/** Acquisition readout, never placed in the message flow. */
 export function transcriptStatus(input: {
   loading?: boolean;
   paging?: boolean;
@@ -117,6 +119,9 @@ export default function SessionView(props: {
   sidecarId?: string;
   info?: ContentSession;
   label: string;
+  projectLabel?: string;
+  presence?: TranscriptPresence;
+  initialLoad?: string;
   messages?: OtkMessage[];
   transcript?: TranscriptOwner;
   latestPrompt?: import("@otk/protocol").LatestPrompt;
@@ -388,6 +393,12 @@ export default function SessionView(props: {
     </Show>
   );
   const count = () => projection().messageIDs.length;
+  // The transcript may have no rows before the owner can prove it is empty.
+  const noRows = createMemo(() =>
+    !count() && !revertFlowBoundary(rollbackState()) &&
+    !sessionPorts?.delivery?.state.receipts.length
+  );
+  const destination = () => sessionPorts?.composerTarget?.();
   // One in-flow progress per active turn: an unfinished reply owns it;
   // otherwise the turn's newest active native record does.
   const progressRecord = createMemo(() => activeProgressRecord(projection()));
@@ -727,7 +738,9 @@ export default function SessionView(props: {
           paths={sessionPorts?.directoryCatalog?.state.catalog?.paths}
         >
           <section
-            class="otk-session-view"
+            class={["otk-session-view", {
+              "is-empty": props.presence === "empty",
+            }]}
             tabindex={-1}
             ref={(element) => focusHome = element}
             aria-label="Session"
@@ -761,9 +774,7 @@ export default function SessionView(props: {
                           class={[
                             "otk-messages",
                             {
-                              "is-empty": !count() &&
-                                !revertFlowBoundary(rollbackState()) &&
-                                !sessionPorts?.delivery?.state.receipts.length,
+                              "is-empty": noRows(),
                             },
                           ]}
                           scrollbar={props.prefs.scrollbar ? "otk" : "hidden"}
@@ -801,20 +812,21 @@ export default function SessionView(props: {
                               }}
                             />
                           </Show>
-                          <Show
-                            when={!props.loading && !count() &&
-                              !revertFlowBoundary(rollbackState()) &&
-                              !props.error &&
-                              !sessionPorts?.delivery?.state.receipts.length &&
-                              !props.sessionError &&
-                              !props.info?.notices?.length &&
-                              props.continuity !== "missing"}
-                          >
-                            <PaneState>
-                              <EmptyState>
-                                Start a conversation below.
-                              </EmptyState>
-                            </PaneState>
+                          <Show when={props.initialLoad}>
+                            {(readout) => (
+                              <PaneState>
+                                <PaneHero
+                                  context={metaList([
+                                    props.projectLabel,
+                                    destination()?.task,
+                                  ])}
+                                  title={destination()?.session ??
+                                    props.info?.title ?? props.label}
+                                  signal="loading"
+                                  readout={readout()}
+                                />
+                              </PaneState>
+                            )}
                           </Show>
                           <div
                             class="otk-message-flow"

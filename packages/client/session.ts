@@ -66,22 +66,24 @@ export function hashFor(selection: Selection): string {
     selection.rootID ? encodeURIComponent(selection.rootID) + "/" : ""
   }${encodeURIComponent(selection.sessionID)}`;
 }
-export type SessionState = Pick<
-  TranscriptState,
-  | "view"
-  | "catalogReady"
-  | "deleted"
-  | "selection"
-  | "info"
-  | "clock"
-  | "latestPrompt"
-  | "content"
-  | "loading"
-  | "paging"
-  | "exhausted"
-  | "continuity"
-  | "error"
->;
+export type SessionState =
+  & Pick<
+    TranscriptState,
+    | "view"
+    | "catalogReady"
+    | "deleted"
+    | "selection"
+    | "info"
+    | "clock"
+    | "latestPrompt"
+    | "content"
+    | "loading"
+    | "paging"
+    | "exhausted"
+    | "continuity"
+    | "error"
+  >
+  & { presence?: TranscriptState["presence"] };
 export interface ClientSession {
   state: SessionState;
   readonly models: ModelCatalogOwner | undefined;
@@ -96,6 +98,7 @@ export interface ClientSession {
     listener: (part: ToolPart) => void,
   ): () => void;
   open(selection?: Selection): void;
+  created(sidecarId: string, receipt: ContentSession): void;
   demand(value: TranscriptDemand): void;
   refetch(): Promise<void>;
   receive(sidecarId: string, frame: ServerFrame): void;
@@ -125,6 +128,7 @@ export function createSession(
 ): ClientSession {
   const store = factory<SessionState>({
     content: emptyContent(),
+    presence: "unknown",
     loading: false,
     paging: false,
     exhausted: false,
@@ -170,6 +174,7 @@ export function createSession(
       draft.view = deleted ? "deleted" : "content";
       draft.deleted = deleted ? data : undefined;
       if (deleted) {
+        draft.presence = "unknown";
         draft.info = {
           id: data.id,
           directory: data.directory,
@@ -189,6 +194,7 @@ export function createSession(
         draft.error = undefined;
       } else if (resource) {
         const value = resource.state;
+        draft.presence = value.presence;
         draft.info = value.info;
         draft.clock = value.clock;
         draft.latestPrompt = value.latestPrompt;
@@ -199,6 +205,7 @@ export function createSession(
         draft.continuity = value.continuity;
         draft.error = value.error;
       } else {
+        draft.presence = "unknown";
         draft.info = undefined;
         draft.clock = undefined;
         draft.latestPrompt = undefined;
@@ -347,6 +354,7 @@ export function createSession(
   };
   return {
     state: store.state,
+    created: transcripts.created,
     usage,
     transcripts,
     get transcript() {

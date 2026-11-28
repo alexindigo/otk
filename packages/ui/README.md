@@ -245,9 +245,12 @@ validation. StateShape owns real SVG fallback artwork for activity, supervision
 and connection indicators; their state definitions name shapes rather than font
 glyphs.
 
-SessionView never renders acquisition status inside its message flow. It exports
-the transcriptStatus projection; Shell shows it in its existing reserved header
-metadata slot, so loading and paging never displace a message. A read failure
+SessionView never renders acquisition status inside its message flow. Shell
+routes the published transcript readout to PaneHero on initial acquisition or to
+its reserved header slot while paging and refreshing. PaneHero also owns the
+welcome and project landing presentations, with the same four rows while a
+project is loading, empty or unavailable. A known empty session instead uses
+equal transcript and spacer tracks around the same composer dock. A read failure
 notifies separately from the neutral pane state. Permission scope and failure
 Details use the same DisclosureToggle, which owns its tracks, gap and inline
 padding. Tree guides end at the junction cell; no box/artwork paints a

@@ -230,26 +230,24 @@ test(
       });
       await test.step("1/native-empty-and-deleted", async () => {
         await page.goto(facts.native.url + "/#/local/" + facts.native.emptyID);
-        const empty = page.locator(".otk-messages p.otk-muted");
-        await expect(empty).toHaveText("Start a conversation below.");
+        const empty = page.locator(".otk-session-view.is-empty");
+        await expect(empty).toBeVisible();
         for (const theme of manifest.themes) {
           await test.step("empty/" + theme.id, async () => {
             await paint(theme);
             const delta = await empty.evaluate((el) => {
-              // PaneState centres one left-aligned content group, not each
-              // line of text independently.
-              const a = el.closest(".otk-messages")!.getBoundingClientRect(),
-                b = el.closest(".otk-pane-state-content")!
+              const a = el.getBoundingClientRect(),
+                b = el.querySelector(".otk-composer-dock")!
                   .getBoundingClientRect();
               return [
                 Math.abs((a.left + a.right - b.left - b.right) / 2),
-                Math.abs((a.top + a.bottom - b.top - b.bottom) / 2),
+                Math.abs(b.top - a.top - (a.bottom - b.bottom)),
               ];
             });
             for (const d of delta) {
               expect(d).toBeLessThanOrEqual(1);
             }
-            await expect(empty).toHaveCSS("text-align", "left");
+            await expect(empty.locator(".otk-empty")).toHaveCount(0);
             await shot(`native-empty-${theme.id}-1280`);
           });
         }
