@@ -56,7 +56,9 @@ test("attention.native-failure-toast-identifies-the-background-session", {
   // Running-session notifications supply their own inspection step; the native
   // reason and that owner-authored step remain separate facts.
   const details = toast.getByRole("button", { name: "Details", exact: true });
+  await expect(details).toHaveAttribute("aria-expanded", "false");
   await details.click();
+  await expect(details).toHaveAttribute("aria-expanded", "true");
   await expect(
     toast.locator(".otk-toast-details").getByText(
       "Open the session to inspect the provider response before sending a new prompt.",
@@ -64,6 +66,8 @@ test("attention.native-failure-toast-identifies-the-background-session", {
     ),
   ).toBeVisible();
   await details.click();
+  await expect(details).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".otk-toast-details")).toHaveCount(0);
   await expect(page.locator('.otk-toast[data-kind="done"]')).toHaveCount(0);
   await expect(page.locator('.otk-toast[data-kind="error"]')).toHaveCount(1);
   // V1 rejects this shell before admitting a run. Its diagnostic is not a

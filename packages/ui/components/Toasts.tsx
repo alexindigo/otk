@@ -264,10 +264,10 @@ export default function Toasts(
             const anchor = `--otk-toast-${
               createUniqueId().replace(/[^a-zA-Z0-9-]/g, "")
             }`;
-            const [detailsOpen, setDetailsOpen] = createSignal(false);
-            let details: PopoverControl | undefined;
+            const [details, bindDetails] = createSignal<PopoverControl>();
+            const detailsOpen = () => details()?.expanded() ?? false;
             createEffect(vacant, (hidden) => {
-              if (hidden && detailsOpen()) details?.close(false);
+              if (hidden && detailsOpen()) details()?.close(false);
             });
             let closePressedWithDetails = false;
             let cardHeld = false;
@@ -342,15 +342,9 @@ export default function Toasts(
                       anchorName={anchor}
                       place="beside"
                       restoreOnLightDismiss
-                      control={(value) => details = value}
-                      onOpen={() => {
-                        setDetailsOpen(true);
-                        hold();
-                      }}
-                      onClose={() => {
-                        setDetailsOpen(false);
-                        hold();
-                      }}
+                      control={bindDetails}
+                      onOpen={hold}
+                      onClose={hold}
                     >
                       <Show when={detailsOpen()}>
                         <div class="otk-toast-details">
@@ -395,7 +389,7 @@ export default function Toasts(
                       ];
                       const index = buttons.indexOf(event.currentTarget);
                       const next = buttons[index + 1] ?? buttons[index - 1];
-                      if (detailsOpen()) details?.close(false);
+                      if (detailsOpen()) details()?.close(false);
                       item().delivery.dismiss();
                       if (restore) {
                         focusControl(
