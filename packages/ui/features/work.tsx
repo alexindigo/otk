@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Selection, sessionKey } from "@otk/client";
+import {
+  type ActionControl,
+  type CommandHub,
+  type Selection,
+  sessionKey,
+} from "@otk/client";
 import type { ShellLayout } from "@otk/protocol";
 import { type CommandPorts, ownedCommand } from "../keyboard/context.tsx";
 import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
@@ -19,7 +24,34 @@ export function registerWorkPanel(
   });
 }
 
-type ShowTarget = Selection & { turn: string; run?: string };
+export type WorkOpenTarget = Selection & { turn: string; run?: string };
+export const workOpenTarget = (
+  selection: Selection,
+  turn: string,
+  run?: string,
+): WorkOpenTarget => ({ ...selection, turn, run });
+
+/** Only explicit reading intent pauses following; virtual reveal owns its own intent. */
+export function workOpenAction(
+  commands: CommandHub,
+  work: ShellWork | undefined,
+  target: WorkOpenTarget,
+  pause: () => void,
+): ActionControl {
+  const control = commands.control("work.show", target, {
+    target,
+    shown: () => work?.shows(target, target.turn) ?? false,
+    unshown: "The Work log did not open.",
+    recovery: "Try opening the Work log again.",
+  });
+  return {
+    ...control,
+    run: () => {
+      if (control.availability().available) pause();
+      return control.run();
+    },
+  };
+}
 const scopeOf = ({ sidecarId, sessionID }: Selection) =>
   sessionKey(sidecarId, sessionID);
 
@@ -28,12 +60,10 @@ export function registerWorkCommands(ports: CommandPorts, input: {
   panels: SurfaceRegistry<PanelDefinition>;
   selection(): Selection | undefined;
   ready(): boolean;
-  lastMessageID(turn: string): string | undefined;
   layout(): ShellLayout;
   saveLayout(value: Partial<ShellLayout>): Promise<unknown>;
   panelPresentation?(): "inline" | "sheet";
 }): void {
-  const { panel, model } = input.work;
   const current = (target?: Selection) => {
     const selected = input.selection();
     if (
@@ -41,11 +71,7 @@ export function registerWorkCommands(ports: CommandPorts, input: {
       !input.ready() ||
       !input.panels.available(() => true).some(({ id }) => id === "work")
     ) return;
-    return { scope: scopeOf(selected), turns: model(selected)?.turns() ?? [] };
-  };
-  const reply = (selection: NonNullable<ReturnType<typeof current>>) => {
-    const turn = panel.shown(selection.scope, selection.turns).turn;
-    return turn === undefined ? undefined : input.lastMessageID(turn);
+    return input.work.read();
   };
   ownedCommand(ports, {
     id: "work.show",
@@ -61,12 +87,12 @@ export function registerWorkCommands(ports: CommandPorts, input: {
         run: { type: "string", optional: true },
       },
     },
-    enabled: (_, target: ShowTarget) =>
+    enabled: (_, target: WorkOpenTarget) =>
       !!current(target)?.turns.includes(target.turn),
-    run: async (_, target: ShowTarget) => {
+    run: async (_, target: WorkOpenTarget) => {
       const selection = current(target);
       if (!selection) return;
-      panel.show(selection.scope, target, selection.turns);
+      input.work.show(target);
       const { rightView, rightCollapsed } = input.layout();
       if (rightView !== "work" || rightCollapsed) {
         await input.saveLayout({ rightView: "work", rightCollapsed: false });
@@ -85,7 +111,7 @@ export function registerWorkCommands(ports: CommandPorts, input: {
     enabled: () => !!current()?.turns.length,
     run: (_, { delta }: { delta: -1 | 1 }) => {
       const selection = current();
-      if (selection) panel.step(selection.scope, delta, selection.turns);
+      if (selection) input.work.step(delta);
     },
   });
   ownedCommand(ports, {
@@ -95,11 +121,11 @@ export function registerWorkCommands(ports: CommandPorts, input: {
     category: "Work log",
     enabled: () => {
       const selection = current();
-      return !!selection && !!reply(selection);
+      return !!selection?.reply?.lastID;
     },
     run: async () => {
       const selection = current();
-      const messageID = selection && reply(selection);
+      const messageID = selection?.reply?.lastID;
       if (!messageID) return;
       const { rightView, rightCollapsed } = input.layout();
       if (

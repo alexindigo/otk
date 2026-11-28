@@ -16,6 +16,7 @@ import { textLayoutErrors } from "./text-layout.ts";
 import { containerChromeErrors } from "./container-chrome.ts";
 import { messageHeaderClockErrors } from "./message-clocks.ts";
 import { terminalRunErrors } from "./terminal-run.ts";
+import { workLogErrors } from "./work-log.ts";
 import { foldRecords } from "../../packages/client/record-folds.ts";
 import { PreferenceRegistry } from "../../packages/protocol/prefs.ts";
 import { registerTranscriptPreferences } from "../../packages/protocol/preferences/transcript.ts";
@@ -25,6 +26,57 @@ import {
 } from "./style-boundaries.ts";
 
 const popoverCSS = "packages/ui/components/surface/Popover.css";
+
+Deno.test("UI convention: one Work owner per fact and intent", async () => {
+  const pane = "packages/ui/components/WorkPanelView.tsx";
+  const strip = "packages/ui/components/WorkStrip.tsx";
+  const tool = "packages/ui/components/tools/ToolFrame.tsx";
+  const css = "packages/ui/components/WorkPanelView.css";
+  const rejected = workLogErrors(
+    new Map([
+      [
+        pane,
+        'import * as client from "@otk/client"; const P = client.WorkPanel; new P();',
+      ],
+      [
+        strip,
+        'import { workRuns as chart } from "./work-log.ts"; chart(input);',
+      ],
+      [
+        tool,
+        'import { contextTarget as menu } from "../context-target.ts"; menu(() => ({ kind: "tool", data: { ...identity() } }));',
+      ],
+      [css, ".otk-work-axis { block-size: 20px; }"],
+    ]),
+  );
+  assertEquals(rejected.map((error) => error.slice(0, 2)).sort(), [
+    "W1",
+    "W2",
+    "W3",
+    "W4",
+  ]);
+  assertEquals(
+    workLogErrors(
+      new Map([
+        [
+          "packages/ui/state/shell.ts",
+          'import { WorkPanel as Panel } from "@otk/client"; new Panel();',
+        ],
+        [
+          strip,
+          "const shape = runs.rowTime(id); <TimeValue value={shape.duration} />;",
+        ],
+        [
+          tool,
+          'import { contextTarget as menu } from "../context-target.ts"; import { useRecordPlacement as locate } from "./context.ts"; const place = locate(); menu(() => ({ kind: "tool", data: { placement: place } }));',
+        ],
+        [css, ".otk-work-axis { inline-size: calc(56 * var(--otk-unit)); }"],
+      ]),
+    ),
+    [],
+  );
+  assertEquals(workLogErrors(await productionSources()), []);
+});
 
 function stopGlyphErrors(files: ReadonlyMap<string, string>): string[] {
   return [...files].flatMap(([path, text]) => {

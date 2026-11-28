@@ -131,6 +131,29 @@ export function hasActiveRecord(message: Message): boolean {
       part.kind === "external" && part.activity?.state?.facts.active === true
     );
 }
+/** One progress owner for the active turn, borrowing canonical queue membership. */
+export function activeProgressRecord(
+  { messageIDs, messagesByID, queuedIDs }: Pick<
+    TranscriptProjectionState,
+    "messageIDs" | "messagesByID" | "queuedIDs"
+  >,
+): string | undefined {
+  let record: string | undefined;
+  for (let i = messageIDs.length - 1; i >= 0; i--) {
+    const message = messagesByID[messageIDs[i]];
+    if (!message) break;
+    if (message.role === "user") {
+      if (queuedIDs.has(message.id)) continue;
+      break;
+    }
+    if (message.role === "assistant" && !isAssistantTerminal(message)) {
+      return undefined;
+    }
+    if (!record && hasActiveRecord(message)) record = message.id;
+  }
+  return record;
+}
+
 function insert(
   ids: string[],
   id: string,
