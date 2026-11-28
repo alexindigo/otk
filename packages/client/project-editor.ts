@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  ProjectEditField,
-  ProjectEditSnapshot,
-  ProjectEditTarget,
-  ProjectPatch,
+import {
+  type ProjectEditField,
+  type ProjectEditSnapshot,
+  type ProjectEditTarget,
+  type ProjectPatch,
+  randomID,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import {
@@ -12,182 +13,423 @@ import {
   operationFailure,
   type OperationReportPort,
 } from "./failure-features.ts";
-export interface ProjectEditorState extends ProjectEditSnapshot {
-  dirty: boolean;
-  pending: boolean;
-  reading: boolean;
-  confirming: boolean;
-  error: FailureValue;
+import { RequestFailure } from "./failures.ts";
+import type { ProjectSettings } from "./project-settings.ts";
+import type { ActionControl } from "./commands.ts";
+
+interface DraftField {
+  value: string;
+  /** Old full-form checkpoints have no confirmed base. */
+  baseAtFirstEdit?: string;
+  editVersion: number;
+  /** Preserve an outside value actually observed while a native save ran. */
+  observedDuringSave?: string;
+}
+type Draft = Partial<Record<ProjectEditField, DraftField>>;
+export interface ProjectSettingConflict {
+  updated: string;
+  supported: boolean;
+  /** The intervening outside value if it differs from the current one. */
+  observed?: string;
+}
+export interface ProjectEditorState {
+  readonly values: Readonly<ProjectEditSnapshot["values"]>;
+  readonly fields: readonly ProjectEditField[];
+  readonly colors: ProjectEditSnapshot["colors"];
+  readonly hints: ProjectEditSnapshot["hints"];
+  readonly iconSource?: string;
+  readonly conflicts: Readonly<
+    Partial<Record<ProjectEditField, ProjectSettingConflict>>
+  >;
+  readonly availability: ProjectSettings["state"]["availability"];
+  readonly canSave: boolean;
+  readonly dirty: boolean;
+  readonly pending: boolean;
+  readonly reading: boolean;
+  readonly confirming: boolean;
+  readonly error: FailureValue;
 }
 export interface ProjectEditor {
+  readonly target: ProjectEditTarget;
   readonly state: ProjectEditorState;
   subscribe(listener: () => void): () => void;
   edit(field: ProjectEditField, value: string): void;
   image(read: () => Promise<string>): Promise<void>;
-  sync(snapshot: ProjectEditSnapshot): void;
+  resolve(
+    field: ProjectEditField,
+    choice: "updated" | "keep" | "restore",
+  ): void;
+  reviewAction(
+    field: ProjectEditField,
+    choice: "updated" | "keep" | "restore",
+  ): ActionControl;
   save(): Promise<void>;
   dismiss(confirm?: () => boolean): boolean;
   keepEditing(): void;
+  checkpoint(): unknown;
+  restore(checkpoint: unknown): void;
   dispose(): void;
 }
-export function createProjectEditor(
-  o: {
-    snapshot: ProjectEditSnapshot;
-    update(target: ProjectEditTarget, patch: ProjectPatch): Promise<void>;
-    refresh(): Promise<ProjectEditSnapshot>;
-    factory?: StateFactory;
-    sidecarId?: string;
-    reportOperation?: OperationReportPort;
-  },
-): ProjectEditor {
-  const target = {
-    directory: o.snapshot.directory,
-    projectID: o.snapshot.projectID,
-  };
-  let saved = structuredClone(o.snapshot.values),
-    alive = true,
-    imageAttempt = 0;
+
+const fields = ["name", "icon", "color", "startScript"] as const;
+const entries = (draft: Draft) =>
+  fields.flatMap((field) =>
+    draft[field] ? [[field, draft[field]] as const] : []
+  );
+
+export function createProjectEditor(o: {
+  source: ProjectSettings;
+  target: ProjectEditTarget;
+  update(
+    target: ProjectEditTarget,
+    patch: ProjectPatch,
+    expected: ProjectPatch,
+  ): Promise<void>;
+  factory?: StateFactory;
+  sidecarId?: string;
+  reportOperation?: OperationReportPort;
+}): ProjectEditor {
+  const { source, target } = o;
+  const key = randomID();
+  const draft: Draft = {};
+  let alive = true, imageAttempt = 0, editVersion = 0, episode = 0;
   let work: Promise<void> | undefined, imageWork: Promise<void> | undefined;
+  let submission: Draft | undefined;
+  let confirming = false, error: FailureValue = "";
+  let inConflict = false, retract: void | (() => void);
   const revision = (o.factory ?? createState)({ value: 0 });
-  let state: ProjectEditorState = {
-    ...structuredClone(o.snapshot),
-    dirty: false,
-    pending: false,
-    reading: false,
-    confirming: false,
-    error: "",
+  const last = () => source.state.snapshot;
+  const failureTarget = () => ({
+    sidecarId: o.sidecarId,
+    directory: target.directory,
+    label: last()?.values.name || target.directory,
+  });
+  const conflicts = (baseline = last()) => {
+    const result: Partial<Record<ProjectEditField, ProjectSettingConflict>> =
+      {};
+    if (!baseline) return result;
+    for (const [field, entry] of entries(draft)) {
+      const updated = baseline.values[field];
+      const supported = baseline.fields.includes(field);
+      if (
+        !supported || entry.observedDuringSave !== undefined ||
+        (entry.baseAtFirstEdit !== updated && entry.value !== updated &&
+          submission?.[field]?.value !== updated)
+      ) {
+        result[field] = {
+          updated,
+          supported,
+          observed: entry.observedDuringSave === updated
+            ? undefined
+            : entry.observedDuringSave,
+        };
+      }
+    }
+    return result;
   };
-  const publish = (patch: Partial<ProjectEditorState>) => {
-    state = { ...state, ...patch };
-    revision.update((draft) => {
-      draft.value++;
-    });
+  const publish = () => {
+    if (!alive) return;
+    const next = Object.keys(conflicts()).length !== 0;
+    if (next !== inConflict) {
+      inConflict = next;
+      if (next) {
+        const occurrence = `project-settings/${key}/${++episode}`;
+        retract = o.reportOperation?.(operationFailure(
+          new RequestFailure({
+            code: "project.conflict",
+            retry: "new-intent",
+            diagnosticID: randomID(),
+            facts: {
+              actionLabel: "Editing project settings",
+              target: failureTarget(),
+              reason:
+                "A project setting changed elsewhere while you were editing.",
+              recovery: "Review the marked fields before saving.",
+            },
+          }),
+          { occurrence },
+        ));
+      } else {
+        retract?.();
+        retract = undefined;
+      }
+    }
+    revision.update((state) => state.value++);
+  };
+  const receive = () => {
+    const baseline = last();
+    if (source.state.availability === "ready" && baseline) {
+      for (const [field, entry] of entries(draft)) {
+        if (!baseline.fields.includes(field)) continue;
+        const updated = baseline.values[field], sent = submission?.[field];
+        if (sent) {
+          if (updated !== sent.baseAtFirstEdit && updated !== sent.value) {
+            entry.observedDuringSave = updated;
+          } else if (
+            updated === sent.value && entry.editVersion !== sent.editVersion &&
+            entry.observedDuringSave === undefined
+          ) {
+            entry.baseAtFirstEdit = updated;
+          }
+        } else if (
+          updated === entry.value && entry.observedDuringSave === undefined
+        ) {
+          delete draft[field];
+        }
+      }
+    }
+    publish();
+  };
+  const unsubscribe = source.subscribe(receive);
+  const change = (field: ProjectEditField, value: string, base?: string) => {
+    const entry = draft[field];
+    if (
+      value === last()?.values[field] && !submission?.[field] &&
+      entry?.observedDuringSave === undefined && last()?.fields.includes(field)
+    ) {
+      delete draft[field];
+    } else {
+      draft[field] = {
+        value,
+        baseAtFirstEdit: entry ? entry.baseAtFirstEdit : base,
+        editVersion: ++editVersion,
+        observedDuringSave: entry?.observedDuringSave,
+      };
+    }
+    error = "";
+    publish();
   };
   const model: ProjectEditor = {
+    target,
     get state() {
       void revision.state.value;
-      return state;
+      const published = last();
+      const conflict = conflicts(published);
+      const dirty = Object.keys(draft).length !== 0;
+      const values = {} as ProjectEditSnapshot["values"];
+      for (const field of fields) {
+        values[field] = draft[field]?.value ?? published?.values[field] ?? "";
+      }
+      return {
+        values,
+        fields: fields.filter((field) =>
+          !!draft[field] || !!published?.fields.includes(field)
+        ),
+        colors: published?.colors ?? [],
+        hints: published?.hints ?? [],
+        iconSource: published?.iconSource,
+        availability: source.state.availability,
+        conflicts: conflict,
+        canSave: alive && dirty && !work && !imageWork &&
+          source.state.availability === "ready" &&
+          Object.keys(conflict).length === 0,
+        dirty,
+        pending: !!work,
+        reading: !!imageWork,
+        confirming,
+        error,
+      };
     },
-    subscribe: (listener) => revision.subscribe(listener),
+    subscribe: revision.subscribe,
     edit(field, value) {
-      if (!alive || !state.fields.includes(field)) return;
+      if (!alive || !last()?.fields.includes(field)) return;
       if (field === "icon") {
         imageAttempt++;
         imageWork = undefined;
       }
-      const values = { ...state.values, [field]: value };
-      publish({
-        values,
-        dirty: state.fields.some((key) => values[key] !== saved[key]),
-        error: "",
-        ...(field === "icon" ? { reading: false } : {}),
-      });
+      change(field, value, last()?.values[field]);
     },
     image(read) {
+      if (!alive || !last()?.fields.includes("icon")) return Promise.resolve();
       const attempt = ++imageAttempt;
+      const entry = draft.icon;
+      const base = entry ? entry.baseAtFirstEdit : last()?.values.icon;
       const pending = Promise.resolve().then(async () => {
         try {
           const data = await read();
-          if (alive && attempt === imageAttempt) model.edit("icon", data);
+          if (alive && attempt === imageAttempt) change("icon", data, base);
         } catch (cause) {
           if (alive && attempt === imageAttempt) {
-            const error = failureValue(cause, {
+            error = failureValue(cause, {
               actionLabel: "Reading project icon",
-              target: { sidecarId: o.sidecarId, directory: target.directory },
+              target: failureTarget(),
               reason: "The image could not be read.",
               recovery: "Choose the image again or use another image.",
             });
             if (error) o.reportOperation?.(operationFailure(error));
-            publish({ error });
           }
         } finally {
-          if (imageWork === pending) imageWork = undefined;
-          if (alive && attempt === imageAttempt) publish({ reading: false });
+          if (imageWork === pending) {
+            imageWork = undefined;
+            publish();
+          }
         }
       });
       imageWork = pending;
-      publish({ reading: true });
+      publish();
       return pending;
     },
-    sync(snapshot) {
-      if (
-        !alive || snapshot.projectID !== target.projectID ||
-        snapshot.directory !== target.directory
-      ) return;
-      const values = { ...state.values };
-      for (const field of snapshot.fields) {
-        if (values[field] === saved[field]) {
-          values[field] = snapshot.values[field];
-        }
+    resolve(field, choice) {
+      if (!alive || work || source.state.availability !== "ready") return;
+      const conflict = conflicts()[field], entry = draft[field];
+      if (!conflict || !entry) return;
+      if (choice === "updated") {
+        delete draft[field];
+      } else if (conflict.supported) {
+        const value = choice === "restore" ? conflict.observed : entry.value;
+        if (value === undefined) return;
+        if (value === conflict.updated) delete draft[field];
+        else {draft[field] = {
+            value,
+            baseAtFirstEdit: conflict.updated,
+            editVersion: ++editVersion,
+          };}
       }
-      saved = { ...snapshot.values };
-      publish({
-        ...snapshot,
-        values,
-        dirty: snapshot.fields.some((key) => values[key] !== saved[key]),
-      });
+      publish();
+    },
+    reviewAction(field, choice) {
+      return {
+        availability: () =>
+          alive && !work && source.state.availability === "ready"
+            ? { available: true }
+            : {
+              available: false,
+              reason: "Wait for current project settings.",
+            },
+        subscribe: revision.subscribe,
+        run: () => {
+          model.resolve(field, choice);
+          return Promise.resolve({ kind: "shown" });
+        },
+      };
     },
     save() {
       if (work) return work;
-      if (imageWork) return imageWork.then(() => model.save());
-      if (!alive || !state.dirty) return Promise.resolve();
-      const values = { ...state.values };
-      const patch: ProjectPatch = Object.fromEntries(
-        state.fields.filter((field) => values[field] !== saved[field]).map((
-          field,
-        ) => [field, values[field]]),
+      if (!model.state.canSave) return Promise.resolve();
+      const submitted: Draft = structuredClone(draft);
+      const patch = Object.fromEntries(
+        entries(submitted).map(([field, entry]) => [field, entry.value]),
       );
+      const expected = Object.fromEntries(
+        entries(submitted).map((
+          [field, entry],
+        ) => [field, entry.baseAtFirstEdit!]),
+      );
+      const displayTarget = failureTarget();
+      submission = submitted;
       work = Promise.resolve().then(async () => {
         try {
-          await o.update(target, patch);
-          const current = await o.refresh();
+          await o.update(target, patch, expected);
           if (!alive) return;
-          // A late save acknowledges only captured input, never a subsequent edit.
-          saved = { ...current.values };
-          const next = { ...state.values };
-          for (const field of state.fields) {
-            if (next[field] === values[field]) {
-              next[field] = current.values[field];
-            }
+          await source.refresh();
+          if (!alive || source.state.availability !== "ready") return;
+          for (const [field, sent] of entries(submitted)) {
+            const entry = draft[field], baseline = last();
+            if (!entry || !baseline?.fields.includes(field)) continue;
+            const confirmed = baseline.values[field];
+            if (confirmed !== sent.value) entry.observedDuringSave = confirmed;
+            if (entry.observedDuringSave !== undefined) continue;
+            if (entry.editVersion === sent.editVersion) delete draft[field];
           }
-          publish({
-            ...current,
-            values: next,
-            dirty: current.fields.some((field) => next[field] !== saved[field]),
-          });
         } catch (cause) {
-          const error = failureValue(cause, {
+          const code = cause instanceof RequestFailure
+            ? cause.failure.code
+            : undefined;
+          if (
+            alive &&
+            (code === "project.conflict" || code === "project.target" ||
+              code === "project.readback")
+          ) {
+            await source.refresh();
+            if (
+              alive &&
+              (inConflict || source.state.availability === "retargeted")
+            ) return;
+          }
+          const failure = failureValue(cause, {
             actionLabel: "Saving project settings",
-            target: {
-              sidecarId: o.sidecarId,
-              directory: target.directory,
-              label: values.name || target.directory,
-            },
+            target: displayTarget,
             reason: "Project settings could not be saved.",
-            recovery:
-              "Keep your changes and try saving again, or reopen settings to check native values.",
+            recovery: "Review the latest settings before trying again.",
           });
-          // The submitted save outlives its dialog; only draft state retires.
-          if (error) o.reportOperation?.(operationFailure(error));
-          if (alive) publish({ error });
+          if (failure) o.reportOperation?.(operationFailure(failure));
+          if (alive) error = failure;
           throw cause;
         } finally {
+          submission = undefined;
           work = undefined;
-          if (alive) publish({ pending: false });
+          publish();
         }
       });
-      publish({ pending: true, error: "" });
+      error = "";
+      publish();
       return work;
     },
     dismiss(confirm) {
-      if (!state.dirty && !state.reading) return true;
+      if (!model.state.dirty && !imageWork) return true;
       if (confirm) return confirm();
-      publish({ confirming: true });
+      confirming = true;
+      publish();
       return false;
     },
-    keepEditing: () => publish({ confirming: false }),
+    keepEditing() {
+      confirming = false;
+      publish();
+    },
+    checkpoint() {
+      if (imageWork) {
+        throw new Error(
+          "Wait for the project image to finish reading before reloading",
+        );
+      }
+      return Object.keys(draft).length
+        ? { version: 1, fields: structuredClone(draft) }
+        : undefined;
+    },
+    restore(value) {
+      if (!alive || !value || typeof value !== "object") return;
+      const checkpoint = value as
+        & { version?: unknown; fields?: unknown }
+        & Record<string, unknown>;
+      const modern = checkpoint.version === 1 && checkpoint.fields &&
+          typeof checkpoint.fields === "object"
+        ? checkpoint.fields as Record<string, unknown>
+        : undefined;
+      for (const field of fields) {
+        const restored = modern?.[field];
+        if (restored && typeof restored === "object") {
+          const { value, baseAtFirstEdit, observedDuringSave } =
+            restored as DraftField;
+          if (typeof value === "string") {
+            draft[field] = {
+              value,
+              baseAtFirstEdit: typeof baseAtFirstEdit === "string"
+                ? baseAtFirstEdit
+                : undefined,
+              editVersion: ++editVersion,
+              observedDuringSave: typeof observedDuringSave === "string"
+                ? observedDuringSave
+                : undefined,
+            };
+          }
+        } else if (
+          !modern && typeof checkpoint[field] === "string" &&
+          checkpoint[field] !== last()?.values[field]
+        ) {
+          draft[field] = {
+            value: checkpoint[field],
+            editVersion: ++editVersion,
+          };
+        }
+      }
+      receive();
+    },
     dispose() {
+      if (!alive) return;
       alive = false;
+      unsubscribe();
+      source.dispose();
+      retract?.();
     },
   };
   return model;
