@@ -237,7 +237,9 @@ test("menus.stale-task-and-session-commands-preserve-captured-identities", {
       "tstv1-otk"
   );
   await expect(page).toHaveURL(/\/tstv1-otk$/);
-  await rightClick(page, '[data-tab="tstv1-otk"]');
+  // D69 / 2.139: single sessions don't own persistent tabs. Capture the
+  // original session from its Sessions row, which stays mounted in this project.
+  await rightClick(page, '[data-session="tstv1-otk"]');
   // Right click completes before the owner's post-pointerup opening task.
   // Capture the original session action before changing the route.
   const copyTitle = contextMenu(page).getByRole("menuitem", {
@@ -247,12 +249,14 @@ test("menus.stale-task-and-session-commands-preserve-captured-identities", {
   await expect(copyTitle).toBeVisible();
   await page.evaluate(() =>
     location.hash = location.hash.slice(0, location.hash.lastIndexOf("/") + 1) +
-      "tstv1-atmosphera"
+      "tstv1-second"
   );
-  await expect(page).toHaveURL(/\/tstv1-atmosphera$/);
+  await expect(page).toHaveURL(/\/tstv1-second$/);
+  await expect(page.locator('[data-crumb="tstv1-second"][aria-current=page]'))
+    .toBeVisible();
   await copyTitle.click();
   await copied(page, "Execution");
-  await expect(page).toHaveURL(/\/tstv1-atmosphera$/);
+  await expect(page).toHaveURL(/\/tstv1-second$/);
 });
 
 test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
