@@ -211,10 +211,9 @@ export class RequestTracker {
       operations: [...this.#pending.values()].filter((item) =>
         item.state.phase !== "released" &&
         !item.state.method.startsWith("bootstrap.")
-      ).map(({ state, params, canonical, principal, submitted }) => ({
+      ).map(({ state, params, principal, submitted }) => ({
         state,
         params,
-        canonical,
         principal,
         submitted,
       })),
@@ -226,7 +225,7 @@ export class RequestTracker {
       clientID: string;
       operations: Pick<
         Pending,
-        "state" | "params" | "canonical" | "principal" | "submitted"
+        "state" | "params" | "principal" | "submitted"
       >[];
     };
     if (checkpoint.server !== (this.options.server ?? "")) {
@@ -249,8 +248,20 @@ export class RequestTracker {
       const item = this.#pending.get(saved.state.ref.key) ??
         this.#create({ ...saved.state, connection: "reconnecting" });
       item.state = { ...saved.state, connection: "reconnecting" };
-      item.params = saved.params;
-      item.canonical = saved.canonical;
+      const parts = (saved.params as { parts?: unknown[] } | undefined)?.parts;
+      const incomplete = Array.isArray(parts) && parts.some((part) => {
+        const file = part as {
+          kind?: string;
+          source?: string;
+          dataBase64?: unknown;
+        } | null;
+        return file?.kind === "file" && file.source === "upload" &&
+          typeof file.dataBase64 !== "string";
+      });
+      item.params = incomplete ? undefined : saved.params;
+      item.canonical = item.params === undefined
+        ? undefined
+        : canonicalRequest(item.params);
       item.principal = saved.principal;
       item.submitted = saved.submitted;
       if (saved.state.phase === "failed" && saved.state.error) {

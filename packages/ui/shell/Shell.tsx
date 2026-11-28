@@ -718,9 +718,14 @@ export default function Shell(
       key: "Mod+Shift+a",
       inPrompt: true,
     });
-    navigation.start();
-    sidecars.start();
+    let live = true;
+    void reload.ready.then(() => {
+      if (!live) return;
+      navigation.start();
+      sidecars.start();
+    });
     return () => {
+      live = false;
       stopNotifications();
       stopKeyboard();
       unbindPalette();

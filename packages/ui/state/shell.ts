@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { entityKey } from "@otk/protocol";
+import { entityKey, randomID } from "@otk/protocol";
 import {
   type BranchHistory,
   browserStorage,
@@ -33,6 +33,7 @@ import {
   operationFailure,
   permissionTool,
   type ProjectSelection,
+  RequestFailure,
   route,
   type Selection,
   serverReachable,
@@ -375,16 +376,40 @@ export function createShellState(
         current.shown.turn === turn;
     },
   };
-  const drafts = createDrafts(solidState);
   const hasServer = (id: string) =>
     sidecars.state.list.some((server) => server.id === id);
   let tabStorage: Storage | null = null;
+  let attachmentScope = randomID();
   try {
     tabStorage = globalThis.sessionStorage;
+    const key = `otk.reload-files.v1:${o.api.href}`;
+    const stored = tabStorage.getItem(key);
+    if (stored) attachmentScope = stored;
+    else tabStorage.setItem(key, attachmentScope);
   } catch { /* Reload will refuse visibly. */ }
+  const drafts = createDrafts(solidState, {
+    scope: attachmentScope,
+    unavailable(file) {
+      navigation.fail(
+        new RequestFailure({
+          code: "draft.attachment-reload",
+          diagnosticID: file.attachment,
+          retry: "none",
+          facts: {
+            actionLabel: "Keeping draft attachment across reload",
+            reason:
+              `${file.name} could not be kept for reload. Draft text is retained.`,
+            recovery:
+              "If you already reloaded, attach the file again before sending.",
+          },
+        }),
+      );
+    },
+  });
   const reload = createReload({
     key: `otk.reload.v1:${o.api.href}`,
     storage: tabStorage,
+    files: drafts.reloadFiles,
     navigate: () => globalThis.location.reload(),
     reachable: () => serverReachable(o.api),
     owners: {
@@ -489,14 +514,16 @@ export function createShellState(
       }
     },
   });
-  for (const { key, messageID, intent } of drafts.pendingSends()) {
-    const separator = key.indexOf("/");
-    const sidecarId = key.slice(0, separator);
-    if (separator < 0 || !hasServer(sidecarId)) continue;
-    restoreSend({ sidecarId, sessionID: key.slice(separator + 1) }, {
-      messageID,
-    }, intent);
-  }
+  void reload.ready.then(() => {
+    for (const { key, messageID, intent } of drafts.pendingSends()) {
+      const separator = key.indexOf("/");
+      const sidecarId = key.slice(0, separator);
+      if (separator < 0 || !hasServer(sidecarId)) continue;
+      restoreSend({ sidecarId, sessionID: key.slice(separator + 1) }, {
+        messageID,
+      }, intent);
+    }
+  });
   const rename = createSessionRename({
     rename: actions.rename,
     reportOperation: o.reportOperation,
