@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { Buffer } from "node:buffer";
+import { join } from "@std/path";
 import type { ServiceConfig } from "./core/mod.ts";
+import { harnessDb, type OpencodeV1Config } from "@otk/harness-opencode-v1";
 import {
   type DiscoveredService,
   discoverV2,
@@ -10,6 +12,7 @@ import {
 import { HarnessError } from "@otk/harness";
 import {
   type DockerConfig,
+  dockerPaths,
   type LoadedContainerTemplate,
   NeedsRecovery,
   recordedDockerConfig,
@@ -22,6 +25,93 @@ type StockHarnessSelection =
 export type HarnessSelection =
   | (StockHarnessSelection & { templateError?: string })
   | { kind: "opencode-in-docker"; config: DockerConfig };
+
+type HostInstance = {
+  id: "host";
+  digestStatePath: string;
+  upgradeOwner: "host";
+  placementRole: "default";
+};
+type RegisteredNative = { serviceFile: string; db: string };
+
+/** Private boot inputs, not operator config or a wire projection. */
+export type InstanceDescriptor = Readonly<
+  | (HostInstance & {
+    kind: "opencode-v1";
+    native: OpencodeV1Config["harness"];
+    pluginNamespace: "opencode-v1";
+  })
+  | (HostInstance & {
+    kind: "opencode-v2-server";
+    native: RegisteredNative & { initialService: DiscoveredService };
+    pluginNamespace: "opencode-v2-server";
+  })
+  | {
+    id: "other";
+    kind: "opencode-in-docker";
+    docker: DockerConfig;
+    native: RegisteredNative;
+    digestStatePath: string;
+    pluginNamespace: "opencode-in-docker";
+    upgradeOwner: null;
+    placementRole: "other";
+  }
+>;
+
+/** Preserve legacy storage and native locators after selection has settled. */
+export function describeInstance(
+  cfg: Pick<ServiceConfig, "state" | "harness">,
+  selected: HarnessSelection,
+  env: Record<string, string>,
+): InstanceDescriptor {
+  const kind = selected.kind;
+  if (kind === "opencode-in-docker") {
+    const docker = selected.config;
+    const { activeServiceFile, db } = dockerPaths(docker);
+    // The runtime publishes its endpoint only after it starts or reattaches.
+    return {
+      id: OTHER_CONTAINER_PROGRAM,
+      kind,
+      docker,
+      native: { serviceFile: activeServiceFile, db },
+      digestStatePath: join(
+        cfg.state.path,
+        "container-digests",
+        docker.instance,
+      ),
+      pluginNamespace: kind,
+      upgradeOwner: null,
+      placementRole: "other",
+    };
+  }
+
+  const host: HostInstance = {
+    id: "host",
+    digestStatePath: cfg.state.path,
+    upgradeOwner: "host",
+    placementRole: "default",
+  };
+  const db = harnessDb(cfg, env);
+  if (kind === "opencode-v2-server") {
+    return {
+      ...host,
+      kind,
+      native: {
+        serviceFile: selected.file,
+        db,
+        initialService: selected.service,
+      },
+      pluginNamespace: kind,
+    };
+  }
+  const { type: _type, ...harness } = cfg.harness;
+  return {
+    ...host,
+    kind,
+    native: { ...harness, db },
+    pluginNamespace: kind,
+  };
+}
 
 export async function selectStartupHarness(
   config: ServiceConfig["harness"],
