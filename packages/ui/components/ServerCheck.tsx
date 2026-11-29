@@ -42,22 +42,17 @@ function ReachabilityReadout(props: { check: Check }): Element {
       <DotRail variant="check" check={props.check} />
       <p class="otk-server-check-readout" aria-live="polite">
         <Show when={waiting()}>
-          {(value) => (
-            <>
-              <Countdown at={value().nextCheckAt} />
-              <span class="otk-server-check-count">
-                {props.check.attempts === 1
-                  ? "Checked once"
-                  : `Checked ${props.check.attempts} times`}
-              </span>
-            </>
-          )}
+          {(value) => <Countdown at={value().nextCheckAt} />}
         </Show>
-        <Show when={props.check.kind === "back" && props.check.attempts > 0}>
-          <span class="otk-server-check-count">
-            Answered check {props.check.attempts}
-          </span>
-        </Show>
+        <span class="otk-server-check-count">
+          {props.check.kind === "waiting"
+            ? props.check.attempts === 1
+              ? "Checked once"
+              : `Checked ${props.check.attempts} times`
+            : props.check.kind === "back" && props.check.attempts > 0
+            ? `Answered check ${props.check.attempts}`
+            : undefined}
+        </span>
       </p>
     </div>
   );
@@ -82,7 +77,7 @@ export default function ServerCheck(props: {
   };
   const reload = () =>
     props.notice.kind === "update" || check()?.kind === "back";
-  const leading = () => check() && props.connection;
+  const leading = () => props.connection;
   let button: HTMLButtonElement | undefined;
   let status: { focus(): void } | undefined;
   createEffect(pending, (checking) => {
@@ -103,13 +98,20 @@ export default function ServerCheck(props: {
         <h3 class="otk-control-label" id={props.titleId}>{props.title}</h3>
         {props.close()}
       </div>
-      <Show when={check()}>
+      <Show
+        when={check()}
+        fallback={
+          <div class="otk-server-check-screen">
+            <p class="otk-server-check-readout">
+              <Show when={required()}>
+                <span>This page can't reconnect yet.</span>
+              </Show>
+              <span class="otk-server-check-count" />
+            </p>
+          </div>
+        }
+      >
         {(fact) => <ReachabilityReadout check={fact()} />}
-      </Show>
-      <Show when={required()}>
-        <p class="otk-server-check-requirement">
-          This page can't reconnect yet.
-        </p>
       </Show>
       <div class="otk-server-check-foot">
         <Show when={props.notice.protection.text}>

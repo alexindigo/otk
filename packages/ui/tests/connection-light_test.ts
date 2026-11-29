@@ -107,7 +107,7 @@ Deno.test("connection descriptions retain both links without repeating operation
   );
   assertEquals(connectionLabel(), "Disconnected");
   assertEquals(Object.values(CONNECTION_STATES).map((s) => s.shape), [
-    "reload",
+    "retry",
     "check",
     "half-disc",
     "loading",

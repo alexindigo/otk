@@ -1209,15 +1209,17 @@ export async function lights(
         ).toEqual([["path"], ["circ"], ["path"], ["circ", "path"], ["path"], [
           "path",
         ]]);
-        expect(new Set(connections.map((c) => c.figure.join("|"))).size)
-          .toBe(6);
+        const connectionFigures = Object.fromEntries(
+          connections.map((c) => [c.state, c.figure.join("|")]),
+        );
+        expect(connectionFigures.updated).toBe(connectionFigures.reconnecting);
+        expect(new Set(Object.values(connectionFigures)).size).toBe(5);
         for (const connection of connections) {
           expect(connection.color).toBe(connection.token);
           expect(connection.token).toMatch(/^#[\da-f]{6}$/i);
           expect(connection.size).toBe(10);
           expect(connection.label).toBeTruthy();
-          const shaped = reduced || connection.state === "updated" ||
-            connection.state === "reachable";
+          const shaped = reduced || connection.state === "reachable";
           expect(connection.dot).toBe(shaped ? "none" : "block");
           expect(connection.shape).toBe(shaped ? "block" : "none");
         }

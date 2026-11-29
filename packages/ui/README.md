@@ -12,8 +12,9 @@ the same checkpoint boundary; a failed checkpoint prevents the owned Reload and
 requests browser unload protection.
 
 The server notice borrows one checked, kind-specific publication from the
-continuity owner. Update content mounts no reachability artwork or readout; only
-the reachability arm carries attempt, timer or return facts. Both reuse the same
+continuity owner. Only reachability mounts the shared single-row DotRail:
+waiting fills toward the published deadline, checking moves a segment, and a
+returned check lights every dot green. Update has no rail. Both reuse the same
 toast frame, dismissal and current action. A check's pending status borrows the
 persistent action's slot and restores its focus without a second probe.
 

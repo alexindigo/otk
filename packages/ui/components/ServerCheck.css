@@ -52,10 +52,6 @@
 .otk-server-check-foot {
   padding: 0 var(--space-1) var(--space-1);
 }
-.otk-server-check-requirement {
-  margin: 0;
-  padding-inline: var(--space-1);
-}
 .otk-server-check-action {
   display: inline-flex;
   justify-content: center;
