@@ -69,7 +69,11 @@ import {
   templatesReceipt,
   visitReceipt,
 } from "./inbox-receipts.ts";
-import { createdReceipt } from "./session-receipts.ts";
+import {
+  admitCreated,
+  createdReceipt,
+  requireSessionSource,
+} from "./session-receipts.ts";
 import type { ContentSession } from "@otk/protocol";
 import type { RpcContext } from "../ws/registry.ts";
 import type {
@@ -1707,17 +1711,21 @@ export class InboxFeature implements FrameSource {
             : projectSessionReceipt.validate(receipt),
         recover: (ctx, record, execution) => {
           if (record.receipt_kind === projectSessionReceipt.kind) {
+            const value = projectSessionReceipt.restore(record);
+            requireSessionSource(ctx, value.sessionID);
             return Promise.resolve({
               state: "complete",
-              result: projectSessionReceipt.restore(record),
+              result: value,
             });
           }
           if (record.receipt_kind === createdReceipt.kind) {
+            const value = createdReceipt.restore(record);
+            requireSessionSource(ctx, value.id, value.parentID);
             return Promise.resolve({
               state: "complete",
               result: added(
                 { ...ctx, execution },
-                createdReceipt.restore(record),
+                value,
               ),
             });
           }
@@ -1737,7 +1745,9 @@ export class InboxFeature implements FrameSource {
         const session = await nativeEffect(
           ctx,
           (operation) =>
-            ctx.harness.core.createSession({ directory }, operation),
+            ctx.harness.core.createSession({ directory }, operation).then((
+              value,
+            ) => admitCreated(ctx, value)),
           createdReceipt,
         );
         return added(ctx, session);

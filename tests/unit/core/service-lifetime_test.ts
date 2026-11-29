@@ -8,7 +8,13 @@ import {
   assertThrows,
 } from "@std/assert";
 import type { DigestPort, Harness } from "@otk/harness";
-import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
+import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
 import {
   IndexStore,
   InstanceRegistry,
@@ -492,7 +498,11 @@ for (
       },
     });
     const instances = InstanceRegistry.standalone(backend);
-    const store = new OtkDb(root, [prefsMigrations, requestsMigrations], {
+    const store = new OtkDb(root, [
+        prefsMigrations,
+        requestsMigrations,
+        sessionOwnersMigrations,
+      ], {
         busyms: 5000,
       }),
       prefs = new Prefs(store, prefsOptions),

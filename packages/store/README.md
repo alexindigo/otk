@@ -231,6 +231,11 @@ a follow-up SELECT and both join explicit write scopes.
 transformation through an injected codec and `OtkDb.transaction`; the store and
 its SQL migration runner have no native identity knowledge.
 
+`SessionOwners` and `sessionOwnersMigrations` persist the first owner and its
+observation clock per session. An application can claim linked identities as a
+unit. A claim never overwrites another owner or refreshes the first-seen clock.
+The additive schema does not infer ownership from older application records.
+
 Use Deno read/write permissions for the state directory and packaged SQL.
 
 `SavedBranches` and `savedBranchesMigrations` retain earlier conversation copies

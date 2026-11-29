@@ -4,13 +4,83 @@ import type {
   IndexEntry,
   IndexMetadata,
   IndexOp,
+  SessionMetadata,
 } from "@otk/protocol";
 import type { ServerFrame } from "@otk/protocol";
-import { SessionIndex } from "@otk/harness";
+import { SessionIndex, type SessionIndexView } from "@otk/harness";
 import { SessionHierarchy } from "./session-hierarchy.ts";
 import type { SectionObserver } from "../diagnostics.ts";
+import type { SessionAdmission } from "./ownership.ts";
 export class IndexStore extends SessionIndex {
   readonly hierarchy = new SessionHierarchy();
+
+  /** A port, not another index. All writes reuse the aggregate publication hooks. */
+  scoped(admission: SessionAdmission): SessionIndexView {
+    const { active, owns, claim, allows } = admission;
+    const admit = ({ id, parentID }: SessionMetadata) => claim(id, parentID);
+    const upsert = (entry: SessionMetadata) => {
+      if (admit(entry)) this.upsertMetadata(entry);
+    };
+    const snapshotEntries = () =>
+      active()
+        ? Object.freeze(this.snapshotEntries().filter(({ id }) => owns(id)))
+        : [];
+    return {
+      get: (id) => owns(id) ? this.get(id) : undefined,
+      getMetadata: (id) => owns(id) ? this.getMetadata(id) : undefined,
+      helper: (id) => owns(id) ? this.helper(id) : undefined,
+      snapshotEntry: (id) => owns(id) ? this.snapshotEntry(id) : undefined,
+      snapshotEntries,
+      *values() {
+        for (const entry of snapshotEntries()) {
+          if (!active()) return;
+          yield structuredClone(entry);
+        }
+      },
+      ancestors: (id) => owns(id) ? this.ancestors(id).filter(owns) : [],
+      descendants: (id) =>
+        owns(id) ? new Set([...this.descendants(id)].filter(owns)) : new Set(),
+      observeDigest: (listener) =>
+        this.observeDigest((id) => {
+          if (owns(id)) listener(id);
+        }),
+      observeTopology: (listener) =>
+        this.observeTopology((id, parentID) => {
+          if (owns(id)) {
+            listener(id, parentID && owns(parentID) ? parentID : undefined);
+          }
+        }),
+      applyDigest: (delta) =>
+        allows(delta.id) && owns(delta.id) && this.applyDigest(delta),
+      upsert,
+      upsertMetadata: upsert,
+      resetMetadata: (entries) => {
+        for (const entry of entries) upsert(entry);
+      },
+      remove: (id) => {
+        if (claim(id)) this.remove(id);
+      },
+      reset: (entries) => {
+        if (!active()) return;
+        const accepted = entries.filter(admit);
+        // A partial/conflicting inventory is not evidence to evict anything.
+        if (accepted.length !== entries.length) {
+          this.resetMetadata(accepted);
+          return;
+        }
+        const current = this.snapshotEntries();
+        if (current.every(({ id }) => owns(id))) {
+          this.reset(accepted);
+          return;
+        }
+        const retained = new Set(accepted.map(({ id }) => id));
+        for (const { id } of current) {
+          if (owns(id) && !retained.has(id)) this.remove(id);
+        }
+        this.resetMetadata(accepted);
+      },
+    };
+  }
   #catalogs = new Map<string, readonly IndexMetadata[]>();
   /** Project-local structural inputs; never copy digests or retained turns. */
   catalog(directory: string): readonly IndexMetadata[] {
