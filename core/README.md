@@ -275,14 +275,20 @@ re-dispatch; a newer resource witness prevents old intent confirmation. Startup
 scripts and icon bytes never become durable request receipts. This feature does
 not alter session/family permission policy.
 
-`PlacementResolver` selects the instance for a directory or project in project,
-program, then default order. Shipped boot provides only the legacy instance
-(`host` or `other`) and no assignment overrides. Root `session.create`,
-`projects.add` and native project settings use placement; child creation uses
-the parent's owner. A durable mutation pins its instance before native
-preparation or dispatch. Retries and recovery do not consult placement again;
-pre-migration receipts retain the original singleton behavior. A project edit
-still validates the native project witness on the selected instance.
+`ProjectPrograms` resolves desired execution for a canonical project: explicit
+project policy, then its program (or Other when unassigned), then host.
+`execution.get/set` and the legacy `programs.container` alias share the same
+server policy; the `programs` projection carries desired targets independently
+of what is running. A merged project keeps the survivor's policy and reports a
+discarded difference after commit. `PlacementResolver` uses only registered
+targets; shipped boot still provides only the legacy instance (`host` or
+`other`) and does not activate another profile on a policy change. Root
+`session.create`, `projects.add` and native project settings use placement;
+child creation uses the parent's owner. A durable mutation pins its instance
+before native preparation or dispatch. Retries and recovery do not consult
+placement again; pre-migration receipts retain the original singleton behavior.
+A project edit still validates the native project witness on the selected
+instance.
 
 Native registrations use `nativeExecution` and `nativeEffect`: the core fences
 independent backends before invocation, adapters repeat the fence at I/O, and

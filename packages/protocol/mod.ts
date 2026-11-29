@@ -59,6 +59,12 @@ export type {
   ProjectOrderFrame,
 } from "./project-order.ts";
 export {
+  type DesiredExecution,
+  type ExecutionConflict,
+  type ExecutionScope,
+  type ExecutionSet,
+  type ExecutionSetting,
+  type ExecutionState,
   OTHER_CONTAINER_PROGRAM,
   OTHER_PROGRAM_ID,
   type Program,

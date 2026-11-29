@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProgramContainerStatus, ProgramTemplate } from "@otk/protocol";
+import {
+  type DesiredExecution,
+  OTHER_CONTAINER_PROGRAM,
+  type ProgramContainerStatus,
+  type ProgramTemplate,
+} from "@otk/protocol";
 
 interface ContainerLifecycle {
   startContainer(): Promise<void>;
@@ -22,6 +27,16 @@ export class ProgramContainerRuntime {
 
   get status(): ProgramContainerStatus | undefined {
     return this.#status;
+  }
+
+  /** The legacy Other profile cannot stand in for another scope or template. */
+  instanceFor(desired: DesiredExecution): string | undefined {
+    if (desired.mode === "host") return "host";
+    if (
+      desired.scope.kind === "other" && desired.template === this.activeTemplate
+    ) {
+      return OTHER_CONTAINER_PROGRAM;
+    }
   }
 
   bindLifecycle(lifecycle: ContainerLifecycle): void {

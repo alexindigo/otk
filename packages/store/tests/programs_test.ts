@@ -4,6 +4,69 @@ import { OtkDb, programsMigrations, ProgramStore } from "@otk/store";
 import { test } from "../../../tests/support/resources.ts";
 import { fixture } from "./support.ts";
 
+test("programs v2 upgrades enabled, disabled and Other settings without changing their templates", async () => {
+  const dir = await fixture();
+  const open = (legacy = false) =>
+    new OtkDb(dir, [
+      legacy
+        ? {
+          ...programsMigrations,
+          migrations: programsMigrations.migrations.slice(0, 2),
+        }
+        : programsMigrations,
+    ], { busyms: 5000 });
+  let db = open(true);
+  try {
+    const store = new ProgramStore(db);
+    const program = store.create("u", "Work");
+    const off = store.ensureAuto("v", "org");
+    const insert = db.connection.prepare(
+      "INSERT INTO program_containers VALUES (?,?,?)",
+    );
+    insert.run("other", 1, "legacy-other");
+    insert.run(program, 1, "work");
+    insert.run(off, 0, "last-selected");
+    db.close();
+    db = open();
+    assertEquals(
+      db.connection.prepare(
+        "SELECT scope_kind,scope_id,mode,template FROM execution_policy ORDER BY scope_kind,mode",
+      ).all().map((row) => ({ ...row })),
+      [
+        {
+          scope_kind: "other",
+          scope_id: "other",
+          mode: "container",
+          template: "legacy-other",
+        },
+        {
+          scope_kind: "program",
+          scope_id: program,
+          mode: "container",
+          template: "work",
+        },
+        {
+          scope_kind: "program",
+          scope_id: off,
+          mode: "host",
+          template: "last-selected",
+        },
+      ],
+    );
+    assertEquals(new ProgramStore(db).list("u").map(({ id }) => id), [program]);
+    db.close();
+    db = open();
+    assertEquals(
+      db.connection.prepare("SELECT count(*) AS n FROM execution_policy").get()
+        ?.n,
+      3,
+    );
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 test("programs persist dense ranks, choices and dismissed owners by user", async () => {
   const dir = await fixture();
   const open = () => new OtkDb(dir, [programsMigrations], { busyms: 5000 });

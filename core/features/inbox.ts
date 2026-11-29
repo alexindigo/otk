@@ -847,7 +847,11 @@ export class InboxFeature implements FrameSource {
       stores.checkouts,
       index.defaultInstance,
     );
-    const order = new ProjectOrderStore(stores.projects.db);
+    const order = new ProjectOrderStore(
+      stores.projects.db,
+      (user, retired, survivor, tx) =>
+        this.programs?.mergeExecution(user, retired, survivor, tx),
+    );
     this.projectOrder = new ProjectOrder(order, identityOwner);
     if (stores.programs) {
       const programs = this.programs = new ProjectPrograms(

@@ -85,11 +85,24 @@ test("existing state upgrades to programs; atomic moves publish before rows and 
       const start = client.frames.findIndex((f) => f.t === "programs");
       assert(start > client.frames.findIndex((f) => f.t === "welcome"));
       assert(start < client.frames.findIndex((f) => f.t === "index.snapshot"));
+      const ranked = client.frames.slice(0, start).findLast((frame) =>
+        frame.t === "projects.order"
+      );
+      assert(ranked);
       assertEquals(value(last(client.frames)), {
         t: "programs",
         auto: false,
         programs: [],
         members: {},
+        execution: [
+          { kind: "other", id: "other" } as const,
+          ...ranked.projects.map(({ id }) => ({ kind: "project" as const, id }))
+            .toSorted((a, b) => a.id.localeCompare(b.id)),
+        ].map((scope) => ({
+          scope,
+          setting: { mode: "inherit" } as const,
+          desired: { mode: "host" } as const,
+        })),
       });
     }
     app.app.index.projectSeeds([root, extra].map((directory, i) => ({

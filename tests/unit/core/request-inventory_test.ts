@@ -67,6 +67,7 @@ const programMethods = [
   "programs.assign",
   "programs.auto",
   "programs.container",
+  "execution.set",
 ] as const;
 
 function navigation(inbox: InboxFeature): NavigationDefault {
@@ -192,6 +193,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "frecency.bump",
   ];
   const reads = [
+    "execution.get",
     "navigation.default",
     "inbox.get",
     "projects.list",
@@ -501,6 +503,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "projects.scan",
     "projects.templates",
     ...programMethods,
+    "execution.get",
     "programs.container.start",
     "programs.container.stop",
     "sessions.seen",
@@ -544,9 +547,9 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 44,
+      read: 45,
       native: 30,
-      local: 27,
+      local: 28,
       "prepared-local": 13,
       lease: 3,
     });

@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  ExecutionConflict,
+  ExecutionScope,
+  ExecutionState,
   ProgramMembership,
   ProgramsFrame,
   ServerFrame,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
+import {
+  operationNotice,
+  type OperationReportPort,
+} from "./failure-features.ts";
 
 export interface ProjectProgram {
   id: string | null;
@@ -15,6 +22,7 @@ export interface ProgramsReplica {
   readonly auto: boolean;
   readonly containerSettings: ProgramsFrame["containerSettings"];
   readonly programs: readonly Readonly<ProgramsFrame["programs"][number]>[];
+  execution(scope: ExecutionScope): ExecutionState | undefined;
   member(id: string): ProjectProgram | undefined;
   receive(frame: ServerFrame): void;
   settled(revision: number): Promise<void>;
@@ -24,6 +32,8 @@ export interface ProgramsReplica {
 /** Per-sidecar replica. Membership, including explicit Other, is never inferred. */
 export function createPrograms(
   factory: StateFactory = createState,
+  report?: OperationReportPort,
+  sidecarId?: string,
 ): ProgramsReplica {
   const clock = factory({ revision: 0 });
   let frame: ProgramsFrame | undefined;
@@ -57,12 +67,40 @@ export function createPrograms(
       void clock.state.revision;
       return frame?.programs ?? [];
     },
+    execution(scope) {
+      void clock.state.revision;
+      return frame?.execution?.find((entry) =>
+        entry.scope.kind === scope.kind && entry.scope.id === scope.id
+      );
+    },
     member(id: string): ProjectProgram | undefined {
       void clock.state.revision;
       return members.get(id);
     },
     receive(next: ServerFrame) {
       if (next.t === "welcome") reset();
+      if (next.t === "execution.conflict") {
+        const choice = (setting: ExecutionConflict["kept"]) =>
+          setting.mode === "inherit"
+            ? "Inherit"
+            : setting.mode === "host"
+            ? "Host"
+            : `Container (${setting.template})`;
+        report?.(
+          operationNotice("conflict", "Project execution settings differed", {
+            facts: {
+              action: "execution.set",
+              target: { sidecarId, directory: next.directory },
+              reason: `Kept ${
+                choice(next.kept)
+              } for the surviving project; discarded ${
+                choice(next.discarded)
+              }. Existing sessions were not moved.`,
+            },
+          }),
+        );
+        return;
+      }
       if (next.t !== "programs" || next.revision <= clock.state.revision) {
         return;
       }
