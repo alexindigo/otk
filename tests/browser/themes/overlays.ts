@@ -10,6 +10,7 @@ import { restoreViewport } from "./capture.ts";
 import { diffHunk, expectDiffHunk } from "../pages/diff.ts";
 import { clipboard, copied, pick } from "../pages/menus.ts";
 import { cssLength } from "../pages/css-length.ts";
+import { taskTab, taskTabIdentity, taskTabList } from "../pages/task-strip.ts";
 
 interface Inputs {
   state: TestState;
@@ -561,6 +562,17 @@ export async function surfaces(
   });
   await page.goto(state.url + "/#/local/tstv1-otk");
   await page.locator("textarea[name=prompt]").fill("Keep this prompt");
+  // D92 folds unassigned sessions into one Discovered tab. Seed a second
+  // real task to keep the three distinct tab-mark witnesses in this scene.
+  const selected = taskTabList(page).getByRole("tab", { selected: true });
+  await expect(selected).toHaveAttribute("data-tab", /^(?!discovered$).+/);
+  const active = (await selected.getAttribute("data-tab"))!;
+  const comparison = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Selection comparison",
+    sessions: [],
+  });
+  const tabIDs = [active, comparison.id, "discovered"];
   await test.step("8/registered-surfaces", async () => {
     for (const theme of themes) {
       await paint(theme);
@@ -568,7 +580,18 @@ export async function surfaces(
         await prefs("reducedColors", reduced);
         await allMarks(cdp, ".otk-project-inbox [data-otk-selection]", 4);
         await allMarks(cdp, ".otk-project-sessions [data-otk-selection]", 10);
-        await allMarks(cdp, ".otk-project-tabs [data-otk-selection]", 3);
+        for (const id of tabIDs) {
+          await expect(taskTab(page, id)).toHaveAttribute(
+            "aria-selected",
+            String(id === active),
+          );
+        }
+        await allMarks(
+          cdp,
+          tabIDs.map((id) => `${taskTabIdentity(id)}[data-otk-selection]`)
+            .join(","),
+          tabIDs.length,
+        );
         await allMarks(cdp, ".otk-panel-icons [data-otk-selection]", 1);
         await state.controller.call("scenario", {
           lease: state.lease.lease,
