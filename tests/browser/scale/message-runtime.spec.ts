@@ -254,13 +254,14 @@ test.describe("stream", () => {
         expect(await page.evaluate<number>("stableHistoryNodes.length"))
           .toBeGreaterThan(0);
         const historyPhase = async (phase: string) => {
-          const sample = await page.evaluate(
+          const sample = await page.evaluate<{ connected: boolean }[]>(
             "stableHistoryNodes.map(({node,message,row,top,bottom})=>({message,row,top,bottom,connected:!!node.deref()?.isConnected,now:node.deref()?.getBoundingClientRect().top}))",
           );
           await info.attach(`history-${phase}`, {
             body: JSON.stringify(sample),
             contentType: "application/json",
           });
+          expect(sample.every(({ connected }) => connected), phase).toBe(true);
         };
         await historyPhase("sampled");
         const task = await state.product("tasks.create", {
