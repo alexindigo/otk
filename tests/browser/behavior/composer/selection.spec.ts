@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
@@ -258,7 +259,7 @@ test.describe("native picker choices", () => {
     ).toBe(true);
     if (state.controller.info!.version.startsWith("2.")) {
       // WP1.9 holds the unconfirmed command separately from the next draft.
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
       await expect(
         page.getByRole("button", { name: "Check send", exact: true }),
       ).toBeVisible();
@@ -272,7 +273,7 @@ test.describe("native picker choices", () => {
           hasText: "did not provide a way to confirm its message",
         }),
       ).toHaveCount(0);
-    } else await expect(prompt(page)).toHaveValue("");
+    } else await expectPrompt(prompt(page), "");
     await prompt(page).press("!");
     await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
     await expect(page.locator(".otk-variant-picker:not([inert] *)"))
@@ -507,7 +508,7 @@ test.describe("history choices", () => {
         await pick(page, "model", JSON.stringify(["selected", "chosen"]));
         await pick(page, "variant", variant ?? "");
         await prompt(page).press("ArrowUp");
-        await expect(prompt(page)).toHaveValue("recalled history content");
+        await expectPrompt(prompt(page), "recalled history content");
         await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
           .toHaveText(
             "Chosen model",
@@ -520,9 +521,7 @@ test.describe("history choices", () => {
           "edited recalled history content",
         );
         await page.locator(".otk-editor footer button").last().click();
-        await expect(prompt(page)).toHaveValue(
-          "edited recalled history content",
-        );
+        await expectPrompt(prompt(page), "edited recalled history content");
         await expect(page.locator("dialog[open]")).toHaveCount(0);
         await queue(state, "Reply from chosen history model");
         await composerSend(page).click();

@@ -443,7 +443,7 @@ test("terminal.shared-selection-is-submitted-to-the-viewer-not-the-owner", {
     await page.mouse.up();
     await page.getByRole("button", { name: "Add to prompt", exact: true })
       .click();
-    await expect(page.locator(".otk-prompt-chip")).toContainText("Terminal:");
+    await expect(page.locator(".otk-prompt-pill")).toContainText("Terminal:");
     await page.locator(".otk-composer").getByRole("button", {
       name: "Hide terminal",
       exact: true,

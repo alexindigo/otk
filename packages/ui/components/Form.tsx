@@ -22,7 +22,7 @@ import ScrollRegion from "./ScrollRegion.tsx";
 const FormContext = createContext<
   | {
     pending(): boolean;
-    invalid(): { name: string; text: string } | undefined;
+    invalid(): { name: string; text?: string } | undefined;
     feedbackID: string;
   }
   | null
@@ -59,7 +59,7 @@ export default function Form(
     diagnostic: (id, cause) => console.error("Form diagnostic", id, cause),
   });
   const report = useOperationReporter();
-  const [invalid, setInvalid] = createSignal<{ name: string; text: string }>();
+  const [invalid, setInvalid] = createSignal<{ name: string; text?: string }>();
   const [revision, setRevision] = createSignal(0);
   onCleanup(intent.subscribe(() => setRevision(revision() + 1)));
   const state = () => {
@@ -73,6 +73,7 @@ export default function Form(
     feedbackID: createUniqueId(),
   };
   let status: { focus(): void } | undefined, button!: HTMLButtonElement;
+  let editRevision = 0;
   const send = ownedAction(
     "form.submit",
     (data: FormData) => props.onSubmit(data),
@@ -103,6 +104,7 @@ export default function Form(
       return;
     }
     setInvalid(undefined);
+    const submittedRevision = editRevision;
     const data = new FormData(form);
     const focus = event.submitter === document.activeElement;
     try {
@@ -110,6 +112,15 @@ export default function Form(
       if (focus) afterFocusChange(document, () => status?.focus());
       await work;
     } catch (cause) {
+      // Retain the rejected field's accessibility state without a second
+      // copy of the operation error. An edit releases that association.
+      const feedback = state().feedback;
+      if (
+        submittedRevision === editRevision && feedback?.kind === "error" &&
+        feedback.field
+      ) {
+        setInvalid({ name: feedback.field });
+      }
       if (props.submitFailure !== "feature-owned") {
         report(cause, { actionLabel: props.submitLabel });
       }
@@ -124,7 +135,10 @@ export default function Form(
         }]}
         onSubmit={submit}
         novalidate
-        onInput={() => setInvalid(undefined)}
+        onInput={() => {
+          editRevision++;
+          setInvalid(undefined);
+        }}
         aria-busy={pending() ? "true" : undefined}
       >
         <fieldset aria-label={props.title}>
@@ -178,10 +192,11 @@ function formField(
 ) {
   const form = useContext(FormContext),
     id = createUniqueId();
-  const validation = () =>
-    typeof name() === "string" && form?.invalid()?.name === name()
-      ? form?.invalid()?.text
-      : undefined;
+  const invalid = () => {
+    const current = form?.invalid();
+    return current && current.name === name() ? current : undefined;
+  };
+  const validation = () => invalid()?.text;
   return {
     form,
     id,
@@ -192,7 +207,7 @@ function formField(
         .filter(Boolean).join(" ");
     },
     get invalid(): "true" | undefined {
-      return validation() ? "true" : undefined;
+      return invalid() ? "true" : undefined;
     },
   };
 }

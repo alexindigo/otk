@@ -40,7 +40,7 @@ for (const phase of ["initial-load", "reload", "focused", "after-editor"]) {
     });
     await expect(
       page.locator(
-        '.otk-prompt-chip button[aria-description$="first-click.txt"]',
+        '.otk-prompt-pill button[aria-description$="first-click.txt"]',
       ),
     )
       .toBeVisible();

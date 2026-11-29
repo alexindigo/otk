@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -14,7 +15,7 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
     });
   const capture = await wire(page);
   await openSession(state, page, a.id);
-  await page.locator("textarea[name=prompt]").fill(
+  await promptBox(page).fill(
     "Keep this session's unsent work",
   );
   await state.controller.call("queueScript", {
@@ -50,19 +51,15 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
   await expect(page.locator(".otk-permission-dock [data-primary-action]"))
     .toBeVisible();
   await openSession(state, page, other.id);
-  await page.locator("textarea[name=prompt]").fill("Other session's draft");
+  await promptBox(page).fill("Other session's draft");
   await openSession(state, page, a.id);
   await expect(page.locator(".otk-permission-dock")).toBeVisible();
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this session's unsent work",
-  );
+  await expectPrompt(promptBox(page), "Keep this session's unsent work");
   await page.locator(".otk-permission-actions .otk-primary").click();
   await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
   await sessionStatus(page, a.id, "idle");
   await expect(page.locator(".otk-prompt")).toBeVisible();
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this session's unsent work",
-  );
+  await expectPrompt(promptBox(page), "Keep this session's unsent work");
   await openLatestWork(page);
   await page.locator("[data-tool=bash] .otk-tool-toggle").click();
   await expect(page.locator("[data-tool=bash] .otk-tool-output")).toHaveText(
@@ -99,9 +96,7 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
   await page.locator(".otk-question-actions .otk-primary").click();
   await expect(page.locator(".otk-question-dock")).toHaveCount(0);
   await sessionStatus(page, a.id, "idle");
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this session's unsent work",
-  );
+  await expectPrompt(promptBox(page), "Keep this session's unsent work");
   await expect.poll(async () => {
     const raw = await state.native<
       { parts: { state?: { metadata?: { answers?: string[][] } } }[] }[]
@@ -117,7 +112,5 @@ test("messages.takeovers-retain-two-drafts-native-outcomes", {
   expect(capture.sent.some(({ frame }) => frame.method === "question.reply"))
     .toBe(true);
   await openSession(state, page, other.id);
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Other session's draft",
-  );
+  await expectPrompt(promptBox(page), "Other session's draft");
 });

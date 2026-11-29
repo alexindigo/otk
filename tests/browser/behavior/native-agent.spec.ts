@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, test } from "../fixtures/evidence.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
 
@@ -23,7 +24,7 @@ test("smoke.native-agent-identities-retain-display-labels", {
     `[data-picker-key=${JSON.stringify(identity)}] .otk-picker-option`,
   ).click();
   await state.queue(["Agent identity reached the provider."]);
-  const prompt = page.locator("textarea[name=prompt]");
+  const prompt = promptBox(page);
   await prompt.fill("Use the selected native agent");
   await prompt.press("Enter");
   await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(

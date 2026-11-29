@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
+import { expectPrompt } from "../../support/prompt.ts";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { receivedPrompt } from "../../fixtures/provider.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
 import { tool } from "../../pages/attention.ts";
@@ -9,6 +11,7 @@ import {
   messages,
   prompt as input,
   readyChips,
+  sendPrompt,
   upload,
 } from "../../pages/composer.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
@@ -40,6 +43,32 @@ async function readyQueueProvider(state: TestState) {
     parts: [{ type: "text", text: warmupPrompt }],
   });
   await settledNativeReply(state, id, answer);
+}
+
+async function expectParentPromptReceipt(
+  frames: Awaited<ReturnType<typeof wire>>,
+  id: string,
+) {
+  await expect.poll(() => {
+    const key = frames.sent.find(({ frame }) =>
+      frame.method === "session.prompt" && frame.params?.sessionID === id
+    )?.frame.ref?.key;
+    return key &&
+      frames.received.find((frame) =>
+        frame.t === "request.result" && frame.ref?.key === key
+      )?.outcome;
+  }, { timeout: 30_000, message: "Browser receipt for the parent prompt" })
+    .toMatchObject({ ok: true });
+}
+
+async function expectProviderUserInput(state: TestState, text: string) {
+  await expect.poll(async () => {
+    const { requests } = await state.observe<{ requests: unknown[] }>({
+      fields: ["requests"],
+    });
+    return receivedPrompt(requests, text);
+  }, { timeout: 30_000, message: `Native provider received: ${text}` })
+    .toBe(true);
 }
 
 async function providerRequests(state: TestState, selected = false) {
@@ -101,103 +130,171 @@ for (const surface of ["bubble", "menu"] as const) {
       const frames = await wire(page);
       await openSession(state, page, id);
       const held = await state.queue([reply], "held");
-      await prompt(page, turn);
-      await expect.poll(async () =>
-        (await providerRequests(state)).some((body) => body.includes(turn))
-      ).toBe(true);
       const status = page.locator(`[data-session="${id}"]`);
-      await expect(status).toHaveAttribute("data-status", "busy");
-
       const text = "Review the deployment checklist next.";
-      const first = "Keep this earlier queued follow-up.";
-      if (surface === "menu") {
-        await state.queue(["The earlier follow-up ran once."]);
-        await prompt(page, first);
-        await expect(
-          page.locator("[data-role=user]").filter({ hasText: first })
-            .getByText("Queued", { exact: true }),
-        ).toBeVisible();
-      }
-      let attachment: string | null = null;
-      if (surface === "menu") {
-        const bytes = await page.evaluate(() => {
-          const canvas = document.createElement("canvas");
-          canvas.width = canvas.height = 16;
-          return canvas.toDataURL("image/png").split(",")[1];
-        });
-        await upload(page, [{
-          name: "checklist.png",
-          mime: "image/png",
-          bytes,
-        }]);
-        await expect(readyChips(page)).toHaveCount(1);
-        attachment = await readyChips(page).locator("img").getAttribute("src");
-      }
-      await prompt(page, text);
       const bubble = page.locator("[data-message][data-role=user]").filter({
         hasText: text,
       });
-      await expect(bubble.getByText("Queued", { exact: true })).toBeVisible();
-      await expect(bubble).toHaveCount(1);
-      expect(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
-      )
-        .toHaveLength(1);
-      await expect(input(page)).toHaveValue("");
-      if (surface === "menu") {
-        await input(page).fill("Also check the rollback instructions.");
-        await bubble.locator(".otk-user-bubble").click({ button: "right" });
-        await page.getByRole("menuitem", { name: "Recall", exact: true })
-          .click();
-      } else {
-        const recall = bubble.getByRole("button", {
-          name: "Recall",
-          exact: true,
-        });
-        await expect(recall).toBeVisible();
-        const footer = bubble.locator(".otk-message-footer");
-        const geometry = await footer.evaluate((element) => {
-          const time = element.querySelector("time")!.getBoundingClientRect();
-          const recall = element.querySelector("button[aria-label=Recall]")!
-            .getBoundingClientRect();
-          const label = Array.from(element.querySelectorAll("span")).find((
-            node,
-          ) => node.textContent === "Queued")!.getBoundingClientRect();
-          return {
-            alignment: Math.abs(
-              (recall.y + recall.height / 2) - (time.y + time.height / 2),
-            ),
-            labelReadable: label.width >= 30,
-            adjacent: label.right <= recall.left,
-          };
-        });
-        expect(geometry.alignment).toBeLessThanOrEqual(1);
-        expect(geometry.labelReadable).toBe(true);
-        expect(geometry.adjacent).toBe(true);
-        await captureStates(state, page, info, "queued-recall", recall);
-        await recall.click();
-      }
-      await expect(input(page)).toHaveValue(
-        surface === "menu"
-          ? `${text}\n\nAlso check the rollback instructions.`
-          : text,
-      );
-      if (surface === "menu") {
-        await expect(readyChips(page)).toHaveCount(1);
-        await expect(readyChips(page).locator("img")).toHaveAttribute(
-          "src",
-          attachment!,
+      try {
+        if (surface === "bubble") {
+          // Hold the parent transcript, including catch-up reads, but leave its
+          // Send receipt, provider work and busy index publication live.
+          frames.hold((frame, request) =>
+            frame.t === "content" && frame.sessionID === id ||
+            frame.t === "load.chunk" &&
+              (frame.data as { kind?: string })?.kind === "message-page" ||
+            frame.t === "request.result" &&
+              ["session.messages", "messages.list", "history.messages"]
+                .includes(request?.method ?? "")
+          );
+        }
+        await prompt(page, turn);
+        await expectParentPromptReceipt(frames, id);
+        await expectProviderUserInput(state, turn);
+        await expect(status).toHaveAttribute("data-status", "busy");
+
+        const first = "Keep this earlier queued follow-up.";
+        if (surface === "menu") {
+          await state.queue(["The earlier follow-up ran once."]);
+          await prompt(page, first);
+          await expect(
+            page.locator("[data-role=user]").filter({ hasText: first })
+              .getByText("Queued", { exact: true }),
+          ).toBeVisible();
+        }
+        let attachment: string | null = null;
+        if (surface === "menu") {
+          const bytes = await page.evaluate(() => {
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = 16;
+            return canvas.toDataURL("image/png").split(",")[1];
+          });
+          await upload(page, [{
+            name: "checklist.png",
+            mime: "image/png",
+            bytes,
+          }]);
+          await expect(readyChips(page)).toHaveCount(1);
+          attachment = await readyChips(page).locator("img").getAttribute(
+            "src",
+          );
+        }
+        if (surface === "bubble") {
+          const parentID = frames.sent.find(({ frame }) =>
+            frame.method === "session.prompt" && frame.params?.sessionID === id
+          )?.frame.params?.messageID;
+          if (typeof parentID !== "string") {
+            throw new Error("Missing parent prompt identity");
+          }
+          const parentInCustody = () =>
+            page.evaluate((id) => {
+              // Take the real reload checkpoint without navigating away.
+              globalThis.dispatchEvent(new Event("beforeunload"));
+              const checkpoint = Object.entries(sessionStorage).find(([key]) =>
+                key.startsWith("otk.reload.v1:")
+              )?.[1];
+              if (!checkpoint) throw new Error("Missing reload checkpoint");
+              // The reload format tags every array, object and scalar.
+              const entries = JSON.parse(checkpoint)[1] as [
+                string,
+                [[string, string], [string, [string, unknown][]]],
+              ][];
+              const drafts = entries.find(([, [key]]) => key[1] === "drafts");
+              const sends = drafts?.[1][1][1].find(([key]) => key === "sends");
+              if (!sends) throw new Error("Missing Draft custody checkpoint");
+              return JSON.stringify(sends[1]).includes(
+                JSON.stringify(["value", id]),
+              );
+            }, parentID);
+          await input(page).fill(text);
+          const time = new Date();
+          await page.clock.install({ time });
+          await page.clock.pauseAt(time.getTime() + 1000);
+          try {
+            await sendPrompt(page);
+            await page.clock.runFor(100);
+            expect(await parentInCustody()).toBe(true);
+            // Native start retires the parent's Draft custody without changing
+            // the follow-up. Deliver it while the 250 ms Enter is still pending.
+            frames.release();
+            await expect.poll(parentInCustody, {
+              timeout: 30_000,
+              message: "Draft custody retired for the exact parent start",
+            }).toBe(false);
+            await page.clock.runFor(149);
+            await expectPrompt(input(page), text);
+            expect(await bubble.count()).toBe(0);
+            await page.clock.runFor(1);
+          } finally {
+            await page.clock.resume();
+          }
+        } else await prompt(page, text);
+        await expect(bubble.getByText("Queued", { exact: true })).toBeVisible();
+        await expect(bubble).toHaveCount(1);
+        expect(
+          frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
+        )
+          .toHaveLength(1);
+        await expectPrompt(input(page), "");
+        if (surface === "menu") {
+          await input(page).fill("Also check the rollback instructions.");
+          await bubble.locator(".otk-user-bubble").click({ button: "right" });
+          await page.getByRole("menuitem", { name: "Recall", exact: true })
+            .click();
+        } else {
+          const recall = bubble.getByRole("button", {
+            name: "Recall",
+            exact: true,
+          });
+          await expect(recall).toBeVisible();
+          const footer = bubble.locator(".otk-message-footer");
+          const geometry = await footer.evaluate((element) => {
+            const time = element.querySelector("time")!.getBoundingClientRect();
+            const recall = element.querySelector("button[aria-label=Recall]")!
+              .getBoundingClientRect();
+            const label = Array.from(element.querySelectorAll("span")).find((
+              node,
+            ) => node.textContent === "Queued")!.getBoundingClientRect();
+            return {
+              alignment: Math.abs(
+                (recall.y + recall.height / 2) - (time.y + time.height / 2),
+              ),
+              labelReadable: label.width >= 30,
+              adjacent: label.right <= recall.left,
+            };
+          });
+          expect(geometry.alignment).toBeLessThanOrEqual(1);
+          expect(geometry.labelReadable).toBe(true);
+          expect(geometry.adjacent).toBe(true);
+          await captureStates(state, page, info, "queued-recall", recall);
+          await recall.click();
+        }
+        await expectPrompt(
+          input(page),
+          surface === "menu"
+            ? `${text}\n\nAlso check the rollback instructions.`
+            : text,
         );
+        if (surface === "menu") {
+          await expect(readyChips(page)).toHaveCount(1);
+          await expect(readyChips(page).locator("img")).toHaveAttribute(
+            "src",
+            attachment!,
+          );
+        }
+        await expect(bubble).toHaveCount(0);
+        await expect(status).toHaveAttribute("data-status", "busy");
+        expect(
+          frames.sent.some(({ frame }) => frame.method === "session.abort"),
+        ).toBe(false);
+        expect(
+          frames.sent.some(({ frame }) => frame.method === "session.withdraw"),
+        )
+          .toBe(false);
+      } finally {
+        frames.release();
+        await state.release(held.gate);
       }
-      await expect(bubble).toHaveCount(0);
-      await expect(status).toHaveAttribute("data-status", "busy");
-      expect(frames.sent.some(({ frame }) => frame.method === "session.abort"))
-        .toBe(false);
-      expect(
-        frames.sent.some(({ frame }) => frame.method === "session.withdraw"),
-      )
-        .toBe(false);
-      await state.release(held.gate);
       await settledNativeReply(state, id, reply);
       if (surface === "menu") {
         await settledNativeReply(state, id, "The earlier follow-up ran once.");
@@ -387,9 +484,7 @@ test(
     expect(saved.storage).not.toContain(bytes);
     await input(page).fill("Draft typed after reload");
     await recall.click();
-    await expect(input(page)).toHaveValue(
-      `${text}\n\nDraft typed after reload`,
-    );
+    await expectPrompt(input(page), `${text}\n\nDraft typed after reload`);
     await expect(readyChips(page)).toHaveCount(1);
     await expect(readyChips(page).locator("img")).toHaveAttribute("src", image);
     await expect(status).toHaveAttribute("data-status", "busy");
@@ -556,7 +651,7 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
     .toHaveCount(0);
   const messageID = await row.getAttribute("data-message");
   if (!v2) {
-    await expect(input(page)).toHaveValue(text);
+    await expectPrompt(input(page), text);
     await captureStates(state, page, info, "rejected");
   }
   frames.release();
@@ -661,48 +756,63 @@ test("composer.explicit-steer-enters-next-step-after-held-tool", tags, async ({
   });
   const frames = await wire(page);
   await openSession(state, page, id);
+  const helperPrompt = "Wait for the controlled helper reply";
   await tool(state, "task", {
     subagent_type: "general",
     description: "Held helper",
-    prompt: "Wait for the controlled helper reply",
+    prompt: helperPrompt,
   });
   const held = await state.queue(["The helper is finished."], "held");
-  await prompt(page, turn);
-  await expect.poll(async () =>
-    (await providerRequests(state)).some((body) =>
-      body.includes("Wait for the controlled helper reply")
-    )
-  ).toBe(true);
   const next = "Steer the next model step to summarize the helper.";
-  await input(page).fill(next);
-  await state.queue(["Steer reached the next step."]);
-  if (!v2) {
-    await expect(page.getByRole("button", { name: "Steer", exact: true }))
-      .toHaveCount(0);
+  const answer = "Steer reached the next step.";
+  try {
+    await prompt(page, turn);
+    // Parent admission and the child's provider call are separate boundaries.
+    await expectParentPromptReceipt(frames, id);
+    await expectProviderUserInput(
+      state,
+      v2
+        ? `You are a subagent spawned by another session.\n${helperPrompt}`
+        : helperPrompt,
+    );
+
+    await input(page).fill(next);
+    await state.queue([answer]);
+    const steer = page.getByRole("button", { name: "Steer", exact: true });
+    if (!v2) {
+      await expect(steer).toHaveCount(0);
+    } else {
+      await steer.click();
+      const row = page.locator("[data-role=user]").filter({ hasText: next });
+      await expect(row.getByText("Steering", { exact: true })).toBeVisible();
+      await expect(row.getByRole("button", { name: "Recall", exact: true }))
+        .toHaveCount(0);
+      expect(
+        (await providerRequests(state)).some((body) => body.includes(next)),
+      )
+        .toBe(false);
+      expect(
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.prompt" &&
+          frame.params?.delivery === "steer"
+        ),
+      ).toHaveLength(1);
+      expect(frames.sent.some(({ frame }) => frame.method === "session.abort"))
+        .toBe(false);
+    }
+  } finally {
     await state.release(held.gate);
-    await settledNativeReply(state, id, "Steer reached the next step.");
-    await expect(input(page)).toHaveValue(next);
+  }
+
+  await settledNativeReply(state, id, answer);
+  if (!v2) {
+    await expectPrompt(input(page), next);
     expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
       .toHaveLength(1);
-    return;
+  } else {
+    expect((await providerRequests(state)).some((body) => body.includes(next)))
+      .toBe(true);
   }
-  await page.getByRole("button", { name: "Steer", exact: true }).click();
-  const row = page.locator("[data-role=user]").filter({ hasText: next });
-  await expect(row.getByText("Steering", { exact: true })).toBeVisible();
-  await expect(row.getByRole("button", { name: "Recall", exact: true }))
-    .toHaveCount(0);
-  expect((await providerRequests(state)).some((body) => body.includes(next)))
-    .toBe(false);
-  expect(frames.sent.filter(({ frame }) =>
-    frame.method === "session.prompt" &&
-    frame.params?.delivery === "steer"
-  )).toHaveLength(1);
-  expect(frames.sent.some(({ frame }) => frame.method === "session.abort"))
-    .toBe(false);
-  await state.release(held.gate);
-  await settledNativeReply(state, id, "Steer reached the next step.");
-  expect((await providerRequests(state)).some((body) => body.includes(next)))
-    .toBe(true);
 });
 
 for (const late of [false, true]) {

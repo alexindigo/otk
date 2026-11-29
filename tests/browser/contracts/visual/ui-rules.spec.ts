@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { subagent, subagents } from "../../pages/crumbs.ts";
 import type { Page, TestInfo } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
@@ -242,8 +243,8 @@ test.describe("native selected values", () => {
         target: "selected",
         chunks: ["Received " + theme],
       });
-      await page.locator('textarea[name="prompt"]').fill(text);
-      await page.locator('textarea[name="prompt"]').press("Enter");
+      await promptBox(page).fill(text);
+      await promptBox(page).press("Enter");
       await expect(page.locator('[data-role="assistant"] .otk-text'))
         .toContainText("Received " + theme);
       await expect(page.locator(`[data-session="${session.id}"]`))

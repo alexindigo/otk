@@ -96,7 +96,7 @@ test(
       )).toHaveLength(0);
     }
     await prompt(page).press("Enter");
-    await expect(page.locator(".otk-prompt-chip")).toContainText(
+    await expect(page.locator(".otk-prompt-pill")).toContainText(
       "candidate-229.txt",
     );
     await expect.poll(() => released(selecting)).toBe(true);

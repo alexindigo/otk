@@ -12,16 +12,19 @@ import {
 } from "@otk/client";
 import { DEFAULT_PREFS } from "@otk/protocol";
 import SessionView from "../../components/SessionView.tsx";
+import { registerTextPart } from "../../components/parts/TextPart.tsx";
 import {
   type SessionPorts,
   SessionProvider,
 } from "../../registries/session.tsx";
 import { solidState } from "../../state/binding.ts";
+import { useUiRegistries } from "../../registries/context.tsx";
 import { useCommandPorts } from "../../keyboard/context.tsx";
 import "./notice-lifetime.css" with { type: "text" };
 
 export default function NoticeLifetime(props: { structured?: boolean } = {}) {
   const { commands, reportOperation } = useCommandPorts();
+  registerTextPart(useUiRegistries().parts);
   let value: Feedback | undefined;
   const listeners = new Set<() => void>();
   const feedback: FeedbackOwner = {

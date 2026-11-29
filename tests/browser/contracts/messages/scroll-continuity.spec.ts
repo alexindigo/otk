@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
 
@@ -112,7 +113,7 @@ test(
         color: getComputedStyle(element).scrollbarColor,
       }))
     ).toEqual({ width: "none", color: "auto" });
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await expect.poll(() =>
       prompt.evaluate((element) => ({
         width: getComputedStyle(element).scrollbarWidth,

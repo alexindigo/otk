@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../support/prompt.ts";
 import { expect, type Page } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import type { wire } from "../fixtures/wire.ts";
@@ -34,7 +35,7 @@ export async function rejectedComposerInput(
       settled: true,
       failure: { code: error },
     });
-  await expect(prompt(page)).toHaveValue("keep this draft");
+  await expectPrompt(prompt(page), "keep this draft");
   await expect(page.locator(".otk-session-error")).toHaveCount(0);
   expect((await state.product("session.get", { sessionID: id })).error)
     .toBeUndefined();

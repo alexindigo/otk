@@ -323,7 +323,13 @@ for (const witness of ["visible", "load", "failed"] as const) {
         gap.getByText("Earlier messages not loaded", { exact: true }),
       )
         .toBeVisible();
-      await expect(gap.locator(".otk-failure-signal")).toHaveCount(0);
+      const failure = page.locator(
+        '.otk-toast[data-note="operation/local/gap-bridge-test"]',
+      );
+      await expect(failure).toHaveCount(1);
+      await expect(gap.locator(".otk-failure-signal, .otk-failure-content"))
+        .toHaveCount(0);
+      await expect(gap).toHaveAttribute("aria-busy", "false");
       await expect(action("Retry")).toHaveAccessibleDescription(
         "Retry loading earlier messages",
       );

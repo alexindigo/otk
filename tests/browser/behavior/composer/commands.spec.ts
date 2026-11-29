@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
@@ -26,14 +27,12 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   await prompt(page).pressSequentially("/pro");
   await expect(page.locator(".otk-autocomplete")).toContainText("/probe");
   await prompt(page).press("Enter");
-  await expect(prompt(page)).toHaveValue("/probe ");
+  await expectPrompt(prompt(page), "/probe ");
   // Preserve the original single native multiline insertion, rather than
   // introducing per-character Enter/autocomplete handling into this journey.
   await expect(prompt(page)).toBeFocused();
   await page.keyboard.insertText("inline args\ncontinued arguments");
-  await expect(prompt(page)).toHaveValue(
-    "/probe inline args\ncontinued arguments",
-  );
+  await expectPrompt(prompt(page), "/probe inline args\ncontinued arguments");
   await state.queue(["Project command received."]);
   await prompt(page).press("Enter");
   await expect(
@@ -42,7 +41,7 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
     }),
   ).toContainText("continued arguments");
   if (state.controller.info!.version.startsWith("2.")) {
-    await expect(prompt(page)).toHaveValue("");
+    await expectPrompt(prompt(page), "");
     await expect(page.getByRole("button", { name: "Check send", exact: true }))
       .toBeVisible();
     try {
@@ -74,7 +73,7 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
         }),
       });
     }
-  } else await expect(prompt(page)).toHaveValue("");
+  } else await expectPrompt(prompt(page), "");
   await reply(state, page, session.id, "Project command received.");
   await state.queue(["Skill command received."]);
   await prompt(page).fill("/skills");
@@ -147,9 +146,9 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   await prompt(page).fill("/new unsent text");
   await prompt(page).press("Enter");
   await expect(page).not.toHaveURL(new RegExp(session.id + "$"));
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await openSession(state, page, session.id);
-  await expect(prompt(page)).toHaveValue("unsent text");
+  await expectPrompt(prompt(page), "unsent text");
   expect((await state.native<{ id: string }[]>("/session")).length).toBe(
     before + 1,
   );
@@ -157,7 +156,7 @@ test("composer.native-project-mcp-skill-slash-multiline-and-dirty-new", {
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
   await prompt(page).press("Enter");
   await expect(page).not.toHaveURL(new RegExp(session.id + "$"));
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
 });
 for (const origin of ["keyboard", "button"] as const) {
   test(`composer.pending-send-input-command-after-${origin}`, {
@@ -197,7 +196,7 @@ for (const origin of ["keyboard", "button"] as const) {
       ).toBe(true);
       await expect(send).toHaveAccessibleName("Stop");
       await expect(send).toBeEnabled();
-      await expect(input).toHaveValue("");
+      await expectPrompt(input, "");
       // Native execution can start before the browser receives the receipt.
       await expect.poll(async () =>
         (await messages(state, target.id)).some(({ info }) =>
@@ -215,7 +214,7 @@ for (const origin of ["keyboard", "button"] as const) {
       await expect(page.locator(".otk-autocomplete")).toHaveCount(0);
       await input.press("Enter");
       await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
-      await expect(input).toHaveValue("");
+      await expectPrompt(input, "");
       await expect(send).toHaveAccessibleName("Stop");
       await expect(send).toBeEnabled();
 
@@ -223,7 +222,7 @@ for (const origin of ["keyboard", "button"] as const) {
       await expect(send).toHaveAccessibleName("Send");
       await expectPrimaryBlocked(send, "Previous message still sending");
       await input.press("Enter");
-      await expect(input).toHaveValue(newer);
+      await expectPrompt(input, newer);
       await expect(send).toHaveAccessibleDescription(
         /Previous message still sending$/,
       );
@@ -243,7 +242,7 @@ for (const origin of ["keyboard", "button"] as const) {
       await releaseReply();
       await expect(send).toBeEnabled();
       await reply(state, page, target.id, "First captured effect finished.");
-      await expect(input).toHaveValue(newer);
+      await expectPrompt(input, newer);
       await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
       await expect.poll(async () =>
         (await messages(state, target.id)).filter((row) =>
@@ -296,7 +295,7 @@ test.describe("long command", () => {
       await openSession(state, page, session.id);
       await prompt(page).fill("/probe multiline\narguments");
       await prompt(page).press("Enter");
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
       await expect(page.locator("[data-role=user] .otk-text")).toContainText(
         "LONG-COMMAND multiline",
       );
@@ -323,7 +322,7 @@ test.describe("long command", () => {
       await expect(
         page.locator(".otk-message[data-role=assistant] .otk-streaming"),
       ).toHaveCount(0);
-      await expect(prompt(page)).toHaveValue("keep the next draft");
+      await expectPrompt(prompt(page), "keep the next draft");
       await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
     },
   );
@@ -359,7 +358,7 @@ test("composer.deferred-slash-failure-keeps-new-draft-and-reloads-authority", {
     .toHaveCount(2);
   const snapshot = await composerError(state, page, frames, session.id);
   expect(snapshot.error).toMatch(/^Command not found: "missing-otk-command"\./);
-  await expect(prompt(page)).toHaveValue("keep this draft");
+  await expectPrompt(prompt(page), "keep this draft");
   await reloadComposerError(state, page, frames, session.id, snapshot);
   expect((await state.observe<{ requests: unknown[] }>()).requests)
     .toHaveLength(0);

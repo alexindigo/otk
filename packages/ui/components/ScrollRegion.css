@@ -84,3 +84,6 @@
   padding-block: var(--space-2);
   margin-inline: var(--space-1);
 }
+.otk-scroll-track {
+  pointer-events: var(--scroll-track-pointer-events, inherit);
+}

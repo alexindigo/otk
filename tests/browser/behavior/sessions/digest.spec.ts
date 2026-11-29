@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -47,7 +48,7 @@ test(
     expect(frames.sent.filter(({ frame }) => frame.method === "usage.get"))
       .toHaveLength(1);
     await page.keyboard.press("Escape");
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Unsent draft survives deletion",
     );
     await state.product("permission.auto", { sessionID: s.id, enabled: true });

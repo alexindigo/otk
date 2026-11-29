@@ -50,15 +50,26 @@ for (const retry of [false, true]) {
       await prompt(page, "Recover the exact native response");
       await state.release(reply.gate);
       if (retry) {
-        await expect(
-          page.locator(".otk-message").getByRole("status", {
-            name: "Response unavailable",
-            exact: true,
-          }),
-        ).toBeVisible();
-        await expect(page.locator(".otk-message [role=alert]")).toHaveCount(0);
-        await page.getByRole("button", { name: "Retry response", exact: true })
+        const message = page.locator(".otk-message");
+        const card = page.getByRole("region", { name: "Notifications" })
+          .locator(".otk-toast")
+          .filter({ hasText: "Refreshing response failed" });
+        await expect(card).toHaveCount(1);
+        await expect(card.getByRole("alert")).toHaveAccessibleName(
+          /OTK could not reload the latest response content/,
+        );
+        await expect(message.getByRole("alert")).toHaveCount(0);
+        const unavailable = message.getByRole("status", {
+          name: "Response unavailable",
+          exact: true,
+        });
+        await expect(unavailable).toBeVisible();
+        await unavailable.getByRole("button", {
+          name: "Retry response",
+          exact: true,
+        })
           .click();
+        await expect(card).toHaveCount(0);
       }
       await expect(
         page.locator(".otk-message .otk-feedback-status[role=status]"),

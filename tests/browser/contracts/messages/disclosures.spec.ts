@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openLatestWork, workPanel } from "../../pages/transcript.ts";
@@ -25,7 +26,7 @@ test("messages.disclosures-unmount-retain-choice-draft", {
   await expect(workPanel(page)).toHaveCount(0);
   await openLatestWork(page);
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
-  await page.locator("textarea[name=prompt]").fill("Keep the disclosure draft");
+  await promptBox(page).fill("Keep the disclosure draft");
   await page.evaluate(() => {
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
@@ -34,9 +35,7 @@ test("messages.disclosures-unmount-retain-choice-draft", {
     document.dispatchEvent(new Event("visibilitychange"));
   });
   await expect(page.locator(".otk-message,.otk-code")).toHaveCount(0);
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep the disclosure draft",
-  );
+  await expectPrompt(promptBox(page), "Keep the disclosure draft");
   await page.evaluate(() => {
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
@@ -46,7 +45,5 @@ test("messages.disclosures-unmount-retain-choice-draft", {
   });
   await openLatestWork(page);
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep the disclosure draft",
-  );
+  await expectPrompt(promptBox(page), "Keep the disclosure draft");
 });

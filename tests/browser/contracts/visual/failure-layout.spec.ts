@@ -218,18 +218,34 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
       if (surface === "main") {
         await expect(page.locator('[data-tool="bash"] .otk-failure-heading'))
           .toHaveCount(0);
-        await expect(page.locator(".otk-prompt-chip .otk-failure-content"))
+        const prompt = page.getByRole("textbox", {
+          name: "Prompt",
+          exact: true,
+        });
+        await expect(prompt).toContainText(
+          "Keep this draft while the failure is shown.",
+        );
+        const pills = prompt.locator(".otk-prompt-pill");
+        await expect(pills).toHaveText([
+          "readable-notes.txt",
+          "unreadable-attachment.txt",
+          "oversize-attachment.txt",
+        ]);
+        await expect(pills.filter({ hasText: "unreadable-attachment.txt" }))
+          .toHaveClass(/\bhas-error\b/);
+        await expect(page.locator(".otk-prompt-pill .otk-failure-content"))
           .toHaveCount(0);
         await expect(
           page.locator(".otk-prompt-attachments .otk-field-feedback"),
         ).toHaveCount(1);
         await expect(
-          page.locator(".otk-prompt-chip.has-error .otk-control-label"),
-        )
-          .toHaveText("oversize-attachment.txt");
-        await expect(page.locator(".otk-prompt-chip.has-error")).toHaveCount(1);
+          pills.filter({ hasText: "oversize-attachment.txt" }),
+        ).toHaveClass(/\bhas-error\b/);
+        await expect(prompt.locator(".otk-prompt-pill.has-error")).toHaveCount(
+          2,
+        );
         await expect(
-          page.locator(".otk-prompt-chip:not(.has-error)").filter({
+          page.locator(".otk-prompt-pill:not(.has-error)").filter({
             hasText: "readable-notes.txt",
           }),
         )
@@ -237,6 +253,24 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         await expect(
           page.locator(".otk-prompt-attachments .otk-field-feedback:visible"),
         ).toHaveText(/^Each upload must be \d+ MiB or smaller$/);
+        await expect(page.locator(".otk-prompt-tray")).toHaveCount(0);
+        const attachment = page.locator(
+          '.otk-toast[data-note="operation/local/attachment-review"]',
+        );
+        await expect(attachment.locator(".otk-toast-title")).toHaveText(
+          "Reading attachment failed",
+        );
+        await expect(
+          attachment.getByText("unreadable-attachment.txt", { exact: true }),
+        ).toBeVisible();
+        await expect(attachment.locator(".otk-toast-body")).toHaveText(
+          "The attachment could not be read",
+        );
+        await expect(
+          page.locator(".otk-toast").filter({
+            hasText: "The attachment could not be read",
+          }),
+        ).toHaveCount(1);
         await expect(
           page.locator(".otk-operation-feedback .otk-composer-notice-icon"),
         ).toHaveCount(1);
@@ -253,13 +287,6 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         });
         await expect(sendNotice.locator(".otk-toast-session")).toBeVisible();
         const plain = page.locator('.otk-toast[data-note="ordinary-review"]');
-        const fileFailure = page.locator(
-          '.otk-toast[data-note="operation/local/attachment-review"]',
-        );
-        await expect(fileFailure).toContainText("unreadable-attachment.txt");
-        await expect(fileFailure).toContainText(
-          "The attachment could not be read",
-        );
         await expect(plain.locator(".otk-toast-lead svg")).toHaveCount(1);
         await expect(plain.locator("[data-signal]")).toHaveCount(0);
         await expect(plain.locator(".otk-toast-title")).toHaveText(
@@ -278,8 +305,6 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         for (const offset of toastOffsets) {
           expect(Math.abs(offset)).toBeLessThanOrEqual(1);
         }
-        await expect(page.locator(".otk-inbox-footer .otk-failure-content"))
-          .toHaveCount(0);
         const toggle = sendNotice.getByRole("button", {
           name: "Details",
           exact: true,
@@ -292,6 +317,23 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         );
         await page.keyboard.press("Escape");
         await expect(toggle).toHaveAttribute("aria-expanded", "false");
+        const footer = page.locator(".otk-inbox-footer");
+        await expect(footer.locator(".otk-connection-light"))
+          .toHaveAttribute("data-connection-state", "error");
+        await expect(footer.locator(".otk-failure-content")).toHaveCount(0);
+        const fileDetails = attachment.getByRole("button", {
+          name: "Details",
+          exact: true,
+        });
+        await fileDetails.press("Enter");
+        await expect(fileDetails).toHaveAttribute("aria-expanded", "true");
+        const panel = await fileDetails.getAttribute("aria-controls");
+        const detail = page.locator(`[id="${panel}"]`);
+        await expect(
+          detail.getByText("The attachment could not be read", { exact: true }),
+        ).toBeVisible();
+        await fileDetails.press("Escape");
+        await expect(fileDetails).toHaveAttribute("aria-expanded", "false");
       }
       if (surface === "interval") {
         await expect(page.locator(".otk-record-group-heading").first())
@@ -400,6 +442,45 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
           return Math.abs(center("time") - center(".otk-send-meta"));
         });
         expect(axes).toBeLessThanOrEqual(1);
+        const unknown = page.locator(
+          '.otk-toast[data-note="operation/local/send-unknown"]',
+        );
+        await expect(unknown.locator(".otk-toast-title")).toContainText(
+          "Checking whether sending prompt finished",
+        );
+        await expect(unknown.locator(".otk-toast-body")).toHaveText(
+          "The server has not confirmed the outcome",
+        );
+        const rejectedToast = page.locator(
+          '.otk-toast[data-note="operation/local/send-rejected"]',
+        );
+        await expect(rejectedToast.locator(".otk-toast-title")).toHaveText(
+          "Sending prompt failed",
+        );
+        await expect(rejectedToast.locator(".otk-toast-body")).toHaveText(
+          "The provider refused the request",
+        );
+        const messages = page.locator(
+          '.otk-user-message[data-send-state="failed"]',
+        );
+        await expect(messages).toHaveCount(2);
+        for (const message of await messages.all()) {
+          await expect(message.locator(".otk-user-bubble")).toHaveText(
+            "Keep the exact prompt while its outcome is checked.",
+          );
+          await expect(
+            message.locator(
+              ".otk-send-failure, .otk-failure-content, .otk-failure-signal",
+            ),
+          ).toHaveCount(0);
+        }
+        const edge = await rejected.evaluate((el) => ({
+          bubble: el.querySelector(".otk-user-bubble")!.getBoundingClientRect()
+            .right,
+          status: el.querySelector(".otk-send-meta")!
+            .getBoundingClientRect().right,
+        }));
+        expect(Math.abs(edge.bubble - edge.status)).toBeLessThanOrEqual(1);
       }
       if (surface === "icons") {
         await expect(

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -56,7 +57,7 @@ test(
           await page.locator(`[data-session="${id}"]`).click();
         }
         await expect(page).toHaveURL(new RegExp(`${id}$`));
-        await expect(page.locator("textarea[name=prompt]")).toBeAttached();
+        await expect(promptBox(page)).toBeAttached();
         await expect(page.locator(".otk-message-flow")).toContainText(
           id === b.id ? "Beta prompt 24" : "Alpha prompt 24",
         );
@@ -136,7 +137,7 @@ test(
     await tick(() =>
       expect.poll(() => settled(a.id).length).toBeGreaterThanOrEqual(2)
     );
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Unsent temperature draft",
     );
     // Source admission precedes viewport/follow settlement. Borrow the known
@@ -190,9 +191,7 @@ test(
     await tick(() => page.locator(`[data-session="${a.id}"]`).click());
     await page.clock.runFor(32);
     await expect(page).toHaveURL(new RegExp(a.id + "$"));
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Unsent temperature draft",
-    );
+    await expectPrompt(promptBox(page), "Unsent temperature draft");
     await paint(borrowed);
     await info.attach("warm-retained-source-ms", {
       body: JSON.stringify({
@@ -246,9 +245,7 @@ test(
       .click();
     await open(a.id);
     await page.clock.runFor(32);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Unsent temperature draft",
-    );
+    await expectPrompt(promptBox(page), "Unsent temperature draft");
     await paint("Wake the cold project");
     expect(initialReads()).toBe(initialBeforeClick);
     // D82 does not cool a live session or start a new body lifetime on finish.

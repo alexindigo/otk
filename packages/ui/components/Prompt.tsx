@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { focusControl } from "../keyboard/focus.ts";
 import "./Prompt.css" with { type: "text" };
-import ContentTextarea from "./ContentTextarea.tsx";
+import PromptText, { type PromptTextControl } from "./prompt/PromptText.tsx";
+import PromptPill from "./prompt/PromptPill.tsx";
+import Chips from "./prompt/Chips.tsx";
 import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
 import {
+  type Chip,
+  type Draft,
   type DraftChange,
-  editDraft,
   hasDraftContent,
   serialize,
 } from "./prompt/model.ts";
@@ -29,6 +32,10 @@ import {
   composerLabel,
   type ComposerSource,
   createComposerAction,
+  createDraftEdits,
+  draftCaret,
+  type DraftEdit,
+  type DraftSelection,
   effectiveSelection,
   operationNotice,
 } from "@otk/client";
@@ -71,17 +78,21 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     }),
     [armed, setArmed] = createSignal(false),
     [caret, setCaret] = createSignal(0);
-  let active = true, input!: HTMLTextAreaElement;
+  let active = true, text: PromptTextControl | undefined;
   // Capture the session-bound writer: a late send/upload must never edit a
   // replacement session, and must still finish updating its retained draft.
   const write = props.onChange;
+  const edits = createDraftEdits(write);
   let deadline = 0, timer: ReturnType<typeof setTimeout> | undefined;
   const ports = useCommandPorts();
   const keyboard = ports.keyboard ??
     createKeyboard(ports.commands, (error) => ctx.fail(error));
   onSettled(() =>
     ports.keyboard?.focusHome(() =>
-      !editable() || props.value.editor ? undefined : input
+      !editable() || props.value.editor || !text?.root() ? undefined : {
+        element: text.root()!,
+        toEnd: () => text?.select(draftCaret(props.value.input.length)),
+      }
     )
   );
   const hints = commandHints({ commands: ports.commands, keyboard });
@@ -96,17 +107,33 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     ].filter(Boolean).join("; ");
   };
   const releases: (() => void)[] = [];
-  const settleDraft = (update: DraftChange, caret?: number) => {
-    const draft = write(update);
-    if (caret !== undefined && active && !props.suspended) {
-      input.value = draft.input;
-      input.setSelectionRange(caret, caret);
-      setCaret(caret);
+  const selection = () =>
+    text?.selection() ?? draftCaret(props.value.input.length);
+  const settleDraft = (
+    update: DraftChange,
+    caret?: number | ((draft: Draft) => number | undefined),
+  ) => {
+    const before = selection();
+    let at: number | undefined;
+    const draft = write((current) => {
+      const next = typeof update === "function" ? update(current) : update;
+      at = typeof caret === "function" ? caret(next) : caret;
+      if (at !== undefined && active) edits.record(current, next, before);
+      return next;
+    });
+    if (at !== undefined && active && !props.suspended) {
+      text?.select(draftCaret(at));
     }
     return draft;
   };
-  const change = (update: DraftChange, caret?: number) =>
+  const change: PromptContext["change"] = (update, caret) =>
     props.suspended ? write((draft) => draft) : settleDraft(update, caret);
+  const apply = (edit: DraftEdit, before: DraftSelection) => {
+    if (!editable()) return before;
+    primary.input(edit.kind === "replace" ? edit.text : null);
+    setRefusal(undefined);
+    return edits.apply(edit, before);
+  };
   const ctx: PromptContext = {
     ...session,
     commands: ports.commands,
@@ -119,12 +146,13 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     caret,
     active: () => active,
     collapsed,
-    selection: () => ({ start: input.selectionStart, end: input.selectionEnd }),
+    selection,
     focus: () => {
-      if (!props.suspended) focusControl(input);
+      if (!props.suspended) focusControl(text?.root());
     },
     focused: () =>
-      editable() && document.activeElement === input &&
+      editable() && !text?.composing() &&
+      document.activeElement === text?.root() &&
       !props.value.editor,
     nextSelection: (draft = props.value) =>
       features.find((feature) => feature.selection)?.selection?.(draft) ??
@@ -147,6 +175,10 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     },
   };
   const features = useUiRegistries().prompt.create(ctx);
+  const openChip = (chip: Chip) =>
+    features.find((feature) => feature.openChip)?.openChip?.(chip);
+  const removeChip = (chip: Chip) =>
+    text?.select(apply({ kind: "remove", id: chip.id }, selection()));
   const actions = features.flatMap((feature) =>
     feature.action ? [feature.action()] : []
   );
@@ -254,8 +286,9 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   });
   const activate = (source: ComposerSource) =>
     primary.activate(source).catch(ctx.fail);
+  // Draft custody can publish without replacing the text. Only a replacement
+  // invalidates Enter here; native edit intents already go through input().
   createEffect(() => props.value.input, (input, previous) => {
-    // A draft republication is not an edit and must not cancel Enter.
     if (previous !== undefined && input !== previous) primary.cancelEnter();
   });
   createEffect(() => !editable() || !!props.value.editor, (unavailable) => {
@@ -316,12 +349,8 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     category: "Prompt",
     enabled: editable,
     run: () => {
-      const { start, end } = ctx.selection();
-      change((current) =>
-        editDraft(
-          current,
-          current.input.slice(0, start) + "\n" + current.input.slice(end),
-        ), start + 1);
+      const range = ctx.selection();
+      text?.select(apply({ kind: "replace", range, text: "\n" }, range));
     },
   });
   ownedCommand(ports, {
@@ -365,7 +394,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     },
   });
   onSettled(() => {
-    const window = input.ownerDocument.defaultView;
+    const window = text?.root()?.ownerDocument.defaultView;
     window?.addEventListener("blur", primary.cancelEnter);
     releases.push(keyboard.onLayerClose("session.escape.reset"));
     const focused = () => ctx.focused();
@@ -436,7 +465,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       <span class="otk-prompt-announcement" role="status">
         {announcement()}
       </span>
-      <label for="otk-prompt-input">
+      <label id="otk-prompt-label">
         {features.find((feature) => feature.label)?.label?.() ?? "Prompt"}
       </label>
       <div class="otk-prompt-reveal" inert={collapsed()}>
@@ -448,19 +477,30 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
           <div class="otk-prompt-body">
             {completion.beforeInput?.()}
             <For each={features}>{(feature) => feature.beforeInput?.()}</For>
-            <ContentTextarea
-              class="otk-prompt-input"
-              ref={(element) => {
-                input = element;
-              }}
-              id="otk-prompt-input"
-              name="prompt"
+            <Chips
+              chips={props.value.chips}
+              onOpen={openChip}
+              onRemove={removeChip}
+            />
+            <PromptText
+              control={(control) => text = control}
+              editable={editable()}
+              labelID="otk-prompt-label"
               placeholder={features.find((feature) => feature.placeholder)
                 ?.placeholder?.() ??
                 "Ask for a change, @ to add files, / for commands"}
-              value={props.value.input}
-              readonly={!editable()}
+              value={props.value}
+              edit={apply}
+              caret={setCaret}
+              pill={(chip) => (
+                <PromptPill
+                  chip={chip()}
+                  onOpen={openChip}
+                  onRemove={removeChip}
+                />
+              )}
               onPaste={(event) => {
+                event.preventDefault();
                 if (!editable()) return;
                 for (const feature of features) {
                   if (feature.paste) {
@@ -469,17 +509,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
                   }
                 }
               }}
-              onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
-              onClick={(event) => setCaret(event.currentTarget.selectionStart)}
               onBlur={primary.cancelEnter}
-              onInput={(event) => {
-                if (!editable()) return;
-                primary.input(event.data);
-                setRefusal(undefined);
-                setCaret(event.currentTarget.selectionStart);
-                const value = event.currentTarget.value;
-                change((current) => editDraft(current, value));
-              }}
               onKeyDown={(event) => {
                 if (!editable()) return;
                 if (completion.key?.(event)) return;

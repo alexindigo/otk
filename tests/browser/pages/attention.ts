@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, type Page } from "@playwright/test";
 import { sessionStatus } from "./transcript.ts";
 import type { TestState } from "../fixtures/test-state.ts";
@@ -47,7 +48,7 @@ export async function tool(
   });
 }
 export async function prompt(page: Page, text: string) {
-  await page.locator("textarea[name=prompt]").fill(text);
+  await promptBox(page).fill(text);
   await page.getByRole("button", { name: "Send", exact: true }).click();
 }
 export async function reply(page: Page, id: string, text: string) {

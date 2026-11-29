@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import { revealAcquired, scrollTranscript } from "../pages/transcript.ts";
@@ -57,7 +58,7 @@ for (let repetition = 0; repetition < 5; repetition++) {
         openMain,
       );
       await page.goto(`${state.url}/#/local/${landing.id}`);
-      await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+      await expect(promptBox(page)).toBeVisible();
       // This profile deliberately uses the compact rail. Its neutral lamp is
       // the visible Open project control; the expanded name button is hidden.
       await expect(page.locator(openMain)).toHaveAccessibleName(
@@ -134,7 +135,7 @@ for (let repetition = 0; repetition < 5; repetition++) {
         await expectViewportEnd(page);
         await page.locator(openLanding).click();
         await expect(page).toHaveURL(new RegExp(`/${landing.id}$`));
-        await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+        await expect(promptBox(page)).toBeVisible();
         const reads = await page.evaluate<number>(
           "messageMeasurements.requests.filter(r=>!r.before).length",
         );

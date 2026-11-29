@@ -115,6 +115,7 @@ import ProjectLocation from "../features/project-chip.tsx";
 import {} from "../components/ChromeIcons.tsx";
 import { SessionProvider } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
+import type { ComposerDockHost } from "../registries/shell.ts";
 import { sessionPorts } from "./session-ports.ts";
 import { ShellProvider } from "./context.tsx";
 import ContextMenu from "../components/ContextMenu.tsx";
@@ -810,7 +811,7 @@ export default function Shell(
   const dockHost = {
     connection: (id: string) => sidecars.connection(id),
     selection: () => session.state.selection,
-  };
+  } satisfies ComposerDockHost;
   return (
     <>
       <CommandProvider

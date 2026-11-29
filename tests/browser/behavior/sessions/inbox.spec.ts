@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -76,7 +77,7 @@ test.describe("inbox ownership", () => {
     await page.evaluate(`inboxNow=${visit + 3600000};inboxTick()`);
     await expect(row.locator("time")).toHaveText("1h");
     await prompt(page, "Reset the project visit");
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+    await expectPrompt(promptBox(page), "");
     await expect.poll(async () =>
       (await state.product("inbox.get", {})).inbox.projects.find((p) =>
         p.directory === state.directory
@@ -166,7 +167,7 @@ test.describe("inbox ownership", () => {
       );
       await project.click();
       await expect(page).toHaveURL(/tstv1-otk$/);
-      await page.locator("textarea[name=prompt]").fill("Keep this work");
+      await promptBox(page).fill("Keep this work");
       const target = page.locator(
         `[data-project=${
           JSON.stringify(entries[1].directory)
@@ -176,12 +177,10 @@ test.describe("inbox ownership", () => {
       await expect(page).toHaveURL(/tstv1-atmosphera$/);
       await project.click();
       await expect(page).toHaveURL(/tstv1-otk$/);
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "Keep this work",
-      );
+      await expectPrompt(promptBox(page), "Keep this work");
       await target.click();
       await expect(page).toHaveURL(/tstv1-atmosphera$/);
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+      await expectPrompt(promptBox(page), "");
     },
   );
   test(
@@ -203,7 +202,7 @@ test.describe("inbox ownership", () => {
         (await state.product("inbox.get", {})).inbox.projects.find((p) =>
           p.directory === state.directory
         )!.lastVisit;
-      await page.locator("textarea[name=prompt]").fill(
+      await promptBox(page).fill(
         "Keep this draft on the same session",
       );
       const url = page.url();
@@ -214,7 +213,8 @@ test.describe("inbox ownership", () => {
         )!.lastVisit
       ).toBeGreaterThan(before);
       await expect(page).toHaveURL(url);
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
+      await expectPrompt(
+        promptBox(page),
         "Keep this draft on the same session",
       );
     },

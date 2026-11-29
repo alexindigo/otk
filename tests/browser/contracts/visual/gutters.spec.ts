@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -57,7 +58,7 @@ test.describe("usage gutter", () => {
       await page.goto(state.url + "/#/local/tstv1-core");
       const trigger = page.locator(".otk-turn-usage > button");
       await expect(trigger).toContainText("120 model calls");
-      await page.locator("textarea[name=prompt]").click();
+      await promptBox(page).click();
       for (const [width, height, top] of [[800, 600, 396], [1280, 900, 591]]) {
         await page.setViewportSize({ width, height });
         // These valid anchor positions leave six pixels above a natural 65vh
@@ -77,7 +78,7 @@ test.describe("usage gutter", () => {
         );
         await gutters(page);
         await close(page);
-        await page.locator("textarea[name=prompt]").focus();
+        await promptBox(page).focus();
       }
     },
   );

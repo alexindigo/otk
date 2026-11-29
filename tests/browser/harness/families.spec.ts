@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, test } from "../fixtures/evidence.ts";
 import { openSession } from "../fixtures/wire.ts";
 import { openLatestWork, sessionStatus } from "../pages/transcript.ts";
@@ -31,7 +32,7 @@ test.describe("fixture family retirement", {
       });
       await state.queue([name + " completed."]);
       await state.queue([name + " parent completed."]);
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       await input.fill(name);
       await input.press("Enter");
       await expect(page.locator("[data-role=assistant] .otk-text").last())
@@ -80,8 +81,8 @@ test.describe("fixture family retirement", {
     });
     await state.queue(["Clean family observer reply."]);
     await openSession(state, page, session.id);
-    await page.locator("textarea[name=prompt]").fill("Clean family observer");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).fill("Clean family observer");
+    await promptBox(page).press("Enter");
     await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
       "Clean family observer reply.",
     );

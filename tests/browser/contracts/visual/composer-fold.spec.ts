@@ -34,7 +34,7 @@ test("visual.composer-fold.100.corner", {
         right: f.right - parseFloat(s.borderRightWidth) - b.right,
         inset: parseFloat(p.paddingRight),
         sendGap: b.right - send.right,
-        textGap: b.left - frame.querySelector("textarea")!
+        textGap: b.left - frame.querySelector(".otk-prompt-input")!
           .getBoundingClientRect().right,
         width: b.width,
         height: b.height,
@@ -69,7 +69,7 @@ test("visual.composer-fold.100.corner", {
   expect(Math.max(...hover.iconGaps) - Math.min(...hover.iconGaps))
     .toBeLessThanOrEqual(1);
 
-  // Tab in the textarea is an agent shortcut; traverse backwards natively.
+  // Tab in the prompt is an agent shortcut; traverse backwards natively.
   const firstTool = frame.locator(".otk-prompt-actions button:visible:enabled")
     .first();
   await firstTool.focus();
@@ -190,10 +190,10 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
           const field = box.querySelector(".otk-prompt-field");
           if (
             !field ||
-            rect(box.querySelector("textarea")!).right >
+            rect(box.querySelector(".otk-prompt-input")!).right >
               pencil.left - parseFloat(getComputedStyle(field).columnGap) + .5
           ) {
-            errors.push("textarea extends into the pencil slot");
+            errors.push("prompt extends into the pencil slot");
           }
           if (frame.width + .5 >= floor) {
             if (full) {
