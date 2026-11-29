@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness, HarnessSink } from "@otk/harness";
+import { resolve } from "@std/path";
+import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication } from "./index/ownership.ts";
 
 /** Core only needs identity; the boot descriptor can also carry native inputs. */
@@ -33,7 +35,11 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   >();
   #stopping?: Promise<void>;
 
-  constructor(readonly descriptor: D, readonly harness: Harness) {}
+  constructor(
+    readonly descriptor: D,
+    readonly harness: Harness,
+    readonly digest?: InstanceDigest,
+  ) {}
 
   get generation(): number {
     return this.#generation;
@@ -116,6 +122,11 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
           errors.add(error);
         }
       }
+      try {
+        await this.digest?.bridge.stop();
+      } catch (error) {
+        errors.add(error);
+      }
       this.#status = "stopped";
       if (errors.size === 1) throw errors.values().next().value;
       if (errors.size) {
@@ -125,14 +136,52 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
 }
 
-/** Singleton rollout: the only registered instance is also the default. */
+/** Boot still starts only the default instance. */
 export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
   readonly #records = new Map<string, InstanceRuntime<D>>();
   readonly default: InstanceRuntime<D>;
 
-  constructor(descriptor: D, harness: Harness) {
-    this.default = new InstanceRuntime(descriptor, harness);
-    this.#records.set(descriptor.id, this.default);
+  constructor(descriptor: D, harness: Harness, digest?: InstanceDigest) {
+    this.default = this.add(descriptor, harness, digest);
+  }
+
+  add(
+    descriptor: D,
+    harness: Harness,
+    digest?: InstanceDigest,
+  ): InstanceRuntime<D> {
+    if (this.#records.has(descriptor.id)) {
+      throw new Error(`Duplicate instance: ${descriptor.id}`);
+    }
+    if (digest) {
+      if (digest.descriptor.id !== descriptor.id) {
+        throw new Error(
+          `Digest belongs to a different instance: ${descriptor.id}`,
+        );
+      }
+      const directory = resolve(digest.descriptor.digestStatePath);
+      for (const current of this.#records.values()) {
+        if (
+          current.digest &&
+          resolve(current.digest.descriptor.digestStatePath) === directory
+        ) {
+          throw new Error(
+            `Digest directory already owned by ${current.descriptor.id}`,
+          );
+        }
+      }
+    }
+    const instance = new InstanceRuntime(descriptor, harness, digest);
+    this.#records.set(descriptor.id, instance);
+    return instance;
+  }
+
+  get size(): number {
+    return this.#records.size;
+  }
+
+  values(): IterableIterator<InstanceRuntime<D>> {
+    return this.#records.values();
   }
 
   get(id: string): InstanceRuntime<D> | undefined {

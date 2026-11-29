@@ -47,7 +47,7 @@ export type WorkerDigestSink =
     | "transcriptMetadata"
   >;
 export function selectDigestProvider(
-  provider: string,
+  key: string,
   native: DigestNativeConfig,
 ) {
   const contributions = new Map<
@@ -91,7 +91,9 @@ export function selectDigestProvider(
         observe,
       ),
   }]]);
-  const selected = contributions.get(provider);
+  const selected = contributions.get(key);
   if (!selected) throw new Error("Unknown digest provider");
-  return selected;
+  // This key identifies the codec in legacy rows; the worker's database path
+  // (not the key) selects its native inventory and derived state.
+  return { ...selected, key };
 }

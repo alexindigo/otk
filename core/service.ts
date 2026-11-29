@@ -139,7 +139,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     server: Deno.HttpServer<Deno.NetAddr> | undefined;
   let stopping: Promise<void> | undefined;
   const stop = (): Promise<void> => {
-    instance.retirePublications();
+    for (const owner of instances.values()) owner.retirePublications();
     return stopping ??= Promise.resolve().then(async () => {
       const errors: unknown[] = [];
       clearInterval(maintenance);
@@ -158,7 +158,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       }
       await attempt(() => requests?.stop());
       if (bootstrap) await attempt(() => bootstrap!.stop());
-      await attempt(() => instance.stop());
+      for (const owner of instances.values()) await attempt(() => owner.stop());
       if (server) await attempt(() => server!.shutdown());
       await attempt(() => store.close());
       if (errors.length) {
