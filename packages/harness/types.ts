@@ -12,7 +12,7 @@ import type {
 } from "@otk/protocol";
 import type { SessionMetadata } from "@otk/protocol";
 import type { HarnessState } from "@otk/protocol";
-import type { SessionIndex } from "./index.ts";
+import type { SessionIndexView } from "./index.ts";
 export type {
   AgentsCapability,
   CallbacksCapability,
@@ -35,8 +35,8 @@ export type {
   UsageCapability,
 } from "@otk/protocol";
 export interface HarnessSink {
-  /** When provided, index callbacks write this same authoritative owner. */
-  readonly index?: SessionIndex;
+  /** When provided, index callbacks and this view share the publisher's scope. */
+  readonly index?: SessionIndexView;
   /** Persisted unseen identities, not the retained population. */
   readonly retainedSessions?: readonly string[];
   connection(state: HarnessState): void;

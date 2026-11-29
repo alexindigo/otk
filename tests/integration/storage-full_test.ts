@@ -9,6 +9,7 @@ import {
   Prefs,
   prefsMigrations,
   requestsMigrations,
+  sessionOwnersMigrations,
   StorageAvailability,
   storageProblem,
 } from "@otk/store";
@@ -53,6 +54,7 @@ if (!filesystem) {
     const db = new OtkDb(state, [
       prefsMigrations,
       requestsMigrations,
+      sessionOwnersMigrations,
       pluginStorageMigrations,
     ], { busyms: 0, availability: owner });
     const prefs = new Prefs(db, prefsOptions);

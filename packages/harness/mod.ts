@@ -21,7 +21,7 @@ export { DeliveryIndex } from "./delivery-index.ts";
 /** Harness-neutral lifecycle, session contracts and optional capabilities. */
 export * from "./types.ts";
 export { CapabilityRegistry, requireCapability } from "./registry.ts";
-export { SessionIndex } from "./index.ts";
+export { SessionIndex, type SessionIndexView } from "./index.ts";
 export { ContentReplay } from "./content-replay.ts";
 export * from "./directory-catalogs.ts";
 export { ignoredFiles } from "./ignored-files.ts";

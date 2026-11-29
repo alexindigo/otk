@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness, HarnessSink } from "@otk/harness";
+import type { InstancePublication } from "./index/ownership.ts";
 
 /** Core only needs identity; the boot descriptor can also carry native inputs. */
 type InstanceIdentity = Readonly<{
@@ -24,6 +25,7 @@ type ResourceStatus = "attempted" | "started";
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   #generation = 0;
+  #publicationsRetired = false;
   #status: InstanceStatus = "idle";
   #resources = new Map<
     string,
@@ -41,6 +43,27 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
   resourceStatus(name: string): ResourceStatus | undefined {
     return this.#resources.get(name)?.status;
+  }
+
+  /** A pre-core upgrade worker and its adapter publish for the same lifetime. */
+  publication(): InstancePublication {
+    const generation = this.#status === "idle"
+      ? this.#generation + 1
+      : this.#generation;
+    return {
+      instanceID: this.descriptor.id,
+      generation,
+      active: () =>
+        !this.#publicationsRetired &&
+        (this.#status === "idle"
+          ? this.#generation + 1 === generation
+          : this.#generation === generation &&
+            (this.#status === "starting" || this.#status === "started")),
+    };
+  }
+
+  retirePublications(): void {
+    this.#publicationsRetired = true;
   }
 
   /** Register cleanup before an upgrade can acquire any adapter resource. */
@@ -79,6 +102,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
 
   stop(): Promise<void> {
     if (this.#stopping) return this.#stopping;
+    this.retirePublications();
     this.#status = "stopping";
     return this.#stopping = Promise.resolve().then(async () => {
       const errors = new Set<unknown>();

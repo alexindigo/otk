@@ -84,7 +84,7 @@ export class OpencodeV2ServerAdapter implements Harness {
   readonly prompts: V2Prompt;
   readonly #shells = new V2Shells();
   #sink?: HarnessSink;
-  #index = new SessionIndex();
+  #index: import("@otk/harness").SessionIndexView = new SessionIndex();
   #pendingAttention = new PendingAttentionIndex((id) =>
     this.#index.getMetadata(id)
   );
