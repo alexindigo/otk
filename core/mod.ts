@@ -12,6 +12,7 @@ export * from "./requests/failures.ts";
 export * from "./http/requests.ts";
 export * from "./http/bootstrap.ts";
 export { type CoreOptions, type CoreServer, startCore } from "./service.ts";
+export { InstanceRegistry } from "./instances.ts";
 export {
   type RequestLifetime,
   type RpcContext,

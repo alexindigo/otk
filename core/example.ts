@@ -4,6 +4,7 @@ import { diagnosticsLog } from "./diagnostics-log.ts";
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import {
   type CoreServer,
+  InstanceRegistry,
   prefsOptions,
   registerPrefs,
   registerPrompt,
@@ -30,7 +31,14 @@ export function serveBackend(
     registerSessions(rpc, backend);
     registerPrompt(rpc, backend); // No prompt RPCs when this capability is absent.
     registerPrefs(rpc, backend, prefs);
-    return startCore({ cfg, backend, store, prefs, rpc, staticRoot });
+    return startCore({
+      cfg,
+      instances: InstanceRegistry.standalone(backend),
+      store,
+      prefs,
+      rpc,
+      staticRoot,
+    });
   } catch (error) {
     store.close();
     throw error;

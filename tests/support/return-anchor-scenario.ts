@@ -3,6 +3,7 @@ import { fromFileUrl } from "@std/path";
 import type { Harness } from "@otk/harness";
 import type { ContentSession, IndexEntry, Message } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg, fixture } from "./config.ts";
 import { fixturePage } from "./message-pages.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
@@ -115,7 +116,7 @@ export async function returnAnchorScenario() {
   };
   const app = await startApplication(
     settings,
-    backend,
+    InstanceRegistry.standalone(backend),
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
   );
   resources().defer("return anchor application", () => app.stop());

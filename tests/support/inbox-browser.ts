@@ -4,6 +4,7 @@ import type { Harness, HarnessSink } from "@otk/harness";
 import type { ContentSession, IndexEntry, Message } from "@otk/protocol";
 import type { OtkDb } from "@otk/store";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
@@ -209,7 +210,7 @@ export async function inboxBrowserFixture(
   settings.state.path = join(root, "state");
   const app = await startApplication(
     settings,
-    backend,
+    InstanceRegistry.standalone(backend),
     assets,
     { upgrade: (store) => initialize?.(store, entries) },
   );
