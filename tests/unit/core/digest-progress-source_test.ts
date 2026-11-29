@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import type { ProgressFacts, ServerFrame, ViewLease } from "@otk/protocol";
+import { digestProgressSource } from "../../../core/features/digest-progress.ts";
+
+function facts(generation: string, directory?: string): ProgressFacts {
+  return {
+    generation,
+    directory,
+    phase: "ready",
+    eligible: 2,
+    completed: 2,
+    queued: 0,
+    chunks: 1,
+    messages: 3,
+    activeMs: 4,
+    started: 5,
+    advanced: 6,
+  };
+}
+
+function worker(values: ProgressFacts[]) {
+  const observers = new Set<(values: ProgressFacts[]) => void>();
+  const scopes = new Map<string, boolean | undefined>();
+  return {
+    scopes,
+    observers,
+    progress: () => values,
+    observeProgress(listener: (values: ProgressFacts[]) => void) {
+      observers.add(listener);
+      return () => observers.delete(listener);
+    },
+    replace(next: ProgressFacts[]) {
+      values = next;
+      for (const observer of observers) observer(values);
+    },
+    scope(owner: string, value: { pendingPage?: boolean }) {
+      scopes.set(owner, value.pendingPage);
+    },
+    release: (owner: string) => scopes.delete(owner),
+  };
+}
+
+Deno.test("digest progress emits one aggregate per visible scope and only the owner waits for its page", () => {
+  const host = worker([facts("host"), facts("host", "/shared")]);
+  const other = worker([
+    facts("other"),
+    facts("other", "/shared"),
+    facts("other", "/foreign"),
+  ]);
+  const source = digestProgressSource({
+    bridges: new Map([["host", host], ["other", other]]),
+    owner: (id) => id === "child" ? "other" : undefined,
+  });
+  const view = {
+    directory: "/shared",
+    selected: "child",
+    pageSettled: false,
+  } as ViewLease;
+  const socket = source.open!(() => view, "socket", () => new Set());
+  const frames: ServerFrame[] = [];
+  const unlisten = socket.listen((frame) => frames.push(frame));
+  const summary = (frame: ServerFrame) => {
+    if (frame.t !== "digest.progress") throw new Error("Wrong frame");
+    return frame.values.map((
+      { directory, eligible, completed, queued },
+    ) => [directory, eligible, completed, queued]);
+  };
+  socket.viewChanged!();
+  assertEquals(host.scopes.get("view:socket"), false);
+  assertEquals(other.scopes.get("view:socket"), true);
+  assertEquals(summary(socket.snapshot!() as ServerFrame), [
+    [undefined, 4, 4, 0],
+    ["/shared", 4, 4, 0],
+  ]);
+  other.replace([{
+    ...facts("replacement"),
+    eligible: null,
+    completed: 0,
+    queued: 1,
+    phase: "summaries",
+  }]);
+  assertEquals(summary(frames[0]), [[undefined, null, 2, 1], [
+    "/shared",
+    2,
+    2,
+    0,
+  ]]);
+  view.pageSettled = true;
+  socket.viewChanged!();
+  assertEquals(other.scopes.get("view:socket"), false);
+  unlisten();
+  socket.close!();
+  assertEquals([
+    host.scopes.size,
+    host.observers.size,
+    other.scopes.size,
+    other.observers.size,
+  ], [0, 0, 0, 0]);
+});

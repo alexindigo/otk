@@ -51,6 +51,7 @@ export type ToWorker =
   & (
     | {
       t: "start";
+      instance?: string;
       provider: string;
       statePath: string;
       native: DigestNativeConfig;
