@@ -4,6 +4,7 @@ import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import { menuGeometry } from "./overlays.ts";
 import { cssLength } from "../pages/css-length.ts";
+import { expectOtkNotice } from "../pages/otk-notice.ts";
 export async function nativeStates({
   state,
   page,
@@ -176,6 +177,38 @@ export async function nativeStates({
         }),
       ).toEqual([await cssLength(marker, "--lamp-size"), 0, "50%"]);
       await shot(`native-interrupted-marker-${theme.id}`);
+    }
+  });
+  await test.step("9/native-fork-notification", async () => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const source = new URL(`/#/local/${native.automaticID}`, native.url);
+    const reply = page.locator('[data-role="assistant"] .otk-text').filter({
+      hasText: "Quiet automatic reply completed",
+    });
+    for (const theme of themes) {
+      await page.goto(source.href);
+      await paint(theme);
+      await reply.click({ button: "right" });
+      await page.locator(':popover-open [data-context-command="reply.fork"]')
+        .click();
+      await page.waitForURL((url) =>
+        url.origin === source.origin && /^#\/local\/[^/]+$/.test(url.hash) &&
+        url.hash !== source.hash
+      );
+
+      // 2.185 part 1 moved ForkNote to Notifications. Open Details to
+      // capture the shared-files copy and hold the real timed notice in place.
+      const { close } = await expectOtkNotice(page, {
+        title: 'Forked from "Quiet automatic session"',
+        kind: "info",
+        lifetime: "timed",
+        reason: "Files are shared with the original.",
+        inspectDetails: async () => {
+          await expect(reply).toBeVisible();
+          await shot(`native-fork-notification-${theme.id}-1280`);
+        },
+      });
+      await close.click();
     }
   });
 }
