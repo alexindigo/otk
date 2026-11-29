@@ -766,7 +766,7 @@ export class RequestCoordinator {
               canonicalRequest(
                 entry.policy.completion
                   ? entry.policy.completion(receipt)
-                  : entry.policy.receipt(value),
+                  : entry.policy.receipt(value, entry.record),
               )
           ) throw new Error("Receipt encoder mismatch");
           next = this.options.receipts.transition(
@@ -1014,7 +1014,7 @@ export class RequestCoordinator {
   }
   #complete(entry: Entry, result: unknown): void {
     if (!terminal(entry.record)) {
-      const receipt = entry.policy.receipt(result);
+      const receipt = entry.policy.receipt(result, entry.record);
       this.#transition(entry, {
         state: "succeeded",
         ...(receipt ? this.#receipt(receipt) : {}),

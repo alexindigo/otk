@@ -4,6 +4,7 @@ import type { PromptInput } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { promptParts } from "./prompt-parts.ts";
+import { sessionCapability, unsupported } from "./session-capability.ts";
 import {
   metadataReceipt,
   nativeEffect,
@@ -15,12 +16,12 @@ import {
   sentPromptReceipt,
 } from "./session-receipts.ts";
 
-export function register(rpc: RpcRegistry, harness: Harness): void {
-  const capability = harness.capabilities.prompt;
-  if (!capability) return;
+export function register(rpc: RpcRegistry, standalone?: Harness): void {
+  if (standalone && !standalone.capabilities.prompt) return;
   const sent = sentPromptReceipt,
     interrupted = completionReceipt("interrupt-sent");
   rpc.register("session.prompt", {
+    legacyCapability: "prompt",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -67,24 +68,28 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       }
       return input;
     },
-    handler: (ctx, input) =>
-      nativeEffect(ctx, async (operation) => {
+    handler: (ctx, input) => {
+      const capability = sessionCapability(ctx, input.sessionID, "prompt");
+      return nativeEffect(ctx, async (operation) => {
         return await capability.prompt(input, operation) ?? null;
-      }, sent),
+      }, sent);
+    },
   });
   rpc.register("session.abort", {
+    legacyCapability: "prompt",
     execution: {
       ...nativeExecution((id: string) => ({ sessionID: id }), interrupted),
       priority: "interrupt",
     },
     params: (p) => sessionID(p)!,
-    handler: (ctx, id) =>
-      nativeEffect(ctx, async (operation) => {
+    handler: (ctx, id) => {
+      const capability = sessionCapability(ctx, id, "prompt");
+      return nativeEffect(ctx, async (operation) => {
         await capability.abort(id, operation);
         return null;
-      }, interrupted),
+      }, interrupted);
+    },
   });
-  const withdraw = capability.withdraw?.bind(capability);
   const withdrawal = metadataReceipt("prompt-withdrawal", (value) => {
     const { state } = object(value);
     if (
@@ -96,6 +101,7 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
     return { state };
   });
   rpc.register("session.withdraw", {
+    legacyCapability: "prompt",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -107,13 +113,15 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       sessionID: sessionID(p)!,
       messageID: text(p, "messageID")!,
     }),
-    handler: (ctx, input) =>
-      nativeEffect(
+    handler: (ctx, input) => {
+      const capability = sessionCapability(ctx, input.sessionID, "prompt");
+      const withdraw = capability.withdraw?.bind(capability) ??
+        unsupported("session.withdraw");
+      return nativeEffect(
         ctx,
-        (operation) =>
-          withdraw?.(input.sessionID, input.messageID, operation) ??
-            Promise.resolve({ state: "unconfirmed" }),
+        (operation) => withdraw(input.sessionID, input.messageID, operation),
         withdrawal,
-      ),
+      );
+    },
   });
 }

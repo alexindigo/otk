@@ -7,12 +7,25 @@ import {
   nativeEffect,
 } from "../requests/policies.ts";
 import { boundaryIntent, boundaryReceipt } from "./session-receipts.ts";
+import { capability } from "./session-capability.ts";
 import type { ContentSession, RequestReceipts } from "@otk/protocol";
 import type { RpcExecutionPolicy } from "../requests/types.ts";
 
 type Mode = RequestReceipts["session-boundary"]["mode"];
+function boundaryMode(
+  harness: Harness,
+  name: "revert" | "revertCode" | "restore",
+): Mode {
+  return name === "revertCode"
+    ? "code"
+    : !harness.capabilities.revertCode
+    ? undefined
+    : name === "revert"
+    ? "messages"
+    : "restore";
+}
 function execution<P extends { sessionID: string }>(
-  mode?: Mode,
+  name: "revert" | "revertCode" | "restore",
 ): RpcExecutionPolicy<
   P,
   ContentSession
@@ -20,12 +33,13 @@ function execution<P extends { sessionID: string }>(
   return {
     kind: "native",
     scope: (p) => ({ sessionID: p.sessionID, resource: "boundary" }),
-    receipt: (session) =>
-      boundaryReceipt.encode({
-        sessionID: session.id,
-        messageID: session.revert?.boundaryID ?? null,
-        ...(mode ? { mode } : {}),
-      }),
+    receipt: (session, record) => {
+      if (!record) return undefined;
+      const checkpoint = record.receipt_kind === boundaryReceipt.kind
+        ? boundaryReceipt
+        : boundaryIntent;
+      return receipt(checkpoint.restore(record).mode).encode(session);
+    },
     checkpoint: (receipt) =>
       receipt.kind === boundaryIntent.kind
         ? boundaryIntent.validate(receipt)
@@ -57,7 +71,7 @@ function execution<P extends { sessionID: string }>(
         }
         if (
           complete ||
-          !mode && !expected.mode &&
+          !boundaryMode(ctx.harness, name) && !expected.mode &&
             (current.revert?.boundaryID ?? null) === expected.messageID
         ) return { state: "complete", result: current };
       }
@@ -82,44 +96,46 @@ const receipt = (mode?: Mode) => ({
   },
 });
 
-export function register(rpc: RpcRegistry, harness: Harness): void {
+export function register(rpc: RpcRegistry, standalone?: Harness): void {
   for (
-    const [method, capability, mode] of [
-      [
-        "session.revert",
-        harness.capabilities.revert,
-        harness.capabilities.revertCode ? "messages" : undefined,
-      ],
-      ["session.revertCode", harness.capabilities.revertCode, "code"],
+    const [method, name] of [
+      ["session.revert", "revert"],
+      ["session.revertCode", "revertCode"],
     ] as const
   ) {
-    if (!capability) continue;
+    if (standalone && !standalone.capabilities[name]) continue;
     rpc.register(method, {
-      execution: execution(mode),
+      legacyCapability: name,
+      execution: execution(name),
       params: (p) => ({
         sessionID: sessionID(p)!,
         messageID: text(p, "messageID")!,
       }),
       handler: async (ctx, p) => {
+        const target = ctx.sessionTarget(p.sessionID);
+        const port = capability(target, name);
+        const mode = boundaryMode(target.harness, name);
         await ctx.execution?.checkpoint(
           boundaryIntent.kind,
           boundaryIntent.encode({ ...p, ...(mode ? { mode } : {}) }),
         );
         return await nativeEffect(
           ctx,
-          (operation) => capability.revert(p.sessionID, p.messageID, operation),
+          (operation) => port.revert(p.sessionID, p.messageID, operation),
           receipt(mode),
         );
       },
     });
   }
-  const restore = harness.capabilities.restore;
-  if (restore) {
-    const mode = harness.capabilities.revertCode ? "restore" : undefined;
+  if (!standalone || standalone.capabilities.restore) {
     rpc.register("session.restore", {
-      execution: execution(mode),
+      legacyCapability: "restore",
+      execution: execution("restore"),
       params: (p) => ({ sessionID: sessionID(p)! }),
       handler: async (ctx, p) => {
+        const target = ctx.sessionTarget(p.sessionID);
+        const restore = capability(target, "restore");
+        const mode = boundaryMode(target.harness, "restore");
         await ctx.execution?.checkpoint(
           boundaryIntent.kind,
           boundaryIntent.encode({

@@ -245,14 +245,14 @@ export async function startApplication(
     );
     registerSessionActions(
       rpc,
-      backend,
+      undefined,
       (directory, tx) => inbox.activate(directory, tx),
     );
-    registerPrompt(rpc, backend);
+    registerPrompt(rpc);
     registerProjectEdit(rpc, backend);
     registerProviders(rpc, backend);
-    registerShell(rpc, backend);
-    registerCommands(rpc, backend);
+    registerShell(rpc);
+    registerCommands(rpc);
     registerHistory(rpc, backend);
     registerSavedBranches(rpc, backend, new SavedBranches(store));
     registerFiles(rpc, backend);
@@ -310,7 +310,7 @@ export async function startApplication(
         (changed) => forms.listen(() => changed()),
       );
     }
-    registerRevert(rpc, backend);
+    registerRevert(rpc);
     terminals = await TerminalHost.start({
       statePath: cfg.state.path,
       dataDir: () => terminalDataDirectory(environment),
