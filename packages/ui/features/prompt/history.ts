@@ -6,8 +6,9 @@ export function registerHistoryPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "history",
     create(ctx) {
+      const editable = () => !ctx.props.suspended;
       const history = createPromptHistory({
-        available: () => ctx.active() && ctx.supports("history"),
+        available: () => ctx.active() && editable() && ctx.supports("history"),
         load: () => ctx.history(),
         change: (update, caret) => ctx.change(update, caret),
         fail: (error) => ctx.fail(error),
@@ -17,12 +18,14 @@ export function registerHistoryPrompt(prompt: PromptRegistry): void {
         id: "prompt.history.previous",
         title: "Previous prompt",
         category: "Prompt",
+        enabled: editable,
         run: () => history.recall(-1),
       });
       const next = ownedCommand(ctx, {
         id: "prompt.history.next",
         title: "Next prompt",
         category: "Prompt",
+        enabled: editable,
         run: () => history.recall(1),
       });
       return {

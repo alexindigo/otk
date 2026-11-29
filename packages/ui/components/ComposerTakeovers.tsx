@@ -18,10 +18,11 @@ import { RequestReopen } from "./RequestDismiss.tsx";
 import { POPOVER_BOUNDS } from "./surface/Popover.tsx";
 export default function ComposerTakeovers(
   props: {
-    children?: (active: () => boolean) => Element;
+    children?: (suspended: () => boolean) => Element;
     notice?: () => Element;
     focusNotice?(): void;
     hasDraft?: boolean;
+    suspended?: boolean;
   },
 ): Element {
   const { takeovers } = useUiRegistries(), session = useSessionPorts();
@@ -43,6 +44,7 @@ export default function ComposerTakeovers(
   const available = () => takeovers.available(session.supports);
   const active = () =>
     available().some((item) => item.active?.(session) ?? true);
+  const suspended = () => active() || !!props.suspended;
   const first = () =>
     available().find((item) => item.active?.(session) ?? true)?.id;
   const hasComposer = () => !!props.children;
@@ -136,11 +138,11 @@ export default function ComposerTakeovers(
               <ScrollRegion
                 class="otk-composer"
                 data-takeover={active() ? "true" : "false"}
-                inert={active()}
+                inert={suspended()}
                 hidden={!hasComposer()}
               >
                 <div class="otk-composer-body">
-                  {hasComposer() && props.children?.(active)}
+                  {hasComposer() && props.children?.(suspended)}
                 </div>
               </ScrollRegion>
             </div>
