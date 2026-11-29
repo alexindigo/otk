@@ -5,15 +5,17 @@ import {
   OperationFailure,
   type ProviderAccountAction,
   type ProviderAttemptHandle,
+  type ProviderDialogTarget,
   type ProviderInstanceSelector,
   type ProviderLocation,
   type ProviderStart,
   randomID,
+  requestFingerprint,
 } from "@otk/protocol";
 import { readExecution } from "../requests/policies.ts";
 import type { RpcExecutionPolicy } from "../requests/types.ts";
 import { text } from "../ws/params.ts";
-import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import { projectPath } from "./project-scan.ts";
 import { capability } from "./session-capability.ts";
 import { pinTarget } from "./placed-target.ts";
@@ -29,6 +31,50 @@ function providerTarget(ctx: RpcContext, instance?: string) {
     throw new HarnessError("params", "Select a harness instance for providers");
   }
   return ctx.instanceTarget(instance);
+}
+
+function dialogSelector(p: Record<string, unknown>): ProviderDialogTarget {
+  return {
+    ...instanceSelector(p),
+    generation: text(p, "generation", true),
+    principal: text(p, "principal", true),
+  };
+}
+
+async function providerDialog(
+  ctx: RpcContext,
+  { instance, generation, principal }: ProviderDialogTarget,
+) {
+  const target = pinTarget(ctx, () => providerTarget(ctx, instance));
+  const captured = target.providerGeneration;
+  const user = ctx.execution?.principal;
+  // Welcome exposes the opaque principal, not the coordinator's username.
+  const pending = user !== undefined && principal !== undefined
+    ? requestFingerprint(`principal:${user}`)
+    : undefined;
+  const witness = pending && await (ctx.execution?.wait?.(pending) ?? pending);
+  const current = () =>
+    target.sessionAdmission?.active() !== false &&
+    target.providerGeneration === captured;
+  const check = () => {
+    if (
+      !current() || (generation !== undefined || principal !== undefined) &&
+        (!generation || generation !== captured || !principal ||
+          principal !== witness)
+    ) {
+      throw new OperationFailure(
+        "rejected",
+        "providers.dialog",
+        new Error("Provider dialog generation or principal no longer matches"),
+        {
+          reason:
+            "This provider dialog is no longer current. Reopen it in Settings.",
+        },
+      );
+    }
+  };
+  check();
+  return { target, current, check };
 }
 
 const location = (p: Record<string, unknown>): ProviderLocation => {
@@ -56,7 +102,8 @@ function effect<P, R>(lifetime?: "request"): RpcExecutionPolicy<P, R> {
 interface Attempt {
   handle: ProviderAttemptHandle;
   owner: string | undefined;
-  target: import("../ws/registry.ts").SessionTarget;
+  target: SessionTarget;
+  current(): boolean;
   retire(): void;
 }
 
@@ -73,7 +120,7 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
     if (
       !entry || entry.owner !== ctx.execution?.principal ||
       entry.handle.signal.aborted ||
-      entry.target.sessionAdmission?.active() === false
+      !entry.current()
     ) unavailable();
     return entry;
   }
@@ -121,10 +168,10 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
   rpc.register("providers.start", {
     legacyCapability: "providers",
     execution: effect("request"),
-    params(p): ProviderStart & ProviderInstanceSelector {
+    params(p): ProviderStart & ProviderDialogTarget {
       const common = {
         ...location(p),
-        ...instanceSelector(p),
+        ...dialogSelector(p),
         integrationID: text(p, "integrationID")!,
       };
       const answer = p.answer === undefined ? undefined : formAnswer(p.answer);
@@ -145,13 +192,18 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
           throw new HarnessError("params", "Unknown connection method");
       }
     },
-    async handler(ctx, { instance, ...input }) {
+    async handler(ctx, { instance, generation, principal, ...input }) {
       if (ctx.execution && (!ctx.request || ctx.request.signal.aborted)) {
         unavailable();
       }
-      const target = pinTarget(ctx, () => providerTarget(ctx, instance));
+      const { target, current, check } = await providerDialog(ctx, {
+        instance,
+        generation,
+        principal,
+      });
       const port = capability(target, "providers");
       await ctx.execution?.beforeEffect();
+      check();
       const pending = port.start(input, ctx.execution);
       const handle =
         await (ctx.execution?.wait ? ctx.execution.wait(pending) : pending);
@@ -160,7 +212,7 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
       const remaining = handle.info.expires - Date.now();
       if (
         request?.signal.aborted || handle.signal.aborted ||
-        target.sessionAdmission?.active() === false ||
+        !current() ||
         !Number.isFinite(remaining) || remaining <= 0
       ) {
         await handle.cancel().catch(() => {});
@@ -183,6 +235,7 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
       attempts.set(id, {
         handle,
         target,
+        current,
         owner: ctx.execution?.principal,
         retire,
       });
@@ -196,6 +249,7 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
     async handler(ctx, p) {
       const entry = owned(ctx, p.id);
       const status = await entry.handle.status(ctx.execution?.signal);
+      if (!entry.current()) unavailable();
       if (status !== "pending") entry.retire();
       return status;
     },
@@ -218,6 +272,7 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
         ctx.execution?.pinInstance?.(target.sessionAdmission.instanceID);
       }
       await ctx.execution?.beforeEffect();
+      owned(ctx, p.id);
       const complete = handle.complete(p.code, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(complete) : complete);
       return null;
@@ -243,10 +298,10 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
   rpc.register("providers.account", {
     legacyCapability: "providers",
     execution: effect(),
-    params(p): ProviderAccountAction & ProviderInstanceSelector {
+    params(p): ProviderAccountAction & ProviderDialogTarget {
       const target = {
         ...location(p),
-        ...instanceSelector(p),
+        ...dialogSelector(p),
         integrationID: text(p, "integrationID")!,
         connectionID: text(p, "connectionID")!,
       };
@@ -258,12 +313,15 @@ export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
       }
       throw new HarnessError("params", "Unknown account action");
     },
-    async handler(ctx, { instance, ...p }) {
-      const port = capability(
-        pinTarget(ctx, () => providerTarget(ctx, instance)),
-        "providers",
-      );
+    async handler(ctx, { instance, generation, principal, ...p }) {
+      const { target, check } = await providerDialog(ctx, {
+        instance,
+        generation,
+        principal,
+      });
+      const port = capability(target, "providers");
       await ctx.execution?.beforeEffect();
+      check();
       const account = port.account(p, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(account) : account);
       return null;

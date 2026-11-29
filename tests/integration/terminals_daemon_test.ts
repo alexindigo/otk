@@ -349,30 +349,35 @@ test("terminal host is lazy, checkout scoped, restartable and reports unavailabl
   const host = await TerminalHost.start(options);
   resources().defer("stop terminal host", () => host.stop());
   assert(await missing(host.runtimeDir));
-  assertEquals(await host.list("/home/tester/otk"), []);
+  assertEquals(await host.list({ directory: "/home/tester/otk" }), []);
   const created = await host.create(
     "tstv1-session-a",
     "/home/tester/otk",
     80,
     24,
   );
-  assertEquals((await host.list("/home/tester/otk")).length, 1);
-  assertEquals(await host.list("/home/tester/other"), []);
+  assertEquals((await host.list({ directory: "/home/tester/otk" })).length, 1);
+  assertEquals(await host.list({ directory: "/home/tester/other" }), []);
   await assertRejects(
-    () => host.close("/home/tester/other", created.id),
+    () => host.close({ directory: "/home/tester/other" }, created.id),
     Error,
     "not found",
   );
   await host.stop();
   const next = await TerminalHost.start(options);
   resources().defer("stop replacement host", () => next.stop());
-  assertEquals((await next.list("/home/tester/otk"))[0].id, created.id);
   assertEquals(
-    terminalOwner((await next.list("/home/tester/otk"))[0].group_id),
-    { dir: "/home/tester/otk", session: "tstv1-session-a" },
+    (await next.list({ directory: "/home/tester/otk" }))[0].id,
+    created.id,
   );
-  await next.close("/home/tester/otk", created.id);
-  assertEquals(await next.list("/home/tester/otk"), []);
+  assertEquals(
+    terminalOwner(
+      (await next.list({ directory: "/home/tester/otk" }))[0].group_id,
+    ),
+    { dir: "/home/tester/otk", session: "tstv1-session-a", instance: "host" },
+  );
+  await next.close({ directory: "/home/tester/otk" }, created.id);
+  assertEquals(await next.list({ directory: "/home/tester/otk" }), []);
   const daemon = await next.daemon();
   let lost = 0;
   next.onGone(() => lost++);
@@ -388,6 +393,7 @@ test("terminal host is lazy, checkout scoped, restartable and reports unavailabl
   assertEquals(terminalOwner(fresh.group_id), {
     dir: "/home/tester/otk",
     session: "tstv1-session-b",
+    instance: "host",
   });
   await (await next.daemon()).shutdown();
   const bad = await TerminalHost.start({
@@ -399,7 +405,10 @@ test("terminal host is lazy, checkout scoped, restartable and reports unavailabl
     },
   });
   resources().defer("stop unavailable host", () => bad.stop());
-  const error = await assertRejects(() => bad.list("a"), TerminalUnavailable);
+  const error = await assertRejects(
+    () => bad.list({ directory: "a" }),
+    TerminalUnavailable,
+  );
   assertEquals(error.code, "terminal-unavailable");
 });
 

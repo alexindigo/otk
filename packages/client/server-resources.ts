@@ -43,6 +43,7 @@ import {
 } from "./sidecars.ts";
 import { createState, type StateFactory } from "./state.ts";
 import { createProviderControls, type ProviderControls } from "./providers.ts";
+import type { ProviderDialogTarget } from "@otk/protocol";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
 import { createTaskActions, type TaskActions } from "./task-actions.ts";
@@ -97,11 +98,17 @@ type ProgramMutation = Exclude<
   `programs.container.${string}`
 >;
 export interface ServerResources {
-  providerControls(id: string, instance?: string): ProviderControls;
+  providerControls(id: string, scope?: ProviderDialogTarget): ProviderControls;
+  chooseProviderInstance(id: string, instance: string): void;
   providerTarget(
     id: string,
     selection?: Selection,
-  ): { key: string; instance?: string } | undefined;
+  ): {
+    key: string;
+    scope: ProviderDialogTarget;
+    choices?: { selected: string; options: { value: string; label: string }[] };
+    unavailable?: string;
+  } | undefined;
   observeProviders(
     id: string,
     listener: () => void,
@@ -1018,6 +1025,7 @@ export function createServerResources(o: {
     };
   };
   const providerListeners = new Map<string, Set<() => void>>();
+  const providerChoices = factory<Record<string, string>>({});
   const providerKey = (id: string, target?: string) =>
     JSON.stringify([id, target ?? server(id)?.roster?.default ?? ""]);
   const receive = (id: string, frame: ServerFrame): boolean => {
@@ -1421,22 +1429,61 @@ export function createServerResources(o: {
       ).filter(Boolean);
     },
     observeEntries: (id, listener) => projection(id).subscribe(listener),
-    providerControls: (id, target) =>
-      createProviderControls(sidecars.connection(id).rpc, factory, target),
+    providerControls: (id, scope) =>
+      createProviderControls(sidecars.connection(id).rpc, factory, scope),
+    chooseProviderInstance(id, target) {
+      const roster = server(id)?.roster;
+      if ((roster?.instances.length ?? 0) > 1 && instance(roster, target)) {
+        providerChoices.update((state) => {
+          state[id] = target;
+        });
+      }
+    },
     providerTarget(id, selection) {
+      const sidecar = server(id);
+      if (!connected(id)) return;
       const sessionID = selection?.sidecarId === id
         ? selection.sessionID
         : undefined;
-      if (!linked(id, sessionID) || !declares(id, "providers", sessionID)) {
-        return;
-      }
-      const roster = server(id)?.roster;
-      const target = (roster?.instances.length ?? 0) > 1
-        ? harnessFor(id, sessionID)?.id
-        : undefined;
+      const roster = sidecar?.roster;
+      const many = !!roster && roster.instances.length > 1;
+      if (
+        many
+          ? !roster.instances.some((i) => i.capabilities.includes("providers"))
+          : !linked(id, sessionID) || !declares(id, "providers", sessionID)
+      ) return;
+      const target = many
+        ? (providerChoices.state[id]
+          ? instance(roster, providerChoices.state[id])
+          : undefined) ??
+          (sessionID ? harnessFor(id, sessionID) : undefined) ??
+          instance(roster, "host") ?? instance(roster)
+        : instance(roster);
+      const principal = sidecars.connection(id).principal;
+      const scope = {
+        ...(many && target ? { instance: target.id } : {}),
+        ...(target?.providerGeneration && principal !== undefined
+          ? { generation: target.providerGeneration, principal }
+          : {}),
+      };
       return {
-        key: JSON.stringify([server(id)?.connectionVersion, target]),
-        instance: target,
+        key: JSON.stringify([sidecar?.connectionVersion, scope]),
+        scope,
+        choices: many && target
+          ? {
+            selected: target.id,
+            options: roster.instances.map(({ id, label }) => ({
+              value: id,
+              label,
+            })),
+          }
+          : undefined,
+        unavailable:
+          many && target && !target.capabilities.includes("providers")
+            ? "This instance does not support provider settings."
+            : many && target?.status !== "connected"
+            ? "This instance is not connected."
+            : undefined,
       };
     },
     observeProviders(id, listener, target) {

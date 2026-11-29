@@ -36,6 +36,11 @@ export interface ProviderLocation {
 export interface ProviderInstanceSelector {
   instance?: string;
 }
+/** Echoed from the authenticated view that opened a provider dialog. */
+export interface ProviderDialogTarget extends ProviderInstanceSelector {
+  generation?: string;
+  principal?: string;
+}
 export type ProviderStart =
   & ProviderLocation
   & { integrationID: string }
@@ -99,14 +104,14 @@ export interface ProviderRpcMethods {
   };
   "providers.watch": { params: ProviderInstanceSelector; result: null };
   "providers.start": {
-    params: ProviderStart & ProviderInstanceSelector;
+    params: ProviderStart & ProviderDialogTarget;
     result: { id: string; info: ProviderAttemptInfo } | null;
   };
   "providers.status": { params: { id: string }; result: ProviderAttemptState };
   "providers.complete": { params: { id: string; code: string }; result: null };
   "providers.cancel": { params: { id: string }; result: null };
   "providers.account": {
-    params: ProviderAccountAction & ProviderInstanceSelector;
+    params: ProviderAccountAction & ProviderDialogTarget;
     result: null;
   };
 }
