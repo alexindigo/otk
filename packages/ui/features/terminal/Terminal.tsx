@@ -297,16 +297,6 @@ function TerminalContent(
         density="panel"
         layout="fill"
         scrollable={false}
-        actions={model.pendingRun()
-          ? (
-            <PendingRow
-              run={model.pendingRun()!}
-              ready={model.runReady}
-              confirm={runPending}
-              cancel={cancelPending}
-            />
-          )
-          : undefined}
         title={
           <>
             <Show when={props.box.mode !== "expanded"}>
@@ -340,6 +330,14 @@ function TerminalContent(
         }
         titleAction={
           <div class="otk-terminal-actions">
+            <div class="otk-terminal-list-readout">
+              <ProgressStatus
+                text={model.terminals.listState === "items" &&
+                    model.terminals.state.error
+                  ? "Terminals unavailable"
+                  : ""}
+              />
+            </div>
             <Show when={model.state.selection}>
               <ActionButton action={add}>
                 Add to prompt
@@ -387,47 +385,67 @@ function TerminalContent(
           </div>
         }
       >
-        <Show when={model.terminals.state.error}>
-          <PaneState>Terminals unavailable</PaneState>
-        </Show>
-        <Show
-          when={model.terminals.listState === "items"}
-          fallback={
-            <div class="otk-terminal-empty-body">
-              <PaneState>
-                <div class="otk-terminal-empty">
-                  <Show
-                    when={model.terminals.listState === "empty" &&
-                      !model.state.creating}
-                    fallback={
-                      <Show when={!model.terminals.state.error}>
-                        <ProgressStatus
-                          text={model.state.creating
-                            ? "Opening terminal..."
-                            : "Loading terminals..."}
-                        />
-                      </Show>
-                    }
-                  >
-                    <p class="otk-terminal-empty-note">
-                      No terminals in this session
-                    </p>
-                    <ActionButton
-                      action={create}
-                      class="otk-terminal-empty-action"
-                      pendingLabel="Opening terminal..."
+        <div class="otk-terminal-screen">
+          <Show
+            when={model.terminals.listState === "items"}
+            fallback={
+              <div class="otk-terminal-empty-body">
+                <PaneState>
+                  <div class="otk-terminal-empty">
+                    <Show
+                      when={!model.terminals.state.error}
+                      fallback={
+                        <p class="otk-terminal-empty-note">
+                          Terminals unavailable
+                        </p>
+                      }
                     >
-                      <PlusIcon />
-                      <span class="otk-control-label">New terminal</span>
-                    </ActionButton>
-                  </Show>
-                </div>
-              </PaneState>
-            </div>
-          }
-        >
-          <TabPanels tabs={tabs()} selected={model.selectedIndex()} />
-        </Show>
+                      <Show
+                        when={model.terminals.listState === "empty" &&
+                          !model.state.creating}
+                        fallback={
+                          <Show when={!model.terminals.state.error}>
+                            <ProgressStatus
+                              text={model.state.creating
+                                ? "Opening terminal..."
+                                : "Loading terminals..."}
+                            />
+                          </Show>
+                        }
+                      >
+                        <p class="otk-terminal-empty-note">
+                          No terminals in this session
+                        </p>
+                        <ActionButton
+                          action={create}
+                          class="otk-terminal-empty-action"
+                          pendingLabel="Opening terminal..."
+                        >
+                          <PlusIcon />
+                          <span class="otk-control-label">New terminal</span>
+                        </ActionButton>
+                      </Show>
+                    </Show>
+                  </div>
+                </PaneState>
+              </div>
+            }
+          >
+            <TabPanels tabs={tabs()} selected={model.selectedIndex()} />
+          </Show>
+          <Show when={model.pendingRun()}>
+            {(run) => (
+              <div class="otk-terminal-preview-slot">
+                <PendingRow
+                  run={run()}
+                  ready={model.runReady}
+                  confirm={runPending}
+                  cancel={cancelPending}
+                />
+              </div>
+            )}
+          </Show>
+        </div>
       </Surface>
     </section>
   );

@@ -261,44 +261,64 @@ export async function wheelTranscript(
   await wheelViewport(page.locator(".otk-messages"), deltaY, target);
 }
 
-/** Settle the scroll owner being exercised, even when it is not the transcript. */
+type ViewportEdge = "top" | "bottom";
+// Viewport reader intent plan, section 6: painted position within 1 CSS px.
+const readerEdgeTolerance = 1;
+
+/** An explicit edge journey can also settle when the owner reaches that edge. */
 export async function wheelViewport(
   pane: Locator,
   deltaY: number,
   target?: Locator,
+  edge?: ViewportEdge,
 ) {
   const page = pane.page();
-  await pane.evaluate((element, delta) => {
-    const globals = globalThis as typeof globalThis & {
-      transcriptWheelDone: boolean;
-    };
-    const canMove = delta < 0
-      ? element.scrollTop > 0
-      : element.scrollTop < element.scrollHeight - element.clientHeight;
-    globals.transcriptWheelDone = !canMove;
-    if (canMove) {
-      element.addEventListener(
-        "scrollend",
-        () => globals.transcriptWheelDone = true,
-        { once: true },
-      );
-    }
-  }, deltaY);
-  // A disclosure header belongs to this scroll scope, unlike a nested output
-  // scroller that can consume a wheel aimed at the pane's geometric center.
-  await (target ?? pane).hover();
-  await page.mouse.wheel(0, deltaY);
-  await expect.poll(() =>
-    page.evaluate(() =>
-      (globalThis as typeof globalThis & { transcriptWheelDone: boolean })
-        .transcriptWheelDone
-    )
-  ).toBe(true);
+  // Keep the listener and live geometry on this exact owner for this wheel.
+  const wheel = await pane.evaluateHandle(
+    (element, { deltaY, edge, edgeLimit }) => {
+      const canMove = deltaY < 0
+        ? element.scrollTop > 0
+        : element.scrollTop < element.scrollHeight - element.clientHeight;
+      let done = edge === undefined && !canMove;
+      const end = (event: Event) => {
+        if (event.target === element) done = true;
+      };
+      if (!done) element.addEventListener("scrollend", end);
+      return {
+        settled: () => {
+          if (done) return true;
+          if (edge === undefined || !element.isConnected) return false;
+          // Publication can contract the range during hover. If the wheel has
+          // nothing left to move, Chromium need not emit scrollend.
+          const gap = edge === "bottom"
+            ? element.scrollHeight - element.clientHeight - element.scrollTop
+            : element.scrollTop;
+          return gap <= edgeLimit;
+        },
+        stop: () => element.removeEventListener("scrollend", end),
+      };
+    },
+    { deltaY, edge, edgeLimit: readerEdgeTolerance },
+  );
+  try {
+    // A disclosure header belongs to this scroll scope, unlike a nested output
+    // scroller that can consume a wheel aimed at the pane's geometric center.
+    await (target ?? pane).hover();
+    await page.mouse.wheel(0, deltaY);
+    await expect.poll(
+      () => wheel.evaluate((wheel) => wheel.settled()),
+      edge === undefined ? undefined : {
+        message: `Wheel to ${edge}: waiting for owner scrollend or live edge`,
+      },
+    ).toBe(true);
+  } finally {
+    // Navigation or page closure may already have removed the listener.
+    await wheel.evaluate((wheel) => wheel.stop()).catch(() => undefined);
+    await wheel.dispose();
+  }
 }
 
 type EdgeScrollOptions = { overshootEdge?: boolean };
-// Viewport reader intent plan, section 6: painted position within 1 CSS px.
-const readerEdgeTolerance = 1;
 
 export async function scrollTranscript(
   page: Page,
@@ -331,7 +351,12 @@ export async function scrollViewport(
       const step = options?.overshootEdge
         ? remaining + await pane.evaluate((pane) => pane.clientHeight)
         : remaining;
-      await wheelViewport(pane, bottom ? step : -step);
+      await wheelViewport(
+        pane,
+        bottom ? step : -step,
+        undefined,
+        bottom ? "bottom" : "top",
+      );
     }
     return await gap();
   }).toBeLessThanOrEqual(readerEdgeTolerance);
