@@ -12,11 +12,13 @@ import {
   nativeExecution,
 } from "../requests/policies.ts";
 import {
+  admitCreated,
   archivedReceipt,
   completionReceipt,
   createdReceipt,
   renamedReceipt,
   renameIntent,
+  requireSessionSource,
   selectionReceipt,
 } from "./session-receipts.ts";
 
@@ -101,6 +103,7 @@ export function register(
           });
         }
         const value = createdReceipt.restore(record);
+        requireSessionSource(ctx, value.id, value.parentID);
         return Promise.resolve({
           state: "complete",
           result: record.state === "succeeded"
@@ -114,9 +117,13 @@ export function register(
       through: p.through === undefined ? undefined : text(p, "through"),
     }),
     async handler(ctx, p) {
+      requireSessionSource(ctx, p.sessionID);
       const session = await nativeEffect(
         ctx,
-        (operation) => actions.fork(p.sessionID, p.through, operation),
+        (operation) =>
+          actions.fork(p.sessionID, p.through, operation).then((value) =>
+            admitCreated(ctx, value)
+          ),
         createdReceipt,
       );
       return finish(ctx, session);

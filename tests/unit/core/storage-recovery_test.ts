@@ -7,6 +7,7 @@ import {
   prefsMigrations,
   Requests,
   requestsMigrations,
+  sessionOwnersMigrations,
   StorageAvailability,
   StorageFailure,
 } from "@otk/store";
@@ -35,7 +36,11 @@ declare module "@otk/protocol" {
 async function setup() {
   const root = await fixture();
   const availability = new StorageAvailability();
-  const db = new OtkDb(root, [requestsMigrations, prefsMigrations], {
+  const db = new OtkDb(root, [
+    requestsMigrations,
+    prefsMigrations,
+    sessionOwnersMigrations,
+  ], {
     busyms: 0,
     availability,
   });

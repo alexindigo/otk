@@ -7,7 +7,13 @@ import { join } from "@std/path";
 // @deno-types="npm:@types/ws@8.18.1"
 import WebSocket from "ws";
 import type { Harness } from "@otk/harness";
-import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
+import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
 import {
   InstanceRegistry,
   prefsOptions,
@@ -67,6 +73,7 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
   const db = new OtkDb(settings.state.path, [
       prefsMigrations,
       requestsMigrations,
+      sessionOwnersMigrations,
     ], { busyms: 5000 }),
     prefs = new Prefs(db, prefsOptions),
     rpc = new RpcRegistry(harness, db);

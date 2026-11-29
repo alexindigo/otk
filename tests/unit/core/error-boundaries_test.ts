@@ -17,7 +17,7 @@ import { test } from "../../support/resources.ts";
 import { WsClient } from "../../support/ws-client.ts";
 import { cfg, fixture } from "./support.ts";
 import { RequestFailure } from "@otk/client";
-import { requestsMigrations } from "@otk/store";
+import { requestsMigrations, sessionOwnersMigrations } from "@otk/store";
 
 function backend(get: (id: string) => never = () => {
   throw new Error("unused");
@@ -131,6 +131,7 @@ test("unknown backend failures always reach the real WS caller with nonempty tex
   const db = new OtkDb(settings.state.path, [
       prefsMigrations,
       requestsMigrations,
+      sessionOwnersMigrations,
     ], { busyms: 5000 }),
     rpc = new RpcRegistry(harness, db);
   registerSessions(rpc, harness);

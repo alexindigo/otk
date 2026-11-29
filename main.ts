@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl } from "@std/path";
+import type { SessionIndexView } from "@otk/harness";
 import {
   config as loadConfig,
   type CoreServer,
@@ -101,6 +102,7 @@ export async function start(
       ? instance.docker
       : undefined;
     const index = new IndexStore(diagnostics?.section);
+    let published: SessionIndexView;
     const digest = new DigestBridge({
       reads: opencodeV2ReadCodecs,
       statePath: instance.digestStatePath,
@@ -117,8 +119,8 @@ export async function start(
       admission: diagnostics?.admission,
       metadata: (entries) => {
         for (const entry of entries) {
-          const current = index.getMetadata(entry.id);
-          index.upsertMetadata(
+          const current = published.getMetadata(entry.id);
+          published.upsertMetadata(
             current && current.timeUpdated > entry.timeUpdated
               ? {
                 ...current,
@@ -146,14 +148,14 @@ export async function start(
         }
       },
       publish: ({ sessionID, revision, delta }) => {
-        index.applyDigest({ id: sessionID, revision, ...delta });
+        published.applyDigest({ id: sessionID, revision, ...delta });
       },
       unready: (keys) => {
         for (const id of keys) {
-          const entry = index.get(id);
+          const entry = published.get(id);
           if (entry) {
             const { turns: _turns, ...summary } = entry.digest;
-            index.applyDigest({
+            published.applyDigest({
               id,
               revision: summary.revision,
               summary: { ...summary, refreshing: true, stale: true },
@@ -216,6 +218,7 @@ export async function start(
         programContainers,
         signal,
         index,
+        bindDigestIndex: (view) => published = view,
         interactive: (owner, active) => digest.interactive(owner, active),
         requested: () => digest.requested(),
         attention: (id) => digest.attention(id),
@@ -240,6 +243,7 @@ export async function start(
     );
   }
   const index = new IndexStore(diagnostics?.section);
+  let published: SessionIndexView;
   const digest = new DigestBridge({
     reads: opencodeV1ReadCodecs,
     statePath: instance.digestStatePath,
@@ -255,8 +259,8 @@ export async function start(
     admission: diagnostics?.admission,
     metadata: (entries) => {
       for (const entry of entries) {
-        const current = index.get(entry.id);
-        index.upsertMetadata(
+        const current = published.get(entry.id);
+        published.upsertMetadata(
           current
             ? {
               ...entry,
@@ -276,18 +280,18 @@ export async function start(
       }
     },
     publish: ({ sessionID, revision, delta }) => {
-      const wasDeleted = !!index.get(sessionID)?.deleted;
-      if (index.applyDigest({ id: sessionID, revision, ...delta })) {
+      const wasDeleted = !!published.get(sessionID)?.deleted;
+      if (published.applyDigest({ id: sessionID, revision, ...delta })) {
         if (delta.deleted) backend.retireSession(sessionID);
         else if (wasDeleted) backend.restoreSession(sessionID);
       }
     },
     unready: (ids) => {
       for (const id of ids) {
-        const entry = index.get(id);
+        const entry = published.get(id);
         if (entry) {
           const { turns: _turns, ...summary } = entry.digest;
-          index.applyDigest({
+          published.applyDigest({
             id,
             revision: entry.digest.revision,
             summary: { ...summary, refreshing: true, stale: true },
@@ -315,6 +319,7 @@ export async function start(
       programContainers,
       upgrades: [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)],
       index,
+      bindDigestIndex: (view) => published = view,
       interactive: (owner, active) => digest.interactive(owner, active),
       requested: () => digest.requested(),
       attention: (sessionID) => digest.attention(sessionID),

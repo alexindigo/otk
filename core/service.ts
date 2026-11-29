@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
-import { type OtkDb, type Prefs, Requests } from "@otk/store";
+import { type OtkDb, type Prefs, Requests, SessionOwners } from "@otk/store";
 import {
   type DiagnosticSink,
   type Preferences,
@@ -9,6 +9,7 @@ import {
 import { AuthState } from "./auth/state.ts";
 import type { ServiceConfig } from "./config/schema.ts";
 import { IndexStore } from "./index/store.ts";
+import { OwnershipMap } from "./index/ownership.ts";
 import { Connections } from "./ws/connections.ts";
 import type { ConnectionRequests, FrameSource } from "./ws/connections.ts";
 import type { RpcRegistry } from "./ws/registry.ts";
@@ -33,6 +34,7 @@ export interface CoreOptions {
   rpc: RpcRegistry;
   staticRoot: string;
   index?: IndexStore;
+  ownership?: OwnershipMap;
   sources?: readonly FrameSource[];
   projectOrder?: ConnectionRequests["projectOrder"];
   programs?: ConnectionRequests["programs"];
@@ -49,44 +51,79 @@ export interface CoreServer {
   /** Compatibility projection of the single instance, not a second owner. */
   backend: Harness;
   index: IndexStore;
+  ownership: OwnershipMap;
   connections: Connections;
   requests: RequestCoordinator;
   stop(): Promise<void>;
 }
-/** Bind the default instance to the same authoritative index and live transport. */
-function startInstance(
+/** Bind a publisher's identity and lifetime before handing its sink to native code. */
+export function startInstance(
   instance: InstanceRuntime,
   index: IndexStore,
-  connections: Connections,
-  sources: readonly import("./ws/connections.ts").FrameSource[] = [],
+  ownership: OwnershipMap,
+  connections: Pick<
+    Connections,
+    "broadcast" | "content" | "publishHarness" | "connection"
+  >,
+  sources: readonly FrameSource[] = [],
 ): Promise<void> {
+  const admission = ownership.scope(instance.publication());
+  const view = index.scoped(admission);
+  const { active, allows, claim } = admission;
   let authoritySupplied = false;
   return instance.start({
-    index,
-    retainedSessions: sources.flatMap((source) => source.retained?.() ?? []),
-    error: (value) => connections.broadcast({ t: "error", ...value }),
-    capabilitiesChanged: () => connections.publishHarness(),
+    index: view,
+    retainedSessions: sources.flatMap((source) => source.retained?.() ?? [])
+      .filter((id) => ownership.get(id) === undefined || admission.owns(id)),
+    error: (value) => {
+      if (active()) connections.broadcast({ t: "error", ...value });
+    },
+    capabilitiesChanged: () => {
+      if (active()) connections.publishHarness();
+    },
     connection: (state) => {
+      if (!active()) return;
       if (state !== "connected") index.projectAuthority("stale");
       connections.connection(state);
     },
     projectAuthority: (value) => {
+      if (!active()) return;
       authoritySupplied = true;
       index.projectAuthority(value);
     },
-    projectSeeds: (values) => index.projectSeeds(values),
+    projectSeeds: (values) => {
+      if (active()) index.projectSeeds(values);
+    },
     projectMetadata: (project, source) =>
-      index.projectMetadata(project, source),
-    indexReset: (entries) => index.resetMetadata(entries),
-    indexUpsert: (entry) => index.upsertMetadata(entry),
-    indexRemove: (id) => index.remove(id),
-    content: (id, event, clock) => connections.content(id, event, clock),
+      active() && index.projectMetadata(project, source),
+    indexReset: view.resetMetadata,
+    indexUpsert: view.upsertMetadata,
+    indexRemove: view.remove,
+    content: (id, event, clock) => {
+      if (!active()) return;
+      const related = event.op === "task.progress"
+        ? event.childSessionID
+        : event.op === "permission.upsert" || event.op === "question.upsert"
+        ? event.request.sessionID
+        : event.op === "form.upsert" && event.request.owner.kind === "session"
+        ? event.request.owner.sessionID
+        : event.op === "permission.remove" || event.op === "question.remove"
+        ? event.sessionID
+        : undefined;
+      if ((!related || allows(related)) && claim(id)) {
+        connections.content(id, event, clock);
+      }
+    },
     bootstrapComplete: () => {
+      if (!active()) return;
       if (!authoritySupplied) index.projectAuthority("current");
       connections.broadcast({ t: "bootstrap.complete" });
     },
-    invalidate: (value) =>
-      connections.broadcast({ t: "transcript.invalidated", ...value }),
+    invalidate: (value) => {
+      if (active() && (!value.sessionID || allows(value.sessionID))) {
+        connections.broadcast({ t: "transcript.invalidated", ...value });
+      }
+    },
   });
 }
 /** Takes ownership of the instance resources, sources and store on entry, even if startup fails. */
@@ -100,8 +137,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
   let connections: Connections | undefined,
     server: Deno.HttpServer<Deno.NetAddr> | undefined;
   let stopping: Promise<void> | undefined;
-  const stop = (): Promise<void> =>
-    stopping ??= Promise.resolve().then(async () => {
+  const stop = (): Promise<void> => {
+    instance.retirePublications();
+    return stopping ??= Promise.resolve().then(async () => {
       const errors: unknown[] = [];
       clearInterval(maintenance);
       const attempt = async (release: () => unknown) => {
@@ -126,6 +164,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         throw new AggregateError(errors, "Service cleanup failed");
       }
     });
+  };
   const cancelled = () => {
     void stop().catch(() => {});
   };
@@ -139,6 +178,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const backend = instance.harness;
     const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
     const index = options.index ?? new IndexStore();
+    const ownership = options.ownership ??
+      new OwnershipMap(new SessionOwners(store), diagnostic);
+    rpc.sessionAdmission = ownership.scope(instance.publication());
     const coordinator = requests = new RequestCoordinator({
       registry: rpc,
       receipts: new StorageRequests(new Requests(store)),
@@ -190,7 +232,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       sources,
       options.diagnostics,
     );
-    await startInstance(instance, index, transport, sources);
+    await startInstance(instance, index, ownership, transport, sources);
     check();
     await coordinator.start();
     check();
@@ -232,6 +274,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       instances,
       backend,
       index,
+      ownership,
       connections: transport,
       requests: coordinator,
       stop,

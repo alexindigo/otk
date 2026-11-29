@@ -665,7 +665,12 @@ Deno.test("connector and core cannot retain a second session-index map", async (
   assert((await read("core/index/store.ts")).includes("extends SessionIndex"));
   assert(
     (await read("core/service.ts")).includes(
-      "instance.start({\n    index,",
+      "const view = index.scoped(admission);",
+    ),
+  );
+  assert(
+    (await read("core/service.ts")).includes(
+      "instance.start({\n    index: view,",
     ),
   );
   assert(
@@ -983,16 +988,17 @@ Deno.test("final application entries compose public kit modules and keep reflect
     imports(await read("application.ts")).filter((name) =>
       name?.startsWith("@otk/")
     ),
-    ["@otk/store"],
+    ["@otk/store", "@otk/harness"],
   );
   assertEquals(
     imports(await read("core/instances.ts")),
-    ["@otk/harness"],
+    ["@otk/harness", "./index/ownership.ts"],
   );
   assertEquals(
     imports(await read("main.ts")).filter((name) => name?.startsWith("@otk/")),
     // V0 adds a second selected native adapter; application remains the root.
     [
+      "@otk/harness",
       "@otk/harness-opencode-v1",
       "@otk/content",
       "@otk/harness-opencode-v2-server",

@@ -19,7 +19,11 @@ import {
   nativeExecution,
   readExecution,
 } from "../requests/policies.ts";
-import { createdReceipt } from "./session-receipts.ts";
+import {
+  admitCreated,
+  createdReceipt,
+  requireSessionSource,
+} from "./session-receipts.ts";
 import type { ContentSession } from "@otk/protocol";
 import type { StoreWrite } from "@otk/store";
 import type { RpcContext } from "../ws/registry.ts";
@@ -435,6 +439,7 @@ export function register(
           });
         }
         const value = createdReceipt.restore(record);
+        requireSessionSource(ctx, value.id, value.parentID);
         return Promise.resolve({
           state: "complete",
           result: record.state === "succeeded"
@@ -449,9 +454,13 @@ export function register(
       parentID: sessionID(p, "parentID", true),
     }),
     async handler(ctx, p) {
+      requireSessionSource(ctx, p.parentID);
       const session = await nativeEffect(
         ctx,
-        (operation) => ctx.harness.core.createSession(p, operation),
+        (operation) =>
+          ctx.harness.core.createSession(p, operation).then((value) =>
+            admitCreated(ctx, value)
+          ),
         createdReceipt,
       );
       return finish(ctx, session);

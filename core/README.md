@@ -406,8 +406,9 @@ SQL-only. Subprocess fixtures launch `main.ts` directly.
 `startCore({ cfg, instances, store, prefs, rpc, staticRoot })` starts that
 backend and the application's reflective Pathfinder HTTP/WS service. Its
 `CoreServer` exposes `server`, `instances`, the default `backend` projection,
-`index`, `connections` and `stop()`. Stop closes connections, stops the backend,
-shuts down HTTP and closes the store; the application owns this lifetime.
+`index`, `ownership`, `connections` and `stop()`. Stop closes connections, stops
+the backend, shuts down HTTP and closes the store; the application owns this
+lifetime.
 
 Before handoff to `startCore`, application owns the store, frame sources and
 instance resources (including any host V2 upgrade worker). Acquisition is
@@ -551,8 +552,15 @@ unconfigured. Restart reads the same committed `auth.toml` through config.
 `Connections`, `IndexStore`, `serve`, `staticResponse`, `promptParts`, `object`
 and `text` are shared core implementation helpers. `IndexStore` extends the
 harness-neutral `SessionIndex` owner and adds wire revisions/batching. Core
-passes that same owner in the backend sink, so directory, family, attention and
-transport reads share one authoritative metadata index.
+binds the instance ID and generation into the backend sink and lends it a scoped
+view of that same store. Native session publications, digest publications and
+creation results must agree with the first durable owner before observing
+changes. A native parent link claims both ends together. A conflicting row or
+retired generation cannot reach the shared index or transport. Metadata resets
+remain upserts; neither eviction nor a tombstone relinquishes a claim. Ownership
+is durable in the user database, not the rebuildable digest store. Legacy
+installs learn ownership from native publications, not ID prefixes or stored
+references.
 
 Index snapshots establish publication boundaries: already-counted queued writes
 are delivered before a replacement baseline, never replayed after it. Hello
@@ -567,7 +575,13 @@ application composition accepting a backend, config and asset directory:
 
 ```ts
 import type { Harness } from "@otk/harness";
-import { OtkDb, Prefs, prefsMigrations } from "@otk/store";
+import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
 import {
   InstanceRegistry,
   prefsOptions,
@@ -581,7 +595,11 @@ import {
 } from "./mod.ts";
 
 async function run(backend: Harness, cfg: ServiceConfig, staticRoot: string) {
-  const store = new OtkDb(cfg.state.path, [prefsMigrations], cfg.storage);
+  const store = new OtkDb(
+    cfg.state.path,
+    [prefsMigrations, requestsMigrations, sessionOwnersMigrations],
+    cfg.storage,
+  );
   const prefs = new Prefs(store, prefsOptions);
   const rpc = new RpcRegistry(backend, store);
   registerSessions(rpc, backend);
