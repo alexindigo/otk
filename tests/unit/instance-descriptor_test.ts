@@ -12,6 +12,7 @@ Deno.test("stock V1 instance descriptor snapshot", () => {
   const harness = {
     ...config.harness,
     url: "http://127.0.0.1:4097",
+    modelcatalogurl: "http://127.0.0.1:4098",
     username: "v1-user",
     password: "v1-fixture",
     db: "",
@@ -29,6 +30,7 @@ Deno.test("stock V1 instance descriptor snapshot", () => {
       kind: "opencode-v1",
       native: {
         url: "http://127.0.0.1:4097",
+        modelcatalogurl: "http://127.0.0.1:4098",
         username: "v1-user",
         password: "v1-fixture",
         db: "/operator/data/opencode/opencode.db",

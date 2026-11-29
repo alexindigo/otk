@@ -142,22 +142,24 @@ export async function loadPopulationScenario(large: boolean) {
     path: string;
     directory: string | null;
   }[] = [];
-  const proxy = Deno.serve(
-    { hostname: "127.0.0.1", port: 0, onListen() {} },
-    (request) => {
-      const url = new URL(request.url);
-      requests.push({
-        at: Date.now(),
-        method: request.method,
-        path: browserScenarioPath(native, url.pathname, request.method),
-        directory: url.searchParams.get("directory") ??
-          request.headers.get("x-opencode-directory"),
-      });
-      return fetch(
-        new Request(new URL(url.pathname + url.search, native.url), request),
-      );
-    },
-  );
+  const observeNative = (target: string) =>
+    Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      (request) => {
+        const url = new URL(request.url);
+        requests.push({
+          at: Date.now(),
+          method: request.method,
+          path: browserScenarioPath(native, url.pathname, request.method),
+          directory: url.searchParams.get("directory") ??
+            request.headers.get("x-opencode-directory"),
+        });
+        return fetch(
+          new Request(new URL(url.pathname + url.search, target), request),
+        );
+      },
+    );
+  const proxy = observeNative(native.url);
   resources().defer("load native proxy", () => proxy.shutdown());
   const config = cfg();
   config.auth.type = "none";
@@ -168,6 +170,10 @@ export async function loadPopulationScenario(large: boolean) {
   if (native instanceof BrowserV2Native) {
     config.harness.type = "opencode-v2-server";
     await useNativeDiscovery(native.native, config.harness.url);
+  } else {
+    const catalog = observeNative((await native.modelCatalog()).url);
+    resources().defer("load model companion proxy", () => catalog.shutdown());
+    config.harness.modelcatalogurl = `http://127.0.0.1:${catalog.addr.port}`;
   }
   const app = await start(config);
   resources().defer("load application", () => app.stop());

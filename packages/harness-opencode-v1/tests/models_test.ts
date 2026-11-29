@@ -8,6 +8,7 @@ import { mapMessage } from "../map.ts";
 
 const settings = {
   url: "http://native.invalid",
+  modelcatalogurl: "http://127.0.0.1:4097",
   username: "opencode",
   password: "",
   db: "",

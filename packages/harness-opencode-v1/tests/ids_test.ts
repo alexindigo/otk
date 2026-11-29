@@ -150,6 +150,7 @@ test("public adapter qualifies every capability boundary, including externally c
       ...cfg(),
       harness: {
         url: "http://native.invalid",
+        modelcatalogurl: "http://127.0.0.1:4097",
         db: activityDB,
         username: "",
         password: "",

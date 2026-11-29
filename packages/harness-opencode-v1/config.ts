@@ -8,6 +8,8 @@ export interface OpencodeV1Config {
   attachments: AttachmentPolicy;
   harness: {
     url: string;
+    /** Operator-owned loopback origin; absent or empty disables model discovery. */
+    modelcatalogurl?: string;
     username: string;
     password: string;
     db: string;

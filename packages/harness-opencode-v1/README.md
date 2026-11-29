@@ -360,23 +360,31 @@ metadata forever.
 
 `capabilities.models.listModels(sessionID, signal?)` borrows the directory's
 connected model catalog. Initial acquisition reads native
-`GET /config/providers` and `GET /config`; other sessions share it, with
-per-caller cancellation and last-demand cancellation of acquisition. It
-allowlists connected provider and model display metadata, including finite
-positive native `limit.context` as `contextLimit`, and all four finite
-nonnegative native cost rates as `cost` (USD per million tokens), never
-credentials/options/headers/environment fields. Missing/incomplete/invalid
-prices stay absent; known zero rates remain zero. Variant names come from the
-model's variant keys. `free` is true only when every applicable reported rate is
-known zero, false when a known rate is positive, and null for unreported
-pricing, independently of provider identity. Configured `model` becomes the
-catalog default only if present among the connected models. `agents.list` uses
-the same neutral colour normalization as transcripts and includes configured
-model/variant metadata; its optional read signal also reaches native `/agent`
-acquisition. Native user `info.model.variant` maps to OTK `UserMessage.variant`
-(stock 1.18.34). Session/composer discovery fetches only connected metadata. A
-future Connect provider flow must acquire the all-provider `/provider` inventory
-on demand, rather than prefetch it during ordinary session navigation.
+`GET /config/providers` and `GET /config` for the exact directory on the
+operator-owned `harness.modelcatalogurl` (`OTK_HARNESS_MODELCATALOGURL`)
+companion; other sessions share the result, with per-caller cancellation and
+last-demand cancellation of acquisition. Run the same stock version,
+project/user config, provider environment and auth on a distinct loopback
+listener, with `OPENCODE_DB=:memory:` instead of the serving database. OTK does
+not supervise the companion or follow redirects. If it is unset or fails, the
+model catalog is unavailable; neither endpoint falls back to the serving native.
+The existing warm demand uses a separate native permit in the same worker and
+scheduler. The model catalog allowlists connected provider and model display
+metadata, including finite positive native `limit.context` as `contextLimit`,
+and all four finite nonnegative native cost rates as `cost` (USD per million
+tokens), never credentials/options/headers/environment fields.
+Missing/incomplete/invalid prices stay absent; known zero rates remain zero.
+Variant names come from the model's variant keys. `free` is true only when every
+applicable reported rate is known zero, false when a known rate is positive, and
+null for unreported pricing, independently of provider identity. Configured
+`model` becomes the catalog default only if present among the connected models.
+`agents.list` uses the same neutral colour normalization as transcripts and
+includes configured model/variant metadata; its optional read signal also
+reaches native `/agent` acquisition. Native user `info.model.variant` maps to
+OTK `UserMessage.variant` (stock 1.18.34). Session/composer discovery fetches
+only connected metadata. A future Connect provider flow must acquire the
+all-provider `/provider` inventory on demand, rather than prefetch it during
+ordinary session navigation.
 
 `usage.getUsage(sessionID,turnID,signal?)` reads only that turn's assistant
 usage headers and existing tool labels. The shipped worker queries indexed

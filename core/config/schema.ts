@@ -27,6 +27,7 @@ export const SERVICE_SCHEMA: Schema = {
   harness: {
     type: "string",
     url: "string",
+    modelcatalogurl: "string",
     username: "string",
     password: "string",
     db: "string",
@@ -107,6 +108,7 @@ export interface ServiceConfig {
   harness: {
     type: string;
     url: string;
+    modelcatalogurl: string;
     username: string;
     password: string;
     db: string;

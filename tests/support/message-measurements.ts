@@ -16,7 +16,7 @@ export async function measureMessagePaint(
       const target=${
       JSON.stringify(sessionID)
     },Native=WebSocket,NativeWorker=Worker;
-      const probe=globalThis.messageMeasurements={requests:[],pages:[],snapshots:[],bootstraps:[],invalidations:[],paints:[],longTasks:[],highlightWork:[],intent:null};
+      const probe=globalThis.messageMeasurements={timeOrigin:performance.timeOrigin,requests:[],pages:[],snapshots:[],bootstraps:[],invalidations:[],paints:[],longTasks:[],highlightWork:[],catalogDemands:[],intent:null};
       globalThis.Worker=class extends NativeWorker{
         constructor(...args){super(...args);const post=this.postMessage.bind(this);this.postMessage=(value,...rest)=>{probe.highlightWork.push({at:performance.now(),kind:value?.t??value?.type??'message'});return post(value,...rest)}}
       };
@@ -34,7 +34,7 @@ export async function measureMessagePaint(
             if(request){const page={at,request,delivery:body?'body':'complete',ok:body?true:f.outcome.ok,ids:result?.items?.map(m=>m.id),older:result?.older,error:f.outcome?.error};probe.pages.push(page);performance.mark('otk-page-received');setTimeout(()=>{page.turnSettled=performance.now();performance.mark('otk-page-turn-settled')},0)}
           }
         })}
-        send(data){const f=JSON.parse(data);if(f.t==='request'&&f.method==='session.messages'&&f.params.sessionID===target){probe.requests.push({id:f.ref.key,at:performance.now(),before:f.params.before});performance.mark('otk-page-request')}return super.send(data)}
+        send(data){const f=JSON.parse(data);if(f.t==='request'&&f.method==='session.messages'&&f.params.sessionID===target){probe.requests.push({id:f.ref.key,at:performance.now(),before:f.params.before});performance.mark('otk-page-request')}if(f.t==='request'&&f.method==='catalogs.demand')probe.catalogDemands.push({at:performance.now(),...f.params});return super.send(data)}
       };
       document.addEventListener('click',event=>{
         if(event.isTrusted&&event.target?.closest?.(${JSON.stringify(origin)})){
@@ -61,6 +61,7 @@ export async function measureMessagePaint(
 }
 
 export interface MessagePaintEvidence {
+  timeOrigin: number;
   requests: { id: string; at: number; before?: string }[];
   pages: {
     at: number;
@@ -82,5 +83,11 @@ export interface MessagePaintEvidence {
   paints: { at: number; ms: number; count: number; source: string }[];
   longTasks: { at: number; ms: number }[];
   highlightWork: { at: number; kind: string }[];
+  catalogDemands: {
+    at: number;
+    directory: string;
+    kinds: string[];
+    intent: "warm" | "consumer";
+  }[];
   intent: number;
 }
