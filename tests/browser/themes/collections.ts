@@ -1894,7 +1894,7 @@ export async function collections456(input: Inputs) {
               '.otk-boundary[data-native-record="compaction"]',
             );
             await expect(boundary).toBeVisible();
-            await expect(boundary).toHaveAccessibleName("Compaction");
+            await expect(boundary).toHaveAccessibleName("Context compacted");
             await expect(boundary.getByRole("button")).toHaveCount(0);
             await expect(boundary.locator(".otk-boundary-card")).toHaveCount(0);
             await expect(
