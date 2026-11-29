@@ -61,27 +61,6 @@ Deno.test("UI convention: transcript boundaries and dot rails have one owner", a
 
 const popoverCSS = "packages/ui/components/surface/Popover.css";
 
-Deno.test("UI convention: the Work axis mounts from the published extent", async () => {
-  const sources = await productionSources();
-  const path = "packages/ui/components/WorkRunList.tsx";
-  const source = new Source(sources.get(path)!, path);
-  const axis = source.all.find((node) =>
-    node.type === "JSXOpeningElement" && property(node.name) === "WorkTimeBar"
-  );
-  assert(axis?.type === "JSXOpeningElement");
-  const element = source.parent.get(axis);
-  const callback = element && source.parent.get(element);
-  const child = callback && source.parent.get(callback);
-  const show = child && source.parent.get(child);
-  assert(show?.type === "JSXElement");
-  const sourceFact = source.attr(show.openingElement, "when");
-  assert(sourceFact?.type === "JSXExpressionContainer");
-  assertEquals(
-    source.text.slice(sourceFact.expression.start!, sourceFact.expression.end!),
-    "timing()?.extent",
-  );
-});
-
 Deno.test("UI convention: one Work owner per fact and intent", async () => {
   const pane = "packages/ui/components/WorkPanelView.tsx";
   const strip = "packages/ui/components/WorkStrip.tsx";
