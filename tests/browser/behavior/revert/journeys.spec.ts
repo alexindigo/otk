@@ -15,6 +15,7 @@ import {
 } from "../../pages/transcript.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { chips, messages, pendingChips, upload } from "../../pages/composer.ts";
+import { expectCurrentSessionStatus } from "../../pages/crumbs.ts";
 
 test.use({ profile: "revert-native" });
 async function palette(page: Page, command: string) {
@@ -53,12 +54,7 @@ async function reply(
     (await state.observe<{ requests: unknown[] }>()).requests.length
   ).toBeGreaterThan(before);
   await expect(page.locator(".otk-messages")).toContainText(result);
-  // The selected tab owns the same settlement evidence when Work is open.
-  await expect(
-    page.getByRole("tab", { selected: true }).and(
-      page.locator(`[data-open-session="${id}"]`),
-    ),
-  ).toHaveAttribute("data-status", "idle");
+  await expectCurrentSessionStatus(page, id, "idle");
 }
 async function action(
   state: TestState,
@@ -591,33 +587,36 @@ test("revert.undo-redo-aliases-draft-guard-and-busy-interruption", {
   await palette(page, "session.redo");
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
   await expect(input).toHaveValue("Keep this edited draft");
-  await state.controller.call("queueScript", {
-    lease: state.lease.lease,
-    chunks: Array(30).fill("Still working. "),
-    delay: 1000,
-  });
-  await prompt(page, "Interrupt this prompt");
-  await expect(page.locator(`[data-session="${s.id}"]`)).toHaveAttribute(
-    "data-status",
-    "busy",
-  );
-  // Native busy admission precedes the provider request. Exercise interruption
-  // of the scripted reply, rather than cancellation before that reply is owned.
-  await expect.poll(async () =>
-    (await state.observe<{ requests: unknown[] }>()).requests.some((request) =>
-      JSON.stringify(request).includes("Interrupt this prompt")
-    )
-  ).toBe(true);
-  const before =
-    (await state.observe<{ transport: { mutations: string[] } }>()).transport
-      .mutations.length;
-  await palette(page, "session.undo");
-  await expectRevert(state, page, s.id);
-  await expect(input).toHaveValue("Interrupt this prompt");
-  expect(
-    (await state.observe<{ transport: { mutations: string[] } }>()).transport
-      .mutations.slice(before),
-  ).toEqual(["abort", "revert"]);
+  const partial = "Still working.";
+  const held = await state.queue([partial], "held");
+  try {
+    await prompt(page, "Interrupt this prompt");
+    // A changing reply can legitimately invalidate review. Hold the native
+    // turn after the partial reply joins the transcript, not before it.
+    await expect(
+      page.locator(".otk-messages [data-role=assistant]").getByText(partial, {
+        exact: true,
+      }),
+    ).toBeInViewport();
+    await expectCurrentSessionStatus(page, s.id, "busy");
+    await expect.poll(async () =>
+      (await state.observe<{ requests: unknown[] }>()).requests.some((
+        request,
+      ) => JSON.stringify(request).includes("Interrupt this prompt"))
+    ).toBe(true);
+    const before =
+      (await state.observe<{ transport: { mutations: string[] } }>()).transport
+        .mutations.length;
+    await palette(page, "session.undo");
+    await expectRevert(state, page, s.id);
+    await expect(input).toHaveValue("Interrupt this prompt");
+    expect(
+      (await state.observe<{ transport: { mutations: string[] } }>()).transport
+        .mutations.slice(before),
+    ).toEqual(["abort", "revert"]);
+  } finally {
+    await state.release(held.gate);
+  }
   await palette(page, "session.redo");
   await expect(page.locator(".otk-revert-group")).toHaveCount(0);
   await expect(input).toHaveValue("");

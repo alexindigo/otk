@@ -3,6 +3,20 @@ import type { Page, TestInfo } from "@playwright/test";
 import { expect } from "../fixtures/evidence.ts";
 import { cssLength } from "./css-length.ts";
 
+export const taskTabList = (page: Page) =>
+  page.getByRole("tablist", {
+    name: "Tasks and discovered sessions",
+    exact: true,
+  });
+
+export const taskTab = (page: Page, id: string) =>
+  taskTabList(page).getByRole("tab").and(
+    page.locator(taskTabIdentity(id)),
+  );
+
+export const taskTabIdentity = (id: string) =>
+  `[data-tab=${JSON.stringify(id)}]`;
+
 export const stripThemes = [
   { name: "dark", id: "otk-dark", mode: "dark" },
   { name: "linen", id: "otk-light", mode: "light" },

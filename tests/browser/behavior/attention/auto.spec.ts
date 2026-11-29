@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { taskTab } from "../../pages/task-strip.ts";
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -49,8 +50,8 @@ hiddenTest(
     await expect(observer.locator(".otk-auto-mark")).toHaveCount(0);
     const ax = async () => {
       await expect(
-        page.getByRole("tab", { name: "Quiet automatic session", exact: true }),
-      ).toBeVisible();
+        taskTab(page, "discovered"),
+      ).toHaveAttribute("aria-selected", "true");
       await expect(
         page.getByRole("navigation", { name: "Task sessions" }).getByRole(
           "link",
@@ -183,7 +184,8 @@ test(
       await expect(page.locator(`[data-session="${id}"] .otk-auto-mark`))
         .toHaveCount(0);
     }
-    await expect(page.locator(`[data-tab="${root.id}"] .otk-auto-mark`))
+    await expect(taskTab(page, "discovered")).toBeVisible();
+    await expect(taskTab(page, "discovered").locator(".otk-auto-mark"))
       .toHaveCount(0);
     await expect(page.locator(`[data-session="${other.id}"] .otk-auto-mark`))
       .toHaveCount(0);

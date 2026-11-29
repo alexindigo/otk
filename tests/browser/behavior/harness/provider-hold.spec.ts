@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { expectCurrentSessionStatus } from "../../pages/crumbs.ts";
 
 test.use({ profile: "provider-hold" });
 for (const kind of ["held", "stepped"] as const) {
@@ -12,6 +13,10 @@ for (const kind of ["held", "stepped"] as const) {
     );
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Consumer-owned stream",
+    });
+    await state.product("layout.patch", {
+      rightCollapsed: false,
+      rightView: "sessions",
     });
     await page.goto(state.url);
     await page.locator(
@@ -28,10 +33,8 @@ for (const kind of ["held", "stepped"] as const) {
     await composer.fill(prompt);
     await composer.press("Enter");
     const output = page.locator("[data-role=assistant] .otk-text");
-    const tab = page.getByRole("tablist", { name: "Tasks and active sessions" })
-      .getByRole("tab", { selected: true });
     await expect(output).toHaveText("Held output");
-    await expect(tab).toHaveAttribute("data-status", "busy");
+    await expectCurrentSessionStatus(page, session.id, "busy");
     const start = performance.now();
     // A real elapsed native-inactivity contract, not a readiness delay or browser clock.
     await expect.poll(() => performance.now() - start, { timeout: 10000 })
@@ -43,13 +46,13 @@ for (const kind of ["held", "stepped"] as const) {
           !body.includes("Generate a title for this conversation:");
       });
     expect(calls).toHaveLength(1);
-    await expect(tab).toHaveAttribute("data-status", "busy");
+    await expectCurrentSessionStatus(page, session.id, "busy");
     await expect(output).toHaveText("Held output");
     await state.release(gate.gate);
     await expect(output).toHaveText(
       kind === "held" ? "Held output" : "Held output Released",
     );
-    await expect(tab).toHaveAttribute("data-status", "idle");
+    await expectCurrentSessionStatus(page, session.id, "idle");
     const final = (await state.observe<{ requests: unknown[] }>()).requests
       .filter((request) => {
         const body = JSON.stringify(request);

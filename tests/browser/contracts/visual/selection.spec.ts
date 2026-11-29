@@ -2,6 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { createHeldCrumbTask } from "../../pages/held-crumb-task.ts";
+import { taskTabList } from "../../pages/task-strip.ts";
 import { selectionGeometry } from "../../../support/selection-geometry.ts";
 import type { CDPSession } from "@playwright/test";
 test.use({ profile: "contract-visual-inbox" });
@@ -63,9 +64,7 @@ test("visual.selection-marks-real-boxes-state-and-reduced-colours", {
       ).toBe(reduced);
       await observe(".otk-project-inbox [data-otk-selection]", 4);
       await observe(".otk-project-sessions [data-otk-selection]", 10);
-      const tabs = page.getByRole("tablist", {
-        name: "Tasks and active sessions",
-      });
+      const tabs = taskTabList(page);
       await expect(tabs.getByRole("tab", { selected: true })).toHaveAttribute(
         "data-tab",
         task.id,

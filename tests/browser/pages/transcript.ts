@@ -297,6 +297,8 @@ export async function wheelViewport(
 }
 
 type EdgeScrollOptions = { overshootEdge?: boolean };
+// Viewport reader intent plan, section 6: painted position within 1 CSS px.
+const readerEdgeTolerance = 1;
 
 export async function scrollTranscript(
   page: Page,
@@ -323,7 +325,7 @@ export async function scrollViewport(
   // Converge through native wheels against that live range, not a stale height.
   await expect.poll(async () => {
     const remaining = await gap();
-    if (remaining >= 2) {
+    if (remaining > readerEdgeTolerance) {
       // An edge-only journey can wheel a page past the measured gap instead
       // of assuming the browser delivers the requested CSS displacement.
       const step = options?.overshootEdge
@@ -332,7 +334,7 @@ export async function scrollViewport(
       await wheelViewport(pane, bottom ? step : -step);
     }
     return await gap();
-  }).toBeLessThan(2);
+  }).toBeLessThanOrEqual(readerEdgeTolerance);
 }
 
 /** Select through trusted native double-click, including an unstyled text node. */
