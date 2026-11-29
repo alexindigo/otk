@@ -15,7 +15,7 @@ import {
   opencodeV1ReadCodecs,
   opencodeV1SessionID,
 } from "@otk/harness-opencode-v1";
-import { createSessionReferenceUpgrade } from "./core/features/session-ids.ts";
+import { createOpencodeV1Upgrade } from "./core/features/session-ids.ts";
 import { createOpencodeV2Upgrade } from "./core/features/opencode-v2-upgrade.ts";
 import { StreamBuffers } from "@otk/content";
 import { IndexStore } from "./core/index/store.ts";
@@ -224,12 +224,9 @@ export async function start(
         sources: [digestProgressSource(digest)],
         // A docker instance has independent native state, not a takeover of
         // the host service. Nothing starts its digest before core.start().
-        upgrade: instance.upgradeOwner === null
-          ? undefined
-          : createOpencodeV2Upgrade({
-            start: () => instances.default.startBeforeCore("digest", digest),
-            read: digest.read.bind(digest),
-          }, {
+        upgrades: instance.upgradeOwner === null
+          ? []
+          : [createOpencodeV2Upgrade(digest, {
             source: (value) => {
               try {
                 return opencodeV1SessionID.decode(value);
@@ -238,7 +235,7 @@ export async function start(
               }
             },
             target: opencodeV2SessionID.encode,
-          }, signal),
+          }, signal)],
       },
     );
   }
@@ -316,7 +313,7 @@ export async function start(
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
       programContainers,
-      upgrade: createSessionReferenceUpgrade(opencodeV1SessionID.legacy),
+      upgrades: [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)],
       index,
       interactive: (owner, active) => digest.interactive(owner, active),
       requested: () => digest.requested(),
