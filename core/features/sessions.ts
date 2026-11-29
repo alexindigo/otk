@@ -10,7 +10,6 @@ import {
   MESSAGE_PAGE_SIZE,
   SESSION_LIST_SIZE,
   type SessionListInput,
-  sessionListKey,
   type SessionListPage,
 } from "@otk/protocol";
 import { projectPath } from "./project-scan.ts";
@@ -109,15 +108,15 @@ export function register(
       return [...new Set(p.ids)] as string[];
     },
     handler: async (ctx, ids) => {
-      const rows = await ctx.harness.core.identities(
+      const rows = await ctx.sessionReads.identities(
         ids,
-        ctx.execution?.signal,
+        ctx.execution?.signal ?? ctx.request?.signal,
       );
       if (!hierarchy) return rows;
       await hierarchy.prepare(
         rows,
-        (keys, signal) => ctx.harness.core.identities(keys, signal),
-        ctx.execution?.signal,
+        ctx.sessionReads.identities,
+        ctx.execution?.signal ?? ctx.request?.signal,
       );
       return rows.map((row) => ({
         ...row,
@@ -131,7 +130,8 @@ export function register(
   ): Promise<SessionListPage> => {
     const signal = ctx.execution?.signal ?? ctx.request?.signal ??
       new AbortController().signal;
-    const key = sessionListKey(input), cached = lists.get(key);
+    const acquired = ctx.sessionReads.list(input);
+    const { key } = acquired, cached = lists.get(key);
     const epoch = ctx.request?.view?.().epoch ?? 0;
     const identity = ctx.execution?.key;
     const load: LoadCoverage = {
@@ -184,10 +184,10 @@ export function register(
         });
       }
     }
-    const value = await ctx.harness.core.listSessions(input, signal);
+    const value = await acquired.read(signal);
     await hierarchy?.prepare(
       value.items,
-      (ids, signal) => ctx.harness.core.identities(ids, signal),
+      ctx.sessionReads.identities,
       signal,
     );
     signal.throwIfAborted();
@@ -246,19 +246,20 @@ export function register(
       const load = begin(ctx, { kind: "session-metadata", sessionID: id }, {
         kind: "metadata",
       }, { kind: "session-metadata", session: null });
-      const session = await ctx.harness.core.getSession(
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
+      const session = await ctx.sessionReads.getSession(
         id,
-        ctx.execution?.signal,
+        signal,
         purpose,
       );
       if (!purpose) {
         await hierarchy?.prepare(
           [session],
-          (ids, signal) => ctx.harness.core.identities(ids, signal),
-          ctx.execution?.signal,
+          ctx.sessionReads.identities,
+          signal,
         );
       }
-      ctx.execution?.signal.throwIfAborted();
+      signal?.throwIfAborted();
       return {
         ...session,
         ...(hierarchy && !purpose
@@ -320,7 +321,7 @@ export function register(
       const settle = p.before === undefined
         ? ctx.request?.firstPage?.(p.sessionID)
         : undefined;
-      const signal = ctx.execution?.signal;
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
       const epoch = ctx.request?.view?.().epoch ?? 0;
       if (settle) signal?.addEventListener("abort", settle, { once: true });
       try {
@@ -331,7 +332,7 @@ export function register(
           { kind: "page", before: p.before, limit: MESSAGE_PAGE_SIZE },
           { kind: "message-page", page: null },
         );
-        const page = await ctx.harness.core.listMessages(p.sessionID, {
+        const page = await ctx.sessionReads.listMessages(p.sessionID, {
           before: p.before,
           retryRecovery: p.retryRecovery,
           publish(page) {
@@ -410,18 +411,10 @@ export function register(
       };
     },
     handler(ctx, p) {
-      const read = ctx.harness.core.snapshotMessages;
-      if (!read) {
-        throw new HarnessError(
-          "unsupported",
-          "Retained history is unavailable",
-        );
-      }
-      return read.call(
-        ctx.harness.core,
+      return ctx.sessionReads.snapshotMessages(
         p.sessionID,
         { before: p.before, ...(p.scope ? { scope: p.scope } : {}) },
-        ctx.execution?.signal,
+        ctx.execution?.signal ?? ctx.request?.signal,
       );
     },
   });

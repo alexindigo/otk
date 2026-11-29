@@ -13,7 +13,9 @@ import type {
   RequestExecution,
   RpcExecutionPolicy,
 } from "../requests/types.ts";
-import { foreignSession, type SessionAdmission } from "../index/ownership.ts";
+import type { OwnershipMap, SessionAdmission } from "../index/ownership.ts";
+import { SessionReads } from "../index/session-reads.ts";
+import type { InstanceRegistry } from "../instances.ts";
 
 /** Shared resources; features own their validation and operation handlers. */
 export interface RpcContext {
@@ -22,6 +24,7 @@ export interface RpcContext {
   request?: RequestLifetime;
   execution?: RequestExecution;
   readonly sessionAdmission?: SessionAdmission;
+  readonly sessionReads: SessionReads;
   sessionMetadata?(sessionID: string): IndexMetadata | undefined;
   sessionDirectory(sessionID: string): Promise<string>;
   sessionDirectories(
@@ -59,6 +62,7 @@ export class RpcRegistry {
   >();
   readonly context: RpcContext;
   sessionAdmission?: SessionAdmission;
+  #sessionReads: SessionReads;
   #policies = new Map<string, RpcExecutionPolicy<never, unknown>>();
   constructor(
     harness: Harness | (() => Harness),
@@ -67,6 +71,11 @@ export class RpcRegistry {
     readonly metadata?: (sessionID: string) => IndexMetadata | undefined,
   ) {
     const sessionAdmission = () => this.sessionAdmission;
+    const sessionReads = () => this.#sessionReads;
+    this.#sessionReads = new SessionReads(() => ({
+      core: this.context.harness.core,
+      admission: this.sessionAdmission,
+    }));
     this.context = {
       // Composed applications provide the default instance projection. Small
       // registries can still dispatch directly against a standalone harness.
@@ -76,11 +85,25 @@ export class RpcRegistry {
       get sessionAdmission() {
         return sessionAdmission();
       },
+      get sessionReads() {
+        return sessionReads();
+      },
       store,
       sessionMetadata: (id) => this.metadata?.(id),
       sessionDirectories: (ids, signal) => this.#directories(ids, signal),
       sessionDirectory: async (id) => (await this.#directories([id]))[id],
     };
+  }
+  bindSessions(instances: InstanceRegistry, ownership: OwnershipMap): void {
+    this.sessionAdmission = ownership.scope(instances.default.publication());
+    this.#sessionReads = new SessionReads(
+      () => ({
+        core: this.context.harness.core,
+        admission: this.sessionAdmission,
+      }),
+      instances,
+      ownership,
+    );
   }
   async #directories(
     ids: readonly string[],
@@ -89,25 +112,21 @@ export class RpcRegistry {
     signal?.throwIfAborted();
     const unique = [...new Set(ids)];
     if (!unique.length) return {};
-    const admission = this.sessionAdmission;
-    if (admission && !unique.every(admission.allows)) foreignSession();
-    const rows = await this.context.harness.core.identities(unique, signal);
+    const rows = await this.#sessionReads.identities(unique, signal);
     signal?.throwIfAborted();
     const result = Object.fromEntries(
       rows.map((row) => [row.id, row.directory]),
     );
-    if (unique.some((id) => !Object.hasOwn(result, id))) {
-      throw new HarnessError("session", "That session is no longer available.");
-    }
-    // A missing owner isn't a rejection. Only the native identity read (not a
-    // retained task/roster reference) can prove a legacy session's ownership.
-    if (admission) {
-      const requested = new Set(unique);
-      for (const row of rows) {
-        if (requested.has(row.id) && !admission.claim(row.id, row.parentID)) {
-          foreignSession();
-        }
-      }
+    const missing = unique.find((id) => !Object.hasOwn(result, id));
+    if (missing !== undefined) {
+      const error = new HarnessError(
+        "session",
+        "That session is no longer available.",
+      );
+      error.cause = new Error(
+        `No authoritative directory for session ${missing}`,
+      );
+      throw error;
     }
     return result;
   }
@@ -172,7 +191,7 @@ export class RpcRegistry {
                   }
                   const ready = this.#directories(
                     ids,
-                    signal ?? scoped?.signal,
+                    signal ?? scoped?.signal ?? request?.signal,
                   );
                   return scoped?.wait?.(ready) ?? ready;
                 },
@@ -182,7 +201,10 @@ export class RpcRegistry {
                       "Local execution cannot resolve native identities",
                     );
                   }
-                  const ready = this.#directories([id], scoped?.signal);
+                  const ready = this.#directories(
+                    [id],
+                    scoped?.signal ?? request?.signal,
+                  );
                   return (await (scoped?.wait?.(ready) ?? ready))[id];
                 },
               }, params);

@@ -432,9 +432,16 @@ levelled output owner, filtering cancellation and repeated failure objects.
 event types emit once at debug, with counts available on the adapter.
 
 `RpcRegistry(backend, store)` dispatches registered methods and gives handlers
-`RpcContext` (`harness`, `store`, authoritative `sessionDirectory(id)` and
-`sessionDirectories(ids,signal?)`). Both identity paths use the harness's narrow
-`identities` port rather than decorating session bodies. Collection mutation
+`RpcContext` (`harness`, `store`, `sessionReads`, authoritative
+`sessionDirectory(id)` and `sessionDirectories(ids,signal?)`). Session reads use
+the durable ownership map and resolve capabilities on that owner. Identity
+batches use the narrow `identities` port once per owner and reassemble in input
+order. The sole legacy adapter can prove an unadmitted identity with its native
+read during startup; with several instances an unadmitted key is never probed.
+Socket counts park until admission, and disconnect releases the bound owner.
+Exact-directory pages merge active sources by descending update time and ID,
+retaining each native continuation. Parent pages stay on the parent's owner;
+one-source pages keep the native cursor and generation. Collection mutation
 validation deduplicates and reads one batch; missing identities reject only
 after a successful authoritative read. Waiting releases interactive pressure and
 read cancellation reaches that same validation. Task ownership is revalidated in

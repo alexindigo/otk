@@ -1557,15 +1557,15 @@ export class InboxFeature implements FrameSource {
     id: string,
   ): Promise<TaskDestination | null> {
     const hierarchy = this.index.hierarchy;
-    const native = ctx.harness.core;
+    const { identities } = ctx.sessionReads;
     const signal = ctx.execution?.signal ?? ctx.request?.signal;
     const deleted = !!this.index.getMetadata(id)?.deleted;
     const current = hierarchy.node(id);
     if (!deleted && current?.ancestry !== "complete") {
-      const ready = native.identities([id], signal).then((identities) =>
+      const ready = identities([id], signal).then((rows) =>
         hierarchy.prepare(
+          rows,
           identities,
-          (ids, signal) => native.identities(ids, signal),
           signal,
         )
       );
@@ -1965,7 +1965,7 @@ export class InboxFeature implements FrameSource {
         const root = member.rootID;
         const directory = this.index.hierarchy.directory(root)!;
         const name = p.name ?? this.index.getMetadata(root)?.title ??
-          (await ctx.harness.core.getSession(root, ctx.execution?.signal))
+          (await ctx.sessionReads.getSession(root, ctx.execution?.signal))
             .title;
         return localWrite(ctx, (tx) => {
           const current = this.index.hierarchy.node(p.sessionID)?.membership;

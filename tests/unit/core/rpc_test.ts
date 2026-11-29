@@ -175,7 +175,7 @@ export function stub(
       },
       getSession: (id) => {
         calls.push(["get", id]);
-        return Promise.resolve(session);
+        return Promise.resolve({ ...session, id });
       },
       listChildren: (id) => {
         calls.push(["children", id]);
@@ -188,7 +188,9 @@ export function stub(
           before: opts.before,
           publish: typeof opts.publish,
         }]);
-        return Promise.resolve(fixturePage(id, [], undefined, session));
+        return Promise.resolve(
+          fixturePage(id, [], undefined, { ...session, id }),
+        );
       },
       createSession: (input) => {
         calls.push(["create", input]);
