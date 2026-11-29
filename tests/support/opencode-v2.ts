@@ -59,6 +59,9 @@ export class OpencodeV2Test implements NativeFixture {
         OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
         OPENCODE_DISABLE_MODELS_FETCH: "1",
+        // Isolated fixtures seed configuration explicitly. OTK's file
+        // inventory has its own watcher; don't start native subscriptions.
+        OPENCODE_FILEWATCHER_DISABLE: "1",
         ...options.env,
       };
       for (
