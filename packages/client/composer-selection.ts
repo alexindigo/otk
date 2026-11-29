@@ -77,6 +77,7 @@ export interface ComposerSelection {
   connect(connection?: ComposerConnection): void;
   dispose(): void;
   ready(): Promise<void>;
+  openModels(): void;
   refreshAgents(): Promise<void>;
   refreshModels(): Promise<void>;
   selection(draft?: Draft): PromptSelection;
@@ -229,6 +230,12 @@ export function createComposerSelection(
       changed();
     },
     ready,
+    openModels() {
+      connect();
+      // A complete publication is usable throughout its refresh. Only the
+      // first publication needs consumer promotion; opening never joins I/O.
+      if (models.state.value === undefined) void models.ready();
+    },
     refreshAgents() {
       connect();
       return agents.refresh();

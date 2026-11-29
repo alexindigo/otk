@@ -4,6 +4,7 @@ import type {
   DigestPolicy,
   DigestSink,
   ProviderReadCodecs,
+  ProviderReadKinds,
 } from "@otk/harness";
 import {
   DigestNativeDb,
@@ -12,6 +13,7 @@ import {
   type OpencodeV1DigestReadiness,
   OpencodeV1DigestSink,
   type OpencodeV1DigestStorage,
+  opencodeV1IsolatedReads,
   opencodeV1ReadCodecs,
 } from "@otk/harness-opencode-v1";
 import {
@@ -55,6 +57,7 @@ export function selectDigestProvider(
     {
       migrations: typeof opencodeV1DigestMigrations;
       reads: ProviderReadCodecs;
+      isolatedReads?: ReadonlySet<keyof ProviderReadKinds>;
       create: (
         policy: DigestPolicy,
         storage: OpencodeV1DigestStorage,
@@ -65,6 +68,7 @@ export function selectDigestProvider(
   >([["opencode-v1", {
     migrations: opencodeV1DigestMigrations,
     reads: opencodeV1ReadCodecs as ProviderReadCodecs,
+    isolatedReads: opencodeV1IsolatedReads,
     create: (
       policy: DigestPolicy,
       storage: OpencodeV1DigestStorage,

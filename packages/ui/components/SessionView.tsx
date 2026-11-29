@@ -95,7 +95,10 @@ import {
   TranscriptContext,
 } from "../features/transcript-context.tsx";
 import { contextTarget } from "./context-target.ts";
-import VirtualList, { type VirtualListControl } from "./VirtualList.tsx";
+import VirtualList, {
+  type VirtualListControl,
+  windowPath,
+} from "./VirtualList.tsx";
 import TranscriptGap from "./TranscriptGap.tsx";
 import { activityRecord } from "./activity-record.ts";
 /** Acquisition readout, never placed in the message flow. */
@@ -690,14 +693,13 @@ export default function SessionView(props: {
       releaseHighlighting = undefined;
     }
   });
+  const transcriptWindow = "Transcript messages";
   const mountViewport = () => {
-    const returnAnchor = props.transcript?.interaction.anchor();
-    const lifetime = new AbortController();
-    onCleanup(() => lifetime.abort());
     onSettled(() => {
-      // Reader returns keep their explicit acquisition and restore below.
-      const openAtTail = !!props.transcript && !returnAnchor?.messageID &&
-        props.presence !== "empty";
+      const anchor = props.transcript?.interaction.anchor();
+      const retained = anchor && !gapKey(anchor.key) &&
+        transcriptKeys().includes(anchor.key) &&
+        (!anchor.messageID || hasRecord(anchor.messageID));
       following = followViewport(
         list,
         flow,
@@ -708,7 +710,13 @@ export default function SessionView(props: {
           jumpToLatest();
           return true;
         },
-        openAtTail,
+        props.transcript && props.presence !== "empty"
+          ? {
+            source: retained
+              ? { id: windowPath(transcriptWindow), anchor }
+              : undefined,
+          }
+          : undefined,
       );
       let sendRevision = sessionPorts?.delivery?.state.follow;
       const releaseSends = sessionPorts?.delivery?.subscribe(() => {
@@ -736,21 +744,6 @@ export default function SessionView(props: {
       );
       for (const [element, region] of regions) {
         region.release = source.attach(element, region.id);
-      }
-      if (returnAnchor?.messageID && props.transcript) {
-        const transcript = props.transcript, follower = following;
-        void follower.restore((signal) =>
-          transcript.ensure(
-            returnAnchor.messageID!,
-            AbortSignal.any([signal, lifetime.signal]),
-          ), async () => {
-          lifetime.signal.throwIfAborted();
-          await window?.restore(returnAnchor);
-        }).catch((error) => {
-          if (!isCancellation(error)) {
-            revealFailure(error);
-          }
-        });
       }
       return () => {
         releaseGeometry();
@@ -940,7 +933,7 @@ export default function SessionView(props: {
                                   : `${key}:${
                                     recordGroups().revisions[key] ?? 0
                                   }:${footerCompletion(key)?.revision ?? 0}`}
-                              label="Transcript messages"
+                              label={transcriptWindow}
                               viewport={() => list}
                               samples={[{
                                 role: "reply",

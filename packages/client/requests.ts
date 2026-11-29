@@ -170,6 +170,7 @@ export class RequestTracker {
             ].includes(item.phase)
           ) continue;
           if (item.phase === "failed" || item.phase === "released") continue;
+          if (!this.#hasReloadCustody(item.method)) continue;
           const restored = this.#create({
             ref,
             method: item.method,
@@ -191,6 +192,12 @@ export class RequestTracker {
       }
     }
   }
+  #hasReloadCustody(method: string): boolean {
+    // Reads belong to their consumer and leases to their connection. Only
+    // durable operations hand off to a new document, not bootstrap work.
+    return !method.startsWith("bootstrap.") &&
+      (this.options.kind?.(method) ?? "mutation") === "mutation";
+  }
   #save(): void {
     try {
       this.options.storage?.save({
@@ -198,7 +205,7 @@ export class RequestTracker {
         server: this.options.server ?? "",
         clientID: this.clientID,
         operations: [...this.#pending.values()].filter((item) =>
-          active(item.state)
+          active(item.state) && this.#hasReloadCustody(item.state.method)
         ).map(({ state, principal }) => ({
           principal,
           ref: { ...state.ref },
@@ -220,7 +227,7 @@ export class RequestTracker {
       clientID: this.clientID,
       operations: [...this.#pending.values()].filter((item) =>
         item.state.phase !== "released" &&
-        !item.state.method.startsWith("bootstrap.") &&
+        this.#hasReloadCustody(item.state.method) &&
         !requestMetadata.get(item.state.method)?.privatePayload
       ).map(({ state, params, principal, submitted }) => ({
         state,
@@ -256,6 +263,7 @@ export class RequestTracker {
       if (saved.state.ref.clientID !== this.clientID) {
         throw new Error("Reload request custody belongs to another tab");
       }
+      if (!this.#hasReloadCustody(saved.state.method)) continue;
       const item = this.#pending.get(saved.state.ref.key) ??
         this.#create({ ...saved.state, connection: "reconnecting" });
       item.state = { ...saved.state, connection: "reconnecting" };

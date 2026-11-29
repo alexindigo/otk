@@ -18,6 +18,29 @@ const page = (
 const same = { same: true };
 const changed = { same: false };
 
+Deno.test("warm retention keeps a disjoint reading slice current and resumes at the trimmed frontier", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b7", 8, 9), [], changed);
+  coverage.extend("range:m9", "b7", "b5", messages(6, 7));
+  coverage.extend("range:m9", "b5", "b3", messages(4, 5));
+  coverage.extend("range:m9", "b3", null, messages(1, 2, 3));
+  coverage.trim(
+    messages(1, 2, 3, 4, 5, 6, 7, 8, 9).map(({ id }) => id),
+    new Set(["m3", "m4", "m5", "m6", "m7"]),
+  );
+  assertEquals(coverage.gaps(), [
+    { key: "gap:m2", newer: "m8", older: "m2" },
+  ]);
+  assertEquals(coverage.current("m2"), true);
+  assertEquals(coverage.known("m7"), false);
+  assertEquals(coverage.ranges()[0].next, "b7");
+  assertEquals(
+    coverage.extend("range:m9", "b7", "b5", messages(6, 7)).deleted,
+    [],
+  );
+  assertEquals(coverage.current("m2"), true);
+});
+
 Deno.test("overlap joins the head to its acquired cursor chain", () => {
   const coverage = createAcquiredRange();
   coverage.head(page("b8", 8, 9), [], changed);

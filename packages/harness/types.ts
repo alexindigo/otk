@@ -44,6 +44,7 @@ export interface HarnessSink {
   /** Background failure with producer-selected safe copy; never a session error.
    * Original causes remain at the producer's diagnostic port. */
   error?(value: { code: string; message: string }): void;
+  /** Scoped consumers reconcile only the supplied rows; absence is not deletion. */
   indexReset(entries: SessionMetadata[]): void;
   indexUpsert(entry: SessionMetadata): void;
   indexRemove(sessionID: string): void;
@@ -215,6 +216,11 @@ export interface Harness {
   storage?(storage: import("./plugin-storage.ts").PluginStorage): void;
   readonly core: HarnessCore;
   readonly capabilities: Readonly<Capabilities>;
+  /** In-process only: retain isolated model work for an admitted selection. */
+  warmSelectedModels?(
+    sessionID: string,
+    directory: string,
+  ): (() => void) | undefined;
 }
 export class HarnessError extends FailureCause {
   /** Feature-authored semantic reason; arbitrary/native causes remain separate. */

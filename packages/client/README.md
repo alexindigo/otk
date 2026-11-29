@@ -222,7 +222,9 @@ revision changes reconcile command registrations and recompute completion;
 typing, range edits, agent cycling and picker opening do not refresh
 inventories. Explicit Refresh and real native invalidation acquire replacements.
 Pending or unavailable replacements retain last-good choices and explicit
-drafts.
+drafts. The model picker opens against the last complete publication, shows
+"Updating..." during a replacement, and promotes a read only when there is no
+published value yet.
 
 `createFrecencyCatalogs` shares one revisioned directory baseline and keyed
 updates across borrowers, exposing one path-to-entry lookup per revision.
@@ -706,10 +708,14 @@ selected/open-detail owners. Tool-completion observers start a silent baseline
 on selection of an already-warm resource; hydration/history cannot trigger a
 historical agent switch. `createTranscriptScopes` borrows task ownership from
 the shared project tabs selector. Its body demand contains only the selected
-session; crumbs and other task members remain metadata-only. Attention edges in
-other projects never preload transcripts. Initial membership waits for inbox
-readiness. Visibility/Settings releases only screen demand. Metadata, drafts and
-seen/finish state are independent of body cooling.
+session; crumbs and quiet task members remain metadata-only. In addition, the
+transcript collection borrows the canonical entity verdict for working, blocked
+and finished-unseen sessions, including outside the current project and on other
+sidecars. Those sessions and selection retain their own native tail
+independently of timed scope warmth. Stale evidence keeps last-good content, but
+cannot admit new residency or prove fresh attention. Visibility/Settings
+releases screen demand. Metadata, drafts and seen/finish state are independent
+of body cooling.
 
 `rpc.call(method, params, signal?)` derives its input and result types from
 `@otk/protocol`'s declaration-mergeable `RpcMethods` interface. Callers do not

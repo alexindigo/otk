@@ -54,6 +54,7 @@ let scheduler: DigestScheduler | undefined,
   sink: WorkerDigestSink | undefined;
 let policy: Extract<ToWorker, { t: "start" }>["policy"];
 let readCodecs: ProviderReadCodecs = {};
+let isolatedReads: ReadonlySet<keyof ProviderReadKinds> | undefined;
 const lifetime = new AbortController();
 let credits = 1,
   wake: (() => void) | undefined,
@@ -63,6 +64,7 @@ const waitingCredit = new Set<() => void>();
 const execution = new AsyncLocalStorage<{
   signal: AbortSignal;
   turn: DigestExecution;
+  promotion?: AbortSignal;
   catalogPublications?: Map<string, DigestPublicationReservation>;
   nativeReads?: Record<string, number>;
   headerRows?: { limit: number; rows: number }[];
@@ -564,6 +566,7 @@ async function start(
   try {
     const selected = selectDigestProvider(message.provider, message.native);
     readCodecs = selected.reads;
+    isolatedReads = selected.isolatedReads;
     const create = () =>
       selected.create(
         policy,
@@ -645,6 +648,7 @@ async function start(
               () =>
                 scheduler!.interruptIO(signal),
               lane,
+              execution.getStore()?.promotion,
             ),
           work: (ms) => execution.getStore()?.turn.charge(ms),
         },
@@ -967,6 +971,10 @@ function handle(message: ToWorker): void {
     releaseServing(message.request);
     return;
   }
+  if (message.t === "read.promote") {
+    requests.promote(message.run, message.id);
+    return;
+  }
   if (message.t === "cancel" || message.t === "read.cancel") {
     if (message.t === "cancel") releaseServing(message.request);
     requests.cancel(
@@ -1105,9 +1113,9 @@ function handle(message: ToWorker): void {
   const task = requests.run(
     run!,
     message.id,
-    (signal, turn) =>
+    (signal, turn, promotion) =>
       execution.run(
-        { signal, turn, publishing: () => publishing = true },
+        { signal, turn, promotion, publishing: () => publishing = true },
         () =>
           sqliteRetry(
             async () => {
@@ -1442,8 +1450,11 @@ function handle(message: ToWorker): void {
       ? message.priority
       : "interactive",
     message.t === "read",
-    message.t === "read" && message.optional === true,
+    // A read with its own native capacity does not borrow an idle batch slot.
+    message.t === "read" && message.optional === true &&
+      !isolatedReads?.has(message.kind),
     () => publishing,
+    message.t === "read" && message.promotable === true,
   );
   observeTask(task, message);
   kick();

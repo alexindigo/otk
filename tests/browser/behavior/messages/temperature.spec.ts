@@ -221,9 +221,13 @@ test(
         .toHaveAttribute("data-rollup", "working")
     );
     const initialReads = () =>
-        pages(a.id).filter(({ frame }) => !frame.params?.before).length,
-      initialBeforeClick = initialReads();
-    expect(pages(a.id).length).toBe(before);
+      pages(a.id).filter(({ frame }) => !frame.params?.before).length;
+    // D82 warms working sessions even when neither scope nor project is open.
+    await tick(() =>
+      expect.poll(() => settled(a.id, before).length)
+        .toBeGreaterThanOrEqual(2)
+    );
+    const initialBeforeClick = initialReads();
     expect(page.url().endsWith(a.id)).toBe(false);
     await page.getByRole("button", { name: "Collapse projects", exact: true })
       .click();
@@ -246,8 +250,8 @@ test(
       "Unsent temperature draft",
     );
     await paint("Wake the cold project");
-    expect(initialReads()).toBe(initialBeforeClick + 1);
-    // Finish metadata updates lamps while cold, without acquiring another body.
+    expect(initialReads()).toBe(initialBeforeClick);
+    // D82 does not cool a live session or start a new body lifetime on finish.
     await open(b.id);
     await page.clock.fastForward(policy.coolms + 1);
     const expiredSubscriptions =
@@ -269,9 +273,9 @@ test(
       ).length
     ).toBe(expiredSubscriptions);
     await open(a.id);
-    expect(initialReads()).toBe(finishedInitial + 1);
+    expect(initialReads()).toBe(finishedInitial);
     // Both retention deadlines are now observed. Resume normal animation frames
-    // so the reacquired measured viewport can install its visible final tail.
+    // so the retained measured viewport can show its final tail.
     await page.clock.resume();
     await expect(page.locator(".otk-message-flow")).toContainText(
       "The cold scope is current again.",
