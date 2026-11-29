@@ -94,7 +94,7 @@ export function projectSessionHierarchy(
   entries: readonly HierarchySession[],
   tasks: readonly TaskRecord[] | ReadonlyMap<string, TaskRecord>,
   options: {
-    project?(directory: string, repoID?: string): string;
+    project?(directory: string, repoID: string | undefined, id: string): string;
     followParent?: boolean;
     mandatory?(id: string): boolean;
   } = {},
@@ -102,7 +102,8 @@ export function projectSessionHierarchy(
   const byID = new Map(entries.map((entry) => [entry.id, entry]));
   const projects = new Map(entries.map((entry) => [
     entry.id,
-    options.project?.(entry.directory, entry.projectID) ?? entry.directory,
+    options.project?.(entry.directory, entry.projectID, entry.id) ??
+      entry.directory,
   ]));
   const explicit = "get" in tasks ? tasks : indexHierarchyTasks(tasks);
   type Family = Pick<SessionHierarchyNode, "familyID" | "rootID" | "ancestry">;

@@ -51,7 +51,9 @@ export function archiveEntityID(
   if (summary.topology?.canonicalRoot === UNKNOWN_REPOSITORY) {
     return UNKNOWN_REPOSITORY;
   }
-  return remoteProjectGroup(summary.topology) ?? summary.topology?.repoID ??
+  return remoteProjectGroup(summary.topology) ??
+    summary.topology?.nativeGroup ??
+    summary.topology?.repoID ??
     summary.topology?.canonicalRoot ??
     summary.directory;
 }
