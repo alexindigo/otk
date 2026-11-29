@@ -12,7 +12,14 @@ import {
   type ProgramContainerStatus,
 } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "@otk/harness-opencode-v2-server";
-import { SHIPPED_TEMPLATE } from "@otk/harness-opencode-docker";
+import {
+  createDockerHarness,
+  createDockerProfile,
+  dockerConfigForProfile,
+  dockerPaths,
+  SHIPPED_TEMPLATE,
+} from "@otk/harness-opencode-docker";
+import type { HarnessSink } from "@otk/harness";
 import { TerminalSocket } from "@otk/client";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "@std/path";
@@ -24,13 +31,135 @@ import {
   storeContainer,
 } from "../support/opencode-docker.ts";
 import { waitFor } from "../support/opencode.ts";
-import { resources, withResources } from "../support/resources.ts";
+import { resources, tempDir, withResources } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 import type { TerminalInfo } from "@otk/protocol";
 import { verifyProviderRelay } from "./provider-relay.ts";
 
 Deno.test("Providers sign in over real callbacks in isolated Podman and host mode", () =>
   withResources("provider relay browser", verifyProviderRelay));
+
+Deno.test("Two profiles from one template launch together on distinct published ports", () =>
+  withResources("parallel Docker profiles", async () => {
+    assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+    const root = await tempDir("parallel-profiles-");
+    const state = join(root, "state");
+    const project = join(root, "project");
+    await Deno.mkdir(project);
+    const env = { HOME: Deno.env.get("HOME"), XDG_DATA_HOME: root };
+    const template = { ...SHIPPED_TEMPLATE, mounts: [project], shared: [] };
+    const profiles = await Promise.all(
+      ["left", "right"].map((id) =>
+        createDockerProfile(template, { kind: "program", id }, 1, state, env)
+      ),
+    );
+    const cache = join(root, "otk/releases/2.2.6-2.1.323");
+    resources().defer("make the fixture cache removable", async () => {
+      try {
+        await Deno.chmod(cache, 0o700);
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    });
+    const configs = profiles.map((profile) =>
+      dockerConfigForProfile(profile, env)
+    );
+    const names = profiles.map(({ key }) => `otk-oc-${key}`);
+    const uncalled = () => {
+      throw new Error("Unexpected stock harness call");
+    };
+    const harnesses = configs.map((config) =>
+      createDockerHarness({
+        config,
+        statePath: state,
+        makeInner: () => ({
+          core: {
+            kind: "stock",
+            version: "2.2.6",
+            start: () => Promise.resolve(),
+            stop: () => Promise.resolve(),
+            subscriptions: uncalled,
+            identities: uncalled,
+            getSession: uncalled,
+            listSessions: uncalled,
+            listChildren: uncalled,
+            listMessages: uncalled,
+            createSession: uncalled,
+          },
+          capabilities: {},
+        }),
+      })
+    );
+    resources().defer(
+      "detach and remove the two owned fixture containers",
+      async () => {
+        try {
+          await Promise.all(harnesses.map((harness) => harness.core.stop()));
+        } finally {
+          await Promise.all(
+            names.map((name) => dockerPodman("rm", "-f", "--ignore", name)),
+          );
+        }
+      },
+      20_000,
+    );
+    const starts = await Promise.allSettled(
+      harnesses.map((harness) => harness.core.start({} as HarnessSink)),
+    );
+    for (const start of starts) {
+      if (start.status === "rejected") throw start.reason;
+    }
+    const ports = await Promise.all(profiles.map(async (profile, i) => {
+      const paths = dockerPaths(configs[i]);
+      const service = JSON.parse(
+        await Deno.readTextFile(paths.activeServiceFile),
+      );
+      const name = names[i];
+      const container = JSON.parse(await dockerPodman("inspect", name))[0];
+      const endpoint = await dockerPodman("port", name, "4096/tcp");
+      assertEquals(service.url, `http://${endpoint}`);
+      assertEquals(container.Config.Labels["otk.install"], profile.install);
+      assertEquals(container.Config.Labels["otk.instance"], profile.key);
+      assertEquals(
+        container.Mounts.find((mount: { Destination: string }) =>
+          mount.Destination === env.HOME
+        ).Source,
+        paths.home,
+      );
+      assertEquals(
+        container.Mounts.find((mount: { Destination: string }) =>
+          mount.Destination === "/usr/local/lib/otk/opencode"
+        ).Source,
+        join(cache, "opencode"),
+      );
+      assertEquals(
+        (await fetch(`${service.url}/api/info`, {
+          headers: {
+            authorization: `Basic ${btoa(`opencode:${service.password}`)}`,
+          },
+        }).then((response) => response.json())).version,
+        "2.2.6",
+      );
+      assertEquals(
+        JSON.parse(
+          await dockerPodman(
+            "exec",
+            name,
+            "opencode",
+            "api",
+            "get",
+            "/api/info",
+          ),
+        ).pid,
+        service.pid,
+      );
+      console.log(
+        `Profile ${profile.key}: authenticated API on ${endpoint}, private home and shared release verified`,
+      );
+      return endpoint;
+    }));
+    assert(ports[0] !== ports[1]);
+  }));
 
 async function assertOwner(path: string, uid: number) {
   const stat = await Deno.lstat(path);

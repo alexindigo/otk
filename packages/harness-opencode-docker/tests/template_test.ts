@@ -3,12 +3,17 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { stringify } from "@std/toml";
 import { createHash } from "node:crypto";
-import { dockerConfig } from "../config.ts";
-import { ensureReleases } from "../releases.ts";
 import {
+  createDockerProfile,
+  dockerConfig,
+  dockerConfigForProfile,
+  dockerDigestPath,
   loadContainerTemplates,
-  validateContainerTemplate,
-} from "../template.ts";
+  loadDockerProfile,
+} from "../config.ts";
+import { dockerPaths } from "../instance.ts";
+import { ensureReleases } from "../releases.ts";
+import { validateContainerTemplate } from "../template.ts";
 import { SHIPPED_TEMPLATE } from "../templates.ts";
 
 Deno.test("docker template loading validates user files independently of the shipped template", async () => {
@@ -41,7 +46,7 @@ Deno.test("docker template loading validates user files independently of the shi
       join(templates, `${SHIPPED_TEMPLATE.name}.toml`),
       "",
     );
-    const values = await loadContainerTemplates("other", {
+    const values = await loadContainerTemplates({
       HOME: root,
       XDG_CONFIG_HOME: config,
     });
@@ -52,11 +57,13 @@ Deno.test("docker template loading validates user files independently of the shi
       "personal",
       "secret",
     ]);
-    assert("config" in values[0]);
-    assert("config" in values[3]);
-    assertEquals(values[0].config.network, "pasta");
-    assertEquals(values[3].config.network, "host");
-    assertEquals(values[3].config.shared, [join(root, ".config/opencode")]);
+    assert("template" in values[0]);
+    assert("template" in values[3]);
+    assertEquals(Object.hasOwn(values[3].template, "instance"), false);
+    assertEquals(Object.hasOwn(values[3].template, "data"), false);
+    assertEquals(values[0].template.network, "pasta");
+    assertEquals(values[3].template.network, "host");
+    assertEquals(values[3].template.shared, [join(root, ".config/opencode")]);
     assertEquals(values[4], { name: "secret", error: "Invalid TOML syntax" });
     for (
       const [opencode, field] of [
@@ -82,6 +89,69 @@ Deno.test("docker template loading validates user files independently of the shi
         `opencode.${field}`,
       );
     }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("materialized profiles survive reload and never reuse private paths", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const env = { HOME: root };
+    const state = join(root, "state");
+    const template = { ...SHIPPED_TEMPLATE, shared: [] };
+    await Deno.mkdir(join(root, "Projects"));
+    const occupied = "a".repeat(20);
+    const orphan = "b".repeat(20);
+    const ids = [
+      occupied,
+      orphan,
+      "c".repeat(20),
+      "c".repeat(20),
+      "d".repeat(20),
+    ];
+    const digest = dockerDigestPath(state, `p-${orphan}`);
+    await Deno.mkdir(digest, { recursive: true });
+    const owner = { kind: "program", id: "stable-program-id" } as const;
+    const make = (generation: number) =>
+      createDockerProfile(template, owner, generation, state, env, (args) => {
+        assertEquals(args.slice(0, 2), ["container", "exists"]);
+        return Promise.resolve({
+          code: args[2] === `otk-oc-p-${occupied}` ? 0 : 1,
+          stdout: "",
+          stderr: "",
+        });
+      }, () => ids.shift()!);
+    const first = await make(1);
+    const second = await make(2);
+    assertEquals(ids, []);
+    assertEquals(first.key, `p-${"c".repeat(20)}`);
+    assertEquals(second.key, `p-${"d".repeat(20)}`);
+    assertEquals(
+      first.install,
+      createHash("sha256").update(state).digest("hex"),
+    );
+    assertEquals(first.install, second.install);
+    for (const profile of [first, second]) {
+      assertEquals(profile.owner, owner);
+      assertEquals(await loadDockerProfile(profile.key, state, env), profile);
+      const record = join(profile.dataDir, "otk/profile.json");
+      assertEquals((await Deno.stat(record)).mode! & 0o777, 0o600);
+      await assertRejects(
+        () => loadDockerProfile(profile.key, join(root, "foreign"), env),
+        Error,
+        "for this installation",
+      );
+    }
+    const a = dockerConfigForProfile(first, env);
+    const b = dockerConfigForProfile(second, env);
+    assertEquals(a.releases, b.releases);
+    assert(dockerPaths(a).home !== dockerPaths(b).home);
+    assert(dockerPaths(a).control !== dockerPaths(b).control);
+    assert(
+      dockerDigestPath(state, a.instance) !==
+        dockerDigestPath(state, b.instance),
+    );
   } finally {
     await Deno.remove(root, { recursive: true });
   }

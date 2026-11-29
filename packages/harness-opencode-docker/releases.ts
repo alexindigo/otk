@@ -94,7 +94,7 @@ async function unpackOpencode(
 
 /** Publish the verified pair together; an interrupted download cannot become a hit. */
 export async function ensureReleases(
-  config: DockerConfig,
+  config: Pick<DockerConfig, "opencode" | "claude" | "releases">,
   signal: AbortSignal,
   fetcher = fetch,
 ): Promise<ReleaseFiles> {

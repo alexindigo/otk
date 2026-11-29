@@ -18,6 +18,7 @@ import {
 const nativeDb = ".local/share/opencode/opencode.db";
 const nativeTmp = ".cache/opencode/tmp";
 const nativeBinary = "/usr/local/lib/otk/opencode";
+const pastaPort = 4096;
 const cliWrapper = `#!/bin/sh
 if [ "\${1-}" = serve ] || [ -z "\${OTK_OPENCODE_SERVER-}" ]; then
   exec ${nativeBinary} "$@"
@@ -135,6 +136,8 @@ interface ContainerInspection {
 }
 
 const endpoint = ({ port }: LaunchSnapshot) => `http://127.0.0.1:${port}`;
+const cliEndpoint = ({ port, containerPort }: LaunchSnapshot) =>
+  `http://127.0.0.1:${containerPort ?? port}`;
 const exited = ({ State }: ContainerInspection) =>
   State.Running === false && ["exited", "stopped"].includes(State.Status);
 
@@ -362,8 +365,10 @@ export class DockerInstance {
         signal.throwIfAborted();
         await this.#save({ ...snapshot!, stopped: false });
         await this.#command(["start", container.Id]);
-        const registration = await this.#checkReady(snapshot!, signal);
-        await this.#ready(snapshot!, registration);
+        const started = await this.#readPublishedPort(snapshot!, container.Id);
+        await this.#save(started);
+        const registration = await this.#checkReady(started, signal);
+        await this.#ready(started, registration);
         return;
       }
       // No --force: if the stopped container was started concurrently,
@@ -413,6 +418,11 @@ export class DockerInstance {
         "Container does not have both matching OTK labels",
       );
     }
+    if (labels["otk.install"] !== this.#config.install) {
+      throw new NeedsRecovery(
+        "Container belongs to a different OTK installation",
+      );
+    }
     if (container.Id !== snapshot?.id) {
       throw new NeedsRecovery(
         "Container ID does not match the recorded launch",
@@ -438,7 +448,7 @@ export class DockerInstance {
     return container.Config?.Labels?.["otk.launch"] ===
         await launchFingerprint(snapshot) &&
       env?.includes(`OPENCODE_PASSWORD=${snapshot.password}`) &&
-      env.includes(`OTK_OPENCODE_SERVER=${endpoint(snapshot)}`);
+      env.includes(`OTK_OPENCODE_SERVER=${cliEndpoint(snapshot)}`);
   }
 
   async #reattach(
@@ -449,6 +459,14 @@ export class DockerInstance {
     if (!await this.#matches(snapshot, container)) {
       throw new NeedsRecovery(
         "Running container does not match its recorded launch",
+      );
+    }
+    if (
+      (await this.#readPublishedPort(snapshot, container.Id)).port !==
+        snapshot.port
+    ) {
+      throw new NeedsRecovery(
+        "Published port does not match the recorded launch",
       );
     }
     try {
@@ -476,7 +494,7 @@ export class DockerInstance {
         ...cfg.env,
         `HOME=${home}`,
         `OPENCODE_PASSWORD=${snapshot.password}`,
-        `OTK_OPENCODE_SERVER=${endpoint(snapshot)}`,
+        `OTK_OPENCODE_SERVER=${cliEndpoint(snapshot)}`,
         `OPENCODE_DB=${join(home, nativeDb)}`,
         ...(cfg.env.some((entry) => entry.startsWith("TMPDIR="))
           ? []
@@ -543,11 +561,16 @@ export class DockerInstance {
       ...(cfg.opencode_config ? [dirname(cfg.opencode_config)] : []),
     ]);
     signal.throwIfAborted();
-    const port = (this.#ports.choosePort ?? freePort)();
+    // Host networking has no port publishing. Preserve its direct loopback bind.
+    const containerPort = cfg.network === "pasta" ? pastaPort : undefined;
+    const port = containerPort === undefined
+      ? (this.#ports.choosePort ?? freePort)()
+      : 0;
     const password = crypto.getRandomValues(new Uint8Array(32)).toHex();
     const snapshot: LaunchSnapshot = {
       config: cfg,
       port,
+      containerPort,
       password,
       stopped: false,
     };
@@ -574,6 +597,7 @@ export class DockerInstance {
         `otk.instance=${cfg.instance}`,
         "--label",
         `otk.data=${cfg.data}`,
+        ...(cfg.install ? ["--label", `otk.install=${cfg.install}`] : []),
         "--label",
         `otk.launch=${await launchFingerprint(snapshot)}`,
         "--userns=keep-id",
@@ -587,7 +611,9 @@ export class DockerInstance {
         cid,
         "--workdir",
         cfg.mounts[0],
-        ...(cfg.network === "pasta" ? ["-p", `127.0.0.1:${port}:${port}`] : []),
+        ...(containerPort === undefined
+          ? []
+          : ["-p", `127.0.0.1::${containerPort}`]),
       ];
       const mount = (source: string, dest: string, mode: "ro" | "rw") =>
         args.push("-v", `${source}:${dest}:${mode}`);
@@ -609,15 +635,17 @@ export class DockerInstance {
         "--hostname",
         cfg.network === "host" ? "127.0.0.1" : "0.0.0.0",
         "--port",
-        String(port),
+        String(containerPort ?? port),
       ]);
       if (!validContainerID(result)) {
         throw new Error("Podman run returned no container ID");
       }
       await this.#save({ ...snapshot, id: result });
+      const started = await this.#readPublishedPort(this.#snapshot!, result);
+      if (started !== this.#snapshot) await this.#save(started);
       let registration: string;
       try {
-        registration = await this.#register(snapshot, signal);
+        registration = await this.#register(started, signal);
       } catch (error) {
         if (signal.aborted) throw error;
         const logs = await this.#run(["logs", "--tail", "30", result]).catch(
@@ -644,6 +672,28 @@ export class DockerInstance {
       await removeFile(cid);
       await Deno.remove(cidDir);
     }
+  }
+
+  async #readPublishedPort(
+    snapshot: LaunchSnapshot,
+    id: string,
+  ): Promise<LaunchSnapshot> {
+    if (snapshot.containerPort === undefined) return snapshot;
+    const mapping = await this.#run([
+      "port",
+      id,
+      `${snapshot.containerPort}/tcp`,
+    ]);
+    const match = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(
+      mapping.stdout.trim(),
+    );
+    const port = Number(match?.[1]);
+    if (mapping.code !== 0 || !match || port > 65535) {
+      throw new NeedsRecovery(
+        "Cannot verify the container's published loopback port",
+      );
+    }
+    return { ...snapshot, port };
   }
 
   async #exists(type: "container", id: string): Promise<boolean> {
