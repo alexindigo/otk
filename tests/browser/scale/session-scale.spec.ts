@@ -7,8 +7,10 @@ import {
   requestReads,
 } from "../fixtures/request-evidence.ts";
 import { sendPrompt } from "../pages/composer.ts";
+import { taskCrumb } from "../pages/crumbs.ts";
 import { contextCommand } from "../pages/menus.ts";
-import type { Page } from "@playwright/test";
+import { taskTab } from "../pages/task-strip.ts";
+import type { Locator, Page } from "@playwright/test";
 import type { ServerFrame } from "@otk/protocol";
 
 interface Session {
@@ -40,8 +42,7 @@ const viewport = ".otk-project-session-tree",
   search = '[aria-label="Search sessions by title"]';
 const framesAhead =
   "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))";
-async function light(page: Page, selector: string) {
-  const node = page.locator(selector);
+async function light(page: Page, node: Locator) {
   await expect(node).toBeVisible();
   const r = await node.boundingBox();
   expect(r).toBeTruthy();
@@ -484,7 +485,17 @@ test(
           project: "secondary",
           body: { title },
         });
-        return { native: s.id, id: `${selected.id.split("-")[0]}-${s.id}` };
+        const id = `${selected.id.split("-")[0]}-${s.id}`;
+        // D69 / D92: a task tab aggregates its members, while Discovered
+        // aggregates unassigned sessions. Give each supervision witness its own
+        // task so all three exact lamps remain visible with the panels closed.
+        const task = await state.product("tasks.create", {
+          directory: background,
+          name: title,
+          sessions: [id],
+        });
+        expect(task.sessions).toEqual([id]);
+        return { native: s.id, id, taskID: task.id };
       };
       const begin = (s: { native: string }, text: string) =>
         state.controller.call("nativeRequest", {
@@ -514,8 +525,12 @@ test(
       await begin(finished, "Background first work");
       await status(finished.id, "busy");
       await providerRequests("Background first work");
-      const project = `[data-project=${JSON.stringify(background)}]`;
-      await light(page, `${project} .otk-status-light[data-state=working]`);
+      const project = page.locator(
+        `[data-project=${JSON.stringify(background)}]`,
+      );
+      const lamp = (owner: Locator, value: string) =>
+        owner.locator(`.otk-status-light[data-state=${value}]`);
+      await light(page, lamp(project, "working"));
       await state.product("session.abort", { sessionID: finished.id });
       await status(finished.id, "idle");
       await state.release(firstHold.gate);
@@ -537,7 +552,7 @@ test(
           entry: finished.id,
         })).entry?.attention.permissions ?? 0
       ).toBeGreaterThan(0);
-      await light(page, `${project} .otk-status-light[data-state=blocked]`);
+      await light(page, lamp(project, "blocked"));
       const permissions = await state.product("permission.list", {
         sessionID: finished.id,
       });
@@ -548,7 +563,7 @@ test(
       });
       await state.release(finishHold.gate);
       await status(finished.id, "idle");
-      await light(page, `${project} .otk-status-light[data-state=finished]`);
+      await light(page, lamp(project, "finished"));
       const working = await createBackground("Background working");
       await state.queue(["Still working"], "held");
       await begin(working, "Keep background work active");
@@ -604,26 +619,26 @@ test(
       );
       await expect(page.locator(".otk-right-panel")).toBeHidden();
       await expect(page.locator(".otk-project-sessions")).toHaveCount(0);
-      await light(page, `${project} .otk-status-light[data-state=blocked]`);
+      await light(page, lamp(project, "blocked"));
       // The compact rail exposes the attention lamp, not the hidden name cell.
-      await page.locator(`${project} .otk-sidebar-lamp-action`).click();
+      await project.locator(".otk-sidebar-lamp-action").click();
       // Decision 7: blocked attention precedes the exact remembered working session.
       await expect(page).toHaveURL(new RegExp(`/${blocked.id}$`));
+      const blockedCrumb = taskCrumb(page, blocked.id);
+      await expect(blockedCrumb).toHaveAttribute("aria-current", "page");
+      await light(page, lamp(blockedCrumb, "blocked"));
       await expect(page.locator(".otk-permission-dock")).toBeVisible();
       await expect(page.locator(".otk-permission-dock")).toContainText(
         "scale_blocked",
       );
       const blockedDockEnd = frames.length;
       for (
-        const [id, status] of [[finished.id, "finished"], [
-          working.id,
+        const [id, status] of [[finished.taskID, "finished"], [
+          working.taskID,
           "working",
-        ], [blocked.id, "blocked"]]
+        ], [blocked.taskID, "blocked"]]
       ) {
-        await light(
-          page,
-          `[data-tab="${id}"] .otk-status-light[data-state=${status}]`,
-        );
+        await light(page, lamp(taskTab(page, id), status));
       }
       await expect(page.locator(".otk-project-sessions")).toHaveCount(0);
       observations.background = { finished, working, blocked };
