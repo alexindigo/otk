@@ -54,6 +54,10 @@ function project(value: unknown): ProjectRecord {
   };
 }
 export const taskReceipt = metadataReceipt("task", task);
+export const movedTaskReceipt = metadataReceipt(
+  "task-move",
+  (value) => value === null ? null : task(value),
+);
 export const tasksReceipt = metadataReceipt("tasks", (value) => {
   if (!Array.isArray(value)) throw new TypeError("Invalid task metadata");
   return value.map(task);

@@ -88,13 +88,13 @@ Deno.test("tab readiness: preview and task selection read current sources before
   tabs.update(current);
   current = { ...current, entries: [entry("new"), entry("other")] };
   tabs.observeSelection("new");
-  assertEquals(tabs.state.preview, "new");
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "new" });
   current = { ...current, inbox: { ...current.inbox, tasks: [task("new")] } };
   tabs.select({ kind: "task", id: "task-new" });
   assertEquals(tabs.state.selected, { kind: "task", id: "task-new" });
   assertEquals(tabs.state.sessionID, "new");
   tabs.observeSelection("other");
-  assertEquals(tabs.state.preview, "other");
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "other" });
 });
 
 Deno.test("tab readiness: explicit pin and background persistence share resolution without stealing a newer preview", async () => {
@@ -121,7 +121,7 @@ Deno.test("tab readiness: explicit pin and background persistence share resoluti
   await first;
   assertEquals(await second, task("new"));
   assertEquals(promotions, 1);
-  assertEquals(tabs.state.selected, { kind: "legacy", id: "other" });
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "other" });
 });
 
 Deno.test("tab readiness: project changes during resolution cannot move selection or promotion to another project", async () => {
@@ -146,7 +146,7 @@ Deno.test("tab readiness: project changes during resolution cannot move selectio
   resolve(session("new"));
   await pending;
   assertEquals(promoted, [session("new")]);
-  assertEquals(tabs.state.selected, { kind: "legacy", id: "q" });
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "q" });
 });
 
 Deno.test("tab readiness: failed or invalid metadata does not poison a later promotion", async () => {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  discoveredRootID,
   isAssignedTaskRoot,
-  legacyUnassignedRoot,
   type SessionHierarchyNode,
 } from "./session-hierarchy.ts";
 import type { SessionStructure } from "./session-list.ts";
@@ -29,7 +29,8 @@ export function publishedTaskGroups(
 ): TabGroups {
   const owners = new Map<string, TabGroup>();
   const saved = new Map<string, TabGroup>();
-  const legacy = new Map<string, TabGroup>();
+  // Per-family supervision/ancestry, not launcher tabs.
+  const families = new Map<string, TabGroup>();
   const nodes = new Map(
     entries.map((
       entry,
@@ -59,18 +60,18 @@ export function publishedTaskGroups(
     let group: TabGroup | undefined;
     if (member?.kind === "assigned") group = saved.get(member.taskID);
     else {
-      const id = legacyUnassignedRoot(member);
+      const id = discoveredRootID(nodes.get(entry.id));
       if (!id) continue;
-      group = legacy.get(id);
-      if (!group && nodes.has(id)) {
+      group = families.get(id);
+      if (!group) {
         group = {
           kind: "session",
           id,
-          launchable: true,
+          launchable: false,
           roots: [id],
           members: [],
         };
-        legacy.set(id, group);
+        families.set(id, group);
       }
     }
     if (group) {
@@ -78,5 +79,5 @@ export function publishedTaskGroups(
       group.members.push(entry.id);
     }
   }
-  return { owners, groups: [...saved.values(), ...legacy.values()] };
+  return { owners, groups: [...saved.values(), ...families.values()] };
 }

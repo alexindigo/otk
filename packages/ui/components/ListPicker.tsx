@@ -69,6 +69,7 @@ export interface PickerItem<T = string> {
   color?: string;
   tag?: string;
   qualifier?: Element;
+  leading?: Element;
   unavailable?: string;
   action?: { label: string; tooltip?: string; content: Element; run(): void };
 }
@@ -81,6 +82,7 @@ export interface ListPickerControl {
   open: PopoverControl["open"];
   close: PopoverControl["close"];
 }
+const NO_GROUPS: readonly PickerGroup<never>[] = [];
 
 /** Shared list interaction; data, persistence and pick consequences are injected. */
 export default function ListPicker<T = string>(props: {
@@ -129,7 +131,7 @@ export default function ListPicker<T = string>(props: {
   const opened = () => popover()?.expanded() ?? false;
   // Catalog projection has no query/candidate dependency. A query scans once;
   // each row then borrows indexed facts rather than rebuilding the population.
-  const groups = createMemo(() => props.groups);
+  const groups = createMemo(() => opened() ? props.groups : NO_GROUPS);
   const snapshot = createMemo(() => pickerProjection(groups(), query()));
   const candidate = createMemo(() => {
     const { indices, available } = snapshot();
@@ -404,7 +406,7 @@ export default function ListPicker<T = string>(props: {
                               }
                             }}
                           >
-                            <SelectionContent>
+                            <SelectionContent leading={item().leading}>
                               <button
                                 type="button"
                                 class="otk-picker-option"

@@ -124,7 +124,7 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
     retentionUntil: 2,
     replayed: false,
   });
-  const taskID = taskEntityID("session", entry.id);
+  const taskID = taskEntityID("discovered", entry.directory);
   resources.receive("local", {
     t: "inbox.patch",
     generation: "fixture",
@@ -137,12 +137,13 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
         id: taskID,
         state: "working",
         previous: "none",
+        discovered: { roots: 1, members: 1 },
         counts: { working: 1, blocked: 0, finished: 0, unseen: 0 },
       },
     }],
   });
   assertEquals(tabs.tabs().map((tab) => [tab.id, tab.status]), [[
-    entry.id,
+    "discovered",
     "working",
   ]]);
   connection.rpc.requests.disconnect();

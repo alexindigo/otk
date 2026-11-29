@@ -21,7 +21,9 @@ test("composer.send-admission-independent-of-phantom-promotion", {
     // and Send. Hold that real pending result rather than expecting Send to
     // create an empty task or move the session.
     await rightClick(page, `[data-crumb="${session.id}"]`);
-    await pick(page, "Pin as task");
+    await pick(page, "Add to task...");
+    await page.getByRole("button", { name: "New task...", exact: true })
+      .click();
     await expect.poll(() => wireState.held.length).toBe(1);
     await state.queue(["Independent Send reached native"]);
     const input = page.locator("textarea[name=prompt]");

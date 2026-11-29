@@ -97,7 +97,7 @@ function owner() {
           taskID: task.slice("task/".length),
           taskDirectory: "/p",
         }
-        : { kind: "unassigned", rootID, visibility: "legacy" };
+        : { kind: "unassigned", rootID };
     },
   );
   const put = (entry: IndexMetadata, seen = 0) => {
@@ -120,6 +120,44 @@ function owner() {
     },
   };
 }
+
+test("Discovered carries proven roots and their cross-checkout helpers once", () => {
+  const o = owner();
+  const discovered = () => o.states.get(entityKey("task", "discovered//p"));
+  o.put(base);
+  o.put({
+    ...base,
+    id: "helper",
+    directory: "/q",
+    parentID: base.id,
+    activity: { work: keys("helper-run") },
+  });
+  o.put({
+    ...base,
+    id: "unresolved",
+    parentID: "missing",
+    activity: { work: keys("unresolved-run") },
+  });
+  assertEquals(discovered()?.counts.working, 1);
+  assertEquals(discovered()?.discovered, { roots: 1, members: 2 });
+  assertEquals(discovered()?.state, "working");
+  assertEquals(o.states.get(entityKey("task", "discovered//q")), undefined);
+  o.roots(new Map([[base.id, "task/owner"]]));
+  assertEquals(discovered(), undefined);
+  assertEquals(
+    o.states.get(entityKey("task", "task/owner"))?.counts.working,
+    1,
+  );
+  o.roots(new Map());
+  assertEquals(discovered()?.counts.working, 1);
+  o.put({
+    ...base,
+    id: "helper",
+    directory: "/q",
+    parentID: "missing",
+  });
+  assertEquals(discovered()?.state, "none");
+});
 
 test("an orphan result and an in-flight settlement read prove no live session work", () => {
   const o = owner();

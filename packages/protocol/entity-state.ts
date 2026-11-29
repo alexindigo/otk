@@ -100,6 +100,8 @@ export interface EntityState {
   cause?: BlockedCause;
   previous: ProjectStatus;
   counts: EntityCounts;
+  /** D92: proved top-level sessions and all admitted members in this checkout. */
+  discovered?: { roots: number; members: number };
   /** D76: explicit open retains the view without affecting the attention lamp. */
   opened?: true;
   /** Running PTYs; separate from the session's own native activity. */
@@ -146,5 +148,7 @@ export function entityRetainsVisibility(
 }
 
 /** D69/D70: a task's identity is independent of checkout and view. */
-export const taskEntityID = (kind: "task" | "session", id: string): string =>
-  `${kind}/${id}`;
+export const taskEntityID = (
+  kind: "task" | "session" | "discovered",
+  id: string,
+): string => `${kind}/${id}`;

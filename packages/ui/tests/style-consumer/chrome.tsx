@@ -77,7 +77,6 @@ export default function Scene() {
             close: () => Promise.resolve(),
             reorder: () => Promise.resolve(),
             add: () => Promise.resolve(),
-            remove: () => Promise.resolve(),
           }}
         />
         <Popover

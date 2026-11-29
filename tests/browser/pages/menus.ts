@@ -13,7 +13,7 @@ export const appActions = [
   "Display preferences",
 ];
 export const sessionActions = [
-  "Pin as task",
+  "Add to task...",
   "Copy session title",
   "Close session",
 ];

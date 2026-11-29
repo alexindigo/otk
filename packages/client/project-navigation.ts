@@ -9,7 +9,7 @@ export function projectHash(project: ProjectSelection): string {
   }`;
 }
 export function projectRoute(hash: string): ProjectSelection | undefined {
-  const match = /^#project\/([^/]+)\/([^/]+)$/.exec(hash);
+  const match = /^#project\/([^/]+)\/([^/]+)(?:\/discovered)?$/.exec(hash);
   if (!match) return;
   try {
     return {
@@ -20,6 +20,10 @@ export function projectRoute(hash: string): ProjectSelection | undefined {
     return;
   }
 }
+export const discoveredPageHash = (project: ProjectSelection): string =>
+  `${projectHash(project)}/discovered`;
+export const isDiscoveredPage = (hash: string): boolean =>
+  hash.endsWith("/discovered") && !!projectRoute(hash);
 export function shellTitle(
   title: string | undefined,
   project: string | undefined,

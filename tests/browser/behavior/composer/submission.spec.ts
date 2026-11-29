@@ -21,7 +21,7 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
     const frames = await wire(page);
     await openSession(state, page, session.id);
     await expect(
-      page.locator(`.otk-tab[data-kind=phantom] [data-tab="${session.id}"]`),
+      page.locator('[data-tab="discovered"][aria-selected=true]'),
     ).toBeVisible();
     await expect.poll(() =>
       frames.sent.some(({ frame }) => frame.method === "sessions.seen")
@@ -123,17 +123,14 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
       const tasks = await state.product("tasks.list", {
         directory: state.directory,
       });
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0].sessions).toEqual([session.id]);
+      expect(tasks).toHaveLength(0);
       await expect(
         page.locator(
-          `.otk-tab[data-kind=task] [data-tab="${
-            tasks[0].id
-          }"][aria-selected=true]`,
+          '[data-tab="discovered"][aria-selected=true]',
         ),
       ).toBeVisible();
       await expect(
-        page.locator(`.otk-tab[data-kind=phantom] [data-tab="${session.id}"]`),
+        page.locator(`[data-tab="${session.id}"]`),
       ).toHaveCount(0);
       const sent = frames.sent.slice(start).map(({ frame }) => frame);
       const method = path === "shell"
@@ -142,7 +139,7 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
         ? "session.prompt"
         : "session.command";
       expect(sent.filter((frame) => frame.method === "tasks.promote"))
-        .toHaveLength(1);
+        .toHaveLength(0);
       expect(sent.filter((frame) => frame.method === "tasks.create"))
         .toHaveLength(0);
       expect(sent.filter((frame) => frame.method === method)).toHaveLength(
@@ -158,12 +155,10 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
       project.directory === state.directory
     )!;
     expect(project.lastVisit).toBeGreaterThanOrEqual(before);
-    const task =
-      (await state.product("tasks.list", { directory: state.directory }))[0];
     await page.reload();
     await expect(
       page.locator(
-        `.otk-tab[data-kind=task] [data-tab="${task.id}"][aria-selected=true]`,
+        '[data-tab="discovered"][aria-selected=true]',
       ),
     ).toBeVisible();
     await expect(

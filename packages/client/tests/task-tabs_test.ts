@@ -1,13 +1,28 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
-import { createTabs as canonicalTabs } from "@otk/client";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+} from "@std/assert";
+import {
+  createEntityStateStore,
+  createTabs as canonicalTabs,
+  presentedEntity,
+} from "@otk/client";
 import {
   createTabs,
   fixtureEntries,
   inboxProjects,
   taskBreadcrumbs,
 } from "./supervision-fixture.ts";
-import type { InboxSnapshot, IndexEntry, TaskRecord } from "@otk/protocol";
+import {
+  entityKey,
+  type InboxSnapshot,
+  type IndexEntry,
+  taskEntityID,
+  type TaskRecord,
+} from "@otk/protocol";
 
 const entry = (id: string, timeUpdated = 1, parentID?: string): IndexEntry => ({
   id,
@@ -123,7 +138,7 @@ Deno.test("authoritative detachment keeps a viewed tombstone without preview; Cl
   assertEquals(tabs.state.sessionID, deleted.id);
   assertEquals(tabs.entry(deleted.id)?.deleted, deleted.deleted);
   assertEquals(tabs.state.selected, undefined);
-  assertEquals(tabs.state.preview, undefined);
+  assertEquals(tabs.state.selected?.kind === "discovered", false);
   assertEquals(tabs.tabs().map((row) => row.id), ["task"]);
   assertEquals(tabs.tasks(), [task("task", [])]);
 
@@ -168,6 +183,126 @@ Deno.test("tab and crumb reads share cached keyed inputs instead of borrowing th
   tabs.tabs();
   tabs.entry(entries[0].id);
   assertEquals(reads, { entries: 0, inbox: 0, taskActivity: 0 });
+});
+
+Deno.test("D92 redraw: tab aggregate and irrelevant evidence do not walk or republish the selected trail", () => {
+  const root = entry("root"), child = entry("child", 2, root.id);
+  const saved = [task("saved", [root.id])];
+  const meta = inbox(saved);
+  const rows = fixtureEntries([root, child], saved);
+  let parentReads = 0, hierarchyReads = 0;
+  const measured = (row: IndexEntry): IndexEntry => ({
+    ...row,
+    get parentID() {
+      parentReads++;
+      return row.parentID;
+    },
+    get hierarchy() {
+      hierarchyReads++;
+      return row.hierarchy;
+    },
+  });
+  const childKey = entityKey("session", child.id);
+  const savedID = taskEntityID("task", "saved");
+  const savedKey = entityKey("task", savedID);
+  const checkoutID = taskEntityID("discovered", "/p/checkout");
+  const checkoutKey = entityKey("task", checkoutID);
+  const checkout = (roots: number) => ({
+    ...presentedEntity("task", checkoutID, "working"),
+    discovered: { roots, members: roots },
+  });
+  const replica = meta.entities = {
+    [checkoutKey]: checkout(1),
+    [childKey]: presentedEntity("session", child.id, "none"),
+  };
+  const entities = createEntityStateStore({ read: () => replica });
+  const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
+  const input = {
+    version: 1,
+    directory: "/p",
+    directories: ["/p", "/p/checkout"],
+    entries: rows.map(measured),
+    inbox: meta,
+    entities,
+  };
+  try {
+    tabs.update(input);
+    tabs.observeSelection(child.id);
+    const trail = tabs.trail(), strip = tabs.tabs();
+    assertEquals(trail.path.map((crumb) => crumb.id), [root.id, child.id]);
+    parentReads = hierarchyReads = 0;
+
+    replica[checkoutKey] = checkout(2);
+    entities.observe([checkoutKey], "live");
+    const afterCount = tabs.trail(), nextStrip = tabs.tabs();
+    assertEquals(tabs.discovered()?.count, 2);
+    replica[childKey] = { ...replica[childKey], terminal: 5 };
+    entities.observe([childKey], "live");
+    const afterEvidence = tabs.trail();
+    assertEquals({ parentReads, hierarchyReads }, {
+      parentReads: 0,
+      hierarchyReads: 0,
+    });
+    assertStrictEquals(afterCount, trail);
+    assertStrictEquals(afterEvidence, trail);
+    assertStrictEquals(tabs.tabs(), nextStrip);
+    assertStrictEquals(nextStrip[0], strip[0]);
+    assertStrictEquals(tabs.discovered(), nextStrip.at(-1));
+
+    replica[childKey] = presentedEntity("session", child.id, "working");
+    replica[savedKey] = presentedEntity("task", savedID, "blocked");
+    entities.observe([childKey, savedKey], "live");
+    assertEquals(tabs.crumbs().at(-1)?.status, "working");
+    assertEquals(tabs.tabs()[0].status, "blocked");
+    assertEquals({ parentReads, hierarchyReads }, {
+      parentReads: 0,
+      hierarchyReads: 0,
+    });
+
+    const lit = tabs.trail(), litStrip = tabs.tabs();
+    tabs.update({
+      ...input,
+      version: 2,
+      inbox: inbox([{ ...saved[0], sessions: [root.id] }]),
+    });
+    assertStrictEquals(tabs.tabs(), litStrip);
+    const renamed = [{ ...saved[0], name: "Renamed task" }];
+    tabs.update({ ...input, version: 3, inbox: inbox(renamed) });
+    assertEquals(tabs.selectedTitle(), "Renamed task");
+    assertEquals(tabs.tabs()[0].title, "Renamed task");
+    assertStrictEquals(tabs.trail(), lit);
+    const newTitle = { ...rows[1], title: "Renamed selected session" };
+    tabs.update({
+      ...input,
+      version: 4,
+      entries: [input.entries[0], newTitle],
+      inbox: inbox(renamed),
+    });
+    assertEquals(tabs.entry(tabs.state.sessionID!)?.title, newTitle.title);
+    assertStrictEquals(tabs.trail(), lit);
+
+    const detached = fixtureEntries([root, child], []);
+    tabs.update({
+      ...input,
+      version: 5,
+      entries: detached,
+      inbox: inbox(),
+    });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: child.id,
+    });
+    assertEquals(
+      tabs.trail().task,
+      entityKey("task", taskEntityID("session", root.id)),
+    );
+    assertEquals(tabs.crumbs().at(-1)?.status, "working");
+    tabs.observeSelection(root.id);
+    assertEquals(tabs.path().map((crumb) => crumb.id), [root.id]);
+  } finally {
+    tabs.stop();
+    entities.stop();
+  }
 });
 
 Deno.test("task tabs keep saved order through activity changes and accept explicit moves", () => {
@@ -381,31 +516,31 @@ Deno.test("ungrouped mandatory helpers keep their human task visible (2.67 super
   tabs.update(input);
   // 2.67: helper attention lives inside its human task, not a new task tab.
   assertEquals(tabs.tabs().map((t) => [t.id, t.status]), [[
-    "root",
+    "discovered",
     "blocked",
   ]]);
   tabs.observeSelection(child.id);
-  assertEquals(tabs.state.selected, { kind: "legacy", id: "root" });
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "child" });
   assertEquals(tabs.state.sessionID, "child");
   assertEquals(tabs.tabs().map((t) => [t.id, t.status]), [[
-    "root",
+    "discovered",
     "blocked",
   ]]);
   child.attention.questions = 0;
   meta.finishes.child = 10;
   tabs.update(input);
   assertEquals(tabs.tabs().map((t) => [t.id, t.status]), [[
-    "root",
+    "discovered",
     "finished",
   ]]);
   tabs.observeSelection("other");
-  assertEquals(tabs.tabs().map((t) => t.id), ["root", "other"]);
+  assertEquals(tabs.tabs().map((t) => t.id), ["discovered"]);
   meta.seen.child = 10;
   tabs.update(input);
-  assertEquals(tabs.tabs().map((t) => t.id), ["other"]);
+  assertEquals(tabs.discovered()?.status, "none");
   tabs.observeSelection("child");
   tabs.close("child");
-  assertEquals(tabs.tabs(), []);
+  assertEquals(tabs.discovered()?.count, 2);
 });
 
 Deno.test("D66 phantom crumbs isolate the native root within a multi-root task", () => {
@@ -480,7 +615,7 @@ Deno.test("rename and pin share captured-name promotion without selecting a late
     Error,
     "Native refused",
   );
-  assertEquals(failed.tabs().map((tab) => tab.kind), ["phantom"]);
+  assertEquals(failed.tabs().map((tab) => tab.kind), ["discovered"]);
   failed.stop();
 });
 
@@ -494,9 +629,12 @@ Deno.test("direct helper navigation stays on its human group across metadata upd
     tabs.observeSelection(child.id);
     // 2.67: activity cannot turn a helper into an independent task.
     for (let pass = 0; pass < 2; pass++) {
-      assertEquals(tabs.state.selected, { kind: "legacy", id: root.id });
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: child.id,
+      });
       assertEquals(tabs.state.sessionID, child.id);
-      assert(tabs.tabs().some((row) => row.id === root.id));
+      assert(tabs.discovered());
       child.title = "Updated title";
       tabs.update(input);
     }

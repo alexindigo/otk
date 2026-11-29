@@ -80,11 +80,11 @@ test(
         "session.delete",
         "permission.auto",
         "task.add",
-        "session.pin",
+        "task.moveSession",
         "session.open-target",
       ].includes(id)
     )).toEqual([]);
-    expect(commands).toContain("session.task.remove");
+    expect(commands).not.toContain("session.task.remove");
     expect(commands).toContain("session.title.copy");
     await page.keyboard.press("Escape");
     const start = frames.sent.length;
@@ -104,26 +104,16 @@ test(
         ].includes(String(frame.method))
       ),
     ).toEqual([]);
-    const removal = frames.sent.length;
-    await page.locator(".otk-deleted-session").getByRole("button", {
-      name: "Remove from task",
-      exact: true,
-    })
-      .click();
-    await expect.poll(async () =>
-      (await state.product("tasks.list", { directory: state.directory }))
-        .find(({ id }) => id === task.id)?.sessions
-    ).toEqual([]);
-    await expect(page.locator(`[data-tab="${s.id}"]`)).toHaveCount(0);
-    await expect(page.locator(".otk-deleted-session")).toBeVisible();
-    await expect(page).toHaveURL(new RegExp(`${s.id}$`));
+    await expect(
+      page.locator(".otk-deleted-session").getByRole("button", {
+        name: "Remove from task",
+      }),
+    ).toHaveCount(0);
     expect(
-      frames.sent.slice(removal).filter(({ frame }) =>
-        ["session.get", "session.messages", "usage.get"].includes(
-          String(frame.method),
-        )
-      ),
-    ).toEqual([]);
+      (await state.product("tasks.list", { directory: state.directory })).find((
+        { id },
+      ) => id === task.id)?.sessions,
+    ).toContain(s.id);
     await page.locator(".otk-deleted-session .otk-control-row button").last()
       .click();
     await expect(page.locator(".otk-deleted-session")).toHaveCount(0);

@@ -3,8 +3,9 @@ import { assertEquals } from "@std/assert";
 import { createTabs } from "@otk/client";
 import { projectSessionHierarchy } from "@otk/protocol";
 import { shellEntry, shellTask } from "./shell-fixture.ts";
+import { fixtureSnapshot } from "./supervision-fixture.ts";
 
-Deno.test("upgrade keeps saved tasks and legacy unassigned preview without resurfacing quiet sessions", () => {
+Deno.test("upgrade keeps saved tasks and lists old, quiet unassigned roots in Discovered", () => {
   const entries = ["root", "preview", "quiet"].map((id) => shellEntry(id));
   const tasks = [shellTask("saved", ["root"]), shellTask("empty", [])];
   const nodes = projectSessionHierarchy(entries, tasks);
@@ -15,7 +16,13 @@ Deno.test("upgrade keeps saved tasks and legacy unassigned preview without resur
       ...entry,
       hierarchy: nodes.get(entry.id),
     })),
-    inbox: { tasks, projects: [], seen: {}, finishes: {}, pathTemplates: [] },
+    inbox: fixtureSnapshot(entries, {
+      tasks,
+      projects: [],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+    }),
   };
   try {
     model.update(input);
@@ -23,14 +30,18 @@ Deno.test("upgrade keeps saved tasks and legacy unassigned preview without resur
     assertEquals(model.tabs().map(({ id }) => id), [
       "saved",
       "empty",
-      "preview",
+      "discovered",
     ]);
     assertEquals(
-      model.tabs().find(({ id }) => id === "preview")?.preview,
-      true,
+      model.state.selected,
+      { kind: "discovered", sessionID: "preview" },
     );
     model.observeSelection("root");
-    assertEquals(model.tabs().map(({ id }) => id), ["saved", "empty"]);
+    assertEquals(model.tabs().map(({ id }) => id), [
+      "saved",
+      "empty",
+      "discovered",
+    ]);
     assertEquals(model.state.selected, { kind: "task", id: "saved" });
     model.update({
       ...input,
@@ -42,7 +53,7 @@ Deno.test("upgrade keeps saved tasks and legacy unassigned preview without resur
         ],
       },
     });
-    assertEquals(model.tabs().map(({ id }) => id), ["empty"]);
+    assertEquals(model.tabs().map(({ id }) => id), ["empty", "discovered"]);
     assertEquals(model.state.selected, undefined);
     assertEquals(model.taskFor("root")?.id, "saved");
   } finally {

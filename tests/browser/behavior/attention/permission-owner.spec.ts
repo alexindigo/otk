@@ -98,7 +98,7 @@ for (
     await expect(childRow).toContainText("P 1");
     // 2.67: asking helpers remain inside their human task, with their own lamp.
     const childTab = page.locator(`[data-tab="${child.id}"]`);
-    const parentTab = page.locator(`[data-tab="${parent.id}"]`);
+    const parentTab = page.locator('[data-tab="discovered"]');
     await expect(childTab).toHaveCount(0);
     const crumb = page.locator(`[data-crumb="${child.id}"]`);
     await expect(crumb).toHaveCount(0);

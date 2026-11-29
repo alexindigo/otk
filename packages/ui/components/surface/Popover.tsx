@@ -35,11 +35,10 @@ export interface PopoverControl {
   /** Notify the retained origin that its captured action was activated. */
   activateOrigin?(): void;
 }
-export interface ElementCornerAnchor {
+export type ElementCornerAnchor = {
   origin: HTMLElement;
   returnTo?: HTMLElement;
-  bottomRight: HTMLElement;
-}
+} & ({ bottomRight: HTMLElement } | { bottomLeft: HTMLElement });
 export interface PointAnchor {
   x: number;
   y: number;
@@ -203,11 +202,14 @@ export default function Popover(props: {
     anchor?: PointAnchor | ElementCornerAnchor,
     reason: PopoverOpenReason = "keyboard",
   ) => {
-    const at = anchor && "bottomRight" in anchor
+    const at = anchor && !("x" in anchor)
       ? (() => {
-        const { right, bottom } = anchorBounds(anchor.bottomRight);
+        const rightAligned = "bottomRight" in anchor;
+        const { left, right, bottom } = anchorBounds(
+          rightAligned ? anchor.bottomRight : anchor.bottomLeft,
+        );
         return {
-          x: right,
+          x: rightAligned ? right : left,
           y: bottom,
           origin: anchor.origin,
           returnTo: anchor.returnTo,

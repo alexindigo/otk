@@ -80,7 +80,7 @@ Deno.test("@load @sessions selected tab title never walks or borrows the unrelat
         catalogReads =
           0;
       for (let i = 0; i < 10; i++) {
-        assertEquals(tabs.selectedTitle(), "Selected session");
+        assertEquals(tabs.selectedTitle(), "Discovered sessions");
       }
       assertEquals({
         unrelatedTitles,
@@ -90,7 +90,7 @@ Deno.test("@load @sessions selected tab title never walks or borrows the unrelat
       }, {
         unrelatedTitles: 0,
         unrelatedIdentities: 0,
-        selectedTitles: 10,
+        selectedTitles: 0,
         catalogReads: 0,
       });
     } finally {
@@ -125,10 +125,10 @@ Deno.test("selected tab title follows task naming, helper selection and membersh
     assertEquals(tabs.selectedTitle(), "Renamed task");
     metadata.tasks = [];
     tabs.update(input);
-    assertEquals(tabs.selectedTitle(), undefined);
+    assertEquals(tabs.selectedTitle(), "Discovered sessions");
     assertEquals(tabs.state.sessionID, child.id);
     tabs.observeSelection(child.id);
-    assertEquals(tabs.selectedTitle(), root.title);
+    assertEquals(tabs.selectedTitle(), "Discovered sessions");
     tabs.update({ directory: "/other", entries: [], inbox: inbox() });
     assertEquals(tabs.selectedTitle(), undefined);
   } finally {
