@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-editor-placeholder {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.otk-editor-placeholder-hint {
+  position: absolute;
+  grid-area: 1 / 1;
+  inset: 0;
+  overflow: clip;
+  color: var(--otk-fg-2);
+  pointer-events: none;
+  user-select: none;
+}
