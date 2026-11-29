@@ -777,6 +777,13 @@ Generic request-owned leases remain releasable after their initial result is
 received; socket disposal releases them too. Connection scope hints retain their
 distinct connection-owned lifetime.
 
+Catalog RPCs for the selected session's directory use that session's owner. A
+watch keeps the port selected from its admitted view until release; requests for
+another directory still use default placement. Early model warming and reconnect
+follow the selected session's admitted instance. Startup retention hints are
+partitioned by admitted owner; only a singleton receives legacy IDs that have
+not yet been admitted.
+
 Provider-backed prompt recall and attachment batches use that same transient
 read channel. Their feature-owned readers borrow the worker's existing native
 SQLite connection; no serving-isolate history connection is composed. Global

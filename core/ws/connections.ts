@@ -53,6 +53,8 @@ interface Connection {
 export interface FrameSource {
   /** Native lifecycle, independent of browser connections and index publication. */
   connection?(state: HarnessState): void;
+  /** Native lifecycle of one instance, for owner-scoped source leases. */
+  instanceConnection?(instance: string, state: HarnessState): void;
   retained?(): readonly string[];
   /** Refresh connection-owned demand before admitting work for a changed view. */
   viewChanged?(): void;
@@ -241,6 +243,11 @@ export class Connections {
     this.harnessState = state;
     for (const source of this.sources) source.connection?.(state);
     this.publishHarness();
+  }
+  instanceConnection(instance: string, state: HarnessState): void {
+    for (const source of this.sources) {
+      source.instanceConnection?.(instance, state);
+    }
   }
   publishHarness(): void {
     this.broadcast(this.#harnessFrame());
