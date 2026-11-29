@@ -2,6 +2,7 @@
 import type {
   ProviderAccountAction,
   ProviderAttemptInfo,
+  ProviderDialogTarget,
   ProviderInstanceSelector,
   ProviderIntegration,
   ProviderLocation,
@@ -131,7 +132,7 @@ interface ProviderSignIn {
 
 function createProviderSignIn(
   rpc: Rpc,
-  target: ProviderLocation & { integrationID: string },
+  target: ProviderLocation & ProviderDialogTarget & { integrationID: string },
   changed: () => void,
   factory: StateFactory = createState,
 ): ProviderSignIn {
@@ -264,7 +265,10 @@ interface ProviderAccount {
 
 function createProviderAccount(
   rpc: Rpc,
-  target: ProviderLocation & { integrationID: string; connectionID: string },
+  target: ProviderLocation & ProviderDialogTarget & {
+    integrationID: string;
+    connectionID: string;
+  },
   changed: () => void,
   factory: StateFactory = createState,
 ): ProviderAccount {
@@ -284,7 +288,9 @@ function createProviderAccount(
       try {
         await rpc.call(
           "providers.account",
-          { ...target, ...action } satisfies ProviderAccountAction,
+          { ...target, ...action } satisfies
+            & ProviderAccountAction
+            & ProviderDialogTarget,
         );
         changed();
         return true;
@@ -317,15 +323,20 @@ export interface ProviderControls {
 export function createProviderControls(
   rpc: Rpc,
   factory: StateFactory,
-  instance?: string,
+  scope: ProviderDialogTarget = {},
 ): ProviderControls {
-  const pinned = <T extends ProviderLocation>(target: T): T =>
-    instance === undefined ? target : { ...target, instance };
+  const { instance } = scope;
+  const pinned = { ...scope };
   return {
-    list: (target) => createProviderList(rpc, pinned(target), factory),
+    list: (target) =>
+      createProviderList(
+        rpc,
+        instance === undefined ? target : { ...target, instance },
+        factory,
+      ),
     signIn: (target, changed) =>
-      createProviderSignIn(rpc, pinned(target), changed, factory),
+      createProviderSignIn(rpc, { ...target, ...pinned }, changed, factory),
     account: (target, changed) =>
-      createProviderAccount(rpc, pinned(target), changed, factory),
+      createProviderAccount(rpc, { ...target, ...pinned }, changed, factory),
   };
 }

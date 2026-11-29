@@ -20,6 +20,8 @@ export interface TerminalCapabilities {
 
 export interface TerminalInfo {
   target?: TerminalTarget;
+  /** Absent on PTYs created before instance ownership was recorded. */
+  instance?: string;
   checkout?: string;
   ownerSessionID?: string;
   id: string;
@@ -56,6 +58,6 @@ export interface TerminalRpcMethods {
   };
 }
 export interface TerminalRequestReceipts {
-  "terminal-created": { id: string };
+  "terminal-created": { id: string; checkout?: string; instance?: string };
   "terminal-closed": { completed: true };
 }

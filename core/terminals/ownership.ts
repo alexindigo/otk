@@ -8,6 +8,22 @@ export interface TerminalOwner {
   dir: string;
   session: string;
   target?: TerminalTarget;
+  instance?: string;
+}
+export interface TerminalScope {
+  directory: string;
+  instance?: string;
+}
+
+/** Host shells are shared per checkout. Only the original Other profile
+ * could launch an unqualified container shell; placement never inherits it. */
+export function terminalInScope(
+  owner: TerminalOwner | undefined,
+  scope: TerminalScope,
+): boolean {
+  return owner?.dir === scope.directory &&
+    (owner.target !== "container" ||
+      (owner.instance ?? "other") === scope.instance);
 }
 function valid(value: unknown): value is TerminalOwner {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -15,6 +31,9 @@ function valid(value: unknown): value is TerminalOwner {
   return typeof owner.dir === "string" && isAbsolute(owner.dir) &&
     !owner.dir.includes("\0") && typeof owner.session === "string" &&
     isSessionID(owner.session) &&
+    (owner.instance === undefined ||
+      typeof owner.instance === "string" && owner.instance.length > 0 &&
+        (owner.target === "container" || owner.instance === "host")) &&
     (owner.target === undefined || owner.target === "container" ||
       owner.target === "host");
 }
