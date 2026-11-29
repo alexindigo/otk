@@ -318,9 +318,8 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         await page.keyboard.press("Escape");
         await expect(toggle).toHaveAttribute("aria-expanded", "false");
         const footer = page.locator(".otk-inbox-footer");
-        await expect(footer.locator(".otk-connection-status")).toHaveText(
-          "Connection unavailable",
-        );
+        await expect(footer.locator(".otk-connection-light"))
+          .toHaveAttribute("data-connection-state", "error");
         await expect(footer.locator(".otk-failure-content")).toHaveCount(0);
         const fileDetails = attachment.getByRole("button", {
           name: "Details",
