@@ -3,6 +3,7 @@ import { fromFileUrl, join } from "@std/path";
 import { type Capabilities, ContentReplay, type Harness } from "@otk/harness";
 import type { PermissionRequest } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
@@ -138,7 +139,7 @@ export async function coreBackendFixture(
   };
   const app = await startApplication(
     settings,
-    backend,
+    InstanceRegistry.standalone(backend),
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
     applicationOptions,
   );

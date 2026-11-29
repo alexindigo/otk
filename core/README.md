@@ -391,24 +391,30 @@ persistence. Opencode is one backend; core services accept any `Harness`.
 Root `main.ts` selects the backend/content buffers, resolves layered config and
 web assets, and owns process signals. Root `application.ts` supplies the shipped
 store migrations and feature registrations through
-`startApplication(cfg, backend, staticRoot)`. External-backend fixtures use that
-same composition. Its optional fourth `{ upgrade(store) }` port runs after the
+`startApplication(cfg, instances, staticRoot)`. External-backend fixtures use
+that same composition with `InstanceRegistry.standalone(backend)`. The registry
+holds the sole descriptor and runtime, exposed by `instances.default`. Its
+generation and startup status describe the adapter lifetime, not the native
+connection. The optional fourth `{ upgrade(store) }` port runs after the
 user-data schemas are composed and before feature construction/backend startup.
 Main injects the native codec into the application-owned atomic beta.1 reference
 upgrade; alternate backends need not supply it. The schema runner stays
 SQL-only. Subprocess fixtures launch `main.ts` directly.
-`startCore({ cfg, backend, store, prefs, rpc, staticRoot })` starts that backend
-and the application's reflective Pathfinder HTTP/WS service. Its `CoreServer`
-exposes `server`, `backend`, `index`, `connections` and `stop()`. Stop closes
-connections, stops the backend, shuts down HTTP and closes the store; the
-application owns this lifetime.
+`startCore({ cfg, instances, store, prefs, rpc, staticRoot })` starts that
+backend and the application's reflective Pathfinder HTTP/WS service. Its
+`CoreServer` exposes `server`, `instances`, the default `backend` projection,
+`index`, `connections` and `stop()`. Stop closes connections, stops the backend,
+shuts down HTTP and closes the store; the application owns this lifetime.
 
-Acquisition rolls back on auth, backend or listener failure. Feature sources,
-index/prefs/source subscriptions, backend, HTTP listener and store are each
-released even when another cleanup fails; startup and cleanup causes are
-retained. Concurrent stop calls join one idempotent teardown. Connections
-release timers and subscriptions immediately and cannot rearm them from a late
-RPC completion.
+Before handoff to `startCore`, application owns the store, frame sources and
+instance resources (including any host V2 upgrade worker). Acquisition is
+recorded before it is attempted, so partial startup still rolls back. After
+handoff, core owns those resources even if the HTTP bind or adapter start fails.
+Feature sources, index/prefs/source subscriptions, backend, HTTP listener and
+store are each released even when another cleanup fails; startup and cleanup
+causes are retained. Concurrent stop calls join one idempotent teardown.
+Connections release timers and subscriptions immediately and cannot rearm them
+from a late RPC completion.
 
 The listener is reserved before backend startup and admits routes only after
 startup completes. Signals installed by the process root cancel startup as well
@@ -560,6 +566,7 @@ application composition accepting a backend, config and asset directory:
 import type { Harness } from "@otk/harness";
 import { OtkDb, Prefs, prefsMigrations } from "@otk/store";
 import {
+  InstanceRegistry,
   prefsOptions,
   readExecution,
   registerPrefs,
@@ -582,7 +589,8 @@ async function run(backend: Harness, cfg: ServiceConfig, staticRoot: string) {
     execution: readExecution(() => ({})),
     handler: (ctx, id) => ctx.sessionDirectory(id),
   });
-  return await startCore({ cfg, backend, store, prefs, rpc, staticRoot });
+  const instances = InstanceRegistry.standalone(backend);
+  return await startCore({ cfg, instances, store, prefs, rpc, staticRoot });
 }
 ```
 

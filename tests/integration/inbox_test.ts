@@ -20,6 +20,7 @@ import { cfg, fixture } from "../support/config.ts";
 import { waitFor } from "../support/opencode.ts";
 import { WsClient } from "../support/ws-client.ts";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { originFetch } from "../support/request-wire.ts";
 
 async function consumer(url: string, directory: string) {
@@ -538,7 +539,11 @@ test("first-run setup and restart retain the same user's inbox metadata", async 
   settings.auth.cookiename = "otk_inbox_restart";
   settings.server.port = 0;
   settings.state.path = join(root, "fresh-state");
-  let app = await startApplication(settings, backend, root);
+  let app = await startApplication(
+    settings,
+    InstanceRegistry.standalone(backend),
+    root,
+  );
   let http: HttpRequests | undefined;
   const clients: WsClient[] = [];
   try {
@@ -589,7 +594,11 @@ test("first-run setup and restart retain the same user's inbox metadata", async 
     });
     await first.close();
     await app.stop();
-    app = await startApplication(settings, backend, root);
+    app = await startApplication(
+      settings,
+      InstanceRegistry.standalone(backend),
+      root,
+    );
     const second = new WsClient(
       `http://127.0.0.1:${app.server.addr.port}`,
       cookie,

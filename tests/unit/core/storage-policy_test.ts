@@ -8,7 +8,11 @@ import {
 import type { Harness } from "@otk/harness";
 import type { OtkDb } from "@otk/store";
 import { startApplication } from "../../../application.ts";
-import { ConfigError, loadServiceConfig } from "../../../core/mod.ts";
+import {
+  ConfigError,
+  InstanceRegistry,
+  loadServiceConfig,
+} from "../../../core/mod.ts";
 import { defaultsPath, fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
 
@@ -23,15 +27,20 @@ test("storage busy policy layers leaf overrides and reaches the user-data connec
   // Source-proven provider upgrades are awaited before feature hydration.
   await assertRejects(
     () =>
-      startApplication(config, {} as Harness, "unused", {
-        upgrade(db) {
-          assertEquals(
-            db.connection.prepare("PRAGMA busy_timeout").get()!.timeout,
-            7,
-          );
-          throw inspected;
+      startApplication(
+        config,
+        new InstanceRegistry({ id: "test", kind: "test" }, {} as Harness),
+        "unused",
+        {
+          upgrade(db) {
+            assertEquals(
+              db.connection.prepare("PRAGMA busy_timeout").get()!.timeout,
+              7,
+            );
+            throw inspected;
+          },
         },
-      }),
+      ),
     Error,
     inspected.message,
   );
@@ -71,14 +80,19 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
       },
     } as unknown as Harness;
     if (phase === "before upgrade") controller.abort(canceled);
-    const pending = startApplication(config, backend, "unused", {
-      signal: controller.signal,
-      async upgrade(db) {
-        database = db;
-        entered.resolve();
-        await release.promise;
+    const pending = startApplication(
+      config,
+      InstanceRegistry.standalone(backend),
+      "unused",
+      {
+        signal: controller.signal,
+        async upgrade(db) {
+          database = db;
+          entered.resolve();
+          await release.promise;
+        },
       },
-    });
+    );
     const outcome = pending.then(() => undefined, (error: unknown) => error);
     if (phase === "during upgrade") {
       await entered.promise;
@@ -118,14 +132,19 @@ test("a completed live upgrade admits storage, while failed upgrade never does",
         throw inspected;
       },
     } as unknown as Harness;
-    const pending = startApplication(config, backend, "unused", {
-      async upgrade(db) {
-        database = db;
-        await Promise.resolve();
-        if (fails) throw upgradeFailure;
-        upgraded = true;
+    const pending = startApplication(
+      config,
+      InstanceRegistry.standalone(backend),
+      "unused",
+      {
+        async upgrade(db) {
+          database = db;
+          await Promise.resolve();
+          if (fails) throw upgradeFailure;
+          upgraded = true;
+        },
       },
-    });
+    );
     assertStrictEquals(
       await pending.then(() => undefined, (error: unknown) => error),
       fails ? upgradeFailure : inspected,
@@ -150,12 +169,17 @@ test("storage callback cancellation still fences feature composition", async () 
       controller.abort(canceled);
     },
   } as unknown as Harness;
-  const pending = startApplication(config, backend, "unused", {
-    signal: controller.signal,
-    upgrade(db) {
-      database = db;
+  const pending = startApplication(
+    config,
+    InstanceRegistry.standalone(backend),
+    "unused",
+    {
+      signal: controller.signal,
+      upgrade(db) {
+        database = db;
+      },
     },
-  });
+  );
   assertStrictEquals(
     await pending.then(() => undefined, (error: unknown) => error),
     canceled,

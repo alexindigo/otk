@@ -14,6 +14,7 @@ import {
 } from "@otk/store";
 import { RequestFailure } from "@otk/client";
 import {
+  InstanceRegistry,
   prefsOptions,
   registerPrefs,
   RpcRegistry,
@@ -80,7 +81,7 @@ if (!filesystem) {
     registerPrefs(rpc, harness, prefs);
     const app = await startCore({
       cfg: settings,
-      backend: harness,
+      instances: InstanceRegistry.standalone(harness),
       store: db,
       prefs,
       rpc,

@@ -4,6 +4,7 @@ import {
   config as loadConfig,
   type CoreServer,
   type DiagnosticSink,
+  InstanceRegistry,
   isCancellation,
   latestTerminal,
   type ServiceConfig,
@@ -202,10 +203,13 @@ export async function start(
       })
       : undefined;
     if (dockerBackend) programContainers.bindLifecycle(dockerBackend);
-    const backend = dockerBackend ?? makeInner();
+    const instances = new InstanceRegistry(
+      instance,
+      dockerBackend ?? makeInner(),
+    );
     return await startApplication(
       cfg,
-      backend,
+      instances,
       fromFileUrl(new URL("./web/dist/", import.meta.url)),
       {
         diagnostic,
@@ -220,23 +224,21 @@ export async function start(
         sources: [digestProgressSource(digest)],
         // A docker instance has independent native state, not a takeover of
         // the host service. Nothing starts its digest before core.start().
-        upgrade: instance.upgradeOwner === null ? undefined : async (store) => {
-          try {
-            await createOpencodeV2Upgrade(digest, {
-              source: (value) => {
-                try {
-                  return opencodeV1SessionID.decode(value);
-                } catch {
-                  return undefined;
-                }
-              },
-              target: opencodeV2SessionID.encode,
-            }, signal)(store);
-          } catch (error) {
-            await digest.stop();
-            throw error;
-          }
-        },
+        upgrade: instance.upgradeOwner === null
+          ? undefined
+          : createOpencodeV2Upgrade({
+            start: () => instances.default.startBeforeCore("digest", digest),
+            read: digest.read.bind(digest),
+          }, {
+            source: (value) => {
+              try {
+                return opencodeV1SessionID.decode(value);
+              } catch {
+                return undefined;
+              }
+            },
+            target: opencodeV2SessionID.encode,
+          }, signal),
       },
     );
   }
@@ -310,7 +312,7 @@ export async function start(
   );
   return await startApplication(
     cfg,
-    backend,
+    new InstanceRegistry(instance, backend),
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
       programContainers,
