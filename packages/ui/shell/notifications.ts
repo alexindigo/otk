@@ -8,7 +8,7 @@ import {
   type EntryChanges,
   LOCAL_SIDECAR,
   type Note,
-  noteServerCheck,
+  noteServerNotice,
   notificationFailure,
   NotificationHub,
   notificationPolicy,
@@ -91,8 +91,8 @@ export function serverNotifications(hub: NotificationHub) {
         if (previous && previous.dismissalKey === note.dismissalKey) {
           if (
             previous.title === note.title && previous.body === note.body &&
-            JSON.stringify(noteServerCheck(previous)) ===
-              JSON.stringify(noteServerCheck(note))
+            JSON.stringify(noteServerNotice(previous)) ===
+              JSON.stringify(noteServerNotice(note))
           ) {
             continue;
           }

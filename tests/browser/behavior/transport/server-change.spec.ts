@@ -171,7 +171,13 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
   });
   const card = page.locator(serverToast).locator("[data-check=updated]");
   await Promise.all([restart, expect(card).toBeVisible({ timeout: 15_000 })]);
-  await expect(card).toContainText("Reload to continue");
+  await expect(
+    card.locator(
+      ".otk-dot-rail, .otk-server-check-screen, .otk-connection-light",
+    ),
+  )
+    .toHaveCount(0);
+  await expect(card).toContainText("This page can't reconnect yet");
   await expectPrompt(prompt, "Keep this draft when the socket stalls");
   expect(welcomes).toHaveLength(1);
   expect(state.documents).toBe(documents);
@@ -299,6 +305,7 @@ for (const [theme, preference] of Object.entries(themes)) {
       await expect(toast.locator("[data-check=updated]")).toBeVisible();
       await expect(toast).toContainText("OTK was updated");
       await expect(toast).toContainText("Drafts are kept");
+      await expect(toast).not.toContainText(/Reload when|Reload to continue/);
       await expect(
         page.locator(footer).getByRole("button", {
           name: "Reload",
@@ -315,6 +322,14 @@ for (const [theme, preference] of Object.entries(themes)) {
       );
       await auditUiRules(page, info, `server-updated-${theme}`);
       await shot(page, info, "updated", theme);
+      await expect(
+        toast.locator(
+          ".otk-dot-rail, .otk-server-check-screen, .otk-connection-light",
+        ),
+      )
+        .toHaveCount(0);
+      await expect(toast.getByRole("button", { name: "Reload", exact: true }))
+        .toHaveCount(1);
       await auditToastSpacing(page);
       const reload = toast.getByRole("button", { name: "Reload", exact: true });
       await expect(reload).toHaveClass(/\botk-primary\b/);
@@ -484,10 +499,15 @@ for (const [theme, preference] of Object.entries(themes)) {
         await toast.getByRole("button", { name: "Check now", exact: true })
           .click();
         await probe;
-        await expect(toast).toContainText("Checking now");
+        const pending = toast.getByRole("status").filter({
+          hasText: /Checking \(attempt \d+\)/,
+        });
+        await expect(pending).toBeVisible();
+        await expect(pending).toBeFocused();
         await expect(
-          toast.getByRole("button", { name: "Checking...", exact: true }),
-        ).toHaveAttribute("aria-disabled", "true");
+          toast.getByRole("button", { name: "Check now", exact: true }),
+        ).toHaveCount(0);
+        await page.keyboard.press("Enter");
         expect(await geometry()).toEqual(initial);
         const comet = toast.locator(".otk-dot-rail-light");
         await expect.poll(() =>
@@ -522,12 +542,19 @@ for (const [theme, preference] of Object.entries(themes)) {
         state.holdProbe = undefined;
         release();
         await expect(toast).toContainText(/Next check in \d+\s*s/);
+        await expect(
+          toast.getByRole("button", { name: "Check now", exact: true }),
+        ).toBeFocused();
         await expectPrompt(prompt, "Draft stays while offline");
         expect(state.documents).toBe(documents);
         // Restore HTTP health only. A socket welcome must not be necessary to
         // signal that the document is reachable again.
         state.healthUp = true;
         await expect(toast).toContainText("OTK is back", { timeout: 12_000 });
+        await expect(toast).not.toContainText(
+          /Reachable again|Connection restored/,
+        );
+        await expect(toast).toContainText(/Answered check \d+/);
         await expect(toast).toHaveAttribute("data-mark", "same-toast");
         await expect(toast.getByRole("button", { name: "Reload", exact: true }))
           .toHaveClass(/\botk-primary\b/);
@@ -568,6 +595,9 @@ for (const [theme, preference] of Object.entries(themes)) {
           timeout: 35_000,
         });
         await expect(toast).toHaveAttribute("data-mark", "same-toast");
+        const changed = (await geometry())!;
+        expect(changed.x + changed.width).toBe(initial!.x + initial!.width);
+        expect(changed.y + changed.height).toBe(initial!.y + initial!.height);
       },
     );
   }

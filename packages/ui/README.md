@@ -11,6 +11,12 @@ pending sends stay with their existing client owners. Normal browser reload uses
 the same checkpoint boundary; a failed checkpoint prevents the owned Reload and
 requests browser unload protection.
 
+The server notice borrows one checked, kind-specific publication from the
+continuity owner. Update content mounts no reachability artwork or readout; only
+the reachability arm carries attempt, timer or return facts. Both reuse the same
+toast frame, dismissal and current action. A check's pending status borrows the
+persistent action's slot and restores its focus without a second probe.
+
 Local sends use ordinary Message, not a receipt bubble. The send lifecycle
 supplies its read-only footer presentation and Recall callback, shared with the
 message context menu. The footer uses ChromeMeta and the shared control height.
