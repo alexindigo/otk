@@ -13,8 +13,9 @@ const work = `${ui}work-log.ts:WorkRuns`;
 const boundary = `${client}:BoundaryView`;
 const link = "@otk/protocol:ComposerLinkState";
 
-// axiom-4-meaning/plan.md, section 9. Remove the individual entry when the
-// user resolves that question. The owner, sink and exact attributes must match.
+// user review 2.189: only these exact linted mounts are temporarily admitted.
+// Other held display sites are documented in tests/arch/README.md; they do not
+// disable scanning. Remove the individual entry when the user resolves it.
 const pending = {
   paneHeroRestFieldQuestion7: [
     "PaneHero.tsx",
@@ -25,6 +26,11 @@ const pending = {
     "TakeoverHeader.tsx",
     "TakeoverHeader",
     '<DotRail class="otk-takeover-signal" state="running" sweep />',
+  ],
+  workTimeBarQuestion10: [
+    "WorkRunList.tsx",
+    "WorkRow",
+    "<WorkTimeBar extent={timing()?.extent} />",
   ],
 } as const;
 
@@ -444,7 +450,10 @@ export function visuals(
         signal === "ConnectionLight" ? "connection" : "sidecar",
         connection,
       );
-    } else if (id === `${ui}WorkTimeBar.tsx:default`) {
+    } else if (
+      id === `${ui}WorkTimeBar.tsx:default` ||
+      s.path === `${ui}WorkRunList.tsx` && local === "WorkTimeBar"
+    ) {
       signal = "WorkTimeBar";
       supported = input("extent", extent);
     } else if (

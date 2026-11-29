@@ -91,12 +91,13 @@ function Bad(props: { extent?: WorkExtent; connection?: ConnectionInput; check?:
   ]);
 });
 
-Deno.test("S13's only pending exceptions track questions #7 and #9, not new copies", async () => {
+Deno.test("S13 pending exceptions track user review 2.189, not new copies", async () => {
   const tree = await viewSources();
   const findings = () => inspect(tree).filter(({ rule }) => rule === "S13");
   assertEquals(findings(), []);
   const hero = "packages/ui/components/PaneHero.tsx";
   const header = "packages/ui/components/TakeoverHeader.tsx";
+  const work = "packages/ui/components/WorkRunList.tsx";
   tree.set(
     hero,
     tree.get(hero)!.replace(
@@ -108,5 +109,9 @@ Deno.test("S13's only pending exceptions track questions #7 and #9, not new copi
     header,
     tree.get(header)!.replace('state="running" sweep', 'state="idle" sweep'),
   );
-  assertEquals(findings().map(({ path }) => path), [hero, header]);
+  tree.set(
+    work,
+    tree.get(work)!.replace("extent={timing()?.extent}", "extent={undefined}"),
+  );
+  assertEquals(findings().map(({ path }) => path), [hero, header, work]);
 });
