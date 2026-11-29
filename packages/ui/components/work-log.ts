@@ -36,13 +36,14 @@ interface WorkRowFacts {
   paint: { "is-failed": boolean; "is-running": boolean };
   preview: { text: string; mono: boolean; summary?: string };
 }
+export interface WorkExtent {
+  x: number;
+  width: number;
+  thinking?: { x: number; width: number };
+}
 interface WorkRowTime {
   duration?: TimeText;
-  extent?: {
-    x: number;
-    width: number;
-    thinking?: { x: number; width: number };
-  };
+  extent?: WorkExtent;
 }
 export interface WorkRun {
   key: string;
