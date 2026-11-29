@@ -399,6 +399,36 @@ test("server-owned auto-approve can be turned off and its activity read while th
   }
 });
 
+test("stored root approval choice can be disabled without rehydrating the session", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db), index = new IndexStore();
+  const capability = {
+    listPermissions: () => Promise.resolve([]),
+    replyPermission: () => Promise.resolve(),
+  };
+  const harness = backend(capability);
+  const feature = new PermissionFeature(store, index, capability);
+  const rpc = new RpcRegistry(harness, db);
+  feature.register(rpc);
+  try {
+    const sessionID = "tstv1-root";
+    await rpc.dispatch("permission.auto", { sessionID, enabled: true });
+    assertEquals(store.enabled(), [sessionID]);
+    index.reset([]);
+    assertEquals(index.hierarchy.identity(sessionID), undefined);
+    feature.connection("reconnecting");
+    harness.core.identities = () =>
+      Promise.reject(new Error("Revocation must not look up native metadata"));
+    await rpc.dispatch("permission.auto", { sessionID, enabled: false });
+    assertEquals(store.policies().session, new Map([[sessionID, false]]));
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
 test("server session auto-approve rechecks off after held lists, isolates ancestry and serializes automatic/manual replies without browser subscriptions", async () => {
   const root = await fixture(),
     db = new OtkDb(root, [permissionMigrations], { busyms: 5000 }),
