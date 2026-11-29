@@ -9,6 +9,7 @@ import {
   Show,
 } from "solid-js";
 import ContentSlot from "./ContentSlot.tsx";
+import { hasLayoutBox } from "../keyboard/focus.ts";
 import "./ChromeMeta.css" with { type: "text" };
 
 export interface MetaControl {
@@ -85,7 +86,7 @@ export function MetaRow(
       const fitItems = () => {
         // An ancestor can hide this whole row (for example a folded footer).
         // Keep its intrinsic contribution ready for the next visible layout.
-        if (!root.getClientRects().length) return;
+        if (!hasLayoutBox(root)) return;
         const gap = parseFloat(getComputedStyle(root).columnGap) || 0;
         const children = Array.from(root.children).filter((item) =>
           item instanceof HTMLElement

@@ -15,7 +15,11 @@ import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
 import Surface from "./Surface.tsx";
 import { selection } from "../selection.ts";
 import { hoverIntent } from "../hover-intent.ts";
-import { focusControl } from "../../keyboard/focus.ts";
+import {
+  afterFocusChange,
+  afterFocusLayout,
+  focusControl,
+} from "../../keyboard/focus.ts";
 import { tooltip } from "../tooltip.ts";
 import { type DisclosureCause, SurfaceDisclosure } from "../Disclosure.tsx";
 
@@ -153,7 +157,7 @@ export default function Popover(props: {
     releaseOrigin = [];
     activateOrigin = [];
     // Dismissal's synchronous focus return owns the row before its surface pin ends.
-    queueMicrotask(() => {
+    afterFocusChange(document, () => {
       for (const release of retained) release();
     });
     if (notify) props.onClose?.();
@@ -507,7 +511,7 @@ export default function Popover(props: {
               if (event.newState === "closed") {
                 if (props.restoreOnLightDismiss && active && !restoringFocus) {
                   const invoker = trigger;
-                  queueMicrotask(() => {
+                  afterFocusLayout(() => {
                     if (!active && invoker.isConnected) focusControl(invoker);
                   });
                 }
