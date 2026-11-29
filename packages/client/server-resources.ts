@@ -262,7 +262,12 @@ export function createServerResources(o: {
   const programReplicas = new Map<string, ReturnType<typeof createPrograms>>();
   function programs(id: string) {
     let replica = programReplicas.get(id);
-    if (!replica) programReplicas.set(id, replica = createPrograms(factory));
+    if (!replica) {
+      programReplicas.set(
+        id,
+        replica = createPrograms(factory, o.reportOperation, id),
+      );
+    }
     return replica;
   }
   const lifetimeClock = factory({ revision: 0 });
@@ -939,7 +944,10 @@ export function createServerResources(o: {
     if (frame.t === "providers.changed") {
       for (const listener of providerListeners.get(id) ?? []) listener();
     }
-    if (frame.t === "programs" || frame.t === "welcome") {
+    if (
+      frame.t === "programs" || frame.t === "welcome" ||
+      frame.t === "execution.conflict"
+    ) {
       programs(id).receive(frame);
     }
     if (frame.t === "projects.order" || frame.t === "welcome") {

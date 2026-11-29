@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
 import {
+  type DesiredExecution,
+  type ExecutionConflict,
+  type ExecutionScope,
+  type ExecutionSetting,
+  type ExecutionState,
   OTHER_CONTAINER_PROGRAM,
   OTHER_PROGRAM_ID,
   type ProgramAssign,
@@ -21,8 +26,10 @@ import {
   metadataReceipt,
   nativeEffect,
   nativeExecution,
+  readExecution,
 } from "../requests/policies.ts";
-import { text } from "../ws/params.ts";
+import { object, text } from "../ws/params.ts";
+import type { PlacementScope } from "../placement.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 
 const changed = metadataReceipt("program-changed", (value) => {
@@ -35,6 +42,43 @@ const created = metadataReceipt("program-created", (value) => {
   }
   return value;
 });
+const other: ExecutionScope = { kind: "other", id: OTHER_CONTAINER_PROGRAM };
+const inherit: ExecutionSetting = { mode: "inherit" };
+const executionKey = ({ kind, id }: { kind: string; id: string }): string =>
+  `${kind}/${id}`;
+
+function executionScope(value: unknown): ExecutionScope {
+  const p = object(value);
+  const id = text(p, "id")!;
+  if (p.kind === "other" && id === other.id) return other;
+  if (p.kind === "program" || p.kind === "project") return { kind: p.kind, id };
+  throw new HarnessError("params", "Expected an execution scope");
+}
+function templateName(value: Record<string, unknown>): string {
+  const template = text(value, "template")!;
+  if (!template.trim() || /[\0\r\n/]/.test(template)) {
+    throw new HarnessError("params", "Expected a template name");
+  }
+  return template;
+}
+
+/** Other is the unassigned group, not a template shared by named programs. */
+function resolveExecution(
+  scope: ExecutionScope,
+  member: string | null | undefined,
+  read: (scope: ExecutionScope) => ExecutionSetting | undefined,
+): DesiredExecution {
+  const scopes: ExecutionScope[] = [scope];
+  if (scope.kind === "project") {
+    scopes.push(member ? { kind: "program", id: member } : other);
+  }
+  for (const source of scopes) {
+    const setting = read(source);
+    if (setting?.mode === "host") return { mode: "host", scope: source };
+    if (setting?.mode === "container") return { ...setting, scope: source };
+  }
+  return { mode: "host" };
+}
 function moveTarget(
   params: Record<string, unknown>,
 ): ProjectMoveTarget | undefined {
@@ -58,15 +102,27 @@ export class ProjectPrograms {
   #frames = new Map<string, ProgramsFrame>();
   #groups = new Map<string, Map<string, string[]>>();
   #listeners = new Set<(user: string) => void>();
+  #conflicts = new Set<(notice: ExecutionConflict) => void>();
+  readonly executionNotices = {
+    listen: (listener: (notice: ExecutionConflict) => void): () => void => {
+      this.#conflicts.add(listener);
+      return () => this.#conflicts.delete(listener);
+    },
+  };
   #stops: (() => void)[];
   constructor(
     readonly store: ProgramStore,
     readonly order: ProjectOrderStore,
-    readonly identity: Pick<ProjectIdentity, "owner">,
+    readonly identity:
+      & Pick<ProjectIdentity, "owner">
+      & Partial<Pick<ProjectIdentity, "topology">>,
     readonly runtime?: ProgramContainerRuntime,
   ) {
     this.#stops = [
       store.listen(({ user }) => this.#publish(user)),
+      store.policies.listen(() => {
+        for (const user of this.#frames.keys()) this.#publish(user);
+      }),
       order.listen(({ user, removed }) => {
         this.#reconcile(user, removed);
       }),
@@ -127,6 +183,7 @@ export class ProjectPrograms {
   close(): void {
     for (const stop of this.#stops) stop();
     this.#listeners.clear();
+    this.#conflicts.clear();
   }
   listen(listener: (user: string) => void): () => void {
     this.#listeners.add(listener);
@@ -141,6 +198,49 @@ export class ProjectPrograms {
   }
   identityChanged(user: string): void {
     this.#reconcile(user);
+  }
+  desiredExecution(user: string, input: PlacementScope): DesiredExecution {
+    const root = this.identity.topology?.(input.directory)?.canonicalRoot;
+    const id = this.order.alias(user, input.directory) ??
+      (root && this.order.alias(user, root)) ??
+      (input.projectID && this.order.root(user, input.projectID)
+        ? input.projectID
+        : undefined);
+    const scope: ExecutionScope = id ? { kind: "project", id } : other;
+    return resolveExecution(
+      scope,
+      id ? this.frame(user).members[id]?.program : null,
+      (key) => this.store.policies.execution(key),
+    );
+  }
+  mergeExecution(
+    user: string,
+    retired: string,
+    survivor: string,
+    tx: StoreWrite,
+  ): void {
+    const scope = { kind: "project", id: retired } as const;
+    const discarded = this.store.policies.execution(scope);
+    if (!discarded) return;
+    const kept =
+      this.store.policies.execution({ kind: "project", id: survivor }) ??
+        inherit;
+    this.store.policies.setExecution(scope, inherit, tx);
+    if (
+      discarded.mode === kept.mode && (discarded.mode !== "container" ||
+        kept.mode === "container" && discarded.template === kept.template)
+    ) return;
+    const notice: ExecutionConflict = {
+      t: "execution.conflict",
+      survivor,
+      retired,
+      directory: this.order.root(user, survivor)!,
+      kept,
+      discarded,
+    };
+    this.store.db.afterCommit(tx, () => {
+      for (const listener of this.#conflicts) listener(notice);
+    });
   }
   #reconcile(user: string, removed: readonly string[] = []): void {
     const missing = this.#missingOwners(user);
@@ -200,11 +300,30 @@ export class ProjectPrograms {
         : { origin: "user" as const }),
     }));
     const containerSettings = this.#containerSettings();
+    const settings = new Map(
+      this.store.policies.listExecution().map((
+        { scope, setting },
+      ) => [executionKey(scope), setting]),
+    );
+    const execution = [
+      other,
+      ...rows.map(({ id }): ExecutionScope => ({ kind: "program", id })),
+      ...projects.map(({ id }): ExecutionScope => ({ kind: "project", id })),
+    ].map((scope): ExecutionState => ({
+      scope,
+      setting: settings.get(executionKey(scope)) ?? inherit,
+      desired: resolveExecution(
+        scope,
+        members[scope.id]?.program,
+        (key) => settings.get(executionKey(key)),
+      ),
+    }));
     const changed = !before || auto !== before.auto ||
       JSON.stringify(containerSettings) !==
         JSON.stringify(before.containerSettings) ||
       JSON.stringify(programs) !== JSON.stringify(before.programs) ||
-      JSON.stringify(members) !== JSON.stringify(before.members);
+      JSON.stringify(members) !== JSON.stringify(before.members) ||
+      JSON.stringify(execution) !== JSON.stringify(before.execution);
     const frame: ProgramsFrame = changed
       ? {
         t: "programs",
@@ -212,6 +331,7 @@ export class ProjectPrograms {
         auto,
         programs,
         members,
+        execution,
         ...(containerSettings ? { containerSettings } : {}),
       }
       : before;
@@ -322,6 +442,67 @@ export class ProjectPrograms {
     const assigned = () => ({ ...saved(), orderRevision: orderRevision() });
     const scope = () => ({ resource: "programs" });
     const createdResult = (id: string) => ({ id, ...saved() });
+    const requireScope = (owner: string, target: ExecutionScope) => {
+      if (
+        target.kind === "program" && !this.store.hasActive(owner, target.id)
+      ) {
+        throw new HarnessError("params", "Unknown program");
+      }
+      if (target.kind === "project" && !this.order.root(owner, target.id)) {
+        throw new HarnessError("params", "Unknown project");
+      }
+    };
+    const saveExecution = (
+      target: ExecutionScope,
+      setting: ExecutionSetting,
+      tx: StoreWrite,
+    ) => {
+      requireScope(user(), target);
+      this.store.policies.setExecution(target, setting, tx);
+      return true as const;
+    };
+    rpc.register("execution.get", {
+      execution: readExecution(scope),
+      params: (p) => executionScope(p.scope),
+      handler: (_, target) => {
+        const owner = user();
+        requireScope(owner, target);
+        const read = (scope: ExecutionScope) =>
+          this.store.policies.execution(scope);
+        return {
+          scope: target,
+          setting: read(target) ?? inherit,
+          desired: resolveExecution(
+            target,
+            this.frame(owner).members[target.id]?.program,
+            read,
+          ),
+        };
+      },
+    });
+    rpc.register("execution.set", {
+      execution: localResultExecution(scope, changed, saved),
+      params: (p) => {
+        const target = executionScope(p.scope);
+        let setting: ExecutionSetting;
+        if (p.mode === "inherit") setting = inherit;
+        else if (p.mode === "host") {
+          setting = p.template === undefined
+            ? { mode: "host" }
+            : { mode: "host", template: templateName(p) };
+        } else if (p.mode === "container") {
+          setting = { mode: "container", template: templateName(p) };
+        } else {throw new HarnessError(
+            "params",
+            "Expected inherit, host or container",
+          );}
+        return { target, setting };
+      },
+      handler: (ctx, { target, setting }) => {
+        localWrite(ctx, (tx) => saveExecution(target, setting, tx), changed);
+        return saved();
+      },
+    });
     rpc.register("programs.create", {
       execution: localResultExecution(scope, created, createdResult),
       params(p): ProgramCreate {
@@ -410,59 +591,55 @@ export class ProjectPrograms {
         return saved();
       },
     });
-    if (this.runtime) {
-      rpc.register("programs.container", {
-        execution: localResultExecution(scope, changed, saved),
-        params(p): ProgramContainer {
-          const template = text(p, "template")!;
-          if (
-            p.program !== OTHER_CONTAINER_PROGRAM ||
-            typeof p.container !== "boolean" || !template ||
-            /[\0\r\n/]/.test(template)
-          ) {
-            throw new HarnessError(
-              "params",
-              "Expected Other's container setting and template name",
-            );
-          }
-          return { program: p.program, container: p.container, template };
-        },
-        handler: (ctx, setting) => {
-          localWrite(ctx, (tx) => {
-            this.store.setContainer(
-              setting.program,
-              setting.container,
-              setting.template,
-              tx,
-            );
-            this.store.db.afterCommit(tx, () => this.#publishContainer());
-            return true as const;
-          }, changed);
-          return saved();
-        },
-      });
-      const lifecycle = this.runtime.lifecycle;
-      if (lifecycle) {
-        for (const action of ["start", "stop"] as const) {
-          rpc.register(`programs.container.${action}`, {
-            execution: nativeExecution(
-              () => ({ resource: "other-container" }),
-              changed,
-            ),
-            params(p): ProgramContainerAction {
-              if (p.program !== OTHER_CONTAINER_PROGRAM) {
-                throw new HarnessError("params", "Expected Other's container");
-              }
-              return { program: p.program };
-            },
-            handler: (ctx) =>
-              nativeEffect(ctx, async () => {
-                if (action === "start") await lifecycle.startContainer();
-                else await lifecycle.stopContainer();
-                return true as const;
-              }, changed),
-          });
+    if (!this.runtime) return;
+    rpc.register("programs.container", {
+      execution: localResultExecution(scope, changed, saved),
+      params(p): ProgramContainer {
+        if (
+          p.program !== OTHER_CONTAINER_PROGRAM ||
+          typeof p.container !== "boolean"
+        ) {
+          throw new HarnessError(
+            "params",
+            "Expected Other's container setting and template name",
+          );
         }
+        return {
+          program: p.program,
+          container: p.container,
+          template: templateName(p),
+        };
+      },
+      handler: (ctx, setting) => {
+        localWrite(ctx, (tx) =>
+          saveExecution(other, {
+            mode: setting.container ? "container" : "host",
+            template: setting.template,
+          }, tx), changed);
+        return saved();
+      },
+    });
+    const lifecycle = this.runtime.lifecycle;
+    if (lifecycle) {
+      for (const action of ["start", "stop"] as const) {
+        rpc.register(`programs.container.${action}`, {
+          execution: nativeExecution(
+            () => ({ resource: "other-container" }),
+            changed,
+          ),
+          params(p): ProgramContainerAction {
+            if (p.program !== OTHER_CONTAINER_PROGRAM) {
+              throw new HarnessError("params", "Expected Other's container");
+            }
+            return { program: p.program };
+          },
+          handler: (ctx) =>
+            nativeEffect(ctx, async () => {
+              if (action === "start") await lifecycle.startContainer();
+              else await lifecycle.stopContainer();
+              return true as const;
+            }, changed),
+        });
       }
     }
   }

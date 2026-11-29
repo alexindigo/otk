@@ -11,8 +11,70 @@ export const programsMigrations: FeatureMigrations = {
   }, {
     version: 2,
     sql: new URL("./migrations/programs/002.sql", import.meta.url),
+  }, {
+    version: 3,
+    sql: new URL("./migrations/programs/003.sql", import.meta.url),
   }],
 };
+
+type Scope = { kind: "program" | "project" | "other"; id: string };
+type Setting =
+  | { mode: "inherit" }
+  | { mode: "host"; template?: string }
+  | { mode: "container"; template: string };
+
+/** Server-scoped choices. No membership, templates or running instances. */
+export class ExecutionPolicyStore extends MetadataChanges<void> {
+  constructor(readonly db: OtkDb, readonly clock = Date.now) {
+    super(db);
+  }
+  execution(scope: Scope): Setting | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT mode,template FROM execution_policy WHERE scope_kind=? AND scope_id=?",
+    ).get(scope.kind, key(scope.id));
+    if (!row || row.mode === "inherit") return undefined;
+    if (row.mode === "container") {
+      return { mode: "container", template: String(row.template) };
+    }
+    return row.template === null ? { mode: "host" } : {
+      mode: "host",
+      template: String(row.template),
+    };
+  }
+  setExecution(scope: Scope, setting: Setting, tx?: StoreWrite): void {
+    this.db.write((write) => {
+      const id = key(scope.id);
+      const result = setting.mode === "inherit"
+        ? this.db.connection.prepare(
+          "DELETE FROM execution_policy WHERE scope_kind=? AND scope_id=?",
+        ).run(scope.kind, id)
+        : this.db.connection.prepare(
+          `INSERT INTO execution_policy(scope_kind,scope_id,mode,template,updated) VALUES (?,?,?,?,?)
+          ON CONFLICT(scope_kind,scope_id) DO UPDATE SET mode=excluded.mode, template=excluded.template, updated=excluded.updated
+          WHERE mode IS NOT excluded.mode OR template IS NOT excluded.template`,
+        ).run(
+          scope.kind,
+          id,
+          setting.mode,
+          setting.template === undefined ? null : key(setting.template),
+          this.clock(),
+        );
+      if (result.changes) this.changed(undefined, write);
+    }, tx);
+  }
+  listExecution(): { scope: Scope; setting: Setting }[] {
+    return this.db.connection.prepare(
+      "SELECT scope_kind,scope_id,mode,template FROM execution_policy WHERE mode <> 'inherit' ORDER BY scope_kind,scope_id",
+    ).all().map(({ scope_kind, scope_id, mode, template }) => ({
+      scope: { kind: scope_kind as Scope["kind"], id: String(scope_id) },
+      setting: mode === "container"
+        ? { mode, template: String(template) }
+        : template === null
+        ? { mode: "host" }
+        : { mode: "host", template: String(template) },
+    }));
+  }
+}
 
 interface ProgramRow {
   id: string;
@@ -31,21 +93,25 @@ function nameOf(name: string): string {
 
 /** Durable choices only; the application owns membership derivation. */
 export class ProgramStore extends MetadataChanges<{ user: string }> {
+  readonly policies: ExecutionPolicyStore;
   constructor(readonly db: OtkDb) {
     super(db);
+    this.policies = new ExecutionPolicyStore(db);
   }
   container(
     program: string,
   ): { program: string; container: boolean; template: string } | undefined {
-    const row = this.db.connection.prepare(
-      "SELECT container,template FROM program_containers WHERE program=?",
-    ).get(key(program));
-    return row &&
-      {
+    const row = this.policies.execution({
+      kind: program === "other" ? "other" : "program",
+      id: program,
+    });
+    return row && row.mode !== "inherit" && row.template !== undefined
+      ? {
         program,
-        container: row.container === 1,
-        template: String(row.template),
-      };
+        container: row.mode === "container",
+        template: row.template,
+      }
+      : undefined;
   }
   setContainer(
     program: string,
@@ -53,11 +119,14 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
     template: string,
     tx?: StoreWrite,
   ): void {
-    this.db.write(() => {
-      this.db.connection.prepare(
-        "INSERT INTO program_containers VALUES (?,?,?) ON CONFLICT(program) DO UPDATE SET container=excluded.container, template=excluded.template",
-      ).run(key(program), Number(container), key(template));
-    }, tx);
+    this.policies.setExecution(
+      {
+        kind: program === "other" ? "other" : "program",
+        id: program,
+      },
+      { mode: container ? "container" : "host", template },
+      tx,
+    );
   }
   protected override changeKey({ user }: { user: string }): string {
     return user;
@@ -117,6 +186,11 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
     if (!row) throw new Error("Unknown program");
     return row;
   }
+  hasActive(user: string, id: string): boolean {
+    return !!this.db.connection.prepare(
+      "SELECT 1 FROM programs WHERE user=? AND id=? AND dismissed=0",
+    ).get(key(user), key(id));
+  }
   rename(user: string, id: string, name: string, tx?: StoreWrite): void {
     this.db.write((scope) => {
       this.#active(user, id);
@@ -141,6 +215,11 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
       this.db.connection.prepare(
         "DELETE FROM program_members WHERE user=? AND program=?",
       ).run(user, id);
+      this.policies.setExecution(
+        { kind: "program", id },
+        { mode: "inherit" },
+        scope,
+      );
       if (!dismiss) this.#ranks(user, this.list(user).map((row) => row.id));
       this.changed({ user }, scope);
     }, tx);

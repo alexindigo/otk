@@ -5,19 +5,20 @@ export type PlacementScope = Readonly<{
   projectID?: string;
 }>;
 
-/** Reads assignment facts, not runtime availability. An unavailable explicit
- * target must not fall through to a less specific assignment. */
+/** During the singleton rollout, only registered targets can change routing.
+ * Unmaterialized policy does not activate a profile or select a lower scope. */
 export class PlacementResolver {
   constructor(
     readonly defaultInstance = "host",
-    readonly assignments: (scope: PlacementScope) => {
-      project?: string;
-      program?: string;
-    } = () => ({}),
+    readonly desiredInstance: (scope: PlacementScope) => string | undefined =
+      () => undefined,
+    readonly exists: (id: string) => boolean = (id) => id === defaultInstance,
   ) {}
 
   resolve(scope: PlacementScope): string {
-    const { project, program } = this.assignments(scope);
-    return project ?? program ?? this.defaultInstance;
+    const desired = this.desiredInstance(scope);
+    return desired !== undefined && this.exists(desired)
+      ? desired
+      : this.defaultInstance;
   }
 }
