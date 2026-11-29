@@ -11,13 +11,14 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import { highlightBlock } from "../highlight/client.ts";
+import { highlightBlock, highlightCaptureWindow } from "../highlight/client.ts";
 import { useHighlightLease } from "../highlight/context.tsx";
+import { CodeProjection, type SourceGroup } from "../highlight/lines.ts";
 import {
-  CodeProjection,
-  type SourceGroup,
-  sourceRange,
-} from "../highlight/lines.ts";
+  observeRawSource,
+  observeSourceSelection,
+  sourceSelected,
+} from "../highlight/source-demand.ts";
 import type { HighlightToken } from "../highlight/types.ts";
 import CodeGroup from "./CodeGroup.tsx";
 interface SourcePiece {
@@ -51,66 +52,24 @@ function RawSource(props: {
     return fragments;
   });
   onSettled(() => {
-    const selected = () => {
-      const selection = document.getSelection();
-      return element.contains(selection?.anchorNode || null) ||
-        element.contains(selection?.focusNode || null);
-    };
+    const selected = () => sourceSelected(element);
     const release = props.mount(selected);
-    let pinned = selected(), disposed = false;
+    let pinned = selected();
     const select = () => {
       const next = selected();
       if (next === pinned) return;
       pinned = next;
       props.onSelection();
     };
-    const demand = (rect: DOMRectReadOnly) => {
-      if (disposed) return;
-      const left = rect.left, right = rect.right;
-      const top = rect.top, bottom = rect.bottom;
-      if (right <= left || bottom <= top || !document.caretPositionFromPoint) {
-        props.onDemand();
-        return;
-      }
-      const position = document.caretPositionFromPoint(
-        (left + right) / 2,
-        (top + bottom) / 2,
-      );
-      if (
-        !position || position.offsetNode.nodeType !== Node.TEXT_NODE ||
-        !element.contains(position.offsetNode)
-      ) return;
-      const before = document.createRange();
-      before.setStart(element, 0);
-      before.setEnd(position.offsetNode, position.offset);
-      props.onDemand(
-        sourceRange(props.source, props.start + before.toString().length),
-      );
-    };
-    const intersection = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.target === element) demand(entry.intersectionRect);
-      }
-    });
-    const refresh = () => {
-      if (disposed) return;
-      intersection.unobserve(element);
-      intersection.observe(element);
-    };
-    const observer = new ResizeObserver(refresh);
-    observer.observe(element);
-    intersection.observe(element);
-    document.addEventListener("scroll", refresh, {
-      capture: true,
-      passive: true,
-    });
-    document.addEventListener("selectionchange", select);
+    const releaseDemand = observeRawSource(
+      element,
+      () => ({ text: props.source, start: props.start }),
+      (range) => props.onDemand(range),
+    );
+    const releaseSelection = observeSourceSelection(select);
     return () => {
-      disposed = true;
-      observer.disconnect();
-      intersection.disconnect();
-      document.removeEventListener("scroll", refresh, true);
-      document.removeEventListener("selectionchange", select);
+      releaseDemand();
+      releaseSelection();
       release();
     };
   });
@@ -219,13 +178,8 @@ export default function Code(
       groups: displayedGroups,
     });
   });
-  let disposed = false,
-    scheduled = false,
-    timer: ReturnType<typeof setTimeout> | undefined;
-  let generation = 0, deadline = 0;
-  let desired:
-    | { value: ReturnType<typeof input>; model: CodeProjection }
-    | undefined;
+  let disposed = false, scheduled = false;
+  let generation = 0;
   const warm = new Set<number>();
   const projections = new Map<
     number,
@@ -324,15 +278,11 @@ export default function Code(
       enqueue();
     }
   };
-  const capture = () => {
-    timer = undefined;
-    if (disposed || !desired) return;
-    if (Date.now() < deadline) {
-      schedule();
-      return;
-    }
-    const { value, model: owner } = desired;
-    desired = undefined;
+  const capture = highlightCaptureWindow(({
+    value,
+    owner,
+  }: { value: ReturnType<typeof input>; owner: CodeProjection }) => {
+    if (disposed) return;
     const id = ++generation;
     updateFocus();
     void block.capture({
@@ -364,11 +314,7 @@ export default function Code(
       projections.set(chunk.start, { owner: owner.id, tokens: chunk.tokens });
       enqueue();
     }).catch(() => {/* The shared enhancement owner retains diagnostics. */});
-  };
-  const schedule = () => {
-    if (disposed || !desired || timer !== undefined) return;
-    timer = setTimeout(capture, Math.max(0, deadline - Date.now()));
-  };
+  });
   createEffect(
     () => ({ value: input(), owner: frame().model }),
     ({ value, owner }, previous) => {
@@ -380,9 +326,7 @@ export default function Code(
         });
       }
       enqueue();
-      if (!desired) deadline = Date.now() + 50;
-      desired = { value, model: owner };
-      schedule();
+      capture.submit({ value, owner });
     },
   );
   const demand = (key: number, visible: boolean) => {
@@ -404,11 +348,10 @@ export default function Code(
   onSettled(() => {
     return () => {
       disposed = true;
-      clearTimeout(timer);
+      capture.stop();
       channel.port1.close();
       channel.port2.close();
       block.dispose();
-      desired = undefined;
       warm.clear();
       projections.clear();
       tails.clear();

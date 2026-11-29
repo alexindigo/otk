@@ -93,6 +93,21 @@ function build(
   return { parts, text, spoken, iso: `P${date}${time ? `T${time}` : ""}` };
 }
 
+/** A completed segment's recorded duration. Unknown bounds stay unknown. */
+export function segmentDuration({ start, end }: {
+  start?: number;
+  end?: number;
+}): number | undefined {
+  if (start !== undefined && end !== undefined) return Math.max(0, end - start);
+}
+
+export function segmentTime(interval: Parameters<typeof segmentDuration>[0]):
+  | TimeText
+  | undefined {
+  const duration = segmentDuration(interval);
+  return duration === undefined ? undefined : elapsed(duration);
+}
+
 /** One elapsed-time vocabulary for work, progress, idle and ETA; no timers. */
 export function elapsed(ms: number): TimeText {
   let seconds = Math.round(Math.max(0, ms) / 100) / 10;
