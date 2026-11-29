@@ -16,6 +16,7 @@ import { catalogReaders } from "./catalog-reads.ts";
 import { Messages } from "./messages.ts";
 import { messageOutput } from "./message-clock.ts";
 import { SessionLists } from "./session-lists.ts";
+import { opencodeV1IsolatedReads } from "./provider-reads.ts";
 
 /** Standalone integrations inject the same scheduler policy; no derived DB is needed. */
 export class CatalogExecutor implements ProviderReadPort {
@@ -110,6 +111,7 @@ export class CatalogExecutor implements ProviderReadPort {
               execution.priority === "interactive",
               () => scheduler.interruptIO(signal),
               lane,
+              options.warm,
             );
           const client = new Client(
             this.cfg.harness,
@@ -176,7 +178,8 @@ export class CatalogExecutor implements ProviderReadPort {
         options.priority === "user" ? "interactive" : options.priority,
         true,
         false,
-        options.optional === true,
+        options.optional === true && !opencodeV1IsolatedReads.has(kind),
+        options.warm,
       );
     } finally {
       owned.delete(controller);

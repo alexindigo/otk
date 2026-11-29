@@ -280,6 +280,12 @@ export default function Popover(props: {
           document.removeEventListener("keydown", escape, true);
         }
       };
+      // Native toggle arrives in a later task. Notify the consumer now so
+      // it can mount contents before the first paint of the open popover.
+      if (current === invocation && panel.matches(":popover-open")) {
+        setOpen(true);
+        props.onOpen?.(openedBy);
+      }
     });
   };
   onSettled(() => {
@@ -523,11 +529,8 @@ export default function Popover(props: {
               }
             }}
             onToggle={() => {
-              const visible = panel.matches(":popover-open");
-              setOpen(visible);
-              if (visible) {
-                props.onOpen?.(openedBy);
-              }
+              // Reconcile native settlement without notifying consumers twice.
+              setOpen(panel.matches(":popover-open"));
             }}
             onClick={(event) => {
               const button = (event.target as HTMLElement).closest("button");

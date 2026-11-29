@@ -7,8 +7,11 @@ import type {
   CatalogDemand,
   DirectoryCatalog,
   DirectoryCatalogKinds,
+  HarnessState,
   ServerFrame,
 } from "@otk/protocol";
+import type { IndexStore } from "../index/store.ts";
+import type { FrameSource } from "../ws/connections.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
@@ -21,7 +24,8 @@ export function registerCatalogs(
   harness: Harness,
   codecs: CatalogCodecs,
   rows: number,
-): void {
+  index?: IndexStore,
+): FrameSource | undefined {
   const port = harness.capabilities.catalogs;
   if (!port) return;
   const kinds = (value: unknown): (keyof DirectoryCatalogKinds)[] => {
@@ -164,4 +168,97 @@ export function registerCatalogs(
       return null;
     },
   });
+  if (index && harness.warmSelectedModels) {
+    return selectedModelWarmSource(
+      index,
+      (id, directory) => harness.warmSelectedModels!(id, directory),
+    );
+  }
+}
+
+/** Retain model acquisition without wire publication or first-page credit. */
+export function selectedModelWarmSource(
+  index: IndexStore,
+  warm: NonNullable<Harness["warmSelectedModels"]>,
+): FrameSource {
+  type Update = () => void;
+  const selected = new Map<string, Set<Update>>();
+  let connected = false, closed = false;
+  const listen = () => () => {};
+  const refresh = (id: string) => {
+    for (const update of selected.get(id) ?? []) update();
+  };
+  const refreshAll = () => {
+    for (const id of selected.keys()) refresh(id);
+  };
+  const stops = [
+    index.observe((entry, previous) => {
+      if (
+        entry.directory !== previous?.directory ||
+        !!entry.deleted !== !!previous?.deleted
+      ) refresh(entry.id);
+    }),
+    index.observeRemoval(refresh),
+    index.listen((frame) => {
+      // Replacement snapshots may omit a selected row without explicit removal.
+      if (frame.t === "index.snapshot") refreshAll();
+    }),
+  ];
+  return {
+    listen,
+    connection(state: HarnessState) {
+      if (closed || connected === (state === "connected")) return;
+      connected = state === "connected";
+      refreshAll();
+    },
+    close() {
+      closed = true;
+      refreshAll();
+      selected.clear();
+      for (const stop of stops) stop();
+    },
+    open(view) {
+      let id: string | undefined, directory: string | undefined;
+      let release: (() => void) | undefined, detached = false;
+      const update = () => {
+        const entry = !closed && connected && id
+          ? index.snapshotEntry(id)
+          : undefined;
+        const next = entry?.deleted ? undefined : entry?.directory;
+        if (directory === next) return;
+        release?.();
+        directory = next;
+        release = id && next ? warm(id, next) : undefined;
+      };
+      const unwatch = () => {
+        if (id === undefined) return;
+        const watchers = selected.get(id);
+        watchers?.delete(update);
+        if (watchers?.size === 0) selected.delete(id);
+        id = undefined;
+        update();
+      };
+      return {
+        listen,
+        viewChanged() {
+          if (closed || detached) return;
+          const next = view().selected;
+          if (id !== next) {
+            unwatch();
+            id = next;
+            if (id) {
+              let watchers = selected.get(id);
+              if (!watchers) selected.set(id, watchers = new Set());
+              watchers.add(update);
+            }
+          }
+          update();
+        },
+        close() {
+          detached = true;
+          unwatch();
+        },
+      };
+    },
+  };
 }

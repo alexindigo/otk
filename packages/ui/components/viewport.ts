@@ -127,7 +127,7 @@ export interface ViewportGeometry {
   /** The keyed node of the current trailing row, not a virtual spacer. */
   trailingRow?(): HTMLElement | undefined;
   /** Prefix coordinate for materialization only. Undefined while unacquired. */
-  openingTop?(): number | undefined;
+  openingTop?(anchor?: WindowAnchor): number | undefined;
 }
 export interface ViewportTarget {
   start: number;
@@ -155,9 +155,13 @@ export interface ViewportNavigation {
   align?: "center" | "nearest" | "start";
   intent?: "user";
 }
-// Observation-only callbacks can return incidental values. Only true means
-// that demand or measurement advanced the opening layout.
-type DemandListener = (demandTop?: number) => unknown;
+export interface SessionOpened {
+  source?: Attachment;
+}
+type WindowDemand = number | { source: Attachment; top: number } | null;
+// Existing observation-only callbacks may return an incidental value (e.g.
+// Array.push). Only an explicit true acknowledges progress in opening layout.
+type DemandListener = (demand?: WindowDemand) => unknown;
 type Measurement = () => unknown;
 export interface ViewportPosition {
   following(): boolean;
@@ -175,8 +179,8 @@ export interface ViewportPosition {
     apply: () => Promise<void>,
   ): Promise<void>;
   follow(): void;
-  sessionOpened(): void;
-  openingDemand(): number | null | undefined;
+  sessionOpened(input: SessionOpened): void;
+  openingDemand(): WindowDemand | undefined;
   keepAnchor(): void;
   bindTranscript(
     flow: HTMLElement,
@@ -209,7 +213,7 @@ export interface ViewportPosition {
 }
 
 type Attachment = { id: string; anchor: WindowAnchor };
-type Read = { kind: "Read"; source?: Attachment; top?: number };
+type Read = { kind: "Read"; source?: Attachment; top?: number; opening?: true };
 type Follow = { kind: "Follow"; prompt?: Attachment; opening?: true };
 type Reading = Read | Follow;
 type Command =
@@ -387,10 +391,18 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const resolve = (source?: Attachment) =>
     source && geometries.get(source.id)?.resolve(source.anchor);
   const opening = () =>
-    intent.kind === "Follow" && intent.opening ? intent : undefined;
-  const openingDemand = () => {
-    if (!opening()) return;
-    return root()?.openingTop?.() === undefined ? null : capture().maximum;
+    intent.kind !== "Navigate" && intent.opening ? intent : undefined;
+  const openingDemand = (): WindowDemand | undefined => {
+    const state = opening();
+    if (!state) return;
+    const source = state.kind === "Read" ? state.source : undefined;
+    const geometry = source ? geometries.get(source.id) : root();
+    const top = geometry?.openingTop?.(source?.anchor);
+    if (top === undefined) return null;
+    const maximum = capture().maximum;
+    return source
+      ? { source, top: Math.max(0, Math.min(top, maximum)) }
+      : maximum;
   };
   const retain = (source = anchored()) => {
     if (
@@ -524,6 +536,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       }
     });
   };
+
   const drainMeasurements = () => {
     if (measurementFrame !== undefined) cancelAnimationFrame(measurementFrame);
     measurementFrame = undefined;
@@ -539,13 +552,16 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     for (const settle of settlements) settle();
     return progressed;
   };
-  const settleOpening = (state: Follow) => {
-    // Demand materializes connected witnesses without writing position. A
-    // blocked lease waits for its next invalidation rather than spinning here.
+
+  const settleOpening = (state: Reading) => {
+    // Demand borrows the prefix model to mount the next connected witnesses;
+    // only the subsequent native sample can publish a position. A blocked
+    // lease waits for its own invalidation, not a spin in this opportunity.
     while (!disposed && opening() === state) {
       const demand = openingDemand();
       if (demand == null) {
-        // Even without keys, ordinary mount measurements can release leases.
+        // A cold/empty prefix still has ordinary mount measurements to
+        // release. Its eventual key publication will ask for demand again.
         drainMeasurements();
         return false;
       }
@@ -559,7 +575,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       for (const settle of settlements) settle();
       if (drainMeasurements()) progressed = true;
       if (progressed) continue;
-      return !leases && !!trailingRow(root());
+      return !leases &&
+        (state.kind === "Read"
+          ? resolve(state.source) !== undefined
+          : !!trailingRow(root()));
     }
     return false;
   };
@@ -581,7 +600,8 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
 
   function commit(openingOpportunity = false) {
     const initial = opening();
-    // Do not drain DOM from transactions inside framework reconciliation.
+    // Transactions can run inside the framework's own DOM reconciliation.
+    // Only its post-DOM callback (or the frame fallback) can drain more DOM.
     if (initial && !openingOpportunity) return;
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
@@ -593,7 +613,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       if (initial) {
         const ready = settleOpening(initial);
         if (opening() !== initial) return;
-        // Reconcile callbacks from this drain were already included here.
+        // Reconcile callbacks from the drain were already included here.
         postDOM = false;
         if (!ready) return;
         initial.opening = undefined;
@@ -747,7 +767,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       : facts.content;
     const old = reading();
     const before = old.kind === "Read" ? old.top ?? facts.top : facts.top;
-    const source = old.kind === "Read"
+    const source = old.kind === "Read" && !old.opening
       ? (pending ? old.source : captureAnchor() ?? old.source)
       : captureAnchor();
     const requested = typeof target === "number"
@@ -1009,7 +1029,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       retain();
       layout();
     },
-    sessionOpened() {
+    sessionOpened({ source }) {
       if (disposed) return;
       cancel();
       supersedeRange();
@@ -1018,7 +1038,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       tail = true;
       newMessages = false;
       history = Object.freeze({ exhausted: false });
-      intent = { kind: "Follow", opening: true };
+      intent = source
+        ? { kind: "Read", source, opening: true }
+        : { kind: "Follow", opening: true };
       retain();
       owner.reconcileAfterDOM();
       schedule();
@@ -1218,13 +1240,13 @@ export function followViewport(
   range?: () => void,
   insertion?: () => TranscriptInsertion | undefined,
   endAction?: () => boolean,
-  openAtTail = false,
+  opened?: SessionOpened,
 ) {
   const lease = acquireViewport(viewport), owner = lease.owner;
   const releaseFlow = owner.bindTranscript(flow, insertion);
   const releaseRange = range ? owner.subscribe(range) : () => {};
   const releaseEnd = endAction && owner.bindEnd(endAction);
-  if (openAtTail) owner.sessionOpened();
+  if (opened) owner.sessionOpened(opened);
   else owner.follow();
   return {
     following: owner.following,

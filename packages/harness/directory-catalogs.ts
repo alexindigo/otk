@@ -11,13 +11,15 @@ import type {
 import { CatalogFiles } from "./catalog-files.ts";
 import { CatalogFileWatch } from "./catalog-file-watch.ts";
 
+type Acquire<K extends keyof DirectoryCatalogKinds> = (
+  directory: string,
+  signal: AbortSignal,
+  owner: string,
+  intent: CatalogDemandIntent,
+  promotion?: AbortSignal,
+) => Promise<DirectoryCatalogKinds[K]>;
 export type CatalogContributions = {
-  [K in keyof DirectoryCatalogKinds]?: (
-    directory: string,
-    signal: AbortSignal,
-    owner: string,
-    intent: CatalogDemandIntent,
-  ) => Promise<DirectoryCatalogKinds[K]>;
+  [K in keyof DirectoryCatalogKinds]?: Acquire<K> | { read: Acquire<K> };
 };
 interface KindState {
   state: CatalogValue<unknown>;
@@ -25,6 +27,7 @@ interface KindState {
   work?: Promise<unknown>;
   intent: CatalogDemandIntent;
   acquisition?: AbortController;
+  promotion?: AbortController;
 }
 const promoted = Symbol("catalog consumer demand");
 interface Resource {
@@ -369,8 +372,14 @@ export class DirectoryCatalogs {
     kind: K,
     intent?: CatalogDemandIntent,
   ): Promise<DirectoryCatalogKinds[K]> {
-    const acquire = this.#contributions[kind];
-    if (!acquire) return Promise.reject(new Error("Catalog kind not selected"));
+    const contribution: Acquire<K> | { read: Acquire<K> } | undefined =
+      this.#contributions[kind];
+    if (!contribution) {
+      return Promise.reject(new Error("Catalog kind not selected"));
+    }
+    const acquire = typeof contribution === "function"
+      ? contribution
+      : contribution.read;
     if (
       kind === "files" && resource.fileObservers && !resource.observation &&
       (this.options.watch || this.options.watchFiles)
@@ -394,7 +403,8 @@ export class DirectoryCatalogs {
     }
     if (intent === "consumer" && item.intent === "warm") {
       item.intent = "consumer";
-      item.acquisition?.abort(promoted);
+      if (item.promotion) item.promotion.abort();
+      else item.acquisition?.abort(promoted);
     }
     if (
       kind === "files" && intent && !item.work && resource.observation?.degraded
@@ -423,6 +433,13 @@ export class DirectoryCatalogs {
           this.#publish(resource);
           const acquisition = new AbortController();
           current.acquisition = acquisition;
+          // A contribution opts in to live promotion by supplying a read
+          // object. The promotion latch is separate from cancellation.
+          const promotion = typeof contribution !== "function" &&
+              current.intent === "warm"
+            ? new AbortController()
+            : undefined;
+          current.promotion = promotion;
           const attempt = AbortSignal.any([signal, acquisition.signal]);
           try {
             const value = await acquire(
@@ -430,6 +447,7 @@ export class DirectoryCatalogs {
               attempt,
               owner,
               current.intent,
+              promotion?.signal,
             );
             attempt.throwIfAborted();
             if (!current.dirty) {
@@ -461,6 +479,7 @@ export class DirectoryCatalogs {
           } finally {
             if (current.acquisition === acquisition) {
               current.acquisition = undefined;
+              current.promotion = undefined;
             }
           }
         } while (current.dirty);

@@ -37,6 +37,8 @@ export interface EntityStateStore {
   /** Connection lost: every selector reads "none" until fresh state (D6). */
   stale(value: boolean): void;
   get(key: string): EntityState | undefined;
+  /** Borrow the accepted baseline; no presentation or second replica. */
+  values(): Iterable<EntityState>;
   readonly isStale: boolean;
   /** Reactive dependency: changes on every accepted change. */
   readonly revision: number;
@@ -44,6 +46,7 @@ export interface EntityStateStore {
   /** Evidence and stale changes, including changes with no lamp transition. */
   observeChanges(
     listener: (keys: readonly string[] | "all") => void,
+    key?: string,
   ): () => void;
   stop(): void;
 }
@@ -58,9 +61,22 @@ export function createEntityStateStore(o: {
   const known = new Map<string, ProjectStatus>();
   const listeners = new Set<(transition: EntityTransition) => void>();
   const observers = new Set<(keys: readonly string[] | "all") => void>();
+  const keyed = new Map<
+    string,
+    Set<(keys: readonly string[] | "all") => void>
+  >();
   let stale = false, stopped = false;
   const read = (k: string) => o.read()?.[k];
   const bump = () => store.update((s) => s.revision++);
+  const publish = (keys: readonly string[] | "all") => {
+    for (const observer of observers) observer(keys);
+    const groups = keys === "all"
+      ? keyed.values()
+      : keys.map((key) => keyed.get(key));
+    for (const group of groups) {
+      for (const observer of group ?? []) observer(keys);
+    }
+  };
   return {
     observe(keys, origin) {
       if (stopped) return;
@@ -94,7 +110,7 @@ export function createEntityStateStore(o: {
         });
       }
       bump();
-      for (const observer of observers) observer(keys);
+      publish(keys);
       for (const transition of transitions) {
         for (const listener of listeners) listener(transition);
       }
@@ -103,11 +119,14 @@ export function createEntityStateStore(o: {
       if (stale === value) return;
       stale = value;
       bump();
-      for (const observer of observers) observer("all");
+      publish("all");
     },
     get(k) {
       void store.state.revision;
       return read(k);
+    },
+    *values() {
+      yield* Object.values(o.read() ?? {});
     },
     get isStale() {
       void store.state.revision;
@@ -122,16 +141,22 @@ export function createEntityStateStore(o: {
         listeners.delete(listener);
       };
     },
-    observeChanges(listener) {
-      observers.add(listener);
+    observeChanges(listener, key) {
+      const group = key
+        ? keyed.get(key) ?? new Set<typeof listener>()
+        : observers;
+      if (key) keyed.set(key, group);
+      group.add(listener);
       return () => {
-        observers.delete(listener);
+        group.delete(listener);
+        if (key && !group.size) keyed.delete(key);
       };
     },
     stop() {
       stopped = true;
       listeners.clear();
       observers.clear();
+      keyed.clear();
     },
   };
 }

@@ -255,6 +255,121 @@ test("requested visible continuations resume before optional attention continuat
     await Promise.allSettled([requested, optional]);
   }
 });
+test("model warm-up and backfill wait for both the first page and request silence", async () => {
+  let now = 0;
+  const started: string[] = [];
+  const held = Promise.withResolvers<void>();
+  const promotion = new AbortController();
+  const waiting = new AbortController();
+  let wake: (() => void) | undefined;
+  const scheduler = new DigestScheduler({ ...policy, cpu: 1, parallel: 1 }, {
+    now: () => now,
+    freeMemory: () => 1000,
+    wake: () => wake?.(),
+    sleep: (_ms, signal) =>
+      new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true })
+      ),
+  });
+  scheduler.requested();
+  const read = (name: string, promotion?: AbortSignal) =>
+    scheduler.execute(
+      async (signal, execution) => {
+        started.push(name);
+        if (name === "models A") {
+          await execution.wait(held.promise, "io");
+          assertEquals(execution.priority, "interactive");
+          assertEquals(signal.aborted, false);
+        } else if (name === "models demand") {
+          assertEquals(execution.priority, "interactive");
+        }
+      },
+      new AbortController().signal,
+      "background",
+      true,
+      false,
+      true,
+      promotion,
+    );
+  const reads = [
+    read("models A", promotion.signal),
+    read("models demand", waiting.signal),
+    read("models B"),
+    read("backfill"),
+  ];
+  const tick = async () => {
+    while (await scheduler.tick()) { /* drain ready turns */ }
+  };
+  try {
+    await tick();
+    assertEquals(started, [], "no view does not bypass silence");
+    scheduler.setScope("viewer", { sessions: [] });
+    await tick();
+    assertEquals(started, [], "an empty view does not bypass silence");
+    scheduler.setScope("viewer", { sessions: [], pendingPage: true });
+    now = policy.idlems;
+    await tick();
+    assertEquals(
+      started,
+      [],
+      "request silence is not enough with a pending page",
+    );
+    scheduler.requested();
+    const idleDeadline = now + policy.idlems;
+    now++;
+    scheduler.setScope("viewer", { sessions: [], pendingPage: false });
+    now = idleDeadline - 1;
+    await tick();
+    assertEquals(started, [], "a settled page does not bypass request silence");
+    now = idleDeadline;
+    await tick();
+    assertEquals(started, ["models A"]);
+    promotion.abort();
+    scheduler.interruptIO();
+    await tick();
+    assertEquals(started, ["models A"]);
+    waiting.abort();
+    // Promotion first wakes the scheduler synchronously. Wait for the second
+    // wake, when the capacity waiter has queued its interactive continuation.
+    const queued = Promise.withResolvers<void>();
+    wake = queued.resolve;
+    await queued.promise;
+    wake = undefined;
+    await tick();
+    assertEquals(
+      started,
+      ["models A", "models demand"],
+      "demand bypasses a full optional batch budget",
+    );
+    held.resolve();
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    await tick();
+    await tick();
+    assertEquals(started, [
+      "models A",
+      "models demand",
+      "models B",
+      "backfill",
+    ]);
+    scheduler.setScope("viewer", { sessions: [] });
+    reads.push(read("models C"));
+    await tick();
+    assertEquals(started, [
+      "models A",
+      "models demand",
+      "models B",
+      "backfill",
+      "models C",
+    ]);
+    await Promise.all(reads);
+  } finally {
+    held.resolve();
+    const settled = Promise.allSettled(reads);
+    await scheduler.stop();
+    await settled;
+  }
+});
+
 test("optional transient reads share the idle and parallel entry-batch budget", async () => {
   let now = 0, starts = 0;
   const release = Promise.withResolvers<void>();

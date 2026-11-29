@@ -9,7 +9,10 @@ export {
 } from "./config.ts";
 export { opencodeV1SessionID } from "./ids.ts";
 export { opencodeV1DigestMigrations } from "./digest-migrations.ts";
-export { opencodeV1ReadCodecs } from "./provider-reads.ts";
+export {
+  opencodeV1IsolatedReads,
+  opencodeV1ReadCodecs,
+} from "./provider-reads.ts";
 export { DirectoryCatalogs } from "./catalogs.ts";
 export type {
   CatalogContributions,

@@ -133,10 +133,11 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
       const status = (
         catalog: ComposerCatalog<unknown>,
         retry: () => Promise<void>,
+        pending = "Loading...",
       ) => (
         <>
           <Show when={catalog.loading}>
-            <PickerStatus role="status">Loading...</PickerStatus>
+            <PickerStatus role="status">{pending}</PickerStatus>
           </Show>
           <Show when={catalog.error}>
             <PickerStatus>
@@ -306,8 +307,12 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                   }))}
                   selected={owner.selectedModelKey()}
                   search="Search models..."
-                  status={status(owner.state.models, owner.refreshModels)}
-                  loading={owner.state.models.loading}
+                  status={status(
+                    owner.state.models,
+                    owner.refreshModels,
+                    owner.catalogKnown() ? "Updating..." : "Loading...",
+                  )}
+                  loading={owner.state.models.loading && !owner.catalogKnown()}
                   error={owner.state.models.error}
                   header={
                     <Show when={selection().model.unavailable}>
@@ -320,7 +325,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                   control={(control) => {
                     modelPicker = control;
                   }}
-                  onOpen={() => void owner.ready()}
+                  onOpen={owner.openModels}
                   onPick={owner.chooseModel}
                   focusAfterPick={ctx.focus}
                 />

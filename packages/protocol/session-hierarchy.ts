@@ -74,12 +74,25 @@ export interface HierarchySession {
   hierarchy?: SessionHierarchyNode;
 }
 
+/** Index the ordered task records once; the first explicit claim wins. */
+export function indexHierarchyTasks(
+  tasks: readonly TaskRecord[],
+): ReadonlyMap<string, TaskRecord> {
+  const explicit = new Map<string, TaskRecord>();
+  for (const task of tasks) {
+    for (const id of task.sessions) {
+      if (!explicit.has(id)) explicit.set(id, task);
+    }
+  }
+  return explicit;
+}
+
 /** Neutral projection machinery, also usable by standalone snapshot consumers.
  * The application supplies identity, task and supervision facts. No native reads,
  * storage, UI state or second activity interpretation belongs here. */
 export function projectSessionHierarchy(
   entries: readonly HierarchySession[],
-  tasks: readonly TaskRecord[],
+  tasks: readonly TaskRecord[] | ReadonlyMap<string, TaskRecord>,
   options: {
     project?(directory: string, repoID?: string): string;
     followParent?: boolean;
@@ -91,12 +104,7 @@ export function projectSessionHierarchy(
     entry.id,
     options.project?.(entry.directory, entry.projectID) ?? entry.directory,
   ]));
-  const explicit = new Map<string, TaskRecord>();
-  for (const task of tasks) {
-    for (const id of task.sessions) {
-      if (!explicit.has(id)) explicit.set(id, task);
-    }
-  }
+  const explicit = "get" in tasks ? tasks : indexHierarchyTasks(tasks);
   type Family = Pick<SessionHierarchyNode, "familyID" | "rootID" | "ancestry">;
   const families = new Map<string, Family>();
   for (const entry of entries) {

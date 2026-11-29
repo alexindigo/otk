@@ -585,10 +585,25 @@ wire leases are exposed by
 `demand(directory,{kinds,intent},signal?)` and
 `refresh(directory,signal?,kinds?)`. Watching is passive; per-kind warm and
 consumer intents use the same acquisition owner at background and user priority.
-File demand borrows the subscription lifetime; the last subscription releases
-its file tree/watch even if a standalone choice borrower remains. Pending user
-requests keep their independent attention authority. Compatibility methods still
-borrow the same acquisition owner.
+V1 model discovery sends only `GET /config/providers` and `GET /config` for the
+requested directory to the operator-owned `harness.modelcatalogurl` companion.
+Use the same stock version, project/user config, provider environment and auth
+as the serving native, with `OPENCODE_DB=:memory:` and a distinct loopback
+listener. Redirects are rejected. Missing configuration and companion failures
+make models unavailable without sending either request to the serving native.
+
+An admitted selection can warm models as soon as its exact directory is known,
+before page-ready; a different directory or a disconnected server retires that
+lease. Worker and standalone executors use the same scheduler and native
+admission owner, with a distinct single-permit lane for model exchanges. The
+companion does not need global page-ready, request silence or digest batch
+capacity. Picker and submit demand reuse the publication or promote the same
+pending read, including an exchange already on the companion. Agents, commands
+and skills retain their prior page-ready and background admission. File demand
+borrows the subscription lifetime; the last subscription releases its file
+tree/watch even if a standalone choice borrower remains. Pending user requests
+keep their independent attention authority. Compatibility methods still borrow
+the same acquisition owner.
 
 ### Reusable digest sink
 

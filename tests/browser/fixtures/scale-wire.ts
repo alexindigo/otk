@@ -22,14 +22,14 @@ export interface ScaleFrame {
     };
   };
 }
-/** Socket identity is owned by Playwright, not inferred from application globals. */
+/** Passive capture keeps large population streams on their native transport. */
 export function scaleWire(page: Page) {
   const frames: ScaleFrame[] = [];
   let next = 0;
   page.on("websocket", (socket) => {
     const id = ++next;
     const record = (
-      direction: "sent" | "received",
+      direction: ScaleFrame["direction"],
       payload: string | Buffer,
     ) => {
       frames.push({
@@ -48,6 +48,53 @@ export function scaleWire(page: Page) {
         at: performance.now(),
         frame: { t: "socket.closed", method: "" },
       });
+    });
+  });
+  return frames;
+}
+
+/** Reload custody requires observing close even when the document is gone. */
+export async function forwardedScaleWire(page: Page) {
+  const frames: ScaleFrame[] = [];
+  let next = 0;
+  await page.routeWebSocket("**/ws", (client) => {
+    const socket = ++next, server = client.connectToServer();
+    let closed = false;
+    const record = (
+      direction: ScaleFrame["direction"],
+      payload: string | Buffer,
+    ) => {
+      frames.push({
+        socket,
+        direction,
+        at: performance.now(),
+        frame: JSON.parse(payload.toString()),
+      });
+    };
+    const close = () => {
+      if (closed) return false;
+      closed = true;
+      frames.push({
+        socket,
+        direction: "received",
+        at: performance.now(),
+        frame: { t: "socket.closed", method: "" },
+      });
+      return true;
+    };
+    client.onMessage((payload) => {
+      record("sent", payload);
+      server.send(payload);
+    });
+    server.onMessage((payload) => {
+      record("received", payload);
+      client.send(payload);
+    });
+    client.onClose((code, reason) => {
+      if (close()) server.close({ code, reason });
+    });
+    server.onClose((code, reason) => {
+      if (close()) client.close({ code, reason });
     });
   });
   return frames;

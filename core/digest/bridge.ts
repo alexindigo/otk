@@ -406,10 +406,17 @@ export class DigestBridge implements DigestPort {
     command: Command,
     signal: AbortSignal,
     reduce: (value: FromWorker) => { value: T } | undefined,
+    promotion?: AbortSignal,
   ): Promise<T> {
     signal.throwIfAborted();
     const gate = Promise.withResolvers<T>();
     const id = this.#id + 1;
+    const worker = this.#worker, run = this.#run;
+    const promote = () => {
+      if (this.#pending.has(id) && worker === this.#worker) {
+        worker?.postMessage({ t: "read.promote", run, id } satisfies ToWorker);
+      }
+    };
     const cancel = () => {
       if (command.t === "read") {
         this.#worker?.postMessage(
@@ -442,13 +449,16 @@ export class DigestBridge implements DigestPort {
     });
     try {
       this.#post(command);
+      promotion?.addEventListener("abort", promote, { once: true });
+      if (promotion?.aborted) promote();
     } catch (error) {
       this.#pending.delete(id);
       gate.reject(error);
     }
-    return gate.promise.finally(() =>
-      signal.removeEventListener("abort", abort)
-    );
+    return gate.promise.finally(() => {
+      signal.removeEventListener("abort", abort);
+      promotion?.removeEventListener("abort", promote);
+    });
   }
   async admission(
     signal: AbortSignal,
@@ -656,14 +666,16 @@ export class DigestBridge implements DigestPort {
       if (!codec) throw new Error("Provider read not selected");
       const builder = codec.create();
       let part = 0;
+      const promotion = options.warm?.aborted ? undefined : options.warm;
       return await this.#request(
         {
           t: "read",
           owner: options.owner,
           kind,
           input,
-          priority: options.priority,
-          optional: options.optional,
+          priority: options.warm?.aborted ? "user" : options.priority,
+          optional: options.warm?.aborted ? undefined : options.optional,
+          ...(promotion ? { promotable: true } : {}),
         } as ProviderReadCommand,
         signal,
         (message) => {
@@ -683,6 +695,7 @@ export class DigestBridge implements DigestPort {
           builder.append(message.value);
           if (message.last) return { value: builder.finish() };
         },
+        promotion,
       );
     } finally {
       owners.delete(controller);

@@ -763,17 +763,19 @@ the one browser presenter, whose copy consumes those same immutable bounds.
 
 Native directory catalog reads share the existing worker's feature-contributed
 transient read channel, scheduler turns, native I/O permission and publication
-credits. No second worker or durable catalog database is composed. Native
-configuration remains authoritative for its instance lifetime; native lifecycle
-and relevant catalog events invalidate demanded values. Only file discovery has
-a project filesystem watch. Catalog results never become digest commits or
-durable request receipts. The current compatibility RPCs borrow these services;
-protocol17 directory leases and client resources borrow those same services. The
-catalog feature selects open per-kind codecs through its local composition entry
-and publishes metadata plus bounded complete-kind chunks, never a concrete kind
-switch in transport. Generic request-owned leases remain releasable after their
-initial result is received; socket disposal releases them too. Connection scope
-hints retain their distinct connection-owned lifetime.
+credits. V1 model discovery alone borrows a distinct bounded lane of the same
+permission owner for its operator-configured companion. No second worker or
+durable catalog database is composed. Native configuration remains authoritative
+for its instance lifetime; native lifecycle and relevant catalog events
+invalidate demanded values. Only file discovery has a project filesystem watch.
+Catalog results never become digest commits or durable request receipts. The
+current compatibility RPCs borrow these services; protocol17 directory leases
+and client resources borrow those same services. The catalog feature selects
+open per-kind codecs through its local composition entry and publishes metadata
+plus bounded complete-kind chunks, never a concrete kind switch in transport.
+Generic request-owned leases remain releasable after their initial result is
+received; socket disposal releases them too. Connection scope hints retain their
+distinct connection-owned lifetime.
 
 Provider-backed prompt recall and attachment batches use that same transient
 read channel. Their feature-owned readers borrow the worker's existing native
