@@ -364,6 +364,7 @@ export default function ErrorSurfaces() {
             <Chips chips={draft.chips} onOpen={() => {}} onRemove={() => {}} />
             <span id="review-prompt-label">Prompt</span>
             <PromptText
+              editable
               value={draft}
               labelID="review-prompt-label"
               placeholder="Write a prompt"
