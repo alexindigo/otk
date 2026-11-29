@@ -492,6 +492,12 @@ test("projects.native-settings-follow-external-edits", {
   };
   await capture("clean");
   await name.fill("Release workspace");
+  const conflictNeighbours = [
+    name,
+    page.getByRole("textbox", { name: "Worktree startup script" }),
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ];
+  const beforeConflict = await rects(...conflictNeighbours);
   await native({ name: "Release engineering", icon: { color: "blue" } });
   await expect(name).toHaveValue("Release workspace");
   await expect(page.getByRole("button", { name: "Blue color" }))
@@ -500,6 +506,7 @@ test("projects.native-settings-follow-external-edits", {
   const toast = page.locator('.otk-toast[data-kind="conflict"]');
   const save = page.getByRole("button", { name: "Save changes", exact: true });
   await expect(marker).toBeVisible();
+  sameRects(beforeConflict, await rects(...conflictNeighbours));
   await expect(page.getByLabel("Updated project name", { exact: true }))
     .toHaveValue("Release engineering");
   await expect(toast).toHaveCount(1);

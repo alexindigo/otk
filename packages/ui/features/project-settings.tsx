@@ -160,21 +160,17 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
     editor.state.conflicts[field] ? reviewID(field) : undefined;
   const has = (field: ProjectEditField) => editor.state.fields.includes(field);
   const review = (field: ProjectEditField, label: string) => (
-    <div class="otk-project-conflict-slot">
-      <Show when={editor.state.conflicts[field]}>
-        {(conflict) => (
-          <ScrollRegion axis="y" aria-label={`${label} conflict`}>
-            <ConflictReview
-              editor={editor}
-              field={field}
-              label={label}
-              conflict={conflict()}
-              id={reviewID(field)}
-            />
-          </ScrollRegion>
-        )}
-      </Show>
-    </div>
+    <Show when={editor.state.conflicts[field]}>
+      {(conflict) => (
+        <ConflictReview
+          editor={editor}
+          field={field}
+          label={label}
+          conflict={conflict()}
+          id={reviewID(field)}
+        />
+      )}
+    </Show>
   );
   const upload = async (file: File | undefined) => {
     if (!file || !file.type.startsWith("image/")) return;
@@ -222,7 +218,7 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
         </div>
       </section>
       <div class="otk-project-availability">
-        <ScrollRegion axis="y" aria-label="Project availability">
+        <ScrollRegion axis="y" aria-label="Project settings review">
           <Show when={editor.state.availability !== "ready"}>
             <p role="status">
               {editor.state.availability === "updating"
@@ -232,6 +228,11 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 : "Current project settings are unavailable. Your edits are kept."}
             </p>
           </Show>
+          {review("name", "project name")}
+          {review("icon", "project icon")}
+          {review("color", "project color")}
+          {review("autoAccept", "auto-accept permissions")}
+          {review("startScript", "startup script")}
         </ScrollRegion>
       </div>
       <Show when={editor.state.fields.length}>
@@ -260,7 +261,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 onInput={(e) => editor.edit("name", e.currentTarget.value)}
               />
             </label>
-            {review("name", "project name")}
           </Show>
           <Show when={has("icon")}>
             <div
@@ -310,7 +310,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 </Show>
               </div>
             </div>
-            {review("icon", "project icon")}
           </Show>
           <Show when={has("color")}>
             <fieldset
@@ -359,7 +358,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 </For>
               </div>
             </fieldset>
-            {review("color", "project color")}
           </Show>
           <Show when={has("autoAccept")}>
             <SettingsToggle
@@ -370,7 +368,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
               onChange={(value) =>
                 editor.edit("autoAccept", value ? "on" : "off")}
             />
-            {review("autoAccept", "auto-accept permissions")}
           </Show>
           <Show when={has("startScript")}>
             <label>
@@ -385,7 +382,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                   editor.edit("startScript", e.currentTarget.value)}
               />
             </label>
-            {review("startScript", "startup script")}
             <div class="otk-project-startup-hints">
               <p>Runs when a new worktree is created.</p>
               <For each={editor.state.hints} keyed={(hint) => hint.variable}>
