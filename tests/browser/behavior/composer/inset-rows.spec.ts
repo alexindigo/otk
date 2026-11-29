@@ -4,6 +4,10 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import { prompt, questions, reply, seed, tool } from "../../pages/attention.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 
 test.describe("composer notice inset", () => {
   test.use({ profile: "revert-native" });
@@ -20,7 +24,9 @@ test.describe("composer notice inset", () => {
       `[data-session="${session.id}"]`,
       "session.fork",
     );
-    await expect(page.locator(".otk-fork-note")).toBeVisible();
+    const toast = page.locator(".otk-toast").filter({ hasText: /Forked from/ });
+    await expect(toast).toBeVisible();
+    await toast.locator(".otk-toast-close").focus();
     for (const width of [1440, 760]) {
       await page.setViewportSize({ width, height: 900 });
       await state.product("layout.patch", {
@@ -37,22 +43,8 @@ test.describe("composer notice inset", () => {
           "--otk-scale",
           String(Number(scale) / 100),
         );
-        const edges = await page.locator(".otk-composer-dock").evaluate(
-          (dock) => {
-            const box = (selector: string) =>
-              dock.querySelector(selector)!.getBoundingClientRect();
-            const notice = box(".otk-composer-notice-row");
-            return {
-              left: Math.abs(
-                box(".otk-composer-notice-icon").left -
-                  box(".otk-prompt-input").left,
-              ),
-              right: Math.abs(notice.right - box(".otk-send-button").right),
-            };
-          },
-        );
-        expect(edges.left).toBeLessThanOrEqual(1);
-        expect(edges.right).toBeLessThanOrEqual(1);
+        await expect(page.locator(".otk-composer-notice-row")).toHaveCount(0);
+        await expect(toast).toBeVisible();
       }
     }
     await page.screenshot({
@@ -60,6 +52,15 @@ test.describe("composer notice inset", () => {
       fullPage: true,
       animations: "disabled",
     });
+    const before = await noticeGeometry(page, [
+      ".otk-project-tabs",
+      ".otk-messages",
+      ".otk-composer",
+      ".otk-send-button",
+    ]);
+    await toast.locator(".otk-toast-close").click();
+    await expect(toast).toHaveCount(0);
+    await expectNoticeGeometry(page, before);
   });
 });
 

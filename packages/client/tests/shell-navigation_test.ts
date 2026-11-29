@@ -208,7 +208,7 @@ for (
       f.navigation.openProject(project);
       await settled();
       assertEquals(f.session.state.selection?.sessionID, selected.id);
-      assertEquals(f.navigation.state.selectionNotice, undefined);
+      assertEquals(f.reports, []);
     } finally {
       f.stop();
     }
@@ -216,7 +216,7 @@ for (
 }
 
 Deno.test("missing remembered sessions use a visible default and persist the accepted replacement", async () => {
-  const f = fixture("");
+  const f = fixture("", undefined, true, true, true);
   try {
     f.resources.receive("local", {
       t: "prefs",
@@ -236,12 +236,16 @@ Deno.test("missing remembered sessions use a visible default and persist the acc
     await settled();
     assertEquals(f.session.state.selection?.sessionID, "tstv1-selected");
     assertEquals(
-      f.navigation.state.selectionNotice,
-      'The remembered session is no longer available. Selected "tstv1-selected".',
+      f.reports.map(({ kind, title, facts }) => [kind, title, facts?.reason]),
+      [[
+        "info",
+        "The remembered session is no longer available",
+        'Selected "tstv1-selected".',
+      ]],
     );
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
     await settled();
-    assertEquals(f.navigation.state.selectionNotice, undefined);
+    assertEquals(f.reports.length, 1);
     f.navigation.observeView({
       selected: { sidecarId: "local", sessionID: "tstv1-selected" },
       directory: "/p",
@@ -450,6 +454,7 @@ function fixture(
   factory?: client.StateFactory,
   preferencesReady = true,
   autoStart = true,
+  observeReports = false,
 ) {
   const f = shellFixture({
       selected: "tstv1-selected",
@@ -513,13 +518,17 @@ function fixture(
     },
   });
   const presence = { focused: true, visible: true };
-  const forkNotes = client.createForkNotes();
+  const reports: client.OperationReport[] = [];
   const navigation = client.createShellNavigation({
     ...f,
     actions,
     guard,
     drafts,
-    forkNotes,
+    reportOperation: observeReports
+      ? (value) => {
+        reports.push(value);
+      }
+      : undefined,
     environment,
     factory,
     presence: () => presence,
@@ -536,7 +545,7 @@ function fixture(
   return {
     ...f,
     drafts,
-    forkNotes,
+    reports,
     actions,
     guard,
     navigation,
@@ -1341,7 +1350,7 @@ Deno.test("legacy session links show the compatibility notice without requesting
 });
 
 Deno.test("fork navigation preserves original drafts, notes successful forks and fences later navigation", async () => {
-  const f = fixture();
+  const f = fixture(undefined, undefined, true, true, true);
   try {
     f.drafts.writer("local/tstv1-selected")({
       ...client.emptyDraft(),
@@ -1358,7 +1367,9 @@ Deno.test("fork navigation preserves original drafts, notes successful forks and
       title: "Source",
     }, "last");
     assertEquals(f.session.state.selection?.sessionID, "tstv1-fork");
-    assertEquals(f.forkNotes.get("local/tstv1-fork"), { from: "Source" });
+    assertEquals(f.reports.map((report) => report.title), [
+      'Forked from "Source"',
+    ]);
     assertEquals(f.drafts.get("local/tstv1-fork").input, "");
     assertEquals(f.drafts.get("local/tstv1-selected").input, "Keep me");
     assertEquals(f.messages, []);
@@ -1376,7 +1387,11 @@ Deno.test("fork navigation preserves original drafts, notes successful forks and
     held.resolve(shellInfo("tstv1-late-fork"));
     await pending;
     assertEquals(f.session.state.selection?.sessionID, "tstv1-other");
-    assertEquals(f.forkNotes.get("local/tstv1-late-fork"), { from: "Source" });
+    assertEquals(f.reports.map((report) => report.title), [
+      'Forked from "Source"',
+      'Forked from "Source"',
+    ]);
+    assert(f.reports[0].occurrence !== f.reports[1].occurrence);
   } finally {
     f.stop();
   }

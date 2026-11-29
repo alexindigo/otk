@@ -38,8 +38,8 @@ export interface PromptProps {
     delivery?: import("@otk/protocol").PromptDelivery,
   ): Promise<void>;
   onStop(): Promise<void>;
-  /** A joined notice stays visible when a request takes over the input. */
-  onActivationNotice?(text: string | undefined): void;
+  /** Operation progress, read from the session feedback owner. */
+  progress?(): string | undefined;
 }
 /** An input port keeps native selection/focus owned by the prompt component. */
 export interface PromptContext extends SessionPorts {

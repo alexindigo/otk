@@ -23,7 +23,12 @@ import type {
   DialogRegistry,
   SurfaceRegistry,
 } from "../../registries/shell.ts";
-import { CubePlusIcon, PlusIcon } from "../../components/ChromeIcons.tsx";
+import {
+  CubePlusIcon,
+  PlusIcon,
+  ReconnectIcon,
+  TerminalIcon,
+} from "../../components/ChromeIcons.tsx";
 import { TabPanels, TabStrip } from "../../components/Tabs.tsx";
 import { SurfaceDisclosure } from "../../components/Disclosure.tsx";
 import ActionButton from "../../components/ActionButton.tsx";
@@ -75,34 +80,10 @@ export function registerTerminalDialog(dialogs: DialogRegistry): void {
   });
 }
 function Pane(props: { model: TerminalPanelModel; id: string }) {
-  const ports = useCommandPorts();
-  const command = `terminal.reconnect@${createUniqueId()}`;
-  ownedCommand(ports, {
-    id: command,
-    title: "Reconnect terminal",
-    description: "Terminal connection - reconnect to this terminal.",
-    category: "Terminal",
-    scope: "control",
-    run: () => props.model.select(props.id),
-  });
-  const reconnect = ports.commands.control(command, undefined, {
-    target: { label: "Terminal" },
-    shown: () => true,
-    unshown: "The terminal could not reconnect.",
-    recovery: "Check the connection and try reconnecting",
-  });
   let mount!: HTMLDivElement;
   onSettled(() => props.model.mount(props.id, mount));
   return (
     <div class="otk-terminal-pane">
-      <Show when={props.model.terminals.state.disconnected.includes(props.id)}>
-        <div class="otk-terminal-connection" role="status">
-          <span>Terminal disconnected</span>
-          <ActionButton action={reconnect}>
-            Reconnect
-          </ActionButton>
-        </div>
-      </Show>
       <div
         class="otk-terminal-mount"
         data-terminal={props.id}
@@ -293,6 +274,8 @@ function TerminalContent(
     });
   const sizeLabel = () =>
     props.box.mode === "expanded" ? "Collapse terminal" : "Expand terminal";
+  const disconnected = (id?: string) =>
+    !!id && model.terminals.state.disconnected.includes(id);
   const tabs = terminalTabs(
     () => model.terminals.state.list,
     model.title,
@@ -331,11 +314,22 @@ function TerminalContent(
             </Show>
             <TabStrip
               label="Terminals"
-              tooltip={(tab) => `Terminal ${tab.label} - switch to this shell.`}
-              marker={(tab) =>
-                model.target(tab.id) === "container"
-                  ? <CubePlusIcon marker />
-                  : undefined}
+              tooltip={(tab) =>
+                disconnected(tab.id)
+                  ? "Terminal disconnected - reconnect to this shell."
+                  : `Terminal ${tab.label} - switch to this shell.`}
+              marker={(tab) => (
+                <span class="otk-terminal-tab-indicator" aria-hidden="true">
+                  <Show
+                    when={disconnected(tab.id)}
+                    fallback={model.target(tab.id) === "container"
+                      ? <CubePlusIcon marker />
+                      : <TerminalIcon />}
+                  >
+                    <ReconnectIcon />
+                  </Show>
+                </span>
+              )}
               compact
               tabs={tabs()}
               selected={model.selectedIndex()}

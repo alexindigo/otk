@@ -236,9 +236,11 @@ test("sessions.compact-native-http-failure-one-owned-feedback", {
     action: "freeze",
   });
   await sessionContext(page, `[data-session="${s.id}"]`, "session.compact");
-  await expect(page.locator(".otk-operation-feedback .otk-control-label"))
-    .toHaveText("Checking whether this finished");
-  await expect(page.locator(".otk-operation-feedback")).toHaveCount(1);
+  const primary = page.locator(".otk-prompt [data-primary-action]");
+  await expect(primary).toHaveAccessibleDescription(
+    /Checking whether this finished/,
+  );
+  await expect(page.locator(".otk-operation-feedback")).toHaveCount(0);
   await expect(page.locator(".otk-session-error")).toHaveCount(0);
   // ERR5 gives this view one full retained presentation, not a second transient
   // copy. A native failure cause remains visible even while outcome is unknown.
@@ -251,10 +253,9 @@ test("sessions.compact-native-http-failure-one-owned-feedback", {
   await expect(
     page.locator(".otk-failure-content").filter({ hasText: "Compact refused" }),
   ).toHaveCount(1);
-  await expect(page.locator(".otk-operation-feedback"))
-    .not.toContainText("Compact refused");
-  await expect(page.locator(".otk-operation-feedback"))
-    .not.toContainText("HTTP 500");
+  await expect(primary).not.toHaveAccessibleDescription(
+    /Compact refused|HTTP 500/,
+  );
   await expect(record.locator(".otk-failure-recovery")).toHaveCount(0);
 });
 
@@ -291,9 +292,14 @@ test(
       '[data-role=assistant] [data-message-command="reply.fork"]',
     ).first().click();
     await expect(page).not.toHaveURL(new RegExp(`${original.id}$`));
-    await expect(page.locator(".otk-fork-note")).toContainText(
-      "Files are shared with the original.",
+    const forkToast = page.locator(".otk-toast").filter({
+      hasText: /Forked from/,
+    });
+    await expect(forkToast).toBeVisible();
+    await expect(forkToast.locator(".otk-toast-line")).toHaveAccessibleName(
+      /Files are shared with the original/,
     );
+    await forkToast.locator(".otk-toast-close").click();
     const fork = new URL(page.url()).hash.split("/").at(-1)!;
     await expect(page.locator("[data-role=user]")).toHaveCount(1);
     await expect(page.locator("[data-role=assistant]")).toHaveCount(1);
@@ -322,7 +328,7 @@ test(
       "Fork writes a shared file",
       "Shared file written.",
     );
-    await expect(page.locator(".otk-fork-note")).toHaveCount(0);
+    await expect(forkToast).toHaveCount(0);
     expect(await readFile(state.directory + "/fork-shared.txt", "utf8")).toBe(
       "shared\n",
     );
@@ -346,7 +352,8 @@ test(
       "session.fork",
     );
     await expect(page).not.toHaveURL(new RegExp(`${original.id}$`));
-    await expect(page.locator(".otk-fork-note")).toBeVisible();
+    await expect(forkToast).toBeVisible();
+    await forkToast.locator(".otk-toast-close").focus();
     const fullFork = new URL(page.url()).hash.split("/").at(-1)!;
     const history = await state.native<Message[]>(
       `/session/${fullFork}/message`,
@@ -359,17 +366,7 @@ test(
       String(await nativeHistoryCount(state, fullFork)),
     );
     await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
-    // The viewport's scrollbar belongs below the independent dock feedback.
-    // Its local z-order must not intercept the notice's real pointer target.
-    const dismiss = page.getByRole("button", {
-      name: "Dismiss fork note",
-      exact: true,
-    });
-    const feedbackBox = await page.locator(".otk-composer-feedback")
-      .boundingBox();
-    const inputBox = await page.locator(".otk-composer-frame").boundingBox();
-    expect(feedbackBox!.x).toBe(inputBox!.x);
-    expect(feedbackBox!.width).toBe(inputBox!.width);
+    const dismiss = forkToast.locator(".otk-toast-close");
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
       await expect(page.locator("html")).toHaveAttribute(
@@ -390,9 +387,8 @@ test(
         }),
       ).toBe(true);
     }
-    await page.getByRole("button", { name: "Dismiss fork note", exact: true })
-      .click();
-    await expect(page.locator(".otk-fork-note")).toHaveCount(0);
+    await dismiss.click();
+    await expect(forkToast).toHaveCount(0);
     await openSession(state, page, original.id);
     await expect(page.locator("textarea[name=prompt]")).toHaveValue(
       "Keep original draft",

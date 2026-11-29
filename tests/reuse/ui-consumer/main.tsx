@@ -724,7 +724,6 @@ function Consumer(): Element {
             registry={preferenceRegistry}
             prefs={prefs()}
             ready
-            error=""
             onSet={(key, value) => {
               setPrefs((previous) => ({ ...previous, [key]: value }));
               return Promise.resolve();

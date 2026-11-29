@@ -2,6 +2,7 @@
 import { sourceInventory } from "./analysis.ts";
 import { component, derivations, tail } from "./state-lint-derivation.ts";
 import { disclosures } from "./state-lint-disclosure.ts";
+import { inFlowNotices } from "./state-lint-notices.ts";
 import {
   layoutEffect,
   listener,
@@ -25,6 +26,7 @@ const rules = {
   S7: "no-imperative-notice",
   S8: "no-operation-error-sink",
   S9: "no-hand-rolled-disclosure",
+  S10: "no-unreserved-flow-notice",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -46,7 +48,11 @@ export const isViewSource = (path: string) =>
   ) &&
   !/(?:[._-](?:test|spec|generated)|\.d)\.[cm]?[jt]sx?$/.test(path);
 export const viewSources = (root?: URL) =>
-  sourceInventory({ root, directories: uiRoots, include: isViewSource });
+  sourceInventory({
+    root,
+    directories: uiRoots,
+    include: (path) => isViewSource(path) || path.endsWith(".css"),
+  });
 
 const protectedFact =
   /^(?:active(?:Project|Session|Task)|(?:selected(?:Project|Session|Task|Model|Agent)|selection)|(?:project|session|task)(?:Status|State|Rows|Count|Order)|projectSettings|unseenCount|draft(?:s|Text|Recovery|Recoveries)?|attachments|queued(?:Send|Input|Prompt)|(?:send|request|answer|submission|delivery)(?:State|Status|Pending|Error|Outcome|Ready)|work(?:Runs|Segments|State|Status|Selection|Timing)|(?:preferences?|disclosure))$/i;
@@ -111,7 +117,10 @@ type Cell = {
   notice: boolean;
 };
 
-function scan(s: ViewSource): Diagnostic[] {
+function scan(
+  s: ViewSource,
+  styles: ReadonlyMap<string, string>,
+): Diagnostic[] {
   const found = new Map<string, Diagnostic>();
   const emit = (
     rule: Rule,
@@ -669,6 +678,14 @@ function scan(s: ViewSource): Diagnostic[] {
       operation,
       "Disclosure / disclosure owner",
     ));
+  inFlowNotices(s, styles, (node, operation) =>
+    emit(
+      "S10",
+      node,
+      "Keep transient notice text in a persistent semantic slot or its notification owner.",
+      operation,
+      "indicator / reserved slot / toast",
+    ));
   return [...found.values()];
 }
 
@@ -680,7 +697,13 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
       files.set(path, new ViewSource(path, text, files));
     }
   }
-  return [...files.values()].flatMap(scan).sort((a, b) =>
+  const styles = new Map(
+    [...sources].filter(([path]) => path.endsWith(".css")),
+  );
+  return [...files.values()].flatMap((file) => scan(file, styles)).sort((
+    a,
+    b,
+  ) =>
     a.path < b.path
       ? -1
       : a.path > b.path
@@ -729,6 +752,7 @@ export function report(
     S7: 0,
     S8: 0,
     S9: 0,
+    S10: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -779,7 +803,7 @@ export function render(
 
 export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
   diagnostics.some(({ rule }) =>
-      rule === "S8" || rule === "S9" || current === "fail"
+      rule === "S8" || rule === "S9" || rule !== "S10" && current === "fail"
     )
     ? 1
     : 0;

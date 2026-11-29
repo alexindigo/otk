@@ -1347,7 +1347,6 @@ export default function SharedControls(
             <DisplayMenu
               prefs={prefs()}
               ready={ready()}
-              error=""
               registry={registry}
               onSet={onSet}
             />

@@ -205,11 +205,6 @@ export {
   type SessionTreeGroup,
   type SessionTreeRow,
 } from "./session-tree.ts";
-export {
-  createForkNotes,
-  type ForkNote,
-  type ForkNotes,
-} from "./fork-notes.ts";
 export * from "./session-summary.ts";
 export * from "./window.ts";
 export * from "./list-scopes.ts";

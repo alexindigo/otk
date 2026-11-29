@@ -152,8 +152,8 @@ test("messages.response-progress-motion-completion-interruption", {
   await work.getByRole("heading", { name: "Work log", exact: true }).hover();
   await expect(page.locator(":popover-open, dialog[open]")).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await expect(page.locator("[data-interrupt-confirmation][role=status]"))
-    .toHaveText("Esc again to interrupt");
+  await expect(page.locator("[data-interrupt-confirmation]"))
+    .toHaveAccessibleDescription(/Esc again to interrupt/);
   await page.keyboard.press("Escape");
   await expect(page.locator(".otk-response-progress")).toHaveCount(0);
   await sessionStatus(page, session.id, "idle");

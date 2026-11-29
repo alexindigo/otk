@@ -759,7 +759,7 @@ popup.showPopover();`,
   return <Show when={props.notice}><ComposerNotice onDismiss={props.onDismiss}/></Show>;
 }
 function dismiss(v: { onDismiss: () => void }) { v.onDismiss(); }`,
-    ),
+    ).filter(({ rule }) => rule === "S7"),
     [],
   );
 });
@@ -832,7 +832,8 @@ Deno.test("report and fail use identical stable diagnostics", () => {
 Deno.test("state lint scans the same production JS/TS inventory in G0 and the CLI", async () => {
   const files = await viewSources();
   const expected = [...(await uiSources()).keys()].filter(isViewSource).sort();
-  assertEquals([...files.keys()].sort(), expected);
+  assertEquals([...files.keys()].filter(isViewSource).sort(), expected);
+  assert(files.has("packages/ui/components/Prompt.css"));
   assert(files.has("web/src/main.tsx"));
   assert(files.has("packages/ui/state/shell.ts"));
   assert(files.has("packages/ui/terminal/ghostty/surface.ts"));

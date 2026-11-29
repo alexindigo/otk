@@ -2,6 +2,10 @@
 import { expect, test } from "../../fixtures/evidence.ts";
 import { messages, prompt } from "../../pages/composer.ts";
 import { send } from "../../pages/primary-action.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 import { nativeIdle } from "../../pages/transcript.ts";
 import {
   cleanup,
@@ -94,17 +98,21 @@ test("terminal.repeated-lag-shows-disconnected-and-explicit-reconnect", {
   try {
     await command(page, "printf 'kept-%s\\n' output");
     await expect(viewport(page)).toHaveAttribute("aria-label", /kept-output/);
+    const before = await noticeGeometry(page, [
+      ".otk-terminal",
+      ".otk-terminal-mount",
+      ".otk-terminal-actions",
+      ".otk-composer",
+    ]);
     lag();
     await expect.poll(() => snapshots).toBe(2);
     lag();
-    const reconnect = page.getByRole("button", {
-      name: "Reconnect",
-      exact: true,
-    });
-    await expect(
-      page.getByRole("status").filter({ hasText: "Terminal disconnected" }),
-    ).toBeVisible();
+    const reconnect = tabs(page).first();
+    await expect(reconnect).toHaveAccessibleDescription(
+      /Terminal disconnected/,
+    );
     await expect(reconnect).toBeVisible();
+    await expectNoticeGeometry(page, before);
     // The stale canvas is not an apparently usable input target.
     await expect(page.locator(".otk-terminal-mount")).toHaveAttribute(
       "inert",
@@ -126,20 +134,23 @@ test("terminal.repeated-lag-shows-disconnected-and-explicit-reconnect", {
       expect(
         await reconnect.evaluate((button) => {
           const action = button.getBoundingClientRect();
-          const label = button.previousElementSibling!.getBoundingClientRect();
+          const label = button.querySelector(".otk-terminal-tab-indicator")!
+            .getBoundingClientRect();
           return Math.abs(
             action.y + action.height / 2 - label.y - label.height / 2,
           );
         }),
       ).toBeLessThan(0.5);
-      await evidence.attach("terminal-disconnected-" + theme, {
-        body: await page.screenshot(),
-        contentType: "image/png",
+      await page.screenshot({
+        path: evidence.outputPath("notice-terminal-" + theme + ".png"),
+        animations: "disabled",
       });
     }
     await reconnect.click();
     await expect.poll(() => snapshots).toBe(3);
-    await expect(reconnect).toHaveCount(0);
+    await expect(reconnect).not.toHaveAccessibleDescription(
+      /Terminal disconnected/,
+    );
     await command(page, "printf 'reconnected-%s\\n' shell");
     await expect(viewport(page)).toHaveAttribute(
       "aria-label",
@@ -148,10 +159,14 @@ test("terminal.repeated-lag-shows-disconnected-and-explicit-reconnect", {
     lag();
     await expect.poll(() => snapshots).toBe(4);
     lag();
-    await expect(reconnect).toBeVisible();
+    await expect(reconnect).toHaveAccessibleDescription(
+      /Terminal disconnected/,
+    );
     await tabs(page).first().click();
     await expect.poll(() => snapshots).toBe(5);
-    await expect(reconnect).toHaveCount(0);
+    await expect(reconnect).not.toHaveAccessibleDescription(
+      /Terminal disconnected/,
+    );
   } finally {
     await cleanup(state, id);
   }

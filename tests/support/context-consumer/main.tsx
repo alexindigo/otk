@@ -179,7 +179,6 @@ ui.dialogs.register({
       <DisplayMenu
         prefs={DEFAULT_PREFS}
         ready
-        error=""
         onSet={() => Promise.resolve()}
       />
     </>
