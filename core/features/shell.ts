@@ -4,12 +4,13 @@ import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { nativeEffect, nativeExecution } from "../requests/policies.ts";
 import { completionReceipt, submissionReceipt } from "./session-receipts.ts";
+import { sessionCapability } from "./session-capability.ts";
 
-export function register(rpc: RpcRegistry, harness: Harness): void {
-  const termination = harness.capabilities["shell.terminate"];
-  if (termination) {
+export function register(rpc: RpcRegistry, standalone?: Harness): void {
+  if (!standalone || standalone.capabilities["shell.terminate"]) {
     const receipt = completionReceipt("shell-terminated");
     rpc.register("shell.terminate", {
+      legacyCapability: "shell.terminate",
       execution: {
         ...nativeExecution((p: { sessionID: string }) => ({
           sessionID: p.sessionID,
@@ -20,17 +21,23 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
         sessionID: sessionID(p)!,
         shellID: text(p, "shellID")!,
       }),
-      handler: (ctx, { sessionID, shellID }) =>
-        nativeEffect(ctx, async (operation) => {
+      handler: (ctx, { sessionID, shellID }) => {
+        const termination = sessionCapability(
+          ctx,
+          sessionID,
+          "shell.terminate",
+        );
+        return nativeEffect(ctx, async (operation) => {
           await termination.terminate(sessionID, shellID, operation);
           return null;
-        }, receipt),
+        }, receipt);
+      },
     });
   }
-  const capability = harness.capabilities.shell;
-  if (!capability) return;
+  if (standalone && !standalone.capabilities.shell) return;
   const receipt = submissionReceipt("shell-settled");
   rpc.register("session.shell", {
+    legacyCapability: "shell",
     execution: nativeExecution(
       (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
       receipt,
@@ -54,11 +61,13 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
           : {}),
       };
     },
-    handler: (ctx, input) =>
-      nativeEffect(
+    handler: (ctx, input) => {
+      const capability = sessionCapability(ctx, input.sessionID, "shell");
+      return nativeEffect(
         ctx,
         (operation) => capability.shell(input, operation),
         receipt,
-      ),
+      );
+    },
   });
 }

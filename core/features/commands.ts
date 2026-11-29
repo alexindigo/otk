@@ -4,6 +4,7 @@ import type { PromptPart } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { promptParts } from "./prompt-parts.ts";
+import { sessionCapability } from "./session-capability.ts";
 import {
   nativeEffect,
   nativeExecution,
@@ -15,16 +16,21 @@ import {
   submissionReceipt,
 } from "./session-receipts.ts";
 
-export function register(rpc: RpcRegistry, harness: Harness): void {
-  const capability = harness.capabilities.commands;
-  if (!capability) return;
+export function register(rpc: RpcRegistry, standalone?: Harness): void {
+  if (standalone && !standalone.capabilities.commands) return;
   const receipt = submissionReceipt("command-settled");
   rpc.register("commands.list", {
+    legacyCapability: "commands",
     execution: readExecution((id: string) => ({ sessionID: id })),
     params: (p) => sessionID(p)!,
-    handler: (ctx, id) => capability.listCommands(id, ctx.execution?.signal),
+    handler: (ctx, id) =>
+      sessionCapability(ctx, id, "commands").listCommands(
+        id,
+        ctx.execution?.signal,
+      ),
   });
   rpc.register("session.command", {
+    legacyCapability: "commands",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -75,11 +81,13 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
           : {}),
       };
     },
-    handler: (ctx, input) =>
-      nativeEffect(
+    handler: (ctx, input) => {
+      const capability = sessionCapability(ctx, input.sessionID, "commands");
+      return nativeEffect(
         ctx,
         (operation) => capability.command(input, operation),
         receipt,
-      ),
+      );
+    },
   });
 }

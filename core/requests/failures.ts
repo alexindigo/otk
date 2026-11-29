@@ -26,6 +26,8 @@ export function operationDiagnostic(
       cause.failure.facts?.reason ?? cause.failure.code
     : cause instanceof FailureCause
     ? cause.cause ?? cause
+    : cause instanceof HarnessError
+    ? cause.cause ?? cause
     : cause;
   const line = (value: string) =>
     // deno-lint-ignore no-control-regex
@@ -130,7 +132,8 @@ export function publicFailure(
         : undefined),
       ...(cause instanceof OperationFailure ? { outcome: cause.outcome } : {}),
       ...(cause instanceof HarnessError &&
-          (cause.code === "method" || cause.code === "params")
+          (cause.code === "method" || cause.code === "params" ||
+            cause.code === "capability")
         ? { outcome: "rejected" as const }
         : {}),
     },

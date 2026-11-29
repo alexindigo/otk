@@ -6,6 +6,7 @@ import type { StoreWrite } from "@otk/store";
 import type { ContentSession } from "@otk/protocol";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import type { RpcContext } from "../ws/registry.ts";
+import { capability, sessionCapability } from "./session-capability.ts";
 import {
   assertUncontestedRecovery,
   nativeEffect,
@@ -24,12 +25,12 @@ import {
 
 export function register(
   rpc: RpcRegistry,
-  harness: Harness,
+  standalone?: Harness,
   created?: (directory: string, tx?: StoreWrite) => void,
 ): void {
-  const archive = harness.capabilities.sessionArchive;
-  if (archive) {
+  if (!standalone || standalone.capabilities.sessionArchive) {
     rpc.register("session.archive", {
+      legacyCapability: "sessionArchive",
       execution: nativeExecution(
         (p: { sessionID: string }) => ({
           sessionID: p.sessionID,
@@ -43,16 +44,17 @@ export function register(
         }
         return { sessionID: sessionID(p)!, archived: p.archived };
       },
-      handler: (ctx, p) =>
-        nativeEffect(
+      handler: (ctx, p) => {
+        const archive = sessionCapability(ctx, p.sessionID, "sessionArchive");
+        return nativeEffect(
           ctx,
           (operation) => archive.archive(p.sessionID, p.archived, operation),
           archivedReceipt,
-        ),
+        );
+      },
     });
   }
-  const actions = harness.capabilities.sessionActions;
-  if (!actions) return;
+  if (standalone && !standalone.capabilities.sessionActions) return;
   const compacted = completionReceipt("session-compacted"),
     deleted = completionReceipt("session-deleted");
   const finish = (ctx: RpcContext, value: ContentSession): ContentSession =>
@@ -63,6 +65,7 @@ export function register(
       }, createdReceipt.encode)
       : (created?.(value.directory), value);
   rpc.register("session.compact", {
+    legacyCapability: "sessionActions",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -83,13 +86,16 @@ export function register(
         },
       };
     },
-    handler: (ctx, p) =>
-      nativeEffect(ctx, async (operation) => {
+    handler: (ctx, p) => {
+      const actions = sessionCapability(ctx, p.sessionID, "sessionActions");
+      return nativeEffect(ctx, async (operation) => {
         await actions.compact(p.sessionID, p.model, operation);
         return null;
-      }, compacted),
+      }, compacted);
+    },
   });
   rpc.register("session.fork", {
+    legacyCapability: "sessionActions",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -117,12 +123,13 @@ export function register(
       through: p.through === undefined ? undefined : text(p, "through"),
     }),
     async handler(ctx, p) {
-      requireSessionSource(ctx, p.sessionID);
+      const target = ctx.sessionTarget(p.sessionID);
+      const actions = capability(target, "sessionActions");
       const session = await nativeEffect(
         ctx,
         (operation) =>
           actions.fork(p.sessionID, p.through, operation).then((value) =>
-            admitCreated(ctx, value)
+            admitCreated(target, value)
           ),
         createdReceipt,
       );
@@ -130,6 +137,7 @@ export function register(
     },
   });
   rpc.register("session.delete", {
+    legacyCapability: "sessionActions",
     execution: {
       ...nativeExecution(
         (id: string) => ({ sessionID: id, resource: "lifetime" }),
@@ -147,13 +155,16 @@ export function register(
         ),
     },
     params: (p) => sessionID(p)!,
-    handler: (ctx, id) =>
-      nativeEffect(ctx, async (operation) => {
+    handler: (ctx, id) => {
+      const actions = sessionCapability(ctx, id, "sessionActions");
+      return nativeEffect(ctx, async (operation) => {
         await actions.remove(id, operation);
         return null;
-      }, deleted),
+      }, deleted);
+    },
   });
   rpc.register("session.rename", {
+    legacyCapability: "sessionActions",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({
@@ -200,6 +211,7 @@ export function register(
       return { sessionID: id, title };
     },
     handler: async (ctx, p) => {
+      const actions = sessionCapability(ctx, p.sessionID, "sessionActions");
       await ctx.execution?.checkpoint(
         renameIntent.kind,
         renameIntent.encode(p),

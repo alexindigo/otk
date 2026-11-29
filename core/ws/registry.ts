@@ -15,7 +15,12 @@ import type {
 } from "../requests/types.ts";
 import type { OwnershipMap, SessionAdmission } from "../index/ownership.ts";
 import { SessionReads } from "../index/session-reads.ts";
-import type { InstanceRegistry } from "../instances.ts";
+import { type InstanceRegistry, resolveSessionInstance } from "../instances.ts";
+
+export interface SessionTarget {
+  readonly harness: Harness;
+  readonly sessionAdmission?: SessionAdmission;
+}
 
 /** Shared resources; features own their validation and operation handlers. */
 export interface RpcContext {
@@ -25,6 +30,7 @@ export interface RpcContext {
   execution?: RequestExecution;
   readonly sessionAdmission?: SessionAdmission;
   readonly sessionReads: SessionReads;
+  sessionTarget(sessionID: string): SessionTarget;
   sessionMetadata?(sessionID: string): IndexMetadata | undefined;
   sessionDirectory(sessionID: string): Promise<string>;
   sessionDirectories(
@@ -44,6 +50,9 @@ export interface RequestLifetime {
   publish?(frame: import("@otk/protocol").ServerFrame): void;
 }
 export interface RpcDefinition<P, R> {
+  /** Preserve legacy method absence with one harness. With several, the
+   * handler validates the resolved target instead of the default harness. */
+  legacyCapability?: CapabilityName;
   // Validation owns P. Policy factories consume it without widening handlers.
   execution?: RpcExecutionPolicy<NoInfer<P>, R>;
   cancelled?(
@@ -63,7 +72,9 @@ export class RpcRegistry {
   readonly context: RpcContext;
   sessionAdmission?: SessionAdmission;
   #sessionReads: SessionReads;
+  #sessions?: { instances: InstanceRegistry; ownership: OwnershipMap };
   #policies = new Map<string, RpcExecutionPolicy<never, unknown>>();
+  #legacyCapabilities = new Map<string, CapabilityName>();
   constructor(
     harness: Harness | (() => Harness),
     store: OtkDb,
@@ -89,12 +100,14 @@ export class RpcRegistry {
         return sessionReads();
       },
       store,
+      sessionTarget: (id) => this.#target(id),
       sessionMetadata: (id) => this.metadata?.(id),
       sessionDirectories: (ids, signal) => this.#directories(ids, signal),
       sessionDirectory: async (id) => (await this.#directories([id]))[id],
     };
   }
   bindSessions(instances: InstanceRegistry, ownership: OwnershipMap): void {
+    this.#sessions = { instances, ownership };
     this.sessionAdmission = ownership.scope(instances.default.publication());
     this.#sessionReads = new SessionReads(
       () => ({
@@ -104,6 +117,30 @@ export class RpcRegistry {
       instances,
       ownership,
     );
+  }
+  #target(id: string): SessionTarget {
+    if (!this.#sessions) {
+      return {
+        harness: this.context.harness,
+        sessionAdmission: this.sessionAdmission,
+      };
+    }
+    const { instances, ownership } = this.#sessions;
+    const instance = resolveSessionInstance(instances, ownership, id);
+    if (!instance?.publication().active()) {
+      const failure = new HarnessError(
+        "session",
+        "That session is no longer available.",
+      );
+      failure.cause = new Error(
+        `No available owner has admitted session ${id}`,
+      );
+      throw failure;
+    }
+    return {
+      harness: instance.harness,
+      sessionAdmission: ownership.scope(instance.publication()),
+    };
   }
   async #directories(
     ids: readonly string[],
@@ -222,17 +259,29 @@ export class RpcRegistry {
       },
     );
     if (definition.execution) this.#policies.set(method, definition.execution);
+    if (definition.legacyCapability) {
+      this.#legacyCapabilities.set(method, definition.legacyCapability);
+    }
   }
   policy(method: string): RpcExecutionPolicy<never, unknown> | undefined {
     return this.#policies.get(method);
   }
   methods(): string[] {
-    return [...this.#handlers.keys()];
+    return [...this.#handlers.keys()].filter((method) =>
+      this.#available(method)
+    );
+  }
+  #available(method: string): boolean {
+    const capability = this.#legacyCapabilities.get(method);
+    return !capability || (this.#sessions?.instances.size ?? 1) > 1 ||
+      !!this.context.harness.capabilities[capability];
   }
   prepare(method: string, value: unknown): PreparedRequest {
     const params = object(value);
     const prepare = this.#handlers.get(method);
-    if (!prepare) throw new HarnessError("method", `Unknown method: ${method}`);
+    if (!prepare || !this.#available(method)) {
+      throw new HarnessError("method", `Unknown method: ${method}`);
+    }
     return prepare(params);
   }
   async dispatch(
