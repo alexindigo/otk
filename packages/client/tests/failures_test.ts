@@ -6,9 +6,22 @@ import {
   errorFeedback,
   FailurePresenter,
   failureValue,
+  feedbackError,
   notificationFailure,
+  operationFailure,
+  operationFailureNote,
   RequestFailure,
 } from "../mod.ts";
+
+Deno.test("a reveal failure keeps the supplied read cause in operation Details", () => {
+  const reason = "The requested message page is no longer available";
+  const cause = feedbackError({ kind: "error", text: reason });
+  const note = operationFailureNote(operationFailure(cause, {
+    facts: { actionLabel: "Revealing messages" },
+  }))!;
+  assertEquals(note.title, "Revealing messages failed");
+  assertEquals(notificationFailure(note)?.details, reason);
+});
 
 Deno.test("attachment errors carry file identity through the app's presentation owner", () => {
   const value = attachmentFailure(

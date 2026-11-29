@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomID } from "./identity.ts";
-import type { FailureFacts } from "./requests.ts";
+import type { FailureFacts, PublicFailure } from "./requests.ts";
 /** Summary-only projection. Credential-bearing prose stays diagnostic; no raw view is introduced. */
 export function publicFailureReason(
   reason: string,
@@ -12,6 +12,20 @@ export function publicFailureReason(
       credentials.some((value) => value && reason.includes(value))
     ? "The native reason contains credential data and is not shown"
     : reason;
+}
+
+/** Every operation has diagnostic detail, even when its raw cause is private. */
+export function operationFailureDetail(
+  failure: PublicFailure,
+  source: "browser" | "server" = "server",
+): string {
+  return publicFailureReason(
+    failure.facts?.details?.trim() ||
+      failure.facts?.reason?.trim() ||
+      (source === "browser"
+        ? `The browser could not complete the operation (${failure.code}).`
+        : `The server could not complete the operation (${failure.code}).`),
+  );
 }
 /** Only the producer can select public facts; generic boundaries never read Error.message. */
 export class FailureCause extends Error {
