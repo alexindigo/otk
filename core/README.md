@@ -395,8 +395,11 @@ store migrations and feature registrations through
 that same composition with `InstanceRegistry.standalone(backend)`. The registry
 holds the sole descriptor and runtime, exposed by `instances.default`. Its
 generation and startup status describe the adapter lifetime, not the native
-connection. The optional fourth `{ upgrade(store) }` port runs after the
+connection. The optional fourth `{ upgrades }` list runs in order after the
 user-data schemas are composed and before feature construction/backend startup.
+Only the registered instance that owns a transition, running its target kind,
+can run that upgrade. Plugin storage uses the instance ID; existing instances
+keep their frozen kind-based namespaces without rewriting their stored keys.
 Main injects the native codec into the application-owned atomic beta.1 reference
 upgrade; alternate backends need not supply it. The schema runner stays
 SQL-only. Subprocess fixtures launch `main.ts` directly.

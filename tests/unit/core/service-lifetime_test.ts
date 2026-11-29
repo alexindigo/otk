@@ -21,6 +21,7 @@ import { bounded } from "../../support/resources.ts";
 import { StoppedError } from "@otk/protocol";
 import { cfg, fixture } from "./support.ts";
 import { startApplication } from "../../../application.ts";
+import type { InstanceRuntime } from "../../../core/instances.ts";
 import { createOpencodeV2Upgrade } from "../../../core/features/opencode-v2-upgrade.ts";
 // @deno-types="npm:@types/ws@8.18.1"
 import WebSocket from "ws";
@@ -53,6 +54,124 @@ function harness(overrides: Partial<Harness["core"]> = {}): Harness {
     },
   };
 }
+
+test("current plugin schema reopens in the legacy scope and isolates new same-kind instances", async () => {
+  const root = await fixture(), settings = cfg();
+  settings.state.path = root;
+  settings.server.port = 0;
+  settings.auth.type = "none";
+  const kind = "opencode-v2-server";
+  // Frozen schema and namespace from before instance scoping.
+  const previous = new OtkDb(root, [{
+    feature: "plugin-storage",
+    migrations: [{
+      version: 1,
+      sql: `CREATE TABLE plugin_storage (
+        namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+        PRIMARY KEY (namespace, key)
+      ) WITHOUT ROWID;`,
+    }],
+  }], settings.storage);
+  try {
+    previous.connection.prepare("INSERT INTO plugin_storage VALUES(?,?,?)")
+      .run(kind, "same/key", "legacy");
+  } finally {
+    previous.close();
+  }
+
+  for (
+    const [id, legacy, expected, write] of [
+      ["host", true, "legacy", undefined],
+      ["one", false, undefined, "first"],
+      ["two", false, undefined, "second"],
+      ["one", false, "first", undefined],
+      ["host", true, "legacy", undefined],
+    ] as const
+  ) {
+    const backend = harness({ kind });
+    backend.storage = (storage) => {
+      assertEquals(storage.get("same/key"), expected, id);
+      assertEquals(
+        storage.scan({ prefix: "", limit: 10 }),
+        expected === undefined ? [] : [{ key: "same/key", value: expected }],
+      );
+      if (write !== undefined) storage.set("same/key", write);
+    };
+    const app = await startApplication(
+      settings,
+      new InstanceRegistry({
+        id,
+        kind,
+        ...(legacy ? { pluginNamespace: kind } : {}),
+      }, backend),
+      root,
+    );
+    await app.stop();
+  }
+});
+
+test("application awaits upgrades in order only for the registered transition owner and kind", async () => {
+  const root = await fixture(), settings = cfg();
+  settings.state.path = root;
+  settings.server.port = 0;
+  settings.auth.type = "none";
+  const kind = "opencode-v1";
+  const events: string[] = [];
+  const backend = harness({
+    kind,
+    start() {
+      events.push("start");
+      return Promise.resolve();
+    },
+  });
+  backend.storage = () => events.push("storage");
+  const instances = new InstanceRegistry({
+    id: "host",
+    kind,
+    upgradeOwner: "host",
+  }, backend);
+  const options = {
+    signal: new AbortController().signal,
+    upgrades: [
+      {
+        owner: "host",
+        kind,
+        async run(_store: OtkDb, owner: InstanceRuntime) {
+          assertStrictEquals(owner, instances.default);
+          await Promise.resolve();
+          events.push("first");
+        },
+      },
+      {
+        owner: "secondary",
+        kind,
+        run() {
+          throw new Error("foreign owner");
+        },
+      },
+      {
+        owner: "host",
+        kind: "opencode-v2-server",
+        run() {
+          throw new Error("wrong transition");
+        },
+      },
+      {
+        owner: "host",
+        kind,
+        run() {
+          events.push("second");
+        },
+      },
+    ],
+  };
+  const app = await startApplication(settings, instances, root, options);
+  try {
+    assertEquals(events, ["first", "second", "storage", "start"]);
+  } finally {
+    await app.stop();
+  }
+});
 
 for (
   const phase of [
@@ -116,6 +235,7 @@ for (
     const instances = new InstanceRegistry({
       id: "host",
       kind: "opencode-v2-server",
+      upgradeOwner: "host",
     }, backend);
     const runtime = instances.default;
     backend.storage = () => {
@@ -135,19 +255,25 @@ for (
     try {
       const starting = startApplication(settings, instances, root, {
         signal: lifetime.signal,
-        upgrade: async (store) => {
-          db = store;
-          db.connection.exec(
-            "INSERT INTO session_seen(user, session, time) VALUES('local','opcv1-ses_one',1)",
-          );
-          await createOpencodeV2Upgrade({
-            start: () => runtime.startBeforeCore("digest", digest),
+        upgrades: [
+          {
+            owner: "host",
+            kind: "opencode-v2-server",
+            run(store) {
+              db = store;
+              db.connection.exec(
+                "INSERT INTO session_seen(user, session, time) VALUES('local','opcv1-ses_one',1)",
+              );
+            },
+          },
+          createOpencodeV2Upgrade({
+            ...digest,
             read: digest.read as DigestPort["read"],
           }, {
             source: (id) => id.startsWith("opcv1-") ? id.slice(6) : undefined,
             target: (id) => `opcv2-${id}`,
-          })(store);
-        },
+          }),
+        ],
       });
       if (phase === "stop") {
         const app = await starting;
