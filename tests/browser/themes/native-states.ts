@@ -119,18 +119,24 @@ export async function nativeStates({
         await page.keyboard.press("Escape");
       }
     }
-    await page.locator("[data-role=assistant] .otk-text").first().click({
-      button: "right",
+    const reply = page.locator('[data-role="assistant"]').filter({
+      hasText: "Quiet automatic reply completed",
     });
-    await page.locator(':popover-open [data-context-command="reply.usage"]')
-      .click();
+    const usage = reply.locator(".otk-turn-usage :popover-open");
     for (const theme of themes) {
       await paint(theme);
-      await expect(page.locator(".otk-usage-breakdown tbody tr").first())
+      // As in the usage matrix, CDP capture and theme changes can dismiss
+      // a preview. Acquire the same native reply through its real context
+      // action for each frame, not a still-mounted or stale ledger.
+      await reply.locator(".otk-text").click({ button: "right" });
+      await page.locator(':popover-open [data-context-command="reply.usage"]')
+        .click();
+      await expect(usage.locator(".otk-usage-breakdown tbody tr").first())
         .toBeVisible();
       await shot(`native-reply-usage-${theme.id}`);
+      if (await usage.isVisible()) await page.keyboard.press("Escape");
+      await expect(usage).toHaveCount(0);
     }
-    await page.keyboard.press("Escape");
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       sessionID: "tstv1-native-interrupt",

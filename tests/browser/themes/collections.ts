@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CDPSession, Page } from "@playwright/test";
+import type { CDPSession, Locator, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
+import type { Preferences } from "@otk/protocol";
 import type { TestState } from "../fixtures/test-state.ts";
 import type { wire } from "../fixtures/wire.ts";
-import { promptFooterControls } from "../../support/prompt-footer.ts";
+import { controlledRegion } from "../contracts/disclosure-contract.ts";
+import { composerSettings, liveButtons } from "../pages/prompt-footer.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
-import { fixedContent } from "./content.ts";
-import { accessoryGeometry } from "../../support/control-geometry.ts";
+import { fixedContent, workReply } from "./content.ts";
 import {
   expectPrimaryBlocked,
   expectRuleThree,
   send,
 } from "../pages/primary-action.ts";
 import {
-  openLatestWork,
+  openWork,
   revealAcquired as reveal,
+  revealTool,
   workPanel,
 } from "../pages/transcript.ts";
 
@@ -60,29 +62,54 @@ export async function composerAccessories(
     "true",
   );
   await expect(page.locator(".otk-right-panel")).not.toBeVisible();
+  const owners = new Set<string>();
   for (const width of [600, 800, 1280, 1920]) {
     await page.setViewportSize({ width, height: 1000 });
+    await frames(page);
+    const settings = await composerSettings(page);
+    owners.add(settings.mode === "full" ? "inline" : "folded");
+    const [agent] = settings.pickers;
+    await page.mouse.move(1, 1);
+    await settings.frame.locator("textarea[name=prompt]").focus();
     for (const mode of ["normal", "focus", "hover"]) {
-      // Exercise this composer's public trigger, not an earlier hidden panel's
-      // Select that happens to share the generic control class.
-      const control = page.locator(".otk-agent-picker > button");
-      await expect(control).toBeVisible();
-      if (mode === "focus") await control.focus();
-      if (mode === "hover") await control.hover();
+      if (mode === "focus") await agent.focus();
+      if (mode === "hover") {
+        await settings.frame.locator("textarea[name=prompt]").focus();
+        await agent.hover();
+      }
       await frames(page);
-      const values = await page.evaluate(accessoryGeometry) as {
-        icon: number[];
-        gaps: number[];
-      }[];
-      expect(values.length).toBeGreaterThanOrEqual(2);
-      for (const value of values) {
-        expect(value.icon).toEqual([16, 16]);
-        expect(Math.max(...value.gaps) - Math.min(...value.gaps))
+      if (mode === "focus") await expect(agent).toBeFocused();
+      else await expect(agent).not.toBeFocused();
+      expect(await agent.evaluate((el) => el.matches(":hover")))
+        .toBe(mode === "hover");
+      for (const picker of settings.pickers) {
+        await expect(picker).toBeVisible();
+        const icon = picker.locator(".otk-control-accessory svg");
+        await expect(icon).toBeVisible();
+        const value = await icon.evaluate((el) => {
+          const control = el.closest("button")!, s = getComputedStyle(control);
+          const r = control.getBoundingClientRect();
+          const i = el.getBoundingClientRect();
+          return {
+            icon: [i.width, i.height],
+            gaps: [
+              i.top - r.top - parseFloat(s.borderTopWidth),
+              r.bottom - i.bottom - parseFloat(s.borderBottomWidth),
+              r.right - i.right - parseFloat(s.borderRightWidth),
+            ],
+          };
+        });
+        const label = await picker.getAttribute("aria-label");
+        const description = `${theme.id}/${width}/${mode}: ${label}`;
+        expect(value.icon, description).toEqual([16, 16]);
+        expect(Math.max(...value.gaps) - Math.min(...value.gaps), description)
           .toBeLessThanOrEqual(1);
       }
     }
     await shot(`composer-accessories-${theme.id}-${width}`);
+    await settings.close();
   }
+  expect([...owners].sort()).toEqual(["folded", "inline"]);
   await page.setViewportSize({ width: 1280, height: 657 });
   await page.locator(".otk-corner-left").click();
   await page.locator(".otk-corner-right").click();
@@ -219,31 +246,145 @@ async function nativeInput(page: Page) {
     return result;
   });
 }
-async function footer(page: Page, count: number) {
-  await expect(page.locator(promptFooterControls)).toHaveCount(count);
-  await frames(page);
-  const g = await page.locator(".otk-prompt-actions").evaluate(
-    (el, selector) => {
-      const r = el.getBoundingClientRect(),
-        controls = Array.from(document.querySelectorAll(selector)),
-        rects = controls.map((e) => e.getBoundingClientRect());
-      return {
-        centres: rects.map((r) => r.y + r.height / 2),
-        order: controls.map((e) => e.getAttribute("aria-label")?.split(":")[0]),
-        inside:
-          rects.every((b) =>
-            b.width > 0 && b.left >= r.left - .5 && b.right <= r.right + .5
-          ) && el.scrollWidth <= el.clientWidth,
-      };
-    },
-    promptFooterControls,
+type ComposerSettings = Awaited<ReturnType<typeof composerSettings>>;
+const settingOrder = ["Auto-approve", "Agent", "Model", "Variant"];
+const actionOrder = ["Attach files", "Open terminal"];
+
+async function footer(settings: ComposerSettings) {
+  const { frame, toolbar, group, mode } = settings;
+  const folded = mode !== "full";
+  const controls = toolbar.locator(`${liveButtons}:not([popover] *)`);
+  const names = (els: Element[]) =>
+    els.map((el) => el.getAttribute("aria-label")?.split(":")[0]);
+  expect(await controls.evaluateAll(names)).toEqual([
+    ...(folded ? ["Next message settings"] : settingOrder),
+    ...(mode === "collapsed" ? ["More actions"] : actionOrder),
+    "Send",
+  ]);
+  if (mode !== "collapsed") {
+    for (
+      const [key, name] of [["attach", "Attach files"], [
+        "terminal",
+        "Open terminal",
+      ]]
+    ) {
+      await expect(
+        toolbar.locator(`[data-overflow-key="${key}"]`).getByRole(
+          "button",
+          { name, exact: true },
+        ),
+      ).toBeVisible();
+    }
+  }
+  await expect(
+    toolbar.locator(".otk-prompt-send-slot > [data-primary-action]"),
+  ).toHaveAttribute("aria-label", "Send");
+  const row = await controls.evaluateAll((els) => {
+    const toolbar = els[0].closest(".otk-prompt-actions")!;
+    const r = toolbar.getBoundingClientRect();
+    return {
+      controls: els.map((el) => {
+        const { y, width, left, right, height } = el.getBoundingClientRect();
+        return { y, width, left, right, height };
+      }),
+      bounds: { left: r.left, right: r.right },
+      scroll: toolbar.scrollWidth - toolbar.clientWidth,
+    };
+  });
+  const centres = row.controls.map((b) => b.y + b.height / 2);
+  expect(Math.max(...centres) - Math.min(...centres)).toBeLessThanOrEqual(.5);
+  expect(row.scroll).toBeLessThanOrEqual(0);
+  let previous = row.bounds.left;
+  for (const b of row.controls) {
+    expect(b.width).toBeGreaterThan(0);
+    expect(b.left).toBeGreaterThanOrEqual(previous - .5);
+    expect(b.right).toBeLessThanOrEqual(row.bounds.right + .5);
+    previous = b.right;
+  }
+  // Edit prompt moved above the toolbar; prove its corner and Send alignment
+  // there rather than making its centre match the footer's centre.
+  const pencil = frame.locator(".otk-prompt-corner").getByRole("button", {
+    name: "Edit prompt",
+    exact: true,
+  });
+  await expect(pencil).toBeVisible();
+  const corner = await pencil.evaluate((el) => {
+    const b = el.getBoundingClientRect(), frame = el.closest(".otk-composer")!;
+    const f = frame.getBoundingClientRect(), css = getComputedStyle(frame);
+    return {
+      right: b.right,
+      delta: Math.abs(
+        b.top - f.top - parseFloat(css.borderTopWidth) -
+          (f.right - b.right - parseFloat(css.borderRightWidth)),
+      ),
+    };
+  });
+  expect(corner.delta).toBeLessThanOrEqual(1);
+  expect(Math.abs(corner.right - row.controls.at(-1)!.right))
+    .toBeLessThanOrEqual(.5);
+
+  const settingsButtons = group.locator(
+    `:scope > ${liveButtons}, :scope > .otk-popover > ${liveButtons}`,
   );
-  expect(g.centres).toHaveLength(count);
-  expect(Math.max(...g.centres) - Math.min(...g.centres)).toBeLessThanOrEqual(
-    .5,
-  );
-  expect(g.inside).toBe(true);
-  return g;
+  expect(await settingsButtons.evaluateAll(names)).toEqual(settingOrder);
+  if (folded) {
+    const boxes = await settingsButtons.evaluateAll((els) =>
+      els.map((el) => {
+        const { width, left, right, top, bottom } = el.getBoundingClientRect();
+        return { width, left, right, top, bottom };
+      })
+    );
+    const bounds = (await group.boundingBox())!;
+    let bottom = bounds.y;
+    for (const b of boxes) {
+      expect(b.width).toBeGreaterThan(0);
+      expect(b.left).toBeGreaterThanOrEqual(bounds.x - .5);
+      expect(b.right).toBeLessThanOrEqual(bounds.x + bounds.width + .5);
+      expect(b.top).toBeGreaterThanOrEqual(bottom - .5);
+      expect(b.bottom).toBeLessThanOrEqual(bounds.y + bounds.height + .5);
+      bottom = b.bottom;
+    }
+  }
+}
+
+async function wholeSettings(settings: ComposerSettings) {
+  const model = settings.pickers[1];
+  for (
+    const selector of [".otk-composer-provider", ".otk-composer-model-name"]
+  ) {
+    const label = model.locator(selector);
+    await expect(label).toBeVisible();
+    expect(await label.evaluate((el) => el.clientWidth)).toBeGreaterThan(0);
+  }
+  const live = await settings.group.evaluate((el) => ({
+    width: el.getBoundingClientRect().width,
+    labels: Array.from(el.querySelectorAll(
+      ".otk-picker-label, .otk-control-value-label, .otk-composer-model > span",
+    )).filter((label) => label.clientWidth !== 0).map((label) => ({
+      name: label.textContent,
+      client: label.clientWidth,
+      source: label.scrollWidth,
+    })),
+  }));
+  expect(live.labels.length).toBeGreaterThanOrEqual(3);
+  for (const label of live.labels) {
+    expect(label.source - label.client, label.name ?? "setting label")
+      .toBeLessThanOrEqual(.5);
+  }
+  const fit = await settings.geometry();
+  if (settings.mode === "full") {
+    expect(Math.abs(fit.face - live.width)).toBeLessThanOrEqual(1);
+  } else {
+    // The expanded group belongs to the popover; no truncated inline copy.
+    await expect(
+      settings.toolbar.getByRole("group", {
+        name: "Next message settings",
+        exact: true,
+      }).and(settings.toolbar.locator(".otk-prompt-context:not([popover] *)")),
+    )
+      .toHaveCount(0);
+  }
+  return { ...fit, live };
 }
 export async function collections456(input: Inputs) {
   const { state, page, cdp, themes, native, content, scenes, paint, shot } =
@@ -329,19 +470,30 @@ export async function collections456(input: Inputs) {
         await prompt.focus();
         await composerAccessories(page, theme, shot);
         await prompt.focus();
-        const empty = await nativeInput(page);
         await expect(prompt).toHaveCSS("outline-style", "none");
         await expect(page.locator(".otk-composer")).toHaveCSS(
           "border-color",
           await token(page, "--otk-action-focus"),
         );
-        expect(empty.height).toBe(48);
+        expect((await nativeInput(page)).height).toBe(48);
         await expectPrimaryBlocked(
           send(page),
           "Write a message",
         );
-        await footer(page, 8);
+        const emptySettings = await composerSettings(page);
+        await footer(emptySettings);
+        await emptySettings.close();
         await shot(`composer-empty-${theme.id}-1280`);
+
+        // 2.175 centers the fresh-session composer as it grows. Exercise the
+        // unchanged fixed-bottom resize contract in a docked conversation.
+        await nativePage(restored.id);
+        await expect(page.getByText("Restored visual choice", { exact: true }))
+          .toBeVisible();
+        await prompt.fill("");
+        await prompt.focus();
+        const empty = await nativeInput(page);
+        expect(empty.height).toBe(48);
         for (let n = 1; n <= 14; n++) {
           if (n > 1) await page.keyboard.press("Shift+Enter");
           await page.keyboard.insertText(`Draft line ${n}`);
@@ -389,6 +541,8 @@ export async function collections456(input: Inputs) {
         await page.locator(".otk-editor footer button:last-child").click();
         await expect(prompt).toHaveValue(lines(4));
         expect((await nativeInput(page)).height).toBe(96);
+        await prompt.fill("");
+        await nativePage(composer.id);
         await prompt.fill("Measure all available footer controls");
         const model = page.locator(".otk-model-picker > button"),
           variant = page.locator(".otk-variant-picker > button");
@@ -491,7 +645,9 @@ export async function collections456(input: Inputs) {
                 getComputedStyle(el.closest("button")!).color
             ),
         ).toBe(true);
-        await footer(page, 8);
+        const chosenSettings = await composerSettings(page);
+        await footer(chosenSettings);
+        await chosenSettings.close();
         await shot(`composer-chosen-${theme.id}-1280`);
         await page.locator(".otk-agent-picker > button").click();
         await page.locator(
@@ -502,32 +658,25 @@ export async function collections456(input: Inputs) {
             "color",
             "rgb(18, 171, 239)",
           );
-        const chevrons = await page.locator(
-          ".otk-prompt-context > .otk-popover > button",
-        ).evaluateAll((els) =>
-          els.map((el) => {
-            const a = el.querySelector("span")!.getBoundingClientRect(),
-              b = el.querySelector("svg")!.getBoundingClientRect();
-            return {
-              label: el.getAttribute("aria-label"),
-              delta: Math.abs(a.y + a.height / 2 - b.y - b.height / 2),
-            };
-          })
-        );
-        expect(chevrons.map((c) => c.label)).toEqual([
+        const reviewerSettings = await composerSettings(page);
+        const labels = [
           "Agent: Reviewer",
           "Model: Second fixture provider Scripted with variants",
           "Variant: High",
-        ]);
-        for (const c of chevrons) expect(c.delta).toBeLessThanOrEqual(.5);
-        expect(
-          await page.locator(
-            ".otk-composer-provider:not([inert] *),.otk-composer-model-name:not([inert] *)",
-          )
-            .evaluateAll((els) =>
-              els.every((el) => el.scrollWidth <= el.clientWidth)
-            ),
-        ).toBe(true);
+        ];
+        for (const [i, picker] of reviewerSettings.pickers.entries()) {
+          await expect(picker).toHaveAttribute("aria-label", labels[i]);
+          const delta = await picker.evaluate((el) => {
+            const a = el.querySelector(".otk-control-value-label")!
+                .getBoundingClientRect(),
+              b = el.querySelector(".otk-control-accessory svg")!
+                .getBoundingClientRect();
+            return Math.abs(a.y + a.height / 2 - b.y - b.height / 2);
+          });
+          expect(delta).toBeLessThanOrEqual(.5);
+        }
+        await wholeSettings(reviewerSettings);
+        await reviewerSettings.close();
         for (
           const [kind, key] of [["agent", "reviewer"], [
             "model",
@@ -616,10 +765,43 @@ export async function collections456(input: Inputs) {
             expect(geometry.inside && geometry.shared).toBe(true);
             expect(geometry.centre).toBeLessThanOrEqual(.5);
             expect(geometry.icon).toBe(geometry.common);
+            const persistedFavourite = (since: number, saved: boolean) =>
+              expect.poll(() =>
+                input.traffic.received.slice(since).some((frame) =>
+                  frame.t === "prefs" &&
+                  (frame.prefs as Preferences)["models.favourite"].some(
+                      (model) =>
+                        model.provider === "fake2" &&
+                        model.model === "scripted",
+                    ) === saved
+                )
+              ).toBe(true);
+            let since = input.traffic.received.length;
             await action.click();
-            await expect(page.locator(".otk-model-picker h3").first())
+            await persistedFavourite(since, true);
+            // The preference publication can replace the picker projection.
+            // Capture and remove the saved favourite from the current picker.
+            const openModel = async () => {
+              if (await trigger.getAttribute("aria-expanded") === "false") {
+                await trigger.click();
+              }
+              await expect(panel).toBeVisible();
+            };
+            await openModel();
+            // The selected option stays pinned after the regrouping, but
+            // its heading only renders in the scroll window. Reveal the top.
+            const list = panel.getByRole("listbox", { name: "Choose model" });
+            await list.hover();
+            await page.mouse.wheel(0, -10_000);
+            await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBe(
+              0,
+            );
+            await expect(panel.locator("h3").first())
               .toHaveText("Favourites");
-            await expect(row.locator(".otk-picker-name small")).toHaveText(
+            await expect(
+              panel.getByRole("group", { name: "Favourites" })
+                .locator(".otk-picker-name small"),
+            ).toHaveText(
               "Second fixture provider",
             );
             const favouritePointer = await selectionGeometry({
@@ -648,7 +830,14 @@ export async function collections456(input: Inputs) {
               ),
             ).toBe(geometry.common);
             await shot(`composer-favourite-${theme.id}-1280`);
-            await row.locator(".otk-picker-action").click();
+            await openModel();
+            since = input.traffic.received.length;
+            await row.getByRole("button", {
+              name: "Remove Scripted with variants from favourites",
+              exact: true,
+            }).click();
+            await persistedFavourite(since, false);
+            await openModel();
           }
           await shot(`composer-picker-${kind}-${theme.id}-1280`);
           await page.keyboard.press("Escape");
@@ -662,18 +851,19 @@ export async function collections456(input: Inputs) {
         await expect.poll(async () =>
           (await page.locator(".otk-project-inbox").boundingBox())!.width
         ).toBe(300);
-        for (
-          const [width, truncated] of [[1180, false], [1060, true]] as const
-        ) {
+        for (const width of [1180, 1060]) {
           await page.setViewportSize({ width, height: 657 });
           await frames(page);
+          const settings = await composerSettings(page);
+          const g = await wholeSettings(settings);
           await test.info().attach(
             `composer-responsive-geometry-${theme.id}-${width}`,
             {
               body: JSON.stringify(
-                await page.locator(".otk-composer-model-name:not([inert] *)")
+                await settings.pickers[1].locator(".otk-composer-model-name")
                   .evaluate((
                     el,
+                    fit,
                   ) => ({
                     name: el.textContent,
                     client: el.clientWidth,
@@ -687,31 +877,36 @@ export async function collections456(input: Inputs) {
                       document.querySelector(selector)!.getBoundingClientRect()
                         .width
                     ),
-                  })),
+                    fit,
+                  }), g),
               ),
               contentType: "application/json",
             },
           );
-          expect(
-            await page.locator(".otk-composer-provider:not([inert] *)")
-              .evaluate((el) => el.scrollWidth > el.clientWidth),
-          ).toBe(true);
-          expect(
-            await page.locator(".otk-composer-model-name:not([inert] *)")
-              .evaluate((el) => el.scrollWidth > el.clientWidth),
-          ).toBe(truncated);
-          await footer(page, 8);
+          await footer(settings);
           await shot(`composer-responsive-${theme.id}-${width}`);
+          await settings.close();
         }
         for (const width of [1280, 1060]) {
           await page.setViewportSize({ width, height: 657 });
-          const before = await page.locator(
-            ".otk-prompt-context > .otk-popover > button",
-          ).evaluateAll((els) =>
-            els.map((el) => el.getBoundingClientRect().left)
-          );
+          await frames(page);
+          const settings = await composerSettings(page);
+          const positions = () =>
+            Promise.all(
+              settings.pickers.map((picker) =>
+                picker.evaluate((el) => {
+                  const r = el.getBoundingClientRect();
+                  return [r.left, r.top, r.width, r.height];
+                })
+              ),
+            );
+          const before = await positions();
           for (const on of [false, true, false]) {
-            const toggle = page.locator(".otk-auto-approve-toggle");
+            const toggle = settings.group.getByRole("button", {
+              name: "Auto-approve",
+              exact: true,
+            });
+            await expect(toggle).toBeVisible();
             if (await toggle.getAttribute("aria-pressed") !== String(on)) {
               await toggle.click();
               await page.getByRole("menuitem", {
@@ -719,7 +914,9 @@ export async function collections456(input: Inputs) {
                 exact: true,
               }).click();
             }
-            await prompt.click();
+            // A pointer click on the prompt would light-dismiss folded settings.
+            await page.mouse.move(1, 1);
+            await prompt.focus();
             await expect(toggle).toHaveAttribute("aria-pressed", String(on));
             await expect(toggle).toHaveAttribute("aria-label", "Auto-approve");
             expect(
@@ -741,24 +938,11 @@ export async function collections456(input: Inputs) {
                 )
               ),
             ).toBe(false);
-            expect((await footer(page, 8)).order).toEqual([
-              "Auto-approve",
-              "Agent",
-              "Model",
-              "Variant",
-              "Attach files",
-              "Open terminal",
-              "Edit prompt",
-              "Send",
-            ]);
-            expect(
-              await page.locator(".otk-prompt-context > .otk-popover > button")
-                .evaluateAll((els) =>
-                  els.map((el) => el.getBoundingClientRect().left)
-                ),
-            ).toEqual(before);
+            await footer(settings);
+            expect(await positions()).toEqual(before);
             await shot(`composer-auto-${on}-${theme.id}-${width}`);
           }
+          await settings.close();
         }
         await page.setViewportSize({ width: 1280, height: 657 });
         const image = await page.evaluate(() => {
@@ -830,10 +1014,15 @@ export async function collections456(input: Inputs) {
         // A same-tab reload keeps the explicitly selected variant, even
         // when its value is identical to the agent default.
         await nativePage(composer.id, true);
-        await expect(variant).toHaveAttribute("aria-label", "Variant: High");
-        await expect(variant).not.toHaveClass(/is-applied/);
-        await expect(page.locator(".otk-agent-picker > button"))
+        const reloaded = await composerSettings(page);
+        await expect(reloaded.pickers[2]).toHaveAttribute(
+          "aria-label",
+          "Variant: High",
+        );
+        await expect(reloaded.pickers[2]).not.toHaveClass(/is-applied/);
+        await expect(reloaded.pickers[0])
           .toHaveAttribute("aria-label", "Agent: Reviewer");
+        await reloaded.close();
         for (
           const [agent, label, choice] of [["plan", "Plan", "Low"], [
             "build",
@@ -841,38 +1030,44 @@ export async function collections456(input: Inputs) {
             "High",
           ]]
         ) {
-          await page.locator(".otk-agent-picker > button").click();
-          await page.locator(
+          const before = await composerSettings(page);
+          await before.pickers[0].click();
+          await before.group.locator(
             `.otk-agent-picker [data-picker-key=${agent}] .otk-picker-option`,
           ).click();
-          await expect(page.locator(".otk-composer-agent:not([inert] *)"))
+          const after = await composerSettings(page);
+          await expect(after.pickers[0].locator(".otk-composer-agent"))
             .toHaveText(label);
-          await expect(page.locator(".otk-variant-picker > button > span"))
-            .toHaveText(choice);
+          await expect(after.pickers[2]).toHaveAttribute(
+            "aria-label",
+            new RegExp(`^Variant: ${choice}(?:,|$)`),
+          );
           await shot(`composer-${agent}-${theme.id}-1280`);
+          await after.close();
         }
         await nativePage(restored.id);
-        for (const kind of ["agent", "model", "variant"]) {
-          await expect(page.locator(`.otk-${kind}-picker > button`)).not
-            .toHaveClass(/is-applied/);
+        const restoredSettings = await composerSettings(page);
+        for (const picker of restoredSettings.pickers) {
+          await expect(picker).not.toHaveClass(/is-applied/);
         }
-        await expect(page.locator(".otk-variant-picker > button"))
+        await expect(restoredSettings.pickers[2])
           .toHaveAttribute("aria-label", "Variant: High");
-        await expect(page.locator(".otk-composer-provider:not([inert] *)"))
+        const restoredModel = restoredSettings.pickers[1];
+        await expect(restoredModel.locator(".otk-composer-provider"))
           .toHaveText(
             "Second fixture provider",
           );
-        await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
+        await expect(restoredModel.locator(".otk-composer-model-name"))
           .toHaveText(
             "Scripted with variants",
           );
-        await expect(page.locator(".otk-composer-provider:not([inert] *)"))
+        await expect(restoredModel.locator(".otk-composer-provider"))
           .toHaveCSS(
             "color",
             applied,
           );
         expect(
-          await model.evaluate((el) => {
+          await restoredModel.evaluate((el) => {
             const provider = el.querySelector(".otk-composer-provider")!,
               name = el.querySelector(".otk-composer-model-name")!,
               a = provider.getBoundingClientRect(),
@@ -883,13 +1078,14 @@ export async function collections456(input: Inputs) {
           }),
         ).toBe(true);
         await shot(`composer-restored-${theme.id}-1280`);
+        await restoredSettings.close();
       });
     }
   });
   const select = async (name: string) => {
     await page.setViewportSize({ width: 1280, height: 900 });
-    // These renderer sweeps explicitly choose open work/helper bodies.
-    await openLatestWork(page);
+    // D74: Work is scoped to its reply. Opening it in the conversation being
+    // left cannot prepare a renderer scene. The reading scene opens its own.
     await state.product("prefs.set", { key: "expandDelegation", value: true });
     // Each fixed source owns its disclosure input. The files scene expands
     // changes; later scenes retain the legacy default instead of inheriting it.
@@ -1092,15 +1288,29 @@ export async function collections456(input: Inputs) {
         lease: state.lease.lease,
         action: "fail",
       });
-      await expect(page.locator(".otk-takeover-notice [role=alert]"))
-        .toHaveCount(1);
+      // D87: the pending state stays with the takeover, but the settled
+      // failure is reported once by Notifications.
+      const failureName = kind === "question"
+        ? /^Sending answer failed:/
+        : /^Sending response failed:/;
+      const failure = page.getByRole("region", { name: "Notifications" })
+        .locator(".otk-toast")
+        .filter({ has: page.getByRole("alert", { name: failureName }) });
+      const alert = failure.getByRole("alert", { name: failureName });
+      await expect(alert).toHaveCount(1);
+      await expect(dock.locator("[role=alert]")).toHaveCount(0);
       for (const theme of themes) {
         await paint(theme);
-        await expect(page.locator(".otk-takeover-notice")).not.toContainText(
-          "/secret/path",
-        );
+        await expect(alert).toBeVisible();
+        await expect(alert).toHaveAccessibleName(/OTK has no further details/);
+        await expect(failure).not.toContainText("/secret/path");
         await shot(`takeover-failure-${kind}-${theme.id}-1280`);
       }
+      await failure.getByRole("button", {
+        name: "Dismiss notification",
+        exact: true,
+      }).click();
+      await expect(failure).toHaveCount(0);
     }
   });
   await test.step("5/public-joined-notice-and-fork", async () => {
@@ -1108,6 +1318,38 @@ export async function collections456(input: Inputs) {
       scenes + "/?scene=notices&server=" + encodeURIComponent(state.url),
     );
     await expect(page.locator("main")).toHaveAttribute("data-ready", "true");
+    const rollbackFailure = async () => {
+      const name = /^Rolling back conversation failed:/;
+      const card = page.getByRole("region", { name: "Notifications" })
+        .locator(".otk-toast")
+        .filter({ has: page.getByRole("alert", { name }) });
+      const alert = card.getByRole("alert", { name });
+      await expect(alert).toHaveCount(1);
+      await expect(alert).toHaveAccessibleName(
+        /The requested rollback is no longer available/,
+      );
+      const details = card.getByRole("button", {
+        name: "Details",
+        exact: true,
+      });
+      await expect(details).toHaveAttribute("aria-expanded", "false");
+      await details.click();
+      await expect(card.locator(".otk-toast-details")).toContainText(
+        "The requested rollback is no longer available",
+      );
+      await details.click();
+      await expect(details).toHaveAttribute("aria-expanded", "false");
+      return card;
+    };
+    const dismissFailure = async (
+      card: Awaited<ReturnType<typeof rollbackFailure>>,
+    ) => {
+      await card.getByRole("button", {
+        name: "Dismiss notification",
+        exact: true,
+      }).click();
+      await expect(card).toHaveCount(0);
+    };
     for (const theme of themes) {
       await paint(theme);
       let baseline: { row: number; notice: number; icon: number[] } | undefined;
@@ -1155,18 +1397,10 @@ export async function collections456(input: Inputs) {
             await expect(restore).toBeEnabled();
             await expect(dismiss).toBeEnabled();
           }
-          if (mode === "error") {
-            await expect(group).toHaveAttribute("role", "alert");
-            await expect(group).toContainText(
-              "Rolling back conversation failed",
-            );
-            const details = group.locator(".otk-record-group-toggle");
-            await details.click();
-            await expect(group.locator(".otk-failure-reason")).toHaveText(
-              "The requested rollback is no longer available",
-            );
-            await details.click();
-          }
+          const failure = mode === "error"
+            ? await rollbackFailure()
+            : undefined;
+          await expect(group).not.toHaveAttribute("role", "alert");
           expect(
             await group.evaluate((el) => {
               const r = el.getBoundingClientRect(),
@@ -1177,6 +1411,19 @@ export async function collections456(input: Inputs) {
           ).toBe(true);
           await expectRuleThree(page);
           await shot(`joined-${mode}-${theme.id}-1280`);
+          if (failure) await dismissFailure(failure);
+          continue;
+        }
+        if (mode === "notice-error") {
+          // D87 no longer draws an inline operation-error row. Prove the
+          // unique owned alert and its disclosure without moving the composer.
+          await expect(page.locator(".otk-composer-notice")).toHaveCount(0);
+          const before = await nativeInput(page);
+          const failure = await rollbackFailure();
+          expect(await nativeInput(page)).toEqual(before);
+          await expectRuleThree(page);
+          await shot(`joined-${mode}-${theme.id}-1280`);
+          await dismissFailure(failure);
           continue;
         }
         await expect(page.locator(".otk-composer-notice")).toHaveCount(1);
@@ -1224,29 +1471,6 @@ export async function collections456(input: Inputs) {
         );
         expect(g.icon).toEqual([g.row, g.row]);
         expect(g.iconOffset).toBe(0);
-        if (mode === "notice-error") {
-          const failure = page.locator(
-            ".otk-composer-notice .otk-failure-content",
-          );
-          await expect(
-            failure.locator(".otk-failure-signal, .otk-disclosure-icon"),
-          )
-            .toHaveCount(0);
-          await expect(failure.locator(".otk-composer-notice-icon svg"))
-            .toHaveCSS(
-              "color",
-              await token(page, "--otk-danger"),
-            );
-          await expect(failure.locator(".otk-record-row-label")).toContainText(
-            "The requested rollback is no longer available",
-          );
-          const details = failure.getByRole("button", { name: "Details" });
-          await expect(details).toHaveAttribute("aria-expanded", "false");
-          await details.click();
-          await expect(failure.locator(".otk-failure-detail-body"))
-            .toBeVisible();
-          await details.click();
-        }
         expect(g.text).toBeLessThanOrEqual(.5);
         expect(g.joined, `${theme.id}/${mode} joined frames`).toBe(true);
         expect(g.contentInset, `${theme.id}/${mode} shared content inset`)
@@ -1254,10 +1478,6 @@ export async function collections456(input: Inputs) {
         await expectRuleThree(page);
         if (mode === "notice-pending") {
           await expect(page.locator(".otk-composer-notice [role=status]"))
-            .toHaveCount(1);
-        }
-        if (mode === "notice-error") {
-          await expect(page.locator(".otk-composer-notice [role=alert]"))
             .toHaveCount(1);
         }
         if (mode === "fork") {
@@ -1288,6 +1508,17 @@ export async function collections456(input: Inputs) {
   });
   await test.step("6/public-content", async () => {
     await state.product("prefs.set", { key: "genericToolOutput", value: true });
+    // D74: a recorded call belongs to its own reply's Work log, even when
+    // several replies in the fixture publish the same kind of tool.
+    const rowFor = async (id: string, selector: string) => {
+      const row = await revealTool(page, selector, await workReply(page, id));
+      await row.scrollIntoViewIfNeeded();
+      return row;
+    };
+    const target = (panel: Locator, tool?: string) =>
+      panel.locator(".otk-work-run").filter({
+        has: page.locator(tool ? `[data-tool=${tool}]` : "[data-tool]"),
+      }).locator(".otk-work-run-preview > .otk-chrome-meta:first-child");
     for (
       const name of [
         "tools",
@@ -1327,38 +1558,51 @@ export async function collections456(input: Inputs) {
             );
           }
           if (name === "disclosures") {
-            const toggle = page.locator(".otk-tool-toggle");
-            await expect(page.locator(".otk-tool-body .otk-code")).toHaveCount(
+            const row = await rowFor("disclosure", "[data-tool=read]");
+            const toggle = row.locator(".otk-tool-toggle");
+            await expect(row.locator(".otk-tool-body .otk-code")).toHaveCount(
               0,
             );
             await toggle.click();
-            await expect(page.locator(".otk-code")).toContainText(
+            await expect(row.locator(".otk-code")).toContainText(
               "foldedSecret",
             );
             await shot(`tool-disclosed-${theme.id}-1280`);
             await toggle.click();
             await expect(toggle).toHaveAttribute("aria-expanded", "false");
-            await expect(page.locator(".otk-tool-body")).toHaveCount(0);
+            await expect(row.locator(".otk-tool-body")).toHaveCount(0);
             await shot(`tool-folded-${theme.id}-1280`);
           }
           if (name === "metadata") {
-            const rows = await page.locator(
+            const panel = await openWork(await workReply(page, "metadata"));
+            // D74 groups adjacent completed searches in one Work run. A
+            // folded run's zero rendered rows says nothing about the counts.
+            const group = panel.getByRole("button", {
+              name: "Search 2 searches",
+              exact: true,
+            });
+            await group.click();
+            await expect(group).toHaveAttribute("aria-expanded", "true");
+            const rows = (await controlledRegion(group)).locator(
               "[data-tool=search] .otk-tool-toggle",
-            ).allTextContents();
-            expect(rows).toHaveLength(2);
-            expect(rows[0]).not.toContain("0 matches");
-            expect(rows[0]).not.toContain("*");
-            expect(rows[1]).toContain("0 matches");
-            await page.locator("[data-tool=patch] .otk-tool-toggle").click();
-            await expect(page.locator("[data-tool=patch] .otk-diff"))
+            );
+            await expect(rows).toHaveCount(2);
+            await expect(rows.nth(0)).not.toContainText("0 matches");
+            await expect(rows.nth(0)).not.toContainText("*");
+            await expect(rows.nth(1).locator(".otk-tool-brief"))
+              .toHaveText("0 matches");
+            const patch = await rowFor("metadata", "[data-tool=patch]");
+            await patch.locator(".otk-tool-toggle").click();
+            await expect(patch.locator(".otk-diff"))
               .toHaveAttribute("aria-label", "Change Path not reported");
-            await expect(page.locator("[data-tool=patch] .otk-tool-target"))
+            await expect(target(panel, "patch"))
               .toHaveText("Path not reported");
-            await page.locator("[data-tool=external] .otk-tool-toggle").click();
-            const output = page.locator("[data-tool=external] pre");
+            const external = await rowFor("metadata", "[data-tool=external]");
+            await external.locator(".otk-tool-toggle").click();
+            const output = external.locator("pre");
             expect((await output.innerText()).split("\n")).toHaveLength(15);
             await expect(
-              page.locator("[data-tool=external] .otk-output-toggle"),
+              external.locator(".otk-output-toggle"),
             ).toHaveCount(0);
           }
           if (name === "facts") {
@@ -1366,10 +1610,11 @@ export async function collections456(input: Inputs) {
             await page.locator(
               ".otk-agent-picker [data-picker-key=action] .otk-picker-option",
             ).click();
-            await page.locator("[data-tool=external] .otk-tool-toggle").click();
-            await expect(page.locator("[data-tool=task] .otk-tool-target"))
+            const external = await rowFor("facts", "[data-tool=external]");
+            await external.locator(".otk-tool-toggle").click();
+            await expect(target(workPanel(page), "task"))
               .toHaveText("Unknown agent");
-            await expect(page.locator("[data-tool=external] small")).toHaveText(
+            await expect(external.locator("small")).toHaveText(
               "Output truncated.",
             );
             const agent = page.locator("[data-reply-source] .otk-entity-pill");
@@ -1405,72 +1650,94 @@ export async function collections456(input: Inputs) {
           }
           if (name === "tools") {
             for (
-              const tool of [
-                "bash",
-                "read",
-                "search",
-                "fetch",
-                "skill",
-                "external",
-              ]
+              const [tool, replies] of [
+                ["bash", [0]],
+                ["read", [1]],
+                // Native directory `read` is the public `search` list result.
+                ["search", [2, 3, 4]],
+                ["fetch", [5]],
+                ["skill", [6]],
+                ["external", [7]],
+              ] as const
             ) {
               const selector =
                 `[data-tool=${tool}][data-tool-status=completed]`;
-              await reveal(page, selector + " .otk-tool-toggle");
-              const rows = page.locator(selector);
-              if (tool === "bash" || tool === "external") {
-                await expect(rows.first().locator(".otk-tool-toggle"))
-                  .toHaveAttribute("aria-expanded", "false");
-                await expect(rows.first().locator(".otk-tool-body"))
-                  .toHaveCount(0);
-                await shot(`tool-${tool}-collapsed-${theme.id}-1280`);
-              }
-              for (let i = 0; i < await rows.count(); i++) {
-                const toggle = rows.nth(i).locator(".otk-tool-toggle");
+              for (const index of replies) {
+                const row = await rowFor(`reply-${index}`, selector);
+                if (index === 0) {
+                  const work = workPanel(page);
+                  await expect(
+                    work.getByRole("button", {
+                      name: "Previous reply",
+                      exact: true,
+                    }),
+                  ).toBeDisabled();
+                  await expect(
+                    work.getByRole("button", {
+                      name: "Next reply",
+                      exact: true,
+                    }),
+                  ).toBeEnabled();
+                }
+                const toggle = row.locator(".otk-tool-toggle");
+                const body = row.locator(".otk-tool-body");
+                if (tool === "bash" || tool === "external") {
+                  await expect(toggle).toHaveAttribute(
+                    "aria-expanded",
+                    "false",
+                  );
+                  await expect(body).toHaveCount(0);
+                  await shot(`tool-${tool}-collapsed-${theme.id}-1280`);
+                }
                 if (await toggle.getAttribute("aria-expanded") === "false") {
                   await toggle.click();
                 }
+                await expect(body).toBeAttached();
+                if (tool === "bash" || tool === "external") {
+                  await expect(row.locator(".otk-tool-output"))
+                    .toHaveJSProperty(
+                      "textContent",
+                      tool === "bash"
+                        ? Array.from({ length: 30 }, (_, i) => String(i + 1))
+                          .join("\n") + "\n"
+                        : Array.from(
+                          { length: 15 },
+                          (_, i) => `Generic line ${i + 1}`,
+                        ).join("\n"),
+                    );
+                }
+                if (index === replies[0]) {
+                  await shot(`tool-${tool}-${theme.id}-1280`);
+                }
               }
-              await expect(rows.first().locator(".otk-tool-body"))
-                .toBeAttached();
-              if (tool === "bash" || tool === "external") {
-                const output = rows.first().locator(".otk-tool-output");
-                await expect(output).toHaveJSProperty(
-                  "textContent",
-                  tool === "bash"
-                    ? Array.from({ length: 30 }, (_, i) => String(i + 1)).join(
-                      "\n",
-                    ) + "\n"
-                    : Array.from(
-                      { length: 15 },
-                      (_, i) => `Generic line ${i + 1}`,
-                    ).join("\n"),
-                );
-              }
-              await shot(`tool-${tool}-${theme.id}-1280`);
             }
-            for (const tool of ["bash", "websearch"]) {
-              await reveal(
-                page,
+            for (
+              const [tool, index] of [["bash", 8], ["websearch", 9]] as const
+            ) {
+              const row = await rowFor(
+                `reply-${index}`,
                 `[data-tool=${tool}][data-tool-status=denied]`,
               );
+              if (tool === "websearch") {
+                await expect(row).not.toContainText("count unavailable");
+              }
               await shot(`tool-${tool}-denied-${theme.id}-1280`);
             }
-            await reveal(
-              page,
-              "[data-tool=read][data-tool-status=error] .otk-failure-details",
-            );
-            await page.locator(
+            const failure = await rowFor(
+              "reply-10",
               "[data-tool=read][data-tool-status=error]",
-            ).getByRole("button", { name: "Details", exact: true }).click();
+            );
+            const work = workPanel(page);
             await expect(
-              page.locator(
-                "[data-tool=read][data-tool-status=error] .otk-failure-detail-body",
-              ),
-            ).toBeVisible();
-            await reveal(page, "[data-tool=websearch]");
-            await expect(page.locator("[data-tool=websearch]")).not
-              .toContainText("count unavailable");
+              work.getByRole("button", { name: "Previous reply", exact: true }),
+            ).toBeEnabled();
+            await expect(
+              work.getByRole("button", { name: "Next reply", exact: true }),
+            ).toBeDisabled();
+            await failure.getByRole("button", { name: "Details", exact: true })
+              .click();
+            await expect(failure.locator(".otk-failure-detail-body"))
+              .toBeVisible();
           }
           if (["typed", "empty-results", "paths"].includes(name)) {
             const ids = name === "typed"
@@ -1487,20 +1754,18 @@ export async function collections456(input: Inputs) {
               ]
               : ["empty"];
             for (const id of ids) {
-              const row = `[data-message="${id}"]`;
-              await reveal(page, row + " .otk-tool-toggle");
-              for (
-                const toggle of await page.locator(row + " .otk-tool-toggle")
-                  .all()
-              ) {
+              const panel = await openWork(await workReply(page, id));
+              const toggles = panel.locator(".otk-tool-toggle");
+              await expect(toggles).toHaveCount(id === "empty" ? 2 : 1);
+              for (const toggle of await toggles.all()) {
                 if (
                   await toggle.getAttribute("aria-expanded") === "false"
                 ) await toggle.click();
               }
-              await expect(page.locator(row + " .otk-tool-summary"))
+              await expect(panel.locator(".otk-tool-summary"))
                 .toHaveCount(0);
               if (name === "paths") {
-                await expect(page.locator(row + " .otk-tool-target"))
+                await expect(target(panel))
                   .toHaveText(
                     id === "cwd"
                       ? "pwd"
@@ -1516,16 +1781,25 @@ export async function collections456(input: Inputs) {
               await shot(`result-${id}-${theme.id}-1280`);
             }
             if (name === "typed") {
-              await reveal(page, "[data-tool=read] .otk-code");
-              await expect(page.locator("[data-tool=read] .otk-code-numbers"))
+              const read = await rowFor("result-0", "[data-tool=read]");
+              const toggle = read.locator(".otk-tool-toggle");
+              if (await toggle.getAttribute("aria-expanded") === "false") {
+                await toggle.click();
+              }
+              await read.locator(".otk-code").scrollIntoViewIfNeeded();
+              await expect(read.locator(".otk-code-numbers"))
                 .toHaveText("2\n3");
               await expect(
-                page.locator("[data-tool=read] [data-tool-result-meta]"),
+                read.locator("[data-tool-result-meta]"),
               ).toHaveText("2-3 of 4 lines \u00b7 More available");
-              await expect(page.locator("[data-tool=read] .otk-token").first())
+              await expect(read.locator(".otk-token").first())
                 .toBeAttached();
+              // D74 puts the result in the resizable Work rail. The default
+              // 320px rail clips this entire marker; inspect it at the same
+              // supported 480px panel width exercised by the chrome sweep.
+              await state.product("layout.patch", { rightWidth: 480 });
               await expect.poll(() =>
-                page.locator("[data-tool=read] code").evaluate((el) => {
+                read.locator("code").evaluate((el) => {
                   const walker = document.createTreeWalker(
                     el,
                     NodeFilter.SHOW_TEXT,
@@ -1543,7 +1817,7 @@ export async function collections456(input: Inputs) {
                     range.setStart(node, start);
                     range.setEnd(node, start + "otk_result_marker".length);
                     const r = range.getBoundingClientRect(),
-                      viewport = el.closest(".otk-messages")!
+                      viewport = el.closest(".otk-work-list")!
                         .getBoundingClientRect(),
                       token = node.parentElement!.closest<HTMLElement>(
                         ".otk-token",
@@ -1556,115 +1830,106 @@ export async function collections456(input: Inputs) {
                   return false;
                 })
               ).toBe(true);
-              await expect(page.locator(".otk-tool-summary")).toHaveCount(0);
+              await state.product("layout.patch", { rightWidth: 320 });
+              await expect(read.locator(".otk-tool-summary")).toHaveCount(0);
             }
             if (name === "empty-results") {
-              await expect(page.locator("[data-tool=read] .otk-tool-body"))
+              const panel = workPanel(page);
+              await expect(panel.locator("[data-tool=read] .otk-tool-body"))
                 .toContainText("No lines returned");
-              await expect(page.locator("[data-tool=search] .otk-tool-output"))
+              await expect(panel.locator("[data-tool=search] .otk-tool-output"))
                 .toHaveText("No results");
               await expect(
-                page.locator("[data-tool=search] [data-tool-result-meta]"),
+                panel.locator("[data-tool=search] [data-tool-result-meta]"),
               ).toHaveText("Offset 3 \u00b7 1 entry total");
               await expect(
-                page.locator("[data-tool=read] [data-tool-result-meta]"),
+                panel.locator("[data-tool=read] [data-tool-result-meta]"),
               ).toHaveText("1 line total \u00b7 More available");
             }
           }
-          if (
-            ["files", "question-pending", "question-answered"]
-              .includes(name)
-          ) {
-            // Native public disclosures admit the fixed expanded states; each is
-            // captured before the viewport moves on to another source owner.
-            const toggles = page.locator(".otk-tool-toggle");
+          if (name.startsWith("question-")) {
+            const panel = await openWork(await workReply(page, "forms"));
             for (
-              let i = 0;
-              name !== "files" && i < await toggles.count();
-              i++
+              const toggle of await panel.locator(".otk-tool-toggle").all()
             ) {
-              const toggle = toggles.nth(i);
               if (await toggle.getAttribute("aria-expanded") === "false") {
                 await toggle.click();
               }
             }
-            if (name.startsWith("question-")) {
-              await expect(page.locator(".otk-todos li")).toHaveCount(4);
-              expect(
-                await page.locator(".otk-todos li").evaluateAll((els) =>
-                  els.map((el) => el.getAttribute("data-todo-status"))
-                ),
-              ).toEqual(["pending", "in_progress", "completed", "cancelled"]);
-              await expect(page.locator(".otk-questions")).toContainText(
-                name.endsWith("answered") ? "Typed" : "Awaiting answer",
-              );
-              await expect(
-                page.locator(".otk-questions button,.otk-questions input"),
-              ).toHaveCount(0);
-            }
-            if (name === "files") {
-              await reveal(page, "[data-tool=edit] .otk-diff");
-              for (const style of ["split", "unified"] as const) {
-                await state.product("prefs.set", {
-                  key: "diffWrap",
-                  value: style === "split",
-                });
-                await state.product("prefs.set", {
-                  key: "diffStyle",
-                  value: style,
-                });
-                await expect(page.locator("[data-tool=edit] .otk-diff"))
-                  .toHaveAttribute("data-diff-style", style);
-                if (style === "split") {
-                  await expect(page.locator("[data-tool=edit] .otk-diff"))
-                    .toHaveClass(/otk-diff-wrap/);
-                } else {
-                  await expect(page.locator("[data-tool=edit] .otk-diff")).not
-                    .toHaveClass(/otk-diff-wrap/);
-                }
-                await page.locator("[data-tool=edit] .otk-diff")
-                  .scrollIntoViewIfNeeded();
-                if (style === "split") {
-                  expect(
-                    await page.locator(".otk-diff-split-row").first().evaluate(
-                      (el) => {
-                        const a = el.children[0].getBoundingClientRect(),
-                          b = el.children[1].getBoundingClientRect();
-                        return Math.max(
-                          Math.abs(a.height - b.height),
-                          Math.abs(a.top - b.top),
-                        );
-                      },
-                    ),
-                  ).toBeLessThanOrEqual(.5);
-                }
-                await shot(`content-files-${style}-${theme.id}-1280`);
+            await expect(panel.locator(".otk-todos li")).toHaveCount(4);
+            expect(
+              await panel.locator(".otk-todos li").evaluateAll((els) =>
+                els.map((el) => el.getAttribute("data-todo-status"))
+              ),
+            ).toEqual(["pending", "in_progress", "completed", "cancelled"]);
+            await expect(panel.locator(".otk-questions")).toContainText(
+              name.endsWith("answered") ? "Typed" : "Awaiting answer",
+            );
+            await expect(
+              panel.locator(".otk-questions button,.otk-questions input"),
+            ).toHaveCount(0);
+          }
+          if (name === "files") {
+            const edit = await rowFor("reply-0", "[data-tool=edit]");
+            const diff = edit.locator(".otk-diff");
+            await diff.scrollIntoViewIfNeeded();
+            for (const style of ["split", "unified"] as const) {
+              await state.product("prefs.set", {
+                key: "diffWrap",
+                value: style === "split",
+              });
+              await state.product("prefs.set", {
+                key: "diffStyle",
+                value: style,
+              });
+              await expect(diff).toHaveAttribute("data-diff-style", style);
+              if (style === "split") {
+                await expect(diff).toHaveClass(/otk-diff-wrap/);
+              } else {
+                await expect(diff).not.toHaveClass(/otk-diff-wrap/);
               }
-              await reveal(page, "[data-tool=write] .otk-code");
-              // Like the legacy file scene, join worker projection at the
-              // rendered consumer rather than worker/WASM download completion.
-              await expect.poll(() =>
-                page.locator("[data-tool=write] .otk-token").evaluateAll((
-                  els,
-                ) =>
-                  els.some((el) =>
-                    !!(el as HTMLElement).style.color &&
-                    getComputedStyle(el).color !== "rgba(0, 0, 0, 0)"
-                  )
-                )
-              ).toBe(true);
-              await expect(page.locator("[data-tool=write] .otk-code-numbers"))
-                .toBeAttached();
-              await expect(page.locator("[data-tool=write] .otk-diagnostics"))
-                .toContainText("fixture diagnostic");
-              await shot(`content-write-${theme.id}-1280`);
-              await reveal(page, "[data-tool=patch] .otk-tool-toggle");
-              expect(
-                await page.locator("[data-tool=patch] .otk-diff").evaluateAll(
-                  (els) => els.map((el) => el.getAttribute("data-file-status")),
-                ),
-              ).toEqual(["added", "modified", "deleted", "moved"]);
+              await diff.scrollIntoViewIfNeeded();
+              if (style === "split") {
+                expect(
+                  await diff.locator(".otk-diff-split-row").first().evaluate(
+                    (el) => {
+                      const a = el.children[0].getBoundingClientRect(),
+                        b = el.children[1].getBoundingClientRect();
+                      return Math.max(
+                        Math.abs(a.height - b.height),
+                        Math.abs(a.top - b.top),
+                      );
+                    },
+                  ),
+                ).toBeLessThanOrEqual(.5);
+              }
+              await shot(`content-files-${style}-${theme.id}-1280`);
             }
+            const write = await rowFor("reply-1", "[data-tool=write]");
+            await write.locator(".otk-code").scrollIntoViewIfNeeded();
+            // Like the legacy file scene, join worker projection at the
+            // rendered consumer rather than worker/WASM download completion.
+            await expect.poll(() =>
+              write.locator(".otk-token").evaluateAll((
+                els,
+              ) =>
+                els.some((el) =>
+                  !!(el as HTMLElement).style.color &&
+                  getComputedStyle(el).color !== "rgba(0, 0, 0, 0)"
+                )
+              )
+            ).toBe(true);
+            await expect(write.locator(".otk-code-numbers"))
+              .toBeAttached();
+            await expect(write.locator(".otk-diagnostics"))
+              .toContainText("fixture diagnostic");
+            await shot(`content-write-${theme.id}-1280`);
+            const patch = await rowFor("reply-2", "[data-tool=patch]");
+            expect(
+              await patch.locator(".otk-diff").evaluateAll(
+                (els) => els.map((el) => el.getAttribute("data-file-status")),
+              ),
+            ).toEqual(["added", "modified", "deleted", "moved"]);
           }
           if (name === "chips") {
             await expect(
@@ -1761,20 +2026,19 @@ export async function collections456(input: Inputs) {
               await shot(`reading-${theme.id}-${width}`);
             }
             await page.setViewportSize({ width: 1280, height: 900 });
-            const strip = page.locator(".otk-work-strip").first();
+            const reply = await workReply(page, "reading");
+            const strip = reply.locator(".otk-work-strip");
             await expect(strip.getByText("Work log", { exact: true }))
               .toBeVisible();
             await expect(strip.locator("[data-run]").first()).toBeVisible();
-            await openLatestWork(page);
-            await expect(strip).toHaveAttribute("aria-current", "true");
             await shot(`work-strip-${theme.id}-1280`);
+            const panel = await openWork(reply);
+            await expect(target(panel, "task"))
+              .toHaveText("Unknown agent");
+            await shot(`work-expanded-${theme.id}-1280`);
             await page.getByRole("tab", { name: "Sessions", exact: true })
               .click();
             await expect(workPanel(page)).toHaveCount(0);
-
-            await shot(`work-expanded-${theme.id}-1280`);
-            await expect(page.locator("[data-tool=task] .otk-tool-target"))
-              .toHaveText("Unknown agent");
           }
           if (name === "streaming") {
             await expect(page.locator(".otk-response-progress")).toHaveCount(1);

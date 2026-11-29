@@ -95,7 +95,12 @@ export async function themeContent(directory: string) {
           id: part.id,
           kind: "tool",
           call: mapTool(part),
-        }], { replyTo: `prompt-${i}` })
+        }], {
+          replyTo: `prompt-${i}`,
+          // Preserve recording order, rather than sorting reply-10 before
+          // reply-2 on tied timestamps when stepping through Work (D74).
+          time: { created: 2000 + i, completed: 6000 + i },
+        })
       ),
     ];
   };

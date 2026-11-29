@@ -12,20 +12,26 @@ test("visual.public-provider-ports-live-copy-and-construction-lifetime", {
   );
   await expect(page.locator("#mounts")).toHaveText("1");
   await expect(page.locator("#port-keys")).toHaveText(
-    "commands,failureOwned,keyboard",
+    "commands,failureOwned,keyboard,reportOperation",
   );
-  for (const id of ["identity", "keyboard", "failure-owned"]) {
+  for (
+    const id of ["identity", "keyboard", "failure-owned", "report-operation"]
+  ) {
     await expect(page.locator("#" + id)).toHaveText("true");
   }
   await page.locator("#copy-ports").click();
   await expect(page.locator("#copied")).toHaveText("0");
+  await expect(page.locator("#reported")).toHaveText("0:info:Copied ports");
   await expect(page.locator("#mounts")).toHaveText("1");
   await page.locator("#replace-ports").click();
-  for (const id of ["identity", "keyboard", "failure-owned"]) {
+  for (
+    const id of ["identity", "keyboard", "failure-owned", "report-operation"]
+  ) {
     await expect(page.locator("#" + id)).toHaveText("true");
   }
   await page.locator("#copy-ports").click();
   await expect(page.locator("#copied")).toHaveText("1");
+  await expect(page.locator("#reported")).toHaveText("1:info:Copied ports");
   await expect(page.locator("#mounts")).toHaveText("1");
   await page.locator("#toggle-consumer").click();
   await expect(page.locator("#consumer")).toHaveCount(0);
