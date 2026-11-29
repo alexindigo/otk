@@ -6,6 +6,12 @@ import type { DockerConfig } from "./config.ts";
 import { OPENCODE_VERSION } from "./templates.ts";
 import { DockerInstance, dockerPaths, type InstancePorts } from "./instance.ts";
 import { CallbackRelays, relayProviders } from "./callbacks.ts";
+import { NeedsRecovery } from "./snapshot.ts";
+
+export interface DockerLifecycle {
+  startContainer(): Promise<void>;
+  stopContainer(): Promise<void>;
+}
 
 export function createDockerHarness(
   options: InstancePorts & {
@@ -15,7 +21,7 @@ export function createDockerHarness(
       paths: { serviceFile: string; db: string; statePath: string },
     ): Harness;
   },
-): Harness {
+): Harness & DockerLifecycle {
   const { config, statePath, makeInner } = options;
   let capabilitySink: HarnessSink | undefined;
   const callbacks = new CallbackRelays(
@@ -31,7 +37,7 @@ export function createDockerHarness(
       capabilitySink?.capabilitiesChanged?.();
     },
   });
-  const { serviceFile, db } = dockerPaths(config);
+  const { activeServiceFile: serviceFile, db } = dockerPaths(config);
   // Capabilities and storage are needed by application composition before
   // start. The stock adapter's constructor performs no discovery or I/O.
   const inner = makeInner({ serviceFile, db, statePath });
@@ -39,6 +45,7 @@ export function createDockerHarness(
   let stopping: Promise<void> | undefined;
   let boot: AbortController | undefined;
   let innerAttempted = false;
+  let control: Promise<void> | undefined;
   const release = async () => {
     callbacks.stop();
     try {
@@ -47,8 +54,18 @@ export function createDockerHarness(
         await inner.core.stop();
       }
     } finally {
-      await instance.stop();
+      if (boot) await instance.stop();
     }
+  };
+  const connect = async (sink: HarnessSink, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (!instance.running) return;
+    if (!innerAttempted) {
+      innerAttempted = true;
+      await inner.core.start(sink);
+    }
+    signal.throwIfAborted();
+    instance.watch(signal);
   };
   const start = async (sink: HarnessSink): Promise<void> => {
     if (startup || stopping) {
@@ -60,12 +77,15 @@ export function createDockerHarness(
     startup = (async () => {
       try {
         await instance.start(signal);
-        signal.throwIfAborted();
-        innerAttempted = true;
-        await inner.core.start(sink);
-        signal.throwIfAborted();
-        instance.watch();
+        await connect(sink, signal);
       } catch (error) {
+        if (error instanceof NeedsRecovery) {
+          options.log?.(
+            "warn",
+            `${config.instance} needs recovery: ${error.message}`,
+          );
+          return;
+        }
         try {
           await release();
         } catch (cleanup) {
@@ -83,8 +103,47 @@ export function createDockerHarness(
     stopping ??= (async () => {
       boot?.abort();
       await startup?.catch(() => {});
+      await control?.catch(() => {});
       await release();
     })();
+  const change = (action: "start" | "stop") => {
+    if (!boot || !capabilitySink || stopping || control) {
+      return Promise.reject(
+        new OperationFailure(
+          "rejected",
+          "container-busy",
+          new Error("Container lifecycle is busy"),
+        ),
+      );
+    }
+    const signal = boot.signal;
+    const sink = capabilitySink;
+    return control = (async () => {
+      await startup;
+      signal.throwIfAborted();
+      if (action === "stop") {
+        await instance.halt(signal);
+      } else if (!instance.running) {
+        await instance.stop(); // join a retired watcher before installing a new one
+        await instance.start(signal, true);
+        await connect(sink, signal);
+      }
+    })().catch((error) => {
+      if (!(error instanceof NeedsRecovery)) throw error;
+      options.log?.(
+        "warn",
+        `${config.instance} needs recovery: ${error.message}`,
+      );
+      throw new OperationFailure(
+        "rejected",
+        "container-needs-recovery",
+        error,
+        {
+          reason: "Container needs recovery. OTK did not modify it.",
+        },
+      );
+    }).finally(() => control = undefined);
+  };
   const prompt = inner.capabilities.prompt;
   const inherited = prompt
     ? Object.freeze({
@@ -138,6 +197,8 @@ export function createDockerHarness(
         : { reason },
   });
   return {
+    startContainer: () => change("start"),
+    stopContainer: () => change("stop"),
     storage: inner.storage?.bind(inner),
     capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),
     core: {
