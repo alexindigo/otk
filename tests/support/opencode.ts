@@ -45,6 +45,8 @@ export async function waitFor<T>(
   }
   throw new Error(`Timed out waiting: ${JSON.stringify(last)}`);
 }
+type LocationReadiness = "warm" | "deferred";
+
 export class OpencodeTest {
   readonly kind = "opencode-v1" as const;
   readonly version = nativeVersion;
@@ -453,15 +455,23 @@ export class OpencodeTest {
       throw new Error(`${error}\n${this.log}`, { cause: error });
     }
   }
-  /** Join a warm directory before a browser lease or secondary-project read. */
-  readyDirectory(directory: string): Promise<void> {
+  /** Admit a directory, warming its location unless explicitly deferred. */
+  readyDirectory(
+    directory: string,
+    location?: LocationReadiness,
+  ): Promise<void> {
     return this.#readyDirectory(
       new NativeStartup(this.root, this.version, directory, this.process.pid),
       AbortSignal.timeout(15_000),
+      location,
     );
   }
 
-  async #readyDirectory(startup: NativeStartup, signal: AbortSignal) {
+  async #readyDirectory(
+    startup: NativeStartup,
+    signal: AbortSignal,
+    location: LocationReadiness = "warm",
+  ) {
     const get = async (
       observe: typeof fetch,
       path: string,
@@ -475,12 +485,14 @@ export class OpencodeTest {
       }
       return await response.json();
     };
-    // The product file inventory joins the same native location graph as a turn.
-    await startup.phase("location", "GET /file?path=.", async (observe) => {
-      if (!Array.isArray(await get(observe, "/file?path=."))) {
-        throw new NativeStartupFailure("invalid file inventory");
-      }
-    }, signal);
+    if (location === "warm") {
+      // The product file inventory joins the same native location graph as a turn.
+      await startup.phase("location", "GET /file?path=.", async (observe) => {
+        if (!Array.isArray(await get(observe, "/file?path=."))) {
+          throw new NativeStartupFailure("invalid file inventory");
+        }
+      }, signal);
+    }
     // The legacy custom-tool owner is independent of the file inventory.
     await startup.phase(
       "tools",
