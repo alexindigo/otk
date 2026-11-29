@@ -170,8 +170,10 @@ test(
 
 test("terminal.run-from-menu.escape-cancels", area, async ({ state, page }) => {
   const value = command("menu-c");
+  const wire = observe(page);
   await withReply(state, page, inline(value), async () => {
     await pasteInline(page, value);
+    expect(wire.input.join("")).toContain(`\x1b[200~${value}\x1b[201~`);
     await expect(run(page)).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(pending(page)).toHaveCount(0);
@@ -203,12 +205,14 @@ test(
   area,
   async ({ state, page }) => {
     const first = command("menu-e"), second = command("menu-f");
+    const wire = observe(page);
     await withReply(
       state,
       page,
       `Use ${inline(first)} or ${inline(second)}.`,
       async () => {
         await pasteInline(page, first);
+        expect(wire.input.join("")).toContain(`\x1b[200~${first}\x1b[201~`);
         await pasteInline(page, second);
         await expect.poll(() => text(page)).not.toContain("menu-e");
         await expect(pending(page)).not.toContainText("menu-e");

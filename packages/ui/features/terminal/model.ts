@@ -14,6 +14,7 @@ import {
   type TerminalBox,
   type TerminalRunTarget,
   TERMINALS_UNAVAILABLE,
+  type TerminalSink,
 } from "@otk/client";
 import type {
   ContainerTerminalStatus,
@@ -30,6 +31,8 @@ import { terminalSocketFor } from "../../terminal/connections.ts";
 
 interface Pane {
   alive: boolean;
+  hasTerminalState: boolean;
+  sink?: TerminalSink;
   renderer?: TerminalRenderer;
   attachment?: TerminalAttachment;
   detachRun?: () => void;
@@ -158,7 +161,8 @@ export function createTerminalPanel(
     if (!box) return;
     const { list, disconnected } = terminals.state;
     if (
-      pane.alive && pane.renderer && pane.attachment?.retained &&
+      pane.alive && pane.renderer && pane.hasTerminalState &&
+      pane.attachment?.retained &&
       !disconnected.includes(id) &&
       list.some((item) => item.id === id && item.status === "running")
     ) {
@@ -171,7 +175,30 @@ export function createTerminalPanel(
   const activate = (id: string, pane: Pane) => {
     const selection = intent;
     if (!alive || !pane.alive || !pane.renderer || selection?.id !== id) return;
-    pane.attachment = terminals.show(id, pane.renderer.sink);
+    const sink = pane.renderer.sink;
+    const adoptTerminalState = () => {
+      if (!alive || !pane.alive || pane.hasTerminalState) return;
+      pane.hasTerminalState = true;
+      bindRunTarget(id, pane);
+      drain();
+    };
+    pane.sink ??= {
+      ...sink,
+      reset(cols, rows, checkpoint) {
+        pane.hasTerminalState = false;
+        bindRunTarget(id, pane);
+        sink.reset(cols, rows, checkpoint);
+        if (checkpoint.length) adoptTerminalState();
+      },
+      write(bytes) {
+        sink.write(bytes);
+        // A replay attach's empty snapshot only opens the transport. In
+        // particular, encoding before the initial prompt bytes arrive uses
+        // Ghostty's reset modes, not those of the attached shell.
+        if (bytes.length) adoptTerminalState();
+      },
+    };
+    pane.attachment = terminals.show(id, pane.sink);
     bindRunTarget(id, pane);
     intent = undefined;
     store.update((state) => {
@@ -336,7 +363,7 @@ export function createTerminalPanel(
         terminals.state.retained.includes(id);
     },
     mount(id: string, element: HTMLElement): () => void {
-      const pane: Pane = { alive: true };
+      const pane: Pane = { alive: true, hasTerminalState: false };
       panes.set(id, pane);
       void rendererFactory(element, {
         colors: theme.snapshot().colors,
