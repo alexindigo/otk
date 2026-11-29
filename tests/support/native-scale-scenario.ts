@@ -5,7 +5,7 @@ import { staticResponse } from "../../core/mod.ts";
 import { cfg } from "./config.ts";
 import { browserProvider, browserScenarioPath } from "./browser-native.ts";
 import { resources, tempDir } from "./resources.ts";
-import { SCALE } from "./session-scale.ts";
+import { SCALE, SessionScale } from "./session-scale.ts";
 import { createScale, scaleDiscovery } from "./scale-native.ts";
 import { consumerAssets } from "./consumer-builds.ts";
 import { MESSAGE_CASES, PAYLOAD_BYTES } from "./message-scale-cases.ts";
@@ -84,6 +84,9 @@ export async function nativeScaleScenario(profile: Profile) {
     ? native.url
     : `http://127.0.0.1:${proxy.addr.port}`;
   config.harness.db = native.db;
+  if (native instanceof SessionScale) {
+    config.harness.modelcatalogurl = (await native.modelCatalog()).url;
+  }
   await scaleDiscovery(native, config.harness.url);
   config.messages.coolms = 1000;
   const serving = servingProbe(false);

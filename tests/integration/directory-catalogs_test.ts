@@ -57,6 +57,8 @@ test("independent directory catalog consumer shares complete native values, watc
   const settings = cfg();
   settings.harness.url = oc.url;
   settings.harness.db = oc.db;
+  const catalog = await oc.modelCatalog();
+  settings.harness.modelcatalogurl = catalog.url;
   settings.digest.cpu = 1;
   const calls: URL[] = [];
   const eventController = new AbortController();
@@ -140,6 +142,13 @@ test("independent directory catalog consumer shares complete native values, watc
     assertEquals(
       calls.filter((url) => url.pathname === "/config/providers").length,
       1,
+    );
+    assertEquals(
+      calls.filter((url) =>
+        url.pathname === "/config/providers" || url.pathname === "/config"
+      )
+        .map((url) => [url.origin, url.searchParams.get("directory")]),
+      [[catalog.url, oc.directory], [catalog.url, oc.directory]],
     );
     assertEquals(calls.filter((url) => url.pathname === "/skill").length, 1);
     assertEquals(
@@ -232,6 +241,7 @@ test("selected worker catalog contributions publish complete values through boun
   const settings = cfg();
   settings.harness.url = oc.url;
   settings.harness.db = oc.db;
+  settings.harness.modelcatalogurl = (await oc.modelCatalog()).url;
   settings.digest.cpu = 1;
   settings.digest.publishrows = 1;
   const bridge = new DigestBridge({
