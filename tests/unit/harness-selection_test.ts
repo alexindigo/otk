@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
-import { selectHarness } from "../../harness-selection.ts";
+import {
+  selectHarness,
+  selectStartupHarness,
+} from "../../harness-selection.ts";
 import { cfg } from "../support/config.ts";
+import {
+  loadContainerTemplates,
+  SHIPPED_TEMPLATE,
+} from "@otk/harness-opencode-docker";
 
 Deno.test("auto falls back only for an absent registration; bad registrations never probe V1", async () => {
   const root = await Deno.makeTempDir();
@@ -69,6 +76,64 @@ Deno.test("explicit V1 rejects a V2 URL and explicit V2 reports no managed servi
     );
   } finally {
     await server.shutdown();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("docker selection bypasses host discovery only for Other enabled with a valid template", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(root + "/opencode");
+    await Deno.mkdir(root + "/Projects");
+    await Deno.mkdir(root + "/.config/opencode", { recursive: true });
+    await Deno.writeTextFile(root + "/opencode/service.json", "malformed");
+    const defaults = cfg();
+    const harness = {
+      ...defaults.harness,
+      type: "opencode-v1",
+      url: "http://127.0.0.1:1",
+    };
+    const env = { HOME: root, XDG_STATE_HOME: root };
+    const templates = await loadContainerTemplates("other", env);
+    const setting = { container: true, template: SHIPPED_TEMPLATE.name };
+    const selected = await selectStartupHarness(
+      { ...harness, type: "auto" },
+      env,
+      templates,
+      setting,
+    );
+    assertEquals(selected.kind, "opencode-in-docker");
+    assertEquals(
+      (await selectStartupHarness(harness, env, templates, {
+        ...setting,
+        container: false,
+      })).kind,
+      "opencode-v1",
+    );
+    assertEquals(
+      await selectStartupHarness(harness, env, templates, {
+        ...setting,
+        template: "gone",
+      }),
+      {
+        kind: "opencode-v1",
+        version: "unknown",
+        templateError: 'Container template "gone" not found',
+      },
+    );
+    assertEquals(
+      await selectStartupHarness(harness, env, [{
+        name: setting.template,
+        error: "Invalid TOML syntax",
+      }], setting),
+      {
+        kind: "opencode-v1",
+        version: "unknown",
+        templateError:
+          'Container template "opencode-debian": Invalid TOML syntax',
+      },
+    );
+  } finally {
     await Deno.remove(root, { recursive: true });
   }
 });

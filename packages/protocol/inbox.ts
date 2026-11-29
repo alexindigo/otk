@@ -19,6 +19,10 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "programs.move": { kind: "mutation", pending: "Saving program order" },
   "programs.assign": { kind: "mutation", pending: "Moving project" },
   "programs.auto": { kind: "mutation", pending: "Saving setting" },
+  "programs.container": {
+    kind: "mutation",
+    pending: "Saving container setting",
+  },
   "projects.visit": {
     kind: "mutation",
     pending: "Saving project visit",
@@ -304,6 +308,10 @@ export interface InboxRpcMethods {
   };
   "programs.auto": {
     params: { value: boolean };
+    result: { revision: number };
+  };
+  "programs.container": {
+    params: import("./programs.ts").ProgramContainer;
     result: { revision: number };
   };
   "projects.visit": {

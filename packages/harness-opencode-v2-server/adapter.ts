@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { projectEditor } from "./project-edit.ts";
+import { V2Providers } from "./providers.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
 import { DeliveryBackfill, DeliveryJoin } from "@otk/harness";
 import {
@@ -77,6 +78,7 @@ export class OpencodeV2ServerAdapter implements Harness {
   readonly digest?: DigestPort;
   readonly catalogs?: V2Catalogs;
   readonly stream: V2Stream;
+  readonly providers: V2Providers;
   readonly transcript: Transcript;
   readonly pending: V2Pending;
   readonly prompts: V2Prompt;
@@ -319,7 +321,9 @@ export class OpencodeV2ServerAdapter implements Harness {
         // Catalog metadata remains available. V2 cannot materialize MCP URI inputs.
       }
       : {};
+    this.providers = new V2Providers(() => this.stream.client);
     const capabilities: Capabilities = {
+      providers: this.providers,
       revertCommit: this.transcript.revertCommit,
       "shell.terminate": {
         terminate: (id, shellID, operation) =>
@@ -1542,6 +1546,17 @@ export class OpencodeV2ServerAdapter implements Harness {
     generation: number,
   ): Promise<void> {
     this.catalogs?.event(event);
+    if (
+      event.type === "integration.updated" ||
+      event.type === "credential.updated" ||
+      event.type === "credential.switched" ||
+      event.type === "mcp.status.changed"
+    ) {
+      if (!signal.aborted && generation === this.#generation) {
+        this.providers.changed();
+      }
+      return;
+    }
     if (event.type === "project.updated") {
       signal.throwIfAborted();
       if (generation !== this.#generation) return;

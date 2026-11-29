@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { OperationFailure } from "@otk/protocol";
+import { V2Client } from "../client.ts";
+import type { DiscoveredService } from "../discovery.ts";
+import { V2Providers } from "../providers.ts";
+
+Deno.test("provider integration maps V2 location, projects summaries and never reads raw credentials", async () => {
+  const generation = new AbortController();
+  const called: string[] = [];
+  const integration = {
+    id: "test",
+    name: "Test",
+    metadata: { unnecessary: "secret" },
+    methods: [{ type: "key" }, {
+      type: "oauth",
+      id: "browser",
+      label: "Browser",
+    }],
+    connections: [{
+      type: "credential",
+      id: "saved",
+      label: "Default",
+      method: "key",
+      value: "secret",
+    }],
+  };
+  const time = { created: Date.now(), expires: Date.now() + 60_000 };
+  const fetcher: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    const route = `${request.method} ${url.pathname}`;
+    called.push(route);
+    const data = (data: unknown) => Response.json({ data });
+    switch (route) {
+      case "GET /api/mcp":
+        return data([]);
+      case "GET /api/integration":
+        assertEquals(url.searchParams.get("location[directory]"), "/work");
+        return data([integration]);
+      case "GET /api/integration/test":
+        return data(integration);
+      case "POST /api/integration/test/connect/key": {
+        const { key } = await request.json();
+        return Response.json({ message: `Failed: ${key}` }, { status: 400 });
+      }
+      case "POST /api/integration/test/connect/oauth":
+        return data({
+          attemptID: "try",
+          url: "https://example.test/auth",
+          instructions: "Sign in",
+          mode: "auto",
+          time,
+        });
+      case "GET /api/integration/test/connect/oauth/try":
+        return data({ status: "pending", time });
+      case "DELETE /api/credential/saved":
+        return new Response(null, { status: 204 });
+      default:
+        return new Response("Unexpected request", { status: 500 });
+    }
+  };
+  const service = {
+    endpoint: { url: "http://127.0.0.1:1" },
+  } as DiscoveredService;
+  let native = new V2Client(service, 1000, generation.signal, fetcher);
+  const providers = new V2Providers(() => native);
+  const rows = await providers.list({ directory: "/work" });
+  assertEquals(rows[0].connections, [{
+    kind: "credential",
+    id: "saved",
+    label: "Default",
+    method: "key",
+    needsAuth: false,
+  }]);
+  assert(!JSON.stringify(rows).includes("secret"));
+  const failure = await assertRejects(
+    () =>
+      providers.start({
+        integrationID: "test",
+        kind: "key",
+        key: "fixture-sensitive",
+      }),
+    OperationFailure,
+  );
+  assert(!JSON.stringify(failure).includes("fixture-sensitive"));
+  assertEquals(failure.cause, undefined);
+  const attempt = await providers.start({
+    integrationID: "test",
+    kind: "oauth",
+    methodID: "browser",
+  });
+  assert(attempt);
+  assertEquals(await attempt.status(), "pending");
+  await providers.account({
+    integrationID: "test",
+    connectionID: "saved",
+    kind: "remove",
+  });
+  assert(called.includes("DELETE /api/credential/saved"));
+  generation.abort();
+  native = new V2Client(service, 1000, new AbortController().signal, fetcher);
+  const requests = called.length;
+  await assertRejects(() => attempt.status());
+  assertEquals(called.length, requests);
+  assert(!called.includes("GET /api/credential"));
+});

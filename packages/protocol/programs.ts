@@ -4,6 +4,38 @@ import type { ProjectMoveTarget } from "./project-order.ts";
 /** Aggregate identity of the final, unassigned section ("Other"). */
 export const OTHER_PROGRAM_ID = "none";
 
+/** Server-scoped startup setting; not an inbox/membership identity. */
+export const OTHER_CONTAINER_PROGRAM = "other";
+
+export interface ProgramContainer {
+  program: typeof OTHER_CONTAINER_PROGRAM;
+  container: boolean;
+  template: string;
+}
+
+export type ProgramTemplate = {
+  name: string;
+  label: string;
+  opencode: string;
+  claude?: string;
+  network: "host" | "pasta";
+  mounts: readonly string[];
+} | { name: string; error: string };
+
+export type ProgramContainerStatus =
+  | "starting"
+  | "running"
+  | "restarting"
+  | "error";
+
+export interface ProgramContainerSettings {
+  setting: ProgramContainer;
+  templates: readonly ProgramTemplate[];
+  restartRequired: boolean;
+  status?: ProgramContainerStatus;
+  error?: string;
+}
+
 export interface Program {
   id: string;
   name: string;
@@ -21,6 +53,7 @@ export interface ProgramsFrame {
   auto: boolean;
   programs: Program[];
   members: Record<string, ProgramMembership>;
+  containerSettings?: ProgramContainerSettings;
 }
 export interface ProgramCreate {
   name: string;

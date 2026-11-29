@@ -17,6 +17,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  For,
   onCleanup,
   onSettled,
   Show,
@@ -92,6 +93,11 @@ import Login from "../components/Login.tsx";
 import NotificationSettings from "../components/NotificationSettings.tsx";
 import { paintVisualPreferences } from "../features/visual.ts";
 import { ProjectSettings } from "../features/projects.tsx";
+import {
+  ContainerTemplates,
+  OtherContainerSettings,
+} from "../features/program-container-settings.tsx";
+import { ProviderSettings } from "../features/provider-settings.tsx";
 import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
 import Settings from "../components/Settings.tsx";
 import Setup from "../components/Setup.tsx";
@@ -1349,6 +1355,61 @@ export default function Shell(
                               commands.run("prefs.set", { key, value })}
                           />
                           <ProjectSettings programs={resources.programs} />
+                          <Show
+                            when={resources.programs(LOCAL_SIDECAR)
+                              .containerSettings}
+                          >
+                            {(settings) => (
+                              <>
+                                <OtherContainerSettings
+                                  settings={settings()}
+                                  ready={resources.connected(LOCAL_SIDECAR)}
+                                  onChange={(setting) => {
+                                    void resources.setProgramContainer(setting)
+                                      .catch(fail);
+                                  }}
+                                />
+                                <ContainerTemplates
+                                  templates={settings().templates}
+                                />
+                              </>
+                            )}
+                          </Show>
+                          <For
+                            each={sidecars.state.list}
+                            keyed={(server) => server.id}
+                          >
+                            {(server) => (
+                              <Show
+                                when={resources.advertised(
+                                    server().id,
+                                    "providers",
+                                  ) && resources.linked(server().id)
+                                  ? server().connectionVersion
+                                  : undefined}
+                                keyed
+                              >
+                                {(_version) => (
+                                  <ProviderSettings
+                                    controls={resources.providerControls(
+                                      server().id,
+                                    )}
+                                    label={server().label}
+                                    directory={project()?.sidecarId ===
+                                        server().id
+                                      ? actions.selectedEntry()?.directory ??
+                                        project()?.directory
+                                      : undefined}
+                                    observe={(listener) =>
+                                      resources.observeProviders(
+                                        server().id,
+                                        listener,
+                                      )}
+                                  />
+                                )}
+                              </Show>
+                            )}
+                          </For>
                         </>
                       }
                       notifications={

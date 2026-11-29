@@ -41,6 +41,7 @@ import {
   type SidecarState,
 } from "./sidecars.ts";
 import { createState, type StateFactory } from "./state.ts";
+import { createProviderControls, type ProviderControls } from "./providers.ts";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
 import { createTaskActions, type TaskActions } from "./task-actions.ts";
@@ -83,6 +84,8 @@ type ServerProjectRow = ProjectProjectionRow & {
 };
 type ProgramMutation = Extract<RpcMethod, `programs.${string}`>;
 export interface ServerResources {
+  providerControls(id: string): ProviderControls;
+  observeProviders(id: string, listener: () => void): () => void;
   mutateProgram<M extends ProgramMutation>(
     sidecarId: string,
     method: M,
@@ -133,7 +136,7 @@ export interface ServerResources {
   ): Readonly<
     Pick<
       ReturnType<typeof createPrograms>,
-      "ready" | "auto" | "programs" | "settled"
+      "ready" | "auto" | "programs" | "settled" | "containerSettings"
     >
   >;
   taskActions(project: ProjectSelection): TaskActions;
@@ -209,6 +212,9 @@ export interface ServerResources {
   treeCollapse(target: SessionTreeTarget, collapsed: boolean): Promise<void>;
   rememberLocation(location: ProjectLocation): Promise<void>;
   inactive(project: ProjectSelection, inactive: boolean): Promise<void>;
+  setProgramContainer(
+    setting: import("@otk/protocol").ProgramContainer,
+  ): Promise<void>;
   setPreference(key: keyof Preferences, value: unknown): Promise<void>;
   stop(): void;
 }
@@ -890,8 +896,12 @@ export function createServerResources(o: {
       progress: owner.progress(lists.find((page) => page.loading) ?? lists[0]),
     };
   };
+  const providerListeners = new Map<string, Set<() => void>>();
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
+    if (frame.t === "providers.changed") {
+      for (const listener of providerListeners.get(id) ?? []) listener();
+    }
     if (frame.t === "programs" || frame.t === "welcome") {
       programs(id).receive(frame);
     }
@@ -1240,6 +1250,17 @@ export function createServerResources(o: {
       ).filter(Boolean);
     },
     observeEntries: (id, listener) => projection(id).subscribe(listener),
+    providerControls: (id) =>
+      createProviderControls(sidecars.connection(id).rpc, factory),
+    observeProviders(id, listener) {
+      const listeners = providerListeners.get(id) ?? new Set<() => void>();
+      providerListeners.set(id, listeners);
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+        if (!listeners.size) providerListeners.delete(id);
+      };
+    },
     entries,
     metadataEntries: () =>
       sidecars.state.list.flatMap((s) => projectOwner(s.id).metadata()),
@@ -1477,6 +1498,14 @@ export function createServerResources(o: {
         directory: p.directory,
         inactive,
       });
+    },
+    async setProgramContainer(setting) {
+      const replica = programs(LOCAL_SIDECAR);
+      const result = await sidecars.connection(LOCAL_SIDECAR).rpc.call(
+        "programs.container",
+        setting,
+      );
+      await replica.settled(result.revision);
     },
     async setPreference(key, value) {
       await sidecars.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {

@@ -48,6 +48,8 @@ export * from "./forms.ts";
 export * from "./identity.ts";
 export * from "./hash.ts";
 export * from "./project-edit.ts";
+export * from "./providers.ts";
+export * from "./callbacks.ts";
 export * from "./terminals.ts";
 export * from "./local-files.ts";
 export type {
@@ -57,13 +59,18 @@ export type {
   ProjectOrderFrame,
 } from "./project-order.ts";
 export {
+  OTHER_CONTAINER_PROGRAM,
   OTHER_PROGRAM_ID,
   type Program,
   type ProgramAssign,
+  type ProgramContainer,
+  type ProgramContainerSettings,
+  type ProgramContainerStatus,
   type ProgramCreate,
   type ProgramMembership,
   type ProgramMove,
   type ProgramsFrame,
+  type ProgramTemplate,
 } from "./programs.ts";
 export * from "./saved-branches.ts";
 export * from "./branch-archive-codec.ts";

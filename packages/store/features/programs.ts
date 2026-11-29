@@ -8,6 +8,9 @@ export const programsMigrations: FeatureMigrations = {
   migrations: [{
     version: 1,
     sql: new URL("./migrations/programs/001.sql", import.meta.url),
+  }, {
+    version: 2,
+    sql: new URL("./migrations/programs/002.sql", import.meta.url),
   }],
 };
 
@@ -30,6 +33,31 @@ function nameOf(name: string): string {
 export class ProgramStore extends MetadataChanges<{ user: string }> {
   constructor(readonly db: OtkDb) {
     super(db);
+  }
+  container(
+    program: string,
+  ): { program: string; container: boolean; template: string } | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT container,template FROM program_containers WHERE program=?",
+    ).get(key(program));
+    return row &&
+      {
+        program,
+        container: row.container === 1,
+        template: String(row.template),
+      };
+  }
+  setContainer(
+    program: string,
+    container: boolean,
+    template: string,
+    tx?: StoreWrite,
+  ): void {
+    this.db.write(() => {
+      this.db.connection.prepare(
+        "INSERT INTO program_containers VALUES (?,?,?) ON CONFLICT(program) DO UPDATE SET container=excluded.container, template=excluded.template",
+      ).run(key(program), Number(container), key(template));
+    }, tx);
   }
   protected override changeKey({ user }: { user: string }): string {
     return user;

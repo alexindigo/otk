@@ -53,6 +53,7 @@ type ServerMessage =
   | import("./programs.ts").ProgramsFrame
   | import("./session-list.ts").LoadChunk
   | { t: "sessions.changed"; directory: string }
+  | { t: "providers.changed" }
   | {
     t: "welcome";
     protocol: number;
@@ -77,7 +78,11 @@ type ServerMessage =
       };
     };
   }
-  | { t: "harness"; state: HarnessState }
+  | {
+    t: "harness";
+    state: HarnessState;
+    containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
+  }
   | { t: "view.ready"; epoch: number }
   | { t: "storage"; state: StorageState }
   | { t: "digest.progress"; values: import("./progress.ts").ProgressFacts[] }
