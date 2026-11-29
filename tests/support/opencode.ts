@@ -12,6 +12,7 @@ import { isSessionID } from "@otk/protocol";
 import { nativeListeningURL } from "./native-announcement.ts";
 import { announcedEndpoint } from "./bound-endpoint.ts";
 import { startModelCatalogNative } from "./model-catalog-native.ts";
+import { NativeStartup, NativeStartupFailure } from "./native-startup.ts";
 function sessionFixture<T extends { id: string }>(
   raw: T,
 ): T & { nativeID: string } {
@@ -357,31 +358,62 @@ export class OpencodeTest {
     await this.#start();
   }
   async #start(): Promise<void> {
-    const owner = ownedProcess(nativeBinary, [
-      "serve",
-      "--hostname",
-      "127.0.0.1",
-      "--port",
-      "0",
-    ], {
-      cwd: this.directory,
-      env: this.#env,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    this.process = owner.child;
-    this.#stop = owner.stop;
-    this.process.stdout!.on("data", (chunk) => this.#record(chunk));
-    this.process.stderr!.on("data", (chunk) => this.#record(chunk));
+    const startup = new NativeStartup(this.root, this.version, this.directory);
     try {
+      await startup.phase("spawn", "owned V1 subprocess", () => {
+        const owner = ownedProcess(nativeBinary, [
+          "serve",
+          "--hostname",
+          "127.0.0.1",
+          "--port",
+          "0",
+        ], {
+          cwd: this.directory,
+          env: this.#env,
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        this.process = owner.child;
+        this.#stop = owner.stop;
+        startup.pid = owner.child.pid;
+        this.process.stdout!.on("data", (chunk) => this.#record(chunk));
+        this.process.stderr!.on("data", (chunk) => this.#record(chunk));
+        if (!startup.pid) throw new NativeStartupFailure("no child PID");
+      });
       // Stock native can accept and lose requests before this announcement.
-      const endpoint = await announcedEndpoint(
-        this.process,
-        "stdout",
-        (line) => nativeListeningURL(line, this.kind),
+      const endpoint = await startup.phase(
+        "port",
+        "stdout announcement",
+        () =>
+          announcedEndpoint(
+            this.process,
+            "stdout",
+            (line) => nativeListeningURL(line, this.kind),
+          ),
       );
       this.nativePort = Number(endpoint.port);
-      await this.#ready();
+      const signal = AbortSignal.timeout(60_000);
+      await startup.phase("health", "GET /global/health", async (observe) => {
+        const health = await waitFor(
+          async () => {
+            signal.throwIfAborted();
+            const response = await observe(this.nativeURL + "/global/health", {
+              signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+            });
+            if (!response.ok) {
+              await response.body?.cancel();
+              return;
+            }
+            return await response.json();
+          },
+          (health) => health?.healthy === true,
+          60_000,
+        );
+        if (health.version !== this.version) {
+          throw new NativeStartupFailure("unexpected V1 version");
+        }
+      }, signal);
+      await this.#readyDirectory(startup, signal);
       this.#proxy.retarget(this.nativePort);
     } catch (error) {
       const errors: unknown[] = [error];
@@ -397,7 +429,7 @@ export class OpencodeTest {
               time: Date.now(),
               nativePort: this.nativePort,
               port: this.port,
-              pid: this.process.pid,
+              pid: startup.pid,
               error: String(error),
               listenersExit: listeners.code,
               listeners: new TextDecoder().decode(listeners.stdout),
@@ -421,41 +453,47 @@ export class OpencodeTest {
       throw new Error(`${error}\n${this.log}`, { cause: error });
     }
   }
-  /** HTTP admission is earlier than native custom-tool dependency completion. */
-  async #ready(): Promise<void> {
-    const deadline = Date.now() + 60_000;
-    const health = await waitFor(
-      async () =>
-        (await fetch(this.nativeURL + "/global/health", {
-          signal: AbortSignal.timeout(5000),
-        })).json(),
-      (health) => health.healthy === true,
-      60_000,
+  /** Join a warm directory before a browser lease or secondary-project read. */
+  readyDirectory(directory: string): Promise<void> {
+    return this.#readyDirectory(
+      new NativeStartup(this.root, this.version, directory, this.process.pid),
+      AbortSignal.timeout(15_000),
     );
-    if (health.version !== nativeVersion) {
-      throw new Error(
-        `Native fixture requires opencode ${nativeVersion}, received ${health.version}`,
-      );
-    }
-    const url = new URL(this.nativeURL + "/experimental/tool/ids");
-    url.searchParams.set("directory", this.directory);
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
-    });
-    if (!response.ok) {
-      throw new Error(
-        `Native tool readiness ${response.status}: ${await response.text()}`,
-      );
-    }
-    const tools: unknown = await response.json();
-    if (
-      !Array.isArray(tools) || !tools.length ||
-      !tools.every((tool) => typeof tool === "string")
-    ) {
-      throw new Error(
-        "Native tool registry returned an invalid readiness snapshot",
-      );
-    }
+  }
+
+  async #readyDirectory(startup: NativeStartup, signal: AbortSignal) {
+    const get = async (
+      observe: typeof fetch,
+      path: string,
+    ): Promise<unknown> => {
+      const url = new URL(this.nativeURL + path);
+      url.searchParams.set("directory", startup.directory);
+      const response = await observe(url, { signal });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new NativeStartupFailure("request rejected");
+      }
+      return await response.json();
+    };
+    // The product file inventory joins the same native location graph as a turn.
+    await startup.phase("location", "GET /file?path=.", async (observe) => {
+      if (!Array.isArray(await get(observe, "/file?path=."))) {
+        throw new NativeStartupFailure("invalid file inventory");
+      }
+    }, signal);
+    // The legacy custom-tool owner is independent of the file inventory.
+    await startup.phase(
+      "tools",
+      "GET /experimental/tool/ids",
+      async (observe) => {
+        const tools = await get(observe, "/experimental/tool/ids");
+        if (
+          !Array.isArray(tools) || !tools.length ||
+          !tools.every((tool) => typeof tool === "string")
+        ) throw new NativeStartupFailure("invalid tool registry snapshot");
+      },
+      signal,
+    );
   }
   async stop(): Promise<void> {
     this.#proxy.retarget();

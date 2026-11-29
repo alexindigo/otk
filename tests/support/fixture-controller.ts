@@ -822,7 +822,7 @@ try {
               await Deno.writeTextFile(target, source);
             }
           }
-          await fixture!.oc.request("/experimental/tool/ids", { directory });
+          await fixture!.oc.readyDirectory(directory);
           directories.push(directory);
           lease = { lease: crypto.randomUUID(), directory, baseline };
           return lease;
@@ -986,9 +986,7 @@ try {
             if (nativeVersion.startsWith("1.")) {
               await seedProviderPackages(join(secondaryDirectory, ".opencode"));
             }
-            await fixture!.oc.request("/experimental/tool/ids", {
-              directory: secondaryDirectory,
-            });
+            await fixture!.oc.readyDirectory(secondaryDirectory);
             directories.push(secondaryDirectory);
           }
           const options = {
