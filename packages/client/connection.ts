@@ -303,6 +303,7 @@ export class SidecarConnection {
     this.attention = new RequestLifetimes(
       undefined,
       options.retireRequestDisclosures,
+      options.requests?.sidecarId ?? this.base.href,
     );
     this.#memory = { page: options.page };
     this.#policy = options.policy && clientRequestPolicyFrom(options.policy);

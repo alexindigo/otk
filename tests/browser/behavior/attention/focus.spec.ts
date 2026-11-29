@@ -91,7 +91,9 @@ test(
       "true",
     );
     await collapse.click();
-    await expect(action).toBeFocused();
+    // Reopening a disclosure retains the trigger; selecting a step enters it.
+    await expect(collapse).toBeFocused();
+    await expect(action).toBeVisible();
     await tabs.first().click();
     await expect(active.locator("button").first()).toBeFocused();
     await page.keyboard.press("ArrowRight");
