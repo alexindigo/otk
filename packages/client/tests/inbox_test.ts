@@ -256,7 +256,7 @@ Deno.test("opening a project or session and all action wrappers reset the same s
   }
   assertEquals(calls.filter((c) => c === "projects.visit").length, 6);
 });
-Deno.test("phantom rule 1: all ungrouped working, blocked and unseen-finished sessions survive a model reload", () => {
+Deno.test("Discovered rolls up all four unassigned roots across reload", () => {
   const inbox = snapshot(), blocked = entry("blocked");
   blocked.attention.questions = 1;
   inbox.finishes.finished = 10;
@@ -281,13 +281,13 @@ Deno.test("phantom rule 1: all ungrouped working, blocked and unseen-finished se
     tabs.update({ directory: "/p", entries, inbox });
     assertEquals(tabs.tabs().map((t) => t.id), [
       "task",
-      "busy",
-      "blocked",
-      "finished",
+      "discovered",
     ]);
+    assertEquals(tabs.discovered()?.count, 4);
+    assertEquals(tabs.discovered()?.status, "blocked");
   }
 });
-Deno.test("phantom rule 2: a single preview replaces idle previews but cannot replace mandatory activity tabs or duplicate task sessions", () => {
+Deno.test("discovered selection changes its member, not the strip or activity lamp", () => {
   const inbox = snapshot(),
     tabs = createTabs(() => {
       throw new Error("unused");
@@ -306,14 +306,17 @@ Deno.test("phantom rule 2: a single preview replaces idle previews but cannot re
   });
   tabs.observeSelection("a");
   tabs.observeSelection("b");
-  assertEquals(tabs.tabs().map((t) => t.id), ["task", "b", "busy"]);
+  assertEquals(tabs.tabs().map((t) => t.id), ["task", "discovered"]);
   tabs.observeSelection("busy");
   tabs.observeSelection("a");
-  assertEquals(tabs.tabs().filter((t) => t.preview).map((t) => t.id), ["a"]);
-  assert(tabs.tabs().some((t) => t.id === "busy"));
+  assertEquals(
+    tabs.tabs().filter((t) => t.kind === "discovered").map((t) => t.id),
+    ["discovered"],
+  );
+  assertEquals(tabs.discovered()?.status, "working");
   tabs.observeSelection("grouped");
   assertEquals(tabs.state.selected, { kind: "task", id: "task" });
-  assertEquals(tabs.tabs().map((t) => t.id), ["task", "busy"]);
+  assertEquals(tabs.tabs().map((t) => t.id), ["task", "discovered"]);
 });
 Deno.test("phantom rule 3: pin, double-click and sending promote to a title-named task through an injected port", async () => {
   for (const action of ["pin", "double-click", "send"]) {
@@ -346,7 +349,7 @@ Deno.test("phantom rule 3: pin, double-click and sending promote to a title-name
     assertEquals(promoted, 1);
   }
 });
-Deno.test("phantom rule 4: idle and seen stays selected until leaving; busy or unseen never disappears on leave", () => {
+Deno.test("Discovered keeps quiet roots as work and seen facts change", () => {
   const inbox = snapshot(),
     s = entry("s", "busy"),
     other = entry("other", "busy");
@@ -355,18 +358,18 @@ Deno.test("phantom rule 4: idle and seen stays selected until leaving; busy or u
   });
   const input = { directory: "/p", entries: [s, other], inbox };
   tabs.update(input);
-  tabs.select({ kind: "legacy", id: "s" });
+  tabs.select({ kind: "discovered", sessionID: "s" });
   s.status = "idle";
   inbox.finishes.s = 10;
   tabs.update(input);
-  tabs.select({ kind: "legacy", id: "other" });
-  assert(tabs.tabs().some((t) => t.id === "s"));
-  tabs.select({ kind: "legacy", id: "s" });
+  tabs.select({ kind: "discovered", sessionID: "other" });
+  assertEquals(tabs.discovered()?.count, 2);
+  tabs.select({ kind: "discovered", sessionID: "s" });
   inbox.seen.s = 10;
   tabs.update(input);
-  assert(tabs.tabs().some((t) => t.id === "s"));
-  tabs.select({ kind: "legacy", id: "other" });
-  assertEquals(tabs.tabs().some((t) => t.id === "s"), false);
+  assertEquals(tabs.discovered()?.count, 2);
+  tabs.select({ kind: "discovered", sessionID: "other" });
+  assertEquals(tabs.discovered()?.count, 2);
   assertEquals(input.entries.length, 2);
 });
 
@@ -389,7 +392,7 @@ Deno.test("concurrent phantom promotions share one operation and a late result c
   resolve({ id: "new", directory: "/p", name: "a", order: 0, sessions: ["a"] });
   await Promise.all([first, second]);
   assertEquals(calls, 1);
-  assertEquals(tabs.state.selected, { kind: "legacy", id: "b" });
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "b" });
 });
 
 Deno.test("task selection remembers its session and publishes input invalidation for reactive consumers", () => {
@@ -418,7 +421,7 @@ Deno.test("task selection remembers its session and publishes input invalidation
   input.entries[2].status = "idle";
   tabs.update(input);
   assert(tabs.state.revision > revision);
-  assertEquals(tabs.tabs().map((t) => t.id), ["task"]);
+  assertEquals(tabs.tabs().map((t) => t.id), ["task", "discovered"]);
 });
 
 Deno.test("helper URLs retain their exact view after detachment without manufacturing Open", () => {
@@ -446,13 +449,17 @@ Deno.test("helper URLs retain their exact view after detachment without manufact
   task.sessions = [];
   tabs.update(input);
   assertEquals(tabs.state.sessionID, "helper");
-  assertEquals(tabs.state.selected, undefined);
-  assertEquals(tabs.state.preview, undefined);
+  assertEquals(tabs.state.selected, {
+    kind: "discovered",
+    sessionID: "helper",
+  });
   assertEquals(tabs.taskFor("helper"), undefined);
-  assertEquals(tabs.tabs().map((tab) => tab.id), ["task"]);
+  assertEquals(tabs.tabs().map((tab) => tab.id), ["task", "discovered"]);
   tabs.observeSelection("helper");
-  assertEquals(tabs.state.selected, { kind: "legacy", id: "a" });
-  assertEquals(tabs.state.preview, "a");
+  assertEquals(tabs.state.selected, {
+    kind: "discovered",
+    sessionID: "helper",
+  });
   assertEquals(tabs.state.sessionID, "helper");
   task.sessions = ["a"];
   inbox.tasks.push({
@@ -498,11 +505,14 @@ Deno.test("selected helpers reconcile task ownership and remembered identity whe
     assertEquals(
       tabs.state.selected,
       late === "ancestry" ? undefined : {
-        kind: "legacy",
-        id: "root",
+        kind: "discovered",
+        sessionID: "nested",
       },
     );
-    assertEquals(tabs.state.preview, late === "ancestry" ? undefined : "root");
+    assertEquals(
+      tabs.state.selected?.kind === "discovered",
+      late !== "ancestry",
+    );
     if (late === "ancestry") {
       assertEquals(tabs.entry("nested")?.hierarchy?.membership, {
         kind: "pending",
@@ -514,7 +524,7 @@ Deno.test("selected helpers reconcile task ownership and remembered identity whe
     assertEquals(tabs.state.selected, { kind: "task", id: "root-task" });
     assertEquals(tabs.state.sessionID, "nested");
     assertEquals(tabs.sessionFor("root-task"), "nested");
-    assertEquals(tabs.state.preview, undefined);
+    assertEquals(tabs.state.selected?.kind === "discovered", false);
     inbox.tasks.push({
       ...task,
       id: "helper-task",
@@ -527,11 +537,16 @@ Deno.test("selected helpers reconcile task ownership and remembered identity whe
     inbox.tasks = [task];
     input.entries = [root, { ...helper, parentID: undefined }, nested];
     tabs.update(input);
-    assertEquals(tabs.state.selected, undefined);
-    assertEquals(tabs.state.preview, undefined);
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: "nested",
+    });
     assertEquals(tabs.state.sessionID, "nested");
     tabs.observeSelection("nested");
-    assertEquals(tabs.state.selected, { kind: "legacy", id: "helper" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: "nested",
+    });
     assertEquals(tabs.state.sessionID, "nested");
     tabs.stop();
   }

@@ -36,7 +36,7 @@ test("sessions.deleted-seen-does-not-retain-attention", {
       frame.method === "sessions.seen" && frame.params?.sessionID === session.id
     )
   ).toBe(true);
-  const tab = page.locator(`[data-tab="${session.id}"]`);
+  const tab = page.locator(`[data-crumb="${session.id}"]`);
   await tab.click({ button: "right" });
   const remove = page.locator('[data-context-command="session.delete"]');
   await remove.click();

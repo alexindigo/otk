@@ -26,6 +26,9 @@
 .otk-sidebar-row-grid:has(.otk-sidebar-control) {
   --sidebar-control-reserve: var(--control-size);
 }
+.otk-sidebar-row-grid:has([data-control-size=text]) .otk-sidebar-meta {
+  grid-template-columns: minmax(0, max-content);
+}
 .otk-sidebar-slot {
   min-inline-size: 0;
 }
@@ -109,6 +112,10 @@
   display: grid;
   inline-size: var(--sidebar-control-reserve);
   opacity: 0;
+}
+.otk-sidebar-control[data-control-size=text] {
+  inline-size: max-content;
+  max-inline-size: 100%;
 }
 :is(.otk-sidebar-frame, .otk-sidebar-row):is(:hover, :has(:focus-visible)) .otk-sidebar-control,
 .otk-sidebar-control:has([data-open=true]) {

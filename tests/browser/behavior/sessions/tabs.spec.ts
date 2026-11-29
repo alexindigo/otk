@@ -23,7 +23,7 @@ test.describe("task tabs", () => {
       await openSession(state, page, root);
       const assertTask = async () => {
         await expect(page.locator(`[data-tab="${helper}"]`)).toHaveCount(0);
-        await expect(page.locator(`[data-tab="${root}"]`)).toHaveAttribute(
+        await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
           "aria-selected",
           "true",
         );
@@ -211,7 +211,8 @@ test.describe("task tabs", () => {
         page.locator("[data-tab=tstv1-helper], [data-tab=tstv1-nested]"),
       )
         .toHaveCount(0);
-      await page.locator(".otk-new-session").click();
+      await page.getByRole("button", { name: "New session in this task" })
+        .click();
       await expect(page.locator("[data-crumb]")).toHaveCount(1);
       await expect.poll(async () =>
         (await state.product("tasks.list", { directory: state.directory }))
@@ -289,7 +290,7 @@ test.describe("task tabs", () => {
   });
 });
 
-test.describe("phantom ownership", () => {
+test.describe("Discovered ownership", () => {
   test.use({ profile: "contract-sessions-phantom" });
   test(
     "sessions.axiom-three-mandatory-phantoms-inactive-rail-collapsed-reload",
@@ -314,18 +315,11 @@ test.describe("phantom ownership", () => {
       for (let reload = 0; reload < 2; reload++) {
         if (reload) await page.reload();
         await collapsed(page);
-        for (
-          const [id, status] of [["tstv1-otk", "working"], [
-            "tstv1-blocked",
-            "blocked",
-          ], ["tstv1-finished", "finished"]]
-        ) {
-          await visibleOnScreen(
-            page.locator(
-              `[data-tab=${id}] .otk-status-light[data-state=${status}]`,
-            ),
-          );
-        }
+        await visibleOnScreen(
+          page.locator(
+            '[data-tab="discovered"] .otk-status-light[data-state=blocked]',
+          ),
+        );
         const light = page.locator(
           `[data-project=${
             JSON.stringify(state.directory)
@@ -350,53 +344,35 @@ test.describe("phantom ownership", () => {
       await activity(state, "tstv1-otk", "hold");
       await openSession(state, page, "tstv1-preview-a");
       await expect(
-        page.locator(".otk-tab[data-preview=true] [data-tab=tstv1-preview-a]"),
+        page.locator('[data-tab="discovered"][aria-selected=true]'),
       ).toBeVisible();
       await openSession(state, page, "tstv1-preview-b");
       await expect(page.locator("[data-tab=tstv1-preview-a]")).toHaveCount(0);
-      await visibleOnScreen(page.locator("[data-tab=tstv1-otk]"));
-      await expect(page.locator("[data-tab=tstv1-preview-b]")).toHaveCSS(
+      await visibleOnScreen(page.locator('[data-tab="discovered"]'));
+      await expect(page.locator('[data-tab="discovered"]')).toHaveCSS(
         "font-style",
         "normal",
       );
-      await expect(page.locator("[data-tab=tstv1-preview-b]")).toHaveAttribute(
+      await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
         "aria-selected",
         "true",
       );
-      await expect(page.locator("[data-tab=tstv1-otk]")).toHaveAttribute(
-        "aria-selected",
-        "false",
-      );
-      await expect(page.locator("[data-tab=tstv1-otk]")).toHaveCSS(
-        "font-style",
-        "italic",
-      );
-      await state.controller.call("scenario", {
-        lease: state.lease.lease,
-        action: "hold",
-        sessionID: "tstv1-preview-b",
-        target: "tabs-pin",
-      });
-      await expect(
-        page.locator(".otk-tab[data-kind=task]").filter({
-          hasText: "preview-b",
-        }),
-      ).toBeVisible();
+      await expect(page.locator('[data-tab="discovered"] .otk-status-light'))
+        .toHaveAttribute("data-state", "working");
+      await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(0);
       await openSession(state, page, "tstv1-double");
-      await page.locator("[data-tab=tstv1-double]").dblclick();
-      await expect(
-        page.locator(".otk-tab[data-kind=task]").filter({ hasText: "double" }),
-      ).toBeVisible();
+      await page.locator('[data-tab="discovered"]').dblclick();
+      await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(0);
       await openSession(state, page, "tstv1-send");
-      await prompt(page, "Promote by sending");
-      await expect(
-        page.locator(".otk-tab[data-kind=task]").filter({ hasText: "send" }),
-      ).toBeVisible();
+      await prompt(page, "Send without a task");
       await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+      await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(0);
       await openSession(state, page, "tstv1-pin");
-      const task =
-        (await state.product("tasks.list", { directory: state.directory }))
-          .find((t) => t.name === "send")!;
+      const task = await state.product("tasks.create", {
+        directory: state.directory,
+        name: "Send",
+        sessions: ["tstv1-send"],
+      });
       await state.product("tasks.addSession", {
         id: task.id,
         sessionID: "tstv1-pin",
@@ -407,9 +383,9 @@ test.describe("phantom ownership", () => {
           .find((t) => t.id === task.id)!
           .sessions,
       ).toContain("tstv1-pin");
-      await page.locator("[data-tab=tstv1-otk]").click();
+      await openSession(state, page, "tstv1-otk");
       await activity(state, "tstv1-otk", "release");
-      await expect(page.locator("[data-tab=tstv1-otk]")).toHaveAttribute(
+      await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
         "aria-selected",
         "true",
       );
@@ -419,10 +395,11 @@ test.describe("phantom ownership", () => {
           0,
       });
       await page.locator(`[data-tab="${task.id}"]`).click();
-      // D76: an explicitly opened phantom stays reachable after leaving it.
-      await visibleOnScreen(page.locator("[data-tab=tstv1-otk]"));
-      await sessionContext(page, "[data-tab=tstv1-otk]", "session.close");
-      await expect(page.locator("[data-tab=tstv1-otk]")).toHaveCount(0);
+      // D92: quiet sessions remain in Discovered independent of viewing.
+      await visibleOnScreen(page.locator('[data-tab="discovered"]'));
+      await openSession(state, page, "tstv1-otk");
+      await sessionContext(page, "[data-crumb=tstv1-otk]", "session.close");
+      await expect(page.locator('[data-tab="discovered"]')).toBeVisible();
       expect(await state.product("session.get", { sessionID: "tstv1-otk" }))
         .toBeTruthy();
     },

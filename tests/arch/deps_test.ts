@@ -1223,7 +1223,10 @@ Deno.test("task actions and reported context usage stay in framework-free public
   const ui = await Deno.readTextFile(
     new URL("packages/ui/components/ProjectTabs.tsx", root),
   );
-  assert(ui.includes("props.model.tabs()"));
+  assert(ui.includes("props.model.taskTabs()"));
+  assert(ui.includes("props.model.discovered()"));
+  assert(ui.includes("props.model.trail()"));
+  assert(!ui.includes("props.model.tabs()"));
   assert(ui.includes("summaryMeter(props.entry, props.catalog)"));
   assert(!ui.includes("contextMeter(props.messages"));
   assert(!ui.includes("rpc.call("));

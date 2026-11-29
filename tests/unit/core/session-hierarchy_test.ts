@@ -61,7 +61,6 @@ Deno.test("missing, late, deleted and cyclic ancestry never removes a mandatory 
   assertEquals(owner.node("child")?.membership, {
     kind: "unassigned",
     rootID: "parent",
-    visibility: "legacy",
   });
   owner.remove("parent");
   assertEquals(owner.node("child")?.mandatory, true);

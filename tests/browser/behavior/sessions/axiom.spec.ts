@@ -159,18 +159,11 @@ test.describe("filtered and unmounted supervision", () => {
       await page.locator(`${project} .otk-sidebar-lamp-action`).click();
       // Decision 7: blocked attention outranks the remembered working session.
       await expect(page).toHaveURL(/tstv1-background-blocked$/);
-      for (
-        const [id, status] of [["tstv1-atmosphera", "finished"], [
-          "tstv1-background-working",
-          "working",
-        ], ["tstv1-background-blocked", "blocked"]]
-      ) {
-        await visibleOnScreen(
-          page.locator(
-            `[data-tab=${id}] .otk-status-light[data-state=${status}]`,
-          ),
-        );
-      }
+      await visibleOnScreen(
+        page.locator(
+          '[data-tab="discovered"] .otk-status-light[data-state=blocked]',
+        ),
+      );
       await expect(page.locator(".otk-project-sessions")).toHaveCount(0);
     },
   );

@@ -9,7 +9,7 @@ import type {
   SessionEvidence,
   TaskHelpers,
 } from "@otk/protocol";
-import { entityKey } from "@otk/protocol";
+import { entityKey, ROLLUP_PRIORITY, rollupStatus } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { type CollectionState, collectionState } from "./collection-state.ts";
 
@@ -185,6 +185,23 @@ export function permissionVisible(
     : sessionEvidence(store, key);
   return evidence?.requests
     ?.permissions.some((request) => request.id === id) ?? false;
+}
+
+/** D92 composes checkout lamps without treating collection rows as evidence. */
+export function combinedLamp(
+  store: EntityStateStore,
+  keys: readonly string[],
+): EntityLamp {
+  return { state: rollupStatus(...keys.map((key) => lamp(store, key))) };
+}
+
+/** D92 ranks visible families by their published state, then activity time. */
+export function compareDiscovery(
+  a: { status: ProjectStatus; time: number },
+  b: { status: ProjectStatus; time: number },
+): number {
+  return ROLLUP_PRIORITY.indexOf(a.status) -
+      ROLLUP_PRIORITY.indexOf(b.status) || b.time - a.time;
 }
 
 export function entityState(

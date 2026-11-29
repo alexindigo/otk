@@ -259,7 +259,8 @@ test.describe("measured Sessions", () => {
         sessions: ["tstv1-w-11", "tstv1-w-10"],
       });
       await activity(state, "tstv1-w-250", "hold");
-      await expect(page.locator("[data-tab=tstv1-w-250]")).toBeVisible();
+      await expect(page.locator("[data-tab=discovered] .otk-status-light"))
+        .toHaveAttribute("data-state", "working");
       await expect.poll(async () => {
         const a = await anchor(page);
         return a.key === before.key && Math.abs(a.offset - before.offset) < 1;

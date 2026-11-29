@@ -84,6 +84,13 @@ test("decisions.D67-D66-D3-ancestry-only-and-one-composer-subagent-inventory", {
   const root = "tstv1-otk",
     child = "tstv1-group-a",
     deep = "tstv1-trail-nested";
+  // Keep the compact-width probe on a task trail. The Discovered trail has
+  // an additional page crumb and exercises its paged layout separately.
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Breadcrumb verification",
+    sessions: [root],
+  });
   const trail = page.locator(".otk-task-crumbs"),
     fit = trail.locator("[data-fit-mode]");
   const breadcrumbRow = page.locator(".otk-breadcrumb-row");

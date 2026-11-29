@@ -23,7 +23,7 @@ test("sessions.create-in-task-retains-concurrent-authoritative-membership", {
   await expect(page.locator("[data-crumb=tstv1-kept]")).toHaveCount(0);
   await expect(page.locator(".otk-prompt")).toBeVisible();
   frames.hold((frame) => ["inbox.snapshot", "inbox.patch"].includes(frame.t));
-  await page.locator(".otk-new-session").click();
+  await page.getByRole("button", { name: "New session in this task" }).click();
   await expect.poll(async () =>
     (await state.observe<{ creates: number }>()).creates
   ).toBe(1);

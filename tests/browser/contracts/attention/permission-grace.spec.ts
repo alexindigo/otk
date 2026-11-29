@@ -79,7 +79,7 @@ for (const motion of ["on", "system", "preference"] as const) {
         }
         const lamps = [
           row.locator(".otk-status-light"),
-          page.locator(`[data-tab="${session.id}"] .otk-status-light`),
+          page.locator('[data-tab="discovered"] .otk-status-light'),
           page.locator(`[data-crumb="${session.id}"] .otk-status-light`),
           page.locator(
             `.otk-project-row[data-server="local"][data-project=${

@@ -17,7 +17,6 @@ test("sessions.close-surfaces-membership-and-mandatory-phantom", {
   await openSession(state, page, "tstv1-otk");
   for (
     const selector of [
-      '[data-tab="tstv1-otk"]',
       '[data-crumb="tstv1-otk"]',
       '[data-session="tstv1-otk"]',
       ".otk-user-bubble",
@@ -29,12 +28,15 @@ test("sessions.close-surfaces-membership-and-mandatory-phantom", {
     ).toHaveText("Close session");
     await page.keyboard.press("Escape");
   }
-  await sessionContext(page, '[data-tab="tstv1-otk"]', "session.close");
+  await sessionContext(page, '[data-crumb="tstv1-otk"]', "session.close");
   await expect(page).toHaveURL(/#project\//);
   await expect(page.locator('[data-tab="tstv1-otk"]')).toHaveCount(0);
   await expect(page.locator('[data-session="tstv1-otk"]')).toBeVisible();
   await page.locator('[data-session="tstv1-otk"]').click();
-  await expect(page.locator('[data-tab="tstv1-otk"]')).toBeVisible();
+  await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   const task = await state.product("tasks.create", {
     directory: state.directory,
     name: "Delivery",
@@ -139,18 +141,24 @@ ordinary("sessions.native-close-preserves-record-and-reopens", {
     { title: "Retained in opencode" },
   );
   await openSession(state, page, s.id);
-  await sessionContext(page, `[data-tab="${s.id}"]`, "session.close");
-  await expect(page.locator(`[data-tab="${s.id}"]`)).toHaveCount(0);
+  await sessionContext(page, `[data-crumb="${s.id}"]`, "session.close");
+  await expect(page.locator('[data-tab="discovered"]')).toBeVisible();
   await expect(page.locator(`[data-session="${s.id}"]`)).toBeVisible();
   expect((await state.native<{ id: string }>(`/session/${s.id}`)).id).toBe(
     s.nativeID,
   );
   await page.locator(`[data-session="${s.id}"]`).click();
   await expect(page).toHaveURL(new RegExp(`${s.id}$`));
-  await expect(page.locator(`[data-tab="${s.id}"]`)).toBeVisible();
+  await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   await page.keyboard.press("Control+k");
   await page.locator('[data-command="session.close"]').click();
-  await expect(page.locator(`[data-tab="${s.id}"]`)).toHaveCount(0);
+  await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
+    "aria-selected",
+    "false",
+  );
   await expect(page).toHaveURL(/#project\//);
   expect((await state.native<{ id: string }>(`/session/${s.id}`)).id).toBe(
     s.nativeID,

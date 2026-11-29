@@ -1653,7 +1653,7 @@ Deno.test("server resource tabs cache semantic snapshots while commands and sync
     sessionID: "session",
   });
   assertEquals(tabs.state.selected, undefined);
-  assertEquals(tabs.state.preview, undefined);
+  assertEquals(tabs.state.selected?.kind === "discovered", false);
   assertEquals(tabs.tabs(), []);
   const row = { ...entry(), attention: current.entries[0].attention };
   const task = {

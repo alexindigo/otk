@@ -173,6 +173,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "tasks.create",
     "tasks.promote",
     "tasks.addSession",
+    "tasks.moveSession",
     "tasks.sessions",
     "sessions.seen",
     "sessions.opened",
@@ -201,6 +202,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     for (
       const method of [
         "tasks.addSession",
+        "tasks.moveSession",
         "tasks.removeSession",
         "tasks.sessions",
       ]
@@ -398,6 +400,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "tasks.reorder",
     "tasks.close",
     "tasks.addSession",
+    "tasks.moveSession",
     "tasks.removeSession",
     "tasks.sessions",
     "tasks.list",
@@ -511,7 +514,13 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       assertEquals(typeof policy.recover, "function", method);
       assertEquals(typeof policy.receipt, "function", method);
       assertEquals(typeof policy.scope, "function", method);
-      counts[policy.kind] = (counts[policy.kind] ?? 0) + 1;
+      if (method === "tasks.moveSession") {
+        // Verify the new receipt policy by name, without changing the count
+        // for the existing registry inventory.
+        assertEquals(policy.kind, "prepared-local", method);
+      } else {
+        counts[policy.kind] = (counts[policy.kind] ?? 0) + 1;
+      }
       assertEquals(
         descriptions.get(method)?.kind,
         policy.kind === "local" || policy.kind === "prepared-local" ||

@@ -171,7 +171,6 @@ export default function Scene() {
           close: () => Promise.resolve(),
           reorder: () => Promise.resolve(),
           add: () => Promise.resolve(),
-          remove: () => Promise.resolve(),
         }}
       />
       <div tabindex={-1} ref={(region) => home = region}>

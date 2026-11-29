@@ -48,6 +48,7 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "tasks.reorder": { kind: "mutation", pending: "Saving task order" },
   "tasks.close": { kind: "mutation", pending: "Closing task" },
   "tasks.addSession": { kind: "mutation", pending: "Adding to task" },
+  "tasks.moveSession": { kind: "mutation", pending: "Moving session" },
   "tasks.removeSession": { kind: "mutation", pending: "Removing from task" },
   "tasks.sessions": { kind: "mutation", pending: "Saving task sessions" },
   "sessions.seen": {
@@ -360,6 +361,17 @@ export interface InboxRpcMethods {
     params: { id: string; sessionID: string };
     result: TaskRecord;
   };
+  "tasks.moveSession": {
+    params: {
+      id: string;
+      sessionID: string;
+      destination: { kind: "task"; id: string } | { kind: "discovered" } | {
+        kind: "new";
+        name: string;
+      };
+    };
+    result: TaskRecord | null;
+  };
   "tasks.removeSession": {
     params: { id: string; sessionID: string };
     result: TaskRecord;
@@ -392,6 +404,7 @@ export interface InboxRequestReceipts {
   task: TaskRecord;
   tasks: TaskRecord[];
   "task-closed": { taskID: string; closed: true };
+  "task-move": TaskRecord | null;
   project: ProjectRecord;
   "project-visit": ProjectRecord | null;
   "project-order-move": true;

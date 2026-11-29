@@ -154,6 +154,15 @@ change membership. `tasks.destination` resolves a session, and `tasks.select`
 resolves a task's current member. `tasks.close` changes visibility without
 removing membership; `tasks.open` uses the observed close revision.
 
+An unassigned membership carries the proven root ID. Readers use
+`discoveredRootID` / `isDiscoveredRoot`; the former `visibility` metadata is no
+longer needed. `rootDirectory` and task entities keyed `discovered/<checkout>`
+are additive scoped facts. These entities carry optional `discovered` root and
+member counts alongside the ordinary lamp and clock. A current paired client
+uses those counts for the project tab. `tasks.moveSession` atomically changes
+one proven root's anchor and returns its destination task, or null for
+Discovered.
+
 Import only `@otk/protocol`; `mod.ts` is the single public entry point.
 
 | API                                                            | Purpose                                 |

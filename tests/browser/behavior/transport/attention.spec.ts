@@ -23,18 +23,11 @@ test.describe("bootstrap", () => {
     const project = page.locator(`[data-project="${bootstrap.directory}"]`);
     await project.locator(".otk-project-open").click();
     const inspect = async () => {
-      for (
-        const [session, status] of [[bootstrap.busy, "working"], [
-          bootstrap.blocked,
-          "blocked",
-        ]] as const
-      ) {
-        const lamp = page.locator(
-          `.otk-tab[data-kind=phantom] [data-tab="${session.id}"] .otk-status-light[data-state=${status}]`,
-        );
-        await expect(lamp).toBeVisible();
-        await expect(lamp).toBeInViewport({ ratio: 1 });
-      }
+      const lamp = page.locator(
+        '[data-tab="discovered"] .otk-status-light[data-state=blocked]',
+      );
+      await expect(lamp).toBeVisible();
+      await expect(lamp).toBeInViewport({ ratio: 1 });
       await expect(project).toHaveAttribute("data-rollup", "blocked");
     };
     await inspect();
