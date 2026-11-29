@@ -153,7 +153,7 @@ try {
     let transport:
       | ReturnType<typeof transportScenario>
       | Awaited<ReturnType<typeof nativeMessageScenario>>
-      | ReturnType<typeof nativeComposerScenario>
+      | Awaited<ReturnType<typeof nativeComposerScenario>>
       | ReturnType<typeof submitFailureScenario>
       | undefined;
     let submitFailure: ReturnType<typeof submitFailureScenario> | undefined;
@@ -636,7 +636,7 @@ try {
             transport = transportScenario(fixture.oc, profile);
           }
           if (profile === "composer-native-default") {
-            transport = nativeComposerScenario(fixture.oc);
+            transport = await nativeComposerScenario(fixture.oc);
           }
           if (profile === "composer-request-failure") {
             transport = submitFailure = submitFailureScenario(fixture.oc);
@@ -663,6 +663,7 @@ try {
                     : {}),
                   harness: {
                     url: transport.url,
+                    ...("harness" in transport ? transport.harness : {}),
                     ...([
                         "transport-enrichment",
                         "transport-page",
