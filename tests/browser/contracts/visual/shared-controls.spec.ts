@@ -191,6 +191,7 @@ test(
     });
     await expect(input).toBeVisible();
     const original = await input.elementHandle();
+    const feedback = page.locator(".otk-crumb-feedback");
     await input.click();
     await page.keyboard.press("Control+a");
     const text = "abcdefghijklmnopqrstuvwxyz1234";
@@ -211,9 +212,11 @@ test(
       );
       await expect(page.locator('[data-crumb="tstv1-independent-6"]'))
         .toBeVisible();
-      // The current crumb owner reserves no feedback row for a valid edit.
-      // Keep testing the editor's containment at every viewport width.
-      await expect(page.locator(".otk-crumb-feedback")).toHaveCount(0);
+      // 2.185 keeps the edit's description target mounted, but reserves
+      // no layout space and publishes no reason for a valid draft.
+      await expect(feedback).toHaveCount(1);
+      await expect(feedback).toHaveText("");
+      await expect(feedback).toHaveCSS("display", "none");
       const inside = await input.evaluate((el) => {
         const row = document.querySelector(".otk-breadcrumb-row")!,
           r = row.getBoundingClientRect(),
@@ -238,7 +241,11 @@ test(
       lifetime: "sticky",
     });
     await expect(crumb.locator(".otk-rename-pending")).toHaveCount(0);
-    await expect(page.locator(".otk-crumb-feedback")).toHaveCount(0);
+    // The rejected edit retains its target but not an editor or inline error.
+    await expect(input).toHaveCount(0);
+    await expect(feedback).toHaveCount(1);
+    await expect(feedback).toHaveText("");
+    await expect(feedback).toHaveCSS("display", "none");
     await expect(crumb).toHaveAccessibleName(
       "Independent session 4 with a long title",
     );
