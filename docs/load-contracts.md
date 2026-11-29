@@ -13,13 +13,19 @@ read channel, without acquiring bodies, usage, helpers or the ordinary session
 catalog. OTK acknowledgements, never native viewed state, decide which finishes
 are unseen.
 
-Current-folder choice warm-up is separate from idle backfill: one page-ready
-input currently releases models, agents, commands and skills at project
-acquisition. Those reads use revocable background admission, without an idle
-silence delay. Consumer demand promotes/joins the same kind; essential reads
-interpose and cancellation joins native cleanup. Other kinds require their
-consumer, and files start only on a file mention/completion. A passive watch
-does not acquire any kind or enumerate other folders. Proofs:
+One PK2 page-ready input releases current-folder models, agents, commands and
+skills at project acquisition. V1 models use the same worker and scheduler but
+borrow one I/O permit on a distinct native lane to the configured companion.
+After that local release, model warm-up does not wait for global page settlement
+or request silence and does not reserve an optional digest batch. Its scheduler
+turns stay at background priority until consumer demand (including picker and
+submit) promotes the same worker read and native acquisition. Foreground and
+sibling reads do not wait on the companion's native I/O. V2 and the other kinds
+retain their existing admission and join behavior. Cancellation joins native
+cleanup. Other kinds require their consumer, and files start only on a file
+mention/completion. A passive watch does not acquire any kind or enumerate other
+folders. Proofs: `tests/unit/core/digest-model-warm_test.ts`,
+`packages/harness/tests/digest-scheduler_test.ts`,
 `tests/unit/catalog-demand_test.ts`,
 `packages/client/tests/server-resources_test.ts` and the `@load` catalog-demand
 case in `tests/browser/behavior/composer/model-picker.spec.ts` on both natives.
@@ -62,6 +68,12 @@ across populations. Catalog endpoint counts and their aggregate share fixed
 ceilings. Unrelated-session RPCs, including batched scope identities, and
 discovered-directory native reads are zero. Index entries contain only the
 leased session; every project has one keyed summary.
+
+The unrelated population contains full historical transcripts with their exact
+native terminal receipts already acknowledged by the fixture. This keeps the
+required D82 working set fixed while varying unrelated history. The selected
+session still has a fresh terminal. D82's separate retention cases exercise
+unacknowledged completions and prove they acquire and release source.
 
 Acknowledgements follow causes, not timing. Opening acknowledges the finish
 known at that moment (0 if none yet); a finish learned after opening is a

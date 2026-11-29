@@ -20,9 +20,17 @@ import { RequestReleased } from "../failures.ts";
 import {
   connectRequests,
   fixtureFailure,
+  type FixtureRequest,
   replyRequest,
 } from "../../../tests/support/request-wire.ts";
 import { createState, type StateFactory } from "../state.ts";
+import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
+import {
+  entityKey,
+  type EntityState,
+  type LoadCoverage,
+  MESSAGE_PAGE_SIZE,
+} from "@otk/protocol";
 import {
   fixtureMessagePolicy,
   fixturePage,
@@ -67,6 +75,7 @@ function fixture(
   policy?: MessagePolicy,
   entry: (id: string) => import("@otk/protocol").IndexEntry | undefined = () =>
     undefined,
+  entities?: ReturnType<typeof createEntityStateStore>,
 ) {
   const time = clock();
   const requests: Extract<ClientFrame, { t: "request" }>[] = [];
@@ -91,6 +100,7 @@ function fixture(
     connection: () => connection,
     entry: (_sidecar, id) => entry(id),
     clock: time.value,
+    entities: entities ? () => entities : undefined,
   });
   const messages = (id: string, count = 80): Message[] =>
     Array.from({ length: count }, (_, i) => ({
@@ -137,6 +147,308 @@ const policy = {
   preloadms: 30,
   concurrency: 4,
 };
+
+Deno.test("out-of-view canonical retention warms before selection and survives cooling and stale evidence", async () => {
+  const states: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => states });
+  const f = fixture(policy, undefined, entities);
+  f.owner.attachServer("server");
+  const session = target("away"), k = entityKey("session", session.sessionID);
+  const verdict = (state: EntityState["state"]) => {
+    states[k] = presentedEntity("session", session.sessionID, state);
+    entities.observe([k], "live");
+  };
+  try {
+    verdict("finished");
+    await turns();
+    const transcript = f.owner.get(session);
+    assert(transcript, "eligible session outside the view must start warming");
+    while (f.requests.length) await f.reply();
+    const tail = f.messages("away").slice(-50).map((m) => m.id);
+    assertEquals(transcript.state.messageIDs, tail);
+    const retained = transcript.state.messagesByID[tail[0]];
+    entities.stale(true);
+    verdict("none");
+    f.time.advance(200);
+    await turns();
+    assertEquals(transcript.state.temperature, "warm");
+    assertEquals(transcript.state.messageIDs, tail);
+    verdict("finished");
+    entities.stale(false);
+    f.owner.setDemand({ selected: session, sessions: [session] });
+    verdict("none");
+    await turns();
+    assertEquals(transcript.state.temperature, "screen");
+    assertStrictEquals(transcript.state.messagesByID[tail[0]], retained);
+    assertEquals(f.requests.length, 0);
+    f.owner.setDemand({ sessions: [] });
+    await turns();
+    assertEquals(transcript.state.temperature, "cold");
+    assertEquals(transcript.state.messageIDs, []);
+    assertEquals(f.subscriptions.size, 0);
+  } finally {
+    f.stop();
+    entities.stop();
+  }
+});
+
+Deno.test("canonical blocked and failed sessions stay warm outside the selected project", async () => {
+  const states: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => states });
+  const f = fixture(policy, undefined, entities);
+  const current = target("open"), remote = target("other-project");
+  const key = entityKey("session", remote.sessionID);
+  const publish = async (state: EntityState["state"], failed = false) => {
+    states[key] = {
+      ...presentedEntity("session", remote.sessionID, state),
+      ...(failed ? { terminal: 123, outcome: "failed" } : {}),
+    };
+    entities.observe([key], "live");
+    await turns();
+  };
+  try {
+    f.owner.attachServer("server");
+    f.owner.setDemand({ selected: current, sessions: [current] });
+    while (f.requests.length) await f.reply();
+    await publish("blocked");
+    const transcript = f.owner.get(remote);
+    assert(transcript, "blocked verdict warms an identity outside view demand");
+    assert(f.owner.get(current));
+    while (f.requests.length) await f.reply();
+    const tail = f.messages(remote.sessionID).slice(-50).map(({ id }) => id);
+    assertEquals(transcript.state.temperature, "warm");
+    assertEquals(transcript.state.messageIDs, tail);
+    // An unseen terminal failure is a canonical blocked verdict, not a new
+    // retention verdict. Resolving the native input cannot release its body.
+    await publish("blocked", true);
+    assertStrictEquals(f.owner.get(remote), transcript);
+    assertEquals(f.requests.length, 0);
+    assertEquals(transcript.state.messageIDs, tail);
+    await publish("none", true);
+    f.time.advance(200);
+    await turns();
+    assertEquals(transcript.state.messageIDs, []);
+    assertEquals(f.subscriptions.has(remote.sessionID), false);
+    assertEquals(f.owner.get(current)?.state.temperature, "screen");
+  } finally {
+    f.stop();
+    entities.stop();
+  }
+});
+
+Deno.test("a retained transcript keeps its last reading range after viewport detach", async () => {
+  const active = target("reading"),
+    key = entityKey("session", active.sessionID);
+  const entities = createEntityStateStore({
+    read: () => ({
+      [key]: presentedEntity("session", active.sessionID, "working"),
+    }),
+  });
+  const f = fixture(policy, undefined, entities);
+  try {
+    f.owner.attachServer("server");
+    f.owner.setDemand({ selected: active, sessions: [active] });
+    await turns();
+    while (f.requests.length) await f.reply(0, 100);
+    const transcript = f.owner.get(active)!;
+    // Acquire older source through the same history path as the viewport.
+    while (!transcript.state.exhausted) {
+      const history = transcript.older();
+      while (f.requests.length) await f.reply(0, 100);
+      await history;
+    }
+    const drift = "reading-013";
+    const first = "reading-011", last = "reading-015";
+    const saved = transcript.state.messagesByID[drift];
+    assert(saved);
+    transcript.viewport({ first, last });
+    transcript.interaction.anchor({ key: first, offset: 21, messageID: first });
+    transcript.viewport(undefined);
+    f.owner.setDemand({ sessions: [] });
+    while (f.requests.length) await f.reply(0, 100);
+    f.time.advance(200);
+    assertEquals(transcript.state.temperature, "warm");
+    assertStrictEquals(transcript.state.messagesByID[drift], saved);
+    assertEquals(transcript.state.messagesByID["reading-019"], undefined);
+    f.owner.setDemand({ selected: active, sessions: [active] });
+    assertStrictEquals(transcript.state.messagesByID[drift], saved);
+    assertEquals(f.requests.length, 0);
+  } finally {
+    f.stop();
+    entities.stop();
+  }
+});
+
+const replayCases = {
+  crossLifetime:
+    "fences retired epoch before current marker and reserves older history",
+  afterMarker: "rejects retired epoch after current marker",
+  resultOnly: "rejects retired epoch with result only",
+  staleMarker: "rejects retired epoch before a stale request's marker",
+  gap: "rejects a same-epoch gap before current marker",
+};
+for (const [scenario, name] of Object.entries(replayCases)) {
+  Deno.test(`out-of-view newest replay ${name}`, async () => {
+    const states: Record<string, EntityState> = {};
+    const entities = createEntityStateStore({ read: () => states });
+    const f = fixture(policy, undefined, entities);
+    const session = target("away"), { sidecarId, sessionID } = session;
+    const key = entityKey("session", sessionID);
+    const verdict = async (state: EntityState["state"]) => {
+      states[key] = presentedEntity("session", sessionID, state);
+      entities.observe([key], "live");
+      await turns();
+    };
+    const takeRead = (before?: string) => {
+      assertEquals(f.requests.length, 1);
+      const request = f.requests.shift()!;
+      assertEquals(request.method, "session.messages");
+      assertEquals(
+        request.params,
+        before === undefined ? { sessionID } : { sessionID, before },
+      );
+      return request;
+    };
+    const history = f.messages(sessionID, MESSAGE_PAGE_SIZE + 2);
+    const latest = history.at(-1)!;
+    const fresh = {
+      ...latest,
+      id: "fresh-live",
+      time: { created: latest.time.created + 1 },
+    };
+    const retired = { ...fresh, id: "retired-live" };
+    const page = fixturePage(sessionID, history, undefined, undefined, {
+      epoch: "fresh",
+      seq: 1,
+    });
+    const liveClock = { ...page.clock, seq: page.clock.seq + 1 };
+    const pendingLoad = (request: FixtureRequest): LoadCoverage => ({
+      id: request.ref.key,
+      scope: { kind: "session-messages", sessionID },
+      boundary: { kind: "page", limit: MESSAGE_PAGE_SIZE },
+      generation: "pending",
+      revision: 0,
+      state: "loading",
+    });
+    const chunk = (
+      request: FixtureRequest,
+      load: LoadCoverage,
+      body: typeof page | null,
+    ) =>
+      f.owner.receive(sidecarId, {
+        t: "load.chunk",
+        request: request.ref,
+        epoch: f.connection.viewEpoch,
+        load,
+        data: { kind: "message-page", page: body },
+      }, true);
+    const marker = (request: FixtureRequest) =>
+      chunk(request, pendingLoad(request), null);
+    const content = (clock: typeof page.clock, message: Message) =>
+      f.owner.receive(sidecarId, {
+        t: "content",
+        sessionID,
+        clock,
+        event: { op: "message.upsert", message },
+      }, true);
+    const retiredContent = () => content({ epoch: "retired", seq: 1 }, retired);
+    try {
+      f.owner.attachServer(sidecarId);
+      await verdict("working");
+      const transcript = f.owner.get(session);
+      assert(transcript);
+      assertEquals(transcript.state.temperature, "warm");
+      assert(f.subscriptions.has(sessionID));
+      const first = takeRead();
+      await verdict("none");
+      assertEquals(transcript.state.temperature, "cold");
+      assert(!f.subscriptions.has(sessionID));
+      await verdict("working");
+      assertEquals(transcript.state.temperature, "warm");
+      assert(f.subscriptions.has(sessionID));
+      const newest = takeRead();
+      assert(first.ref.key !== newest.ref.key);
+
+      // The sidecar emits rev 0 before reading the page. Frames already sent
+      // for the retired subscription may arrive before that matching marker.
+      switch (scenario) {
+        case "crossLifetime":
+          marker(first);
+          retiredContent();
+          marker(newest);
+          content(liveClock, fresh);
+          break;
+        case "afterMarker":
+          marker(newest);
+          retiredContent();
+          break;
+        case "resultOnly":
+          retiredContent();
+          break;
+        case "staleMarker":
+          retiredContent();
+          marker(first);
+          break;
+        case "gap":
+          // Even before the marker, matching-epoch events must be contiguous.
+          content({ ...liveClock, seq: liveClock.seq + 1 }, fresh);
+          marker(newest);
+          break;
+      }
+      const load: LoadCoverage = {
+        ...pendingLoad(newest),
+        generation:
+          `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
+        revision: 1,
+      };
+      if (scenario !== "resultOnly") {
+        chunk(newest, load, page);
+        await turns();
+        assertEquals(transcript.state.loading, false);
+        assertEquals(f.requests.length, 0, "coverage is not complete yet");
+      }
+      replyRequest(f.connection.rpc, newest, {
+        ...page,
+        load: { ...load, revision: 2, state: "complete" },
+      });
+      await turns();
+
+      if (scenario !== "crossLifetime") {
+        assertEquals(transcript.state.continuity, "missing");
+        assert(transcript.state.pageError);
+        assertEquals(transcript.state.messageIDs, []);
+        assertEquals(f.requests.length, 0);
+        return;
+      }
+      assertEquals(transcript.state.continuity, "ready");
+      assertEquals(transcript.state.load?.state, "complete");
+      assertEquals(transcript.state.clock, liveClock);
+      assertEquals(
+        transcript.state.messageIDs,
+        [...page.items, fresh].map(({ id }) => id),
+      );
+      assertEquals(transcript.state.messagesByID[fresh.id], fresh);
+      assertEquals(transcript.state.messagesByID[retired.id], undefined);
+      assert(page.older);
+      const older = takeRead(page.older);
+      replyRequest(
+        f.connection.rpc,
+        older,
+        fixturePage(sessionID, history, page.older, undefined, page.clock),
+      );
+      await turns();
+      assertEquals(transcript.state.exhausted, true);
+      assertEquals(
+        transcript.state.messageIDs,
+        [...history, fresh].map(({ id }) => id),
+      );
+      assertEquals(f.requests.length, 0);
+    } finally {
+      f.stop();
+      entities.stop();
+    }
+  });
+}
 
 Deno.test("activity disclosure intent outlives step removal but not deletion of the reply", async () => {
   const f = fixture(policy);

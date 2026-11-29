@@ -1,7 +1,62 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { DirectoryCatalogs } from "../catalogs.ts";
-import type { ProviderReadPort } from "@otk/harness";
+import type { ProviderReadOptions, ProviderReadPort } from "@otk/harness";
+
+Deno.test("V1 model consumer notifies the parked warm attempt without cancelling it", async () => {
+  const calls: [string, string, boolean | undefined, boolean][] = [];
+  const parked = Promise.withResolvers<void>();
+  const models = { providers: [], defaultState: "unknown" as const };
+  const catalogs = new DirectoryCatalogs({
+    read(kind: string, _input: unknown, options: ProviderReadOptions) {
+      calls.push([kind, options.priority, options.optional, !!options.warm]);
+      if (kind !== "catalog.models") return Promise.resolve([]);
+      if (options.warm) {
+        return new Promise((resolve, reject) => {
+          const abort = () => reject(options.signal!.reason);
+          options.signal!.addEventListener("abort", abort, { once: true });
+          options.warm!.addEventListener("abort", () => {
+            options.signal!.removeEventListener("abort", abort);
+            assertEquals(options.signal!.aborted, false);
+            resolve(models);
+          }, { once: true });
+          parked.resolve();
+        });
+      }
+      return Promise.resolve(models);
+    },
+    release() {},
+  } as unknown as ProviderReadPort, { pending: 4 });
+  const view = catalogs.acquire("/project");
+  try {
+    const warm = catalogs.demand("/project", {
+      kinds: ["models", "agents", "commands", "skills"],
+      intent: "warm",
+    });
+    await Promise.race([parked.promise, warm]);
+    assertEquals(view.snapshot().values.models?.state, "digesting");
+    await catalogs.demand("/project", {
+      kinds: ["models"],
+      intent: "consumer",
+    });
+    await warm;
+    assertEquals(view.snapshot().values.models, {
+      state: "ready",
+      revision: 1,
+      value: models,
+    });
+    assertEquals(calls, [
+      ["catalog.models", "background", true, true],
+      ["catalog.agents", "background", undefined, false],
+      ["catalog.commands", "background", undefined, false],
+      ["catalog.skills", "background", undefined, false],
+    ]);
+  } finally {
+    view.release();
+    await catalogs.stop();
+  }
+});
+
 Deno.test("retaining agent decoration does not retain file discovery demand", async () => {
   let closed = 0;
   let end!: () => void;

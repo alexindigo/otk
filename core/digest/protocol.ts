@@ -17,6 +17,7 @@ export type ProviderReadCommand = {
     input: ProviderReadKinds[K]["input"];
     priority: ProviderReadOptions["priority"];
     optional?: boolean;
+    promotable?: boolean;
   };
 }[keyof ProviderReadKinds];
 export type ProviderReadResult = {
@@ -66,6 +67,7 @@ export type ToWorker =
     | { t: "hydrate"; sessions: string[]; retained?: boolean }
     | ProviderReadCommand
     | { t: "read.cancel" }
+    | { t: "read.promote" }
     | { t: "dirty"; connection: number; sessions: DirtySession[] }
     | {
       t: "deleted";

@@ -759,8 +759,9 @@ test("the inbox publishes session entities with the snapshot and as lease patche
   const frames: ServerFrame[] = [];
   const stop = feature.listen((frame) => frames.push(frame));
   try {
-    index.reset([entry]);
-    const key = entityKey("session", "s");
+    const quiet = { ...entry, id: "quiet" };
+    index.reset([entry, quiet]);
+    const key = entityKey("session", entry.id);
     assertEquals(feature.get().entities?.[key]?.state, "none");
     index.upsert({ ...entry, activity: { work: keys("run") } });
     await Promise.resolve();
@@ -768,23 +769,33 @@ test("the inbox publishes session entities with the snapshot and as lease patche
     const ops = frames.flatMap((frame) =>
       frame.t === "inbox.patch" ? frame.ops : []
     );
-    const upsert = ops.find((op) => op.op === "entity.upsert");
+    const upsert = ops.find((op) =>
+      op.op === "entity.upsert" && op.value.kind === "session" &&
+      op.value.id === entry.id
+    );
     assertEquals(
       upsert?.op === "entity.upsert" ? upsert.value.state : undefined,
       "working",
     );
-    assertEquals(
-      (await feature.baseline()).inbox.entities?.[key]?.state,
-      "working",
-    );
-    // A lease names only its sessions; other sessions' entities stay out,
-    // while per-user aggregates reach every view.
-    const leased = Object.keys(
-      feature.get({ epoch: 0, crumbs: [], rows: [] }, new Set()).entities ??
-        {},
-    );
-    assertEquals(leased.filter((key) => key.startsWith("session:")), []);
-    assertEquals(leased.includes(entityKey("global", "global")), true);
+    const terminal = 10;
+    stores.finishes.observe(entry.id, terminal);
+    stores.seen.acknowledge("alice", entry.id, terminal);
+    const baseline = (await feature.baseline()).inbox.entities;
+    assertEquals(baseline?.[key]?.state, "working");
+    assertEquals(baseline?.[entityKey("session", quiet.id)]?.state, "none");
+
+    // 2.155/D82: canonical live entities reach every view; marks stay leased.
+    const view = { epoch: 0, crumbs: [], rows: [] };
+    const leased = feature.get(view, new Set([entry.id]));
+    assertEquals(leased.finishes, { [entry.id]: terminal });
+    assertEquals(leased.seen, { [entry.id]: terminal });
+    const unleased = feature.get(view, new Set());
+    const published = Object.keys(unleased.entities ?? {});
+    assertEquals(published.filter((key) => key.startsWith("session:")), [key]);
+    assertEquals(unleased.entities?.[key], baseline?.[key]);
+    assertEquals(published.includes(entityKey("global", "global")), true);
+    assertEquals(unleased.finishes, {});
+    assertEquals(unleased.seen, {});
   } finally {
     stop();
     feature.close();

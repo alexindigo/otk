@@ -39,6 +39,8 @@ export interface VirtualListControl {
   anchor(): WindowAnchor | undefined;
 }
 export const LIST_OVERSCAN = 5;
+export const windowPath = (scope: string, parent = "") =>
+  `${parent}/${encodeURIComponent(scope)}`;
 interface WindowContext {
   element(): HTMLElement | undefined;
   materialized(): boolean;
@@ -179,9 +181,7 @@ export default function VirtualList(props: {
       }
       return sizes;
     });
-  const path = `${parent?.path ?? ""}/${
-    encodeURIComponent(props.scope ?? props.label)
-  }`;
+  const path = windowPath(props.scope ?? props.label, parent?.path);
   // Retained numeric sizes are valid only under the metrics that produced them.
   // This also fences caches borrowed after an unmounted window changes scale.
   let metrics = windowMetrics(
@@ -513,22 +513,31 @@ export default function VirtualList(props: {
       ),
     };
   };
-  const sync = (demandTop = positionOwner?.openingDemand()) => {
+  const sync = (
+    demand = positionOwner?.openingDemand(),
+  ) => {
     if (disposed || !container) return;
-    // An unacquired opening prefix is not demand for the head.
-    if (demandTop === null) return;
+    // An opening with no acquired root prefix is not demand for the head.
+    if (demand === null) return;
     const root = viewport(), viewportHeight = windowGeometry.height(root);
     let local: number;
-    if (demandTop !== undefined) {
+    if (typeof demand === "number") {
       // At the tail a mounted descendant can be taller than its pending
       // measurement. Translate from the bottom; using a DOM top in the
       // estimated prefix can place the entire window past its last row.
       const bounds = windowGeometry.bounds(container);
-      local = model.total() + demandTop - origin(root, bounds) - bounds.height;
+      local = model.total() + demand - origin(root, bounds) - bounds.height;
       if (tailDemand) {
         tailDemand.local = local;
         tailDemand.viewportHeight = viewportHeight;
       } else tailDemand = { local, viewportHeight };
+    } else if (demand) {
+      tailDemand = undefined;
+      const start = origin(root);
+      const target = demand.source.id === path
+        ? model.restore(demand.source.anchor)
+        : undefined;
+      local = Math.min(target ?? Infinity, demand.top - start);
     } else {
       // Connected rows whose bounds still match this window's measurements are
       // valid range witnesses while unrelated descendants hold geometry leases.
@@ -788,6 +797,9 @@ export default function VirtualList(props: {
       estimates.set(role, element.getBoundingClientRect().height);
     }
     const root = viewport();
+    // The constructor can run before the borrowed lane is connected. Do not
+    // prune retained measurements under that transient width on first update.
+    metrics = windowMetrics(document.documentElement, root.clientWidth);
     const lease = acquireViewport(root);
     positionOwner = lease.owner;
     beginMeasurement();
@@ -817,7 +829,11 @@ export default function VirtualList(props: {
           ? element.getBoundingClientRect().height
           : undefined;
       },
-      openingTop: () => currentKeys?.length ? model.total() : undefined,
+      openingTop(anchor) {
+        if (!anchor) return currentKeys?.length ? model.total() : undefined;
+        if (model.offset(anchor.key) === undefined) return;
+        return rowStart(anchor.key)! + anchor.offset;
+      },
       resolve: (anchor) => {
         const element = elements.get(anchor.key);
         const base = element?.isConnected ? rowStart(anchor.key) : undefined;
