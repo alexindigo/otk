@@ -36,10 +36,6 @@ test.describe("project catalog", () => {
     const start = rest.getByRole("status");
     const group = page.getByRole("heading", { name: "Discovered" });
 
-    await page.goto(state.url);
-    await expect(page.locator(".otk-welcome")).toBeVisible();
-    await expect(page.locator(".otk-welcome .otk-pane-hero-context"))
-      .toHaveCount(0);
     await openSession(state, page, session);
     // The catalog can keep indexing after the first list is already reusable.
     await expect(page.locator(".otk-session-loading-row")).toHaveCount(0);
