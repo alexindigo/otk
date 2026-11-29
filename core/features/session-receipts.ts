@@ -9,6 +9,41 @@ import {
 } from "@otk/protocol";
 import { mappedReceipt, metadataReceipt } from "../requests/policies.ts";
 import { object, sessionID, text } from "../ws/params.ts";
+import type { RpcContext } from "../ws/registry.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
+
+function foreignSession(): never {
+  throw new ExecutionFailure({
+    code: "session.owner",
+    retry: "none",
+    facts: { reason: "That session does not belong to this harness instance." },
+  });
+}
+
+/** Existing targets and legacy receipts aren't new ownership witnesses. */
+export function requireSessionSource(
+  ctx: RpcContext,
+  ...ids: (string | undefined)[]
+): void {
+  const scope = ctx.sessionAdmission;
+  if (scope && (!scope.active() || ids.some((id) => id && !scope.allows(id)))) {
+    foreignSession();
+  }
+}
+
+/** Admit the native result before any receipt or activation can publish it. */
+export function admitCreated(
+  ctx: RpcContext,
+  session: ContentSession,
+): ContentSession {
+  if (
+    ctx.sessionAdmission &&
+    !ctx.sessionAdmission.claim(session.id, session.parentID)
+  ) {
+    foreignSession();
+  }
+  return session;
+}
 
 function session(value: unknown): CreatedSessionReceipt {
   const row = object(value);

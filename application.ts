@@ -24,10 +24,13 @@ import {
   savedBranchesMigrations,
   Seen,
   seenMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
   sessionReferenceMigrations,
   Tasks,
   tasksMigrations,
 } from "@otk/store";
+import type { SessionIndexView } from "@otk/harness";
 import {
   type CoreServer,
   type DiagnosticSink,
@@ -85,6 +88,7 @@ import { ImageRoots } from "./core/files/image-roots.ts";
 import { terminalDataDirectory } from "./core/terminals/env.ts";
 import { registerTerminals } from "./core/features/terminals.ts";
 import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
+import { OwnershipMap } from "./core/index/ownership.ts";
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -104,6 +108,7 @@ export async function startApplication(
   options: {
     upgrades?: readonly SessionReferenceUpgrade[];
     index?: IndexStore;
+    bindDigestIndex?: (index: SessionIndexView) => void;
     interactive?: (owner: string, active: boolean) => void;
     requested?: () => void;
     attention?: (sessionID: string) => void;
@@ -149,6 +154,7 @@ export async function startApplication(
       projectTemplatesMigrations,
       permissionMigrations,
       sessionReferenceMigrations,
+      sessionOwnersMigrations,
       requestsMigrations,
       pluginStorageMigrations,
       savedBranchesMigrations,
@@ -156,6 +162,11 @@ export async function startApplication(
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
     });
+    const index = options.index ?? new IndexStore();
+    const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
+    options.bindDigestIndex?.(
+      index.scoped(ownership.scope(instance.publication())),
+    );
     const backend = instance.harness;
     options.signal?.throwIfAborted();
     for (const upgrade of options.upgrades ?? []) {
@@ -172,7 +183,6 @@ export async function startApplication(
     );
     options.signal?.throwIfAborted();
     const prefs = new Prefs(store, prefsOptions);
-    const index = options.index ?? new IndexStore();
     const rpc = new RpcRegistry(
       () => instances.default.harness,
       store,
@@ -343,6 +353,7 @@ export async function startApplication(
       rpc,
       staticRoot,
       index,
+      ownership,
       sources,
       projectOrder: inbox.projectOrder,
       programs: inbox.programs,

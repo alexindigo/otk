@@ -123,10 +123,11 @@ producer-selected copy through the existing server-error notification path.
 Original causes remain diagnostic; this port never changes session errors or
 supervision freshness. Publications must obey the same connection lifetime
 fence. Capabilities do not own the sink. `SessionIndex` owns session metadata. A
-consumer can supply that owner as `HarnessSink.index`, with index callbacks
-writing it; the native connector reads the same owner instead of retaining a
-second copy. Omitting it preserves the standalone sink API. The application
-index extends this owner with wire batching and revision notifications.
+consumer can lend a `SessionIndexView` as `HarnessSink.index`, with index
+callbacks writing the same backing store. The application gives each adapter
+only its own sessions and filters observations after its lifetime is retired.
+Omitting the view preserves the standalone sink API. The application index
+extends the backing store with wire batching and revision notifications.
 
 License: LGPL-3.0-only. Workspace validation: `deno task test:unit` and
 `deno task test:arch`.

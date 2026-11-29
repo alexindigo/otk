@@ -13,6 +13,7 @@ import type {
   RequestExecution,
   RpcExecutionPolicy,
 } from "../requests/types.ts";
+import type { SessionAdmission } from "../index/ownership.ts";
 
 /** Shared resources; features own their validation and operation handlers. */
 export interface RpcContext {
@@ -20,6 +21,7 @@ export interface RpcContext {
   store: OtkDb;
   request?: RequestLifetime;
   execution?: RequestExecution;
+  readonly sessionAdmission?: SessionAdmission;
   sessionMetadata?(sessionID: string): IndexMetadata | undefined;
   sessionDirectory(sessionID: string): Promise<string>;
   sessionDirectories(
@@ -56,6 +58,7 @@ export class RpcRegistry {
     (p: Record<string, unknown>) => PreparedRequest
   >();
   readonly context: RpcContext;
+  sessionAdmission?: SessionAdmission;
   #policies = new Map<string, RpcExecutionPolicy<never, unknown>>();
   constructor(
     harness: Harness | (() => Harness),
@@ -63,11 +66,15 @@ export class RpcRegistry {
     readonly observe?: (owner: string, active: boolean) => void,
     readonly metadata?: (sessionID: string) => IndexMetadata | undefined,
   ) {
+    const sessionAdmission = () => this.sessionAdmission;
     this.context = {
       // Composed applications provide the default instance projection. Small
       // registries can still dispatch directly against a standalone harness.
       get harness() {
         return typeof harness === "function" ? harness() : harness;
+      },
+      get sessionAdmission() {
+        return sessionAdmission();
       },
       store,
       sessionMetadata: (id) => this.metadata?.(id),
