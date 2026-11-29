@@ -13,8 +13,17 @@ import { remainder } from "./remainder.ts";
 import { nativeStates } from "./native-states.ts";
 import { supplemental } from "./supplemental.ts";
 import { capture, restoreViewport } from "./capture.ts";
-import { stripGeometry } from "../pages/task-strip.ts";
-import { assertCrumbCoverage } from "../pages/crumbs.ts";
+import {
+  stripGeometry,
+  taskTab,
+  taskTabIdentity,
+} from "../pages/task-strip.ts";
+import {
+  assertCrumbCoverage,
+  newSessionAction,
+  newSessionInTask,
+  taskCrumb,
+} from "../pages/crumbs.ts";
 import { cssLength } from "../pages/css-length.ts";
 
 test.use({ profile: "contract-themes" });
@@ -519,14 +528,18 @@ test(
                       ),
                     ).toBeVisible();
                   }
-                  await expect(page.locator('[data-tab="tstv1-blocked"]'))
-                    .toBeVisible();
-                  for (const id of ["working", "finished"]) {
-                    await expect(page.locator(`[data-tab="tstv1-${id}"]`))
-                      .toBeVisible();
+                  const discovered = taskTab(page, "discovered");
+                  await expect(discovered).toBeVisible();
+                  await expect(discovered).toHaveCSS("font-style", "normal");
+                  await expect(discovered.locator(".otk-status-light"))
+                    .toHaveAttribute("data-state", "blocked");
+                  if (!right) {
+                    for (const status of ["blocked", "working", "finished"]) {
+                      await expect(page.locator(
+                        `.otk-project-sessions [data-session="tstv1-${status}"] .otk-status-light`,
+                      )).toHaveAttribute("data-state", status);
+                    }
                   }
-                  await expect(page.locator('[data-tab="tstv1-blocked"]'))
-                    .toHaveCSS("font-style", "italic");
                   if (left && right) {
                     expect(
                       await page.locator(
@@ -594,22 +607,28 @@ test(
                     ).toHaveCSS("display", "block");
                   }
                   expect(
-                    await page.locator(
-                      '[data-tab="tstv1-blocked"] .otk-lamp-body',
-                    ).evaluate((el) => {
-                      let opacity = 1;
-                      for (let e: Element | null = el; e; e = e.parentElement) {
-                        opacity *= Number(getComputedStyle(e).opacity);
-                      }
-                      return opacity;
-                    }),
+                    await discovered.locator(".otk-lamp-body").evaluate(
+                      (el) => {
+                        let opacity = 1;
+                        for (
+                          let e: Element | null = el;
+                          e;
+                          e = e.parentElement
+                        ) {
+                          opacity *= Number(getComputedStyle(e).opacity);
+                        }
+                        return opacity;
+                      },
+                    ),
                   ).toBe(1);
                   // The selected session is marked in the Sessions panel,
                   // not a second time in its ancestry trail or closed menu.
+                  await expect(taskCrumb(page, "tstv1-child"))
+                    .toHaveAttribute("aria-current", "page");
                   const activeMark = "[data-otk-selection].is-selected";
                   await marks(page, cdp, [
                     `.otk-project-row[data-project$="/projects/otk"]${activeMark}`,
-                    `[data-tab="${task.id}"][data-open-session="tstv1-child"]${activeMark}`,
+                    `${taskTabIdentity(task.id)}${activeMark}`,
                     `${
                       right ? ".otk-right-rail" : ".otk-panel-icons"
                     } [data-panel-view="sessions"]${activeMark}`,
@@ -953,29 +972,52 @@ test(
             }
             await state.product("layout.patch", { rightWidth: 320 });
             for (
-              const [origin, selector] of [
-                ["tab", '[data-tab="tstv1-working"]'],
-                ["chip", '[data-crumb="tstv1-otk"]'],
-                ["row", '[data-session="tstv1-otk"]'],
-              ]
+              const [origin, trigger, command] of [
+                ["tab", taskTab(page, task.id), "Rename task"],
+                ["chip", taskCrumb(page, "tstv1-otk"), "Rename"],
+                [
+                  "row",
+                  page.locator('[data-session="tstv1-otk"]'),
+                  "Rename",
+                ],
+              ] as const
             ) {
-              await page.locator(selector).click({ button: "right" });
-              await page.locator(
-                ':popover-open [data-context-command="session.rename"]',
-              ).click();
-              await expect(page.locator(".otk-title-editor")).toHaveCount(1);
-              await expect(page.locator(".otk-title-editor")).toHaveAttribute(
-                "data-origin",
-                origin,
-              );
-              expect(
-                await page.locator(".otk-title-editor input").evaluate((el) => {
-                  const input = el as HTMLInputElement;
-                  return document.activeElement === input &&
-                    input.selectionStart === 0 &&
-                    input.selectionEnd === input.value.length;
-                }),
-              ).toBe(true);
+              await trigger.click({ button: "right" });
+              await page.getByRole("menuitem", { name: command, exact: true })
+                .click();
+              if (origin === "tab") {
+                const dialog = page.getByRole("dialog", {
+                  name: "Rename task",
+                  exact: true,
+                });
+                await expect(dialog).toBeVisible();
+                await expect(
+                  dialog.getByRole("textbox", { name: "Name", exact: true }),
+                )
+                  .toHaveValue(task.name);
+                await expect(
+                  dialog.getByRole("button", {
+                    name: "Close Rename task",
+                    exact: true,
+                  }),
+                ).toBeFocused();
+              } else {
+                await expect(page.locator(".otk-title-editor")).toHaveCount(1);
+                await expect(page.locator(".otk-title-editor")).toHaveAttribute(
+                  "data-origin",
+                  origin,
+                );
+                expect(
+                  await page.locator(".otk-title-editor input").evaluate(
+                    (el) => {
+                      const input = el as HTMLInputElement;
+                      return document.activeElement === input &&
+                        input.selectionStart === 0 &&
+                        input.selectionEnd === input.value.length;
+                    },
+                  ),
+                ).toBe(true);
+              }
               await shot(`rename-${origin}-${theme.id}-1280`);
               await page.keyboard.press("Escape");
             }
@@ -1187,8 +1229,10 @@ test(
                   });
                   await settled(page);
                   const crumbRow = page.locator(".otk-breadcrumb-row");
+                  const sessionAction = await newSessionInTask(page)
+                    .elementHandle();
                   const g = await crumbRow.evaluate(
-                    (row) => {
+                    (row, sessionAction) => {
                       const r = row.getBoundingClientRect(),
                         chips = Array.from(
                           row.querySelectorAll<HTMLElement>("[data-crumb]"),
@@ -1200,8 +1244,7 @@ test(
                           .getBoundingClientRect(),
                         lane = row.querySelector(".otk-overflow-items")!,
                         items = lane.getBoundingClientRect(),
-                        action = document.querySelector(".otk-new-session")!
-                          .getBoundingClientRect();
+                        action = sessionAction.getBoundingClientRect();
                       return {
                         height: r.height,
                         controlsHeight: items.height,
@@ -1217,26 +1260,30 @@ test(
                         ),
                         menus:
                           row.querySelectorAll(".otk-folded-crumbs").length,
-                        bounds: items.right <= meter.left + 1 &&
-                          items.right <= action.left + 1 &&
-                          chips.every((el) => {
-                            const b = el.getBoundingClientRect(),
-                              label = el.querySelector(".otk-crumb-title")!,
-                              first = el.querySelector(".otk-trail-first")
-                                ?.getBoundingClientRect(),
-                              range = document.createRange();
-                            range.selectNodeContents(label);
-                            // D67 retains every ancestor in its clipped scroll
-                            // lane; each frame keeps its whole first word.
-                            return (!first ||
-                              first.left >= b.left - 1 &&
-                                first.right <= b.right + 1) &&
-                              range.getBoundingClientRect().height <=
-                                parseFloat(getComputedStyle(label).lineHeight) +
-                                  1;
-                          }),
+                        // The meter yields at narrow widths. Keep the same
+                        // non-overlap check against the occupied boundary.
+                        trailingGap: (meter.width ? meter.left : r.right) -
+                          items.right,
+                        leadingGap: items.left - action.right,
+                        chipsFit: chips.every((el) => {
+                          const b = el.getBoundingClientRect(),
+                            label = el.querySelector(".otk-crumb-title")!,
+                            first = el.querySelector(".otk-trail-first")
+                              ?.getBoundingClientRect(),
+                            range = document.createRange();
+                          range.selectNodeContents(label);
+                          // D67 retains every ancestor in its clipped scroll
+                          // lane; each frame keeps its whole first word.
+                          return (!first ||
+                            first.left >= b.left - 1 &&
+                              first.right <= b.right + 1) &&
+                            range.getBoundingClientRect().height <=
+                              parseFloat(getComputedStyle(label).lineHeight) +
+                                1;
+                        }),
                       };
                     },
+                    sessionAction,
                   );
                   // D67's paged trail keeps the same single control line and
                   // reserves a separate, in-flow horizontal scroll track.
@@ -1251,7 +1298,10 @@ test(
                   } else {
                     expect(g.height).toBeLessThanOrEqual(32);
                   }
-                  expect(g.selected && g.bounds).toBe(true);
+                  expect(g.selected).toBe(true);
+                  expect(g.leadingGap).toBeGreaterThanOrEqual(-1);
+                  expect(g.trailingGap).toBeGreaterThanOrEqual(-1);
+                  expect(g.chipsFit).toBe(true);
                   expect(Math.max(...g.centres) - Math.min(...g.centres))
                     .toBeLessThanOrEqual(1);
                   expect(g.menus).toBe(0);
@@ -1394,7 +1444,7 @@ test(
             await shot(`editing-${theme.id}-600`);
             // D67 moved Subagents out of the trail. Keep the editor-blur
             // press proof on its same-row Session action, then test the menu.
-            const sessionAction = page.locator(".otk-new-session"),
+            const sessionAction = newSessionAction(page, "project"),
               actionBefore = await sessionAction.boundingBox(),
               createdBefore = await page.evaluate(
                 "styleTest.createdSessions()",
@@ -1492,14 +1542,23 @@ test(
           await test.step("required/" + theme.id, async () => {
             await paint(theme);
             await settled(page);
+            const selected = corpus.tasks[250];
+            await expect(taskTab(page, selected)).toHaveAttribute(
+              "aria-selected",
+              "true",
+            );
+            await expect.poll(async () => (await geometry()).full)
+              .toContain(selected);
             const g = await geometry();
             expect(g.height).toBe(g.expected);
-            expect(g.full).toContain(corpus.tasks[250]);
             // Activity never reorders task identities. The scrolling strip
             // retains every task in its saved/source order while revealing
             // the selected task through its ordinary scroll owner.
             expect(g.tabs.map((tab) => tab.id)).toEqual(corpus.tasks);
             await shot(`task-required-${theme.id}-800`);
+            const after = await geometry();
+            expect(after.left).toBe(g.left);
+            expect(after.full).toContain(selected);
           });
         }
       });

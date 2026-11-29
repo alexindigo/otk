@@ -4,18 +4,19 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { seed } from "../../pages/attention.ts";
+import {
+  addCurrentSessionToTask,
+  taskCrumb as crumb,
+} from "../../pages/crumbs.ts";
 import { pick, rightClick } from "../../pages/menus.ts";
 import { visibleOnScreen } from "../../pages/sessions.ts";
+import { taskTab } from "../../pages/task-strip.ts";
 
 test.use({ profile: "sessions-tasks" });
 const tag = ["@sessions", "@contracts", "@isolated"];
-const tab = (page: Page) => page.locator("[role=tab][data-tab=discovered]");
-const taskTab = (page: Page, id: string) =>
-  page.locator(`[role=tab][data-tab=${JSON.stringify(id)}]`);
+const tab = (page: Page) => taskTab(page, "discovered");
 const row = (page: Page, id: string) =>
   page.locator(`.otk-right-panel [data-session=${JSON.stringify(id)}]`);
-const crumb = (page: Page, id: string) =>
-  page.locator(`[data-crumb=${JSON.stringify(id)}]`);
 const choose = (page: Page, name: string) =>
   page.getByRole(
     name === "Discovered" || name === "New task..." ? "button" : "option",
@@ -197,8 +198,7 @@ test("sessions.discovered-add-and-move-subtree", { tag }, async ({
     sessions: [],
   });
   await openSession(state, page, external.id);
-  await page.getByRole("button", { name: "Add to task", exact: true }).first()
-    .click();
+  await addCurrentSessionToTask(page).click();
   await choose(page, "Destination task");
   await expect(taskTab(page, task.id)).toHaveAttribute("aria-selected", "true");
   await expect(crumb(page, external.id)).toHaveAttribute(

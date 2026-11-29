@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { newSessionInTask } from "../../pages/crumbs.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -163,7 +164,7 @@ for (const action of ["first", "additional", "legacy-empty"]) {
           "true",
         );
         before = await tabIDs();
-        await page.locator(".otk-new-session").click();
+        await newSessionInTask(page).click();
       }
       const record = async () =>
         (await state.product("tasks.list", { directory: state.directory }))

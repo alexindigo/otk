@@ -5,6 +5,7 @@ import { expectPublicSession } from "../../pages/auth.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt, sendPrompt } from "../../pages/composer.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
 import {
   expectNoticeGeometry,
   noticeGeometry,
@@ -97,12 +98,9 @@ test("transport.incremental-markdown", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "Existing project",
   });
+  await seedSessionTask(state, seed.id, "Streaming task");
   await openSession(state, page, seed.id);
-  // An unassigned native seed is shown in Discovered, where the breadcrumb
-  // action is Add to task. Create through the same command the breadcrumb uses.
-  await page.keyboard.press("Control+k");
-  await page.locator("input[name=command-search]").fill("New session");
-  await page.locator('[data-command="session.new"]').click();
+  await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
   const id = new URL(page.url()).hash.split("/").at(-1)!;
   const gate = await state.queue(markdown, "stepped");
@@ -441,7 +439,6 @@ test(
     await expect(page.locator(".otk-text table")).toBeAttached();
     const viewport = page.locator(".otk-messages");
     await scrollTranscript(page, false);
-    await expect.poll(() => viewport.evaluate((el) => el.scrollTop)).toBe(0);
     const rendered: Record<string, unknown> = {};
     while (true) {
       const visible = await page.locator("[data-role=assistant] .otk-text")

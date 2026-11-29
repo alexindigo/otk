@@ -5,6 +5,7 @@ import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import { scrollTranscript } from "../../pages/transcript.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
 
 test.describe("independent control", () => {
   test.use({ profile: "contract-messages-public-ui" });
@@ -36,6 +37,7 @@ test.describe("real operation owner", () => {
   test("transport.tab-operation-refusal-is-one-dismissible-toast", {
     tag: ["@transport", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
+    await seedSessionTask(state, "tstv1-core", "Creation refusal task");
     const frames = await wire(page, (frame) => {
       // Let the actual request owner settle an invalid creation intent. This
       // exercises the strip without depending on a task-membership race.
@@ -45,7 +47,7 @@ test.describe("real operation owner", () => {
       return frame;
     });
     await openSession(state, page, "tstv1-core");
-    await page.locator(".otk-project-tabs .otk-new-session").click();
+    await newSessionInTask(page).click();
     await expect.poll(() => {
       const request = frames.sent.find(({ frame }) =>
         frame.method === "session.create"

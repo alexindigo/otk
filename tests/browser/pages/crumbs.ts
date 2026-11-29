@@ -1,5 +1,43 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, type Page } from "@playwright/test";
+import type { TestState } from "../fixtures/test-state.ts";
+import { sessionStatus } from "./transcript.ts";
+
+export const taskCrumb = (page: Page, id: string) =>
+  page.locator(`[data-crumb=${JSON.stringify(id)}]`);
+
+export const addCurrentSessionToTask = (page: Page) =>
+  page.locator('[data-trail-kind="discovered"]').getByRole("button", {
+    name: "Add to task",
+    exact: true,
+  });
+
+export async function expectCurrentSessionStatus(
+  page: Page,
+  id: string,
+  status: "busy" | "idle",
+) {
+  // The crumb proves identity; neither a task nor Discovered's rollup proves
+  // that this particular session has settled.
+  await expect(taskCrumb(page, id)).toHaveAttribute("aria-current", "page");
+  await sessionStatus(page, id, status);
+}
+
+export const newSessionAction = (page: Page, scope: "task" | "project") =>
+  page.getByRole("button", {
+    name: `New session in this ${scope}`,
+    exact: true,
+  });
+
+export const newSessionInTask = (page: Page) => newSessionAction(page, "task");
+
+/** Set up an assigned root for tests of the task crumb's new-session action. */
+export const seedSessionTask = (state: TestState, id: string, name: string) =>
+  state.product("tasks.create", {
+    directory: state.directory,
+    name,
+    sessions: [id],
+  });
 
 export const subagents = (page: Page) =>
   page.getByRole("button", { name: /^Subagents:/ });

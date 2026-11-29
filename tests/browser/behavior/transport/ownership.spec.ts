@@ -2,6 +2,8 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
+import { taskTab } from "../../pages/task-strip.ts";
 import type { Request } from "@playwright/test";
 
 test.describe("creation ownership", () => {
@@ -23,12 +25,8 @@ test.describe("creation ownership", () => {
         await openSession(state, page, a.id);
         // Establish the native root through normal session admission before
         // assigning it. The freeze below targets the subsequent creation.
-        const task = await state.product("tasks.create", {
-          directory: state.directory,
-          name: "Original task",
-          sessions: [a.id],
-        });
-        await expect(page.getByRole("tab", { name: task.name }))
+        const task = await seedSessionTask(state, a.id, "Original task");
+        await expect(taskTab(page, task.id))
           .toHaveAttribute("aria-selected", "true");
         // B must be published before the freeze can stall native discovery.
         if (b) {
@@ -38,7 +36,7 @@ test.describe("creation ownership", () => {
           lease: state.lease.lease,
           action: "freeze",
         });
-        await page.locator(".otk-project-tabs .otk-new-session").click();
+        await newSessionInTask(page).click();
         await expect.poll(() =>
           frames.sent.some(({ frame }) => frame.method === "session.create")
         ).toBe(true);
