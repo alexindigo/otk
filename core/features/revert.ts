@@ -2,12 +2,17 @@
 import type { Harness } from "@otk/harness";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
+import { assertUncontestedRecovery } from "../requests/policies.ts";
 import {
-  assertUncontestedRecovery,
-  nativeEffect,
-} from "../requests/policies.ts";
-import { boundaryIntent, boundaryReceipt } from "./session-receipts.ts";
-import { capability } from "./session-capability.ts";
+  boundaryIntent,
+  boundaryReceipt,
+  requireSessionSource,
+} from "./session-receipts.ts";
+import {
+  capability,
+  recoveryTarget,
+  sessionEffect,
+} from "./session-capability.ts";
 import type { ContentSession, RequestReceipts } from "@otk/protocol";
 import type { RpcExecutionPolicy } from "../requests/types.ts";
 
@@ -51,27 +56,32 @@ function execution<P extends { sessionID: string }>(
         const expected = (complete ? boundaryReceipt : boundaryIntent).restore(
           record,
         );
-        const current = await ctx.harness.core.getSession(
+        const target = recoveryTarget(ctx, record, expected.sessionID);
+        const harness = target.harness;
+        const restore = harness.capabilities.restore;
+        const current = await harness.core.getSession(
           expected.sessionID,
           operation.signal,
         );
+        requireSessionSource(target, expected.sessionID);
         if (!complete) assertUncontestedRecovery(ctx, record);
         if (
-          !complete && expected.mode === "restore" &&
+          !complete && name === "restore" && expected.mode === "restore" &&
           expected.after !== undefined &&
-          !current.revert && ctx.harness.capabilities.restore?.settle
+          !current.revert && restore?.settle
         ) {
-          const result = await ctx.harness.capabilities.restore.settle(
+          const result = await restore.settle(
             expected.sessionID,
             expected.after,
             operation,
           );
+          requireSessionSource(target, expected.sessionID);
           assertUncontestedRecovery(ctx, record);
           return { state: "complete", result };
         }
         if (
           complete ||
-          !boundaryMode(ctx.harness, name) && !expected.mode &&
+          !boundaryMode(harness, name) && !expected.mode &&
             (current.revert?.boundaryID ?? null) === expected.messageID
         ) return { state: "complete", result: current };
       }
@@ -119,8 +129,10 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
           boundaryIntent.kind,
           boundaryIntent.encode({ ...p, ...(mode ? { mode } : {}) }),
         );
-        return await nativeEffect(
+        return await sessionEffect(
           ctx,
+          target,
+          p.sessionID,
           (operation) => port.revert(p.sessionID, p.messageID, operation),
           receipt(mode),
         );
@@ -144,8 +156,10 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
             ...(mode ? { mode } : {}),
           }),
         );
-        return await nativeEffect(
+        return await sessionEffect(
           ctx,
+          target,
+          p.sessionID,
           (operation) => restore.restore(p.sessionID, operation),
           receipt(mode),
         );

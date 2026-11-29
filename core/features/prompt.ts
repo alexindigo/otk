@@ -4,12 +4,12 @@ import type { PromptInput } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { promptParts } from "./prompt-parts.ts";
-import { sessionCapability, unsupported } from "./session-capability.ts";
 import {
-  metadataReceipt,
-  nativeEffect,
-  nativeExecution,
-} from "../requests/policies.ts";
+  capability,
+  sessionEffect,
+  unsupported,
+} from "./session-capability.ts";
+import { metadataReceipt, nativeExecution } from "../requests/policies.ts";
 import {
   completionReceipt,
   promptSelectionReceipt,
@@ -69,9 +69,10 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       return input;
     },
     handler: (ctx, input) => {
-      const capability = sessionCapability(ctx, input.sessionID, "prompt");
-      return nativeEffect(ctx, async (operation) => {
-        return await capability.prompt(input, operation) ?? null;
+      const target = ctx.sessionTarget(input.sessionID);
+      const port = capability(target, "prompt");
+      return sessionEffect(ctx, target, input.sessionID, async (operation) => {
+        return await port.prompt(input, operation) ?? null;
       }, sent);
     },
   });
@@ -83,9 +84,10 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
     },
     params: (p) => sessionID(p)!,
     handler: (ctx, id) => {
-      const capability = sessionCapability(ctx, id, "prompt");
-      return nativeEffect(ctx, async (operation) => {
-        await capability.abort(id, operation);
+      const target = ctx.sessionTarget(id);
+      const port = capability(target, "prompt");
+      return sessionEffect(ctx, target, id, async (operation) => {
+        await port.abort(id, operation);
         return null;
       }, interrupted);
     },
@@ -114,11 +116,14 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       messageID: text(p, "messageID")!,
     }),
     handler: (ctx, input) => {
-      const capability = sessionCapability(ctx, input.sessionID, "prompt");
-      const withdraw = capability.withdraw?.bind(capability) ??
+      const target = ctx.sessionTarget(input.sessionID);
+      const port = capability(target, "prompt");
+      const withdraw = port.withdraw?.bind(port) ??
         unsupported("session.withdraw");
-      return nativeEffect(
+      return sessionEffect(
         ctx,
+        target,
+        input.sessionID,
         (operation) => withdraw(input.sessionID, input.messageID, operation),
         withdrawal,
       );

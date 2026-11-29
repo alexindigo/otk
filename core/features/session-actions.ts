@@ -6,10 +6,13 @@ import type { StoreWrite } from "@otk/store";
 import type { ContentSession } from "@otk/protocol";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import type { RpcContext } from "../ws/registry.ts";
-import { capability, sessionCapability } from "./session-capability.ts";
+import {
+  capability,
+  recoveryTarget,
+  sessionEffect,
+} from "./session-capability.ts";
 import {
   assertUncontestedRecovery,
-  nativeEffect,
   nativeExecution,
 } from "../requests/policies.ts";
 import {
@@ -45,9 +48,12 @@ export function register(
         return { sessionID: sessionID(p)!, archived: p.archived };
       },
       handler: (ctx, p) => {
-        const archive = sessionCapability(ctx, p.sessionID, "sessionArchive");
-        return nativeEffect(
+        const target = ctx.sessionTarget(p.sessionID);
+        const archive = capability(target, "sessionArchive");
+        return sessionEffect(
           ctx,
+          target,
+          p.sessionID,
           (operation) => archive.archive(p.sessionID, p.archived, operation),
           archivedReceipt,
         );
@@ -87,8 +93,9 @@ export function register(
       };
     },
     handler: (ctx, p) => {
-      const actions = sessionCapability(ctx, p.sessionID, "sessionActions");
-      return nativeEffect(ctx, async (operation) => {
+      const target = ctx.sessionTarget(p.sessionID);
+      const actions = capability(target, "sessionActions");
+      return sessionEffect(ctx, target, p.sessionID, async (operation) => {
         await actions.compact(p.sessionID, p.model, operation);
         return null;
       }, compacted);
@@ -109,7 +116,8 @@ export function register(
           });
         }
         const value = createdReceipt.restore(record);
-        requireSessionSource(ctx, value.id, value.parentID);
+        const target = recoveryTarget(ctx, record);
+        requireSessionSource(target, value.id, value.parentID);
         return Promise.resolve({
           state: "complete",
           result: record.state === "succeeded"
@@ -125,8 +133,10 @@ export function register(
     async handler(ctx, p) {
       const target = ctx.sessionTarget(p.sessionID);
       const actions = capability(target, "sessionActions");
-      const session = await nativeEffect(
+      const session = await sessionEffect(
         ctx,
+        target,
+        p.sessionID,
         (operation) =>
           actions.fork(p.sessionID, p.through, operation).then((value) =>
             admitCreated(target, value)
@@ -143,21 +153,27 @@ export function register(
         (id: string) => ({ sessionID: id, resource: "lifetime" }),
         deleted,
       ),
-      recover: (_ctx, record) =>
-        Promise.resolve(
-          record.receipt_kind === deleted.kind ||
-            _ctx.sessionMetadata?.(record.scope_session!)?.deleted
+      recover: (ctx, record) => {
+        const target = record.receipt_kind === deleted.kind
+          ? undefined
+          : recoveryTarget(ctx, record);
+        return Promise.resolve(
+          !target ||
+            (target.sessionAdmission?.owns(record.scope_session!) ?? true) &&
+              ctx.sessionMetadata?.(record.scope_session!)?.deleted
             ? { state: "complete", result: null }
             : {
               state: "pending",
               progress: { phase: "reconciling", code: "checking-outcome" },
             },
-        ),
+        );
+      },
     },
     params: (p) => sessionID(p)!,
     handler: (ctx, id) => {
-      const actions = sessionCapability(ctx, id, "sessionActions");
-      return nativeEffect(ctx, async (operation) => {
+      const target = ctx.sessionTarget(id);
+      const actions = capability(target, "sessionActions");
+      return sessionEffect(ctx, target, id, async (operation) => {
         await actions.remove(id, operation);
         return null;
       }, deleted);
@@ -184,10 +200,12 @@ export function register(
         if (record.receipt_kind === renameIntent.kind) {
           assertUncontestedRecovery(ctx, record);
           const expected = renameIntent.restore(record);
-          const current = await ctx.harness.core.getSession(
+          const target = recoveryTarget(ctx, record, expected.sessionID);
+          const current = await target.harness.core.getSession(
             expected.sessionID,
             execution.signal,
           );
+          requireSessionSource(target, expected.sessionID);
           assertUncontestedRecovery(ctx, record);
           if (current.title === expected.title) {
             return { state: "complete", result: current };
@@ -211,13 +229,16 @@ export function register(
       return { sessionID: id, title };
     },
     handler: async (ctx, p) => {
-      const actions = sessionCapability(ctx, p.sessionID, "sessionActions");
+      const target = ctx.sessionTarget(p.sessionID);
+      const actions = capability(target, "sessionActions");
       await ctx.execution?.checkpoint(
         renameIntent.kind,
         renameIntent.encode(p),
       );
-      return await nativeEffect(
+      return await sessionEffect(
         ctx,
+        target,
+        p.sessionID,
         (operation) => actions.rename(p.sessionID, p.title, operation),
         renamedReceipt,
       );

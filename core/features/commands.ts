@@ -4,12 +4,12 @@ import type { PromptPart } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { promptParts } from "./prompt-parts.ts";
-import { sessionCapability } from "./session-capability.ts";
 import {
-  nativeEffect,
-  nativeExecution,
-  readExecution,
-} from "../requests/policies.ts";
+  capability,
+  sessionCapability,
+  sessionEffect,
+} from "./session-capability.ts";
+import { nativeExecution, readExecution } from "../requests/policies.ts";
 import {
   selectionReceipt,
   skillReceipt,
@@ -82,10 +82,13 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       };
     },
     handler: (ctx, input) => {
-      const capability = sessionCapability(ctx, input.sessionID, "commands");
-      return nativeEffect(
+      const target = ctx.sessionTarget(input.sessionID);
+      const port = capability(target, "commands");
+      return sessionEffect(
         ctx,
-        (operation) => capability.command(input, operation),
+        target,
+        input.sessionID,
+        (operation) => port.command(input, operation),
         receipt,
       );
     },
