@@ -5,22 +5,23 @@ import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { promptParts } from "./prompt-parts.ts";
 import {
-  metadataReceipt,
-  nativeEffect,
-  nativeExecution,
-} from "../requests/policies.ts";
+  capability,
+  sessionEffect,
+  unsupported,
+} from "./session-capability.ts";
+import { metadataReceipt, nativeExecution } from "../requests/policies.ts";
 import {
   completionReceipt,
   promptSelectionReceipt,
   sentPromptReceipt,
 } from "./session-receipts.ts";
 
-export function register(rpc: RpcRegistry, harness: Harness): void {
-  const capability = harness.capabilities.prompt;
-  if (!capability) return;
+export function register(rpc: RpcRegistry, standalone?: Harness): void {
+  if (standalone && !standalone.capabilities.prompt) return;
   const sent = sentPromptReceipt,
     interrupted = completionReceipt("interrupt-sent");
   rpc.register("session.prompt", {
+    legacyCapability: "prompt",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -67,24 +68,30 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       }
       return input;
     },
-    handler: (ctx, input) =>
-      nativeEffect(ctx, async (operation) => {
-        return await capability.prompt(input, operation) ?? null;
-      }, sent),
+    handler: (ctx, input) => {
+      const target = ctx.sessionTarget(input.sessionID);
+      const port = capability(target, "prompt");
+      return sessionEffect(ctx, target, input.sessionID, async (operation) => {
+        return await port.prompt(input, operation) ?? null;
+      }, sent);
+    },
   });
   rpc.register("session.abort", {
+    legacyCapability: "prompt",
     execution: {
       ...nativeExecution((id: string) => ({ sessionID: id }), interrupted),
       priority: "interrupt",
     },
     params: (p) => sessionID(p)!,
-    handler: (ctx, id) =>
-      nativeEffect(ctx, async (operation) => {
-        await capability.abort(id, operation);
+    handler: (ctx, id) => {
+      const target = ctx.sessionTarget(id);
+      const port = capability(target, "prompt");
+      return sessionEffect(ctx, target, id, async (operation) => {
+        await port.abort(id, operation);
         return null;
-      }, interrupted),
+      }, interrupted);
+    },
   });
-  const withdraw = capability.withdraw?.bind(capability);
   const withdrawal = metadataReceipt("prompt-withdrawal", (value) => {
     const { state } = object(value);
     if (
@@ -96,6 +103,7 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
     return { state };
   });
   rpc.register("session.withdraw", {
+    legacyCapability: "prompt",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -107,13 +115,18 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       sessionID: sessionID(p)!,
       messageID: text(p, "messageID")!,
     }),
-    handler: (ctx, input) =>
-      nativeEffect(
+    handler: (ctx, input) => {
+      const target = ctx.sessionTarget(input.sessionID);
+      const port = capability(target, "prompt");
+      const withdraw = port.withdraw?.bind(port) ??
+        unsupported("session.withdraw");
+      return sessionEffect(
         ctx,
-        (operation) =>
-          withdraw?.(input.sessionID, input.messageID, operation) ??
-            Promise.resolve({ state: "unconfirmed" }),
+        target,
+        input.sessionID,
+        (operation) => withdraw(input.sessionID, input.messageID, operation),
         withdrawal,
-      ),
+      );
+    },
   });
 }

@@ -1,8 +1,32 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Harness, HarnessSink } from "@otk/harness";
+import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
-import type { InstancePublication } from "./index/ownership.ts";
+import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
+
+/** A durable owner wins even if it is unavailable. Only the singleton can
+ * serve a key ahead of index admission; the ID's codec is never a selector. */
+export function resolveSessionInstance(
+  instances: InstanceRegistry,
+  ownership: OwnershipMap,
+  sessionID: string,
+): InstanceRuntime | undefined {
+  const owner = ownership.get(sessionID);
+  const instance = owner === undefined
+    ? instances.size === 1 ? instances.default : undefined
+    : instances.get(owner);
+  if (owner !== undefined && !instance?.publication().active()) {
+    const failure = new HarnessError(
+      "session",
+      "That session is no longer available.",
+    );
+    failure.cause = new Error(
+      `Session ${sessionID} belongs to unavailable instance ${owner}`,
+    );
+    throw failure;
+  }
+  return instance;
+}
 
 /** Core only needs identity; the boot descriptor can also carry native inputs. */
 type InstanceIdentity = Readonly<{

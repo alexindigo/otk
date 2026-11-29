@@ -190,6 +190,7 @@ export async function startApplication(
       digests.interactive,
       (id) => index.getMetadata(id),
     );
+    rpc.bindSessions(instances, ownership);
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
@@ -245,21 +246,21 @@ export async function startApplication(
     );
     registerSessionActions(
       rpc,
-      backend,
+      undefined,
       (directory, tx) => inbox.activate(directory, tx),
     );
-    registerPrompt(rpc, backend);
+    registerPrompt(rpc);
     registerProjectEdit(rpc, backend);
     registerProviders(rpc, backend);
-    registerShell(rpc, backend);
-    registerCommands(rpc, backend);
-    registerHistory(rpc, backend);
+    registerShell(rpc);
+    registerCommands(rpc);
+    registerHistory(rpc);
     registerSavedBranches(rpc, backend, new SavedBranches(store));
-    registerFiles(rpc, backend);
-    registerAgents(rpc, backend);
-    registerModels(rpc, backend);
-    registerUsage(rpc, backend);
-    registerSource(rpc, backend);
+    registerFiles(rpc);
+    registerAgents(rpc);
+    registerModels(rpc);
+    registerUsage(rpc);
+    registerSource(rpc);
     registerDigests(rpc, backend);
     const catalogs = registerCatalogs(
       rpc,
@@ -269,7 +270,7 @@ export async function startApplication(
       index,
     );
     if (catalogs) sources.push(catalogs);
-    registerResources(rpc, backend);
+    registerResources(rpc);
     const approvals = backend.capabilities.permissions
       ? new PermissionFeature(
         new PermissionStore(store),
@@ -310,7 +311,7 @@ export async function startApplication(
         (changed) => forms.listen(() => changed()),
       );
     }
-    registerRevert(rpc, backend);
+    registerRevert(rpc);
     terminals = await TerminalHost.start({
       statePath: cfg.state.path,
       dataDir: () => terminalDataDirectory(environment),

@@ -62,11 +62,14 @@ export function startInstance(
   instance: InstanceRuntime,
   index: IndexStore,
   ownership: OwnershipMap,
-  connections: Pick<
-    Connections,
-    "broadcast" | "content" | "publishHarness" | "connection"
-  >,
+  connections:
+    & Pick<
+      Connections,
+      "broadcast" | "content" | "publishHarness" | "connection"
+    >
+    & Partial<Pick<Connections, "instanceConnection">>,
   sources: readonly FrameSource[] = [],
+  allowUnownedRetained = false,
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
@@ -75,7 +78,10 @@ export function startInstance(
   return instance.start({
     index: view,
     retainedSessions: sources.flatMap((source) => source.retained?.() ?? [])
-      .filter((id) => ownership.get(id) === undefined || admission.owns(id)),
+      .filter((id) =>
+        admission.owns(id) ||
+        allowUnownedRetained && ownership.get(id) === undefined
+      ),
     error: (value) => {
       if (active()) connections.broadcast({ t: "error", ...value });
     },
@@ -84,6 +90,7 @@ export function startInstance(
     },
     connection: (state) => {
       if (!active()) return;
+      connections.instanceConnection?.(admission.instanceID, state);
       if (state !== "connected") index.projectAuthority("stale");
       connections.connection(state);
     },
@@ -236,7 +243,14 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       sources,
       options.diagnostics,
     );
-    await startInstance(instance, index, ownership, transport, sources);
+    await startInstance(
+      instance,
+      index,
+      ownership,
+      transport,
+      sources,
+      instances.size === 1,
+    );
     check();
     await coordinator.start();
     check();
