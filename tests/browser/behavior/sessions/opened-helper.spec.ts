@@ -173,8 +173,22 @@ test(
           animations: "disabled",
         });
       }
-      await page.getByRole("button", { name: "Clear finished", exact: true })
-        .click();
+      // D91: the title action remains the next tab stop when an unseen finish
+      // is actually present. Opened helpers alone do not offer this action.
+      const clear = page.getByRole("button", {
+        name: "Clear finished",
+        exact: true,
+      });
+      await page.keyboard.press("Escape");
+      await expect(pill).toBeFocused();
+      await page.keyboard.press("Enter");
+      const first = menu.getByRole("menuitem").first();
+      await expect(first).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(clear).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+      await expect(first).toBeFocused();
+      await clear.click();
       await expect(subagentRows(page)).toHaveCount(2);
       await expect(subagent(page, unseen.id)).toHaveCount(0);
       await expect(subagentLamp(page, opened.id)).toHaveAttribute(
