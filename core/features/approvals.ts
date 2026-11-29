@@ -655,17 +655,21 @@ export class PermissionFeature implements FrameSource {
         return { sessionID: sessionID(p)!, enabled: p.enabled };
       },
       handler: async (ctx, input) => {
-        let enabled = input.enabled;
         let identity = this.index.hierarchy.identity(input.sessionID);
-        if (input.enabled && this.index.get(input.sessionID)?.deleted) {
+        const deleted = () => this.index.getMetadata(input.sessionID)?.deleted;
+        if (input.enabled && deleted()) {
           throw new HarnessError(
             "permission",
             "Deleted sessions cannot enable auto-approve",
           );
         }
+        // Stored choices were admitted for roots. Revoking one is local even
+        // when its identity is outside the current index window. New choices
+        // still need root proof, and enabling always revalidates with native.
         if (
-          enabled !== null &&
-          (enabled || !identity)
+          input.enabled === true ||
+          (input.enabled === false && !identity && !deleted() &&
+            !this.#policies.session.has(input.sessionID))
         ) {
           const ready = ctx.harness.core.identities(
             [input.sessionID],
@@ -674,41 +678,40 @@ export class PermissionFeature implements FrameSource {
           identity = (await (ctx.execution?.wait?.(ready) ?? ready)).find(
             (row) => row.id === input.sessionID,
           );
-          if (!identity && enabled) {
+          if (!identity && input.enabled) {
             throw new HarnessError(
               "session",
               "That session is no longer available.",
             );
           }
-          if (!canAutoApprove(identity) && enabled) {
+          if (!canAutoApprove(identity) && input.enabled) {
             throw new HarnessError(
               "permission",
               "Cannot enable auto-approve on a helper session; it inherits its parent policy",
             );
           }
-          if (!canAutoApprove(identity)) enabled = null;
         }
-        // Legacy callers can clear a helper's stale row; helpers cannot add
-        // their own choice. The shield targets the writable root instead.
-        if (
-          enabled === false &&
-          !canAutoApprove(
-            this.index.hierarchy.identity(input.sessionID) ?? identity,
-          )
-        ) enabled = null;
         if (this.#closed) {
           throw new HarnessError("permission", "Server is stopping");
         }
         const result = localWrite(ctx, (tx) => {
           if (
-            this.#closed ||
-            enabled !== null && this.index.get(input.sessionID)?.deleted
+            this.#closed || input.enabled === true && deleted()
           ) {
             throw new HarnessError(
               "permission",
               "Session is no longer available",
             );
           }
+          const current = this.index.hierarchy.identity(input.sessionID) ??
+            identity;
+          const root = current
+            ? canAutoApprove(current)
+            : this.#policies.session.has(input.sessionID);
+          // Legacy callers can clear a helper's stale row, but not set one.
+          const enabled = input.enabled === false && (deleted() || !root)
+            ? null
+            : input.enabled;
           const before = this.get();
           const changed =
             (this.#policies.session.get(input.sessionID) ?? null) !== enabled;
@@ -819,11 +822,9 @@ export class PermissionFeature implements FrameSource {
           reply: row.reply,
           source: row.source,
           owner: row.owner,
-          rule: row.rule
-            ? JSON.parse(row.rule) as ApprovalDecision
-            : row.source === "auto" && row.owner
-            ? { scope: "session" as const, id: row.owner, enabled: true }
-            : undefined,
+          ...(row.rule === undefined
+            ? {}
+            : { rule: JSON.parse(row.rule) as ApprovalDecision }),
           message: row.message,
           time: row.time,
           outcome: row.outcome,

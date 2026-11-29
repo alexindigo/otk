@@ -496,7 +496,8 @@ inherit); helpers do not get their own row. `permission.project.get` and
 project, without changing native configuration. `permission.activity` returns at
 most 100 newest-first reply records with an exclusive earlier-page cursor.
 Records distinguish manual/auto source, requested action/target, the deciding
-automatic rule and started/confirmed/failed outcome. These server-owned
+automatic rule and started/confirmed/failed outcome. A rule is omitted when the
+journal did not record one; a legacy owner is not a rule. These server-owned
 contracts are independent of browser preferences and native permanent permission
 grants. `canAutoApprove` defines root-only explicit policy eligibility; the
 server applies it to authoritative backend session metadata, and clients reflect
