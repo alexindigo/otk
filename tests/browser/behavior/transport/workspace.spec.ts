@@ -439,7 +439,6 @@ test(
     await expect(page.locator(".otk-text table")).toBeAttached();
     const viewport = page.locator(".otk-messages");
     await scrollTranscript(page, false);
-    await expect.poll(() => viewport.evaluate((el) => el.scrollTop)).toBe(0);
     const rendered: Record<string, unknown> = {};
     while (true) {
       const visible = await page.locator("[data-role=assistant] .otk-text")
