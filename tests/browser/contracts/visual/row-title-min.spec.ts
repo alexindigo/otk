@@ -4,11 +4,18 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { seed, tool } from "../../pages/attention.ts";
-import { restorePermissionDock, subagents } from "../../pages/crumbs.ts";
+import {
+  restorePermissionDock,
+  seedSessionTask,
+  subagents,
+  taskCrumb,
+} from "../../pages/crumbs.ts";
+import { taskTab, taskTabList } from "../../pages/task-strip.ts";
 import { prompt } from "../../pages/transcript.ts";
 
 const sidebarMeta = ".otk-sidebar-meta .otk-meta-item:not([hidden])";
 const titleSlot = "[data-row-title], .otk-sidebar-label";
+const tabTitle = ".otk-tab-title";
 const registry = [
   {
     id: "R1",
@@ -65,15 +72,16 @@ const registry = [
   },
   {
     id: "R9",
-    row: ".otk-tab, .otk-tabs-item",
-    title: ".otk-tab-title, .otk-tabs-item [role=tab] .otk-control-label",
+    row: (page: Page) => taskTabList(page).getByRole("tab"),
+    title: tabTitle,
     meta: ".otk-meta-item:not([hidden])",
   },
 ];
 
 async function inspect(page: Page, id: string, context: string) {
-  const entry = registry.find((row) => row.id === id)!;
-  const result = await page.locator(entry.row).evaluateAll(
+  const { row, ...entry } = registry.find((row) => row.id === id)!;
+  const rows = typeof row === "string" ? page.locator(row) : row(page);
+  const result = await rows.evaluateAll(
     async (rows, entry) => {
       // Wait for the observer-driven fit after changing the viewport or mounting
       // a row; measure the layout the browser actually presents.
@@ -133,7 +141,9 @@ async function inspect(page: Page, id: string, context: string) {
             item.clientWidth && item.scrollWidth > item.clientWidth + .5 ||
             box.right > frame.right + .5
           ) {
-            issues.push(`meta cut: ${item.textContent?.trim()} (${box.width})`);
+            issues.push(
+              `meta cut: ${item.textContent?.trim()} (${box.width})`,
+            );
           }
           for (
             let clip = item.parentElement;
@@ -144,7 +154,9 @@ async function inspect(page: Page, id: string, context: string) {
               getComputedStyle(clip).overflowX === "hidden" &&
               box.right > clip.getBoundingClientRect().right + .5
             ) {
-              issues.push(`meta cut by container: ${item.textContent?.trim()}`);
+              issues.push(
+                `meta cut by container: ${item.textContent?.trim()}`,
+              );
               break;
             }
           }
@@ -201,7 +213,8 @@ test("visual.row-title-min", { tag: ["@visual", "@isolated"] }, async (
     rightCollapsed: false,
     rightView: "sessions",
   });
-  const parent = await seed(state, "Execution and dependency review");
+  const parentTitle = "Execution and dependency review";
+  const parent = await seed(state, parentTitle);
   const child = await seed(
     state,
     "Validate the release configuration",
@@ -210,7 +223,12 @@ test("visual.row-title-min", { tag: ["@visual", "@isolated"] }, async (
   await seed(state, "Review the reporting and evaluation contracts", parent.id);
   await seed(state, "Summarize the browser verification evidence", parent.id);
   await seed(state, "Confirm the transitive dependency inventory", child.id);
+  // D92 / 2.139: discovered session titles are crumbs, not task tab titles.
+  const task = await seedSessionTask(state, parent.id, parentTitle);
   await openSession(state, page, parent.id);
+  const tab = taskTab(page, task.id);
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+  await expect(tab.locator(tabTitle)).toHaveText(parentTitle);
   await state.queue(["Dependency report complete."]);
   await prompt(
     page,
@@ -393,15 +411,18 @@ test(
     await state.product("prefs.set", { key: "textSize", value: "125" });
     await state.product("layout.patch", { leftWidth: 248, rightWidth: 300 });
     const session = await seed(state, "Prepare facade rollout");
+    // The session crumb and selected task tab have distinct owners (D92 / 2.139).
+    const taskName = "Plan the facade rollout";
+    const task = await seedSessionTask(state, session.id, taskName);
     await openSession(state, page, session.id);
-    const current = page.locator(
-      '.otk-trail [aria-current="page"] .otk-trail-title',
-    );
-    const tab = page.locator(
-      '.otk-task-list [role="tab"][aria-selected="true"]',
-    );
+    const crumb = taskCrumb(page, session.id);
+    const current = crumb.locator(".otk-trail-title");
+    const tab = taskTab(page, task.id);
+    await expect(crumb).toHaveAttribute("aria-current", "page");
     await expect(current).toBeVisible();
     await expect(tab).toBeVisible();
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+    await expect(tab.locator(tabTitle)).toHaveText(taskName);
     for (const width of [1280, 900]) {
       await page.setViewportSize({ width, height: 800 });
       for (const [theme, label] of themes) {
@@ -418,10 +439,10 @@ test(
         }
         await expect.soft(current).toHaveText("Prepare facade rollout");
         await expect.soft(current).toHaveCSS("text-overflow", "ellipsis");
-        const frame = await tab.evaluate((el) => {
+        const frame = await tab.evaluate((el, tabTitle) => {
           const track = el.closest(".otk-task-list")!.getBoundingClientRect();
           const box = el.getBoundingClientRect();
-          const title = el.querySelector(".otk-tab-title")!;
+          const title = el.querySelector(tabTitle)!;
           const text = title.getBoundingClientRect();
           const sample = document.createElement("span");
           sample.style.cssText = "position:absolute;inline-size:max-content";
@@ -438,13 +459,13 @@ test(
             padded:
               box.right - text.right >= parseFloat(inner.paddingInlineEnd) - .5,
           };
-        });
+        }, tabTitle);
         expect.soft(frame, `selected tab frame at ${width}/${label}`).toEqual({
           clipped: false,
           inkRoom: true,
           padded: true,
         });
-        await expect.soft(tab.locator(".otk-tab-title")).toHaveCSS(
+        await expect.soft(tab.locator(tabTitle)).toHaveCSS(
           "text-overflow",
           "ellipsis",
         );
