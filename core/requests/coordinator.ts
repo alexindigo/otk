@@ -63,7 +63,7 @@ export interface CoordinatorOptions {
   receipts: RequestRepository;
   policy: RequestPolicy;
   clock?: () => number;
-  diagnostic?: (id: string, cause: unknown) => void;
+  diagnostic?: (id: string, cause: unknown, operation?: string) => void;
   bootstrap?: boolean;
   fingerprint?: (canonical: string) => Promise<string>;
 }
@@ -190,11 +190,15 @@ export class RequestCoordinator {
     scope?: { sessionID?: string; directory?: string },
     origin?: import("@otk/protocol").RequestOrigin,
   ): PublicFailure {
-    return publicFailure(cause, this.options.diagnostic ?? (() => {}), {
-      ...(method ? { action: method } : {}),
-      ...(origin ? { origin } : {}),
-      ...(scope ? { target: scope } : {}),
-    });
+    return publicFailure(
+      cause,
+      (id, error) => this.options.diagnostic?.(id, error, method),
+      {
+        ...(method ? { action: method } : {}),
+        ...(origin ? { origin } : {}),
+        ...(scope ? { target: scope } : {}),
+      },
+    );
   }
   window(): RequestWindow {
     const value = this.options.receipts.window(
@@ -384,6 +388,7 @@ export class RequestCoordinator {
               code: record.error_code!,
               retry: record.error_retry!,
               diagnosticID: record.diagnostic_id!,
+              diagnosticSource: "server",
               ...(record.error_field ? { field: record.error_field } : {}),
               facts: record.error_facts ? JSON.parse(record.error_facts) : {
                 action: record.method,
