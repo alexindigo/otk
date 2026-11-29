@@ -70,6 +70,34 @@ export class RequestAttention implements FrameSource {
     return [...this.#routes.keys()];
   }
   project(entry: IndexEntry, view: ViewLease): IndexEntry {
+    const activity = entry.activity;
+    const requestID = this.index.requestID;
+    if (requestID && (activity?.permissions || activity?.inputs)) {
+      const permissions = activity.permissions, inputs = activity.inputs;
+      const permissionKeys = permissions?.keys.map((id) =>
+        requestID(entry.id, "permission", id)
+      );
+      const inputKeys = inputs?.keys.map((id) =>
+        requestID(entry.id, "question", id)
+      );
+      if (
+        permissionKeys?.some((id, i) => id !== permissions?.keys[i]) ||
+        inputKeys?.some((id, i) => id !== inputs?.keys[i])
+      ) {
+        entry = {
+          ...entry,
+          activity: {
+            ...activity,
+            ...(permissions && permissionKeys
+              ? { permissions: { ...permissions, keys: permissionKeys } }
+              : {}),
+            ...(inputs && inputKeys
+              ? { inputs: { ...inputs, keys: inputKeys } }
+              : {}),
+          },
+        };
+      }
+    }
     const directory = view.directory ??
       (view.selected
         ? this.index.getMetadata(view.selected)?.directory

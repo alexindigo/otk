@@ -63,11 +63,15 @@ export interface ApprovalRpcMethods {
     result: ApprovalRequestReceipts["approval-policy"];
   };
   "permission.project.get": {
-    params: ProjectEditTarget;
+    params: ProjectEditTarget & { instance?: string };
     result: { enabled: boolean };
   };
   "permission.project.set": {
-    params: ProjectEditTarget & { enabled: boolean; expected: boolean };
+    params: ProjectEditTarget & {
+      instance?: string;
+      enabled: boolean;
+      expected: boolean;
+    };
     result: { enabled: boolean };
   };
   "permission.activity": {

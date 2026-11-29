@@ -291,7 +291,10 @@ permissions v3. The list reader omits `rule` for those rows without inferring a
 decision from the legacy owner or writing any backfill. Listeners distinguish
 actual policy changes from journal changes. Journal notifications carry their
 persisted family IDs, including for outcome updates; unrelated families need no
-refresh. Repeating an unchanged policy emits nothing.
+refresh. Repeating an unchanged policy emits nothing. Permissions v4 scopes
+project policy by `(instance, native project ID)`. It assigns each v3 project
+choice once to `host`, without rewriting session choices, activity or
+activity-family links.
 
 License: LGPL-3.0-only. Validate with `deno task test:unit` and
 `deno task test:arch` from the workspace, or `deno task test` in this package.

@@ -17,6 +17,34 @@ import type {
   QuestionRequest,
 } from "@otk/protocol";
 
+Deno.test("only explicit compatibility handles alias a form and question", () => {
+  const owner = new RequestLifetimes();
+  const a = { ...question, id: "question-a", sessionID: "a" };
+  const b = { ...question, id: "question-b", sessionID: "b" };
+  owner.receive({ op: "question.upsert", request: a });
+  owner.receive({ op: "question.upsert", request: b });
+  owner.draft("question", a.id, "first draft");
+  owner.draft("question", b.id, "other owner draft");
+  const compatible: FormRequest = {
+    id: "form-a",
+    questionID: a.id,
+    presentation: "question",
+    owner: { kind: "session", sessionID: a.sessionID },
+    directory: "/shared",
+    title: "Question projection",
+    fields: [],
+  };
+  owner.replace("form", [compatible]);
+  owner.replace("question", [a, b]);
+  assertEquals(owner.get("form", compatible.id), owner.get("question", a.id));
+  assertEquals(owner.get("question", a.id)?.question?.id, a.id);
+  assertEquals(owner.draft("form", compatible.id), "first draft");
+  owner.replace("form", []);
+  assertEquals(owner.get("question", a.id)?.state, "retired");
+  assertEquals(owner.get("question", b.id)?.state, "pending");
+  assertEquals(owner.draft("question", b.id), "other owner draft");
+});
+
 Deno.test("only the retired request loses its retained fold choices", async () => {
   const folds = createDisclosures({});
   const owner = (server: string) =>
