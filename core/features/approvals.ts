@@ -819,11 +819,9 @@ export class PermissionFeature implements FrameSource {
           reply: row.reply,
           source: row.source,
           owner: row.owner,
-          rule: row.rule
-            ? JSON.parse(row.rule) as ApprovalDecision
-            : row.source === "auto" && row.owner
-            ? { scope: "session" as const, id: row.owner, enabled: true }
-            : undefined,
+          ...(row.rule === undefined
+            ? {}
+            : { rule: JSON.parse(row.rule) as ApprovalDecision }),
           message: row.message,
           time: row.time,
           outcome: row.outcome,

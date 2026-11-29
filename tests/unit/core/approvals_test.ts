@@ -13,6 +13,7 @@ import type { Harness } from "@otk/harness";
 import {
   belongsToSession,
   type IndexEntry,
+  type PermissionActivityPage,
   type PermissionRequest,
   type PermissionsCapability,
   type RequestEvent,
@@ -161,6 +162,27 @@ test("approval v2 state upgrades without converting missing choices to explicit 
       store.list(["tstv1-root"], undefined, 1)[0].owner,
       "tstv1-root",
     );
+    const rpc = new RpcRegistry(backend(capability), db);
+    feature.register(rpc);
+    const rule = { scope: "project", id: "p", enabled: true } as const;
+    const item = request("new", "tstv1-root");
+    store.start({
+      session: item.sessionID,
+      requestID: item.id,
+      request: JSON.stringify(item),
+      reply: "once",
+      source: "auto",
+      rule: JSON.stringify(rule),
+    });
+    const stored = store.list(["tstv1-root"], undefined, 2);
+    assertEquals(stored[0].rule, JSON.stringify(rule));
+    assert(!Object.hasOwn(stored[1], "rule"));
+    const activity = await rpc.dispatch("permission.activity", {
+      sessionID: "tstv1-root",
+    }) as PermissionActivityPage;
+    assertEquals(activity.entries[0].rule, rule);
+    assertEquals(activity.entries[1].owner, "tstv1-root");
+    assert(!Object.hasOwn(activity.entries[1], "rule"));
     store.setProject("p", true);
     store.setProject("other", false);
     store.setProject("global", true);
