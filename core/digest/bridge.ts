@@ -21,6 +21,8 @@ import type {
 import type { SectionObserver } from "../diagnostics.ts";
 
 export interface DigestBridgeOptions {
+  /** Runtime identity for tracing, never a provider or cache key. */
+  instance?: string;
   statePath: string;
   provider: string;
   native: DigestNativeConfig;
@@ -195,7 +197,10 @@ export class DigestBridge implements DigestPort {
     this.#run = crypto.randomUUID();
     const worker = this.#worker = new Worker(
       new URL("./worker.ts", import.meta.url),
-      { type: "module" },
+      {
+        type: "module",
+        name: this.options.instance && `digest:${this.options.instance}`,
+      },
     );
     worker.onmessage = ({ data }: MessageEvent<FromWorker>) => {
       if (worker !== this.#worker || data.run !== this.#run) return;
@@ -292,6 +297,7 @@ export class DigestBridge implements DigestPort {
     const gate = Promise.withResolvers<void>();
     const id = this.#post({
       t: "start",
+      instance: this.options.instance,
       provider: this.options.provider,
       statePath: this.options.statePath,
       native: this.options.native,

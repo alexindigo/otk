@@ -587,7 +587,7 @@ async function start(
             let after = "";
             while (true) {
               const rows = store!.catalog(
-                message.provider,
+                selected.key,
                 after,
                 policy.batch,
               );
@@ -597,7 +597,7 @@ async function start(
             }
           },
           write: (metadata, delta, checkpoint) =>
-            write(store!, message.provider, metadata, delta, checkpoint),
+            write(store!, selected.key, metadata, delta, checkpoint),
           publish,
           publishAll,
           diagnostic: (sessionID, error) =>
@@ -625,7 +625,7 @@ async function start(
             const row = store!.summary([entry.id])[0];
             if (row && sink!.pending(entry.id) && !row.deleted_at) {
               const identity = {
-                provider: message.provider,
+                provider: selected.key,
                 sessionID: entry.id,
                 directory: entry.directory,
                 updated: entry.timeUpdated,
@@ -667,7 +667,13 @@ async function start(
           selected.migrations,
         ], {
           busyms: 0,
-          diagnostic: (message) => diagnosticsLog("info")("info", message),
+          diagnostic: (text) =>
+            diagnosticsLog("info")(
+              "info",
+              message.instance === undefined
+                ? text
+                : `digest (${message.instance}): ${text}`,
+            ),
         }),
       lifetime.signal,
       policy,

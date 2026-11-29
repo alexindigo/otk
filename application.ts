@@ -30,7 +30,6 @@ import {
   Tasks,
   tasksMigrations,
 } from "@otk/store";
-import type { SessionIndexView } from "@otk/harness";
 import {
   type CoreServer,
   type DiagnosticSink,
@@ -89,6 +88,8 @@ import { terminalDataDirectory } from "./core/terminals/env.ts";
 import { registerTerminals } from "./core/features/terminals.ts";
 import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
 import { OwnershipMap } from "./core/index/ownership.ts";
+import { bindInstanceDigests } from "./core/digest/runtime.ts";
+import { digestProgressSource } from "./core/features/digest-progress.ts";
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -108,11 +109,6 @@ export async function startApplication(
   options: {
     upgrades?: readonly SessionReferenceUpgrade[];
     index?: IndexStore;
-    bindDigestIndex?: (index: SessionIndexView) => void;
-    interactive?: (owner: string, active: boolean) => void;
-    requested?: () => void;
-    attention?: (sessionID: string) => void;
-    discoveryProject?: (directory: string, active: boolean) => void;
     diagnostics?: SectionObserver;
     diagnostic?: DiagnosticSink;
     signal?: AbortSignal;
@@ -138,7 +134,7 @@ export async function startApplication(
       for (const source of sources.reverse()) {
         await attempt(() => source.close?.());
       }
-      await attempt(() => instance.stop());
+      for (const owner of instances.values()) await attempt(() => owner.stop());
       await attempt(() => preparedStore?.close());
     };
   try {
@@ -164,9 +160,14 @@ export async function startApplication(
     });
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
-    options.bindDigestIndex?.(
-      index.scoped(ownership.scope(instance.publication())),
+    const digests = bindInstanceDigests(
+      instances,
+      index,
+      ownership,
+      diagnostic,
+      options.signal,
     );
+    if (digests.bridges.size) sources.push(digestProgressSource(digests));
     const backend = instance.harness;
     options.signal?.throwIfAborted();
     for (const upgrade of options.upgrades ?? []) {
@@ -186,7 +187,7 @@ export async function startApplication(
     const rpc = new RpcRegistry(
       () => instances.default.harness,
       store,
-      options.interactive,
+      digests.interactive,
       (id) => index.getMetadata(id),
     );
     const inbox = new InboxFeature(
@@ -202,11 +203,11 @@ export async function startApplication(
       index,
       () => cfg.auth.username.toLowerCase() || "local",
       undefined,
-      options.attention,
+      digests.attention,
       cfg.digest.publishrows,
       cfg.digest.maxpending,
-      backend.core.hydrate,
-      options.discoveryProject,
+      digests.hydrate,
+      digests.discoveryProject,
       undefined,
       options.programContainers,
     );
@@ -360,7 +361,7 @@ export async function startApplication(
       diagnostics: options.diagnostics,
       diagnostic: options.diagnostic,
       signal: options.signal,
-      requested: options.requested,
+      requested: digests.requested,
       terminals: terminalSockets,
       inlineImages,
     });
