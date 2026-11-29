@@ -7,6 +7,9 @@ import {
 import type { ProjectOrderStore, StoreWrite } from "@otk/store";
 import type { ProjectIdentity } from "../index/project-identity.ts";
 
+const nativeRepository = (topology: ReturnType<ProjectIdentity["topology"]>) =>
+  topology?.nativeGroup ?? topology?.repoID;
+
 /** The only owner of project rank; checkout topology remains native evidence. */
 export class ProjectOrder {
   #revision = 1;
@@ -110,7 +113,7 @@ export class ProjectOrder {
           id,
           root,
           tx,
-          this.identity.topology(root)?.repoID,
+          nativeRepository(this.identity.topology(root)),
         );
       }
       for (const directory of updates) {
@@ -129,7 +132,7 @@ export class ProjectOrder {
               directory,
               id,
               tx,
-              topology.repoID,
+              nativeRepository(topology),
             );
             for (const alias of previous.directories) {
               if (
@@ -140,7 +143,12 @@ export class ProjectOrder {
               }
             }
           } else {
-            this.store.rememberRepository(user, directory, topology.repoID, tx);
+            this.store.rememberRepository(
+              user,
+              directory,
+              nativeRepository(topology)!,
+              tx,
+            );
           }
         }
       }
@@ -177,7 +185,7 @@ export class ProjectOrder {
       this.store.attach(user, directory, id, tx);
       return id;
     }
-    const repo = root === directory ? topology?.repoID : undefined;
+    const repo = root === directory ? nativeRepository(topology) : undefined;
     if (repo) {
       const retired = this.store.list(user).filter((candidate) => {
         if (candidate.repo !== repo) return false;
