@@ -355,7 +355,8 @@ staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
 including plain feature helpers and their direct re-exports. Tests, declaration
 files and generated/vendor artifacts are not view consumers. The checked-in
 `mode` is `report` for rollout: findings are not exemptions or a saved baseline.
-Parse and inventory failures and S8/S9/S11 findings are errors in both modes.
+Parse and inventory failures and S8/S9/S11/S12 findings are errors in both
+modes.
 
 The seven checks cover copied domain state, raw evidence, event-driven mutation,
 duplicated semantic derivation, unmanaged layout, unmanaged browser lifetimes,
@@ -389,6 +390,14 @@ descendants. Use the shared `EditorPlaceholder` sibling projection of the editor
 owner's empty fact and provide the textbox's accessible hint as
 `aria-describedby`. Native fields use their built-in `placeholder` attribute
 without copying the hint into `value` or children.
+
+S12 (`no-split-collection-summary`, D85) checks paired collection props,
+count/badge siblings and row-bearing publications in the UI, client, protocol
+and core. Derive the summary from the same rows or borrow both from one
+published snapshot. A full count can accompany its paged rows in that snapshot;
+another selector, query or scope is not the same snapshot. This lexical check
+follows immutable aliases and local accessors. The fixtures include the old
+Discovered tab's independent directory count and empty session membership.
 
 See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
 for the repo-local installer and report command.

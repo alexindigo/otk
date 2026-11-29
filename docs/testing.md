@@ -94,11 +94,11 @@ without the host home directory, credentials or on-demand image pulls. Keep
 pre-commit workload may run locally; other tests remain in the project guest. G0
 runs the same scanner with or without a local hook.
 
-During rollout, S1-S7 findings are informational. S8 (operation error sinks) and
-S9 (hand-rolled disclosures) block in report mode as well as fail mode. Parse,
-read and setup errors also stop the commit. In the test guest,
-`deno task lint:state` prints diagnostics; append `--json` for the same findings
-grouped by rule and area.
+During rollout, S1-S7 findings are informational. S8 (operation error sinks), S9
+(hand-rolled disclosures), S11 (editable placeholders) and S12 (split collection
+summaries) block in report mode as well as fail mode. Parse, read and setup
+errors also stop the commit. In the test guest, `deno task lint:state` prints
+diagnostics; append `--json` for the same findings grouped by rule and area.
 
 ## First attempts and quarantine
 

@@ -20,6 +20,7 @@ import {
   type StateFactory,
 } from "@otk/client";
 import {
+  discoveredRoot,
   entityKey,
   type InboxOp,
   type InboxSnapshot,
@@ -27,6 +28,7 @@ import {
   projectSessionHierarchy,
   type ProjectStatus,
   type ServerFrame,
+  taskEntityID,
 } from "@otk/protocol";
 import { presentedEntity } from "../entity-state.ts";
 /** Decision 62: rows read the project entity the server publishes. */
@@ -1056,6 +1058,122 @@ Deno.test("mandatory and task context paints with a coherent inbox while its lis
   assertEquals(collection.progress.busy, true);
   assert(f.resources.sessionRows(project).some((row) => row.key === "session"));
   f.resources.stop();
+});
+
+Deno.test("Discovered shows every published root before the session page answers", async () => {
+  const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+  const ids = ["discovered-a", "discovered-b"];
+  const aggregate = taskEntityID("discovered", project.directory);
+  try {
+    f.resources.scope(project);
+    const epoch = f.connections.get("local")!.viewEpoch;
+    f.receive("local", {
+      t: "inbox.snapshot",
+      epoch,
+      generation: "fixture",
+      revision: 0,
+      inbox: {
+        ...metadata(),
+        entities: {
+          [entityKey("task", aggregate)]: {
+            ...presentedEntity("task", aggregate, "none"),
+            discovered: {
+              roots: ids.length,
+              members: ids.length,
+              roster: ids.map((id) => discoveredRoot(entry(id))),
+            },
+          },
+        },
+      },
+    });
+    const tabs = f.resources.tabs(project);
+    const rootIDs = (query?: string) =>
+      f.resources.sessionCollection(project, query).discovered.rows.flatMap((
+        row,
+      ) => row.kind === "session" && row.depth === 0 ? [row.id] : []).sort();
+    const collection = f.resources.sessionCollection(project);
+    assertEquals(tabs.discovered()?.count, ids.length);
+    assertEquals(collection.progress.busy, true);
+    assertEquals(collection.discovered.state, "items");
+    assertEquals(rootIDs(), ids);
+    assertEquals(
+      collection.rows.some((row) =>
+        row.kind === "session" && ids.includes(row.id)
+      ),
+      false,
+      "the Sessions sidebar has its own bounded native viewport",
+    );
+    const read = f.listReads[0];
+    read.resolve({
+      items: [entry("session")],
+      older: "more-native-history",
+      load: {
+        id: read.intent!.key,
+        scope: { kind: "project-sessions", directory: project.directory },
+        boundary: { kind: "page", limit: 20 },
+        generation: "native",
+        revision: 1,
+        state: "complete",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(rootIDs(), ids, "first native page proves neither root");
+    assertEquals(rootIDs(ids[0]), [ids[0]], "search does not wait for native");
+    assertEquals(
+      tabs.discovered()?.count,
+      ids.length,
+      "tab is not a search count",
+    );
+  } finally {
+    f.resources.stop();
+  }
+});
+
+Deno.test("D81 / 2.191: known Discovered titles are searchable without acquiring native history", () => {
+  const f = fixture(), project = { sidecarId: "local", directory: "/p" };
+  const roster = Array.from(
+    { length: 4_000 },
+    (_, i) => discoveredRoot(entry(`indexed-${i}`)),
+  );
+  const aggregate = taskEntityID("discovered", project.directory);
+  try {
+    f.resources.scope(project);
+    f.receive("local", {
+      t: "inbox.snapshot",
+      epoch: f.connections.get("local")!.viewEpoch,
+      generation: "fixture",
+      revision: 0,
+      inbox: {
+        ...metadata(),
+        entities: {
+          [entityKey("task", aggregate)]: {
+            ...presentedEntity("task", aggregate, "none"),
+            discovered: {
+              roots: roster.length,
+              members: roster.length,
+              roster,
+            },
+          },
+        },
+      },
+    });
+    const c = f.resources.sessionCollection(project);
+    assertEquals(f.resources.tabs(project).discovered()?.count, roster.length);
+    assertEquals(c.discovered.rows.length, roster.length);
+    assertEquals(f.listReads.length, 1);
+    const uncommon = f.resources.sessionCollection(project, "indexed-3999");
+    assertEquals(uncommon.discovered.rows.map((row) => row.key), [
+      "indexed-3999",
+    ]);
+    assertEquals(
+      f.listReads.length,
+      2,
+      "one bounded query page, no native scan",
+    );
+    assert(f.listReads.every(({ input }) => !input.before));
+  } finally {
+    f.resources.stop();
+  }
 });
 
 Deno.test("@load @sessions digest-only patches do zero project-row recomputations and zero attention-map rebuilds", () => {

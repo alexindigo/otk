@@ -137,7 +137,7 @@ Deno.test("request activity keeps the phantom visible, leaves projects to receiv
         id: taskID,
         state: "working",
         previous: "none",
-        discovered: { roots: 1, members: 1 },
+        discovered: { roots: 1, members: 1, roster: [entry] },
         counts: { working: 1, blocked: 0, finished: 0, unseen: 0 },
       },
     }],
