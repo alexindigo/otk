@@ -219,20 +219,14 @@ isolatedTest.describe("native stream recovery", () => {
     await openSession(state, page, session.id);
     const gate = await state.queue(markdown, "stepped");
     await prompt(page).fill("Stream then recover");
-    // The shortened V1 watchdog can reconnect during startup. A ready view or
-    // an initial connected snapshot does not prove the current stream booted.
+    // The harness publishes its current state to late subscribers;
+    // bootstrap.complete is an edge and may precede this browser connection.
     await expect.poll(() => {
-      let bootstrapped = false;
       for (let i = frames.received.length - 1; i >= 0; i--) {
         const frame = frames.received[i];
-        if (frame.t === "bootstrap.complete") bootstrapped = true;
-        if (frame.t === "harness") {
-          return frame.state === "connected" &&
-            (info.project.name !== "oc-1.19.3" || bootstrapped);
-        }
+        if (frame.t === "harness") return frame.state;
       }
-      return false;
-    }).toBe(true);
+    }).toBe("connected");
     await sendPrompt(page);
     await expect.poll(() =>
       frames.sent.filter(({ frame }) => frame.method === "session.prompt")
@@ -244,6 +238,7 @@ isolatedTest.describe("native stream recovery", () => {
     );
     let navigations = 0;
     page.on("framenavigated", () => navigations++);
+    const beforeFreeze = frames.received.length;
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       action: "freeze",
@@ -268,6 +263,11 @@ isolatedTest.describe("native stream recovery", () => {
       .toHaveAttribute("aria-label", /agent service reconnecting/, {
         timeout: info.project.name === "oc-2.2.6" ? 55_000 : 10_000,
       });
+    expect(
+      frames.received.slice(beforeFreeze).some((frame) =>
+        frame.t === "harness" && frame.state === "reconnecting"
+      ),
+    ).toBe(true);
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       action: "thaw",
