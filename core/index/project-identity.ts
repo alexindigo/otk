@@ -246,7 +246,12 @@ export class ProjectIdentity {
             fact.recordedRoot === null
               ? r === seed.directory
               : within(seed.directory, r)
-          ).sort((a, b) => b.length - a.length)[0];
+          ).sort((a, b) => b.length - a.length)[0] ??
+          ((fact.repository?.evidence === "worktree-metadata" ||
+              fact.repository?.evidence === "name") &&
+              within(seed.directory, fact.repository.checkout)
+            ? fact.repository.checkout
+            : undefined);
         const leafDirectory = root ?? seed.directory;
         const registered = fact.inventory?.find((r) =>
           r.directory === leafDirectory
