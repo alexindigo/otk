@@ -27,6 +27,7 @@ export interface SessionAdmission extends InstancePublication {
 /** Shared admission authority; SQLite owns cold and nonresident identities. */
 export class OwnershipMap {
   #known = new Map<string, string>();
+  #admitted = new Set<(id: string) => void>();
 
   constructor(
     readonly store: SessionOwners,
@@ -37,6 +38,11 @@ export class OwnershipMap {
     const owner = this.#known.get(id) ?? this.store.get(id);
     if (owner !== undefined) this.#known.set(id, owner);
     return owner;
+  }
+
+  observeAdmission(listener: (id: string) => void): () => void {
+    this.#admitted.add(listener);
+    return () => this.#admitted.delete(listener);
   }
 
   scope(source: InstancePublication): SessionAdmission {
@@ -73,6 +79,9 @@ export class OwnershipMap {
             return rejected(conflict.id, conflict.owner);
           }
           for (const key of missing) this.#known.set(key, instanceID);
+          for (const key of missing) {
+            for (const listener of this.#admitted) listener(key);
+          }
         }
         return true;
       },

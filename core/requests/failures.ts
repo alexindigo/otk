@@ -24,6 +24,8 @@ export function operationDiagnostic(
     : cause instanceof ExecutionFailure
     ? cause.cause ?? cause.failure.facts?.details ??
       cause.failure.facts?.reason ?? cause.failure.code
+    : cause instanceof FailureCause
+    ? cause.cause ?? cause
     : cause;
   const line = (value: string) =>
     // deno-lint-ignore no-control-regex

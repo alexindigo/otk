@@ -181,7 +181,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const index = options.index ?? new IndexStore();
     const ownership = options.ownership ??
       new OwnershipMap(new SessionOwners(store), diagnostic);
-    rpc.sessionAdmission = ownership.scope(instance.publication());
+    rpc.bindSessions(instances, ownership);
     const coordinator = requests = new RequestCoordinator({
       registry: rpc,
       receipts: new StorageRequests(new Requests(store)),
