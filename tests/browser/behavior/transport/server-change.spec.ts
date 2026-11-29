@@ -159,7 +159,7 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
     },
   );
   await openSession(isolatedState, page, id);
-  const prompt = page.locator("textarea[name=prompt]");
+  const prompt = promptBox(page);
   await prompt.fill("Keep this draft when the socket stalls");
   const protocol = welcomes[0].protocol;
   const documents = state.documents;
@@ -172,7 +172,7 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
   const card = page.locator(serverToast).locator("[data-check=updated]");
   await Promise.all([restart, expect(card).toBeVisible({ timeout: 15_000 })]);
   await expect(card).toContainText("Reload to continue");
-  await expect(prompt).toHaveValue("Keep this draft when the socket stalls");
+  await expectPrompt(prompt, "Keep this draft when the socket stalls");
   expect(welcomes).toHaveLength(1);
   expect(state.documents).toBe(documents);
 
@@ -182,7 +182,7 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
     page.waitForEvent("load"),
     card.getByRole("button", { name: "Reload", exact: true }).click(),
   ]);
-  await expect(prompt).toHaveValue("Keep this draft when the socket stalls");
+  await expectPrompt(prompt, "Keep this draft when the socket stalls");
   await expect(
     page.locator(footer).locator('[data-connection-state="connected"]'),
   ).toBeVisible();
