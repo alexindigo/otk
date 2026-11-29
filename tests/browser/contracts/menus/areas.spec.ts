@@ -136,7 +136,11 @@ test(
       "Collapse projects",
     ], appActions]);
     await pick(page, "Hide inactive projects");
-    await expect(page.locator(".otk-inactive-projects")).toHaveCount(0);
+    // D80 / 2.114: the disclosure retains its controlled region but hides it
+    // and releases the collapsed rows.
+    const inactive = page.locator(".otk-inactive-projects");
+    await expect(inactive).toHaveAttribute("hidden", "");
+    await expect(inactive.locator("[data-project]")).toHaveCount(0);
     await rightClick(
       page,
       '[data-project$="/projects/otk"] .otk-project-open',
