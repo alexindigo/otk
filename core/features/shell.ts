@@ -2,9 +2,9 @@
 import type { Harness } from "@otk/harness";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import { nativeEffect, nativeExecution } from "../requests/policies.ts";
+import { nativeExecution } from "../requests/policies.ts";
 import { completionReceipt, submissionReceipt } from "./session-receipts.ts";
-import { sessionCapability } from "./session-capability.ts";
+import { capability, sessionEffect } from "./session-capability.ts";
 
 export function register(rpc: RpcRegistry, standalone?: Harness): void {
   if (!standalone || standalone.capabilities["shell.terminate"]) {
@@ -22,12 +22,9 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
         shellID: text(p, "shellID")!,
       }),
       handler: (ctx, { sessionID, shellID }) => {
-        const termination = sessionCapability(
-          ctx,
-          sessionID,
-          "shell.terminate",
-        );
-        return nativeEffect(ctx, async (operation) => {
+        const target = ctx.sessionTarget(sessionID);
+        const termination = capability(target, "shell.terminate");
+        return sessionEffect(ctx, target, sessionID, async (operation) => {
           await termination.terminate(sessionID, shellID, operation);
           return null;
         }, receipt);
@@ -62,10 +59,13 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       };
     },
     handler: (ctx, input) => {
-      const capability = sessionCapability(ctx, input.sessionID, "shell");
-      return nativeEffect(
+      const target = ctx.sessionTarget(input.sessionID);
+      const port = capability(target, "shell");
+      return sessionEffect(
         ctx,
-        (operation) => capability.shell(input, operation),
+        target,
+        input.sessionID,
+        (operation) => port.shell(input, operation),
         receipt,
       );
     },
