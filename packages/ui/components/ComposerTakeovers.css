@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-composer-dock {
-  --composer-content-inset: var(--space-4);
+  --composer-content-inset: var(--composer-compact-inset, var(--space-4));
   --composer-frame-stroke: 1px;
   --composer-bottom-inset: calc(20 * var(--otk-unit));
   position: relative;
@@ -17,6 +17,25 @@
   inline-size: min(100%, var(--lane-width));
   margin-inline: auto;
   box-sizing: border-box;
+}
+/* Reserve the transcript's share against the whole in-flow dock, including
+   activity, notice slots and padding. The Surface body absorbs the remainder. */
+.otk-composer-dock[data-composer-layout="takeover"] {
+  max-block-size: var(--takeover-max-share);
+}
+/* Concurrent requests each need a response body; dividing a single panel's
+   budget between them can leave pinned headers and actions with no scrollport. */
+.otk-composer-dock[data-composer-stacked="true"] {
+  --takeover-block-limit: var(--takeover-max-share);
+  max-block-size: 100%;
+}
+@container session-view (inline-size < 16em) {
+  .otk-composer-dock[data-composer-layout="takeover"] {
+    --lane-gutter: var(--space-1);
+    --composer-compact-inset: var(--space-2);
+    /* Keep adjacent actions together before wrapping the primary group. */
+    --surface-action-pill-inset: var(--pill-block-inset);
+  }
 }
 .otk-composer-dock .otk-composer {
   position: relative;
@@ -110,7 +129,6 @@
   }
 }
 .otk-composer-slot {
-  --takeover-block-limit: var(--takeover-max-share);
   display: flex;
   flex-direction: column;
   min-block-size: 0;

@@ -105,6 +105,64 @@ Deno.test("naming names no repository when several discovered repositories match
   }
 });
 
+Deno.test("a missing nested native scope recovers its checkout boundary, not an invented repository", async () => {
+  const base = await Deno.makeTempDir();
+  try {
+    const repo = await layout(base);
+    const at = (name: string) => join(base, name);
+    const owner = await CheckoutRepositories.discover([repo]);
+    const unrecorded = (path: string, canonicalRoot = repo) => {
+      const row = seed(at(path), canonicalRoot);
+      return {
+        ...row,
+        identities: [{ ...row.identities![0], recordedRoot: null }],
+      };
+    };
+    const paths = [
+      unrecorded("repo.removed/src/deep"),
+      unrecorded("repo.pruned/src"),
+      unrecorded("repo.pruned/src", at("other")),
+      seed(at("repo.pruned/src"), repo),
+      unrecorded("repo.live/src"),
+    ];
+    const rows = await owner.seeds(paths, new AbortController().signal);
+    assertEquals(rows.map((row) => row.identities![0].repository), [
+      {
+        checkout: at("repo.removed"),
+        root: repo,
+        present: false,
+        evidence: "worktree-metadata",
+      },
+      {
+        checkout: at("repo.pruned"),
+        root: repo,
+        present: false,
+        evidence: "name",
+      },
+      {
+        checkout: at("repo.pruned/src"),
+        root: null,
+        present: false,
+        evidence: "none",
+      },
+      {
+        checkout: at("repo.pruned/src"),
+        root: null,
+        present: false,
+        evidence: "none",
+      },
+      {
+        checkout: at("repo.live/src"),
+        root: null,
+        present: false,
+        evidence: "none",
+      },
+    ]);
+  } finally {
+    await Deno.remove(base, { recursive: true });
+  }
+});
+
 Deno.test("an unreadable Git marker or registration does not discard native inventory or other Git evidence", async () => {
   const base = await Deno.makeTempDir();
   const blocked = join(base, "blocked");
