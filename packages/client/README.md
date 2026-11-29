@@ -1594,6 +1594,13 @@ choice. `toolFailure` consumes neutral lifecycle/result evidence, never native
 metadata; adapters can supply `ToolBase.failure.message` independently of
 lifecycle status.
 
+`DISCLOSURE_KINDS` owns fold defaults, persistence and retirement. Bind its kind
+and stable identity through `Disclosures.bind` (or the UI's `useDisclosure`) to
+read the choice and send intent; do not copy the choice into view state. Pane
+visibility remains in `ShellLayout`, terminal visibility and size in
+`TerminalBox`, and popup settlement in the UI's `Popover` browser adapter. The
+staged D85 S9 check protects these boundaries.
+
 `createListScopes()` owns plain query/scroll/anchor interaction values keyed by
 server, directory and optional task. It retains no DOM, content or observers;
 server removal retires only that server's values. Views can unmount and borrow
