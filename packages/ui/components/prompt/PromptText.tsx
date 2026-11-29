@@ -198,8 +198,17 @@ export default function PromptText(props: Props): View {
       type === "insertFromPaste" || type === "insertFromDrop" ||
       type === "insertFromYank"
     ) {
-      const data = event.data ?? event.dataTransfer?.getData("text/plain");
-      if (data) replace(range, data.replace(/\r\n?/g, "\n"));
+      const transfer = event.dataTransfer;
+      const text = event.data ??
+        (transfer?.types.includes("text/plain")
+          ? transfer.getData("text/plain")
+          : undefined);
+      // Empty text replaces a selection; a missing payload does not.
+      if (
+        text !== undefined && (text.length > 0 || range.start !== range.end)
+      ) {
+        replace(range, text.replace(/\r\n?/g, "\n"));
+      }
     } else if (type === "insertLineBreak" || type === "insertParagraph") {
       replace(range, "\n");
     } else if (deleteTypes.has(type)) {
