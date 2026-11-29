@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { Buffer } from "node:buffer";
-import { join } from "@std/path";
 import type { ServiceConfig } from "./core/mod.ts";
 import { harnessDb, type OpencodeV1Config } from "@otk/harness-opencode-v1";
 import {
@@ -12,7 +11,11 @@ import {
 import { HarnessError } from "@otk/harness";
 import {
   type DockerConfig,
+  dockerConfig,
+  dockerDigestPath,
   dockerPaths,
+  type DockerProfile,
+  legacyDockerProfile,
   type LoadedContainerTemplate,
   NeedsRecovery,
   recordedDockerConfig,
@@ -50,6 +53,7 @@ export type InstanceDescriptor = Readonly<
     id: "other";
     kind: "opencode-in-docker";
     docker: DockerConfig;
+    profile: DockerProfile;
     native: RegisteredNative;
     digestStatePath: string;
     pluginNamespace: "opencode-in-docker";
@@ -67,18 +71,16 @@ export function describeInstance(
   const kind = selected.kind;
   if (kind === "opencode-in-docker") {
     const docker = selected.config;
+    const profile = legacyDockerProfile(docker);
     const { activeServiceFile, db } = dockerPaths(docker);
     // The runtime publishes its endpoint only after it starts or reattaches.
     return {
       id: OTHER_CONTAINER_PROGRAM,
       kind,
       docker,
+      profile,
       native: { serviceFile: activeServiceFile, db },
-      digestStatePath: join(
-        cfg.state.path,
-        "container-digests",
-        docker.instance,
-      ),
+      digestStatePath: dockerDigestPath(cfg.state.path, profile.key),
       pluginNamespace: kind,
       upgradeOwner: null,
       placementRole: "other",
@@ -129,7 +131,7 @@ export async function selectStartupHarness(
     const recorded = await recordedDockerConfig(OTHER_CONTAINER_PROGRAM, env);
     if (
       recorded &&
-      (recorded.name === setting.template || (choice && "config" in choice))
+      (recorded.name === setting.template || (choice && "template" in choice))
     ) {
       signal?.throwIfAborted();
       return { kind: "opencode-in-docker", config: recorded };
@@ -140,9 +142,14 @@ export async function selectStartupHarness(
     }
     // A valid choice lets the Docker wrapper report needs-recovery itself.
   }
-  if (choice && "config" in choice) {
+  if (choice && "template" in choice) {
+    const config = await dockerConfig(
+      choice.template,
+      OTHER_CONTAINER_PROGRAM,
+      env,
+    );
     signal?.throwIfAborted();
-    return { kind: "opencode-in-docker", config: choice.config };
+    return { kind: "opencode-in-docker", config };
   }
   return {
     ...await selectHarness(config, env, signal),

@@ -50,7 +50,7 @@ export async function start(
 ): Promise<CoreServer> {
   const env = Deno.env.toObject();
   const setting = readProgramContainer(cfg, OTHER_CONTAINER_PROGRAM);
-  const templates = await loadContainerTemplates(OTHER_CONTAINER_PROGRAM, env);
+  const templates = await loadContainerTemplates(env);
   const selected = await selectStartupHarness(
     cfg.harness,
     env,
@@ -66,7 +66,7 @@ export async function start(
     SHIPPED_TEMPLATE.name,
     templates.map((entry) => {
       if ("error" in entry) return entry;
-      const { name, label, opencode, claude, network, mounts } = entry.config;
+      const { name, label, opencode, claude, network, mounts } = entry.template;
       return {
         name,
         label,

@@ -418,6 +418,11 @@ export class DockerInstance {
         "Container does not have both matching OTK labels",
       );
     }
+    if (labels["otk.install"] !== this.#config.install) {
+      throw new NeedsRecovery(
+        "Container belongs to a different OTK installation",
+      );
+    }
     if (container.Id !== snapshot?.id) {
       throw new NeedsRecovery(
         "Container ID does not match the recorded launch",
@@ -592,6 +597,7 @@ export class DockerInstance {
         `otk.instance=${cfg.instance}`,
         "--label",
         `otk.data=${cfg.data}`,
+        ...(cfg.install ? ["--label", `otk.install=${cfg.install}`] : []),
         "--label",
         `otk.launch=${await launchFingerprint(snapshot)}`,
         "--userns=keep-id",
