@@ -12,7 +12,15 @@ interface ProjectOrderRow {
 /** Durable rank and alias writes; admission policy belongs to the server. */
 type OrderChange = { user: string; removed?: string[] };
 export class ProjectOrderStore extends MetadataChanges<OrderChange> {
-  constructor(readonly db: OtkDb) {
+  constructor(
+    readonly db: OtkDb,
+    readonly merged?: (
+      user: string,
+      retired: string,
+      survivor: string,
+      tx: StoreWrite,
+    ) => void,
+  ) {
     super(db);
   }
   protected override changeKey(value: OrderChange): string {
@@ -54,6 +62,12 @@ export class ProjectOrderStore extends MetadataChanges<OrderChange> {
       "SELECT id FROM project_order_aliases WHERE user=? AND directory=?",
     ).get(key(user), key(directory));
     return row && String(row.id);
+  }
+  root(user: string, id: string): string | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT root FROM project_order WHERE user=? AND id=?",
+    ).get(key(user), key(id));
+    return row && String(row.root);
   }
   /** Evidence can fill a missing repository without touching the rank. */
   rememberRepository(
@@ -100,6 +114,7 @@ export class ProjectOrderStore extends MetadataChanges<OrderChange> {
         : undefined;
       if (removed) this.#ranks(user, this.#ids(user));
       this.changed({ user, ...(removed ? { removed: [removed] } : {}) }, scope);
+      if (removed) this.merged?.(user, removed, id, scope);
     }, tx);
   }
   split(

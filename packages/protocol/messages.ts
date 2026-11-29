@@ -51,6 +51,7 @@ type ServerMessage =
   | RequestEvent
   | import("./project-order.ts").ProjectOrderFrame
   | import("./programs.ts").ProgramsFrame
+  | import("./programs.ts").ExecutionConflict
   | import("./session-list.ts").LoadChunk
   | { t: "sessions.changed"; directory: string }
   | { t: "providers.changed"; instance?: string }
