@@ -168,6 +168,10 @@ export class OpencodeTest {
         OPENCODE_PURE: "1",
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
         OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
+        // Native Git watches are not part of OTK's file inventory. The
+        // bundled Parcel backend can hang startup when the test UID runs
+        // out of inotify instances, even for a one-file repository.
+        OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "1",
         ...options.env,
         TMPDIR: join(test.root, "tmp"),
       };

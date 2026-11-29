@@ -32,5 +32,11 @@ test("harness.native-readiness-evidence", {
     directory: state.directory,
     phase: "location",
   }));
+  // The first scoped session must be usable without native background watches.
+  expect(
+    await state.native("/session", "POST", {
+      title: "Admitted fixture directory",
+    }),
+  ).toMatchObject({ id: expect.any(String) });
   expect((await state.observe<{ requests: unknown[] }>()).requests).toEqual([]);
 });
