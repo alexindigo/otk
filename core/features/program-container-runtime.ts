@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ProgramContainerStatus, ProgramTemplate } from "@otk/protocol";
 
+interface ContainerLifecycle {
+  startContainer(): Promise<void>;
+  stopContainer(): Promise<void>;
+}
+
 /** Boot facts are fixed; only the owned container's lifecycle can change live. */
 export class ProgramContainerRuntime {
+  lifecycle?: ContainerLifecycle;
   #status?: ProgramContainerStatus;
   #listeners = new Set<() => void>();
 
@@ -16,6 +22,10 @@ export class ProgramContainerRuntime {
 
   get status(): ProgramContainerStatus | undefined {
     return this.#status;
+  }
+
+  bindLifecycle(lifecycle: ContainerLifecycle): void {
+    this.lifecycle = lifecycle;
   }
 
   setStatus(status: ProgramContainerStatus): void {

@@ -36,7 +36,19 @@ export async function register(
   signal: AbortSignal,
   timeout: number,
   fetcher: typeof fetch,
-): Promise<void> {
+  verifyExisting = false,
+): Promise<string> {
+  const previous = verifyExisting
+    ? JSON.parse(await Deno.readTextFile(path))
+    : undefined;
+  if (
+    verifyExisting && (
+      previous?.url !== url || previous?.password !== password ||
+      previous?.version !== OPENCODE_VERSION ||
+      typeof previous?.id !== "string" || !/^[\da-f-]{36}$/.test(previous.id) ||
+      !Number.isSafeInteger(previous?.pid) || previous.pid <= 0
+    )
+  ) throw new Error("Container registration does not match its launch");
   const deadline = performance.now() + timeout;
   const authorization = `Basic ${btoa(`opencode:${password}`)}`;
   while (performance.now() < deadline) {
@@ -64,22 +76,33 @@ export async function register(
         info.pid > 0
       ) {
         signal.throwIfAborted();
+        if (verifyExisting) {
+          if (info.pid !== previous.pid) {
+            throw new Error(
+              "Container registration does not match its process",
+            );
+          }
+          return JSON.stringify(previous);
+        }
         // Foreground V2 doesn't publish an ID. As with --service, this
         // registration owns a fresh UUID. Stock discovery probes version/PID.
-        await writePrivate(
-          path,
-          JSON.stringify({
-            id: crypto.randomUUID(),
-            version: info.version,
-            url,
-            pid: info.pid,
-            password,
-          }),
-        );
-        return;
+        const record = JSON.stringify({
+          id: crypto.randomUUID(),
+          version: info.version,
+          url,
+          pid: info.pid,
+          password,
+        });
+        await writePrivate(path, record);
+        return record;
       }
     } else {
       await response?.body?.cancel();
+      if (
+        verifyExisting && (response?.status === 401 || response?.status === 403)
+      ) {
+        throw new Error("Container did not authenticate its registration");
+      }
     }
     await delay(
       Math.max(1, Math.min(250, deadline - performance.now())),

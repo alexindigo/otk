@@ -9,6 +9,7 @@ import {
   type ContentSession,
   type HistoryEntry,
   type MessagePage,
+  type ProgramContainerStatus,
 } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "@otk/harness-opencode-v2-server";
 import { SHIPPED_TEMPLATE } from "@otk/harness-opencode-docker";
@@ -108,9 +109,9 @@ Deno.test("Other starts the container on restart with live shared config and pri
       enabled: boolean,
       template = templateName,
     ) =>
-      a.app.restart(async () => {
-        assertEquals(await a.list(), "");
+      a.app.restart(() => {
         storeContainer(a.app.statePath, enabled, template);
+        return Promise.resolve();
       });
     assertEquals((await health()).harness.kind, "opencode-v1");
     assertEquals(await a.list(), "");
@@ -234,11 +235,67 @@ Deno.test("Other starts the container on restart with live shared config and pri
       SHIPPED_TEMPLATE.claude.version,
     );
 
+    const inspect = (key: string, field: string) =>
+      dockerPodman("container", "inspect", "--format", field, key);
+    const originalID = await a.list();
+    const startedAt = await inspect(originalID, "{{.State.StartedAt}}");
+    const pidFile = join(project, "reattach.pid");
+    await dockerPodman(
+      "exec",
+      "-d",
+      originalID,
+      "bash",
+      "-c",
+      'echo $$ > "$1"; exec sleep 600',
+      "_",
+      pidFile,
+    );
+    const pid = await waitFor(
+      () => Deno.readTextFile(pidFile).catch(() => ""),
+      (value) => /^\d+\n$/.test(value),
+      5000,
+    );
+    const stillWorking = async () => {
+      assertEquals(await a.list(), originalID);
+      assertEquals(await inspect(originalID, "{{.State.Running}}"), "true");
+      assertEquals(
+        await inspect(originalID, "{{.State.StartedAt}}"),
+        startedAt,
+      );
+      assertEquals(
+        await dockerPodman(
+          "exec",
+          originalID,
+          "cat",
+          `/proc/${pid.trim()}/comm`,
+        ),
+        "sleep",
+      );
+    };
+    await stillWorking();
     await left.close();
-    await set(true);
+    await a.app.restart(async () => {
+      assertEquals(a.app.process.exitCode, 0);
+      await stillWorking();
+      // A valid TOML edit must not switch a live profile's network or recipe.
+      await Deno.writeTextFile(
+        template,
+        stringify({ ...SHIPPED_TEMPLATE, name: templateName, network: "host" }),
+      );
+    });
     left = await connect(a.app.url);
+    await stillWorking();
     assertEquals(await cacheState(), cacheBefore);
     await transcript(left, original.id, "dock-test output A");
+    await prompt(
+      left,
+      original.id,
+      "after OTK restart",
+      "same container answers",
+    );
+    console.log(
+      `Reattached ${originalID}, unchanged StartedAt=${startedAt}; in-container PID ${pid.trim()} survived and the same session answered`,
+    );
     const inside = await verifyTerminal(
       a.app.url,
       left,
@@ -262,7 +319,8 @@ Deno.test("Other starts the container on restart with live shared config and pri
         ),
       60_000,
     );
-    assert((await a.list()) && (await a.list()) !== aID);
+    assertEquals(await a.list(), aID);
+    assert((await inspect(aID, "{{.State.StartedAt}}")) !== startedAt);
     await waitFor(
       () =>
         left.rpc<TerminalInfo[]>("terminal.list", { sessionID: original.id }),
@@ -276,10 +334,112 @@ Deno.test("Other starts the container on restart with live shared config and pri
       "dock-test recovery A",
       "dock-test after restart",
     );
+    const status = (client: WsClient, wanted: ProgramContainerStatus) =>
+      client.wait((frame) =>
+        frame.t === "programs" && frame.containerSettings?.status === wanted
+      );
+    const control = join(dirname(a.privateHome), "otk");
+    const registration = join(control, "service.json");
+    let registrationBefore = "";
+    const currentStartedAt = await inspect(aID, "{{.State.StartedAt}}");
     await left.close();
+    await a.app.restart(async () => {
+      registrationBefore = await Deno.readTextFile(registration);
+      await Deno.writeTextFile(
+        registration,
+        JSON.stringify({
+          ...JSON.parse(registrationBefore),
+          password: "wrong",
+        }),
+      );
+    });
+    left = new WsClient(a.app.url);
+    await left.connect(project);
+    await status(left, "needs-recovery");
+    assertEquals(await a.list(), aID);
+    assertEquals(await inspect(aID, "{{.State.StartedAt}}"), currentStartedAt);
+    assertEquals(await inspect(aID, "{{.State.Running}}"), "true");
+    await assertRejects(() =>
+      left.rpc("programs.container.stop", { program: "other" })
+    );
+    assertEquals(await inspect(aID, "{{.State.Running}}"), "true");
+    await Deno.writeTextFile(registration, registrationBefore);
+    await left.rpc("programs.container.start", { program: "other" });
+    await status(left, "running");
+    assertEquals(await inspect(aID, "{{.State.StartedAt}}"), currentStartedAt);
+    await left.rpc("programs.container.stop", { program: "other" });
+    await status(left, "stopped");
+    assertEquals(await inspect(aID, "{{.State.Running}}"), "false");
+    await left.close();
+    await a.app.restart();
+    left = new WsClient(a.app.url);
+    await left.connect(project);
+    await status(left, "stopped");
+    assertEquals(await inspect(aID, "{{.State.Running}}"), "false");
+    await left.rpc("programs.container.start", { program: "other" });
+    await status(left, "running");
+    assertEquals(await a.list(), aID);
+    await transcript(left, original.id, "same container answers");
+    await left.rpc("programs.container.stop", { program: "other" });
+    await left.close();
+
+    // Real Podman metadata is immutable. Substitute only test-owned entries
+    // at the expected name and pin their IDs so each check fails in isolation.
+    const launch = join(control, "launch.json");
+    const snapshot = await Deno.readTextFile(launch);
+    await dockerPodman("rename", aID, `${a.name}-saved`);
+    try {
+      for (const bad of ["label", "bind"]) {
+        let foreign = "";
+        try {
+          foreign = await dockerPodman(
+            "run",
+            "-d",
+            "--name",
+            a.name,
+            "--label",
+            `otk.instance=${bad === "label" ? "wrong" : "other"}`,
+            "--label",
+            `otk.data=${dirname(a.privateHome)}`,
+            "-v",
+            `${bad === "bind" ? project : a.privateHome}:${home}:rw`,
+            "--entrypoint",
+            "sleep",
+            SHIPPED_TEMPLATE.image,
+            "600",
+          );
+          const witness = await inspect(foreign, "{{.State.StartedAt}}");
+          await a.app.restart(async () => {
+            await Deno.writeTextFile(
+              launch,
+              JSON.stringify({
+                ...JSON.parse(snapshot),
+                id: foreign,
+                stopped: false,
+              }),
+            );
+          });
+          const client = new WsClient(a.app.url);
+          await client.connect(project);
+          await status(client, "needs-recovery");
+          assertEquals(await inspect(a.name, "{{.Id}}"), foreign);
+          assertEquals(await inspect(foreign, "{{.State.StartedAt}}"), witness);
+          assertEquals(await inspect(foreign, "{{.State.Running}}"), "true");
+          await client.close();
+          console.log(
+            `Wrong ${bad}: Needs recovery; fixture ${foreign} still running, start time unchanged`,
+          );
+        } finally {
+          if (foreign) await dockerPodman("rm", "-f", foreign);
+        }
+      }
+    } finally {
+      await Deno.writeTextFile(launch, snapshot);
+      await dockerPodman("rename", aID, a.name);
+    }
     await set(false);
     assertEquals((await health()).harness.kind, "opencode-v1");
-    assertEquals(await a.list(), "");
+    assertEquals(await a.list(), aID);
     await set(true, "missing-template");
     assertEquals((await health()).harness.kind, "opencode-v1");
     assertStringIncludes(
@@ -289,17 +449,7 @@ Deno.test("Other starts the container on restart with live shared config and pri
     assertEquals(await Deno.readTextFile(service), sentinel);
     await a.app.stop();
     await assertOwner(a.privateHome, a.uid);
-    assertEquals(
-      await dockerPodman(
-        "ps",
-        "-a",
-        "--filter",
-        "label=otk.instance",
-        "--format",
-        "{{.ID}}",
-      ),
-      "",
-    );
+    assertEquals(await a.list(), aID);
   }));
 
 async function verifyTerminal(
@@ -454,10 +604,8 @@ Deno.test("OTK exits cleanly when its container is removed before shutdown", () 
     assert(current !== id, "The original container was not removed");
     assertEquals(a.app.process.exitCode, 0, a.app.log);
     assertEquals(await a.list(), "");
-    for (const file of ["service.json", "env"]) {
-      await assertRejects(
-        () => Deno.stat(join(control, file)),
-        Deno.errors.NotFound,
-      );
-    }
+    await assertRejects(
+      () => Deno.stat(join(control, "active-service.json")),
+      Deno.errors.NotFound,
+    );
   }));
