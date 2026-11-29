@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createMemo, type Element, Show } from "solid-js";
+import {
+  createMemo,
+  createSignal,
+  type Element,
+  onSettled,
+  Show,
+} from "solid-js";
 import {
   type ActionControl,
   type ContextTarget,
   hashFor,
   lamp,
+  observeTime,
+  remaining,
   type SessionRename,
   type TaskCrumb,
   type TrailCrumb,
@@ -31,11 +39,35 @@ export default function TaskTrail(props: {
   sidecarId: string;
   title(id: string): string;
   tooltip(id: string): string;
+  retry?(
+    id: string,
+  ): { attempt: number; message?: string; next?: number } | undefined;
   target(id: string): ContextTarget<SessionContextTarget>;
   openAction(id: string): ActionControl;
   rename?: SessionRename;
   feedbackID: string;
 }) {
+  const [now, setNow] = createSignal(Date.now());
+  onSettled(() =>
+    observeTime(1000, (at) => {
+      if (
+        props.selected && props.retry?.(props.selected)?.next !== undefined
+      ) setNow(at);
+    })
+  );
+  const retryLabel = (id: string) => {
+    if (id !== props.selected) return;
+    const retry = props.retry?.(id);
+    if (!retry) return;
+    const next = retry.next === undefined
+      ? undefined
+      : remaining(retry.next - now(), "second").spoken;
+    return [
+      `Retrying: attempt ${retry.attempt}`,
+      retry.message,
+      next && `Next attempt in ${next}`,
+    ].filter(Boolean).join(". ");
+  };
   const editing = (id: string) =>
     props.rename?.matches(
       { sidecarId: props.sidecarId, sessionID: id },
@@ -102,7 +134,11 @@ export default function TaskTrail(props: {
         : (
           <Show when={liveCrumb(row())}>
             {(crumb: () => TrailCrumb) => (
-              <StatusLight small state={crumb().status} />
+              <StatusLight
+                small
+                state={crumb().status}
+                label={retryLabel(row().id)}
+              />
             )}
           </Show>
         )}
@@ -213,6 +249,7 @@ export default function TaskTrail(props: {
                     location={place(row())}
                     attributes={attributes()}
                     title={props.tooltip(row().id)}
+                    statusDescription={retryLabel(row().id)}
                     label={props.title(row().id)}
                   >
                     {label(row, compact)}

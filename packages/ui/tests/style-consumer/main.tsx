@@ -58,6 +58,7 @@ const driver = {
   createdSessions: () => 0,
   menuItems: (_keys: string[]) => {},
   feedback: (_state: "clear" | "pending" | "error") => {},
+  reconnectNotice: () => {},
   holdMenu: (_value: boolean) => {},
   settleMenu: (_failed: boolean) => {},
   fieldFailure: (_name: string) => {},

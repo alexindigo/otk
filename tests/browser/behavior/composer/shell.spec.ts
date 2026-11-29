@@ -133,8 +133,9 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   // the same native record kind.
   await expect(page.locator(shellRun(state, "running"))).toBeVisible();
   await expect(prompt(page)).toHaveValue("");
-  await expect(page.locator(".otk-operation-feedback[role=status]"))
-    .toContainText("Running command");
+  await expect(composerSend(page)).toHaveAccessibleDescription(
+    /Running command/,
+  );
   await expect(composerSend(page)).toHaveAccessibleName("Stop");
   await expect(composerSend(page)).toBeEnabled();
   await prompt(page).fill("next draft during command");

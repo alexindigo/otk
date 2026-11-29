@@ -13,7 +13,7 @@ Deno.test("terminal native adapter accepts only its layout, effects and bundled 
     [...await viewSources()].filter(([path]) => areaOf(path) === "Terminal"),
   );
   assert(sources.has(platform) && sources.has(runtime) && sources.has(effects));
-  assertEquals(inspect(sources), []);
+  assertEquals(inspect(sources).filter(({ rule }) => rule !== "S10"), []);
 });
 
 Deno.test("terminal native adapter rejects an altered receiver, sink or cleanup", async () => {

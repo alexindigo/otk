@@ -5,6 +5,11 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
 import { reply } from "../../pages/composer.ts";
 import { auditUiRules } from "../../pages/ui-rules.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+  settleComposerLayout,
+} from "../../pages/notice-geometry.ts";
 
 const tag = ["@transport", "@isolated", "@composer"];
 const themes = {
@@ -405,6 +410,13 @@ for (const [theme, preference] of Object.entries(themes)) {
           : null;
         if (viewport === "narrow") await expect(name).toHaveCount(0);
         const beforeSettings = await settings.boundingBox();
+        await settleComposerLayout(page);
+        const before = await noticeGeometry(page, [
+          ".otk-inbox-footer",
+          ".otk-project-tabs",
+          ".otk-messages",
+          ".otk-composer",
+        ]);
         state.down = true;
         await disconnect();
         const toast = page.locator(serverToast);
@@ -412,6 +424,7 @@ for (const [theme, preference] of Object.entries(themes)) {
           "data-connection-state",
           "reconnecting",
         );
+        await expectNoticeGeometry(page, before);
         await throughDuration(
           8000,
           async () => expect(await toast.count()).toBe(0),

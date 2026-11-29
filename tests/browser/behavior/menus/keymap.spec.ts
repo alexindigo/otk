@@ -89,9 +89,10 @@ test("menus.escape-layer-priority-then-double-escape-native-interrupt", {
     }),
   ).toContainText("stream");
   await page.keyboard.press("Escape");
-  await expect(page.locator("[data-interrupt-confirmation]")).toHaveText(
-    "Esc again to interrupt",
-  );
+  await expect(page.locator("[data-interrupt-confirmation]"))
+    .toHaveAccessibleDescription(
+      /Esc again to interrupt/,
+    );
   // The empty running composer presents Stop; Escape uses the same owner.
   await expect(send(page)).toHaveAccessibleName("Stop");
   await expect(send(page)).toBeEnabled();

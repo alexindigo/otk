@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./DisplayMenu.css" with { type: "text" };
-import { Show } from "solid-js";
 import PreferenceControls, {
   type PreferenceControlsProps,
 } from "./PreferenceControls.tsx";
 import { SettingsIcon } from "./ChromeIcons.tsx";
 import Popover from "./surface/Popover.tsx";
-import type { FailureValue } from "@otk/client";
-export interface DisplayMenuProps extends PreferenceControlsProps {
-  error: string | FailureValue;
-}
+export type DisplayMenuProps = PreferenceControlsProps;
 export default function DisplayMenu(
   props: DisplayMenuProps,
 ): import("solid-js").Element {
@@ -34,9 +30,6 @@ export function DisplayPreferences(
   return (
     <div class="otk-display-preferences">
       <PreferenceControls {...props} />
-      <Show when={props.error}>
-        <p class="otk-muted">Display preferences unavailable</p>
-      </Show>
     </div>
   );
 }

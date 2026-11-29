@@ -114,7 +114,6 @@ export {
   ComposerNoticeRow,
   default as ComposerNotice,
 } from "./components/ComposerNotice.tsx";
-export { ForkFact } from "./components/ForkNote.tsx";
 export {
   default as RevertGroup,
   RevertConfirmation,

@@ -4,6 +4,10 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { cssLength } from "../../pages/css-length.ts";
 import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
+import {
   openLatestWork,
   revealAcquired,
   scrollTranscript,
@@ -55,7 +59,7 @@ test("messages.work-log-reveal-holds-through-tail-growth", {
 
 test("messages.reading-column-renderers-metadata-retry-tab-title", {
   tag: ["@messages", "@contracts"],
-}, async ({ isolatedState: state, page }) => {
+}, async ({ isolatedState: state, page }, info) => {
   await page.setViewportSize({ width: 2000, height: 1100 });
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await openSession(state, page, "tstv1-otk");
@@ -323,24 +327,43 @@ test("messages.reading-column-renderers-metadata-retry-tab-title", {
   await expect(page.locator("[data-tool=edit] .otk-diff > header")).toHaveCount(
     0,
   );
+  const beforeRetry = await noticeGeometry(page, [
+    ".otk-project-tabs",
+    ".otk-messages",
+    ".otk-message-flow",
+    ".otk-composer",
+  ]);
   await state.controller.call("scenario", {
     lease: state.lease.lease,
     action: "fail",
   });
-  await expect(page.locator(".otk-retry-banner strong")).toHaveText(
-    "Retrying · attempt 2",
+  const retryLamp = page.locator(
+    ".otk-session-crumb[data-crumb=tstv1-otk] .otk-status-light",
   );
+  await expect(page.locator(".otk-retry-banner")).toHaveCount(0);
+  await expect(retryLamp).toHaveAccessibleName(/Retrying.*attempt 2/);
   // Addendum 2 row 3: an active retry shows its cause.
-  await expect(page.locator(".otk-retry-banner p")).toHaveText(
-    "Provider is temporarily unavailable",
+  await expect(retryLamp).toHaveAccessibleName(
+    /Provider is temporarily unavailable/,
   );
-  const before = await page.locator(".otk-retry-banner").textContent();
-  await expect(page.locator(".otk-retry-banner")).not.toHaveText(before!);
+  const retryLabel = await retryLamp.getAttribute("aria-label");
+  await expect(retryLamp).not.toHaveAttribute("aria-label", retryLabel!);
+  await expectNoticeGeometry(page, beforeRetry);
+  for (const theme of ["otk-dark", "otk-light"]) {
+    await state.product("prefs.set", { key: "theme", value: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    await retryLamp.hover();
+    await expect(page.getByRole("tooltip")).toContainText("Retrying");
+    await page.screenshot({
+      path: info.outputPath(`notice-retry-${theme}.png`),
+      animations: "disabled",
+    });
+  }
   await state.controller.call("scenario", {
     lease: state.lease.lease,
     action: "succeed",
   });
-  await expect(page.locator(".otk-retry-banner")).toHaveCount(0);
+  await expect(retryLamp).not.toHaveAccessibleName(/Retrying/);
   await openSession(state, page, "tstv1-atmosphera");
   await expect(page).toHaveTitle("Approval — atmosphera — OTK");
 });

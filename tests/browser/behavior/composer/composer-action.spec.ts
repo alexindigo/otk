@@ -6,6 +6,11 @@ import { openSession, wire } from "../../fixtures/wire.ts";
 import { seed, tool } from "../../pages/attention.ts";
 import { messages, reply } from "../../pages/composer.ts";
 import { send } from "../../pages/primary-action.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+  settleComposerLayout,
+} from "../../pages/notice-geometry.ts";
 
 async function waitForProvider(state: TestState, prompt: string) {
   await expect.poll(async () => {
@@ -31,7 +36,7 @@ for (const source of ["enter", "click"] as const) {
       await openSession(state, page, parent.id);
       const button = send(page);
       const input = page.locator("textarea[name=prompt]");
-      const notice = page.locator(".otk-composer-notice [role=status]");
+      const notice = page.locator(".otk-prompt-announcement");
       const activate = async () => {
         if (source === "enter") await input.press("Enter");
         else {
@@ -44,8 +49,15 @@ for (const source of ["enter", "click"] as const) {
       const stops = () =>
         frames.sent.filter(({ frame }) => frame.method === "session.abort");
       const refusal = async (reason: string) => {
+        await settleComposerLayout(page);
         const draft = await input.inputValue(), sent = sends().length;
         for (let i = 0; i < 2; i++) {
+          const before = await noticeGeometry(page, [
+            ".otk-messages",
+            ".otk-composer",
+            ".otk-prompt-field",
+            ".otk-send-button",
+          ]);
           await activate();
           if (source === "click") {
             // ebb7b155: unavailable primaries block pointer dispatch. The
@@ -57,8 +69,11 @@ for (const source of ["enter", "click"] as const) {
             await expect(notice.filter({ hasText: reason })).toHaveCount(0);
           } else {
             await expect(notice.filter({ hasText: reason })).toHaveCount(1);
-            await expect(notice.filter({ hasText: reason })).toBeVisible();
+            await expect(button).toHaveAccessibleDescription(
+              new RegExp(reason),
+            );
           }
+          await expectNoticeGeometry(page, before);
           await expect(input).toHaveValue(draft);
           expect(sends()).toHaveLength(sent);
         }

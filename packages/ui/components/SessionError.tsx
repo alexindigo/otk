@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./SessionError.css" with { type: "text" };
 import { createMemo, Show } from "solid-js";
-import { sessionErrorObservation, type SessionErrorState } from "@otk/protocol";
+import type { SessionErrorState } from "@otk/protocol";
 import { placeFailure, sessionFailure } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 
 export default function SessionError(
   props: {
     state?: SessionErrorState;
-    error?: string;
-    operationKey?: string;
     diagnosticID?: string;
     /** The composer's feedback in this view; it may hold the view's pointer. */
     composer?: import("@otk/client").Feedback;
@@ -19,17 +17,17 @@ export default function SessionError(
   },
 ) {
   const feedback = createMemo(() => {
-    const observation = props.state && sessionErrorObservation(props.state);
-    if (
-      observation?.source === "http" ||
-      observation?.failure?.facts?.origin === "composer" &&
-        observation.failure.code !== "native.execution" &&
-        !(observation.source === "event" && observation.failure.facts.record)
-    ) return;
+    const observation = props.state?.observations.find((value) =>
+      !value.cleared && value.source === "event" &&
+      (value.failure?.code === "native.execution" ||
+        value.failure?.facts?.origin !== "composer" &&
+          !!value.failure?.facts?.record)
+    );
+    if (!observation) return;
     const sameFailure = props.diagnosticID &&
       observation?.failure?.diagnosticID === props.diagnosticID;
     if (sameFailure) return;
-    const failure = sessionFailure(observation, props.error, {
+    const failure = sessionFailure(observation, undefined, {
       actionLabel: "Running session",
       target: props.target,
     });

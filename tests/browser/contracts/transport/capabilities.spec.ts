@@ -21,7 +21,7 @@ test.describe("core capabilities", () => {
       "Sending is not supported here",
     );
     await input.press("Enter");
-    await expect(page.locator(".otk-composer-refusal")).toHaveText(
+    await expect(page.locator(".otk-prompt-announcement")).toHaveText(
       "Sending is not supported here",
     );
     await input.press("Escape");

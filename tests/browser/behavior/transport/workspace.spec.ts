@@ -5,6 +5,10 @@ import { expectPublicSession } from "../../pages/auth.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt, sendPrompt } from "../../pages/composer.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 import { scrollTranscript, wheelTranscript } from "../../pages/transcript.ts";
 
 const markdown = [
@@ -94,7 +98,11 @@ test("transport.incremental-markdown", {
     title: "Existing project",
   });
   await openSession(state, page, seed.id);
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  // An unassigned native seed is shown in Discovered, where the breadcrumb
+  // action is Add to task. Create through the same command the breadcrumb uses.
+  await page.keyboard.press("Control+k");
+  await page.locator("input[name=command-search]").fill("New session");
+  await page.locator('[data-command="session.new"]').click();
   await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
   const id = new URL(page.url()).hash.split("/").at(-1)!;
   const gate = await state.queue(markdown, "stepped");
@@ -163,10 +171,21 @@ test("transport.interrupt-confirmation", {
     "data-status",
     "busy",
   );
+  const before = await noticeGeometry(page, [
+    ".otk-messages",
+    ".otk-composer",
+    ".otk-prompt-field",
+    ".otk-send-button",
+  ]);
   await page.keyboard.press("Escape");
-  await expect(
-    page.locator(".otk-prompt [data-interrupt-confirmation][role=status]"),
-  ).toHaveText("Esc again to interrupt");
+  await expect(composerSend(page)).toHaveAttribute(
+    "data-interrupt-confirmation",
+    "",
+  );
+  await expect(composerSend(page)).toHaveAccessibleDescription(
+    /Esc again to interrupt/,
+  );
+  await expectNoticeGeometry(page, before);
   await expect(composerSend(page)).toHaveAccessibleName("Stop");
   await expect(composerSend(page)).toBeEnabled();
   await page.keyboard.press("Escape");
