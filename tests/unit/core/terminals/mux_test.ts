@@ -189,7 +189,7 @@ function fixture(autoAttach = true) {
         listeners.delete(listener);
       };
     },
-  }, () => Promise.resolve("/workspace"));
+  }, () => Promise.resolve({ directory: "/workspace" }));
   resources().defer("terminal mux", () => mux.stop());
   const socket = new Socket();
   mux.accept(socket as unknown as WebSocket);
