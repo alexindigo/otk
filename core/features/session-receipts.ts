@@ -10,15 +10,7 @@ import {
 import { mappedReceipt, metadataReceipt } from "../requests/policies.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import type { RpcContext } from "../ws/registry.ts";
-import { ExecutionFailure } from "../requests/failures.ts";
-
-function foreignSession(): never {
-  throw new ExecutionFailure({
-    code: "session.owner",
-    retry: "none",
-    facts: { reason: "That session does not belong to this harness instance." },
-  });
-}
+import { foreignSession } from "../index/ownership.ts";
 
 /** Existing targets and legacy receipts aren't new ownership witnesses. */
 export function requireSessionSource(

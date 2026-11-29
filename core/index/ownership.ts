@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DiagnosticSink } from "@otk/protocol";
 import type { SessionOwners } from "@otk/store";
+import { ExecutionFailure } from "../requests/failures.ts";
+
+export function foreignSession(): never {
+  throw new ExecutionFailure({
+    code: "session.owner",
+    retry: "none",
+    facts: { reason: "That session does not belong to this harness instance." },
+  });
+}
 
 export interface InstancePublication {
   readonly instanceID: string;
