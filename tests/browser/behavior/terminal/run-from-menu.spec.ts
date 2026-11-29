@@ -3,7 +3,18 @@ import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import { cleanup, observe, tabs, text } from "../../pages/terminal.ts";
+import {
+  cleanup,
+  observe,
+  tabs,
+  text,
+  viewport,
+} from "../../pages/terminal.ts";
+import {
+  noticeCapture,
+  rects,
+  sameRects,
+} from "../../pages/notice-geometry.ts";
 import { prompt } from "../../pages/transcript.ts";
 
 const area = { tag: "@terminal" };
@@ -84,6 +95,42 @@ test(
         await expect(pending(page)).toHaveCount(0);
       },
     );
+  },
+);
+
+test(
+  "terminal.run-preview-keeps-viewport",
+  area,
+  async ({ state, page }) => {
+    const value = command("preview");
+    await withReply(state, page, inline(value), async () => {
+      await page.getByRole("button", { name: "Open terminal", exact: true })
+        .click();
+      await expect(viewport(page)).toHaveAttribute("aria-label", /\$/);
+      for (
+        const [theme, label] of [["otk-dark", "dark"], ["otk-light", "linen"]]
+      ) {
+        await state.product("prefs.set", { key: "theme", value: theme });
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-otk-theme",
+          theme,
+        );
+        const neighbours = [
+          viewport(page),
+          page.locator(".otk-terminal header"),
+          page.locator(".otk-messages"),
+        ];
+        const before = await rects(...neighbours);
+        await noticeCapture(page, `terminal-ready-${label}`);
+        await pasteInline(page, value);
+        await expect(run(page)).toBeFocused();
+        await noticeCapture(page, `terminal-preview-${label}`);
+        sameRects(before, await rects(...neighbours));
+        await cancel(page).click();
+        await expect(pending(page)).toHaveCount(0);
+        sameRects(before, await rects(...neighbours));
+      }
+    });
   },
 );
 

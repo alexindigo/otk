@@ -1,7 +1,34 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { expect } from "../fixtures/evidence.ts";
 
+export async function rects(...neighbours: Locator[]) {
+  return await Promise.all(neighbours.map(async (neighbour) => {
+    const rect = await neighbour.boundingBox();
+    expect(rect, String(neighbour)).not.toBeNull();
+    return rect!;
+  }));
+}
+
+export function sameRects(
+  before: Awaited<ReturnType<typeof rects>>,
+  after: Awaited<ReturnType<typeof rects>>,
+) {
+  expect(after).toHaveLength(before.length);
+  for (const [i, box] of before.entries()) {
+    for (const axis of ["x", "y", "width", "height"] as const) {
+      expect(Math.abs(box[axis] - after[i][axis]), `neighbour ${i} ${axis}`)
+        .toBeLessThanOrEqual(0.5);
+    }
+  }
+}
+
+export async function noticeCapture(page: Page, name: string) {
+  const dir = process.env.OTK_NOTICE_SLOT_SCREENSHOTS;
+  if (!dir) return;
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: `${dir}/${name}.png`, animations: "disabled" });
+}
 /** Settle the empty-session centering transition before changing a notice. */
 export async function settleComposerLayout(page: Page) {
   await page.locator(".otk-session-view").evaluate(async (view) => {
