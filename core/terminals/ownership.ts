@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { isAbsolute } from "@std/path";
-import { isSessionID } from "@otk/protocol";
+import { isSessionID, type TerminalTarget } from "@otk/protocol";
 import type { ProcessInfo } from "./frames.ts";
 
 export interface TerminalOwner {
   dir: string;
   session: string;
+  target?: TerminalTarget;
 }
 function valid(value: unknown): value is TerminalOwner {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const owner = value as TerminalOwner;
   return typeof owner.dir === "string" && isAbsolute(owner.dir) &&
     !owner.dir.includes("\0") && typeof owner.session === "string" &&
-    isSessionID(owner.session);
+    isSessionID(owner.session) &&
+    (owner.target === undefined || owner.target === "container" ||
+      owner.target === "host");
 }
 export function terminalGroup(owner: TerminalOwner): string {
   if (!valid(owner)) throw new Error("Invalid terminal ownership");

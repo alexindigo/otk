@@ -275,3 +275,17 @@ export const RevertIcon = () => (
     />
   </Icon>
 );
+// Tabler Icons, outline/cube-plus.svg (MIT): https://tabler.io/icons/icon/cube-plus
+export function CubePlusIcon(props: { marker?: boolean }) {
+  return (
+    <Icon>
+      <path
+        d={props.marker
+          ? "M21 8v8a2 2 0 0 1 -1 1.7l-7 4a2 2 0 0 1 -2 0l-7 -4a2 2 0 0 1 -1 -1.7v-8a2 2 0 0 1 1 -1.7l7 -4a2 2 0 0 1 2 0l7 4a2 2 0 0 1 1 1.7"
+          : "M21 12.5v-4.509a1.98 1.98 0 0 0 -1 -1.717l-7 -4.008a2.016 2.016 0 0 0 -2 0l-7 4.007c-.619 .355 -1 1.01 -1 1.718v8.018c0 .709 .381 1.363 1 1.717l7 4.008a2.016 2.016 0 0 0 2 0"}
+      />
+      <path d="M12 22v-10M12 12l8.73 -5.04M3.27 6.96l8.73 5.04" />
+      {!props.marker && <path d="M16 19h6M19 16v6" />}
+    </Icon>
+  );
+}

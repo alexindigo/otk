@@ -31,6 +31,7 @@
     "test:full": "deno run -A scripts/tests/full.ts",
     "test:commit": "deno run -A scripts/tests/run.ts",
     "test:unit": "deno task test tests/unit/ packages/*/tests/",
+    "test:docker": "deno test --allow-net --allow-read --allow-write --allow-env --allow-run tests/docker/opencode-docker.ts",
     "test:integration": {
       "command": "DENO_JOBS=3 deno run --allow-read --allow-write --allow-env --allow-run scripts/tests/integration.ts standard",
       "dependencies": ["prepare:test"]

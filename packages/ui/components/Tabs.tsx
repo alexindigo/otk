@@ -22,6 +22,7 @@ interface TabPanelsProps {
 
 interface TabStripProps extends TabPanelsProps {
   tooltip?(tab: TabPanelsProps["tabs"][number]): string;
+  marker?(tab: TabPanelsProps["tabs"][number]): Element;
   label: string;
   onSelect(index: number): void;
   closeAction?(id: string): ActionControl;
@@ -73,6 +74,7 @@ export function TabStrip(props: TabStripProps): Element {
                   when={props.variant === "steps"}
                   fallback={
                     <SelectionContent>
+                      {props.marker?.(tab())}
                       <span class="otk-control-label">{tab().label}</span>
                     </SelectionContent>
                   }
@@ -145,6 +147,7 @@ export default function Tabs(props: TabStripProps): Element {
       <TabStrip
         label={props.label}
         tooltip={props.tooltip}
+        marker={props.marker}
         tabs={props.tabs}
         selected={props.selected}
         onSelect={props.onSelect}

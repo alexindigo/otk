@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestMetadata } from "./request-metadata.ts";
 
+export type TerminalTarget = "host" | "container";
+export type ContainerTerminalStatus = { available: true } | {
+  available: false;
+  reason: string;
+};
+
+export interface ContainerTerminalCapability {
+  status(): ContainerTerminalStatus;
+  launch(directory: string, term: string):
+    | { argv: readonly [string, ...string[]] }
+    | { reason: string };
+}
+
+export interface TerminalCapabilities {
+  containerTerminal: ContainerTerminalCapability;
+}
+
 export interface TerminalInfo {
+  target?: TerminalTarget;
   checkout?: string;
   ownerSessionID?: string;
   id: string;
@@ -24,7 +42,12 @@ export const terminalRequestMetadata: Readonly<
 export interface TerminalRpcMethods {
   "terminal.list": { params: { sessionID: string }; result: TerminalInfo[] };
   "terminal.create": {
-    params: { sessionID: string; cols: number; rows: number };
+    params: {
+      sessionID: string;
+      cols: number;
+      rows: number;
+      target?: TerminalTarget;
+    };
     result: TerminalInfo;
   };
   "terminal.close": {

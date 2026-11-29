@@ -69,6 +69,7 @@ import { RequestAttention } from "./core/features/request-attention.ts";
 import { registerDigests } from "./core/features/digests.ts";
 import { NavigationDefault } from "./core/features/navigation-default.ts";
 import { registerProjectEdit } from "./core/features/project-edit.ts";
+import { registerProviders } from "./core/features/providers.ts";
 import { registerSavedBranches } from "./core/features/saved-branches.ts";
 import {
   createCatalogCodecs,
@@ -76,12 +77,23 @@ import {
 } from "./core/features/catalogs.ts";
 import type { SectionObserver } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
+import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
 import { TerminalMux } from "./core/terminals/mux.ts";
 import { InlineImages } from "./core/files/inline-images.ts";
 import { ImageRoots } from "./core/files/image-roots.ts";
 import { terminalDataDirectory } from "./core/terminals/env.ts";
 import { registerTerminals } from "./core/features/terminals.ts";
+
+/** Read startup policy before selecting a backend; release before serving opens storage. */
+export function readProgramContainer(cfg: ServiceConfig, program: string) {
+  const store = new OtkDb(cfg.state.path, [programsMigrations], cfg.storage);
+  try {
+    return new ProgramStore(store).container(program);
+  } finally {
+    store.close();
+  }
+}
 
 /** Shipped application features, independent of the selected native backend. */
 export async function startApplication(
@@ -100,6 +112,7 @@ export async function startApplication(
     signal?: AbortSignal;
     sources?: readonly FrameSource[];
     environment?: Readonly<Record<string, string>>;
+    programContainers?: ProgramContainerRuntime;
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -158,6 +171,8 @@ export async function startApplication(
       cfg.digest.maxpending,
       backend.core.hydrate,
       options.discoveryProject,
+      undefined,
+      options.programContainers,
     );
     sources.push(inbox);
     inbox.register(rpc);
@@ -198,6 +213,7 @@ export async function startApplication(
     );
     registerPrompt(rpc, backend);
     registerProjectEdit(rpc, backend);
+    registerProviders(rpc, backend);
     registerShell(rpc, backend);
     registerCommands(rpc, backend);
     registerHistory(rpc, backend);
@@ -263,7 +279,7 @@ export async function startApplication(
       signal: options.signal ?? new AbortController().signal,
       publishRows: cfg.digest.publishrows,
     });
-    registerTerminals(rpc, terminals);
+    registerTerminals(rpc, terminals, backend.capabilities.containerTerminal);
     const home = environment.HOME ?? "";
     const files = new LocalFiles({
       home,

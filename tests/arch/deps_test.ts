@@ -2,6 +2,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { dependencySpecifiers, Source, sourceInventory } from "./analysis.ts";
 import { dependencyBypasses } from "./bypasses.ts";
+import { literal, nodes, parse, property } from "./syntax.ts";
 dependencyBypasses((source) =>
   imports(source).flatMap((specifier) =>
     dependencyError(
@@ -19,6 +20,7 @@ const allowed: Record<string, readonly string[]> = {
   harness: ["protocol"],
   "harness-opencode-v1": ["protocol", "content", "harness"],
   "harness-opencode-v2-server": ["protocol", "content", "harness"],
+  "harness-opencode-docker": ["harness", "protocol"],
   store: [],
   client: ["protocol"],
   ui: ["protocol", "client"],
@@ -987,6 +989,8 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/harness-opencode-v1",
       "@otk/content",
       "@otk/harness-opencode-v2-server",
+      "@otk/harness-opencode-docker",
+      "@otk/protocol",
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);
@@ -1052,6 +1056,33 @@ Deno.test("final application entries compose public kit modules and keep reflect
       );
     }
   }
+});
+
+Deno.test("docker harness has a single Podman process boundary", async () => {
+  const owners = new Set<string>();
+  for (const [path, text] of await sourceInventory({ tests: true })) {
+    if (!/\.tsx?$/.test(path) || !/\bpodman\b/.test(text)) continue;
+    for (const node of nodes(parse(text, path))) {
+      if (node.type !== "NewExpression" && node.type !== "CallExpression") {
+        continue;
+      }
+      const arg = node.arguments[0];
+      if (
+        !arg || arg.type === "SpreadElement" ||
+        arg.type === "ArgumentPlaceholder"
+      ) continue;
+      const command = literal(arg)?.split("/").at(-1);
+      if (
+        command === "podman" &&
+        /^(?:Command|spawn(?:Sync)?|execFile(?:Sync)?|ownedProcess)$/.test(
+          property(node.callee) ?? "",
+        )
+      ) {
+        owners.add(path);
+      }
+    }
+  }
+  assertEquals([...owners], ["packages/harness-opencode-docker/podman.ts"]);
 });
 
 Deno.test("theme registry and paint engine stay independent of concrete palette data, host persistence and highlight work", async () => {

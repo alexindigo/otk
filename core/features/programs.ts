@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
 import {
+  OTHER_CONTAINER_PROGRAM,
   OTHER_PROGRAM_ID,
   type ProgramAssign,
+  type ProgramContainer,
+  type ProgramContainerSettings,
   type ProgramCreate,
   type ProgramMove,
   type ProgramsFrame,
   type ProjectMoveTarget,
 } from "@otk/protocol";
 import type { ProgramStore, ProjectOrderStore, StoreWrite } from "@otk/store";
+import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { ProjectIdentity } from "../index/project-identity.ts";
 import {
   localResultExecution,
@@ -56,6 +60,7 @@ export class ProjectPrograms {
     readonly store: ProgramStore,
     readonly order: ProjectOrderStore,
     readonly identity: Pick<ProjectIdentity, "owner">,
+    readonly runtime?: ProgramContainerRuntime,
   ) {
     this.#stops = [
       store.listen(({ user }) => this.#publish(user)),
@@ -63,6 +68,57 @@ export class ProjectPrograms {
         this.#reconcile(user, removed);
       }),
     ];
+    if (runtime) {
+      this.#stops.push(runtime.listen(() => this.#publishContainer()));
+    }
+  }
+  #publishContainer(): void {
+    for (const [user, before] of this.#frames) {
+      const containerSettings = this.#containerSettings();
+      if (
+        JSON.stringify(containerSettings) ===
+          JSON.stringify(before.containerSettings)
+      ) continue;
+      this.#frames.set(user, {
+        ...before,
+        revision: before.revision + 1,
+        containerSettings,
+      });
+      for (const listener of this.#listeners) listener(user);
+    }
+  }
+  #containerSettings(): ProgramContainerSettings | undefined {
+    const runtime = this.runtime;
+    if (!runtime) return undefined;
+    const program = OTHER_CONTAINER_PROGRAM;
+    const stored = this.store.container(program);
+    const setting: ProgramContainer = {
+      program,
+      container: stored?.container ?? false,
+      template: stored?.template ?? runtime.defaultTemplate,
+    };
+    const choice = runtime.templates.find(({ name }) =>
+      name === setting.template
+    );
+    const error = !setting.container || (choice && !("error" in choice))
+      ? undefined
+      : choice
+      ? `Container template "${setting.template}": ${choice.error}`
+      : `Container template "${setting.template}" not found`;
+    const restartRequired = setting.container
+      ? setting.template !== runtime.activeTemplate
+      : runtime.activeTemplate !== undefined;
+    return {
+      setting,
+      restartRequired,
+      templates: runtime.templates,
+      status: runtime.activeTemplate
+        ? runtime.status
+        : error
+        ? "error"
+        : undefined,
+      error,
+    };
   }
   close(): void {
     for (const stop of this.#stops) stop();
@@ -139,7 +195,10 @@ export class ProjectPrograms {
         ? { origin: "auto" as const, owner: p.owner }
         : { origin: "user" as const }),
     }));
+    const containerSettings = this.#containerSettings();
     const changed = !before || auto !== before.auto ||
+      JSON.stringify(containerSettings) !==
+        JSON.stringify(before.containerSettings) ||
       JSON.stringify(programs) !== JSON.stringify(before.programs) ||
       JSON.stringify(members) !== JSON.stringify(before.members);
     const frame: ProgramsFrame = changed
@@ -149,6 +208,7 @@ export class ProjectPrograms {
         auto,
         programs,
         members,
+        ...(containerSettings ? { containerSettings } : {}),
       }
       : before;
     const groups = new Map(programs.map(({ id }) => [id, [] as string[]]));
@@ -346,5 +406,37 @@ export class ProjectPrograms {
         return saved();
       },
     });
+    if (this.runtime) {
+      rpc.register("programs.container", {
+        execution: localResultExecution(scope, changed, saved),
+        params(p): ProgramContainer {
+          const template = text(p, "template")!;
+          if (
+            p.program !== OTHER_CONTAINER_PROGRAM ||
+            typeof p.container !== "boolean" || !template ||
+            /[\0\r\n/]/.test(template)
+          ) {
+            throw new HarnessError(
+              "params",
+              "Expected Other's container setting and template name",
+            );
+          }
+          return { program: p.program, container: p.container, template };
+        },
+        handler: (ctx, setting) => {
+          localWrite(ctx, (tx) => {
+            this.store.setContainer(
+              setting.program,
+              setting.container,
+              setting.template,
+              tx,
+            );
+            this.store.db.afterCommit(tx, () => this.#publishContainer());
+            return true as const;
+          }, changed);
+          return saved();
+        },
+      });
+    }
   }
 }
