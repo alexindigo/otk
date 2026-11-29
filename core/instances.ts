@@ -3,7 +3,7 @@ import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
-import type { HarnessState } from "@otk/protocol";
+import { type HarnessState, randomID } from "@otk/protocol";
 
 /** A durable owner wins even if it is unavailable. Only the singleton can
  * serve a key ahead of index admission; the ID's codec is never a selector. */
@@ -52,7 +52,20 @@ type ResourceStatus = "attempted" | "started";
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
-  connectionState: HarnessState = "connecting";
+  #connectionState: HarnessState = "connecting";
+  #providerGeneration = randomID();
+  get connectionState(): HarnessState {
+    return this.#connectionState;
+  }
+  set connectionState(state: HarnessState) {
+    if (this.#connectionState === state) return;
+    this.#connectionState = state;
+    this.#providerGeneration = randomID();
+  }
+  /** Dialog authority, invalidated at native connection boundaries as well as process restarts. */
+  get providerGeneration(): string {
+    return this.#providerGeneration;
+  }
   #generation = 0;
   #publicationsRetired = false;
   #status: InstanceStatus = "idle";

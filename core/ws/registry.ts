@@ -26,6 +26,7 @@ import {
 export interface SessionTarget {
   readonly harness: Harness;
   readonly sessionAdmission?: SessionAdmission;
+  readonly providerGeneration?: string;
 }
 
 /** Shared resources; features own their validation and operation handlers. */
@@ -207,6 +208,9 @@ export class RpcRegistry {
     return {
       harness: instance.harness,
       sessionAdmission: this.#sessions!.ownership.scope(instance.publication()),
+      get providerGeneration() {
+        return instance.providerGeneration;
+      },
     };
   }
   async #directories(

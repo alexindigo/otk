@@ -1416,33 +1416,36 @@ export default function Shell(
                                 );
                               return (
                                 <Show
-                                  when={provider()?.key}
-                                  keyed
+                                  when={provider()}
                                 >
-                                  {(_key) => {
-                                    const target = provider()?.instance;
-                                    return (
-                                      <ProviderSettings
-                                        controls={resources.providerControls(
+                                  {(target) => (
+                                    <ProviderSettings
+                                      target={target()}
+                                      choose={(instance) =>
+                                        resources.chooseProviderInstance(
                                           server().id,
-                                          target,
+                                          instance,
                                         )}
-                                        label={server().label}
-                                        directory={project()?.sidecarId ===
-                                            server().id
-                                          ? actions.selectedEntry()
-                                            ?.directory ??
-                                            project()?.directory
-                                          : undefined}
-                                        observe={(listener) =>
-                                          resources.observeProviders(
-                                            server().id,
-                                            listener,
-                                            target,
-                                          )}
-                                      />
-                                    );
-                                  }}
+                                      controls={(scope) =>
+                                        resources.providerControls(
+                                          server().id,
+                                          scope,
+                                        )}
+                                      label={server().label}
+                                      directory={project()?.sidecarId ===
+                                          server().id
+                                        ? actions.selectedEntry()
+                                          ?.directory ??
+                                          project()?.directory
+                                        : undefined}
+                                      observe={(listener, instance) =>
+                                        resources.observeProviders(
+                                          server().id,
+                                          listener,
+                                          instance,
+                                        )}
+                                    />
+                                  )}
                                 </Show>
                               );
                             }}

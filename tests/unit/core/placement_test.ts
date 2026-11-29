@@ -4,6 +4,7 @@ import {
   type HistoryEntry,
   OperationFailure,
   type ProjectEditSnapshot,
+  requestFingerprint,
 } from "@otk/protocol";
 import {
   OtkDb,
@@ -198,12 +199,29 @@ test("provider watches and attempts remain on the explicitly selected instance",
   const calls: string[] = [];
   const frames: unknown[] = [];
   const changed = new Map<string, () => void>();
+  const credentials = new Map<string, string>();
   const backend = (id: string) =>
     stub({
       providers: {
         list: () => {
           calls.push(`${id}:list`);
-          return Promise.resolve([]);
+          const label = credentials.get(id);
+          return Promise.resolve(
+            label
+              ? [{
+                id: "key",
+                name: "Fixture",
+                methods: [],
+                connections: [{
+                  kind: "credential",
+                  id: "same",
+                  label,
+                  method: "key",
+                  needsAuth: false,
+                }],
+              }]
+              : [],
+          );
         },
         observe: (listener) => {
           changed.set(id, listener);
@@ -211,12 +229,17 @@ test("provider watches and attempts remain on the explicitly selected instance",
             changed.delete(id);
           };
         },
-        account: () => {
+        account: (action) => {
           calls.push(`${id}:account`);
+          if (action.kind === "remove") credentials.delete(id);
           return Promise.resolve();
         },
-        start: () => {
+        start: (input) => {
           calls.push(`${id}:start`);
+          if (input.kind === "key") {
+            credentials.set(id, input.key);
+            return Promise.resolve(null);
+          }
           const control = new AbortController();
           return Promise.resolve({
             info: {
@@ -268,13 +291,33 @@ test("provider watches and attempts remain on the explicitly selected instance",
     },
   };
   try {
-    await rpc.dispatch("providers.list", { instance: "other" });
+    for (const instance of ["host", "other"]) {
+      await rpc.dispatch("providers.start", {
+        instance,
+        directory: "/same-path",
+        kind: "key",
+        integrationID: "key",
+        key: `fixture-${instance}`,
+      });
+    }
     await rpc.dispatch("providers.account", {
       instance: "host",
       kind: "remove",
       integrationID: "key",
       connectionID: "same",
     });
+    const otherList = await rpc.dispatch("providers.list", {
+      instance: "other",
+      directory: "/same-path",
+    }) as { connections: { label: string }[] }[];
+    assertEquals(otherList[0].connections[0].label, "fixture-other");
+    assertEquals(
+      await rpc.dispatch("providers.list", {
+        instance: "host",
+        directory: "/same-path",
+      }),
+      [],
+    );
     await rpc.dispatch("providers.watch", { instance: "other" }, request);
     assert(!changed.has("host"));
     changed.get("other")?.();
@@ -298,8 +341,11 @@ test("provider watches and attempts remain on the explicitly selected instance",
       rpc.dispatch("providers.list", { instance: "missing" })
     );
     assertEquals(calls, [
-      "other:list",
+      "host:start",
+      "other:start",
       "host:account",
+      "other:list",
+      "host:list",
       "other:start",
       "other:status",
       "other:complete",
@@ -307,6 +353,68 @@ test("provider watches and attempts remain on the explicitly selected instance",
     ]);
   } finally {
     for (const release of deferred) release();
+    db.close();
+  }
+});
+
+test("provider changes from stale dialogs cannot reach a successor or another principal", async () => {
+  const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  let effects = 0;
+  const backend = stub({
+    providers: {
+      list: () => Promise.resolve([]),
+      observe: () => () => {},
+      start: () => {
+        effects++;
+        return Promise.resolve(null);
+      },
+      account: () => {
+        effects++;
+        return Promise.resolve();
+      },
+    },
+  });
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, backend);
+  const rpc = new RpcRegistry(backend, db);
+  rpc.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  registerProviders(rpc, backend);
+  try {
+    const signal = new AbortController().signal;
+    const execution = { signal, principal: "alice" };
+    const request = { id: "socket", signal, defer() {} };
+    const captured = {
+      directory: "/same-path",
+      instance: "host",
+      generation: instances.default.providerGeneration,
+      principal: await requestFingerprint("principal:alice"),
+      integrationID: "same",
+    };
+    const key = { ...captured, kind: "key", key: "fixture" };
+    const remove = { ...captured, kind: "remove", connectionID: "same" };
+    await rpc.dispatch("providers.start", key, request, execution);
+    await rpc.dispatch("providers.account", remove, request, execution);
+    await assertRejects(
+      () =>
+        rpc.dispatch(
+          "providers.start",
+          key,
+          request,
+          { ...execution, principal: "bob" } as typeof execution,
+        ),
+      OperationFailure,
+    );
+    instances.default.connectionState = "reconnecting";
+    await assertRejects(
+      () => rpc.dispatch("providers.account", remove, request, execution),
+      OperationFailure,
+    );
+    assertEquals(effects, 2);
+  } finally {
     db.close();
   }
 });
