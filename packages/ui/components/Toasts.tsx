@@ -164,13 +164,25 @@ export default function Toasts(
                 action !== sessionOpen() &&
                 !(unknownSession() && action.command === "session.open")
               );
-            const openControl = (args: unknown, label: string) =>
-              sessionTargetOpenControl(
+            const openControl = (args: unknown, label: string) => {
+              const action = sessionTargetOpenControl(
                 commands,
                 args as Selection,
                 label,
                 item().delivery.current,
               );
+              return {
+                ...action,
+                availability: () => {
+                  const offer = action.availability();
+                  // Keep the target text without offering a transition that
+                  // the command owner cannot perform in this scope.
+                  return offer.available
+                    ? offer
+                    : { ...offer, hidden: true as const };
+                },
+              };
+            };
             const detail = createMemo(() => props.detail?.(note()));
             const location = () => note().location;
             const heading = () =>

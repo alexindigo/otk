@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  CommandHub,
   createEntityStateStore,
   globalAttention,
   operationFailure,
@@ -12,14 +11,19 @@ import { createEffect, createSignal, onCleanup } from "solid-js";
 import { applicationNotifications } from "../../shell/notifications.ts";
 import Toasts from "../../components/Toasts.tsx";
 import { useDisclosures } from "../../components/Disclosure.tsx";
+import { CommandProvider } from "../../keyboard/context.tsx";
+import { noticeSessionCommands } from "./notice-session.ts";
+
+const target = { sidecarId: "local", sessionID: "opcv2-ses_scene" };
 
 /** Controlled public failures, rendered by the shipped application notification owners. */
 export default function Failures() {
   const [state, setState] = createSignal<Record<string, EntityState>>({});
   const entities = createEntityStateStore({ read: state });
+  const commands = noticeSessionCommands(target);
   const notifications = applicationNotifications({
     disclosures: useDisclosures(),
-    commands: new CommandHub(),
+    commands,
     prefs: () => ({
       ...DEFAULT_PREFS,
       "notify.os": false,
@@ -54,8 +58,7 @@ export default function Failures() {
           facts: {
             action: "permission.list",
             target: {
-              sidecarId: "local",
-              sessionID: "opcv2-ses_scene",
+              ...target,
               label: "Failure fixture",
             },
             reason,
@@ -122,7 +125,9 @@ export default function Failures() {
       >
         Long failure
       </button>
-      <Toasts model={notifications.toast} onMore={() => {}} />
+      <CommandProvider commands={commands}>
+        <Toasts model={notifications.toast} onMore={() => {}} />
+      </CommandProvider>
     </>
   );
 }
