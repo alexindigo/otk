@@ -4,8 +4,10 @@ import {
   formAnswer,
   type FormRequest,
   type FormsCapability,
+  type HarnessState,
   type ServerFrame,
 } from "@otk/protocol";
+import type { InstanceRuntime } from "../instances.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
@@ -15,44 +17,116 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { completionReceipt } from "./session-receipts.ts";
+import { capability as requirePort } from "./session-capability.ts";
+import type { RequestHandles } from "./request-handles.ts";
+
+type Partition = {
+  runtime?: InstanceRuntime;
+  capability: FormsCapability;
+  requests: FormRequest[];
+  ready: boolean;
+  version: number;
+  stop(): void;
+};
 /** Pending forms are volatile user-attention state, not a transcript or durable receipt. */
 export class FormsFeature implements FrameSource {
-  #requests: FormRequest[] = [];
+  #owners = new Map<string, Partition>();
   #listeners = new Set<(frame: ServerFrame) => void>();
   #controller = new AbortController();
-  #version = 0;
-  #stop: () => void;
   constructor(
-    readonly capability: FormsCapability,
+    capability: FormsCapability | undefined,
     readonly diagnostic: (error: unknown) => void,
+    readonly handles?: RequestHandles,
   ) {
-    this.#stop = capability.watch(() => {
-      void this.#refresh().catch((error) => {
-        if (!this.#controller.signal.aborted) diagnostic(error);
-      });
+    if (handles?.qualified) {
+      for (const runtime of handles.instances.values()) {
+        const port = runtime.harness.capabilities.forms;
+        if (port) this.#add(port, runtime);
+      }
+    } else if (capability) this.#add(capability);
+  }
+  #add(capability: FormsCapability, runtime?: InstanceRuntime): void {
+    const partition: Partition = {
+      runtime,
+      capability,
+      requests: [],
+      ready: !runtime,
+      version: 0,
+      stop: () => {},
+    };
+    this.#owners.set(runtime?.descriptor.id ?? "", partition);
+    partition.stop = capability.watch(() => {
+      void this.#refresh(partition).catch(this.diagnostic);
     });
   }
-  async #refresh(): Promise<void> {
-    const version = ++this.#version;
-    const requests = await this.capability.list({}, this.#controller.signal);
-    if (this.#controller.signal.aborted || version !== this.#version) return;
-    this.#requests = requests;
+  instanceConnection(instance: string, state: HarnessState): void {
+    const partition = this.#owners.get(instance);
+    if (!partition || partition.ready === (state === "connected")) return;
+    partition.ready = state === "connected";
+    partition.version++;
+    if (partition.ready) void this.#refresh(partition);
+    else {
+      // Keep retained drafts and routing, but do not claim fresh attention.
+      partition.requests = partition.requests.map((row) => ({
+        ...row,
+        fresh: false,
+      }));
+      this.#publish();
+    }
+  }
+  async #refresh(partition: Partition): Promise<void> {
+    if (!partition.ready || this.#controller.signal.aborted) return;
+    const version = ++partition.version;
+    const owner = partition.runtime?.publication();
+    try {
+      const requests = await partition.capability.list(
+        {},
+        this.#controller.signal,
+      );
+      if (
+        this.#controller.signal.aborted || version !== partition.version ||
+        owner && !owner.active()
+      ) return;
+      partition.requests = owner && this.handles
+        ? requests.map((request) => this.handles!.form(owner, request))
+        : requests;
+      this.#publish();
+    } catch (error) {
+      if (this.#controller.signal.aborted || version !== partition.version) {
+        return;
+      }
+      if (!this.handles?.qualified) throw error;
+      this.diagnostic(error);
+    }
+  }
+  #snapshot(): Extract<ServerFrame, { t: "forms.pending" }> {
+    return {
+      t: "forms.pending",
+      requests: [...this.#owners.values()].flatMap((owner) => owner.requests),
+    };
+  }
+  #publish(): void {
+    const frame = this.#snapshot();
     for (const listener of this.#listeners) {
-      listener({ t: "forms.pending", requests });
+      listener(frame);
     }
   }
   locations(): Record<string, number> {
     const result: Record<string, number> = {};
-    for (const request of this.#requests) {
-      if (request.owner.kind === "location" && request.fresh !== false) {
-        result[request.directory] = (result[request.directory] ?? 0) + 1;
+    for (const { requests } of this.#owners.values()) {
+      for (const request of requests) {
+        if (request.owner.kind === "location" && request.fresh !== false) {
+          result[request.directory] = (result[request.directory] ?? 0) + 1;
+        }
       }
     }
     return result;
   }
   async snapshot(): Promise<ServerFrame> {
-    await this.#refresh();
-    return { t: "forms.pending", requests: this.#requests };
+    await Promise.all(
+      [...this.#owners.values()].map((owner) => this.#refresh(owner)),
+    );
+    return this.#snapshot();
   }
   listen(listener: (frame: ServerFrame) => void): () => void {
     this.#listeners.add(listener);
@@ -62,16 +136,20 @@ export class FormsFeature implements FrameSource {
   }
   close(): void {
     this.#controller.abort();
-    this.#stop();
+    for (const owner of this.#owners.values()) owner.stop();
     this.#listeners.clear();
   }
 }
-export function register(rpc: RpcRegistry, harness: Harness): void {
-  const capability = harness.capabilities.forms;
-  if (!capability) return;
+export function register(
+  rpc: RpcRegistry,
+  harness: Harness,
+  handles?: RequestHandles,
+): void {
+  if (!harness.capabilities.forms && !handles?.qualified) return;
   const replied = completionReceipt("form-replied"),
     cancelled = completionReceipt("form-cancelled");
   rpc.register("form.list", {
+    legacyCapability: "forms",
     execution: readExecution((
       input: { sessionID?: string; directory?: string },
     ) => input),
@@ -81,9 +159,35 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
         ? {}
         : { directory: text(p, "directory")! }),
     }),
-    handler: (ctx, input) => capability.list(input, ctx.execution?.signal),
+    handler: async (ctx, input) => {
+      if (!handles?.qualified) {
+        return await requirePort({ harness }, "forms").list(
+          input,
+          ctx.execution?.signal,
+        );
+      }
+      const targets = input.sessionID
+        ? [ctx.sessionTarget(input.sessionID)]
+        : ctx.instanceTargets();
+      const lists = await Promise.all(targets.map(async (target) => {
+        const owner = target.sessionAdmission!;
+        const port = target.harness.capabilities.forms;
+        if (!port && !input.sessionID || !owner.active()) return [];
+        const rows = await (port ?? requirePort(target, "forms")).list(
+          input,
+          ctx.execution?.signal,
+        );
+        return rows.filter((row) =>
+          owner.active() &&
+          (row.owner.kind === "location" || owner.owns(row.owner.sessionID))
+        )
+          .map((row) => handles.form(owner, row));
+      }));
+      return lists.flat();
+    },
   });
   rpc.register("form.reply", {
+    legacyCapability: "forms",
     execution: nativeExecution(
       (p: { requestID: string }) => ({ resource: p.requestID }),
       replied,
@@ -92,13 +196,18 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       requestID: text(p, "requestID")!,
       answer: formAnswer(p.answer),
     }),
-    handler: (ctx, p) =>
-      nativeEffect(ctx, async (operation) => {
-        await capability.reply(p.requestID, p.answer, operation);
+    handler: (ctx, p) => {
+      const target = handles?.route(ctx, "form", p.requestID) ??
+        { harness, id: p.requestID };
+      const port = requirePort(target, "forms");
+      return nativeEffect(ctx, async (operation) => {
+        await port.reply(target.id, p.answer, operation);
         return null;
-      }, replied),
+      }, replied);
+    },
   });
   rpc.register("form.cancel", {
+    legacyCapability: "forms",
     execution: nativeExecution(
       (p: { requestID: string }) => ({ resource: p.requestID }),
       cancelled,
@@ -109,10 +218,14 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
         ? {}
         : { message: text(p, "message", false) }),
     }),
-    handler: (ctx, p) =>
-      nativeEffect(ctx, async (operation) => {
-        await capability.cancel(p.requestID, p.message, operation);
+    handler: (ctx, p) => {
+      const target = handles?.route(ctx, "form", p.requestID) ??
+        { harness, id: p.requestID };
+      const port = requirePort(target, "forms");
+      return nativeEffect(ctx, async (operation) => {
+        await port.cancel(target.id, p.message, operation);
         return null;
-      }, cancelled),
+      }, cancelled);
+    },
   });
 }
