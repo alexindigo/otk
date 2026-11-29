@@ -492,6 +492,8 @@ export default function SessionView(props: {
       </For>
     </ComposerNotice>
   );
+  const composerNotice = () => notice();
+  const takeoverNotice = () => notice(true);
   const older = ownedAction("session.page", () => props.onOlder());
   const retry = ownedAction("session.refetch", () => props.onRetry());
   let list!: HTMLDivElement, flow!: HTMLDivElement;
@@ -1231,9 +1233,9 @@ export default function SessionView(props: {
               hasDraft={draftHasInput(props.draft)}
               focusNotice={() => noticeControl?.focus()}
               suspended={props.composerSuspended}
-              notice={noticed() ? () => notice() : undefined}
+              notice={noticed() ? composerNotice : undefined}
               takeoverNotice={noticed() || !!feedback()
-                ? () => notice(true)
+                ? takeoverNotice
                 : undefined}
             >
               {(suspended) => (
