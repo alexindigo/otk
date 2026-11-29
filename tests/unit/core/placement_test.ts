@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { OperationFailure, type ProjectEditSnapshot } from "@otk/protocol";
+import {
+  type HistoryEntry,
+  OperationFailure,
+  type ProjectEditSnapshot,
+} from "@otk/protocol";
 import {
   OtkDb,
   Requests,
@@ -10,6 +14,7 @@ import {
 } from "@otk/store";
 import { registerProjectEdit } from "../../../core/features/project-edit.ts";
 import { registerProviders } from "../../../core/features/providers.ts";
+import { register as registerHistory } from "../../../core/features/history.ts";
 import { register as registerSessions } from "../../../core/features/sessions.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -303,6 +308,72 @@ test("provider watches and attempts remain on the explicitly selected instance",
     ]);
   } finally {
     for (const release of deferred) release();
+    db.close();
+  }
+});
+
+test("an attachment recalled on a singleton keeps its origin after a second owner is added", async () => {
+  const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  const id = "tstv1-original";
+  const ref = { messageID: "prompt", partID: "native-part" };
+  const calls: string[] = [];
+  const backend = (owner: string) =>
+    stub({
+      history: {
+        entry: () =>
+          Promise.resolve({
+            input: "",
+            mode: "normal",
+            time: 1,
+            parts: [{
+              kind: "file",
+              source: "history",
+              ...ref,
+              size: 1,
+              mime: "image/png",
+              name: "image.png",
+            }],
+          }),
+        listHistory: () => Promise.resolve([]),
+        attachments: (refs) => {
+          calls.push(owner);
+          assertEquals(refs, [ref]);
+          return Promise.resolve([{
+            ref,
+            part: {
+              kind: "file",
+              source: "upload",
+              mime: "image/png",
+              name: "image.png",
+              dataBase64: "AA==",
+            },
+          }]);
+        },
+        attachment: () => Promise.reject(new Error("Expected batch read")),
+      },
+    });
+  const host = backend("host"), other = backend("other");
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+  const owners = new OwnershipMap(new SessionOwners(db), () => {});
+  assert(owners.scope(instances.default.publication()).claim(id));
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(instances, owners);
+  registerHistory(rpc);
+  try {
+    const entry = await rpc.dispatch("history.prompt", {
+      sessionID: id,
+      messageID: ref.messageID,
+    }) as HistoryEntry;
+    const part = entry.parts[0];
+    assert(part.kind === "file" && part.source === "history");
+    instances.add({ id: "other", kind: "stub" }, other);
+    await rpc.dispatch("history.attachments", {
+      refs: [{ ...ref, partID: part.partID }],
+    });
+    assertEquals(calls, ["host"]);
+  } finally {
     db.close();
   }
 });
