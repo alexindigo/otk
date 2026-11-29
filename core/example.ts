@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
 import { diagnosticsLog } from "./diagnostics-log.ts";
-import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
+import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
 import {
   type CoreServer,
   InstanceRegistry,
@@ -24,6 +30,7 @@ export function serveBackend(
   const store = new OtkDb(cfg.state.path, [
     prefsMigrations,
     requestsMigrations,
+    sessionOwnersMigrations,
   ], { ...cfg.storage, diagnostic: (message) => diagnostic("info", message) });
   try {
     const prefs = new Prefs(store, prefsOptions),

@@ -139,7 +139,7 @@ export class OpencodeV1Adapter implements Harness {
   readonly client: Client;
   #sink!: HarnessSink;
   #target!: HarnessSink;
-  #index = new SessionIndex();
+  #index: import("@otk/harness").SessionIndexView = new SessionIndex();
   #attention = new Attention(
     (id) => this.#index.getMetadata(id),
     (entry) => this.#sink.indexUpsert(entry),
@@ -2128,7 +2128,9 @@ export class OpencodeV1Adapter implements Harness {
       const active = [...routing];
       await this.core.hydrate!(active, controller.signal);
       if (!this.#current(controller)) return;
-      const family = function* (index: SessionIndex) {
+      const family = function* (
+        index: import("@otk/harness").SessionIndexView,
+      ) {
         for (const id of active) {
           yield id;
           yield* index.ancestors(id);

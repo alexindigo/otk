@@ -18,7 +18,10 @@ function immutable<T extends object>(value: T): T {
   return value;
 }
 
-/** One authoritative metadata index, shared by the harness and its consumer. */
+/** The adapter's index port excludes aggregate turn-loader and lease ownership. */
+export type SessionIndexView = Omit<SessionIndex, "turnLoader" | "retainTurns">;
+
+/** Authoritative metadata storage; the application may lend a scoped view. */
 export class SessionIndex {
   #topologyListeners = new Set<(id: string, parentID?: string) => void>();
   observeTopology(
