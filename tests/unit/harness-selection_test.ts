@@ -94,7 +94,7 @@ Deno.test("docker selection bypasses host discovery only for Other enabled with 
       url: "http://127.0.0.1:1",
     };
     const env = { HOME: root, XDG_STATE_HOME: root };
-    const templates = await loadContainerTemplates("other", env);
+    const templates = await loadContainerTemplates(env);
     const setting = { container: true, template: SHIPPED_TEMPLATE.name };
     const selected = await selectStartupHarness(
       { ...harness, type: "auto" },
