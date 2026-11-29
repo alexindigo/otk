@@ -9,6 +9,18 @@ export function spawnPodman(
   args: readonly string[],
   options: Pick<Deno.CommandOptions, "stdin" | "stderr" | "signal">,
 ): Deno.ChildProcess {
+  // Podman treats a systemd service as the lifetime owner of conmon and
+  // pasta. Give new container processes their own user scope so stopping
+  // OTK's service does not kill either of them. Wait/exec stay OTK-owned.
+  if (
+    (args[0] === "run" || args[0] === "start") && Deno.env.get("INVOCATION_ID")
+  ) {
+    return new Deno.Command("systemd-run", {
+      args: ["--user", "--scope", "--quiet", "--", "podman", ...args],
+      ...options,
+      stdout: "piped",
+    }).spawn();
+  }
   return new Deno.Command("podman", {
     args: [...args],
     ...options,

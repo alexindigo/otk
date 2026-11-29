@@ -88,7 +88,10 @@ type ServerProjectRow = ProjectProjectionRow & {
   otkProjectID?: string;
   program?: ProjectProgram;
 };
-type ProgramMutation = Extract<RpcMethod, `programs.${string}`>;
+type ProgramMutation = Exclude<
+  Extract<RpcMethod, `programs.${string}`>,
+  `programs.container.${string}`
+>;
 export interface ServerResources {
   providerControls(id: string): ProviderControls;
   observeProviders(id: string, listener: () => void): () => void;
@@ -223,6 +226,7 @@ export interface ServerResources {
   setProgramContainer(
     setting: import("@otk/protocol").ProgramContainer,
   ): Promise<void>;
+  changeProgramContainer(action: "start" | "stop"): Promise<void>;
   setPreference(key: keyof Preferences, value: unknown): Promise<void>;
   stop(): void;
 }
@@ -1532,6 +1536,12 @@ export function createServerResources(o: {
         setting,
       );
       await replica.settled(result.revision);
+    },
+    async changeProgramContainer(action) {
+      await sidecars.connection(LOCAL_SIDECAR).rpc.call(
+        `programs.container.${action}`,
+        { program: "other" },
+      );
     },
     async setPreference(key, value) {
       await sidecars.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {

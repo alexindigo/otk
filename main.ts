@@ -101,7 +101,10 @@ export async function start(
       : undefined;
     const native = selected.kind === "opencode-v2-server"
       ? { serviceFile: selected.file, db: harnessDb(cfg) }
-      : dockerPaths(selected.config);
+      : {
+        serviceFile: dockerPaths(selected.config).activeServiceFile,
+        db: dockerPaths(selected.config).db,
+      };
     const index = new IndexStore(diagnostics?.section);
     const digest = new DigestBridge({
       reads: opencodeV2ReadCodecs,
@@ -198,7 +201,7 @@ export async function start(
           }
         },
       );
-    const backend = docker
+    const dockerBackend = docker
       ? createDockerHarness({
         config: docker,
         statePath: cfg.state.path,
@@ -206,7 +209,9 @@ export async function start(
         log: (level, message) => diagnostic(level, message),
         status: (status) => programContainers.setStatus(status),
       })
-      : makeInner();
+      : undefined;
+    if (dockerBackend) programContainers.bindLifecycle(dockerBackend);
+    const backend = dockerBackend ?? makeInner();
     return await startApplication(
       cfg,
       backend,

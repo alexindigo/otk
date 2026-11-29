@@ -132,10 +132,13 @@ foreground as `otk`.
 
 On x86-64 Linux with rootless Podman, turn on **Run in a container** in
 **Settings > Programs > Other**, choose a template, then restart OTK. The choice
-is server-wide. OTK owns one harness and one container for Other; it starts and
-stops the container with OTK. Turning the setting off returns to the configured
-host harness on the next start. If a selected template is missing or invalid,
-OTK starts with the host harness and reports the template error in Settings.
+is server-wide. OTK detaches on shutdown and reattaches to the same verified
+container at startup. Use **Stop** in Other's status row to stop the container
+itself, and **Start** to resume it. Turning the setting off returns to the
+configured host harness on the next start without stopping the container. An
+existing profile keeps its launch snapshot; edits to its template do not change
+recovery. If a running container cannot be verified, Settings shows **Needs
+recovery** and OTK leaves it untouched.
 
 The shipped Docker template uses Debian, OpenCode 2.2.6 and Claude Code.
 Settings lists templates without editing them. Add TOML files to

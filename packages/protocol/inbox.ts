@@ -23,6 +23,14 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     kind: "mutation",
     pending: "Saving container setting",
   },
+  "programs.container.start": {
+    kind: "mutation",
+    pending: "Starting container",
+  },
+  "programs.container.stop": {
+    kind: "mutation",
+    pending: "Stopping container",
+  },
   "projects.visit": {
     kind: "mutation",
     pending: "Saving project visit",
@@ -314,6 +322,14 @@ export interface InboxRpcMethods {
   "programs.container": {
     params: import("./programs.ts").ProgramContainer;
     result: { revision: number };
+  };
+  "programs.container.start": {
+    params: import("./programs.ts").ProgramContainerAction;
+    result: true;
+  };
+  "programs.container.stop": {
+    params: import("./programs.ts").ProgramContainerAction;
+    result: true;
   };
   "projects.visit": {
     params: { directory: string; active?: boolean };

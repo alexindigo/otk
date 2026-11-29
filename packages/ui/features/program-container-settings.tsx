@@ -7,6 +7,8 @@ import type {
 } from "@otk/protocol";
 import { SettingsToggle } from "../components/PreferenceControls.tsx";
 import Select from "../components/Select.tsx";
+import ActionButton from "../components/ActionButton.tsx";
+import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
 
 export function ContainerTemplates(
   props: { templates: readonly ProgramTemplate[] },
@@ -54,6 +56,9 @@ const states = {
   starting: "Starting",
   running: "Running",
   restarting: "Restarting",
+  stopping: "Stopping",
+  stopped: "Stopped",
+  "needs-recovery": "Needs recovery",
   error: "Error",
 } as const;
 
@@ -61,7 +66,27 @@ export function OtherContainerSettings(props: {
   settings: ProgramContainerSettings;
   ready: boolean;
   onChange(setting: ProgramContainer): void;
+  onAction(action: "start" | "stop"): Promise<void>;
 }) {
+  const { commands } = useCommandPorts();
+  const start = ownedAction("Start container", () => props.onAction("start"), {
+    enabled: () => props.ready,
+  });
+  const stop = ownedAction("Stop container", () => props.onAction("stop"), {
+    enabled: () => props.ready,
+  });
+  const startControl = commands.control(start.commandId, undefined, {
+    target: { label: "Other's container" },
+    shown: () => props.settings.status === "running",
+    unshown: "Other's container is not running.",
+    recovery: "Check the container status before trying Start again.",
+  });
+  const stopControl = commands.control(stop.commandId, undefined, {
+    target: { label: "Other's container" },
+    shown: () => props.settings.status === "stopped",
+    unshown: "Other's container is not stopped.",
+    recovery: "Check the container status before trying Stop again.",
+  });
   return (
     <section class="otk-project-settings" aria-label="Programs">
       <h2>Programs</h2>
@@ -92,10 +117,31 @@ export function OtherContainerSettings(props: {
             props.onChange({ ...props.settings.setting, template })}
         />
         <Show when={props.settings.restartRequired}>
-          <p>Takes effect after restart</p>
+          <p>
+            {props.settings.controls && props.settings.setting.container
+              ? "The existing profile keeps its launch snapshot"
+              : "Takes effect after restart"}
+          </p>
         </Show>
         <Show when={props.settings.status}>
-          {(status) => <p role="status">Container: {states[status()]}</p>}
+          {(status) => (
+            <div class="otk-preference-control">
+              <span role="status">Container: {states[status()]}</span>
+              <Show when={props.settings.controls && status() === "running"}>
+                <ActionButton action={stopControl}>
+                  Stop
+                </ActionButton>
+              </Show>
+              <Show
+                when={props.settings.controls &&
+                  ["stopped", "needs-recovery", "error"].includes(status())}
+              >
+                <ActionButton action={startControl}>
+                  Start
+                </ActionButton>
+              </Show>
+            </div>
+          )}
         </Show>
         <Show when={props.settings.error}>
           {(error) => <p role="alert">{error()}</p>}
