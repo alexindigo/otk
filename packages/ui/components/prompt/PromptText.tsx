@@ -18,6 +18,7 @@ import {
   untrack,
 } from "solid-js";
 import { focusControl } from "../../keyboard/focus.ts";
+import EditorPlaceholder from "../EditorPlaceholder.tsx";
 import ScrollRegion from "../ScrollRegion.tsx";
 import { acquireViewport } from "../viewport.ts";
 
@@ -72,7 +73,10 @@ export default function PromptText(props: Props): View {
   const [placement, place] = createSignal<
     { range: DraftSelection; refocus: boolean }
   >();
-  let preedit: { draft: Draft; range: DraftSelection } | undefined;
+  const [preedit, setPreedit] = createSignal<{
+    draft: Draft;
+    range: DraftSelection;
+  }>();
   let remembered: DraftSelection | undefined;
   const rangeOf = (el: Element): DraftSelection | undefined => {
     if (!(el instanceof HTMLElement)) return;
@@ -119,7 +123,7 @@ export default function PromptText(props: Props): View {
     );
   };
   const selection = () =>
-    preedit?.range ?? nativeRange() ?? remembered ??
+    preedit()?.range ?? nativeRange() ?? remembered ??
       draftCaret(props.value.input.length);
   const locate = (el: HTMLElement, at: number): [Node, number] => {
     for (const child of el.children) {
@@ -140,7 +144,7 @@ export default function PromptText(props: Props): View {
   createEffect(
     () => ({ el: view(), target: placement(), model: props.value }),
     ({ el, target }) => {
-      if (!el?.isConnected || !target || preedit) return;
+      if (!el?.isConnected || !target || preedit()) return;
       if (target.refocus && !focusControl(el, { preventScroll: true })) return;
       if (el.ownerDocument.activeElement !== el) return;
       const start = locate(el, target.range.start),
@@ -158,10 +162,15 @@ export default function PromptText(props: Props): View {
       place(undefined);
     },
   );
-  props.control({ root: view, selection, select, composing: () => !!preedit });
+  props.control({
+    root: view,
+    selection,
+    select,
+    composing: () => !!preedit(),
+  });
 
   const refresh = () => {
-    if (preedit) return;
+    if (preedit()) return;
     const range = nativeRange();
     if (!range) return;
     remembered = range;
@@ -178,7 +187,7 @@ export default function PromptText(props: Props): View {
     apply({ kind: "replace", range, text });
 
   const beforeInput = (event: InputEvent) => {
-    if (preedit || event.isComposing || !event.cancelable) return;
+    if (preedit() || event.isComposing || !event.cancelable) return;
     event.preventDefault();
     const el = view();
     const current = selection();
@@ -241,9 +250,11 @@ export default function PromptText(props: Props): View {
     }
   };
   const clipboard = (event: ClipboardEvent, cut: boolean) => {
-    const range = selection();
-    if (!event.clipboardData || range.start === range.end || preedit) return;
+    if (!event.clipboardData || preedit()) return;
     event.preventDefault();
+    const range = selection();
+    // Select-all can select a caret run without selecting any draft content.
+    if (range.start === range.end) return;
     event.clipboardData.setData(
       "text/plain",
       props.value.input.slice(range.start, range.end),
@@ -251,7 +262,7 @@ export default function PromptText(props: Props): View {
     if (cut) replace(range, "");
   };
   const keyDown = (event: KeyboardEvent) => {
-    if (preedit || event.isComposing) return;
+    if (preedit() || event.isComposing) return;
     const key = event.key.toLowerCase();
     if (
       (event.ctrlKey || event.metaKey) && !event.altKey &&
@@ -264,11 +275,11 @@ export default function PromptText(props: Props): View {
     props.onKeyDown(event);
   };
   const compositionStart = () => {
-    preedit = { draft: props.value, range: selection() };
+    setPreedit({ draft: props.value, range: selection() });
   };
   const compositionEnd = (event: CompositionEvent) => {
-    const started = preedit;
-    preedit = undefined;
+    const started = preedit();
+    setPreedit(undefined);
     if (!started) return;
     const range = event.data
       ? props.edit({
@@ -291,7 +302,7 @@ export default function PromptText(props: Props): View {
       return { ...segment, key: `text-${left}`, start };
     });
   };
-  return (
+  const editor = (descriptionID: string) => (
     <Show when={surface()} keyed>
       {(_key) => (
         <ScrollRegion
@@ -303,15 +314,14 @@ export default function PromptText(props: Props): View {
           data-otk-focus="content"
           aria-multiline="true"
           aria-labelledby={props.labelID}
-          aria-placeholder={props.placeholder}
-          data-placeholder={props.value.input ? undefined : props.placeholder}
+          aria-describedby={descriptionID}
           contenteditable={props.editable ? "plaintext-only" : "false"}
           aria-readonly={props.editable ? undefined : "true"}
           spellcheck
           ref={setView}
           onBeforeInput={(event) => beforeInput(event as InputEvent)}
           onInput={(event) => {
-            if (!preedit && !(event as InputEvent).isComposing) {
+            if (!preedit() && !(event as InputEvent).isComposing) {
               repaint(
                 remembered ?? selection(),
               );
@@ -351,5 +361,14 @@ export default function PromptText(props: Props): View {
         </ScrollRegion>
       )}
     </Show>
+  );
+  return (
+    <EditorPlaceholder
+      class="otk-prompt-text"
+      text={props.placeholder}
+      empty={props.value.input === "" && !preedit()}
+    >
+      {editor}
+    </EditorPlaceholder>
   );
 }
