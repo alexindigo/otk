@@ -640,13 +640,13 @@ without a generated mirror or handwritten route table. Registry machinery
 imports no concrete features. Libraries never import the application;
 cross-package source imports use only their public `@otk/<library>` entry.
 
-For an alternate backend, implement the public `@otk/harness` contract and
-supply it to `startApplication`; optional RPCs follow the capabilities actually
-supplied. For a smaller custom application, use `startCore` with selected
-feature-owned registrations, as illustrated in the core documentation. Reuse of
-a library does not require the OTK application. The browser bundler maps bare
-kit names to the declared public entries; UI resources resolve from pinned
-library exports.
+For an alternate backend, implement the public `@otk/harness` contract and wrap
+it with `InstanceRegistry.standalone(backend)` for `startApplication`; optional
+RPCs follow the capabilities actually supplied. For a smaller custom
+application, use `startCore` with selected feature-owned registrations, as
+illustrated in the core documentation. Reuse of a library does not require the
+OTK application. The browser bundler maps bare kit names to the declared public
+entries; UI resources resolve from pinned library exports.
 
 Before terminal tests on a clean checkout, fetch the pinned daemon with
 `deno task pty:fetch x86_64-unknown-linux-gnu` (use `aarch64-unknown-linux-gnu`

@@ -23,10 +23,11 @@ import { StorageFeature } from "./features/storage.ts";
 import { StorageRequests } from "./requests/storage.ts";
 import type { TerminalSockets } from "./terminals/mux.ts";
 import type { InlineImages } from "./files/inline-images.ts";
+import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
 
 export interface CoreOptions {
   cfg: ServiceConfig;
-  backend: Harness;
+  instances: InstanceRegistry;
   store: OtkDb;
   prefs: Prefs<Preferences>;
   rpc: RpcRegistry;
@@ -44,21 +45,23 @@ export interface CoreOptions {
 }
 export interface CoreServer {
   server: Deno.HttpServer<Deno.NetAddr>;
+  instances: InstanceRegistry;
+  /** Compatibility projection of the single instance, not a second owner. */
   backend: Harness;
   index: IndexStore;
   connections: Connections;
   requests: RequestCoordinator;
   stop(): Promise<void>;
 }
-/** Bind the backend to the same authoritative index and live transport. */
-function startBackend(
-  backend: Harness,
+/** Bind the default instance to the same authoritative index and live transport. */
+function startInstance(
+  instance: InstanceRuntime,
   index: IndexStore,
   connections: Connections,
   sources: readonly import("./ws/connections.ts").FrameSource[] = [],
 ): Promise<void> {
   let authoritySupplied = false;
-  return backend.core.start({
+  return instance.start({
     index,
     retainedSessions: sources.flatMap((source) => source.retained?.() ?? []),
     error: (value) => connections.broadcast({ t: "error", ...value }),
@@ -86,34 +89,12 @@ function startBackend(
       connections.broadcast({ t: "transcript.invalidated", ...value }),
   });
 }
-/** Application composition supplies a backend, registrations, store and assets. */
+/** Takes ownership of the instance resources, sources and store on entry, even if startup fails. */
 export async function startCore(options: CoreOptions): Promise<CoreServer> {
-  const { cfg, backend, store, prefs, rpc, staticRoot } = options;
-  const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
-  const index = options.index ?? new IndexStore();
-  const requests = new RequestCoordinator({
-    registry: rpc,
-    receipts: new StorageRequests(new Requests(store)),
-    policy: cfg.requests,
-    diagnostic: (id, cause) => diagnostic("warn", `request ${id}`, cause),
-  });
-  const sources = [
-    ...options.sources ?? [],
-    new StorageFeature(
-      store.availability,
-      cfg.requests.livenessms,
-      () => {
-        // These facts reached the index before a store-backed observer failed.
-        // Replay its ordinary projection boundary without inventing inventory.
-        index.resetMetadata(
-          index.snapshotEntries().map(({ digest: _digest, ...metadata }) =>
-            metadata
-          ),
-        );
-      },
-      () => requests.storageRecovered(),
-    ),
-  ];
+  const { cfg, instances, store, prefs, rpc, staticRoot } = options;
+  const instance = instances.default;
+  const sources = [...options.sources ?? []];
+  let requests: RequestCoordinator | undefined;
   let bootstrap: BootstrapRequests | undefined;
   let maintenance: ReturnType<typeof setInterval> | undefined;
   let connections: Connections | undefined,
@@ -131,12 +112,14 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         }
       };
       if (connections) await attempt(() => connections!.close());
-      else {for (const source of sources) {
+      else {
+        for (const source of sources) {
           await attempt(() => source.close?.());
-        }}
-      await attempt(() => requests.stop());
+        }
+      }
+      await attempt(() => requests?.stop());
       if (bootstrap) await attempt(() => bootstrap!.stop());
-      await attempt(() => backend.core.stop());
+      await attempt(() => instance.stop());
       if (server) await attempt(() => server!.shutdown());
       await attempt(() => store.close());
       if (errors.length) {
@@ -153,6 +136,31 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
   };
   options.signal?.addEventListener("abort", cancelled, { once: true });
   try {
+    const backend = instance.harness;
+    const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
+    const index = options.index ?? new IndexStore();
+    const coordinator = requests = new RequestCoordinator({
+      registry: rpc,
+      receipts: new StorageRequests(new Requests(store)),
+      policy: cfg.requests,
+      diagnostic: (id, cause) => diagnostic("warn", `request ${id}`, cause),
+    });
+    sources.push(
+      new StorageFeature(
+        store.availability,
+        cfg.requests.livenessms,
+        () => {
+          // These facts reached the index before a store-backed observer failed.
+          // Replay its ordinary projection boundary without inventing inventory.
+          index.resetMetadata(
+            index.snapshotEntries().map(({ digest: _digest, ...metadata }) =>
+              metadata
+            ),
+          );
+        },
+        () => coordinator.storageRecovered(),
+      ),
+    );
     const identity = {
       build: await servedBuild(staticRoot),
       instance: crypto.randomUUID(),
@@ -169,7 +177,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       rpc,
       cfg.messages,
       {
-        coordinator: requests,
+        coordinator,
         server: identity,
         identity: () => cfg.auth.username.toLowerCase() || "local",
         policy: clientRequestPolicy(cfg),
@@ -182,16 +190,16 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       sources,
       options.diagnostics,
     );
-    await startBackend(backend, index, transport, sources);
+    await startInstance(instance, index, transport, sources);
     check();
-    await requests.start();
+    await coordinator.start();
     check();
     bootstrap = new BootstrapRequests({
       cfg,
       auth,
       backend,
       store,
-      window: () => requests.window(),
+      window: () => coordinator.window(),
       diagnostic: (id, cause) =>
         diagnostic("warn", `bootstrap request ${id}`, cause),
     });
@@ -200,7 +208,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     maintenance = setInterval(
       () => {
         try {
-          requests.maintenance();
+          coordinator.maintenance();
         } catch (error) {
           diagnostic("warn", "request maintenance", error);
         }
@@ -221,10 +229,11 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     check();
     return {
       server,
+      instances,
       backend,
       index,
       connections: transport,
-      requests,
+      requests: coordinator,
       stop,
     };
   } catch (error) {

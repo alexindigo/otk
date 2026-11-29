@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl } from "@std/path";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { pendingInventoryFixture } from "./pending-inventory.ts";
 import { cfg, fixture } from "./config.ts";
 import { WsClient } from "./ws-client.ts";
@@ -18,7 +19,7 @@ export async function pendingInventoryScenario() {
   settings.state.path = root + "/state";
   const app = await startApplication(
     settings,
-    f.adapter,
+    InstanceRegistry.standalone(f.adapter),
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
   );
   resources().defer("pending inventory application", () => app.stop());

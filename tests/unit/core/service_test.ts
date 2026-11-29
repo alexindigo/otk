@@ -9,6 +9,7 @@ import WebSocket from "ws";
 import type { Harness } from "@otk/harness";
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import {
+  InstanceRegistry,
   prefsOptions,
   registerPrefs,
   registerSessions,
@@ -74,7 +75,7 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
   const nativeStates: string[] = [];
   const app = await startCore({
     cfg: settings,
-    backend: harness,
+    instances: InstanceRegistry.standalone(harness),
     store: db,
     prefs,
     rpc,

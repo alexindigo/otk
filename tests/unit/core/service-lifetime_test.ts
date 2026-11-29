@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fixturePage } from "../../support/message-pages.ts";
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import type { Harness } from "@otk/harness";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertThrows,
+} from "@std/assert";
+import type { DigestPort, Harness } from "@otk/harness";
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import {
   IndexStore,
+  InstanceRegistry,
   prefsOptions,
   RpcRegistry,
   startCore,
@@ -13,6 +20,309 @@ import { test } from "../../support/resources.ts";
 import { bounded } from "../../support/resources.ts";
 import { StoppedError } from "@otk/protocol";
 import { cfg, fixture } from "./support.ts";
+import { startApplication } from "../../../application.ts";
+import { createOpencodeV2Upgrade } from "../../../core/features/opencode-v2-upgrade.ts";
+// @deno-types="npm:@types/ws@8.18.1"
+import WebSocket from "ws";
+import { ownSocket } from "../../support/ws-client.ts";
+import {
+  PROTOCOL_VERSION,
+  type ServerFrame,
+  SIDECAR_VERSION,
+} from "@otk/protocol";
+import { clientRequestPolicy } from "../../../core/config/schema.ts";
+import { MAX_UPLOAD_BYTES } from "../../../core/features/prompt-parts.ts";
+
+function harness(overrides: Partial<Harness["core"]> = {}): Harness {
+  return {
+    capabilities: {},
+    core: {
+      kind: "test",
+      version: "1",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      getSession: () => Promise.reject(new Error("unused")),
+      identities: () => Promise.resolve([]),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "fixture" }),
+      listMessages: (id) => Promise.resolve(fixturePage(id)),
+      createSession: () => Promise.reject(new Error("unused")),
+      ...overrides,
+    },
+  };
+}
+
+for (
+  const phase of [
+    "composition",
+    "upgrade",
+    "abort",
+    "bind",
+    "backend",
+    "stop",
+  ] as const
+) {
+  test(`host V2 upgrade worker is joined on ${phase}`, async () => {
+    const root = await fixture(), settings = cfg();
+    settings.state.path = root;
+    settings.server.port = 0;
+    settings.auth.type = "none";
+    const events: string[] = [];
+    const lifetime = new AbortController();
+    const failure = new Error(`${phase} failed`);
+    let db: OtkDb | undefined;
+    let workerStop: Promise<void> | undefined;
+    const digest = {
+      start() {
+        events.push("worker:start");
+        if (phase === "upgrade") throw failure;
+        return Promise.resolve();
+      },
+      read(name: string, input: unknown) {
+        assertEquals([name, input], ["opcv2.upgrade", { ids: ["ses_one"] }]);
+        events.push("worker:proof");
+        return Promise.resolve(["ses_one"]);
+      },
+      stop() {
+        return workerStop ??= Promise.resolve().then(() => {
+          assert(
+            db?.connection.isOpen,
+            "shared store closed before worker join",
+          );
+          events.push("worker:stopped");
+        });
+      },
+    };
+    const backend = harness({
+      kind: "opencode-v2-server",
+      start: () => {
+        events.push("backend:start");
+        assertEquals(runtime.resourceStatus("harness"), "attempted");
+        assertEquals(runtime.resourceStatus("digest"), "started");
+        return phase === "backend"
+          ? Promise.reject(failure)
+          : Promise.resolve();
+      },
+      stop: () => {
+        events.push("backend:stop");
+        // A failed adapter stop must not prevent the early worker's cleanup.
+        return phase === "backend"
+          ? Promise.reject(new Error("adapter cleanup failed"))
+          : digest.stop();
+      },
+    });
+    const instances = new InstanceRegistry({
+      id: "host",
+      kind: "opencode-v2-server",
+    }, backend);
+    const runtime = instances.default;
+    backend.storage = () => {
+      assertEquals(
+        db?.connection.prepare("SELECT session FROM session_seen").get()
+          ?.session,
+        "opcv2-ses_one",
+      );
+      events.push("composition:storage");
+      if (phase === "composition") throw failure;
+      if (phase === "abort") lifetime.abort(failure);
+    };
+    const occupied = phase === "bind"
+      ? Deno.listen({ hostname: "127.0.0.1", port: 0 })
+      : undefined;
+    if (occupied) settings.server.port = (occupied.addr as Deno.NetAddr).port;
+    try {
+      const starting = startApplication(settings, instances, root, {
+        signal: lifetime.signal,
+        upgrade: async (store) => {
+          db = store;
+          db.connection.exec(
+            "INSERT INTO session_seen(user, session, time) VALUES('local','opcv1-ses_one',1)",
+          );
+          await createOpencodeV2Upgrade({
+            start: () => runtime.startBeforeCore("digest", digest),
+            read: digest.read as DigestPort["read"],
+          }, {
+            source: (id) => id.startsWith("opcv1-") ? id.slice(6) : undefined,
+            target: (id) => `opcv2-${id}`,
+          })(store);
+        },
+      });
+      if (phase === "stop") {
+        const app = await starting;
+        try {
+          assertStrictEquals(app.instances, instances);
+          assertStrictEquals(app.backend, backend);
+          assertStrictEquals(instances.get("host"), runtime);
+          assertEquals(runtime.status, "started");
+          assertEquals(runtime.resourceStatus("harness"), "started");
+        } finally {
+          const stopping = app.stop();
+          assertStrictEquals(app.stop(), stopping);
+          await stopping;
+        }
+      } else if (phase === "bind") {
+        await assertRejects(() => starting, Error, "is in use");
+      } else if (phase === "backend") {
+        const error = await assertRejects(() => starting, AggregateError);
+        assertStrictEquals(error.cause, failure);
+        assertEquals(
+          error.errors[1].errors[0].message,
+          "adapter cleanup failed",
+        );
+      } else {
+        assertStrictEquals(await assertRejects(() => starting), failure);
+      }
+    } finally {
+      occupied?.close();
+    }
+    assert(!db?.connection.isOpen);
+    const backendAttempted = phase === "backend" || phase === "stop";
+    assertEquals(runtime.generation, backendAttempted ? 1 : 0);
+    assertEquals(runtime.status, "stopped");
+    assertEquals(
+      runtime.resourceStatus("digest"),
+      phase === "upgrade" ? "attempted" : "started",
+    );
+    assertEquals(
+      runtime.resourceStatus("harness"),
+      phase === "stop"
+        ? "started"
+        : phase === "backend"
+        ? "attempted"
+        : undefined,
+    );
+    assertEquals(events, [
+      "worker:start",
+      ...(phase === "upgrade" ? [] : ["worker:proof", "composition:storage"]),
+      ...(backendAttempted ? ["backend:start", "backend:stop"] : []),
+      "worker:stopped",
+    ]);
+  });
+}
+
+test("single harness application RPC methods and welcome wire", async () => {
+  const root = await fixture(), settings = cfg();
+  settings.state.path = root;
+  settings.server.port = 0;
+  settings.auth.type = "none";
+  const backend: Harness = {
+    ...harness(),
+    capabilities: {
+      models: { listModels: () => Promise.reject(new Error("unused")) },
+    },
+  };
+  const app = await startApplication(
+    settings,
+    InstanceRegistry.standalone(backend),
+    root,
+  );
+  try {
+    const host = `127.0.0.1:${app.server.addr.port}`;
+    const ws = new WebSocket(`ws://${host}/api/ws`, {
+      headers: { Origin: `http://${host}` },
+    });
+    ownSocket(ws);
+    const first = Promise.withResolvers<ServerFrame>();
+    ws.once("error", first.reject);
+    ws.once("open", () => {
+      ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION }));
+    });
+    ws.once("message", (body) => first.resolve(JSON.parse(body.toString())));
+    const frame = await bounded("welcome", first.promise);
+    assert(frame.t === "welcome");
+    // Captured from ride before introducing the instance registry.
+    assertEquals(app.connections.rpc.methods().sort(), [
+      "file.images",
+      "file.preview",
+      "file.stat",
+      "frecency.bump",
+      "frecency.list",
+      "history.messages",
+      "inbox.get",
+      "layout.location",
+      "layout.patch",
+      "layout.project",
+      "layout.tree",
+      "models.list",
+      "navigation.default",
+      "prefs.get",
+      "prefs.set",
+      "programs.assign",
+      "programs.auto",
+      "programs.create",
+      "programs.delete",
+      "programs.move",
+      "programs.rename",
+      "projects.add",
+      "projects.inactive",
+      "projects.list",
+      "projects.move",
+      "projects.scan",
+      "projects.templates",
+      "projects.visit",
+      "session.children",
+      "session.create",
+      "session.get",
+      "session.messages",
+      "sessions.acknowledge",
+      "sessions.finishes",
+      "sessions.identities",
+      "sessions.list",
+      "sessions.opened",
+      "sessions.seen",
+      "tasks.addSession",
+      "tasks.close",
+      "tasks.create",
+      "tasks.destination",
+      "tasks.list",
+      "tasks.moveSession",
+      "tasks.open",
+      "tasks.promote",
+      "tasks.removeSession",
+      "tasks.rename",
+      "tasks.reorder",
+      "tasks.select",
+      "tasks.sessions",
+      "terminal.close",
+      "terminal.create",
+      "terminal.list",
+    ]);
+    assertEquals(frame, {
+      t: "welcome",
+      protocol: PROTOCOL_VERSION,
+      viewAcknowledgements: true,
+      messages: settings.messages,
+      attachments: { ...settings.attachments, uploadbytes: MAX_UPLOAD_BYTES },
+      requests: {
+        policy: clientRequestPolicy(settings),
+        principal:
+          "f5d827006b657bc309fbf8e10f30b45c9ecb51701eb77545e051dca78b72f6cf",
+        window: {
+          id: frame.requests.window.id,
+          expiresAt: frame.requests.window.expiresAt,
+        },
+      },
+      sidecar: {
+        version: SIDECAR_VERSION,
+        build: "unbundled",
+        instance: frame.sidecar.instance,
+        harness: {
+          kind: "test",
+          version: "1",
+          url: "http://127.0.0.1:4097",
+          capabilities: ["models"],
+        },
+      },
+    });
+    assert(/^[0-9a-f-]{36}$/.test(frame.sidecar.instance));
+    assert(frame.requests.window.id.length > 0);
+    assert(Number.isSafeInteger(frame.requests.window.expiresAt));
+  } finally {
+    await app.stop();
+  }
+});
 
 for (
   const failure of [
@@ -34,40 +344,28 @@ for (
     let starts = 0;
     const lifetime = new AbortController();
     const opening = Promise.withResolvers<void>();
-    const backend: Harness = {
-      capabilities: {},
-      core: {
-        kind: "test",
-        version: "1",
-        start: () => {
-          starts++;
-          if (failure === "signal") {
-            queueMicrotask(() => lifetime.abort());
-            return opening.promise;
-          }
-          return failure === "backend"
-            ? Promise.reject(new Error("start failed"))
-            : Promise.resolve();
-        },
-        stop() {
-          stops.push("backend");
-          if (failure === "signal") {
-            opening.reject(new StoppedError("Startup stopped"));
-          }
-          return failure === "stop"
-            ? Promise.reject(new Error("stop failed"))
-            : Promise.resolve();
-        },
-        subscriptions() {},
-        getSession: () => Promise.reject(new Error("unused")),
-        identities: () => Promise.resolve([]),
-        listChildren: () => Promise.resolve([]),
-        listSessions: () =>
-          Promise.resolve({ items: [], older: null, generation: "fixture" }),
-        listMessages: (id) => Promise.resolve(fixturePage(id)),
-        createSession: () => Promise.reject(new Error("unused")),
+    const backend = harness({
+      start: () => {
+        starts++;
+        if (failure === "signal") {
+          queueMicrotask(() => lifetime.abort());
+          return opening.promise;
+        }
+        return failure === "backend"
+          ? Promise.reject(new Error("start failed"))
+          : Promise.resolve();
       },
-    };
+      stop() {
+        stops.push("backend");
+        if (failure === "signal") {
+          opening.reject(new StoppedError("Startup stopped"));
+        }
+        return failure === "stop"
+          ? Promise.reject(new Error("stop failed"))
+          : Promise.resolve();
+      },
+    });
+    const instances = InstanceRegistry.standalone(backend);
     const store = new OtkDb(root, [prefsMigrations, requestsMigrations], {
         busyms: 5000,
       }),
@@ -101,7 +399,7 @@ for (
     try {
       const starting = startCore({
         cfg: settings,
-        backend,
+        instances,
         store,
         prefs,
         rpc: new RpcRegistry(backend, store),
@@ -131,7 +429,13 @@ for (
         );
       }
       assert(stops.includes("source"), "Feature lifetime was not released");
-      if (failure === "listen") assertEquals(starts, 0);
+      const attempted = failure !== "auth" && failure !== "listen";
+      assertEquals(starts, attempted ? 1 : 0);
+      assertEquals(
+        stops.filter((value) => value === "backend").length,
+        attempted ? 1 : 0,
+      );
+      assertEquals(instances.default.status, "stopped");
       assertEquals(listeners, 0, "Index subscription survived teardown");
       assertThrows(() => prefs.get(), Error);
     } finally {

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Harness } from "@otk/harness";
 import {
   Checkouts,
   checkoutsMigrations,
@@ -36,6 +35,7 @@ import {
   type FrameSource,
   frecencyOptions,
   IndexStore,
+  type InstanceRegistry,
   LocalFiles,
   operatorConfigDirectory,
   prefsOptions,
@@ -98,7 +98,7 @@ export function readProgramContainer(cfg: ServiceConfig, program: string) {
 /** Shipped application features, independent of the selected native backend. */
 export async function startApplication(
   cfg: ServiceConfig,
-  backend: Harness,
+  instances: InstanceRegistry,
   staticRoot: string,
   options: {
     upgrade?: (store: OtkDb) => void | Promise<void>;
@@ -119,27 +119,43 @@ export async function startApplication(
   const environment = Object.freeze({
     ...options.environment ?? Deno.env.toObject(),
   });
-  const store = new OtkDb(cfg.state.path, [
-    prefsMigrations,
-    frecencyMigrations,
-    projectsMigrations,
-    programsMigrations,
-    checkoutsMigrations,
-    tasksMigrations,
-    seenMigrations,
-    finishesMigrations,
-    projectTemplatesMigrations,
-    permissionMigrations,
-    sessionReferenceMigrations,
-    requestsMigrations,
-    pluginStorageMigrations,
-    savedBranchesMigrations,
-  ], { ...cfg.storage, diagnostic: (message) => diagnostic("info", message) });
+  const instance = instances.default;
   const sources: FrameSource[] = [...options.sources ?? []];
+  let preparedStore: OtkDb | undefined;
   let terminals: TerminalHost | undefined;
   let terminalSockets: TerminalMux | undefined;
-  let coreOwnsResources = false;
+  let core: CoreServer | undefined;
+  type Attempt = (release: () => unknown) => Promise<void>;
+  // Owned by composition until passed to startCore, which joins its own rollback.
+  let rollbackPrepared: ((attempt: Attempt) => Promise<void>) | undefined =
+    async (attempt) => {
+      for (const source of sources.reverse()) {
+        await attempt(() => source.close?.());
+      }
+      await attempt(() => instance.stop());
+      await attempt(() => preparedStore?.close());
+    };
   try {
+    const store = preparedStore = new OtkDb(cfg.state.path, [
+      prefsMigrations,
+      frecencyMigrations,
+      projectsMigrations,
+      programsMigrations,
+      checkoutsMigrations,
+      tasksMigrations,
+      seenMigrations,
+      finishesMigrations,
+      projectTemplatesMigrations,
+      permissionMigrations,
+      sessionReferenceMigrations,
+      requestsMigrations,
+      pluginStorageMigrations,
+      savedBranchesMigrations,
+    ], {
+      ...cfg.storage,
+      diagnostic: (message) => diagnostic("info", message),
+    });
+    const backend = instance.harness;
     options.signal?.throwIfAborted();
     await options.upgrade?.(store);
     options.signal?.throwIfAborted();
@@ -148,7 +164,7 @@ export async function startApplication(
     const prefs = new Prefs(store, prefsOptions);
     const index = options.index ?? new IndexStore();
     const rpc = new RpcRegistry(
-      backend,
+      () => instances.default.harness,
       store,
       options.interactive,
       (id) => index.getMetadata(id),
@@ -309,11 +325,9 @@ export async function startApplication(
       async (id, signal) =>
         (await rpc.context.sessionDirectories([id], signal))[id],
     );
-    // startCore assumes ownership of sources/storage, including failed startup.
-    coreOwnsResources = true;
-    const core = await startCore({
+    const starting = startCore({
       cfg,
-      backend,
+      instances,
       store,
       prefs,
       rpc,
@@ -329,18 +343,20 @@ export async function startApplication(
       terminals: terminalSockets,
       inlineImages,
     });
+    rollbackPrepared = undefined;
+    const serving = core = await starting;
     const principal = () => cfg.auth.username.toLowerCase() || "local";
     inbox.operationAttention(
-      (target) => core.requests.operation(principal(), target),
-      () => core.requests.operationTargets(principal()),
+      (target) => serving.requests.operation(principal(), target),
+      () => serving.requests.operationTargets(principal()),
       (changed) =>
-        core.requests.listenOperations((owner, target) => {
+        serving.requests.listenOperations((owner, target) => {
           if (owner === principal()) changed(target);
         }),
     );
     let stopping: Promise<void> | undefined;
     return {
-      ...core,
+      ...serving,
       stop: () =>
         stopping ??= (async () => {
           const failures: unknown[] = [];
@@ -349,7 +365,7 @@ export async function startApplication(
               () => terminalSockets!.stop(),
               () => terminals!.tracking.stop(),
               () => inbox.stopDependencies(),
-              () => core.stop(),
+              () => serving.stop(),
               () => terminals!.stop(),
             ]
           ) {
@@ -366,29 +382,17 @@ export async function startApplication(
     };
   } catch (error) {
     const failures: unknown[] = [error];
-    for (
-      const release of [() => terminalSockets?.stop(), () => terminals?.stop()]
-    ) {
+    const attempt: Attempt = async (release) => {
       try {
         await release();
       } catch (failure) {
         failures.push(failure);
       }
-    }
-    if (!coreOwnsResources) {
-      for (const source of sources.reverse()) {
-        try {
-          source.close?.();
-        } catch (failure) {
-          failures.push(failure);
-        }
-      }
-      try {
-        store.close();
-      } catch (failure) {
-        failures.push(failure);
-      }
-    }
+    };
+    await attempt(() => terminalSockets?.stop());
+    await attempt(() => terminals?.stop());
+    await rollbackPrepared?.(attempt);
+    await attempt(() => core?.stop());
     if (failures.length > 1) {
       throw new AggregateError(failures, "Application composition failed", {
         cause: error,
