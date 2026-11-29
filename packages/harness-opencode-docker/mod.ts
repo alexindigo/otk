@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-export { dockerConfig } from "./config.ts";
-export type { DockerConfig } from "./config.ts";
-export { loadContainerTemplates } from "./template.ts";
+export {
+  createDockerProfile,
+  dockerConfig,
+  dockerConfigForProfile,
+  dockerDigestPath,
+  legacyDockerProfile,
+  loadContainerTemplates,
+  loadDockerProfile,
+} from "./config.ts";
+export type { DockerConfig, DockerProfile } from "./config.ts";
 export type { ContainerTemplate, LoadedContainerTemplate } from "./template.ts";
 export { SHIPPED_TEMPLATE } from "./templates.ts";
 export { createDockerHarness } from "./harness.ts";

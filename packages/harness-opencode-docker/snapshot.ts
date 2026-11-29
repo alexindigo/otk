@@ -3,8 +3,9 @@ import { dirname, join } from "@std/path";
 import {
   type DockerConfig,
   type DockerEnvironment,
-  dockerProfile,
+  dockerLocations,
   resolveDockerConfig,
+  templateOf,
 } from "./config.ts";
 import { writePrivate } from "./registration.ts";
 import { validateContainerTemplate } from "./template.ts";
@@ -26,7 +27,10 @@ export interface LaunchSnapshot {
 export const snapshotFile = (data: string) => join(data, "otk/launch.json");
 
 export async function loadSnapshot(
-  profile: Pick<DockerConfig, "data" | "home" | "instance" | "releases">,
+  profile: Pick<
+    DockerConfig,
+    "data" | "home" | "instance" | "releases" | "install"
+  >,
 ): Promise<LaunchSnapshot | undefined> {
   const path = snapshotFile(profile.data);
   try {
@@ -60,9 +64,9 @@ export async function loadSnapshot(
       profile.instance,
       { HOME: home },
     );
-    const { data, releases } = profile;
+    const { data, releases, install } = profile;
     return {
-      config: { ...config, data, releases },
+      config: { ...config, data, releases, ...(install ? { install } : {}) },
       id,
       port,
       containerPort,
@@ -91,13 +95,6 @@ export function saveSnapshot(snapshot: LaunchSnapshot): Promise<void> {
   );
 }
 
-function templateOf(
-  { instance: _, home: _home, data: _data, releases: _cache, ...template }:
-    DockerConfig,
-) {
-  return template;
-}
-
 /** An immutable Podman label binds the container to the recipe that launched it. */
 export async function launchFingerprint(
   { config, port, containerPort, password }: LaunchSnapshot,
@@ -122,5 +119,5 @@ export async function recordedDockerConfig(
   instance: string,
   env: DockerEnvironment,
 ): Promise<DockerConfig | undefined> {
-  return (await loadSnapshot(dockerProfile(instance, env)))?.config;
+  return (await loadSnapshot(dockerLocations(instance, env)))?.config;
 }

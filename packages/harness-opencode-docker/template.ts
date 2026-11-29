@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { join } from "@std/path";
 import { parse } from "@std/toml";
-import {
-  type DockerConfig,
-  dockerConfig,
-  type DockerEnvironment,
-} from "./config.ts";
+import type { DockerEnvironment } from "./config.ts";
 import { OPENCODE_VERSION, SHIPPED_TEMPLATE } from "./templates.ts";
 
 export interface ReleaseArtifact {
@@ -29,7 +25,7 @@ export interface ContainerTemplate {
 }
 
 export type LoadedContainerTemplate =
-  | { readonly name: string; readonly config: DockerConfig }
+  | { readonly name: string; readonly template: ContainerTemplate }
   | { readonly name: string; readonly error: string };
 
 const reserved = new Set([
@@ -166,9 +162,9 @@ function parseTemplate(source: string): unknown {
   }
 }
 
-export async function loadContainerTemplates(
-  instance: string,
+export async function readContainerTemplates(
   env: DockerEnvironment,
+  prepare: (template: ContainerTemplate) => Promise<ContainerTemplate>,
 ): Promise<LoadedContainerTemplate[]> {
   const read = async (
     name: string,
@@ -177,10 +173,8 @@ export async function loadContainerTemplates(
     try {
       return {
         name,
-        config: await dockerConfig(
+        template: await prepare(
           validateContainerTemplate(await source(), name),
-          instance,
-          env,
         ),
       };
     } catch (error) {

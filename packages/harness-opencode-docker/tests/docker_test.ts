@@ -700,6 +700,7 @@ for (
   const mismatch of [
     "instance",
     "data",
+    "install",
     "ID",
     "bind",
     "registration",
@@ -740,7 +741,9 @@ for (
       await first.core.start(sink);
       await first.core.stop();
       wrongPort = mismatch === "port";
-      if (mismatch === "instance" || mismatch === "data") {
+      if (
+        mismatch === "instance" || mismatch === "data" || mismatch === "install"
+      ) {
         container.Config.Labels[`otk.${mismatch}`] = "wrong";
       }
       if (mismatch === "ID") container.Id = oldID;
