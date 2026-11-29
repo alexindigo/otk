@@ -4,12 +4,12 @@ import {
   createRequestMetadata,
   messagePolicy,
   PROTOCOL_VERSION,
-  welcomeCapabilities,
 } from "@otk/protocol";
 import type {
   CapabilityName,
   ClientFrame,
   ClientRequestPolicy,
+  HarnessRoster,
   MessagePolicy,
   RequestControl,
   ServerFrame,
@@ -30,6 +30,7 @@ import { authStatus, discoveryFailure } from "./discovery.ts";
 import { actionFeedback } from "./failure-features.ts";
 import { RequestLifetimes } from "./request-lifetime.ts";
 import type { SidecarState } from "./sidecars.ts";
+import { acceptHarnesses, instance, updateHarnesses } from "./harnesses.ts";
 import { ReloadRefused } from "./reload.ts";
 import { afterDelay } from "./clock.ts";
 import {
@@ -49,7 +50,13 @@ import {
 
 export type ConnectionInput = Pick<
   SidecarState,
-  "label" | "status" | "harness" | "error" | "feedback" | "continuity"
+  | "label"
+  | "status"
+  | "harness"
+  | "error"
+  | "feedback"
+  | "continuity"
+  | "roster"
 >;
 export type ConnectionLightState =
   | "updated"
@@ -58,6 +65,19 @@ export type ConnectionLightState =
   | "reconnecting"
   | "disconnected"
   | "error";
+/** Partial native outages must not read as a lost OTK transport. */
+export function unavailableHarnesses(connection?: ConnectionInput): string {
+  const targets = connection?.roster?.instances;
+  if (connection?.status !== "connected" || !targets || targets.length < 2) {
+    return "";
+  }
+  const unavailable = targets.filter((target) => target.status !== "connected");
+  return unavailable.length > 0 && unavailable.length < targets.length
+    ? `Unavailable agent services: ${
+      unavailable.map((target) => target.label).join(", ")
+    }`
+    : "";
+}
 /** Both links must be healthy. Session work/attention never enters this owner. */
 export function connectionState(
   connection?: ConnectionInput,
@@ -76,6 +96,7 @@ export function connectionState(
     connection.error || connection.status === "login required" ||
     connection.status === "setup required"
   ) return "error";
+  if (unavailableHarnesses(connection)) return "connected";
   if (
     connection.status === "reconnecting" ||
     connection.harness === "reconnecting"
@@ -95,6 +116,7 @@ export type ConnectionState =
   | "client outdated"
   | "protocol mismatch";
 export interface ConnectionSink {
+  harnesses?(value: HarnessRoster): void;
   defaults?(value: PublicDefaults): void;
   continuity?(state: ServerContinuity): void;
   status(
@@ -159,7 +181,7 @@ export class SidecarConnection {
       scope,
       entry,
       (owned) =>
-        this.supports("permissions")
+        this.supports("permissions", entry(scope)?.owner)
           ? this.rpc.call("permission.list", { sessionID: scope }, owned)
           : Promise.resolve([]),
       this.messages,
@@ -186,8 +208,7 @@ export class SidecarConnection {
   #stopped = false;
   #welcomed = false;
   #subscriptions = new Set<string>();
-  #capabilities = new Set<CapabilityName>();
-  #containerTerminal?: import("@otk/protocol").ContainerTerminalStatus;
+  #harnesses?: HarnessRoster;
   #terminalStatusListeners = new Set<
     (
       status: import("@otk/protocol").ContainerTerminalStatus | undefined,
@@ -199,8 +220,23 @@ export class SidecarConnection {
     ) => void,
   ): () => void {
     this.#terminalStatusListeners.add(listener);
-    listener(this.#containerTerminal);
+    listener(this.containerTerminal());
     return () => this.#terminalStatusListeners.delete(listener);
+  }
+  containerTerminal(
+    target?: string,
+  ): import("@otk/protocol").ContainerTerminalStatus | undefined {
+    return this.supports("containerTerminal", target)
+      ? instance(this.#harnesses, target)?.containerTerminal
+      : undefined;
+  }
+  harnessReady(target?: string): boolean {
+    return this.#welcomed &&
+      instance(this.#harnesses, target)?.status === "connected";
+  }
+  #publishHarnesses(value: HarnessRoster): void {
+    this.#harnesses = value;
+    this.sink.harnesses?.(value);
   }
   #messages?: MessagePolicy;
   #attachments?: import("@otk/protocol").AttachmentPolicy;
@@ -405,8 +441,10 @@ export class SidecarConnection {
     }
     this.#socket.send(JSON.stringify(frame));
   }
-  supports(capability: CapabilityName): boolean {
-    return this.#welcomed && this.#capabilities.has(capability);
+  supports(capability: CapabilityName, target?: string): boolean {
+    return this.#welcomed &&
+      (instance(this.#harnesses, target)?.capabilities.includes(capability) ??
+        false);
   }
   subscribe(sessionID: string, enabled: boolean): void {
     if (enabled) this.#subscriptions.add(sessionID);
@@ -525,13 +563,13 @@ export class SidecarConnection {
             this.#refuseAttachment("protocol", facts);
             return;
           }
-          let capabilities: Set<CapabilityName>;
+          let harnesses: HarnessRoster;
           try {
             if (
               typeof frame.sidecar?.instance !== "string" ||
               typeof frame.requests?.window?.id !== "string"
             ) throw new TypeError();
-            capabilities = new Set(welcomeCapabilities(frame));
+            harnesses = acceptHarnesses(frame);
             this.#messages = messagePolicy(frame.messages);
             this.#attachments = frame.attachments;
             this.#policy = clientRequestPolicyFrom(frame.requests.policy);
@@ -548,7 +586,7 @@ export class SidecarConnection {
           attachment.confirmsViews = frame.viewAcknowledgements;
           if (!current()) return;
           this.#welcomed = true;
-          this.#capabilities = capabilities;
+          this.#publishHarnesses(harnesses);
           this.http.policy(this.#policy);
           this.#reconcileView();
           for (const id of this.#subscriptions) {
@@ -584,15 +622,24 @@ export class SidecarConnection {
           frame.t === "index.patch"
         ) return;
         this.rpc.receive(frame);
-        if (frame.t === "harness" && frame.state !== "connected") {
-          this.attention.resetPermissionScopes();
-        }
-        if (frame.t === "harness") {
-          this.#containerTerminal = this.supports("containerTerminal")
-            ? frame.containerTerminal
-            : undefined;
-          for (const listener of this.#terminalStatusListeners) {
-            listener(this.#containerTerminal);
+        if (frame.t === "harness" && this.#harnesses) {
+          const before = this.#harnesses;
+          const next = updateHarnesses(before, frame);
+          if (next !== before) {
+            const target = instance(next, frame.target?.id)!;
+            if (target.status !== "connected") {
+              this.attention.resetPermissionScopes((scope, lookup) =>
+                (lookup(scope)?.owner ??
+                  (next.instances.length === 1 ? next.default : undefined)) ===
+                  target.id
+              );
+            }
+            this.#publishHarnesses(next);
+            if (target.id === next.default) {
+              for (const listener of this.#terminalStatusListeners) {
+                listener(this.containerTerminal());
+              }
+            }
           }
         }
         const accepted = this.sink.frame(frame);

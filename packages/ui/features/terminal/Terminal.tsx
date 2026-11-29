@@ -212,7 +212,7 @@ function TerminalContent(
     model.createContainer,
     undefined,
     () =>
-      model.state.containerTerminal ?? {
+      model.containerTerminal() ?? {
         available: false,
         reason: "This session does not support container terminals.",
         hidden: true,
@@ -354,7 +354,7 @@ function TerminalContent(
             >
               <PlusIcon />
             </ActionButton>
-            <Show when={model.state.containerTerminal}>
+            <Show when={model.containerTerminal()}>
               <ActionButton
                 action={createContainer}
                 class="otk-icon-button"
@@ -500,6 +500,8 @@ function OpenTerminal(
     props.box,
     undefined,
     reportOperation && { target, report: reportOperation },
+    shell.containerTerminal &&
+      (() => shell.containerTerminal?.(props.sidecarId, props.sessionID)),
   );
   onSettled(() => {
     void model.start();

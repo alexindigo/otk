@@ -3,6 +3,7 @@ import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
+import type { HarnessState } from "@otk/protocol";
 
 /** A durable owner wins even if it is unavailable. Only the singleton can
  * serve a key ahead of index admission; the ID's codec is never a selector. */
@@ -32,6 +33,7 @@ export function resolveSessionInstance(
 type InstanceIdentity = Readonly<{
   id: string;
   kind: string;
+  label?: string;
   pluginNamespace?: string;
   upgradeOwner?: string | null;
 }>;
@@ -50,6 +52,7 @@ type ResourceStatus = "attempted" | "started";
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
+  connectionState: HarnessState = "connecting";
   #generation = 0;
   #publicationsRetired = false;
   #status: InstanceStatus = "idle";

@@ -256,11 +256,17 @@ test(
       });
       server.onMessage((message) => {
         const frame = JSON.parse(message.toString());
+        const withoutPrompt = (names: string[]) =>
+          names.filter((name) => name !== "prompt");
         if (frame.t === "welcome") {
-          frame.sidecar.harness.capabilities = frame.sidecar.harness
-            .capabilities.filter((capability: string) =>
-              capability !== "prompt"
-            );
+          frame.sidecar.harness.capabilities = withoutPrompt(
+            frame.sidecar.harness.capabilities,
+          );
+          for (const target of frame.roster?.instances ?? []) {
+            target.capabilities = withoutPrompt(target.capabilities);
+          }
+        } else if (frame.t === "harness" && frame.target) {
+          frame.target.capabilities = withoutPrompt(frame.target.capabilities);
         }
         socket.send(JSON.stringify(frame));
       });

@@ -66,6 +66,7 @@ export function createTerminalPanel(
   box?: TerminalBox,
   rendererFactory = createTerminalRenderer,
   operations?: { target: FailureTarget; report: OperationReportPort },
+  containerStatus?: () => ContainerTerminalStatus | undefined,
 ) {
   const terminals = new SessionTerminals(
     terminalSocketFor(connection),
@@ -83,11 +84,12 @@ export function createTerminalPanel(
     error: "" as FailureValue,
   });
   const panes = new Map<string, Pane>();
-  const stopContainerStatus = connection.onContainerTerminal?.((status) =>
-    store.update((state) => {
-      state.containerTerminal = status;
-    })
-  );
+  const stopContainerStatus = !containerStatus &&
+    connection.onContainerTerminal?.((status) =>
+      store.update((state) => {
+        state.containerTerminal = status;
+      })
+    );
   let alive = true,
     started = false,
     wasLoading = false,
@@ -292,7 +294,13 @@ export function createTerminalPanel(
     title,
     select,
     create: () => create(true),
-    createContainer: () => create(true, "container"),
+    containerTerminal: () =>
+      containerStatus ? containerStatus() : store.state.containerTerminal,
+    createContainer: () =>
+      (containerStatus ? containerStatus() : store.state.containerTerminal)
+          ?.available
+        ? create(true, "container")
+        : Promise.resolve(),
     target: (id?: string) =>
       terminals.state.list.find((item) => item.id === id)?.target,
     focus,
@@ -395,7 +403,7 @@ export function createTerminalPanel(
       alive = false;
       intent = undefined;
       unlisten();
-      stopContainerStatus?.();
+      if (stopContainerStatus) stopContainerStatus();
       stopRuns?.();
       stopTheme();
       terminals.dispose();

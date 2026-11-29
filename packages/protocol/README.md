@@ -394,6 +394,15 @@ the original feature-owned legacy contributions; explicit empty/subset lists
 remain authoritative. New extensions are never implicitly available on legacy
 servers.
 
+The optional welcome `roster` names the default and declares each harness
+instance separately. Every declaration uses the same feature-owned capability
+names, without expressing readiness as support. A `harness.target` replacement
+updates just that declaration; the top-level state and terminal status still
+describe the default for older peers. `sidecar.instance` remains the OTK boot
+identity, not a harness ID. The roster is authenticated; public health and page
+bootstrap keep their existing default-harness identity. Old welcomes with no
+roster retain the original omitted/empty capability distinction.
+
 The optional `sessionActions` capability owns title and deletion mutations
 through `rename(sessionID, title)` / `session.rename` and `remove(sessionID)` /
 `session.delete`. It is explicitly advertised and never inferred from a legacy
@@ -409,6 +418,12 @@ sequential parts under an equal session digest revision. Metadata writes and
 digest writes have separate owners over the same identity. Optional `digests`
 contributes owner-scoped priority hints, never a catalog filter or a legacy
 capability promise.
+
+Optional session `owner` is the admitting instance, stable independently of
+which instance is placed at the session's directory now. Catalog watches, demand
+and refresh may name the captured instance; catalog publications carry that
+instance when needed to disambiguate equal directories. Model favorites continue
+to be portable provider/model references, not scoped catalog entries.
 
 `sessionActions.fork(sessionID, through?)` / `session.fork` creates a new
 session through the supplied message (inclusive). Without a boundary it copies

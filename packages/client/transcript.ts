@@ -806,11 +806,12 @@ export function createTranscript(
             abort.signal,
           );
         } else {
-          const questions = sidecar.supports("questions")
-            ? await sidecar.rpc.call("question.list", {
-              sessionID: target.sessionID,
-            }, abort.signal)
-            : [];
+          const questions =
+            sidecar.supports("questions", requestEntry(target.sessionID)?.owner)
+              ? await sidecar.rpc.call("question.list", {
+                sessionID: target.sessionID,
+              }, abort.signal)
+              : [];
           if (!valid()) return;
           setState((draft) => {
             requests.replace(

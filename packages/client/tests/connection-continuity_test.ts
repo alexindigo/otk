@@ -12,6 +12,127 @@ import { SidecarConnection } from "../connection.ts";
 import { ReloadRefused } from "../reload.ts";
 import type { ServerContinuity } from "../server-continuity.ts";
 
+Deno.test("target capability and readiness survive a sibling reconnect", async () => {
+  let send!: (value: unknown) => void;
+  let open!: () => void;
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, {
+    fetcher: bootstrapFetch(),
+    socket() {
+      const socket = {
+        close() {},
+        send() {},
+        readyState: WebSocket.OPEN,
+      } as unknown as WebSocket;
+      open = () => socket.onopen!(new Event("open"));
+      send = (value) =>
+        socket.onmessage!(
+          new MessageEvent("message", {
+            data: JSON.stringify(value),
+          }),
+        );
+      return socket;
+    },
+  });
+  const supports = connection.supports.bind(connection) as (
+    capability: "prompt" | "sessionActions",
+    instance: string,
+  ) => boolean;
+  try {
+    await connection.connect();
+    open();
+    send({
+      t: "welcome",
+      protocol: PROTOCOL_VERSION,
+      messages: fixtureMessagePolicy,
+      requests: fixtureRequests(),
+      sidecar: {
+        build: "test",
+        instance: "boot",
+        version: "test",
+        harness: {
+          kind: "test",
+          version: "1",
+          url: "",
+          capabilities: ["prompt"],
+        },
+      },
+      roster: {
+        default: "a",
+        instances: [
+          {
+            id: "a",
+            kind: "test",
+            version: "1",
+            label: "A",
+            status: "connected",
+            capabilities: ["prompt"],
+          },
+          {
+            id: "b",
+            kind: "test",
+            version: "1",
+            label: "B",
+            status: "connected",
+            capabilities: ["sessionActions"],
+          },
+        ],
+      },
+    });
+    assert(supports("prompt", "a"));
+    assert(!supports("prompt", "b"));
+    assert(supports("sessionActions", "b"));
+    assert(!supports("prompt", "unknown"));
+    assert(connection.harnessReady("b"));
+    const reads = { a: 0, b: 0 };
+    const lookup = (id: string) => ({ owner: id });
+    const inventory = (id: "a" | "b") =>
+      connection.attention.readPermissions(
+        id,
+        lookup,
+        () => {
+          reads[id]++;
+          return Promise.resolve([{
+            id,
+            sessionID: id,
+            kind: "read",
+            title: "Read",
+            patterns: [],
+            alwaysPatterns: [],
+            detail: { kind: "generic", summary: "Read" },
+            time: 1,
+          }]);
+        },
+        fixtureMessagePolicy,
+      );
+    await inventory("a");
+    await inventory("b");
+    send({
+      t: "harness",
+      state: "connected",
+      target: {
+        id: "b",
+        kind: "test",
+        version: "1",
+        label: "B",
+        status: "reconnecting",
+        capabilities: ["sessionActions"],
+      },
+    });
+    assert(supports("prompt", "a"));
+    assert(supports("sessionActions", "b"), "support is not readiness");
+    assert(connection.harnessReady("a"));
+    assert(!connection.harnessReady("b"));
+    await inventory("a");
+    await inventory("b");
+    assertEquals(reads, { a: 1, b: 2 });
+  } finally {
+    connection.stop();
+  }
+});
+
 Deno.test("one grace timer across refused socket attempts, with welcome and Reload owned by the connection", async () => {
   for (const local of [true, false]) {
     const clock = new ManualClock();

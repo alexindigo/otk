@@ -9,6 +9,7 @@ import {
   elapsed,
   LOCAL_SIDECAR,
   type SidecarState,
+  unavailableHarnesses,
 } from "@otk/client";
 import Form, { FormInput } from "./Form.tsx";
 import TimeText from "./TimeText.tsx";
@@ -95,6 +96,9 @@ export default function Settings(props: {
                 </header>
                 <p>{sidecar().baseUrl || "Serving server · relative /api/"}</p>
                 <ConnectionBadge sidecar={sidecar()} label={false} />
+                <Show when={unavailableHarnesses(sidecar())}>
+                  {(notice) => <p>{notice()}</p>}
+                </Show>
                 <Show when={sidecar().status === "login required"}>
                   <div class="otk-sidecar-auth">
                     <Login

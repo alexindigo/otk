@@ -99,6 +99,8 @@ export interface CatalogDemand {
 }
 interface CatalogLocation {
   directory: string;
+  /** A captured lease target, independent of later view changes. */
+  instance?: string;
   /** A pre-session picker may share a directory with the current composer. */
   placement?: true;
 }
