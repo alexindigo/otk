@@ -15,7 +15,11 @@ import type {
 } from "../requests/types.ts";
 import type { OwnershipMap, SessionAdmission } from "../index/ownership.ts";
 import { SessionReads } from "../index/session-reads.ts";
-import { type InstanceRegistry, resolveSessionInstance } from "../instances.ts";
+import {
+  type InstanceRegistry,
+  type InstanceRuntime,
+  resolveSessionInstance,
+} from "../instances.ts";
 
 export interface SessionTarget {
   readonly harness: Harness;
@@ -31,6 +35,7 @@ export interface RpcContext {
   readonly sessionAdmission?: SessionAdmission;
   readonly sessionReads: SessionReads;
   sessionTarget(sessionID: string): SessionTarget;
+  instanceTargets(): SessionTarget[];
   sessionMetadata?(sessionID: string): IndexMetadata | undefined;
   sessionDirectory(sessionID: string): Promise<string>;
   sessionDirectories(
@@ -101,12 +106,25 @@ export class RpcRegistry {
       },
       store,
       sessionTarget: (id) => this.#target(id),
+      instanceTargets: () =>
+        this.#sessions
+          ? [...this.#sessions.instances.values()].map((instance) =>
+            this.#instanceTarget(instance)
+          )
+          : [{
+            harness: this.context.harness,
+            sessionAdmission: this.sessionAdmission,
+          }],
       sessionMetadata: (id) => this.metadata?.(id),
       sessionDirectories: (ids, signal) => this.#directories(ids, signal),
       sessionDirectory: async (id) => (await this.#directories([id]))[id],
     };
   }
   bindSessions(instances: InstanceRegistry, ownership: OwnershipMap): void {
+    if (
+      this.#sessions?.instances === instances &&
+      this.#sessions.ownership === ownership
+    ) return;
     this.#sessions = { instances, ownership };
     this.sessionAdmission = ownership.scope(instances.default.publication());
     this.#sessionReads = new SessionReads(
@@ -137,9 +155,12 @@ export class RpcRegistry {
       );
       throw failure;
     }
+    return this.#instanceTarget(instance);
+  }
+  #instanceTarget(instance: InstanceRuntime): SessionTarget {
     return {
       harness: instance.harness,
-      sessionAdmission: ownership.scope(instance.publication()),
+      sessionAdmission: this.#sessions!.ownership.scope(instance.publication()),
     };
   }
   async #directories(
@@ -171,6 +192,8 @@ export class RpcRegistry {
     method: M,
     definition: RpcDefinition<P, RpcResult<M>>,
   ): void {
+    // An absent optional method on a singleton must not reserve its name.
+    if (!this.#supports(definition.legacyCapability)) return;
     if (this.#handlers.has(method)) {
       throw new HarnessError("method", `Method already registered: ${method}`);
     }
@@ -272,8 +295,11 @@ export class RpcRegistry {
     );
   }
   #available(method: string): boolean {
-    const capability = this.#legacyCapabilities.get(method);
+    return this.#supports(this.#legacyCapabilities.get(method));
+  }
+  #supports(capability?: CapabilityName): boolean {
     return !capability || (this.#sessions?.instances.size ?? 1) > 1 ||
+      this.capabilities.has(capability) ||
       !!this.context.harness.capabilities[capability];
   }
   prepare(method: string, value: unknown): PreparedRequest {

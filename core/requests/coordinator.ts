@@ -1077,6 +1077,7 @@ export class RequestCoordinator {
       owners.delete(recipient);
       if (!owners.size) this.#leases.delete(key);
     };
+    const view = entry.view;
     const lifetime: RequestLifetime = {
       id: JSON.stringify([
         recipient.lease.id,
@@ -1085,7 +1086,7 @@ export class RequestCoordinator {
       ]),
       signal: controller.signal,
       publish: recipient.lease.publish,
-      view: recipient.lease.view,
+      view: view ? () => view : undefined,
       entries: recipient.lease.entries,
       defer(release) {
         if (controller.signal.aborted) release();
