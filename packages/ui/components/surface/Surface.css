@@ -72,6 +72,9 @@
   --surface-content-inset: var(--composer-content-inset, var(--space-4));
   --surface-slot-inset: 0px;
 }
+.otk-surface-composer .otk-surface-actions {
+  --pill-inset: var(--surface-action-pill-inset, var(--item-inset));
+}
 .otk-surface-menu > .otk-surface-body,
 .otk-surface-menu > .otk-surface-scroll > .otk-surface-body {
   padding: 0;

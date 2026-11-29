@@ -43,11 +43,12 @@ export default function ComposerTakeovers(
   });
   const link = () => sessionComposerLink(entities(), session.sessionID());
   const available = () => takeovers.available(session.supports);
-  const active = () =>
-    available().some((item) => item.active?.(session) ?? true);
+  const activeTakeovers = createMemo(() =>
+    available().filter((item) => item.active?.(session) ?? true)
+  );
+  const active = () => activeTakeovers().length > 0;
   const suspended = () => active() || !!props.suspended;
-  const first = () =>
-    available().find((item) => item.active?.(session) ?? true)?.id;
+  const first = () => activeTakeovers()[0]?.id;
   const hasComposer = () => !!props.children;
   // Public layout state: the session pane may center its empty prompt, but
   // an active takeover is session content and occupies the docked slot.
@@ -64,7 +65,13 @@ export default function ComposerTakeovers(
       <Show
         when={hasComposer() || active() || link() !== "none"}
       >
-        <div class="otk-composer-dock" data-composer-layout={layout()}>
+        <div
+          class="otk-composer-dock"
+          data-composer-layout={layout()}
+          data-composer-stacked={activeTakeovers().length > 1
+            ? "true"
+            : undefined}
+        >
           <div class="otk-composer-activity-slot">
             <div
               class="otk-composer-activity"

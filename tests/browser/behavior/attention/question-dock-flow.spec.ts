@@ -34,6 +34,7 @@ async function geometry(page: Page) {
         ? Math.max(0, last.bottom - boundary, port.top - last.top)
         : Infinity,
       height: takeover.height,
+      dockHeight: dock.height,
       viewHeight: view.getBoundingClientRect().height,
     };
   }, latest);
@@ -51,6 +52,8 @@ async function expectVisibleTail(page: Page) {
   expect.soft(probe.height, "takeover cap").toBeLessThanOrEqual(
     probe.viewHeight / 2 + 1,
   );
+  expect.soft(probe.dockHeight, "composer dock including its chrome")
+    .toBeLessThanOrEqual(probe.viewHeight / 2 + 1);
 }
 
 for (const width of [1280, 420]) {

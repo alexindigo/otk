@@ -664,7 +664,15 @@ Deno.test("UI convention: framed composer rows borrow their owner's inline inset
     dock.find((r) => r.selector === ".otk-composer-dock")?.declarations.get(
       "--composer-content-inset",
     ),
-    "var(--space-4)",
+    "var(--composer-compact-inset,var(--space-4))",
+  );
+  assertEquals(
+    dock.filter((rule) => rule.declarations.has("--composer-compact-inset"))
+      .map((rule) => [
+        rule.selector,
+        rule.declarations.get("--composer-compact-inset"),
+      ]),
+    [['.otk-composer-dock[data-composer-layout="takeover"]', "var(--space-2)"]],
   );
   assertEquals(
     dock.find((r) => r.selector === ".otk-composer-activity")?.declarations.get(

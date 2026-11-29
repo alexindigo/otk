@@ -119,6 +119,9 @@ test.describe("reconnecting capabilities", () => {
     await page.locator("textarea[name=question-answer]").fill(
       "Keep question answer",
     );
+    const question = page.locator(".otk-question-dock");
+    await expect(question.getByRole("button", { name: "Send answer" }))
+      .toBeInViewport({ ratio: 1 });
     await state.controller.call("scenario", {
       lease: state.lease.lease,
       action: "stop",
