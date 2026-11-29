@@ -45,6 +45,7 @@ async function application(
     root?: string;
     failStart?: boolean;
     indexed?: boolean;
+    containerOwners?: boolean;
     removed?: Set<string>;
     environment?: Record<string, string>;
     beforeIdentities?: (ids: readonly string[]) => Promise<void>;
@@ -117,6 +118,47 @@ async function application(
         Promise.reject(new Error("No transcript requested by terminal tests")),
     },
   };
+  const container = (name: string, id: string): Harness => ({
+    core: {
+      ...backend.core,
+      start(sink) {
+        sink.connection("connected");
+        sink.indexReset([metadata(id)]);
+        return Promise.resolve();
+      },
+      identities: (ids) =>
+        Promise.resolve(
+          ids.includes(id) ? [{ id, directory: root }] : [],
+        ),
+    },
+    capabilities: {
+      containerTerminal: {
+        status: () => ({ available: true }),
+        launch: (directory) => ({
+          argv: [
+            "/bin/bash",
+            "-c",
+            'export FIXTURE_HOSTNAME=$1; hostname() { echo "$FIXTURE_HOSTNAME"; }; export -f hostname; cd "$2" && exec bash --noprofile --norc',
+            "fixture",
+            name,
+            directory,
+          ],
+        }),
+      },
+    },
+  });
+  const instances = options.containerOwners
+    ? new InstanceRegistry(
+      { id: "other", kind: "external" },
+      container("fake-other", A),
+    )
+    : InstanceRegistry.standalone(backend);
+  const second = options.containerOwners
+    ? instances.add(
+      { id: "p-second", kind: "external" },
+      container("fake-second", B),
+    )
+    : undefined;
   const environment: Record<string, string> = {
     ...Deno.env.toObject(),
     SHELL: "/bin/bash",
@@ -127,10 +169,11 @@ async function application(
   if (options.unavailable) environment.OTK_PTY_BIN = join(root, "missing-pty");
   const app = await startApplication(
     settings,
-    InstanceRegistry.standalone(backend),
+    instances,
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
     { environment },
   );
+  if (second) assert(app.ownership.scope(second.publication()).claim(B));
   const remove = (id: string) => {
     removed.add(id);
     app.index.applyDigest({
@@ -167,6 +210,75 @@ async function application(
     remove,
   };
 }
+
+test("same checkout container terminals follow their owner while host tabs stay shared", async () => {
+  const app = await application({ containerOwners: true });
+  const { conn } = await rpc(app.url);
+  const size = { cols: 80, rows: 24 };
+  const a = await conn.rpc.call("terminal.create", {
+    sessionID: A,
+    target: "container",
+    ...size,
+  });
+  const b = await conn.rpc.call("terminal.create", {
+    sessionID: B,
+    target: "container",
+    ...size,
+  });
+  const host = await conn.rpc.call("terminal.create", {
+    sessionID: A,
+    ...size,
+  });
+  const socket = await Probe.open(app.url);
+  await socket.attach(1, a.id, A);
+  await socket.attach(2, b.id, B);
+  await socket.attach(3, host.id, B);
+  const actualHost = await new Deno.Command("hostname").output();
+  assert(actualHost.success);
+  for (
+    const [channel, hostname] of [[1, "fake-other"], [2, "fake-second"], [
+      3,
+      new TextDecoder().decode(actualHost.stdout).trim(),
+    ]] as const
+  ) {
+    socket.input(channel, "hostname; pwd\r");
+    await socket.text(channel, `\n${hostname}\n${app.root}\n`);
+  }
+  assertEquals([Reflect.get(a, "instance"), Reflect.get(b, "instance")], [
+    "other",
+    "p-second",
+  ]);
+  for (
+    const [sessionID, own, foreign, channel] of [[A, a, b, 4], [
+      B,
+      b,
+      a,
+      5,
+    ]] as const
+  ) {
+    assertEquals(
+      (await conn.rpc.call("terminal.list", { sessionID })).map((tab) =>
+        tab.id
+      ),
+      [own.id, host.id],
+    );
+    socket.send({
+      t: "attach",
+      ch: channel,
+      session: sessionID,
+      terminal: foreign.id,
+    });
+    assertEquals((await socket.control("error", channel)).code, "not-found");
+    const failure = await assertRejects(
+      () =>
+        conn.rpc.call("terminal.close", { sessionID, terminalID: foreign.id }),
+      RequestFailure,
+    );
+    assertEquals(failure.failure.code, "not-found");
+    await conn.rpc.call("terminal.close", { sessionID, terminalID: own.id });
+  }
+  await conn.rpc.call("terminal.close", { sessionID: B, terminalID: host.id });
+});
 async function rpc(url: string) {
   let socket: WebSocket | undefined;
   const conn = new SidecarConnection(url, { status() {}, frame() {} }, {

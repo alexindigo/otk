@@ -86,7 +86,12 @@ import { TerminalMux } from "./core/terminals/mux.ts";
 import { InlineImages } from "./core/files/inline-images.ts";
 import { ImageRoots } from "./core/files/image-roots.ts";
 import { terminalDataDirectory } from "./core/terminals/env.ts";
-import { registerTerminals } from "./core/features/terminals.ts";
+import {
+  registerTerminals,
+  terminalScope,
+  terminalTransportFailure,
+} from "./core/features/terminals.ts";
+import { operationDiagnostic } from "./core/requests/failures.ts";
 import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
 import { OwnershipMap } from "./core/index/ownership.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
@@ -347,7 +352,7 @@ export async function startApplication(
       signal: options.signal ?? new AbortController().signal,
       publishRows: cfg.digest.publishrows,
     });
-    registerTerminals(rpc, terminals, backend.capabilities.containerTerminal);
+    registerTerminals(rpc, terminals);
     const home = environment.HOME ?? "";
     const files = new LocalFiles({
       home,
@@ -374,8 +379,10 @@ export async function startApplication(
     inbox.terminalDependencies(terminals.tracking);
     terminalSockets = new TerminalMux(
       terminals,
-      async (id, signal) =>
-        (await rpc.context.sessionDirectories([id], signal))[id],
+      (id, signal) => terminalScope(rpc.context, id, signal),
+      (cause) =>
+        terminalTransportFailure(cause, (id, error) =>
+          operationDiagnostic(diagnostic, "terminal.attach", id, error)),
     );
     const starting = startCore({
       cfg,
@@ -400,8 +407,10 @@ export async function startApplication(
     rollbackPrepared = undefined;
     const serving = core = await starting;
     inbox.operationAttention(
-      (target) => serving.requests.operation(principal(), target),
-      () => serving.requests.operationTargets(principal()),
+      (target) =>
+        serving.requests.operation(principal(), target),
+      () =>
+        serving.requests.operationTargets(principal()),
       (changed) =>
         serving.requests.listenOperations((owner, target) => {
           if (owner === principal()) changed(target);
