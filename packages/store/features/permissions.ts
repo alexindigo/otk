@@ -25,6 +25,7 @@ export interface PermissionRecord {
   reply: "once" | "always" | "reject";
   source: "manual" | "auto";
   owner?: string;
+  /** Omitted when the journal did not capture a deciding rule. */
   rule?: string;
   message?: string;
   time: number;
@@ -259,7 +260,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
         reply: r.reply as PermissionRecord["reply"],
         source: r.source as PermissionRecord["source"],
         owner: r.owner === null ? undefined : String(r.owner),
-        rule: r.rule === null ? undefined : String(r.rule),
+        ...(r.rule === null ? {} : { rule: String(r.rule) }),
         message: r.message === null ? undefined : String(r.message),
         time: Number(r.time),
         outcome: r.outcome as PermissionRecord["outcome"],

@@ -86,7 +86,12 @@ export function userSnapshot(db: Pick<OtkDb, "connection">): UserManifest {
 }
 export function schemaUpgradedManifest(before: UserManifest): UserManifest {
   const result = structuredClone(before);
-  for (const row of result.permission_activity) row.failure = null;
+  for (const row of result.permission_activity) {
+    row.failure = null;
+    // Permissions v3 adds a nullable SQL column, not a historical decision.
+    // The activity reader omits the field when no deciding rule was recorded.
+    row.rule = null;
+  }
   return result;
 }
 export function upgradedManifest(before: UserManifest): UserManifest {
