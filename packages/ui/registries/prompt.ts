@@ -10,7 +10,7 @@ import type {
 import type { Keyboard } from "../keyboard/dispatcher.ts";
 import type { PromptPart } from "@otk/protocol";
 import type { SessionPorts } from "./session.tsx";
-import type { Draft, DraftChange } from "../components/prompt/model.ts";
+import type { Chip, Draft, DraftChange } from "../components/prompt/model.ts";
 
 export type { PromptChoices } from "@otk/client";
 export type { PromptCompletion, PromptSource } from "@otk/client";
@@ -52,9 +52,12 @@ export interface PromptContext extends SessionPorts {
   active(): boolean;
   /** Prompt-owned presentation and admission state. */
   collapsed(): boolean;
-  change(update: DraftChange, caret?: number): Draft;
+  change(
+    update: DraftChange,
+    caret?: number | ((draft: Draft) => number | undefined),
+  ): Draft;
   /** Finish already admitted work against its retained, session-bound draft. */
-  settleDraft(update: DraftChange, caret?: number): Draft;
+  settleDraft: PromptContext["change"];
   selection(): { start: number; end: number };
   caret(): number;
   focus(): void;
@@ -89,6 +92,7 @@ export interface PromptFeature {
   key?(event: KeyboardEvent): boolean;
   paste?(event: ClipboardEvent): void | Promise<void>;
   drop?(files: File[]): void | Promise<void>;
+  openChip?(chip: Chip): void;
   /** Recognize an explicit local command without preparing a native send. */
   localCommand?(draft: Draft): (() => Promise<void>) | undefined;
   submit?(

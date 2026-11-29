@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { Page } from "@playwright/test";
@@ -42,7 +43,7 @@ for (const count of [3, 120] as const) {
         await page.evaluate(() => document.fonts.ready);
         // Activate the fresh headless page through native input before exercising
         // focus/hover (the original 500-call control characterizes this boundary).
-        await page.locator("textarea[name=prompt]").click();
+        await promptBox(page).click();
         const closedRows = await page.locator(".otk-usage-breakdown tbody tr")
           .count();
         for (const [width, height] of [[1280, 720], [800, 600]]) {
@@ -286,7 +287,7 @@ test.describe("real hover intent", () => {
     await page.goto(`${state.url}/#/local/tstv1-core`);
     await expect(page.locator(trigger)).toBeAttached();
     await page.evaluate(() => document.fonts.ready);
-    await page.locator("textarea[name=prompt]").click();
+    await promptBox(page).click();
     await page.evaluate(({ trigger }) => {
       const button = document.querySelector(trigger)!,
         surface = document.getElementById(
@@ -323,7 +324,7 @@ test.describe("real hover intent", () => {
       "hoverTimes.open-hoverTimes.move",
     );
     expect(opened).toBeGreaterThanOrEqual(500);
-    await expect(page.locator("textarea[name=prompt]")).toBeFocused();
+    await expect(promptBox(page)).toBeFocused();
     await page.locator(scroll).hover();
     await hoverInterval(page, 200, true);
     // Resolve the re-entry point before leaving. Locator actionability checks

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 
@@ -14,7 +15,7 @@ test("messages.usage-500-call-lazy-paint", {
     .toBeAttached();
   const samples: number[] = [];
   for (let index = 0; index < 5; index++) {
-    await page.locator("textarea[name=prompt]").click();
+    await promptBox(page).click();
     await expect(page.locator(".otk-usage-breakdown tbody tr")).toHaveCount(0);
     samples.push(
       await page.evaluate(async () => {

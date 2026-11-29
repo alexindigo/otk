@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 import type { TestState } from "./test-state.ts";
 import { observeTranscript } from "./transcript-publication.ts";
@@ -106,7 +107,7 @@ export async function openSession(
     await page.locator(`[data-session="${id}"]`).click();
   }
   await expect(page).toHaveURL(new RegExp(`${id}$`));
-  await expect(page.locator("textarea[name=prompt]")).toBeAttached();
+  await expect(promptBox(page)).toBeAttached();
   await expect(page.getByRole("region", { name: "Transcript", exact: true }))
     .toHaveAttribute("aria-busy", "false");
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -70,7 +71,7 @@ for (
           }]);
           // No native receipt: the pending entry owns the send under OTK's
           // supplied identity (2.39), so the composer releases the draft.
-          await expect(prompt(page)).toHaveValue("");
+          await expectPrompt(prompt(page), "");
           await page.locator(".otk-agent-picker > button").click();
           await page.locator('.otk-agent-picker [data-picker-key="review"]')
             .click();
@@ -99,7 +100,7 @@ for (
             text: "Send the later explicit choice",
           }]);
           expect((await observe()).sent[0]).toEqual(first);
-          await expect(prompt(page)).toHaveValue("");
+          await expectPrompt(prompt(page), "");
           return;
         }
         if (kind === "native-null") {
@@ -279,7 +280,7 @@ test.describe("input-referenced catalog", () => {
         "Preparing or sending prompt...",
       );
       await expectPrimaryBlocked(send(page), "Previous message still sending");
-      await expect(prompt(page)).toHaveValue(text);
+      await expectPrompt(prompt(page), text);
       const submissions = () =>
         frames.sent.filter(({ frame }) =>
           ["session.prompt", "session.command", "session.shell"].includes(
@@ -291,7 +292,7 @@ test.describe("input-referenced catalog", () => {
       frames.release();
       await expect(page.locator("[data-role=assistant] .otk-text"))
         .toHaveText("Referenced command delivered.");
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
       if (state.controller.info!.version.startsWith("2.")) {
         await expect(
           page.locator(".otk-toast").filter({

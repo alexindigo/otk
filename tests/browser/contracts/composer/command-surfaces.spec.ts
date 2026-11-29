@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -45,7 +46,7 @@ test(
         .toBeVisible();
       await page.screenshot({ path: info.outputPath(`${theme}-palette.png`) });
       await page.keyboard.press("Escape");
-      await expect(prompt(page)).toHaveValue("Keep this draft");
+      await expectPrompt(prompt(page), "Keep this draft");
     }
   },
 );
@@ -143,7 +144,7 @@ test("composer.skills-picker-retains-native-identities-and-name-conflicts", {
   await expect(page.locator("[data-role=assistant] .otk-text")).toContainText(
     v2 ? "Independent skill activated." : "Skill activated.",
   );
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
 });
 
 test("composer.skills-refresh-retains-native-button-keyboard-activation", {
@@ -231,7 +232,7 @@ test(
     });
     await expect(probe).toBeVisible();
     await probe.click();
-    await expect(prompt(page)).toHaveValue("/probe ");
+    await expectPrompt(prompt(page), "/probe ");
     await prompt(page).fill("/export");
     await prompt(page).press("Enter");
     const failure = page.locator('.otk-toast[data-kind="error"]');
@@ -241,7 +242,7 @@ test(
       0,
     );
     await expect(completions).toHaveCount(0);
-    await expect(prompt(page)).toHaveValue("/export");
+    await expectPrompt(prompt(page), "/export");
     expect(
       frames.sent.slice(before).filter(({ frame }) =>
         ["session.prompt", "session.command", "session.shell"].includes(

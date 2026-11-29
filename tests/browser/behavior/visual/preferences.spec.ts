@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { openLatestWork, prompt } from "../../pages/transcript.ts";
@@ -94,7 +95,7 @@ test("visual.appearance-real-working-lights-preferences-and-reload", {
   );
   await expect(light).toHaveAttribute("data-state", "none");
   expect(
-    await page.locator("textarea[name=prompt]").evaluate(async (el) => {
+    await promptBox(page).evaluate(async (el) => {
       await document.fonts.ready;
       return getComputedStyle(el).fontFamily;
     }),

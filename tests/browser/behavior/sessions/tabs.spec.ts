@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { newSessionInTask } from "../../pages/crumbs.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -127,14 +128,12 @@ test.describe("task tabs", () => {
         "aria-current",
         "page",
       );
-      await page.locator("textarea[name=prompt]").fill("Keep the task draft");
+      await promptBox(page).fill("Keep the task draft");
       await page.locator(`[data-tab="${plan.id}"]`).click();
       await expect(page).not.toHaveURL(/tstv1-second$/);
       await page.locator(`[data-tab="${exec.id}"]`).click();
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "Keep the task draft",
-      );
-      await page.locator("textarea[name=prompt]").fill("");
+      await expectPrompt(promptBox(page), "Keep the task draft");
+      await promptBox(page).fill("");
       await state.product("tasks.rename", { id: exec.id, name: "Build" });
       await expect(page.locator(`[data-tab="${exec.id}"]`)).toContainText(
         "Build",
@@ -365,7 +364,7 @@ test.describe("Discovered ownership", () => {
       await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(0);
       await openSession(state, page, "tstv1-send");
       await prompt(page, "Send without a task");
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+      await expectPrompt(promptBox(page), "");
       await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(0);
       await openSession(state, page, "tstv1-pin");
       const task = await state.product("tasks.create", {

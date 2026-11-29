@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -67,7 +68,7 @@ for (const mode of ["normal", "shell", "slash"] as const) {
       await expect.poll(() =>
         frames.sent.some(({ frame }) => frame.method === method)
       ).toBe(true);
-      await expect(input).toHaveValue("");
+      await expectPrompt(input, "");
       await expect(readyChips(page)).toHaveCount(0);
       if (mode === "normal") {
         frames.hold(ack);
@@ -92,7 +93,7 @@ for (const mode of ["normal", "shell", "slash"] as const) {
         await cdp.detach();
       } else await input.fill("Next prompt");
       frames.release();
-      await expect(input).toHaveValue(mode === "normal" ? text : "Next prompt");
+      await expectPrompt(input, mode === "normal" ? text : "Next prompt");
       const sent = frames.sent.filter(({ frame }) => frame.method === method);
       expect(sent).toHaveLength(1);
       expect(sent[0].frame.params?.messageID).toBeTruthy();
@@ -138,7 +139,7 @@ test.describe("choice-only custody", () => {
       await page.locator(
         '.otk-agent-picker [data-picker-key="reviewer"] .otk-picker-option',
       ).click({ timeout: 5_000 });
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
     } finally {
       frames.release();
     }
@@ -191,19 +192,19 @@ test("composer.custody-refusal-retains-both-drafts-across-session-switch", {
   await openSession(state, page, second.id);
   await prompt(page).fill("Other session input");
   frames.release();
-  await expect(prompt(page)).toHaveValue("Other session input");
+  await expectPrompt(prompt(page), "Other session input");
   await openSession(state, page, first.id);
   const recover = page.getByRole("button", {
     name: "Recover draft",
     exact: true,
   });
   await expect(recover).toBeVisible();
-  await expect(prompt(page)).toHaveValue("Newer input");
+  await expectPrompt(prompt(page), "Newer input");
   await recover.click();
-  await expect(prompt(page)).toHaveValue("Original with an attachment");
+  await expectPrompt(prompt(page), "Original with an attachment");
   await expect(readyChips(page)).toHaveCount(1);
   await recover.click();
-  await expect(prompt(page)).toHaveValue("Newer input");
+  await expectPrompt(prompt(page), "Newer input");
   await expect(readyChips(page)).toHaveCount(0);
   expect(await messages(state, first.id)).toHaveLength(0);
   expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
@@ -230,7 +231,7 @@ test("composer.custody-uncertain-retry-checks-the-original-native-send", {
   await expect(entry).toHaveAttribute("data-send-state", "failed", {
     timeout: 20_000,
   });
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await prompt(page).fill("Unrelated next input");
   const toast = page.locator(".otk-toast").filter({
     hasText: "not been observed",
@@ -244,7 +245,7 @@ test("composer.custody-uncertain-retry-checks-the-original-native-send", {
     }),
   ).toHaveCount(1);
   await expect(toast).toHaveCount(0);
-  await expect(prompt(page)).toHaveValue("Unrelated next input");
+  await expectPrompt(prompt(page), "Unrelated next input");
   const sent = frames.sent.filter(({ frame }) =>
     frame.method === "session.prompt"
   );

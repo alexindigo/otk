@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -39,7 +40,7 @@ test(
     await openSession(state, page, target.id);
     await prompt(page).press("ArrowUp");
     await expect(chips(page)).toHaveCount(2);
-    await expect(prompt(page)).toHaveValue(/Review the image/);
+    await expectPrompt(prompt(page), /Review the image/);
     expect(
       frames.sent.filter(({ frame }) => frame.method === "history.attachments"),
     ).toHaveLength(0);
@@ -60,7 +61,7 @@ test(
     expect(batches).toHaveLength(1);
     expect(batches[0].frame.params!.refs).toHaveLength(2);
     await expect(chips(page)).toHaveCount(0);
-    await expect(prompt(page)).toHaveValue("");
+    await expectPrompt(prompt(page), "");
     const storage = state.controller.info!.statePath;
     expect(storage, "fixture must publish its actual state directory")
       .toBeTruthy();
@@ -107,14 +108,14 @@ test("composer.deleted-recall-rejects-with-complete-draft-and-no-send", {
   await expect(page.locator(".otk-session-view.is-empty")).toBeVisible();
   await expect(page.locator(".otk-composer-notice")).toHaveCount(0);
   await prompt(page).press("ArrowUp");
-  await expect(prompt(page)).toHaveValue("Keep this recalled draft");
+  await expectPrompt(prompt(page), "Keep this recalled draft");
   await expect(chips(page)).toHaveCount(1);
   await state.native(`/session/${source.id}`, "DELETE");
   await send(page).click();
   await expect(page.locator(".otk-toast")).toHaveCount(
     1,
   );
-  await expect(prompt(page)).toHaveValue("Keep this recalled draft");
+  await expectPrompt(prompt(page), "Keep this recalled draft");
   await expect(chips(page)).toHaveCount(1);
   expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
     .toHaveLength(0);
@@ -153,7 +154,7 @@ test("composer.definitive-recall-rejection-is-one-visible-failure", {
   );
   await expect(page.locator(".otk-toast"))
     .toContainText("Unknown method: fixture.history.unavailable");
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect(chips(page)).toHaveCount(0);
   expect(frames.sent.filter(({ frame }) => frame.method === "history.list"))
     .toHaveLength(1);
@@ -193,9 +194,9 @@ test("composer.recalled-caret-accepts-next-native-key-before-paint", {
   });
   try {
     await page.keyboard.press("ArrowUp");
-    await expect(prompt(page)).toHaveValue("newer caret prompt");
+    await expectPrompt(prompt(page), "newer caret prompt");
     await page.keyboard.press("ArrowUp");
-    await expect(prompt(page)).toHaveValue("older caret prompt");
+    await expectPrompt(prompt(page), "older caret prompt");
   } finally {
     await page.evaluate(() =>
       (globalThis as unknown as { restoreComposerRaf(): void })

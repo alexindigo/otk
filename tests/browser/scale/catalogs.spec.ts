@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { send } from "../pages/primary-action.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
@@ -39,7 +40,7 @@ test(
     );
     const paintStart = performance.now();
     await page.goto(`${state.url}/#/local/${target.id}`);
-    await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+    await expect(promptBox(page)).toBeVisible();
     // The scale case owns the readiness lifetime. A browser-owned population
     // join observes the end consumer without racing a separate short poll
     // deadline against a single long rendering turn.
@@ -65,7 +66,7 @@ test(
     await expect(page.locator('.otk-task-list [data-tab^="scale-task-"]'))
       .toHaveCount(251);
     const paintMs = performance.now() - paintStart;
-    const prompt = page.locator("textarea[name=prompt]"),
+    const prompt = promptBox(page),
       autocomplete = page.locator(".otk-autocomplete");
     const fill = async (text: string) => {
       await prompt.click();
@@ -292,7 +293,7 @@ test(
     await page.keyboard.insertText("candidate-09999");
     await expect(autocomplete).toContainText("candidate-09999.txt");
     await page.keyboard.press("Enter");
-    await expect(page.locator(".otk-prompt-chip")).toContainText(
+    await expect(page.locator(".otk-prompt-pill")).toContainText(
       "candidate-09999.txt",
     );
     await state.queue(["The last complete catalog candidate arrived."]);

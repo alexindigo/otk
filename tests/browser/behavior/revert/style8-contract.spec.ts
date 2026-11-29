@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -103,10 +104,10 @@ for (
         const top = await page.locator(".otk-session-view").evaluate((el) =>
           el.getBoundingClientRect().top
         );
-        await page.locator("textarea[name=prompt]").fill(
+        await promptBox(page).fill(
           "Keep this replacement draft",
         );
-        await page.locator("textarea[name=prompt]").press("Enter");
+        await promptBox(page).press("Enter");
         const choice = heldSend(page);
         await expect(choice).toBeVisible();
         await expect(

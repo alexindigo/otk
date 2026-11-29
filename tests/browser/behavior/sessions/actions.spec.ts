@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
@@ -303,7 +304,7 @@ test(
     const fork = new URL(page.url()).hash.split("/").at(-1)!;
     await expect(page.locator("[data-role=user]")).toHaveCount(1);
     await expect(page.locator("[data-role=assistant]")).toHaveCount(1);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+    await expectPrompt(promptBox(page), "");
     expect(
       (await state.native<Message[]>(`/session/${fork}/message`)).map((m) =>
         m.info.role
@@ -345,7 +346,7 @@ test(
       "data-message-count",
       String(await nativeHistoryCount(state, original.id)),
     );
-    await page.locator("textarea[name=prompt]").fill("Keep original draft");
+    await promptBox(page).fill("Keep original draft");
     await sessionContext(
       page,
       `[data-session="${original.id}"]`,
@@ -365,7 +366,7 @@ test(
       "data-message-count",
       String(await nativeHistoryCount(state, fullFork)),
     );
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+    await expectPrompt(promptBox(page), "");
     const dismiss = forkToast.locator(".otk-toast-close");
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
@@ -390,9 +391,7 @@ test(
     await dismiss.click();
     await expect(forkToast).toHaveCount(0);
     await openSession(state, page, original.id);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Keep original draft",
-    );
+    await expectPrompt(promptBox(page), "Keep original draft");
   },
 );
 
@@ -476,7 +475,7 @@ test(
     await expect(page.locator(".otk-title-editor")).toHaveCount(0);
     await sessionContext(page, `[data-session="${s.id}"]`, "session.rename");
     await page.locator(".otk-title-editor input").fill("Committed on blur");
-    await page.locator("textarea[name=prompt]").click();
+    await promptBox(page).click();
     await expect(page.locator(".otk-title-editor")).toHaveCount(0);
     const rowTitle = page.locator(
       `[data-session="${s.id}"] .otk-sidebar-title-text`,
@@ -571,7 +570,7 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
     { title: "Draft to protect" },
   );
   await openSession(state, page, s.id);
-  await page.locator("textarea[name=prompt]").fill("Keep this unsent draft");
+  await promptBox(page).fill("Keep this unsent draft");
   const dialogs: string[] = [];
   page.on("dialog", (d) => {
     dialogs.push(d.message());
@@ -581,9 +580,7 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
   await expect(page).toHaveURL(/#project\//);
   expect(dialogs).toEqual([]);
   await openSession(state, page, s.id);
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this unsent draft",
-  );
+  await expectPrompt(promptBox(page), "Keep this unsent draft");
   const item = page.locator(
     `${contextMenu} [data-context-command="session.delete"]`,
   );
@@ -602,9 +599,7 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
   expect((await state.native<{ id: string }>(`/session/${s.id}`)).id).toBe(
     s.nativeID,
   );
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-    "Keep this unsent draft",
-  );
+  await expectPrompt(promptBox(page), "Keep this unsent draft");
   await sessionContext(page, `[data-crumb="${s.id}"]`);
   await item.click();
   await expect(item).toHaveText("Press again to delete");

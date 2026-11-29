@@ -46,6 +46,7 @@ export const profiles = {
   "contract-attention-native": "v1",
   "contract-attention-auto": "v1",
   "contract-attention-remote": "v1",
+  "contract-attention-permission-grace": "v1",
   "revert-native": "v1",
   "sessions-tasks": "v1",
   "attention-failed-helper": "v1",
@@ -216,6 +217,9 @@ export interface Commands {
     lease: string;
     action:
       | "seed-orphaned-job"
+      | "permission-grace-before"
+      | "permission-grace-settled"
+      | "permission-grace-persistent"
       | "hold"
       | "release"
       | "freeze"
@@ -486,6 +490,9 @@ export function request(value: unknown): ControlRequest {
         ![
           "hold",
           "seed-orphaned-job",
+          "permission-grace-before",
+          "permission-grace-settled",
+          "permission-grace-persistent",
           "release",
           "freeze",
           "thaw",

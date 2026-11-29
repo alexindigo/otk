@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, selectionOffsets } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
@@ -69,17 +70,12 @@ test("composer.literal-pasted-bang-and-ordinary-native-typing", {
   });
   await openSession(state, page, session.id);
   await pasteText(page, "!literal");
-  await expect(prompt(page)).toHaveValue("!literal");
+  await expectPrompt(prompt(page), "!literal");
   expect(
-    await prompt(page).evaluate(
-      (t) => [
-        (t as HTMLTextAreaElement).selectionStart,
-        (t as HTMLTextAreaElement).selectionEnd,
-      ],
-    ),
+    await selectionOffsets(prompt(page)),
   ).toEqual([8, 8]);
   await page.keyboard.insertText("x");
-  await expect(prompt(page)).toHaveValue("!literalx");
+  await expectPrompt(prompt(page), "!literalx");
   await expect(page.locator(".otk-prompt > label")).toHaveText("Prompt");
 });
 test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
@@ -93,10 +89,10 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   await prompt(page).press("!");
   await prompt(page).pressSequentially("echo otk");
   await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
-  await expect(prompt(page)).toHaveValue("echo otk");
+  await expectPrompt(prompt(page), "echo otk");
   await prompt(page).press("Escape");
   await expect(page.locator(".otk-prompt > label")).toHaveText("Prompt");
-  await expect(prompt(page)).toHaveValue("echo otk");
+  await expectPrompt(prompt(page), "echo otk");
   await prompt(page).press("Home");
   await prompt(page).press("!");
   await prompt(page).press("Enter");
@@ -123,7 +119,7 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   } finally {
     await body.evaluate((element, html) => element.innerHTML = html, saved);
   }
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
   await prompt(page).press("!");
   await prompt(page).pressSequentially("sleep 31; echo long-shell-finished");
@@ -132,7 +128,7 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   // Join the exact running record, not an earlier completed shell with
   // the same native record kind.
   await expect(page.locator(shellRun(state, "running"))).toBeVisible();
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect(composerSend(page)).toHaveAccessibleDescription(
     /Running command/,
   );
@@ -176,7 +172,7 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
       hasText: "long-shell-finished",
     }),
   ).toBeVisible({ timeout: 60_000 });
-  await expect(prompt(page)).toHaveValue("next draft during command");
+  await expectPrompt(prompt(page), "next draft during command");
   await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
 });
 test.describe("direct native deferred failure", () => {
@@ -213,7 +209,7 @@ test.describe("direct native deferred failure", () => {
         .toHaveCount(2);
       const snapshot = await composerError(state, page, frames, session.id);
       expect(snapshot.error).toMatch(/^Agent not found: "missing-otk-agent"\./);
-      await expect(prompt(page)).toHaveValue("keep this draft");
+      await expectPrompt(prompt(page), "keep this draft");
       await reloadComposerError(state, page, frames, session.id, snapshot);
       expect((await state.observe<{ requests: unknown[] }>()).requests)
         .toHaveLength(0);

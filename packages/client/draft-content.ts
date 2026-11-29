@@ -2,7 +2,7 @@
 import { randomID } from "@otk/protocol";
 import type { PromptPart } from "@otk/protocol";
 import { type Chip, type Draft, replaceDraftContent } from "./drafts.ts";
-import { countLabel } from "./count.ts";
+import { compactCount, countLabel } from "./count.ts";
 // The owner applies transforms synchronously to its latest proposed draft and
 // returns that draft, even when rendered inputs still show a committed snapshot.
 export function inlineChip(
@@ -10,6 +10,51 @@ export function inlineChip(
 ): chip is Chip & { start: number; end: number } {
   return chip.start !== undefined && chip.end !== undefined;
 }
+type InlineChip = Chip & { start: number; end: number };
+type ChipRange = Pick<InlineChip, "start" | "end">;
+type DraftSegment = { kind: "text"; text: string } | {
+  kind: "chip";
+  chip: InlineChip;
+};
+
+const inDraftOrder = (a: Chip, b: Chip) =>
+  (a.start ?? Infinity) - (b.start ?? Infinity);
+
+export function draftSegments(draft: Draft): DraftSegment[] {
+  const segments: DraftSegment[] = [];
+  let cursor = 0;
+  for (const chip of draft.chips.filter(inlineChip).sort(inDraftOrder)) {
+    segments.push({
+      kind: "text",
+      text: draft.input.slice(cursor, chip.start),
+    });
+    segments.push({ kind: "chip", chip });
+    cursor = chip.end;
+  }
+  segments.push({ kind: "text", text: draft.input.slice(cursor) });
+  return segments;
+}
+
+/** Only the identities still in the editable text keep an inline position. */
+export function reconcileInput(
+  draft: Draft,
+  input: string,
+  positions: ReadonlyMap<string, ChipRange>,
+): Draft {
+  const chips = draft.chips.flatMap((chip) => {
+    if (!inlineChip(chip)) return [chip];
+    const range = positions.get(chip.id);
+    if (!range) return [];
+    return chip.start === range.start && chip.end === range.end
+      ? [chip]
+      : [{ ...chip, ...range }];
+  }).sort(inDraftOrder);
+  return input === draft.input && chips.length === draft.chips.length &&
+      chips.every((chip, index) => chip === draft.chips[index])
+    ? draft
+    : { ...draft, input, chips };
+}
+
 export function attachChip(
   draft: Draft,
   label: string,
@@ -24,10 +69,7 @@ export function removeChip(draft: Draft, id: string): Draft {
   const chip = draft.chips.find((chip) => chip.id === id);
   if (!chip) return draft;
   return inlineChip(chip)
-    ? editDraft(
-      draft,
-      draft.input.slice(0, chip.start) + draft.input.slice(chip.end),
-    )
+    ? replaceDraftRange(draft, chip.start, chip.end, "").draft
     : { ...draft, chips: draft.chips.filter((chip) => chip.id !== id) };
 }
 export function hasDraftContent(draft: Draft): boolean {
@@ -45,18 +87,38 @@ export function editDraft(draft: Draft, input: string): Draft {
     oldEnd--;
     end--;
   }
-  const delta = end - oldEnd;
+  return replaceDraftRange(draft, start, oldEnd, input.slice(start, end)).draft;
+}
+
+/** An edit can touch any number of atoms, but never leave part of one. */
+export function replaceDraftRange(
+  draft: Draft,
+  start: number,
+  end: number,
+  text: string,
+): { draft: Draft; start: number } {
+  for (const chip of draft.chips) {
+    if (!inlineChip(chip) || chip.end <= start || chip.start >= end) continue;
+    start = Math.min(start, chip.start);
+    end = Math.max(end, chip.end);
+  }
+  const delta = text.length - (end - start);
   return {
-    ...draft,
-    input,
-    chips: draft.chips.flatMap((chip) => {
-      if (!inlineChip(chip)) return [chip];
-      if (chip.end <= start) return [chip];
-      if (chip.start >= oldEnd) {
-        return [{ ...chip, start: chip.start + delta, end: chip.end + delta }];
-      }
-      return [];
-    }),
+    start,
+    draft: {
+      ...draft,
+      input: draft.input.slice(0, start) + text + draft.input.slice(end),
+      chips: draft.chips.flatMap((chip) => {
+        if (!inlineChip(chip)) return [chip];
+        if (chip.end <= start) return [chip];
+        if (chip.start >= end) {
+          return delta
+            ? [{ ...chip, start: chip.start + delta, end: chip.end + delta }]
+            : [chip];
+        }
+        return [];
+      }),
+    },
   };
 }
 export function insertChip(
@@ -66,9 +128,11 @@ export function insertChip(
   label: string,
   part: PromptPart,
 ): Draft {
-  const next = editDraft(
+  const { draft: next, start: acceptedStart } = replaceDraftRange(
     draft,
-    draft.input.slice(0, start) + label + " " + draft.input.slice(end),
+    start,
+    end,
+    label + " ",
   );
   return {
     ...next,
@@ -76,9 +140,9 @@ export function insertChip(
       id: randomID(),
       label,
       part,
-      start,
-      end: start + label.length,
-    }].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity)),
+      start: acceptedStart,
+      end: acceptedStart + label.length,
+    }].sort(inDraftOrder),
   };
 }
 export function serialize(draft: Draft): PromptPart[] {
@@ -118,10 +182,7 @@ export function editorSave(draft: Draft): Draft {
       throw new Error("Edited paste was removed from the prompt");
     }
     const label = pasteLabel(editor.text),
-      next = editDraft(
-        draft,
-        draft.input.slice(0, chip.start) + label + draft.input.slice(chip.end),
-      );
+      next = replaceDraftRange(draft, chip.start, chip.end, label).draft;
     return {
       ...next,
       editor: undefined,
@@ -130,7 +191,7 @@ export function editorSave(draft: Draft): Draft {
         label,
         end: chip.start + label.length,
         part: { kind: "text" as const, text: editor.text },
-      }].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity)),
+      }].sort(inDraftOrder),
     };
   }
   let cursor = 0;
@@ -147,5 +208,11 @@ export function editorSave(draft: Draft): Draft {
     chips,
   });
 }
-export const pasteLabel = (text: string): string =>
-  `[Pasted ~${countLabel(text.split("\n").length, "line")}]`;
+export function pasteLabel(text: string): string {
+  const lines = text.split("\n").length;
+  return lines >= 3
+    ? `Pasted ${countLabel(lines, "line")}`
+    : `Pasted ${
+      countLabel(text.length, "char", "chars", compactCount(text.length))
+    }`;
+}

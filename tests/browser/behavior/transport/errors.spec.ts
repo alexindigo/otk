@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -13,6 +14,9 @@ async function errorConsumer(
   frames: Awaited<ReturnType<typeof wire>>,
   id: string,
 ) {
+  await expect.poll(async () =>
+    Boolean((await state.product("session.get", { sessionID: id })).error)
+  ).toBe(true);
   const snapshot = await state.product("session.get", { sessionID: id });
   expect(snapshot.error).toBeTruthy();
   expect(snapshot.errorState).toBeDefined();
@@ -67,7 +71,26 @@ async function errorConsumer(
     page.locator(`[data-session="${id}"] [aria-label="Session error"]`),
   ).toHaveAttribute("title", "The agent reported a session failure");
   await expect(page.locator(".otk-session-error-details")).toHaveCount(0);
-  const rendered = await page.locator(".otk-session-error").textContent();
+  const observation = errorObservation(current)!;
+  const record = observation.failure?.facts?.record;
+  const reason = observation.failure?.facts?.reason ?? observation.message;
+  const full = page.locator('[data-native-record$="/request-failure"]').filter({
+    hasText: reason,
+  });
+  if (record) {
+    // The session indicator points to the one full retained presentation.
+    const reference = indicator.getByRole("button", {
+      name: "See the session error",
+      exact: true,
+    });
+    await expect(reference).toBeVisible();
+    await reference.click();
+    await expect(full).toHaveCount(1);
+    await expect(full).toContainText(reason);
+  } else {
+    await expect(indicator).toContainText(reason);
+  }
+  const rendered = await indicator.textContent();
   for (const observation of current.observations) {
     for (
       const identity of [
@@ -79,27 +102,6 @@ async function errorConsumer(
     if (observation.source === "event") {
       expect(observation.requestID).toBeUndefined();
     }
-  }
-  const observation = errorObservation(current)!;
-  const record = observation.failure?.facts?.record;
-  if (record) {
-    // The session indicator points to the one full retained presentation.
-    const reference = page.locator(".otk-session-error").getByRole("button", {
-      name: "See the session error",
-      exact: true,
-    });
-    await expect(reference).toBeVisible();
-    await reference.click();
-    const full = page.locator('[data-native-record$="/request-failure"]')
-      .filter({
-        hasText: observation.failure!.facts!.reason!,
-      });
-    await expect(full).toHaveCount(1);
-    await expect(full).toContainText(observation.failure!.facts!.reason!);
-  } else {
-    await expect(page.locator(".otk-session-error")).toContainText(
-      observation.failure?.facts?.reason ?? observation.message,
-    );
   }
   // The current session is not an inline navigation target. Exact identities
   // remain checked against the authoritative snapshot and observation above.
@@ -118,7 +120,7 @@ async function reload(
   expect(await page.evaluate(() => performance.timeOrigin)).toBeGreaterThan(
     origin,
   );
-  await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+  await expect(promptBox(page)).toBeVisible();
   const reloaded = await errorConsumer(state, page, frames, id);
   expect(reloaded.errorState).toEqual(expected.errorState);
   expect(reloaded.error).toBe(expected.error);
@@ -145,7 +147,7 @@ for (const kind of ["http", "event", "late-http"] as const) {
         const frames = await wire(page);
         await openSession(state, page, session.id);
         const draft = `${kind} failure keeps this draft`;
-        await page.locator("textarea[name=prompt]").fill(draft);
+        await promptBox(page).fill(draft);
         if (kind === "event") {
           if (info.project.name === "oc-2.2.6") {
             // V2 admits the prompt, then reports execution failure on the feed.
@@ -222,7 +224,7 @@ for (const kind of ["http", "event", "late-http"] as const) {
           expect(http.failure).toBeDefined();
           snapshot = enriched;
         }
-        await expect(page.locator("textarea[name=prompt]")).toHaveValue(draft);
+        await expectPrompt(promptBox(page), draft);
         expect((await state.observe<{ requests: unknown[] }>()).requests)
           .toEqual([]);
         await reload(state, page, frames, session.id, snapshot);

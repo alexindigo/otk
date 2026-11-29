@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptValue } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { chmod, unlink, writeFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
@@ -44,7 +45,7 @@ for (const mode of ["prompt", "command"] as const) {
         await expect(chips(page)).toHaveCount(3);
         await expect(pendingChips(page)).toHaveCount(0);
         const readDraft = async () => ({
-          input: await prompt(page).inputValue(),
+          input: await promptValue(prompt(page)),
           chips: await chips(page).allTextContents(),
         });
         const original = await readDraft(),
@@ -90,7 +91,7 @@ for (const mode of ["prompt", "command"] as const) {
             ).at(-1)
           ).toMatchObject({ t: "request.result", outcome: { ok: false } });
           await openSession(state, page, other.id);
-          await expect(prompt(page)).toHaveValue("");
+          await expectPrompt(prompt(page), "");
           await openSession(state, page, session.id);
           // The route and transcript can settle before the composer rebinds.
           await expect.poll(readDraft).toEqual(original);
@@ -104,7 +105,7 @@ for (const mode of ["prompt", "command"] as const) {
             mode === "command" &&
             state.controller.info!.version.startsWith("2.")
           ) {
-            await expect(prompt(page)).toHaveValue("");
+            await expectPrompt(prompt(page), "");
             await expect(chips(page)).toHaveCount(0);
             await expect(
               page.locator(".otk-toast").filter({
@@ -119,7 +120,7 @@ for (const mode of ["prompt", "command"] as const) {
             await expect(page.getByRole("button", { name: "Check send" }))
               .toBeVisible();
           } else {
-            await expect(prompt(page)).toHaveValue("");
+            await expectPrompt(prompt(page), "");
             await expect(chips(page)).toHaveCount(0);
           }
           const requests =

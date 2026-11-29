@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -108,5 +109,5 @@ test("messages.native-catalog-context-window", {
     name: "Join the conversation",
     exact: true,
   })).toBeVisible();
-  await expect(page.locator("textarea[name=prompt]")).toBeHidden();
+  await expect(promptBox(page)).toBeHidden();
 });

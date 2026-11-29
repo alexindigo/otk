@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openLatestWork } from "../../pages/transcript.ts";
@@ -143,15 +144,15 @@ for (const picker of [false, true]) {
         await expect(page.locator(".otk-agent-picker > button"))
           .toHaveAttribute("aria-label", "Agent: Default agent");
       } else {
-        await page.locator("textarea[name=prompt]").evaluate((element) => {
+        await promptBox(page).evaluate((element) => {
           const data = new DataTransfer();
           data.setData("text/plain", "long pasted line ".repeat(20));
           element.dispatchEvent(
             new ClipboardEvent("paste", { bubbles: true, clipboardData: data }),
           );
         });
-        await expect(page.locator(".otk-prompt-chip")).toContainText(
-          "[Pasted ~1 line]",
+        await expect(page.locator(".otk-prompt-pill")).toContainText(
+          "Pasted 339 chars",
         );
         await state.controller.call("scenario", {
           lease: state.lease.lease,

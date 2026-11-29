@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -54,7 +55,7 @@ test("composer.notice-flow-keeps-transcript-tail-uncovered", {
   );
   await notice.getByRole("button", { name: "Dismiss notification" }).click();
   await expect(notice).toHaveCount(0);
-  await expect(prompt(page)).toHaveValue("/probe retain this draft");
+  await expectPrompt(prompt(page), "/probe retain this draft");
   for (const width of [1440, 760]) {
     await page.setViewportSize({ width, height: 900 });
     if (width === 760) {

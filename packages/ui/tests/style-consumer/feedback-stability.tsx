@@ -38,7 +38,9 @@ function failure(field?: string) {
   });
 }
 
-function FormScene(props: { auth?: boolean }) {
+type ModalPort = { onModal?(element?: HTMLDialogElement): void };
+
+function FormScene(props: ModalPort & { auth?: boolean }) {
   const [open, setOpen] = createSignal(true);
   let settled: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   styleTest.fieldFailure = (name) =>
@@ -53,10 +55,10 @@ function FormScene(props: { auth?: boolean }) {
       }}
     >
       <label>
-        Name<FormInput name="taskName" value="Retained task name" />
+        Name<FormInput name="taskName" required />
       </label>
       <label>
-        Description<FormInput name="description" value="Retained description" />
+        Description<FormInput name="description" />
       </label>
     </Form>
   );
@@ -190,10 +192,10 @@ function StandaloneScene() {
   );
 }
 
-export default function FeedbackStability() {
+export default function FeedbackStability(props: ModalPort) {
   const surface = new URL(location.href).searchParams.get("surface");
   return surface === "dialog"
-    ? <FormScene />
+    ? <FormScene onModal={props.onModal} />
     : surface === "auth"
     ? <FormScene auth />
     : surface === "inline"

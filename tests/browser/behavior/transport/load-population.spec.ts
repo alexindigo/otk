@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { test } from "../../fixtures/evidence.ts";
 import { Controller } from "../../fixtures/protocol.ts";
 import { finishState, TestState } from "../../fixtures/test-state.ts";
@@ -175,12 +176,12 @@ test("transport.load-requests-do-not-scale-with-unseen-population", {
         })();
         try {
           await page.goto(`${state.url}/#/local/${initial.selected}`);
-          await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+          await expect(promptBox(page)).toBeVisible();
           await expect(page.locator(".otk-messages [data-message]").first())
             .toBeVisible();
           await expect.poll(() => finishes.length).toBe(1);
           // A finish learned after opening is acknowledged while focused.
-          await page.locator("textarea[name=prompt]").focus();
+          await promptBox(page).focus();
           await expect.poll(() => seen.some((s) => s.terminal === finishes[0]))
             .toBe(true);
           await page.waitForTimeout(Math.max(0, until - Date.now()));

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox, promptValue } from "../../support/prompt.ts";
 // Permanent contract copied from INV-S's missing-Send regression.
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -22,7 +23,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await openSession(state, page, target.id);
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
     const send = page.getByRole("button", { name: "Send", exact: true });
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     const capture = async (state: string) => {
       const proof = process.env.OTK_COMPOSER_REFUSAL_SCREENSHOTS;
       if (proof && state.startsWith("refusal-")) {
@@ -83,17 +84,17 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       const before = frames.sent.filter(({ frame }) =>
         frame.method === "session.prompt"
       ).length;
-      const draft = await input.inputValue();
+      const draft = await promptValue(input);
       await input.press("Enter");
       await send.evaluate((button) => (button as HTMLButtonElement).click());
       await expect(page.locator(".otk-prompt-announcement")).toHaveText(reason);
       if (screenshot) await capture(`refusal-${screenshot}`);
-      await expect(input).toHaveValue(draft);
+      await expectPrompt(input, draft);
       expect(
         frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
       ).toHaveLength(before);
     };
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await blocked("Write a message", "empty");
     await send.focus();
     await expect(send).toBeFocused();
@@ -121,7 +122,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await blocked("Waiting for attachment", "reading-attachment");
     await completeUpload(page, 0);
     await expect(send).toBeEnabled(); // Image-only is sendable.
-    await page.getByRole("button", { name: "Remove [Image 1]", exact: true })
+    await page.getByRole("button", { name: "Remove Image 1", exact: true })
       .click();
     await page.evaluate(() => {
       File.prototype.arrayBuffer = () =>
@@ -133,7 +134,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       bytes: "YQ==",
     }]);
     await blocked("Remove or retry the failed attachment", "failed-attachment");
-    await page.getByRole("button", { name: "Remove [Image 1]", exact: true })
+    await page.getByRole("button", { name: "Remove Image 1", exact: true })
       .click();
 
     // Hold a real mutation receipt, not a fabricated pending product state.
@@ -178,7 +179,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     frames.release();
     await expect(stop).toBeEnabled();
     // Enter while sending is consumed; the sent draft clears.
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await expect(page.locator(`[data-session="${target.id}"]`)).toHaveAttribute(
       "data-status",
       "busy",
@@ -214,9 +215,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await page.context().setOffline(false);
     await expect(send).toBeEnabled();
     // A refused Enter keeps the exact draft and never inserts a newline.
-    await expect(input).toHaveValue(
-      "Keep this draft during the running turn",
-    );
+    await expectPrompt(input, "Keep this draft during the running turn");
     await page.getByRole("button", { name: "Collapse projects", exact: true })
       .click();
     await page.getByRole("button", {
@@ -270,14 +269,14 @@ test(
       title: "Unavailable prompt capability",
     });
     await openSession(state, page, target.id);
-    await page.locator("textarea[name=prompt]").fill("Keep this draft");
+    await promptBox(page).fill("Keep this draft");
     const send = page.getByRole("button", { name: "Send", exact: true });
     await expect(send).toBeVisible();
     await expect(send).toBeDisabled();
     await expect(send).toHaveAccessibleDescription(
       /Sending is not supported here$/,
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     await send.evaluate((node) => (node as HTMLButtonElement).click());
     expect(prompts).toBe(0);
   },

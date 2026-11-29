@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -139,7 +140,14 @@ test(
     // D80 / 2.114: the disclosure retains its controlled region but hides it
     // and releases the collapsed rows.
     const inactive = page.locator(".otk-inactive-projects");
+    await expect(page.locator(".otk-inactive-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
     await expect(inactive).toHaveAttribute("hidden", "");
+    await expect(
+      page.getByRole("region", { name: "Inactive projects", exact: true }),
+    ).toHaveCount(0);
     await expect(inactive.locator("[data-project]")).toHaveCount(0);
     await rightClick(
       page,
@@ -216,7 +224,7 @@ test(
     await rightClick(page, ".otk-panel-content", true);
     await pick(page, "New session");
     await expect(page).not.toHaveURL(/\/tstv1-otk$/);
-    await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+    await expect(promptBox(page)).toBeVisible();
     const created =
       (await state.observe<{ entries: { id: string }[] }>()).entries;
     expect(created).toHaveLength(before + 1);
@@ -232,7 +240,7 @@ test(
     expect(await groups(page)).toEqual([["Copy prompt"], sessionActions]);
     await pick(page, "Copy prompt");
     await copied(page, "Transcript for otk");
-    const prompt = page.locator("textarea[name=prompt]");
+    const prompt = promptBox(page);
     await prompt.fill("Keep this prompt");
     await rightClick(page, ".otk-prompt-actions", true);
     expect(await groups(page)).toEqual([
@@ -245,7 +253,7 @@ test(
     );
     await page.keyboard.press("Escape");
     await expect(page.locator("dialog[open]")).toHaveCount(0);
-    await expect(prompt).toHaveValue("Keep this prompt");
+    await expectPrompt(prompt, "Keep this prompt");
     await rightClick(page, ".otk-prompt-actions", true);
     const chooser = page.waitForEvent("filechooser");
     await pick(page, "Attach files");
@@ -256,10 +264,10 @@ test(
     });
     await expect(
       page.locator(
-        '.otk-prompt-chip button[aria-description$="area-attachment.txt"]',
+        '.otk-prompt-pill button[aria-description$="area-attachment.txt"]',
       ),
     ).toBeVisible();
-    await expect(page.locator(".otk-prompt-chip")).not.toContainText("reading");
+    await expect(page.locator(".otk-prompt-pill")).not.toContainText("reading");
     await openSession(state, page, created.at(-1)!.id);
     await rightClick(page, '[data-session="tstv1-otk"]');
     await pick(page, "Open");

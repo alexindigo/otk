@@ -58,6 +58,51 @@ export async function menusScenario(profile: Profile) {
     capabilities.prompt = {
       prompt: (input) => {
         sends.push(input);
+        const part = input.parts[0];
+        if (!input.messageID || part?.kind !== "text") {
+          throw new Error("The shortcut fixture expects a text prompt");
+        }
+        // A successful response alone cannot settle the delivery queue.
+        const now = Date.now();
+        f.app.connections.content(input.sessionID, {
+          op: "message.upsert",
+          message: {
+            id: input.messageID,
+            sessionID: input.sessionID,
+            role: "user",
+            time: { created: now },
+            parts: [{
+              id: "shortcut-prompt",
+              kind: "text",
+              synthetic: false,
+              blocks: [{
+                b: "paragraph",
+                inline: [{ i: "text", text: part.text }],
+              }],
+            }],
+          },
+        });
+        f.app.connections.content(input.sessionID, {
+          op: "message.upsert",
+          message: {
+            id: `${input.messageID}-reply`,
+            sessionID: input.sessionID,
+            replyTo: input.messageID,
+            role: "assistant",
+            time: { created: now + 1, completed: now + 1 },
+            agent: input.agent ?? "build",
+            model: { provider: "fixture", model: "default" },
+            interrupted: false,
+            tokens: {
+              input: 0,
+              output: 0,
+              reasoning: 0,
+              cache: { read: 0, write: 0 },
+            },
+            cost: null,
+            parts: [],
+          },
+        });
         return Promise.resolve();
       },
       abort: () => {

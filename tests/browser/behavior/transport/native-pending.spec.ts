@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
@@ -151,7 +152,7 @@ test.describe("native shell", () => {
       lease: state.lease.lease,
       action: "hold",
     });
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.press("!");
     await input.fill("printf request-native-once");
     await input.press("Enter");
@@ -178,7 +179,7 @@ test.describe("native shell", () => {
     await expect.poll(() =>
       frames.sent.some(({ frame }) => frame.t === "request.resume")
     ).toBe(true);
-    await expect(input).toHaveValue("New draft survives the old receipt");
+    await expectPrompt(input, "New draft survives the old receipt");
     await expect(page.locator(".otk-composer-dock [role=alert]"))
       .toHaveCount(0);
     // The resumed receipt still owns the send; the new draft cannot add one.
@@ -203,7 +204,7 @@ test.describe("native shell", () => {
         contentType: "application/json",
       });
     }
-    await expect(input).toHaveValue("New draft survives the old receipt");
+    await expectPrompt(input, "New draft survives the old receipt");
     expect(
       (await state.observe<{ transport: { effects: number } }>()).transport
         .effects,

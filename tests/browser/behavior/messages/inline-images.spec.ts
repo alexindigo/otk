@@ -4,7 +4,8 @@ import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { revealAcquired } from "../../pages/transcript.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
+import { revealAcquired, settledNativeReply } from "../../pages/transcript.ts";
 import {
   ending,
   openImages,
@@ -19,6 +20,16 @@ const route = "**/api/inline-image?*";
 const images = (page: Page) => page.locator(".otk-inline-image img");
 const first = (page: Page) =>
   page.getByRole("button", { name: "Open image: Cabinet mockup" });
+
+async function showGallery(state: TestState, page: Page) {
+  const f = await openImages(state, page);
+  await showReply(state, page, f.reply);
+  // Local previews replace their placeholders after streaming. Join the
+  // whole gallery before measuring Cabinet so sibling previews cannot shift it.
+  await settledNativeReply(state, f.id, f.reply);
+  await expect(images(page)).toHaveCount(samples.length);
+  return await revealImage(page, samples[0].alt);
+}
 
 test(
   "messages.file-path-preview-allowed-folders",
@@ -119,12 +130,7 @@ test(
   "messages.inline-image-zoom",
   { tag: "@messages" },
   async ({ isolatedState: state, page }) => {
-    const f = await openImages(state, page);
-    await showReply(state, page, f.reply);
-    // The send can return before the reply publishes. Join publication and the
-    // measured transcript window before Playwright hit-tests the control.
-    await expect(images(page)).toHaveCount(samples.length);
-    await revealImage(page, samples[0].alt);
+    await showGallery(state, page);
     await first(page).click();
     const dialog = page.getByRole("dialog", { name: "a.png" });
     await expect(dialog).toBeVisible();
@@ -199,10 +205,7 @@ test(
   "messages.inline-image-menu",
   { tag: "@messages" },
   async ({ isolatedState: state, page }) => {
-    const f = await openImages(state, page);
-    await showReply(state, page, f.reply);
-    await expect(images(page)).toHaveCount(samples.length);
-    const image = await revealImage(page, samples[0].alt);
+    const image = await showGallery(state, page);
     await image.click({ button: "right" });
     for (
       const name of [

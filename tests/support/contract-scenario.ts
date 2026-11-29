@@ -8,6 +8,7 @@ import { messagesScenario } from "./messages-scenario.ts";
 import { composerContractScenario } from "./composer-contract-scenario.ts";
 import { sessionsScenario } from "./sessions-scenario.ts";
 import { attentionScenario } from "./attention-scenario.ts";
+import { permissionGraceScenario } from "./permission-grace-scenario.ts";
 import { menusScenario } from "./menus-scenario.ts";
 import { sessionActionsScenario } from "./session-actions-scenario.ts";
 import { publicUiScenario } from "./public-ui-scenario.ts";
@@ -65,6 +66,9 @@ export async function contractScenario(profile: Profile) {
   }
   if (profile.startsWith("contract-menus-")) {
     return await menusScenario(profile);
+  }
+  if (profile === "contract-attention-permission-grace") {
+    return await permissionGraceScenario();
   }
   if (profile.startsWith("contract-attention-")) {
     return await attentionScenario(profile);

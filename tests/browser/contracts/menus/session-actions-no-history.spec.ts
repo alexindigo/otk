@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { send } from "../../pages/primary-action.ts";
@@ -57,7 +58,7 @@ for (
         "Keep session actions reversible",
       );
       await revert();
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       await input.fill("Continue without a saved earlier branch");
       await page.screenshot({
         path: info.outputPath(`rv2-no-history-${name}.png`),
@@ -72,17 +73,17 @@ for (
         reason: "Replacement not sent; your draft is still here.",
         recovery: "Retry, Send anyway, or Cancel.",
       });
-      await expect(input).toHaveValue(
-        "Continue without a saved earlier branch",
-      );
-      expect((await state.observe<{ calls: unknown[] }>()).calls).not
-        .toContainEqual(["prompt", "tstv1-core"]);
+      await expectPrompt(input, "Continue without a saved earlier branch");
+      await expect(page.locator(".otk-permanence-choice")).toHaveCount(0);
+      const sends = async () =>
+        (await state.observe<{ calls: unknown[] }>()).calls.filter((call) =>
+          Array.isArray(call) && call[0] === "prompt" &&
+          call[1] === "tstv1-core"
+        );
+      expect(await sends()).toEqual([]);
       await card.getByRole("button", { name: "Send anyway", exact: true })
         .click();
-      await expect.poll(async () =>
-        (await state.observe<{ calls: unknown[] }>()).calls
-      )
-        .toContainEqual(["prompt", "tstv1-core"]);
+      await expect.poll(sends).toEqual([["prompt", "tstv1-core"]]);
       await expect(strip).toHaveCount(0);
       await expect(card).toHaveCount(0);
       await expect(page.getByRole("alert")).toHaveCount(0);

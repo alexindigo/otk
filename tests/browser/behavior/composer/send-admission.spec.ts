@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { seed } from "../../pages/attention.ts";
@@ -13,7 +14,8 @@ test("composer.send-admission-independent-of-phantom-promotion", {
   const session = await seed(state, "Send without tab promotion");
   const wireState = await wire(page);
   wireState.hold((frame, request) =>
-    frame.t === "request.result" && request?.method === "tasks.promote"
+    frame.t === "request.result" && request?.method === "tasks.promote" &&
+    request.params?.sessionID === session.id
   );
   try {
     await openSession(state, page, session.id);
@@ -26,7 +28,7 @@ test("composer.send-admission-independent-of-phantom-promotion", {
       .click();
     await expect.poll(() => wireState.held.length).toBe(1);
     await state.queue(["Independent Send reached native"]);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Send while the task result is held");
     await input.press("Enter");
     await expect.poll(() => wireState.held.length).toBe(1);
@@ -34,18 +36,20 @@ test("composer.send-admission-independent-of-phantom-promotion", {
       page.getByText("Independent Send reached native", { exact: true }),
     )
       .toBeVisible();
+    expect(wireState.held.map(({ frame }) => frame.outcome)).toEqual([
+      expect.objectContaining({ ok: true }),
+    ]);
     expect(
-      wireState.sent.filter(({ frame }) => frame.method === "session.prompt"),
-    )
-      .toHaveLength(1);
+      wireState.sent.filter(({ frame }) => frame.method === "tasks.promote")
+        .map(({ frame }) => frame.params?.sessionID),
+    ).toEqual([session.id]);
     expect(
-      wireState.sent.filter(({ frame }) => frame.method === "tasks.promote"),
-    )
-      .toHaveLength(1);
+      wireState.sent.filter(({ frame }) => frame.method === "session.prompt")
+        .map(({ frame }) => frame.params?.sessionID),
+    ).toEqual([session.id]);
     expect(
       wireState.sent.filter(({ frame }) => frame.method === "tasks.create"),
-    )
-      .toHaveLength(0);
+    ).toHaveLength(0);
   } finally {
     wireState.release();
   }
