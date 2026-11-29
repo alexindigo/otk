@@ -4,6 +4,7 @@ import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { messages, prompt, reply, sendPrompt } from "../../pages/composer.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
 const palette = "dialog[aria-label=Commands][open]";
 const keys = 'dialog[aria-label="Keyboard shortcuts"][open]';
 
@@ -13,6 +14,7 @@ test("menus.palette-project-and-slash-share-native-create-command", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "Command invokers",
   });
+  await seedSessionTask(state, seed.id, "Command invokers task");
   const frames = await wire(page);
   await openSession(state, page, seed.id);
   // Style7 moved shipped navigation into ProjectInbox; its action name is stable.
@@ -26,7 +28,7 @@ test("menus.palette-project-and-slash-share-native-create-command", {
   await expect(page.locator(palette)).toHaveCount(0);
   await expect(prompt(page)).toBeVisible();
   const first = page.url();
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(first);
   const second = page.url();
   await prompt(page).fill("/new");

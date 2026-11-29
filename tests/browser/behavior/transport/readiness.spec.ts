@@ -2,6 +2,7 @@
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
+import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
 
 test("transport.created-before-index", {
   tag: ["@transport", "@readiness"],
@@ -9,6 +10,7 @@ test("transport.created-before-index", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "Existing project",
   });
+  await seedSessionTask(state, seed.id, "Existing task");
   const frames = await wire(page);
   await openSession(state, page, seed.id);
   const input = page.locator("textarea[name=prompt]");
@@ -21,7 +23,7 @@ test("transport.created-before-index", {
       request?.method === "tasks.destination" &&
       !!request.params?.sessionID && request.params.sessionID !== seed.id
   );
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
   const id = new URL(page.url()).hash.split("/").at(-1)!;
   const heldDestination = () =>
@@ -92,6 +94,7 @@ test("transport.new-session-held-loads", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "New-session readiness",
   });
+  await seedSessionTask(state, seed.id, "Readiness task");
   const frames = await wire(page);
   await openSession(state, page, seed.id);
   let directory = false;
@@ -114,7 +117,7 @@ test("transport.new-session-held-loads", {
     ).length;
     const previous = page.url();
     hold();
-    await page.locator(".otk-project-tabs .otk-new-session").click();
+    await newSessionInTask(page).click();
     await expect(page).not.toHaveURL(previous);
     const pending = page.url(),
       pendingID = new URL(pending).hash.split("/").at(-1)!;
@@ -163,7 +166,7 @@ test("transport.new-session-held-loads", {
   ).length;
   const previous = page.url();
   hold();
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  await newSessionInTask(page).click();
   await expect(page).not.toHaveURL(previous);
   await expect.poll(() => frames.held.length).toBeGreaterThanOrEqual(2);
   await page.locator("textarea[name=prompt]").fill("/new");

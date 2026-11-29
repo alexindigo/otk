@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { newSessionAction } from "../../pages/crumbs.ts";
 import { subagentRows, subagents } from "../../pages/crumbs.ts";
 import type { InboxSnapshot, IndexEntry } from "@otk/protocol";
 import type { Page } from "@playwright/test";
@@ -450,12 +451,18 @@ test(
     ).toBe(true);
     // D67 moved the helper menu out of this row. The row's existing Session
     // control still proves that ending an editor cannot move its press target.
-    const sessionBefore = await bounds(page, ".otk-new-session");
-    await page.locator(".otk-new-session").click();
+    const sessionAction = newSessionAction(page, "project");
+    const sessionBounds = () =>
+      sessionAction.evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        return [x, y, width, height];
+      });
+    const sessionBefore = await sessionBounds();
+    await sessionAction.click();
     await expect.poll(() => page.evaluate("styleTest.createdSessions()"))
       .toBe(1);
     expect(
-      (await bounds(page, ".otk-new-session")).every((value, index) =>
+      (await sessionBounds()).every((value, index) =>
         Math.abs(value - sessionBefore[index]) <= 1
       ),
     ).toBe(true);
