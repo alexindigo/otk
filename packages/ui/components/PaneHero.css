@@ -2,6 +2,8 @@
 .otk-pane-hero {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  /* Reserve one context line without mounting empty text. */
+  grid-template-rows: var(--line-prose) auto auto auto;
   padding-inline: var(--composer-content-inset, var(--space-4));
 }
 .otk-pane-hero > * {
@@ -15,6 +17,7 @@
   font-variant-numeric: tabular-nums;
 }
 .otk-pane-hero-title {
+  grid-row: 2;
   margin-block-start: var(--space-1);
   font: 600 var(--text-hero)/var(--line-hero) var(--font-ui);
   letter-spacing: -0.015em;
