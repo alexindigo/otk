@@ -575,7 +575,11 @@ export default function Shell(
     archiveAvailable: (target) =>
       actions.eligibility(target).live &&
       resources.connected(target.sidecarId) &&
-      resources.advertised(target.sidecarId, "sessionArchive"),
+      resources.advertised(
+        target.sidecarId,
+        "sessionArchive",
+        target.sessionID,
+      ),
     archived: (target) =>
       resources.entry(target.sidecarId, target.sessionID)?.archived ??
         (session.state.selection?.sidecarId === target.sidecarId &&
@@ -599,7 +603,11 @@ export default function Shell(
     available: (target) =>
       actions.eligibility(target).live &&
       resources.connected(target.sidecarId) &&
-      resources.advertised(target.sidecarId, "sessionActions"),
+      resources.advertised(
+        target.sidecarId,
+        "sessionActions",
+        target.sessionID,
+      ),
     rename,
     working: actions.working,
     helpers: (target) => Math.max(0, actions.familyEntries(target).length - 1),
@@ -626,9 +634,14 @@ export default function Shell(
     revertAvailable: (target, capability, interrupt = false) =>
       revert.matches(target) && !target.rootID && !info()?.parentID &&
       resources.connected(target.sidecarId) &&
-      resources.advertised(target.sidecarId, capability) &&
+      resources.advertised(target.sidecarId, capability, target.sessionID) &&
       (!actions.working(target) ||
-        (interrupt && resources.advertised(target.sidecarId, "prompt"))) &&
+        (interrupt &&
+          resources.advertised(
+            target.sidecarId,
+            "prompt",
+            target.sessionID,
+          ))) &&
       !revert.state.pending,
   }));
   onCleanup(registerAttentionCommands(commands, actions));
@@ -852,6 +865,9 @@ export default function Shell(
             },
             servers: () => sidecars.state.list,
             forms: resources.forms,
+            anyDeclared: resources.anyDeclared,
+            formReady: resources.formReady,
+            containerTerminal: resources.containerTerminal,
             filePaths: {
               facts: resources.fileFacts,
               api: (id) => sidecars.connection(id).base,
@@ -1289,6 +1305,7 @@ export default function Shell(
                                     openUsage={resources.declares(
                                         target.sidecarId,
                                         "usage",
+                                        target.sessionID,
                                       ) &&
                                         actions.eligibility(target).live
                                       ? (turnID) => {
@@ -1320,6 +1337,7 @@ export default function Shell(
                                     )}
                                     connected={resources.linked(
                                       target.sidecarId,
+                                      target.sessionID,
                                     )}
                                     onOlder={() =>
                                       commands.run("session.older")}
@@ -1390,36 +1408,44 @@ export default function Shell(
                             each={sidecars.state.list}
                             keyed={(server) => server.id}
                           >
-                            {(server) => (
-                              <Show
-                                when={resources.advertised(
-                                    server().id,
-                                    "providers",
-                                  ) && resources.linked(server().id)
-                                  ? server().connectionVersion
-                                  : undefined}
-                                keyed
-                              >
-                                {(_version) => (
-                                  <ProviderSettings
-                                    controls={resources.providerControls(
-                                      server().id,
-                                    )}
-                                    label={server().label}
-                                    directory={project()?.sidecarId ===
-                                        server().id
-                                      ? actions.selectedEntry()?.directory ??
-                                        project()?.directory
-                                      : undefined}
-                                    observe={(listener) =>
-                                      resources.observeProviders(
-                                        server().id,
-                                        listener,
-                                      )}
-                                  />
-                                )}
-                              </Show>
-                            )}
+                            {(server) => {
+                              const provider = () =>
+                                resources.providerTarget(
+                                  server().id,
+                                  session.state.selection,
+                                );
+                              return (
+                                <Show
+                                  when={provider()?.key}
+                                  keyed
+                                >
+                                  {(_key) => {
+                                    const target = provider()?.instance;
+                                    return (
+                                      <ProviderSettings
+                                        controls={resources.providerControls(
+                                          server().id,
+                                          target,
+                                        )}
+                                        label={server().label}
+                                        directory={project()?.sidecarId ===
+                                            server().id
+                                          ? actions.selectedEntry()
+                                            ?.directory ??
+                                            project()?.directory
+                                          : undefined}
+                                        observe={(listener) =>
+                                          resources.observeProviders(
+                                            server().id,
+                                            listener,
+                                            target,
+                                          )}
+                                      />
+                                    );
+                                  }}
+                                </Show>
+                              );
+                            }}
                           </For>
                         </>
                       }

@@ -243,6 +243,8 @@ export class Connections {
   }
   connection(state: HarnessState): void {
     this.harnessState = state;
+    const primary = this.rpc.context.sessionReads.instances?.default;
+    if (primary) primary.connectionState = state;
     for (const source of this.sources) source.connection?.(state);
     this.publishHarness();
   }
@@ -253,7 +255,7 @@ export class Connections {
     for (const source of this.sources) {
       source.instanceConnection?.(instance, state);
     }
-    if (target !== registry?.default) this.publishHarness(instance);
+    if (target && target !== registry?.default) this.publishHarness(instance);
   }
   publishHarness(instance?: string): void {
     this.broadcast(this.#harnessFrame(instance));

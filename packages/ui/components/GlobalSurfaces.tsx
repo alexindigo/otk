@@ -8,9 +8,11 @@ export default function GlobalSurfaces() {
   return (
     <For
       each={global.available((capability) =>
-        shell.servers().some((server) =>
-          server.capabilities.includes(capability)
-        )
+        shell.anyDeclared
+          ? shell.anyDeclared(capability)
+          : shell.servers().some((server) =>
+            server.capabilities.includes(capability)
+          )
       )}
       keyed={(definition) => definition.id}
     >
