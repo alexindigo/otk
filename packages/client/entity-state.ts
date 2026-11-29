@@ -4,7 +4,6 @@ import type {
   ComposerLinkState,
   EntityLamp,
   EntityState,
-  HelperDisposition,
   ProjectStatus,
   RunningShells,
   SessionEvidence,
@@ -208,13 +207,6 @@ export function taskHelpersState(
 ): CollectionState {
   const helpers = store && taskHelpers(store, key);
   return collectionState(helpers !== undefined, helpers?.ids.length ?? 0);
-}
-
-export function helperDisposition(
-  store: EntityStateStore,
-  key: string,
-): HelperDisposition | undefined {
-  return sessionEvidence(store, key)?.helper;
 }
 
 export function sessionShells(

@@ -602,7 +602,7 @@ Deno.test("UI convention: breadcrumb trails use one compact overflow row", async
     "packages/ui/components/Subagents.tsx",
   );
   assert(subagents.includes("props.helpers"));
-  assert(subagents.includes("helperDisposition("));
+  assert(subagents.includes("helperRoster(helpers())"));
   assert(subagents.includes("<TimeText"));
   assert(subagents.includes("<Menu"));
 });

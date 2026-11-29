@@ -2165,20 +2165,11 @@ export class InboxFeature implements FrameSource {
           terminal,
           runID,
         }));
-        const principal = user();
-        const opened = this.#opened.get(principal);
-        const retained = ids.flatMap((id) => {
-          if (!opened?.has(id)) return [];
-          const generation = s.seen.openGeneration(principal, id);
-          return generation === undefined ? [] : [{ id, generation }];
-        });
         await this.#validateAcknowledgement(ctx, entries);
         return localWrite(ctx, (tx) => {
           this.#acknowledge(entries, tx);
-          const closed = retained.filter(({ id, generation }) =>
-            s.seen.releaseOpened(principal, id, generation, tx)
-          ).map(({ id }) => id);
-          return { sessions, ...(closed.length ? { closed } : {}) };
+          // D91: acknowledging a run is not closing the session.
+          return { sessions };
         }, acknowledgeReceipt);
       },
     });
