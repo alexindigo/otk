@@ -751,8 +751,13 @@ tracks: helper presence uses a reserved control-height track, and every composer
 notice occupies normal flow above the input. Notice arrival resizes the
 transcript instead of covering its newest records; the existing viewport owner
 keeps a following transcript at its tail. Takeovers also occupy normal flow in
-the shared composer slot, up to half the session view; overflow scrolls in the
-Surface body. Revert records belong to the transcript, not a composer overlay.
+the shared composer slot. The dock's entire in-flow allocation, including its
+chrome and insets, takes at most half the session view for a single takeover.
+Concurrent takeovers each have that cap so one cannot consume the other's
+response body. In both layouts the transcript takes the remaining space and
+overflow scrolls in the Surface body. Revert records belong to the transcript,
+not a composer overlay.
+
 Breadcrumbs stay in one measured row and fold optional controls under pressure.
 RecordList owns record spacing and supplies topology to the shared Tree; views
 borrow canonical span identities and retained disclosure state rather than
