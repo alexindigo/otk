@@ -229,6 +229,7 @@ export async function supplemental(
       exact: true,
     });
     const text = "abcdefghijklmnopqrstuvwxyz1234";
+    const feedback = page.locator(".otk-crumb-feedback");
     await editor.fill(text);
     await editor.evaluate((el) =>
       el.setAttribute("data-retained-editor", "true")
@@ -250,7 +251,10 @@ export async function supplemental(
               !!document.querySelector('[data-crumb="tstv1-independent-6"]');
           }),
         ).toBe(true);
-        await expect(page.locator(".otk-crumb-feedback")).toHaveCount(0);
+        // 2.185 retains the description target without occupying space.
+        await expect(feedback).toHaveCount(1);
+        await expect(feedback).toHaveText("");
+        await expect(feedback).toHaveCSS("display", "none");
         await shot(`public-chip-editor-${width}-${theme.id}`);
       }
     }
@@ -272,7 +276,10 @@ export async function supplemental(
         "Independent session 4 with a long title",
       );
       await expect(crumb.locator(".otk-rename-pending")).toHaveCount(0);
-      await expect(page.locator(".otk-crumb-feedback")).toHaveCount(0);
+      await expect(editor).toHaveCount(0);
+      await expect(feedback).toHaveCount(1);
+      await expect(feedback).toHaveText("");
+      await expect(feedback).toHaveCSS("display", "none");
       const notice = await expectOtkNotice(page, {
         title: "Renaming session failed",
         reason: "OTK has no further details",
