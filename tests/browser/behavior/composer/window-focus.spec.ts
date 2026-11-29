@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, selectionOffsets } from "../../support/prompt.ts";
 import type { Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -43,19 +44,16 @@ test("composer.window-focus-restores-empty-document-with-draft", tags, async ({
   await input.fill(draft);
   await input.press("Home");
   expect(
-    await input.evaluate((node: HTMLTextAreaElement) => node.selectionStart),
-  ).toBe(0);
+    await selectionOffsets(input),
+  ).toEqual([0, 0]);
   const scrollTop = await transcript(page).evaluate((node) => node.scrollTop);
   expect(await returnToWindow(page)).toBe(true);
   await expect(input).toBeFocused();
-  await expect(input).toHaveValue(draft);
-  expect(
-    await input.evaluate((node: HTMLTextAreaElement) => [
-      node.selectionStart,
-      node.selectionEnd,
-    ]),
-  )
-    .toEqual([draft.length, draft.length]);
+  await expectPrompt(input, draft);
+  await expect.poll(() => selectionOffsets(input)).toEqual([
+    draft.length,
+    draft.length,
+  ]);
   expect(await transcript(page).evaluate((node) => node.scrollTop)).toBe(
     scrollTop,
   );

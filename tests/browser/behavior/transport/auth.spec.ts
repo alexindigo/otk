@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expectPublicSession } from "../../pages/auth.ts";
@@ -22,6 +23,10 @@ async function signInRefusal(form: Locator, label: string) {
   await expect(failure).not.toContainText("bootstrap.login");
   await expect(form.getByRole("alert")).toHaveCount(0);
   await expect(form.locator("input[name=password]")).toBeEditable();
+  await expect(form.locator("input[name=password]")).toHaveAttribute(
+    "aria-invalid",
+    "true",
+  );
   await page.clock.fastForward(7000);
   await expect(failure).toBeVisible();
   return failure;
@@ -114,6 +119,10 @@ test(
       .click();
     await expect(failure).toHaveCount(0);
     await page.locator("input[name=password]").fill("secret");
+    await expect(page.locator("input[name=password]")).not.toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
     await page.locator(".otk-auth-view button[type=submit]").click();
     await expect(page.locator(".otk-auth-view")).toHaveCount(0);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
@@ -183,6 +192,10 @@ test(
       .click();
     await expect(failure).toHaveCount(0);
     await card.locator("input[name=password]").fill("secret");
+    await expect(card.locator("input[name=password]")).not.toHaveAttribute(
+      "aria-invalid",
+      "true",
+    );
     await card.locator("button[type=submit]").click();
     await expect(
       page.locator(".otk-sidecar-card [data-connection]")
@@ -205,8 +218,8 @@ test(
       chunks: ["Reply from the second sidecar"],
       target: "remote",
     });
-    await page.locator("textarea[name=prompt]").fill("Remote prompt");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).fill("Remote prompt");
+    await promptBox(page).press("Enter");
     await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
       "Reply from the second sidecar",
     );

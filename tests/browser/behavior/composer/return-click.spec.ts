@@ -31,7 +31,7 @@ for (const action of ["Attach files", "Edit prompt"] as const) {
           buffer: Buffer.from("Attached on the first click"),
         });
         await expect(
-          page.locator('.otk-prompt-chip [aria-description$="return.txt"]'),
+          page.locator('.otk-prompt-pill [aria-description$="return.txt"]'),
         ).toBeVisible();
         expect(input).toEqual(pointerWon);
       } else {

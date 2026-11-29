@@ -70,12 +70,18 @@ test(
     });
     await expect(card).not.toContainText("identical failures");
     await expect(missingSource.getByRole("alert")).toHaveCount(0);
+    await expect(missingSource.getByText("Source unavailable", { exact: true }))
+      .toBeVisible();
+    await expect(missingSource).not.toContainText(
+      "This view has no source reader.",
+    );
     await missingToggle.click();
     await missingToggle.click();
     await expect(
       missingSource.getByRole("button", { name: "Retry", exact: true }),
     ).toHaveCount(0);
-    await expect(missingSource).not.toContainText("identical failures");
+    await expect(card).toHaveCount(1);
+    await expect(card).not.toContainText("identical failures");
     await expect(page.locator("[data-source-reads]")).toHaveText("0");
   },
 );

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -121,7 +122,7 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
     await page.evaluate(() => document.activeElement?.getAttribute("name")),
   ).toBeNull();
   await page.keyboard.press("1");
-  await expect(page.locator("textarea[name=prompt]")).toHaveValue("");
+  await expectPrompt(promptBox(page), "");
   await expect(page.locator(".otk-question-dock p").first()).toContainText(
     "Choose the output",
   );

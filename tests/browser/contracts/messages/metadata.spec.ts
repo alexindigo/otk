@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -130,7 +131,7 @@ test.describe("honest native metadata", () => {
     expect(await count()).toBe(15);
     await expect(page.locator("[data-tool=external] .otk-output-toggle"))
       .toHaveCount(0);
-    await page.locator("textarea[name=prompt]").fill("Keep this unsent draft");
+    await promptBox(page).fill("Keep this unsent draft");
     await page.locator(".otk-prompt").evaluate((element) => {
       const data = new DataTransfer();
       data.items.add(
@@ -142,18 +143,16 @@ test.describe("honest native metadata", () => {
         new DragEvent("drop", { bubbles: true, dataTransfer: data }),
       );
     });
-    const chip = page.locator(".otk-prompt-chip");
+    const chip = page.locator(".otk-prompt-pill");
     await expect(chip).toHaveClass(/has-error/);
-    const feedbackID = await chip.locator("button.otk-control-grow")
+    const feedbackID = await chip.locator(".otk-prompt-pill-label")
       .getAttribute("aria-describedby");
     expect(feedbackID).toBeTruthy();
     await expect(page.locator(`[id=${JSON.stringify(feedbackID)}]`))
       .toContainText(
         "Each upload must be 20 MiB or smaller",
       );
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      /Keep this unsent draft/,
-    );
+    await expectPrompt(promptBox(page), /Keep this unsent draft/);
     expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
       .toHaveLength(0);
   });

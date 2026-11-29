@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox, promptValue } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -35,7 +36,7 @@ for (const source of ["enter", "click"] as const) {
       const parent = await seed(state, "Composer activation");
       await openSession(state, page, parent.id);
       const button = send(page);
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       const notice = page.locator(".otk-prompt-announcement");
       const activate = async () => {
         if (source === "enter") await input.press("Enter");
@@ -50,7 +51,7 @@ for (const source of ["enter", "click"] as const) {
         frames.sent.filter(({ frame }) => frame.method === "session.abort");
       const refusal = async (reason: string) => {
         await settleComposerLayout(page);
-        const draft = await input.inputValue(), sent = sends().length;
+        const draft = await promptValue(input), sent = sends().length;
         for (let i = 0; i < 2; i++) {
           const before = await noticeGeometry(page, [
             ".otk-messages",
@@ -74,7 +75,7 @@ for (const source of ["enter", "click"] as const) {
             );
           }
           await expectNoticeGeometry(page, before);
-          await expect(input).toHaveValue(draft);
+          await expectPrompt(input, draft);
           expect(sends()).toHaveLength(sent);
         }
       };
@@ -98,7 +99,7 @@ for (const source of ["enter", "click"] as const) {
         await activate();
         await expect.poll(() => frames.held.length).toBeGreaterThan(0);
         expect(sends()).toHaveLength(1);
-        await expect(input).toHaveValue("");
+        await expectPrompt(input, "");
         await expect(button).toHaveAccessibleName("Stop");
         if (source === "enter") {
           await refusal("Type a message to send");
@@ -112,13 +113,13 @@ for (const source of ["enter", "click"] as const) {
             hasText: "Second draft while receipt is held",
           }).getByText("Queued", { exact: true }),
         ).toBeVisible();
-        await expect(input).toHaveValue("");
+        await expectPrompt(input, "");
       } finally {
         frames.release();
       }
       await state.release(gate);
       await expect.poll(() => sends().length).toBe(2);
-      await expect(input).toHaveValue("");
+      await expectPrompt(input, "");
       await reply(state, page, parent.id, "Second draft received");
       await expect.poll(async () =>
         JSON.stringify(await messages(state, parent.id))
@@ -133,7 +134,7 @@ for (const source of ["enter", "click"] as const) {
     const frames = await wire(page);
     const parent = await seed(state, "Composer activation during delegation");
     await openSession(state, page, parent.id);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     const button = send(page);
     const status = (id: string) => page.locator(`[data-session="${id}"]`);
     const activation = () =>
@@ -179,7 +180,7 @@ for (const source of ["enter", "click"] as const) {
         hasText: "New message during native delegation",
       }).getByText("Queued", { exact: true }),
     ).toBeVisible();
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     // Until release, these are actual held native runs, not elapsed-time hopes.
     await expect(status(parent.id)).toHaveAttribute("data-status", "busy");
     await expect(status(childID)).toHaveAttribute("data-status", "busy");

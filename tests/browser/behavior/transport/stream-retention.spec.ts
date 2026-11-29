@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -18,8 +19,8 @@ test("transport.unsolicited-reconnect-retains-unfinished-text-and-next-chunk", {
     "Finished.",
   ];
   const gate = await state.queue(chunks, "stepped");
-  await page.locator("textarea[name=prompt]").fill("Keep the streamed source");
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await promptBox(page).fill("Keep the streamed source");
+  await promptBox(page).press("Enter");
   await state.release(gate.gate);
   const text = page.locator("[data-role=assistant] .otk-text");
   await expect(text).toContainText("Retained stream");

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
@@ -74,7 +75,7 @@ test.describe("real operation owner", () => {
     await expect(nativeRecord).toContainText("Retained native failure");
     const cards = page.locator(".otk-toast");
     await expect(cards).toHaveCount(0);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     const draft = "Keep this draft across toast dismissal";
     await input.fill(draft);
     await input.press("Enter");
@@ -85,7 +86,7 @@ test.describe("real operation owner", () => {
     );
     await cards.getByRole("button", { name: "Dismiss notification" }).click();
     await expect(cards).toHaveCount(0);
-    await expect(input).toHaveValue(draft);
+    await expectPrompt(input, draft);
     await expect(nativeRecord).toContainText("Retained native failure");
   });
 
@@ -164,7 +165,7 @@ test.describe("real operation owner", () => {
         await unchanged(`${axis} collapsed=${collapsed}`);
       }
     }
-    const editor = page.locator("textarea[name=prompt]");
+    const editor = promptBox(page);
     const dock = page.locator(".otk-composer-dock");
     const originalHeight = (await dock.boundingBox())!.height;
     await editor.fill("One line\nTwo lines\nThree lines\nFour lines");
@@ -392,7 +393,7 @@ test.describe("real operation owner", () => {
       await capture(`${theme}-narrow`);
       await page.setViewportSize({ width: 1280, height: 860 });
       await page.mouse.move(1, 1);
-      await page.locator("textarea[name=prompt]").focus();
+      await promptBox(page).focus();
       await expect(done.locator(":scope:hover, :scope:focus-within"))
         .toHaveCount(0);
       await page.clock.runFor(6100);

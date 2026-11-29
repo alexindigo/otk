@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import {
@@ -23,7 +24,7 @@ test(
     >();
     expect(tasks).toHaveLength(300);
     await page.goto(`${state.url}/#/local/${ids[0]}`);
-    await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+    await expect(promptBox(page)).toBeVisible();
     const samples = [];
     for (const width of [600, 800, 1280, 1920]) {
       await page.setViewportSize({ width, height: 800 });
@@ -121,7 +122,7 @@ test("scale.single-visible-task-pages-both-ways", {
     rightCollapsed: true,
   });
   await page.goto(`${state.url}/#/local/${ids[150]}`);
-  await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+  await expect(promptBox(page)).toBeVisible();
   for (const theme of stripThemes) {
     await state.product("prefs.set", { key: "theme", value: theme.id });
     await expect(page.locator("html")).toHaveAttribute(

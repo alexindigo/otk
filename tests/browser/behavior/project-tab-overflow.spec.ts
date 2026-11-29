@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { expect, test } from "../fixtures/evidence.ts";
 import { seedSessionTask } from "../pages/crumbs.ts";
 import { taskTab } from "../pages/task-strip.ts";
@@ -51,9 +52,9 @@ test(
       "true",
     );
     await expect.poll(() => held.length).toBeGreaterThan(0);
-    const composer = page.locator("textarea[name=prompt]");
+    const composer = promptBox(page);
     await composer.fill("Editable while project choices load");
-    await expect(composer).toHaveValue("Editable while project choices load");
+    await expectPrompt(composer, "Editable while project choices load");
     await expect(page.getByText(/^Loading messages\.\.\./))
       .toBeHidden();
     await page.evaluate(() => document.fonts.ready);
@@ -186,6 +187,6 @@ test(
     await page.keyboard.press("Escape");
     holding = false;
     for (const send of held.splice(0)) send();
-    await expect(composer).toHaveValue("Editable while project choices load");
+    await expectPrompt(composer, "Editable while project choices load");
   },
 );

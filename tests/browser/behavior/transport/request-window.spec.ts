@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -56,7 +57,7 @@ test(
       await expect.poll(() =>
         frames.received.filter((frame) => frame.t === "welcome").length
       ).toBeGreaterThanOrEqual(2);
-      await expect(prompt(page)).toHaveValue("");
+      await expectPrompt(prompt(page), "");
       await reply(
         state,
         page,

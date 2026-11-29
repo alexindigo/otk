@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -37,7 +38,7 @@ async function geometry(notice: Locator, compact: boolean) {
     const actions = Array.from(
       frame.querySelectorAll(".otk-record-row-actions button"),
     ).map((button) => button.getBoundingClientRect()).filter((r) => r.width);
-    const input = document.querySelector("textarea[name=prompt]")!;
+    const input = document.querySelector(".otk-prompt-input")!;
     const css = getComputedStyle(input);
     const textLeft = input.getBoundingClientRect().left +
       parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft);
@@ -152,7 +153,7 @@ test("composer.notice-row-aligns-pointer-and-retained-failure", {
         : frame,
   );
   await openSession(state, page, session.id);
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   const sent = "Check which settings are required for deployment";
   const notice = page.locator(".otk-composer-notice");
   const record = page.locator('[data-native-record$="/request-failure"]');

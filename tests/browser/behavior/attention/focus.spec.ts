@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -30,10 +31,10 @@ test(
     await tool(state, "question", { questions });
     await state.queue(["Answers recorded."]);
     // Keyboard submission preserves the original question-arrival focus precondition.
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Ask the interaction questions",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     const active = page.locator(panel), action = page.locator(primary);
     await active.locator("textarea").fill("My own output");
     await page.keyboard.press("Enter");
@@ -101,7 +102,7 @@ test(
     await expect(active.locator("button").first()).toBeFocused();
     await page.locator(".otk-question-submit").click();
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
-    await expect(page.locator("textarea[name=prompt]")).toBeFocused();
+    await expect(promptBox(page)).toBeFocused();
     await reply(page, session.id, "Answers recorded.");
     expect(
       frames.sent.find(({ frame }) => frame.method === "question.reply")
@@ -134,7 +135,7 @@ test(
     await expect(page.locator(".otk-question-dock")).toBeVisible();
     await page.getByRole("button", { name: "Skip", exact: true }).click();
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
-    await expect(page.locator("textarea[name=prompt]")).toBeFocused();
+    await expect(promptBox(page)).toBeFocused();
     await sessionStatus(page, session.id, "idle");
     await tool(state, "question", { questions: [questions[0]] });
     await prompt(page, "Ask while I use the sidebar");

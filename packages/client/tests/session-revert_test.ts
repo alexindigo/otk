@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import * as client from "@otk/client";
-import type { ContentSession, RevertInfo } from "@otk/protocol";
+import {
+  type ContentSession,
+  type Message,
+  promptTextBlocks,
+  type RevertInfo,
+} from "@otk/protocol";
 
 export function revertFixture(
   branchHistory?: Parameters<
@@ -111,6 +116,131 @@ Deno.test("revert owner serializes intents without optimistic content and retire
   assertEquals(f.state.content.revert, null);
   f.owner.dispose();
 });
+for (const copy of ["manifest-only", "partial", "complete"] as const) {
+  Deno.test(`second idle Undo confirms once when the first copy is ${copy}`, async () => {
+    const history = client.createState<client.BranchHistoryState>({
+      branches: [],
+      pending: false,
+    });
+    const capture = Promise.withResolvers<void>();
+    const f = revertFixture({ ...history, prepare: () => capture.promise });
+    const text = (id: string, value: string): Message["parts"] => [{
+      id,
+      kind: "text",
+      synthetic: false,
+      blocks: promptTextBlocks(value),
+    }];
+    const prompt = (id: string, created: number): Message => ({
+      id,
+      sessionID: "a",
+      role: "user",
+      time: { created },
+      parts: text(id, id),
+    });
+    const reply = (replyTo: string, created: number): Message => ({
+      id: `${replyTo}-reply`,
+      sessionID: "a",
+      role: "assistant",
+      replyTo,
+      time: { created },
+      agent: "build",
+      model: { provider: "fixture", model: "model" },
+      tokens: {
+        input: null,
+        output: null,
+        reasoning: null,
+        cache: { read: null, write: null },
+      },
+      cost: null,
+      interrupted: false,
+      parts: text(`${replyTo}-reply`, `Reply to ${replyTo}`),
+    });
+    const head = [prompt("first", 1), reply("first", 2)];
+    const tail = [prompt("second", 3), reply("second", 4)];
+    const messages = [...head, ...tail];
+    const session: ContentSession = {
+      id: "a",
+      directory: "/project",
+      title: "A",
+      projectID: "p",
+      time: { created: 1, updated: 4 },
+      archived: false,
+    };
+    const confirmAndPublish = async (
+      excluded: Message[],
+      remaining: Message[],
+      latestPrompt?: string,
+    ) => {
+      const boundaryID = excluded[0].id;
+      const revert = {
+        boundaryID,
+        messageIDs: excluded.map((m) => m.id),
+        files: [],
+      };
+      f.result(Promise.resolve({ ...session, revert }));
+      const previousCalls = f.calls.length;
+      const operation = f.owner.confirm();
+      assertEquals(f.calls.length, previousCalls + 1);
+      f.state.content = { ...f.state.content, revert, messages: remaining };
+      f.state.latestPrompt = latestPrompt ? { id: latestPrompt } : undefined;
+      f.state.clock = { epoch: `rollback-${boundaryID}`, seq: 0 };
+      f.change("a");
+      await operation;
+    };
+    try {
+      f.state.content.messages = messages;
+      f.state.latestPrompt = { id: "second" };
+      await f.owner.undo();
+      await confirmAndPublish(tail, head, "first");
+      await f.owner.undo();
+      assertEquals(f.owner.state.messages, messages);
+
+      const savedTail = tail.map((m): Message => ({
+        ...m,
+        parts: text(m.id, `Saved ${m.id}`),
+      }));
+      const copyMessages = {
+        "manifest-only": [],
+        partial: savedTail.slice(0, 1),
+        complete: [...savedTail.toReversed(), prompt("outside-stage", 5)],
+      }[copy];
+      history.update((state) => {
+        state.branches = [{
+          id: "copy-second",
+          boundary: "second",
+          capturedIDs: tail.map((m) => m.id),
+          created: 4,
+          session,
+          messages: copyMessages,
+          turns: {},
+          prompts: [],
+          drafts: [],
+          pending: true,
+          bytes: 1,
+        }];
+      });
+      const retained = copy === "complete" ? savedTail : tail;
+      assertEquals(f.owner.state.recordState?.phase, "saved");
+      assertEquals(f.owner.state.recordState?.messages, retained);
+      assertEquals(f.owner.state.messages, messages);
+
+      await confirmAndPublish(messages, []);
+      assertEquals(
+        f.calls,
+        ["second", "first"].map((id) => [
+          "revert",
+          { sidecarId: "local", sessionID: "a" },
+          id,
+        ]),
+      );
+      assertEquals(f.owner.state.recordState?.record.boundaryID, "first");
+      assertEquals(f.owner.state.recordState?.messages, [...head, ...retained]);
+    } finally {
+      f.owner.dispose();
+      capture.resolve();
+    }
+  });
+}
 Deno.test("strip projects the boundary and exact message identities without counts", () => {
   const f = revertFixture();
   const revert: RevertInfo = {

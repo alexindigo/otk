@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
@@ -35,7 +36,7 @@ test("menus.palette-project-and-slash-share-native-create-command", {
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
   await page.keyboard.press("Enter");
   await expect(page).not.toHaveURL(second);
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   expect(
     (await state.native<{ directory: string }[]>("/session")).filter((row) =>
       row.directory === state.directory
@@ -250,7 +251,7 @@ test("menus.essential-agent-forward-reverse-newline-and-native-selection", {
   await state.queue(["Selected plan replied."]);
   await prompt(page).pressSequentially("Use the selected agent");
   await page.keyboard.press("Shift+Enter");
-  await expect(prompt(page)).toHaveValue("Use the selected agent\n");
+  await expectPrompt(prompt(page), "Use the selected agent\n");
   expect((await state.observe<{ requests: unknown[] }>()).requests)
     .toHaveLength(0);
   await sendPrompt(page);
@@ -270,7 +271,7 @@ test("menus.essential-agent-forward-reverse-newline-and-native-selection", {
   ).toBe(true);
   await prompt(page).click();
   await page.keyboard.press("Shift+?");
-  await expect(prompt(page)).toHaveValue("?");
+  await expectPrompt(prompt(page), "?");
   await expect(page.locator(keys)).toHaveCount(0);
 });
 

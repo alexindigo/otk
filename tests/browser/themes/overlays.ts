@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import type { CDPSession, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
@@ -327,7 +328,7 @@ export async function usage(
                 await page.keyboard.press("Escape");
               }
               await expect(preview).toHaveCount(0);
-              await page.locator("textarea[name=prompt]").click();
+              await promptBox(page).click();
               await trigger.focus();
               await expect(preview).toBeVisible();
               await expect(ledger.locator("tbody tr")).toHaveCount(count);
@@ -561,7 +562,7 @@ export async function surfaces(
     rightView: "sessions",
   });
   await page.goto(state.url + "/#/local/tstv1-otk");
-  await page.locator("textarea[name=prompt]").fill("Keep this prompt");
+  await promptBox(page).fill("Keep this prompt");
   // D92 folds unassigned sessions into one Discovered tab. Seed a second
   // real task to keep the three distinct tab-mark witnesses in this scene.
   const selected = taskTabList(page).getByRole("tab", { selected: true });

@@ -3,6 +3,7 @@ import { expect, test as ordinary } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/composer.ts";
+import { expectPrompt } from "../../support/prompt.ts";
 import {
   activity,
   contextMenu,
@@ -229,10 +230,10 @@ ordinary("sessions.close-all-nested-keeps-parent-records-and-drafts", {
   await disclosure.click();
   await openSession(state, page, child.id);
   await join.click();
-  await expect(prompt(page)).toHaveValue("Keep the child draft");
+  await expectPrompt(prompt(page), "Keep the child draft");
   await openSession(state, page, grandchild.id);
   await join.click();
-  await expect(prompt(page)).toHaveValue("Keep the grandchild draft");
+  await expectPrompt(prompt(page), "Keep the grandchild draft");
   for (const id of [parent.id, child.id, grandchild.id]) {
     expect((await state.product("session.get", { sessionID: id })).id).toBe(id);
   }

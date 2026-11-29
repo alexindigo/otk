@@ -24,6 +24,8 @@ export default function ActionButton(props: {
   label?: string;
   title?: string;
   autofocus?: boolean;
+  tabindex?: number;
+  descriptionID?: string;
   tooltip?: string;
   statusDescription?: string;
   id?: string;
@@ -131,7 +133,7 @@ export default function ActionButton(props: {
         type={!props.inline && props.href === undefined ? "button" : undefined}
         href={props.href}
         role={props.inline ? "button" : undefined}
-        tabindex={props.inline ? 0 : undefined}
+        tabindex={props.tabindex ?? (props.inline ? 0 : undefined)}
         data-inline-action={props.inline ? "true" : undefined}
         aria-haspopup={props.inline?.popup}
         {...tooltip(help())}
@@ -150,7 +152,10 @@ export default function ActionButton(props: {
           ? "true"
           : undefined}
         aria-busy={busy() ? "true" : "false"}
-        aria-describedby={described() ? description : undefined}
+        aria-describedby={[
+          props.descriptionID,
+          described() ? description : undefined,
+        ].filter(Boolean).join(" ") || undefined}
       >
         {props.children}
       </Control>

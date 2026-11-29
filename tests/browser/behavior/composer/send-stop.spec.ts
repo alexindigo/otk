@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -27,7 +28,7 @@ for (const activation of ["button", "escape", "slash", "palette"] as const) {
     const frames = await wire(page);
     await openSession(state, page, session.id);
     const held = await state.queue(["A held reply"], "held");
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Start a response");
     await page.getByRole("button", { name: "Send", exact: true }).click();
     const stop = page.getByRole("button", { name: "Stop", exact: true });
@@ -44,7 +45,11 @@ for (const activation of ["button", "escape", "slash", "palette"] as const) {
       await input.press("Escape");
     } else if (activation === "slash") {
       await input.fill("/interrupt");
-      await expect(page.getByText("/interrupt", { exact: true })).toBeVisible();
+      await expect(
+        page.locator(".otk-autocomplete").getByText("/interrupt", {
+          exact: true,
+        }),
+      ).toBeVisible();
       await input.press("Enter");
     } else {
       await page.keyboard.press("Control+k");
@@ -81,7 +86,7 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
       const frames = await wire(page);
       await openSession(state, page, session.id);
       const held = await state.queue(["A held reply"], "held");
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       const send = page.getByRole("button", { name: "Send", exact: true });
       const stop = page.getByRole("button", { name: "Stop", exact: true });
       await input.fill("Start a response");
@@ -110,7 +115,7 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
         await expect(readyChips(page)).toHaveCount(1);
       }
       await send.click();
-      await expect(input).toHaveValue("");
+      await expectPrompt(input, "");
       await expect(stop).toBeFocused();
       await expect(
         page.locator("[data-role=user]").filter({
@@ -129,7 +134,7 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
       } else await stop.click();
       frames.release();
       if (newer) {
-        await expect(input).toHaveValue("A newer draft");
+        await expectPrompt(input, "A newer draft");
         const notice = page.locator(".otk-toast").filter({
           hasText: "Stopped before it started. Draft kept separately.",
         });
@@ -143,7 +148,8 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
           await expect(notice).toHaveCount(0);
         } else await recover.click();
       }
-      await expect(input).toHaveValue(
+      await expectPrompt(
+        input,
         recovery === "discard" ? "A newer draft" : "Keep this draft after Stop",
       );
       if (!newer) {
@@ -157,7 +163,7 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
         await notice.getByRole("button", { name: "Dismiss notification" })
           .click();
         await expect(notice).toHaveCount(0);
-        await expect(input).toHaveValue("Keep this draft after Stop");
+        await expectPrompt(input, "Keep this draft after Stop");
         await expect(readyChips(page)).toHaveCount(1);
       }
       await expect.poll(async () =>
@@ -170,7 +176,7 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
       await state.release(held.gate);
       if (recovery === "discard") {
         await page.reload();
-        await expect(input).toHaveValue("A newer draft");
+        await expectPrompt(input, "A newer draft");
         await expect(
           page.getByRole("button", { name: "Recover draft" }),
         ).toHaveCount(0);
@@ -213,7 +219,7 @@ test("composer.stop-race-started-during-stop", {
   await openSession(state, page, session.id);
   const held = await state.queue(["Held until interrupted"], "held");
   // Hide admission and execution evidence until Stop is waiting for the receipt.
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   const send = page.getByRole("button", { name: "Send", exact: true });
   frames.hold((frame, request) =>
     request?.method === "session.prompt" || frame.t === "content" ||
@@ -232,7 +238,7 @@ test("composer.stop-race-started-during-stop", {
     .toMatch(/Abort|interrupt/i);
   await state.release(held.gate);
   await expect(send).toBeDisabled();
-  await expect(input).toHaveValue("");
+  await expectPrompt(input, "");
   await expect(page.getByRole("button", { name: "Recover draft" })).toHaveCount(
     0,
   );
@@ -258,7 +264,7 @@ test(
       request?.method === "session.prompt" || frame.t === "content" ||
       frame.t.startsWith("inbox.")
     );
-    await page.locator("textarea[name=prompt]").fill("Held across reconnect");
+    await promptBox(page).fill("Held across reconnect");
     const send = page.getByRole("button", { name: "Send", exact: true });
     await send.click();
     const stop = page.getByRole("button", { name: "Stop", exact: true });
@@ -288,7 +294,7 @@ isolatedTest.describe("native sends with held receipts", () => {
       });
       const frames = await wire(page);
       await openSession(state, page, session.id);
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       const send = page.getByRole("button", { name: "Send", exact: true });
       const stop = page.getByRole("button", { name: "Stop", exact: true });
       const method = mode === "shell" ? "session.shell" : "session.command";
@@ -348,7 +354,7 @@ isolatedTest.describe("native sends with held receipts", () => {
           .toHaveLength(1);
         await expect(page.locator(`[data-session="${session.id}"]`))
           .toHaveAttribute("data-status", "idle");
-        await expect(input).toHaveValue("");
+        await expectPrompt(input, "");
         await expect(send).toBeDisabled();
       }
     });

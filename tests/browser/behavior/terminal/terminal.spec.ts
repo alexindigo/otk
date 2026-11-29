@@ -347,7 +347,9 @@ test(
       });
       await page.getByRole("button", { name: "Add to prompt", exact: true })
         .click();
-      await expect(page.locator(".otk-prompt-chip")).toContainText(
+      await expect(prompt(page).locator(".otk-prompt-pill")).toHaveCount(1);
+      await expect(page.locator(".otk-prompt-tray")).toHaveCount(0);
+      await expect(prompt(page).locator(".otk-prompt-pill")).toContainText(
         "Terminal:",
       );
       await expect(prompt(page)).toBeFocused();

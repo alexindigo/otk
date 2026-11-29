@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { send as composerSend } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { expectPublicSession } from "../../pages/auth.ts";
@@ -104,10 +105,10 @@ test("transport.incremental-markdown", {
   await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
   const id = new URL(page.url()).hash.split("/").at(-1)!;
   const gate = await state.queue(markdown, "stepped");
-  await page.locator("textarea[name=prompt]").fill(
+  await promptBox(page).fill(
     "Show the scripted markdown",
   );
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await promptBox(page).press("Enter");
   const lengths = new Set<number>();
   for (let i = 0; i < markdown.length; i++) {
     await state.release(gate.gate);
@@ -162,8 +163,8 @@ test("transport.interrupt-confirmation", {
   const frames = await wire(page);
   await openSession(state, page, session.id);
   await state.queue(["continuing "], "held");
-  await page.locator("textarea[name=prompt]").fill("Continue slowly");
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await promptBox(page).fill("Continue slowly");
+  await promptBox(page).press("Enter");
   await expect(page.locator("[data-role=assistant] .otk-text")).toBeVisible();
   await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
     "data-status",
@@ -371,10 +372,10 @@ test(
       Array(30).fill("While you read older messages. "),
       "held",
     );
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "My send follows the new response",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute("data-status", "busy");
     await state.release(gate.gate);
@@ -403,8 +404,8 @@ test(
       )
     ).toBeLessThan(2);
     const next = await state.queue(markdown, "held");
-    await page.locator("textarea[name=prompt]").fill("Follow the bottom");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).fill("Follow the bottom");
+    await promptBox(page).press("Enter");
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute("data-status", "busy");
     await state.release(next.gate);
@@ -430,10 +431,10 @@ test(
     const rich =
       "## Structured content\n\n**strong** *emphasis* ~~deleted~~ `inline` [reference](https://example.test/docs)\n\nline one  \nline two\n\n> quoted content\n\n3. numbered\n4. next item\n\n- [x] checked task\n\n| Name | Value |\n| :--- | ---: |\n| alpha | 42 |\n\n---\n\n![fixture](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2WQAAAAASUVORK5CYII=)\n";
     await state.queue([rich]);
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Render the structured fixture",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute("data-status", "idle");
     await expect(page.locator(".otk-text table")).toBeAttached();

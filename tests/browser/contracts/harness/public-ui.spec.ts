@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 
@@ -48,7 +49,7 @@ for (const draft of [false, true]) {
       });
       await page.locator("[data-dark]").click();
       if (draft) {
-        await page.locator(".otk-prompt textarea").fill(
+        await page.locator(".otk-prompt-input").fill(
           "Retain this unsent input",
         );
       }
@@ -65,9 +66,7 @@ for (const draft of [false, true]) {
         "Keep this reply available",
       );
       if (draft) {
-        await expect(page.locator(".otk-prompt textarea")).toHaveValue(
-          "Retain this unsent input",
-        );
+        await expectPrompt(page, "Retain this unsent input");
       }
     },
   );

@@ -579,17 +579,25 @@ async function revealMounted(page: Page, selector: string) {
   return await revealMeasured(page, selector, false);
 }
 
+/** Read a saved row by its geometry, independently of the live transcript. */
+export async function revealSaved(pane: Locator, selector: string) {
+  await revealMeasured(pane.page(), selector, true, undefined, pane);
+}
+
 async function revealMeasured(
   page: Page,
   selector: string,
   required: boolean,
   edgeScroll?: EdgeScrollOptions,
+  scrollport?: Locator,
 ) {
+  const live = !scrollport;
+  const pane = scrollport ?? page.locator(".otk-messages");
   const identity =
     /\[data-(message|native-record|tool)(\^?=)(?:"([^"]+)"|'([^']+)'|([^\]]+))\]/
       .exec(selector);
   let messageID: string | undefined;
-  if (required && identity) {
+  if (live && required && identity) {
     await expect.poll(async () => {
       const publishedID = await page.evaluate(
         ({ kind, prefix, value, selector }) => {
@@ -636,8 +644,8 @@ async function revealMeasured(
     }, { message: "Browser publication of " + selector }).toBeTruthy();
   }
   const probe = async () => {
-    const measured = await page.locator(".otk-messages").evaluate(
-      async (pane, { selector, messageID }) => {
+    const measured = await pane.evaluate(
+      async (pane, { selector, messageID, live }) => {
         // A scroll notification precedes nested virtual-window installation. Join
         // the measured range (including mounted identities), not only the wheel's
         // scrollend, before treating an absent selector as an exhausted range.
@@ -664,10 +672,10 @@ async function revealMeasured(
               (e) => e.getAttribute("data-virtual-key"),
             ),
           ]);
-          stable =
-            pane.getAttribute("aria-busy") === "false" && next === previous
-              ? stable + 1
-              : 0;
+          stable = (!live || pane.getAttribute("aria-busy") === "false") &&
+              next === previous
+            ? stable + 1
+            : 0;
           previous = next;
         }
         // The group declares its membership; no assumed outer/inner wrapper count.
@@ -676,15 +684,16 @@ async function revealMeasured(
           Array.from(
             group.querySelectorAll<HTMLElement>(".otk-record-group-toggle"),
           ).find((button) => button.closest("[data-record-members]") === group);
-        const ancestor = Array.from(
-          pane.querySelectorAll<HTMLElement>("[data-record-members]"),
-        ).find((group) => {
-          const members: string[] = JSON.parse(group.dataset.recordMembers!);
-          return messageID &&
-            (members.includes(messageID) ||
+        const ancestor = live && messageID
+          ? Array.from(
+            pane.querySelectorAll<HTMLElement>("[data-record-members]"),
+          ).find((group) => {
+            const members: string[] = JSON.parse(group.dataset.recordMembers!);
+            return (members.includes(messageID) ||
               members.includes("reply:" + messageID)) &&
-            disclosure(group)?.getAttribute("aria-expanded") === "false";
-        });
+              disclosure(group)?.getAttribute("aria-expanded") === "false";
+          })
+          : undefined;
         if (ancestor) {
           disclosure(ancestor)!.click();
           return {
@@ -698,7 +707,7 @@ async function revealMeasured(
         // WP16 gives successful terminal records a footer-owned disclosure, so
         // their interval is not mounted until that public control is opened.
         // Acquire that ancestry through the real control, not a forced DOM row.
-        const completion = messageID && !pane.querySelector(selector)
+        const completion = live && messageID && !pane.querySelector(selector)
           ? pane.querySelector<HTMLElement>(
             '.otk-record-completion button[aria-expanded="false"]',
           )
@@ -725,8 +734,10 @@ async function revealMeasured(
         const end = position
           ? Number(position.getAttribute("aria-valuemax"))
           : pane.scrollHeight - pane.clientHeight;
+        // In the saved reader, wheel from the picker toward the body even if
+        // overscan already paints it. Never use the tail as the destination.
         const delta = rect
-          ? rect.top >= viewport.top && rect.bottom <= viewport.bottom
+          ? live && rect.top >= viewport.top && rect.bottom <= viewport.bottom
             ? 0
             : rect.top + Math.min(rect.height, pane.clientHeight) / 2 -
               viewport.top - pane.clientHeight / 2
@@ -748,7 +759,7 @@ async function revealMeasured(
               pane.scrollTop,
         };
       },
-      { selector, messageID },
+      { selector, messageID, live },
     );
     // Virtual overscan changes the first mounted match after a wheel. The
     // acquired record identity stays fixed while its geometry settles.
@@ -760,7 +771,7 @@ async function revealMeasured(
   if (!required && state.delta === undefined) return false;
   if (state.delta === undefined) {
     // Estimated extents can grow while nested sources materialize.
-    await scrollTranscript(page, false, edgeScroll);
+    await scrollViewport(pane, false, edgeScroll);
     state = await probe();
     while (state.disclosed) state = await probe();
   }
@@ -768,7 +779,7 @@ async function revealMeasured(
     if (state.top >= state.end) {
       throw new Error("Acquired target is unavailable: " + selector);
     }
-    await wheelTranscript(page, state.height);
+    await wheelViewport(pane, state.height);
     state = await probe();
     while (state.disclosed) state = await probe();
   }
@@ -779,7 +790,7 @@ async function revealMeasured(
     const remaining = Math.abs(state.delta);
     // Publication can grow again after the first measurement. Reposition the
     // same acquired identity using reader input, not an explicit reveal pin.
-    if (remaining >= 1) await wheelTranscript(page, state.delta);
+    if (remaining >= 1) await wheelViewport(pane, state.delta);
     return remaining;
   }).toBeLessThan(1).catch((cause) => {
     throw new Error(

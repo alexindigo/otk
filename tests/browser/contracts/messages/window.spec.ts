@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { openLatestWork } from "../../pages/transcript.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -120,7 +121,7 @@ test.describe("prepend anchor", () => {
       rightView: "sessions",
     });
     await page.goto(state.url + "/#/local/tstv1-otk");
-    await expect(page.locator("textarea[name=prompt]")).toBeAttached();
+    await expect(promptBox(page)).toBeAttached();
     await page.locator("[data-panel-view=timeline]").click();
     await page.locator(
       '[data-timeline-prompt="anchor-95"] .otk-timeline-reveal',
@@ -216,7 +217,7 @@ test.describe("prepend anchor", () => {
       rightView: "sessions",
     });
     await page.goto(state.url + "/#/local/tstv1-otk");
-    await expect(page.locator("textarea[name=prompt]")).toBeAttached();
+    await expect(promptBox(page)).toBeAttached();
     await page.locator("[data-panel-view=timeline]").click();
     await page.locator(
       '[data-timeline-prompt="anchor-95"] .otk-timeline-reveal',

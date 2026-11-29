@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
@@ -107,7 +108,7 @@ test(
         (item as HTMLElement).style.removeProperty("line-height");
       }
     });
-    await page.locator("textarea[name=prompt]").fill("Retain this draft");
+    await promptBox(page).fill("Retain this draft");
     await page.locator(".otk-display-menu > button").click();
     await expect(page.locator(".otk-display-menu fieldset")).toBeEnabled();
     const g = await page.evaluate<NativeGeometry>(
@@ -159,9 +160,7 @@ test(
     await expect(page.locator("input[name=timestamps]")).toHaveCount(0);
     await page.locator("input[name=thinking]").click();
     await expect(page.locator("input[name=thinking]")).toBeChecked();
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Retain this draft",
-    );
+    await expectPrompt(promptBox(page), "Retain this draft");
     await page.keyboard.press("Escape");
     await expect(
       page.locator(
@@ -176,17 +175,19 @@ test(
       name: "Settings",
       exact: true,
     });
-    // The Docker harness's read-only template display has an accessible label
-    // but is not a submitted field. Inventory the inputs by visible purpose.
+    // Measure the template display and Add server fields at their owners,
+    // independently of other settings inputs such as the provider filter.
+    const template = settings.getByRole("region", { name: "Programs" })
+      .getByRole("textbox", { name: "Container template", exact: true });
+    const addServer = settings.getByRole("group", { name: "Add server" });
+    const fieldsUnderTest = addServer.locator("input").or(template);
     const names = ["Container template", "Base URL", "Label"];
-    const textboxes = settings.getByRole("textbox").and(
-      settings.locator("input"),
-    );
+    const textboxes = settings.getByRole("textbox").and(fieldsUnderTest);
     for (const [index, name] of names.entries()) {
       await expect(textboxes.nth(index)).toBeVisible();
       await expect(textboxes.nth(index)).toHaveAccessibleName(name);
     }
-    const fields = await settings.locator("input").evaluateAll((els) =>
+    const fields = await fieldsUnderTest.evaluateAll((els) =>
       els.filter((el) =>
         ["text", "url"].includes((el as HTMLInputElement).type)
       ).map((el) => ({
@@ -306,6 +307,7 @@ test(
       '.otk-context-menu [data-context-command="session.rename"]',
     ).click();
     await expect(page.locator(".otk-title-editor input")).toBeFocused();
+    await expect(page.locator(".otk-crumb-feedback")).toBeHidden();
     const more = page.getByRole("button", { name: /^Subagents:/ });
     await expect(more).toHaveAccessibleName("Subagents: 1 running");
     await expect(more).toHaveAttribute("aria-expanded", "false");

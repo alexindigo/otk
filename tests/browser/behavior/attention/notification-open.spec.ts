@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -26,7 +27,7 @@ test(
     };
     await focusNotifications(page);
     await openSession(state, page, a.id);
-    await page.locator("textarea[name=prompt]").fill("Keep unsent draft");
+    await promptBox(page).fill("Keep unsent draft");
     await finish("Background completed");
     const note = page.locator(toast(b.id));
     await expect(note).toContainText("Session done");
@@ -55,9 +56,7 @@ test(
     );
     await badge(page, 0);
     await openSession(state, page, a.id);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Keep unsent draft",
-    );
+    await expectPrompt(promptBox(page), "Keep unsent draft");
     await expect(note).toHaveCount(0);
     await openSession(state, page, b.id);
     await reply(page, b.id, "Background completed");

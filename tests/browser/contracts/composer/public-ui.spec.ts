@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { selectionMarks } from "../../pages/selection-marks.ts";
@@ -11,10 +12,10 @@ test(
   async ({ isolatedState: state, page }) => {
     await page.goto(`${state.url}/?secondary-failures`);
     await page.locator("[data-dark]").click();
-    await page.locator(".otk-prompt textarea").fill("Submit exactly once");
+    await promptBox(page).fill("Submit exactly once");
     await send(page).click();
     await expect(page.locator("[data-sent]")).toHaveText("1");
-    await expect(page.locator(".otk-prompt textarea")).toHaveValue("");
+    await expectPrompt(page, "");
     await expect(page.locator("[data-bookkeeping]")).toContainText(
       "Visit storage unavailable",
     );
@@ -30,12 +31,12 @@ test("composer.public-ui-sync-async-paste-drop-refusals-retain-input", {
     for (const kind of ["paste", "drop"]) {
       await page.goto(`${state.url}/?interaction-failures`);
       await page.locator("[data-dark]").click();
-      await prompt.locator("textarea").fill("Retain this unsent input");
+      await promptBox(page).fill("Retain this unsent input");
       await page.locator(`[data-${mode}]`).click();
       await expect(alert).toHaveCount(0);
       await page.evaluate((kind) => {
         document.querySelector(
-          kind === "paste" ? ".otk-prompt textarea" : ".otk-prompt",
+          kind === "paste" ? ".otk-prompt-input" : ".otk-prompt",
         )!.dispatchEvent(
           kind === "paste"
             ? new ClipboardEvent("paste", { bubbles: true, cancelable: true })
@@ -49,9 +50,7 @@ test("composer.public-ui-sync-async-paste-drop-refusals-retain-input", {
       await expect(alert).toHaveCount(1);
       await expect(alert).toContainText("OTK has no further details");
       await expect(prompt.getByRole("alert")).toHaveCount(0);
-      await expect(prompt.locator("textarea")).toHaveValue(
-        "Retain this unsent input",
-      );
+      await expectPrompt(page, "Retain this unsent input");
     }
   }
 });
@@ -60,7 +59,7 @@ test(
   { tag: ["@composer", "@isolated"] },
   async ({ isolatedState: state, page }) => {
     await page.goto(`${state.url}/?shared-controls`);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("@");
     const options = page.locator(".otk-autocomplete button");
     await expect(options).toHaveCount(2);
@@ -73,11 +72,11 @@ test(
     }
     await input.press("ArrowDown");
     await input.press("Enter");
-    await expect(input).toHaveValue("Second option");
+    await expectPrompt(input, "Second option");
     await input.fill("@");
     await expect(options).toHaveCount(2);
     await options.first().click();
-    await expect(input).toHaveValue("First option");
+    await expectPrompt(input, "First option");
     await input.press("Escape");
     await input.fill("");
   },

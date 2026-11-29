@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -40,7 +41,7 @@ for (const scenario of ["before", "after", "blur", "normal"] as const) {
     }
     await page.clock.runFor(scenario === "normal" ? 249 : 250);
     const apostrophe = scenario === "before" || scenario === "after";
-    await expect(input).toHaveValue(draft + (apostrophe ? "'" : ""));
+    await expectPrompt(input, draft + (apostrophe ? "'" : ""));
     expect(submissions()).toHaveLength(0);
     if (scenario !== "normal") {
       // Let the previous-apostrophe window expire, then send this same draft.

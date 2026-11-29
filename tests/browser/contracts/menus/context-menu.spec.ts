@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -113,7 +114,7 @@ test("menus.trusted-context-keyboard-fallback-escape-corners-and-create", {
   await rightClick(page, ".otk-project-chip-trigger");
   await pick(page, "New session");
   await expect(page).not.toHaveURL(previous);
-  await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+  await expect(promptBox(page)).toBeVisible();
   const entries =
     (await state.observe<{ entries: { id: string }[] }>()).entries;
   expect(entries).toHaveLength(before + 1);

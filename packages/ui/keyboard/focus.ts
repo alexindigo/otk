@@ -4,7 +4,7 @@ import { nativeTextField } from "./ownership.ts";
 export type FocusOptions = globalThis.FocusOptions & { focusVisible?: boolean };
 export type FocusModality = "pointer" | "keyboard";
 export type SelectionFocusGroup = "project" | "tab" | "session" | "crumb";
-type FocusHome = () => HTMLTextAreaElement | undefined;
+type FocusHome = () => { element: HTMLElement; toEnd(): void } | undefined;
 
 export function canFocus(
   node: HTMLElement | null | undefined,
@@ -97,9 +97,8 @@ export function createFocusOwner(): FocusOwner {
     doc?.getSelection()?.isCollapsed === false;
   const focusComposer = () => {
     const composer = home?.();
-    if (composer && focusControl(composer, { preventScroll: true })) {
-      const end = composer.value.length;
-      composer.setSelectionRange(end, end);
+    if (composer && focusControl(composer.element, { preventScroll: true })) {
+      composer.toEnd();
     }
   };
   return {
@@ -206,7 +205,8 @@ export function createFocusOwner(): FocusOwner {
             last.selectionStart !== last.selectionEnd
           ) return;
           if (
-            last !== home?.() && focusControl(last, { preventScroll: true })
+            last !== home?.()?.element &&
+            focusControl(last, { preventScroll: true })
           ) {
             return;
           }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { newSessionInTask } from "../../pages/crumbs.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -74,7 +75,7 @@ for (const active of [true, false]) {
     await page.evaluate(observe, forbiddenTabs);
     await page.addInitScript(observe, forbiddenTabs);
     if (active) {
-      await page.locator("textarea[name=prompt]").fill("Keep my draft");
+      await promptBox(page).fill("Keep my draft");
       await page.locator(`[data-session="${member.id}"]`).click();
       await expect(page).toHaveURL(new RegExp(`${member.id}$`));
     }
@@ -123,9 +124,7 @@ for (const active of [true, false]) {
       .toBeVisible();
     if (active) {
       await page.locator(`[data-crumb="${root.id}"]`).click();
-      await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-        "Keep my draft",
-      );
+      await expectPrompt(promptBox(page), "Keep my draft");
     }
     await expect(tab(task.id)).toBeVisible();
   });

@@ -4,6 +4,23 @@ import type { TestState } from "../fixtures/test-state.ts";
 
 export const contextMenu =
   ':popover-open [role="menu"][aria-label="Context menu"]';
+
+/** A task's creation control only exists after explicit assignment. */
+export async function taskForSession(
+  state: TestState,
+  page: Page,
+  id: string,
+  name: string,
+) {
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name,
+    sessions: [id],
+  });
+  await expect(page.getByRole("tab", { name, exact: true }))
+    .toHaveAttribute("aria-selected", "true");
+  return task;
+}
 export async function sessionContext(
   page: Page,
   selector: string,
