@@ -105,7 +105,7 @@ Deno.test("one grace timer across refused socket attempts, with welcome and Relo
       assertEquals(
         states.at(-1),
         local
-          ? { kind: "updated", build: "b" }
+          ? { kind: "updated", reason: "assets", build: "b" }
           : { kind: "live", restarted: { instance: "b", updated: true } },
       );
     } finally {
@@ -119,11 +119,15 @@ Deno.test("outage health checks back off, coalesce and release on dismissal", as
   using _timers = clock.install();
   let state: ServerContinuity | undefined;
   let calls = 0, healthy = false;
+  let nextWaiting = Promise.withResolvers<void>();
   const held = Promise.withResolvers<Response>();
   let active: AbortSignal | undefined;
   const connection = new SidecarConnection("http://example.test", {
     status() {},
-    continuity: (next) => state = next,
+    continuity(next) {
+      state = next;
+      if (next.outage?.check.kind === "waiting") nextWaiting.resolve();
+    },
     frame() {},
   }, {
     graceMs: 10,
@@ -138,6 +142,7 @@ Deno.test("outage health checks back off, coalesce and release on dismissal", as
   try {
     clock.advanceTo(10);
     for (const delay of [1000, 2000, 4000, 8000, 10_000, 10_000]) {
+      nextWaiting = Promise.withResolvers<void>();
       const count = calls;
       assertEquals(state?.outage?.check.attempts, count);
       clock.advanceTo(clock.now() + delay - 1);
@@ -145,8 +150,7 @@ Deno.test("outage health checks back off, coalesce and release on dismissal", as
       clock.advanceTo(clock.now() + 1);
       assertEquals(calls, count + 1);
       assertEquals(state?.outage?.check, { kind: "checking", attempts: calls });
-      await Promise.resolve();
-      await Promise.resolve();
+      await nextWaiting.promise;
     }
     healthy = true;
     globalThis.dispatchEvent(new Event("online"));

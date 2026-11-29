@@ -80,6 +80,7 @@ async function scenario(page: Page) {
   const state = {
     next: false,
     down: false,
+    holdWelcome: false,
     healthUp: false,
     probes: 0,
     holdProbe: undefined as Promise<void> | undefined,
@@ -87,7 +88,7 @@ async function scenario(page: Page) {
     documents: 0,
   };
   let socket: WebSocketRoute | undefined;
-  const welcomes: { build: string; instance: string }[] = [];
+  const welcomes: { build: string; instance: string; protocol: number }[] = [];
   await page.routeWebSocket("**/api/ws", (client) => {
     if (state.down) return client.close();
     socket = client;
@@ -95,10 +96,12 @@ async function scenario(page: Page) {
     client.onMessage((message) => server.send(message));
     server.onMessage((message) => {
       const frame = JSON.parse(message.toString());
+      if (state.holdWelcome && frame.t !== "ping") return;
       if (frame.t !== "welcome") return client.send(message);
       welcomes.push({
         build: frame.sidecar.build,
         instance: frame.sidecar.instance,
+        protocol: frame.protocol,
       });
       if (state.next) frame.sidecar.build = nextBuild;
       client.send(JSON.stringify(frame));
@@ -109,6 +112,17 @@ async function scenario(page: Page) {
     if (new URL(route.request().url()).pathname.endsWith("/health")) {
       state.probes++;
       await state.holdProbe;
+      if (state.next && (!state.down || state.healthUp)) {
+        const response = await route.fetch();
+        if (response.ok()) {
+          const actual = await response.json();
+          return route.fulfill({
+            response,
+            json: { ...actual, build: nextBuild },
+          });
+        }
+        return route.fulfill({ response });
+      }
       if (state.healthUp) return route.continue();
     }
     if (!state.down) return route.continue();
@@ -125,6 +139,50 @@ async function scenario(page: Page) {
   });
   return { state, welcomes, disconnect: () => socket!.close() };
 }
+
+test("transport.server-change-healthy-without-welcome", { tag }, async ({
+  isolatedState,
+  page,
+}) => {
+  const { state, welcomes } = await scenario(page);
+  const { id } = await isolatedState.native<{ id: string }>(
+    "/session",
+    "POST",
+    {
+      title: "Deploy with a stalled socket",
+    },
+  );
+  await openSession(isolatedState, page, id);
+  const prompt = page.locator("textarea[name=prompt]");
+  await prompt.fill("Keep this draft when the socket stalls");
+  const protocol = welcomes[0].protocol;
+  const documents = state.documents;
+  state.next = true;
+  state.holdWelcome = true;
+  const restart = isolatedState.controller.call("restart", {
+    lease: isolatedState.lease.lease,
+    target: "sidecar",
+  });
+  const card = page.locator(serverToast).locator("[data-check=updated]");
+  await Promise.all([restart, expect(card).toBeVisible({ timeout: 15_000 })]);
+  await expect(card).toContainText("Reload to continue");
+  await expect(prompt).toHaveValue("Keep this draft when the socket stalls");
+  expect(welcomes).toHaveLength(1);
+  expect(state.documents).toBe(documents);
+
+  await bootstrapNextDocument(page);
+  state.holdWelcome = false;
+  await Promise.all([
+    page.waitForEvent("load"),
+    card.getByRole("button", { name: "Reload", exact: true }).click(),
+  ]);
+  await expect(prompt).toHaveValue("Keep this draft when the socket stalls");
+  await expect(
+    page.locator(footer).locator('[data-connection-state="connected"]'),
+  ).toBeVisible();
+  expect(welcomes.at(-1)?.protocol).toBe(protocol);
+  expect(state.documents).toBe(documents + 1);
+});
 
 async function bootstrapNextDocument(page: Page) {
   // Keep the real document response and its loopback address space. Fulfilling
@@ -157,9 +215,9 @@ async function auditToastSpacing(page: Page) {
     toast.evaluate((surface) => {
       const card = surface.getBoundingClientRect();
       const boxes = [
-        ".otk-toast-title",
+        ".otk-server-check-head h3",
         ".otk-toast-close svg",
-        ".otk-toast-action",
+        ".otk-server-check-action .otk-control-label",
       ].map((selector) => {
         const node = surface.querySelector(selector)!;
         if (node instanceof SVGElement) return node.getBoundingClientRect();
@@ -168,9 +226,10 @@ async function auditToastSpacing(page: Page) {
         return text.getBoundingClientRect();
       });
       const text = boxes[2];
-      const button = surface.querySelector(".otk-toast-action")!;
+      const button = surface.querySelector(".otk-server-check-action")!;
       const action = button.getBoundingClientRect();
-      const start = text.left - action.left, end = action.right - text.right;
+      const icon = button.querySelector("svg")!.getBoundingClientRect();
+      const start = icon.left - action.left, end = action.right - text.right;
       return {
         outer: Math.min(
           ...boxes.flatMap((
@@ -228,7 +287,10 @@ for (const [theme, preference] of Object.entries(themes)) {
         target: "sidecar",
       });
       const toast = page.locator(serverToast);
-      await expect(toast).toHaveCount(1, { timeout: 20_000 });
+      await expect(toast).toHaveAttribute("data-variant", "system", {
+        timeout: 12_000,
+      });
+      await expect(toast.locator("[data-check=updated]")).toBeVisible();
       await expect(toast).toContainText("OTK was updated");
       await expect(toast).toContainText("Drafts are kept");
       await expect(
@@ -249,6 +311,7 @@ for (const [theme, preference] of Object.entries(themes)) {
       await shot(page, info, "updated", theme);
       await auditToastSpacing(page);
       const reload = toast.getByRole("button", { name: "Reload", exact: true });
+      await expect(reload).toHaveClass(/\botk-primary\b/);
       const documents = state.documents;
       await bootstrapNextDocument(page);
       await Promise.all([page.waitForEvent("load"), reload.click()]);

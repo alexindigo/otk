@@ -11,7 +11,7 @@ Deno.test("version skew is an expected updated state, never Connecting failed", 
     status: "protocol mismatch" as const,
     harness: "connected" as const,
     error: "Reload after updating the client and sidecar together.",
-    continuity: { kind: "updated" } as const,
+    continuity: { kind: "updated", reason: "protocol" } as const,
   };
   assertEquals(connectionState(connection), "updated");
   assertEquals(
