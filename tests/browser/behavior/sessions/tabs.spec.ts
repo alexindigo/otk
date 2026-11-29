@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { newSessionInTask } from "../../pages/crumbs.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -211,8 +212,7 @@ test.describe("task tabs", () => {
         page.locator("[data-tab=tstv1-helper], [data-tab=tstv1-nested]"),
       )
         .toHaveCount(0);
-      await page.getByRole("button", { name: "New session in this task" })
-        .click();
+      await newSessionInTask(page).click();
       await expect(page.locator("[data-crumb]")).toHaveCount(1);
       await expect.poll(async () =>
         (await state.product("tasks.list", { directory: state.directory }))

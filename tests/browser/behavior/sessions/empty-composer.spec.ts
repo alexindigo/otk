@@ -2,6 +2,7 @@
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt, sendPrompt } from "../../pages/composer.ts";
+import { newSessionInTask } from "../../pages/crumbs.ts";
 
 test("sessions.empty-composer-centres-and-docks-without-remounting", {
   tag: ["@sessions", "@composer", "@visual"],
@@ -50,7 +51,7 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
       requestAnimationFrame(frame);
     });
   }, old);
-  await page.locator(".otk-new-session").click();
+  await newSessionInTask(page).click();
   const gaps = await first;
   try {
     expect.soft(gaps.above, "first painted frame has free space")

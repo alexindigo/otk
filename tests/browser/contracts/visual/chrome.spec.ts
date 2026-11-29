@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { taskTab } from "../../pages/task-strip.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -113,7 +114,7 @@ test(
         ),
       ).toBeVisible();
     }
-    await expect(page.locator('[data-tab="tstv1-otk"]')).toBeVisible();
+    await expect(taskTab(page, "discovered")).toBeVisible();
   },
 );
 test(
@@ -130,7 +131,8 @@ test(
       active: true,
     });
     await openSession(state, page, "tstv1-otk");
-    await expect(page.locator('[data-tab="tstv1-row-action-phantom"]'))
+    await expect(taskTab(page, "discovered")).toBeVisible();
+    await expect(page.locator('[data-session="tstv1-row-action-phantom"]'))
       .toBeVisible();
     const row = page.locator('[data-project$="/projects/otk"]'),
       menu = row.locator(".otk-sidebar-control"),

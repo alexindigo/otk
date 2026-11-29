@@ -1288,8 +1288,8 @@ export async function collections456(input: Inputs) {
         lease: state.lease.lease,
         action: "fail",
       });
-      // D87: the pending state stays with the takeover, but the settled
-      // failure is reported once by Notifications.
+      // D87 keeps settled failures in Notifications. The operation diagnostics
+      // owner now publishes a safe server reason, not the private cause.
       const failureName = kind === "question"
         ? /^Sending answer failed:/
         : /^Sending response failed:/;
@@ -1302,7 +1302,9 @@ export async function collections456(input: Inputs) {
       for (const theme of themes) {
         await paint(theme);
         await expect(alert).toBeVisible();
-        await expect(alert).toHaveAccessibleName(/OTK has no further details/);
+        await expect(alert).toHaveAccessibleName(
+          /The server could not complete the operation \(request\.params\)\.$/,
+        );
         await expect(failure).not.toContainText("/secret/path");
         await shot(`takeover-failure-${kind}-${theme.id}-1280`);
       }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../fixtures/evidence.ts";
+import { seedSessionTask } from "../pages/crumbs.ts";
+import { taskTab } from "../pages/task-strip.ts";
 
 test(
   "chrome.project-tab-overflow",
@@ -31,6 +33,11 @@ test(
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Project tab geometry",
     });
+    const task = await seedSessionTask(
+      state,
+      session.id,
+      "Project tab geometry",
+    );
     await state.product("prefs.set", { key: "animationsOff", value: true });
     await page.goto(`${state.url}/#/local/${session.id}`);
     const tabs = page.getByRole("region", {
@@ -39,6 +46,10 @@ test(
     });
     await expect(tabs.getByRole("button", { name: "New task", exact: true }))
       .toBeVisible();
+    await expect(taskTab(page, task.id)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     await expect.poll(() => held.length).toBeGreaterThan(0);
     const composer = page.locator("textarea[name=prompt]");
     await composer.fill("Editable while project choices load");
@@ -75,7 +86,8 @@ test(
         })).toBeVisible();
         for (const width of collapsed ? [1280, 800, 600] : [1280]) {
           await page.setViewportSize({ width, height: 800 });
-          const geometry = await tabs.evaluate((root) => {
+          const selected = await taskTab(page, task.id).elementHandle();
+          const geometry = await tabs.evaluate((root, selected) => {
             const strip = root.querySelector(".otk-task-strip")!;
             const project = root.querySelector<HTMLElement>(
               ".otk-project-chip-trigger .otk-control-label",
@@ -113,9 +125,6 @@ test(
                 listGap: r.left - l.right,
               };
             });
-            const selected = list.querySelector(
-              '[role="tab"][aria-selected="true"]',
-            );
             const selectedRect = selected?.getBoundingClientRect();
             return {
               actions,
@@ -130,7 +139,7 @@ test(
                 selectedRect.right <= l.right + 0.5,
               scrollWidth: document.documentElement.scrollWidth,
             };
-          });
+          }, selected);
           await info.attach(`${theme}-${collapsed}-${width}-geometry`, {
             body: JSON.stringify(geometry, null, 2),
             contentType: "application/json",
