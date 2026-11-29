@@ -56,10 +56,13 @@ Deno.test("server notes are selected from continuity and use one action and dism
   )!;
   assertEquals(refusal.title, "Can't reach Lab");
   assertEquals(refusal.body, "Still offline");
-  assertEquals(note({ kind: "updated", build: "b" })?.title, "OTK was updated");
+  const update = note({ kind: "updated", reason: "assets", build: "b" });
+  assertEquals(update?.title, "OTK was updated");
+  assertEquals(update?.detail, { kind: "updated", reason: "assets" });
   assertEquals(
-    note({ kind: "updated", protocol: 999 }, false)?.dismissalKey,
-    "updated:protocol-999",
+    note({ kind: "updated", reason: "protocol", protocol: 999 }, false)
+      ?.dismissalKey,
+    "updated:protocol:protocol-999",
   );
   const restart = { instance: "two", updated: false };
   assertEquals(note({ kind: "live", restarted: restart }), {

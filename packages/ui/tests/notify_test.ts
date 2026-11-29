@@ -74,7 +74,7 @@ Deno.test("persistent server delivery dedupes retries and honors dismissal until
     assertEquals(model.state.items.length, 0);
     servers.update([{
       ...sidecar,
-      continuity: { kind: "updated", build: "b" },
+      continuity: { kind: "updated", reason: "assets", build: "b" },
     }]);
     assertEquals(model.state.items.map(({ note }) => note.title), [
       "OTK was updated",

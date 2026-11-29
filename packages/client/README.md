@@ -7,6 +7,15 @@ socket/retry lifetime while retaining request and input owners. The application
 supplies Reload; the client never navigates implicitly. Legacy `error/protocol`
 frames and incompatible welcomes share this classification.
 
+A different asset build is not a wire rejection. A compatible welcome and its
+current view baseline can reattach without navigation. The connection owns a
+bounded attachment attempt independent of heartbeat traffic. During an outage
+the serving-origin health probe can identify newer assets before a socket
+recovers, yielding a reload offer without stopping compatible retries. The
+shared server card distinguishes that blocked state and explicit handshake
+refusals from an advisory on a recovered connection. Reload still uses the same
+lossless checkpoint.
+
 After the connection grace period, `SidecarConnection` owns one outage health
 check with bounded backoff and immediate checks on explicit Reload, online and
 visibility regained. `HttpRequests` supplies the cancellable health read. The

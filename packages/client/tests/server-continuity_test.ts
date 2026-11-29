@@ -32,7 +32,7 @@ Deno.test("one outage survives retries, escalates once and is cleared by reachab
   });
 });
 
-Deno.test("only the page's own build can become terminally outdated by a welcome", () => {
+Deno.test("only the serving build offers reload; a refusal supersedes an advisory", () => {
   const a = { build: "a", instance: "one" };
   const restarted = { build: "a", instance: "two" };
   const upgraded = { build: "b", instance: "three" };
@@ -55,18 +55,25 @@ Deno.test("only the page's own build can become terminally outdated by a welcome
     const memory = { ...first.memory, page };
     const change = welcomed(offline, memory, upgraded);
     assertEquals(change, {
-      state: { kind: "updated", build: "b" },
+      state: { kind: "updated", reason: "assets", build: "b" },
       memory: { page, baseline: a, current: upgraded },
     });
-    assertStrictEquals(lost(change.state, 20), change.state);
-    assertStrictEquals(outdated(change.state, { protocol: 999 }), change.state);
+    assertEquals(lost(change.state, 20), { kind: "away", since: 20 });
+    const rejected = outdated(change.state, "protocol", { protocol: 999 });
+    assertEquals(rejected, {
+      kind: "updated",
+      reason: "protocol",
+      protocol: 999,
+    });
+    assertStrictEquals(lost(rejected, 20), rejected);
     assertEquals(welcomed(change.state, change.memory, a), {
-      state: change.state,
+      state: { kind: "live", restarted: { instance: "one", updated: false } },
       memory,
     });
   }
   assertEquals(welcomed(offline, { page: { build: "a" } }, upgraded).state, {
     kind: "updated",
+    reason: "assets",
     build: "b",
   });
 });
