@@ -323,7 +323,7 @@
       "timestamps-created-user-{theme}",
       "timestamps-created-assistant-{theme}",
       "timestamps-hover-{theme}",
-      "joined-fork-{theme}-1280",
+      "native-fork-notification-{theme}-1280",
       "window-bubble-{theme}"
     ],
     "composer-accessories": [
@@ -416,7 +416,7 @@
       "timestamps-always-{theme}",
       "timestamps-created-user-{theme}",
       "timestamps-created-assistant-{theme}",
-      "joined-fork-{theme}-1280",
+      "native-fork-notification-{theme}-1280",
       "window-bubble-{theme}"
     ],
     "file-labels": [
