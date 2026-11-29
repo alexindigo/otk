@@ -172,20 +172,33 @@ test(
     await page.keyboard.press("Control+k");
     await page.locator("input[name=command-search]").fill("Settings");
     await page.locator('[data-command="settings.open"]').click();
-    await expect(page.locator(".otk-settings input[name=url]")).toBeVisible();
-    const fields = await page.locator(
-      ".otk-settings input",
-    ).evaluateAll((els) =>
+    const settings = page.getByRole("region", {
+      name: "Settings",
+      exact: true,
+    });
+    // The Docker harness's read-only template display has an accessible label
+    // but is not a submitted field. Inventory the inputs by visible purpose.
+    const names = ["Container template", "Base URL", "Label"];
+    const textboxes = settings.getByRole("textbox").and(
+      settings.locator("input"),
+    );
+    for (const [index, name] of names.entries()) {
+      await expect(textboxes.nth(index)).toBeVisible();
+      await expect(textboxes.nth(index)).toHaveAccessibleName(name);
+    }
+    const fields = await settings.locator("input").evaluateAll((els) =>
       els.filter((el) =>
         ["text", "url"].includes((el as HTMLInputElement).type)
       ).map((el) => ({
-        name: (el as HTMLInputElement).name,
         width: el.getBoundingClientRect().width,
         parentWidth: el.parentElement!.getBoundingClientRect().width,
         padding: parseFloat(getComputedStyle(el).paddingLeft),
       }))
     );
-    expect(fields.map((f) => f.name)).toEqual(["url", "label"]);
+    expect(fields).toHaveLength(names.length);
+    await expect(textboxes.nth(0)).toHaveAttribute("readonly", "");
+    await expect(textboxes.nth(1)).toHaveAttribute("name", "url");
+    await expect(textboxes.nth(2)).toHaveAttribute("name", "label");
     for (const f of fields) {
       expect(f.width).toBe(f.parentWidth);
       expect(Math.abs(f.padding - 8)).toBeLessThan(.05);
