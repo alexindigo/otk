@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import type { Harness, HarnessSink } from "@otk/harness";
-import type { DigestIndexDelta, SessionMetadata } from "@otk/protocol";
+import type { Harness, HarnessSink, ProjectSeed } from "@otk/harness";
+import {
+  archiveEntityID,
+  type DigestIndexDelta,
+  entityKey,
+  type SessionMetadata,
+} from "@otk/protocol";
 import { OtkDb, prefsMigrations } from "@otk/store";
 import { startApplication } from "../../../application.ts";
+import { InboxFeature } from "../../../core/features/inbox.ts";
+import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { startInstance } from "../../../core/service.ts";
@@ -110,6 +117,241 @@ async function settings() {
   config.auth.type = "none";
   return config;
 }
+
+function projectSeed(
+  directory: string,
+  name: string,
+  source = "native-db",
+): ProjectSeed {
+  return {
+    directory,
+    authority: "current",
+    hasSessions: true,
+    sessionCount: 1,
+    lastActivity: 3,
+    presentation: { id: "project", name },
+    nativeProject: { topology: directory, updated: 1 },
+    identities: [{
+      source,
+      repoID: "project",
+      canonicalRoot: directory,
+      inventory: [{ directory, kind: "checkout" }],
+    }],
+  };
+}
+
+function projectPair(
+  name: string,
+  run: (a: HarnessSink, b: HarnessSink, inbox: InboxFeature) => void,
+) {
+  test(name, async () => {
+    const cfg = await settings(), index = new IndexStore();
+    const host = publisher("host"), other = publisher("other");
+    const app = await startApplication(cfg, host.instances, cfg.state.path, {
+      index,
+    });
+    try {
+      await startInstance(
+        other.instances.default,
+        index,
+        app.ownership,
+        transport(),
+      );
+      const inbox = app.connections.sources.find((s): s is InboxFeature =>
+        s instanceof InboxFeature
+      )!;
+      run(host.sink, other.sink, inbox);
+    } finally {
+      await other.instances.default.stop();
+      await app.stop();
+    }
+  });
+}
+
+projectPair(
+  "instance project metadata and checkout boundaries do not follow a colliding native ID",
+  (host, other, inbox) => {
+    host.projectSeeds!([projectSeed("/project", "Host")]);
+    other.projectSeeds!([projectSeed("/project/nested", "Other")]);
+    host.indexUpsert({ ...row(hostID), directory: "/project/nested/host" });
+    other.indexUpsert({ ...row(otherID), directory: "/project/nested/other" });
+    assertEquals(
+      host.projectMetadata!({
+        presentation: { id: "project", name: "Updated" },
+        topology: "/project",
+        updated: 2,
+      }, "event"),
+      true,
+    );
+    assertEquals(
+      inbox.summaries.values.get("/project")?.presentation?.name,
+      "Updated",
+    );
+    assertEquals(
+      inbox.summaries.values.get("/project/nested")?.presentation?.name,
+      "Other",
+    );
+    assertEquals(
+      inbox.index.hierarchy.node(hostID)?.projectDirectory,
+      "/project",
+    );
+    assertEquals(
+      inbox.index.hierarchy.node(otherID)?.projectDirectory,
+      "/project/nested",
+    );
+    const order = inbox.projectOrder.frame(inbox.user).projects;
+    assert(
+      order.some(({ directories }) =>
+        directories.includes("/project") &&
+        !directories.includes("/project/nested")
+      ),
+    );
+    assert(
+      order.some(({ directories }) =>
+        directories.includes("/project/nested") &&
+        !directories.includes("/project")
+      ),
+    );
+  },
+);
+
+projectPair(
+  "shared checkout aggregates counts and survives a single contributor disconnect",
+  (host, other, inbox) => {
+    host.projectAuthority!("current");
+    other.projectAuthority!("current");
+    host.projectSeeds!([projectSeed("/project", "Host", "retired-db")]);
+    other.projectSeeds!([projectSeed("/project", "Other")]);
+    host.projectSeeds!([projectSeed("/project", "Host", "replacement-db")]);
+    const get = () => inbox.summaries.values.get("/project")!;
+    assertEquals(get().memberships?.map(({ source }) => source).sort(), [
+      "native-db",
+      "replacement-db",
+    ]);
+    assertEquals(get().sessionCount, 2);
+    const restored = new ProjectIdentity(inbox.stores.checkouts, "host");
+    assertEquals(
+      restored.memberships("/project").map(({ source }) => source).sort(),
+      ["native-db", "replacement-db"],
+    );
+    const seed = projectSeed("/project", "Other");
+    other.projectSeeds!([{
+      ...seed,
+      identities: [{
+        ...seed.identities![0],
+        repository: {
+          checkout: "/project",
+          root: "/project",
+          present: false,
+          evidence: "worktree-metadata",
+        },
+      }],
+    }]);
+    assertEquals(get().availability, "present");
+    assertEquals(get().archived, false);
+    host.indexUpsert({
+      ...row(hostID),
+      activity: { work: { fresh: true, keys: ["run"] } },
+    });
+    other.indexUpsert({
+      ...row(otherID),
+      activity: { inputs: { fresh: true, keys: ["input"] } },
+    });
+    assertEquals(get().status, "blocked");
+    other.connection("reconnecting");
+    assertEquals(get().authority, "current");
+    assertEquals(get().status, "working");
+    assertEquals(
+      inbox.states.get(entityKey("project", "/project"))?.state,
+      get().status,
+    );
+    other.projectAuthority!("current");
+    host.connection("reconnecting");
+    assertEquals(get().authority, "current");
+    assertEquals(get().status, "blocked");
+    assertEquals(
+      inbox.states.get(entityKey("session", otherID))?.state,
+      "blocked",
+    );
+  },
+);
+
+projectPair(
+  "a disconnected checkout does not stale another instance at the same remote project",
+  (host, other, inbox) => {
+    const remote = {
+      key: "remote:https://github.com/otk/project",
+      owner: "otk",
+    };
+    const clone = (directory: string) => {
+      const seed = projectSeed(directory, directory);
+      return {
+        ...seed,
+        identities: [{
+          ...seed.identities![0],
+          repository: {
+            checkout: directory,
+            root: directory,
+            present: true,
+            evidence: "git" as const,
+            remote,
+          },
+        }],
+      };
+    };
+    host.projectAuthority!("current");
+    other.projectAuthority!("current");
+    host.projectSeeds!([clone("/one")]);
+    other.projectSeeds!([clone("/two")]);
+    assertEquals(
+      inbox.summaries.values.get("/two")?.topology?.canonicalRoot,
+      "/one",
+    );
+    other.connection("reconnecting");
+    assertEquals(inbox.summaries.values.get("/two")?.authority, "stale");
+    assertEquals(inbox.summaries.values.get("/one")?.authority, "current");
+  },
+);
+
+projectPair(
+  "removed worktrees with equal native IDs have distinct archives",
+  (host, other, inbox) => {
+    const archived = (sink: HarnessSink, root: string, id: string) => {
+      const directory = `${root}.old`;
+      const seed = projectSeed(root, root);
+      sink.projectSeeds!([seed, {
+        ...seed,
+        directory,
+        identities: [{
+          ...seed.identities![0],
+          recordedRoot: directory,
+          repository: {
+            checkout: directory,
+            root,
+            present: false,
+            evidence: "worktree-metadata",
+          },
+        }],
+      }]);
+      sink.indexUpsert({
+        ...row(id),
+        directory,
+        activity: { terminal: 7, outcome: "succeeded" },
+      });
+    };
+    archived(host, "/first", hostID);
+    archived(other, "/second", otherID);
+    const first = inbox.summaries.values.get("/first.old")!;
+    const second = inbox.summaries.values.get("/second.old")!;
+    assertEquals(first.archived, true);
+    assertEquals(second.archived, true);
+    const archive = (summary: typeof first) =>
+      inbox.states.get(entityKey("archive", archiveEntityID(summary)));
+    assertEquals(archive(first)?.counts.unseen, 1);
+    assertEquals(archive(second)?.counts.unseen, 1);
+    assert(archive(first)?.id !== archive(second)?.id);
+  },
+);
 
 test("one-owner snapshot patch and retention trace", async () => {
   const cfg = await settings(),

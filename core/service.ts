@@ -73,7 +73,7 @@ export function startInstance(
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
-  const { active, allows, claim } = admission;
+  const { active, allows, claim, instanceID } = admission;
   let authoritySupplied = false;
   return instance.start({
     index: view,
@@ -90,20 +90,20 @@ export function startInstance(
     },
     connection: (state) => {
       if (!active()) return;
-      connections.instanceConnection?.(admission.instanceID, state);
-      if (state !== "connected") index.projectAuthority("stale");
-      connections.connection(state);
+      connections.instanceConnection?.(instanceID, state);
+      if (state !== "connected") index.projectAuthority("stale", instanceID);
+      if (index.defaultInstance === instanceID) connections.connection(state);
     },
     projectAuthority: (value) => {
       if (!active()) return;
       authoritySupplied = true;
-      index.projectAuthority(value);
+      index.projectAuthority(value, instanceID);
     },
     projectSeeds: (values) => {
-      if (active()) index.projectSeeds(values);
+      if (active()) index.projectSeeds(values, instanceID);
     },
     projectMetadata: (project, source) =>
-      active() && index.projectMetadata(project, source),
+      active() && index.projectMetadata(project, source, instanceID),
     indexReset: view.resetMetadata,
     indexUpsert: view.upsertMetadata,
     indexRemove: view.remove,
@@ -124,7 +124,7 @@ export function startInstance(
     },
     bootstrapComplete: () => {
       if (!active()) return;
-      if (!authoritySupplied) index.projectAuthority("current");
+      if (!authoritySupplied) index.projectAuthority("current", instanceID);
       connections.broadcast({ t: "bootstrap.complete" });
     },
     invalidate: (value) => {
@@ -188,6 +188,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const index = options.index ?? new IndexStore();
     const ownership = options.ownership ??
       new OwnershipMap(new SessionOwners(store), diagnostic);
+    index.bindProjectOwners(ownership, instance.descriptor.id);
     rpc.bindSessions(instances, ownership);
     const coordinator = requests = new RequestCoordinator({
       registry: rpc,

@@ -11,9 +11,10 @@ import {
 import type { SessionIdentity } from "@otk/harness";
 import { ProjectIdentity } from "./project-identity.ts";
 
-/** One source-free hierarchy owner, independent of socket/project partitions.
+/** One hierarchy owner, independent of socket/project partitions.
  * Only demanded scalar identities and index publications enter this owner. */
 export class SessionHierarchy {
+  constructor(readonly instance: (id: string) => string = () => "") {}
   #entries = new Map<string, HierarchySession>();
   #bulkProjection?: ReadonlyMap<string, SessionHierarchyNode>;
   #tasks: () => readonly TaskRecord[] = () => [];
@@ -37,8 +38,12 @@ export class SessionHierarchy {
     this.#taskIndex = undefined;
     this.#bulkProjection = undefined;
   }
-  project(directory: string, repoID?: string): string {
-    return this.#identity.leaf(directory, repoID);
+  project(directory: string, repoID?: string, sessionID?: string): string {
+    return this.#identity.leaf(
+      directory,
+      repoID,
+      sessionID === undefined ? undefined : this.instance(sessionID),
+    );
   }
   repository(directory: string): string {
     return this.#identity.topology(directory)?.canonicalRoot ?? directory;
@@ -82,7 +87,7 @@ export class SessionHierarchy {
       entries,
       this.#taskIndex ??= indexHierarchyTasks(this.#tasks()),
       {
-        project: (directory, repoID) => this.project(directory, repoID),
+        project: (directory, repoID, id) => this.project(directory, repoID, id),
       },
     );
   }

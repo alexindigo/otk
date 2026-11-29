@@ -653,7 +653,7 @@ export class InboxFeature implements FrameSource {
   #seen = new Map<string, Map<string, number>>();
   #opened = new Map<string, Set<string>>();
   #finishes = new Map<string, number>();
-  readonly supervision = new SessionSupervision();
+  readonly supervision: SessionSupervision;
   #terminalSource?: Pick<TerminalTracking, "counts" | "listen" | "owners">;
   #dependencyOwners = new Set<string>();
   #dependencyTask?: Promise<void>;
@@ -824,6 +824,9 @@ export class InboxFeature implements FrameSource {
     entityClock?: EntityStates["clock"],
     programContainers?: ProgramContainerRuntime,
   ) {
+    this.supervision = new SessionSupervision((id) =>
+      index.projectInstance(id)
+    );
     this.states = new EntityStates(
       this.supervision,
       index,
@@ -839,7 +842,10 @@ export class InboxFeature implements FrameSource {
       (id) => this.index.hierarchy.node(id)?.membership,
       (id) => this.index.hierarchy.directory(id),
     );
-    const identityOwner = new ProjectIdentity(stores.checkouts);
+    const identityOwner = new ProjectIdentity(
+      stores.checkouts,
+      index.defaultInstance,
+    );
     const order = new ProjectOrderStore(stores.projects.db);
     this.projectOrder = new ProjectOrder(order, identityOwner);
     if (stores.programs) {
@@ -883,7 +889,7 @@ export class InboxFeature implements FrameSource {
       },
       this.supervision,
       identityOwner,
-      this.index.hierarchy,
+      (id) => index.projectInstance(id),
       this.states,
       undefined,
       (directories, revised) => {
@@ -934,18 +940,18 @@ export class InboxFeature implements FrameSource {
       index.observeRemoval((id) => {
         this.summaries.remove(id);
       }),
-      index.observeAuthority((value) => {
-        this.summaries.authority(value);
+      index.observeAuthority((value, instance) => {
+        this.summaries.authority(value, instance);
       }),
-      index.observeSeeds((values) => {
-        for (const entry of this.summaries.seed(values)) {
+      index.observeSeeds((values, instance) => {
+        for (const entry of this.summaries.seed(values, instance)) {
           this.index.hierarchy.entry(entry);
           this.#observe(entry);
         }
         this.index.hierarchy.invalidate();
       }),
-      index.observeProjectMetadata((project, source) =>
-        this.summaries.metadata(project, source)
+      index.observeProjectMetadata((project, source, instance) =>
+        this.summaries.metadata(project, source, instance)
       ),
       stores.projects.listen((change) => {
         this.#identity();
@@ -1536,7 +1542,7 @@ export class InboxFeature implements FrameSource {
     }
     // Joined writes have not published their policy changes yet. Revalidate
     // against that transaction's current rows, using the same activity owner.
-    const leaf = this.summaries.leaf(entry.directory, entry.projectID);
+    const leaf = this.summaries.sessionLeaf(entry);
     const context = this.summaries.context(leaf);
     // A clone's old root policy remains stored for a later split. Its activity
     // already lifts the group's presentation via the shared entity rollup.
@@ -1859,7 +1865,7 @@ export class InboxFeature implements FrameSource {
           }
           s.projects.inactive(user(), p.directory, p.inactive, tx);
           for (const entry of this.index.values()) {
-            const leaf = this.summaries.leaf(entry.directory, entry.projectID);
+            const leaf = this.summaries.sessionLeaf(entry);
             if (
               entry.directory === p.directory || leaf === p.directory ||
               this.summaries.context(leaf) === p.directory

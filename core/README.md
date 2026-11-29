@@ -5,10 +5,14 @@
 `InboxFeature` composes one `ProjectIdentity`, backed by the independently
 migrated `Checkouts` store in `otk.db`. Adapters supply native identity and
 inventory facts; ProjectSummaries consumes the owner's checkout projection.
-Native source/repository identity owns membership, while canonical paths remain
-mutable locators. Recorded checkout roots and learned history survive pruning,
-native restarts and canonical relocation. `present | removed | unknown` is an
-independent availability fact, never an automatic inactivity policy.
+Instance-qualified native source/repository identity owns membership, while
+canonical paths remain mutable locators. The existing checkout source key stores
+additional instances in a qualified namespace; the legacy instance retains its
+existing source keys and order witnesses without a migration. Only the reporting
+instance can replace its active sources or revise their inventory. Recorded
+checkout roots and learned history survive pruning, native restarts and
+canonical relocation. `present | removed | unknown` is an independent
+availability fact, never an automatic inactivity policy.
 
 Only a recorded `worktree` missing from a current authoritative inventory can be
 removed and project `archived: true`. Unequal paths, legacy topology loss and
@@ -820,8 +824,12 @@ recency. Metadata/SSE and committed marks update contributions; digest-only
 changes do no summary work. Inbox baselines include `summaries` and their
 independent revision; additive `inbox.summaries` frames publish changed
 projects. Automatic-permission coverage borrows the existing policy owner.
-Population authority is independent of supervision. Stale activity evidence
-stops counting. No row requires session metadata to render its lamp or counts.
+Population authority is independent of supervision. Native presentation,
+inventory, and activity are partitioned by instance before aggregating at the
+shared checkout. Stale activity stops counting for the affected instance only.
+Archives borrow those checkout states and qualified native repository keys;
+recorded Git remote grouping still takes precedence. No row requires session
+metadata to render its lamp or counts.
 
 Optional seed topology adds worktree leaves beneath their canonical repo. The
 summary owner preserves direct-checkout counts and deduplicates repo rollups;

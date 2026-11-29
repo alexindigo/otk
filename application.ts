@@ -160,6 +160,7 @@ export async function startApplication(
     });
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
+    index.bindProjectOwners(ownership, instance.descriptor.id);
     const digests = bindInstanceDigests(
       instances,
       index,
