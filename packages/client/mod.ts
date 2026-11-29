@@ -215,6 +215,7 @@ export * from "./window.ts";
 export * from "./list-scopes.ts";
 export * from "./requests.ts";
 export * from "./failures.ts";
+export { reportOperationDiagnostic } from "./diagnostics.ts";
 export * from "./failure-features.ts";
 export * from "./http-requests.ts";
 export {

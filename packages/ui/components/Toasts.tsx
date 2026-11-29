@@ -448,7 +448,10 @@ export default function Toasts(
                                     <Show when={value().recovery}>
                                       {(text) => <p>{text()}</p>}
                                     </Show>
-                                    <FailureDetailsFacts failure={value()} />
+                                    <FailureDetailsFacts
+                                      failure={value()}
+                                      shownReason={body() ?? heading()}
+                                    />
                                   </>
                                 )}
                               </Show>

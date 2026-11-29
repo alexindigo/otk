@@ -347,7 +347,9 @@ test.describe("measured Sessions", () => {
       await expect(
         failure.getByRole("link", { name: "Window session 050", exact: true }),
       ).toHaveAttribute("href", /tstv1-w-50$/);
-      await expect(failure).toContainText("OTK has no further details");
+      await expect(failure).toContainText(
+        "The server could not complete the operation (request.params).",
+      );
       await expect(failure.getByRole("button", { name: "Retry", exact: true }))
         .toHaveCount(0);
       await expect(rejected.locator(".otk-sidebar-title-text")).toHaveText(

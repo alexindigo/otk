@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   isCancellation,
+  operationFailureDetail,
   randomID,
   REQUEST_WINDOW_EXPIRED_FACTS,
 } from "@otk/protocol";
@@ -204,6 +205,7 @@ export function feedbackError(value: Feedback): RequestFailure {
         code: "action.local",
         retry: "new-intent",
         diagnosticID: value.diagnosticID ?? randomID(),
+        facts: { reason: value.text },
       },
   );
 }
@@ -339,6 +341,10 @@ export function operationFailureNote(
       ? unconfirmedHeading(failure.action)
       : failure.heading);
   const { occurrence: _occurrence, ...details } = failure;
+  const diagnostic = operationFailureDetail(
+    failure.value,
+    failure.value.diagnosticSource === "server" ? "server" : "browser",
+  );
   const target = failure.value.facts?.target;
   // Validation is a display sentinel, not a diagnostic identity. Two local
   // refusals can use it without sharing a delivery or dismissal episode.
@@ -350,7 +356,10 @@ export function operationFailureNote(
     ...note,
     kind,
     title,
-    detail: { kind: "failure", value: { ...details, heading: title } },
+    detail: {
+      kind: "failure",
+      value: { ...details, heading: title, details: diagnostic },
+    },
     id: grouped
       ? `operation/${note.id}`
       : `operation/${target?.sidecarId ?? "local"}/${occurrence}`,

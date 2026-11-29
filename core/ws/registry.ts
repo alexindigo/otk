@@ -13,7 +13,7 @@ import type {
   RequestExecution,
   RpcExecutionPolicy,
 } from "../requests/types.ts";
-import type { SessionAdmission } from "../index/ownership.ts";
+import { foreignSession, type SessionAdmission } from "../index/ownership.ts";
 
 /** Shared resources; features own their validation and operation handlers. */
 export interface RpcContext {
@@ -89,6 +89,8 @@ export class RpcRegistry {
     signal?.throwIfAborted();
     const unique = [...new Set(ids)];
     if (!unique.length) return {};
+    const admission = this.sessionAdmission;
+    if (admission && !unique.every(admission.allows)) foreignSession();
     const rows = await this.context.harness.core.identities(unique, signal);
     signal?.throwIfAborted();
     const result = Object.fromEntries(
@@ -96,6 +98,16 @@ export class RpcRegistry {
     );
     if (unique.some((id) => !Object.hasOwn(result, id))) {
       throw new HarnessError("session", "That session is no longer available.");
+    }
+    // A missing owner isn't a rejection. Only the native identity read (not a
+    // retained task/roster reference) can prove a legacy session's ownership.
+    if (admission) {
+      const requested = new Set(unique);
+      for (const row of rows) {
+        if (requested.has(row.id) && !admission.claim(row.id, row.parentID)) {
+          foreignSession();
+        }
+      }
     }
     return result;
   }

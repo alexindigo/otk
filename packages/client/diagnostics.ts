@@ -1,4 +1,32 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { PublicFailure } from "@otk/protocol";
+
+/** The app's own server can receive browser failures even when WS is offline. */
+export function reportOperationDiagnostic(
+  failure: PublicFailure,
+  cause: string,
+): void {
+  if (
+    !globalThis.location || failure.diagnosticSource === "server" ||
+    !/^[a-f0-9-]{36}$/.test(failure.diagnosticID)
+  ) return;
+  const operation = failure.facts?.action ?? failure.facts?.actionLabel ??
+    "operation";
+  const safe = operation.replace(/[^\w./:@-]+/g, "-").slice(0, 128);
+  void fetch(new URL("/api/operation-diagnostic", location.origin), {
+    method: "POST",
+    keepalive: true,
+    credentials: "same-origin",
+    headers: {
+      "X-OTK-Diagnostic-Id": failure.diagnosticID,
+      "X-OTK-Operation": safe || "operation",
+      "X-OTK-Diagnostic-Cause": encodeURIComponent(
+        [...cause].slice(0, 190).join(""),
+      ),
+    },
+  }).catch(() => {/* The local diagnostic remains available if offline. */});
+}
+
 /** Scalar Send breadcrumbs. The native message ID joins these to content receipts. */
 export function sendDiagnostic(
   stage: "activation" | "admitted" | "refused" | "dispatch" | "receipt",
