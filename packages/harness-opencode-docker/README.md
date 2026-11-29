@@ -2,11 +2,14 @@
 
 Owns one rootless Podman container around the stock OpenCode V2 harness. OTK
 starts it, waits for authenticated readiness, supplies the stock adapter with a
-private registration, restarts an unexpectedly exited container and stops it on
-shutdown. Session identifiers are unchanged. Terminals open on the host by
-default; **New terminal in container** opens a shell named `otk-oc-<key>`. This
-is an x86-64 Linux home pilot, not an isolation boundary for untrusted tools or
-templates.
+private registration, and restarts a confirmed exited container. Shutdown only
+detaches. Other's explicit Stop persists across OTK restarts; Start reuses the
+stopped container when it matches the private launch snapshot (`otk/launch.json`
+under the profile). A running container with unverified ownership, bind or
+registration is never stopped or replaced by OTK. Session identifiers are
+unchanged. Terminals open on the host by default; **New terminal in container**
+opens a shell named `otk-oc-<key>`. This is an x86-64 Linux home pilot, not an
+isolation boundary for untrusted tools or templates.
 
 The shipped `opencode-debian` template pins the Debian image, OpenCode 2.2.6 and
 Claude Code 2.1.323. Additional templates live in

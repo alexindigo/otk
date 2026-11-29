@@ -5,6 +5,7 @@ import {
   OTHER_PROGRAM_ID,
   type ProgramAssign,
   type ProgramContainer,
+  type ProgramContainerAction,
   type ProgramContainerSettings,
   type ProgramCreate,
   type ProgramMove,
@@ -18,6 +19,8 @@ import {
   localResultExecution,
   localWrite,
   metadataReceipt,
+  nativeEffect,
+  nativeExecution,
 } from "../requests/policies.ts";
 import { text } from "../ws/params.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
@@ -112,6 +115,7 @@ export class ProjectPrograms {
       setting,
       restartRequired,
       templates: runtime.templates,
+      ...(runtime.lifecycle ? { controls: true } : {}),
       status: runtime.activeTemplate
         ? runtime.status
         : error
@@ -437,6 +441,29 @@ export class ProjectPrograms {
           return saved();
         },
       });
+      const lifecycle = this.runtime.lifecycle;
+      if (lifecycle) {
+        for (const action of ["start", "stop"] as const) {
+          rpc.register(`programs.container.${action}`, {
+            execution: nativeExecution(
+              () => ({ resource: "other-container" }),
+              changed,
+            ),
+            params(p): ProgramContainerAction {
+              if (p.program !== OTHER_CONTAINER_PROGRAM) {
+                throw new HarnessError("params", "Expected Other's container");
+              }
+              return { program: p.program };
+            },
+            handler: (ctx) =>
+              nativeEffect(ctx, async () => {
+                if (action === "start") await lifecycle.startContainer();
+                else await lifecycle.stopContainer();
+                return true as const;
+              }, changed),
+          });
+        }
+      }
     }
   }
 }

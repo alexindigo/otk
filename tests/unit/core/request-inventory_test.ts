@@ -79,7 +79,7 @@ function navigation(inbox: InboxFeature): NavigationDefault {
   });
 }
 
-async function composition() {
+async function composition(withContainerLifecycle = false) {
   const db = new OtkDb(await fixture(), [
     projectsMigrations,
     programsMigrations,
@@ -111,6 +111,17 @@ async function composition() {
     capabilities: {},
   } as unknown as Harness;
   const registry = new RpcRegistry(harness, db);
+  const container = new ProgramContainerRuntime(
+    "opencode-debian",
+    [],
+    withContainerLifecycle ? "opencode-debian" : undefined,
+  );
+  if (withContainerLifecycle) {
+    container.bindLifecycle({
+      startContainer: () => Promise.resolve(),
+      stopContainer: () => Promise.resolve(),
+    });
+  }
   const inbox = new InboxFeature(
     stores,
     new IndexStore(),
@@ -122,7 +133,7 @@ async function composition() {
     undefined,
     undefined,
     undefined,
-    new ProgramContainerRuntime("opencode-debian", []),
+    container,
   );
   inbox.register(registry);
   const prefs = new Prefs(db, prefsOptions),
@@ -287,7 +298,7 @@ for (const history of [false, true]) {
 }
 
 test("the shipped registry inventory matches all feature conformance rows and every method declares recovery", async () => {
-  const f = await composition();
+  const f = await composition(true);
   const harness = {
     ...f.registry.context.harness,
     core: {
@@ -490,6 +501,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "projects.scan",
     "projects.templates",
     ...programMethods,
+    "programs.container.start",
+    "programs.container.stop",
     "sessions.seen",
     "sessions.opened",
     "sessions.acknowledge",
@@ -532,7 +545,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }
     assertEquals(counts, {
       read: 44,
-      native: 28,
+      native: 30,
       local: 27,
       "prepared-local": 13,
       lease: 3,

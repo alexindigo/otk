@@ -41,6 +41,12 @@ export async function dockerConfig(
   instance: string,
   env: DockerEnvironment,
 ): Promise<DockerConfig> {
+  const config = resolveDockerConfig(template, instance, env);
+  await validateMounts(config);
+  return config;
+}
+
+export function dockerProfile(instance: string, env: DockerEnvironment) {
   if (!/^[a-z][a-z0-9-]{0,23}$/.test(instance)) {
     throw new Error("instance: must match [a-z][a-z0-9-]{0,23}");
   }
@@ -49,22 +55,32 @@ export async function dockerConfig(
     "XDG_DATA_HOME",
     env.XDG_DATA_HOME || join(home, ".local/share"),
   );
-  const mounts = (field: "mounts" | "shared" | "readonly") =>
-    template[field].map((path) => absolute(field, path, home));
-  const config: DockerConfig = {
-    ...template,
+  return {
     instance,
     home,
     data: join(root, "otk/instances", instance),
     releases: join(root, "otk/releases"),
+  };
+}
+
+export function resolveDockerConfig(
+  template: ContainerTemplate,
+  instance: string,
+  env: DockerEnvironment,
+): DockerConfig {
+  const profile = dockerProfile(instance, env);
+  const { home } = profile;
+  const mounts = (field: "mounts" | "shared" | "readonly") =>
+    template[field].map((path) => absolute(field, path, home));
+  return {
+    ...template,
+    ...profile,
     mounts: mounts("mounts"),
     shared: mounts("shared"),
     readonly: mounts("readonly"),
     opencode_config: template.opencode_config &&
       absolute("opencode_config", template.opencode_config, home),
   };
-  await validateMounts(config);
-  return config;
 }
 
 export async function validateMounts(config: DockerConfig): Promise<void> {

@@ -11,7 +11,10 @@ import { HarnessError } from "@otk/harness";
 import {
   type DockerConfig,
   type LoadedContainerTemplate,
+  NeedsRecovery,
+  recordedDockerConfig,
 } from "@otk/harness-opencode-docker";
+import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
 
 type StockHarnessSelection =
   | { kind: "opencode-v1"; version: string }
@@ -29,6 +32,24 @@ export async function selectStartupHarness(
 ): Promise<HarnessSelection> {
   if (!setting?.container) return await selectHarness(config, env, signal);
   const choice = templates.find(({ name }) => name === setting.template);
+  // In the singleton rollout, the profile still uses its recorded recipe
+  // even if the TOML changed or disappeared. A different valid template
+  // does not replace that profile in place.
+  try {
+    const recorded = await recordedDockerConfig(OTHER_CONTAINER_PROGRAM, env);
+    if (
+      recorded &&
+      (recorded.name === setting.template || (choice && "config" in choice))
+    ) {
+      signal?.throwIfAborted();
+      return { kind: "opencode-in-docker", config: recorded };
+    }
+  } catch (error) {
+    if (!(error instanceof NeedsRecovery) && !(!env.HOME && !choice)) {
+      throw error;
+    }
+    // A valid choice lets the Docker wrapper report needs-recovery itself.
+  }
   if (choice && "config" in choice) {
     signal?.throwIfAborted();
     return { kind: "opencode-in-docker", config: choice.config };
