@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { OperationFailure, type ProjectEditSnapshot } from "@otk/protocol";
 import {
   OtkDb,
@@ -9,6 +9,7 @@ import {
   sessionOwnersMigrations,
 } from "@otk/store";
 import { registerProjectEdit } from "../../../core/features/project-edit.ts";
+import { registerProviders } from "../../../core/features/providers.ts";
 import { register as registerSessions } from "../../../core/features/sessions.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -183,5 +184,125 @@ test("native project edit recovers after reopen on its receipt instance, not new
   } finally {
     await next.requests.stop();
     next.db.close();
+  }
+});
+
+test("provider watches and attempts remain on the explicitly selected instance", async () => {
+  const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  const calls: string[] = [];
+  const frames: unknown[] = [];
+  const changed = new Map<string, () => void>();
+  const backend = (id: string) =>
+    stub({
+      providers: {
+        list: () => {
+          calls.push(`${id}:list`);
+          return Promise.resolve([]);
+        },
+        observe: (listener) => {
+          changed.set(id, listener);
+          return () => {
+            changed.delete(id);
+          };
+        },
+        account: () => {
+          calls.push(`${id}:account`);
+          return Promise.resolve();
+        },
+        start: () => {
+          calls.push(`${id}:start`);
+          const control = new AbortController();
+          return Promise.resolve({
+            info: {
+              kind: "oauth",
+              mode: "code",
+              url: "https://example.com",
+              instructions: "",
+              expires: Date.now() + 10_000,
+            },
+            signal: control.signal,
+            status: () => {
+              calls.push(`${id}:status`);
+              return Promise.resolve("pending");
+            },
+            complete: () => {
+              calls.push(`${id}:complete`);
+              return Promise.resolve();
+            },
+            cancel: () => {
+              calls.push(`${id}:cancel`);
+              control.abort();
+              return Promise.resolve();
+            },
+          });
+        },
+      },
+    });
+  const host = backend("host"), other = backend("other");
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+  instances.add({ id: "other", kind: "stub" }, other);
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  registerProviders(rpc, host);
+  const deferred = new Set<() => void>();
+  const request = {
+    id: "socket",
+    signal: new AbortController().signal,
+    defer(release: () => void) {
+      deferred.add(release);
+      return () => {
+        deferred.delete(release);
+      };
+    },
+    publish(frame: unknown) {
+      frames.push(frame);
+    },
+  };
+  try {
+    await rpc.dispatch("providers.list", { instance: "other" });
+    await rpc.dispatch("providers.account", {
+      instance: "host",
+      kind: "remove",
+      integrationID: "key",
+      connectionID: "same",
+    });
+    await rpc.dispatch("providers.watch", { instance: "other" }, request);
+    assert(!changed.has("host"));
+    changed.get("other")?.();
+    assertEquals(frames, [{ t: "providers.changed", instance: "other" }]);
+    const attempt = await rpc.dispatch("providers.start", {
+      instance: "other",
+      integrationID: "key",
+      kind: "oauth",
+      methodID: "m",
+    }, request) as { id: string };
+    assertEquals(
+      await rpc.dispatch("providers.status", { id: attempt.id }),
+      "pending",
+    );
+    await rpc.dispatch("providers.complete", {
+      id: attempt.id,
+      code: "one-time",
+    });
+    await rpc.dispatch("providers.cancel", { id: attempt.id });
+    await assertRejects(() =>
+      rpc.dispatch("providers.list", { instance: "missing" })
+    );
+    assertEquals(calls, [
+      "other:list",
+      "host:account",
+      "other:start",
+      "other:status",
+      "other:complete",
+      "other:cancel",
+    ]);
+  } finally {
+    for (const release of deferred) release();
+    db.close();
   }
 });
