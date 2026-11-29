@@ -70,6 +70,7 @@ import {
   templatesReceipt,
   visitReceipt,
 } from "./inbox-receipts.ts";
+import { receiptTarget } from "./placed-target.ts";
 import {
   admitCreated,
   createdReceipt,
@@ -1802,7 +1803,7 @@ export class InboxFeature implements FrameSource {
         recover: (ctx, record, execution) => {
           if (record.receipt_kind === projectSessionReceipt.kind) {
             const value = projectSessionReceipt.restore(record);
-            requireSessionSource(ctx, value.sessionID);
+            requireSessionSource(receiptTarget(ctx, record), value.sessionID);
             return Promise.resolve({
               state: "complete",
               result: value,
@@ -1810,7 +1811,11 @@ export class InboxFeature implements FrameSource {
           }
           if (record.receipt_kind === createdReceipt.kind) {
             const value = createdReceipt.restore(record);
-            requireSessionSource(ctx, value.id, value.parentID);
+            requireSessionSource(
+              receiptTarget(ctx, record),
+              value.id,
+              value.parentID,
+            );
             return Promise.resolve({
               state: "complete",
               result: added(
@@ -1827,6 +1832,7 @@ export class InboxFeature implements FrameSource {
       },
       params: (p) => projectPath(text(p, "directory")!),
       handler: async (ctx, directory) => {
+        const target = ctx.placedTarget({ directory }, ctx.execution);
         if (!(await Deno.stat(directory)).isDirectory) {
           throw new HarnessError("params", "Expected a project directory");
         }
@@ -1835,9 +1841,9 @@ export class InboxFeature implements FrameSource {
         const session = await nativeEffect(
           ctx,
           (operation) =>
-            ctx.harness.core.createSession({ directory }, operation).then((
+            target.harness.core.createSession({ directory }, operation).then((
               value,
-            ) => admitCreated(ctx, value)),
+            ) => admitCreated(target, value)),
           createdReceipt,
         );
         return added(ctx, session);

@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import { OperationFailure, type ProjectEditSnapshot } from "@otk/protocol";
+import {
+  OtkDb,
+  Requests,
+  requestsMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import { registerProjectEdit } from "../../../core/features/project-edit.ts";
+import { register as registerSessions } from "../../../core/features/sessions.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
+import { PlacementResolver } from "../../../core/placement.ts";
+import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
+import { test } from "../../support/resources.ts";
+import { stub } from "./rpc_test.ts";
+import { cfg, fixture } from "./support.ts";
+
+test("placement prefers project, then program, then the legacy default", () => {
+  for (const project of [undefined, "host", "project"]) {
+    for (const program of [undefined, "program"]) {
+      const scope = { directory: "/same-path", projectID: "canonical" };
+      const resolver = new PlacementResolver("host", (input) => {
+        assertEquals(input, scope);
+        return { project, program };
+      });
+      assertEquals(resolver.resolve(scope), project ?? program ?? "host");
+    }
+  }
+  assertEquals(new PlacementResolver().resolve({ directory: "/p" }), "host");
+  assertEquals(
+    new PlacementResolver("other").resolve({ directory: "/p" }),
+    "other",
+  );
+});
+
+test("roots follow placement, children keep their admitted parent's instance", async () => {
+  const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  const calls: string[] = [];
+  const backend = (owner: string) => {
+    const harness = stub();
+    harness.core.createSession = (input) => {
+      calls.push(owner);
+      return Promise.resolve({
+        id: `tstv1-${owner}-new`,
+        directory: input.directory,
+        parentID: input.parentID,
+        projectID: "native-project",
+        title: "New",
+        archived: false,
+        time: { created: 1, updated: 1 },
+      });
+    };
+    return harness;
+  };
+  const host = backend("host"), other = backend("other");
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+  instances.add({ id: "other", kind: "stub" }, other);
+  const owners = new OwnershipMap(new SessionOwners(db), () => {});
+  const parentID = "tstv1-host-parent";
+  assert(owners.scope(instances.default.publication()).claim(parentID));
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(instances, owners, { resolve: () => "other" });
+  registerSessions(rpc, host);
+  try {
+    await rpc.dispatch("session.create", { directory: "/p" });
+    await rpc.dispatch("session.create", { directory: "/p", parentID });
+    assertEquals(calls, ["other", "host"]);
+    assertEquals(owners.get("tstv1-other-new"), "other");
+    assertEquals(owners.get("tstv1-host-new"), "host");
+  } finally {
+    db.close();
+  }
+});
+
+test("native project edit recovers after reopen on its receipt instance, not new placement", async () => {
+  const path = await fixture();
+  const migrations = [requestsMigrations, sessionOwnersMigrations];
+  const calls: string[] = [];
+  let assignment = "other";
+  const backend = (owner: string) => {
+    const snapshot: ProjectEditSnapshot = {
+      projectID: "equal-native-id",
+      directory: "/p",
+      fields: ["name"],
+      values: { name: "Before", icon: "", color: "", startScript: "" },
+      colors: [],
+      hints: [],
+    };
+    return stub({
+      projectEdit: {
+        read() {
+          calls.push(`${owner}:read`);
+          return Promise.resolve(structuredClone(snapshot));
+        },
+        prepare(_target, patch) {
+          return Promise.resolve(() => {
+            calls.push(`${owner}:effect`);
+            Object.assign(snapshot.values, patch);
+            return Promise.reject(
+              new OperationFailure(
+                "unknown",
+                "native.unknown",
+                new Error("Lost reply"),
+              ),
+            );
+          });
+        },
+      },
+    });
+  };
+  const host = backend("host"), other = backend("other");
+  function open() {
+    const db = new OtkDb(path, migrations, { busyms: 0 });
+    const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+    instances.add({ id: "other", kind: "stub" }, other);
+    const rpc = new RpcRegistry(host, db);
+    rpc.bindSessions(
+      instances,
+      new OwnershipMap(new SessionOwners(db), () => {}),
+      {
+        resolve() {
+          calls.push(`placement:${assignment}`);
+          return assignment;
+        },
+      },
+    );
+    registerProjectEdit(rpc, host);
+    const receipts = new Requests(db);
+    const requests = new RequestCoordinator({
+      registry: rpc,
+      receipts,
+      policy: cfg().requests,
+    });
+    return { db, receipts, requests };
+  }
+  const first = open();
+  await first.requests.start();
+  const ref = {
+    clientID: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    id: crypto.randomUUID(),
+    window: first.requests.window().id,
+  };
+  const key = {
+    principal: "local",
+    client_id: ref.clientID,
+    intent_key: ref.key,
+  };
+  try {
+    await first.requests.accept("local", {
+      t: "request",
+      ref,
+      method: "project.update",
+      params: {
+        directory: "/p",
+        projectID: "equal-native-id",
+        patch: { name: "After" },
+      },
+    }, {
+      send() {},
+      lease: { id: "socket", signal: new AbortController().signal, defer() {} },
+    });
+    await first.requests.idle();
+    assertEquals(first.receipts.get(key)?.state, "reconciling");
+  } finally {
+    await first.requests.stop();
+    first.db.close();
+  }
+  assignment = "host";
+  const next = open();
+  try {
+    await next.requests.start();
+    await next.requests.idle();
+    assertEquals(calls, ["placement:other", "other:effect", "other:read"]);
+    assertEquals(next.receipts.get(key)?.scope_instance, "other");
+    assertEquals(next.receipts.get(key)?.state, "succeeded");
+  } finally {
+    await next.requests.stop();
+    next.db.close();
+  }
+});
