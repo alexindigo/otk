@@ -39,6 +39,8 @@ export interface HarnessInstance {
   status: HarnessState;
   capabilities: readonly CapabilityName[];
   containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
+  /** Changes when the instance is replaced or reconnects to its native service. */
+  providerGeneration?: string;
 }
 export interface HarnessRoster {
   default: string;

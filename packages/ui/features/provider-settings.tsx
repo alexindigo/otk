@@ -11,6 +11,7 @@ import { createForm, type ProviderControls } from "@otk/client";
 import type {
   FormAnswer,
   ProviderConnection,
+  ProviderDialogTarget,
   ProviderIntegration,
   ProviderLocation,
   ProviderMethod,
@@ -74,6 +75,53 @@ export function registerProviderDialogs(dialogs: DialogRegistry): void {
 }
 
 export function ProviderSettings(props: {
+  target: {
+    key: string;
+    scope: ProviderDialogTarget;
+    choices?: { selected: string; options: { value: string; label: string }[] };
+    unavailable?: string;
+  };
+  choose(instance: string): void;
+  controls(scope: ProviderDialogTarget): ProviderControls;
+  label: string;
+  directory?: string;
+  observe(listener: () => void, instance?: string): () => void;
+}) {
+  return (
+    <section class="otk-provider-settings" aria-label="Providers">
+      <h2>Providers</h2>
+      <Show when={props.target.choices}>
+        {(choices) => (
+          <Select
+            label="Harness instance"
+            value={choices().selected}
+            options={choices().options}
+            onValue={props.choose}
+          />
+        )}
+      </Show>
+      <Show
+        when={!props.target.unavailable && props.target.key}
+        keyed
+        fallback={<p>{props.target.unavailable}</p>}
+      >
+        {(_key) => {
+          const scope = props.target.scope;
+          return (
+            <ProviderListSettings
+              controls={props.controls(scope)}
+              label={props.label}
+              directory={props.directory}
+              observe={(listener) => props.observe(listener, scope.instance)}
+            />
+          );
+        }}
+      </Show>
+    </section>
+  );
+}
+
+function ProviderListSettings(props: {
   controls: ProviderControls;
   label: string;
   directory?: string;
@@ -116,11 +164,7 @@ export function ProviderSettings(props: {
     })),
   }]);
   return (
-    <section
-      class="otk-provider-settings"
-      aria-label="Providers"
-    >
-      <h2>Providers</h2>
+    <>
       <Show when={list.state.error || list.state.loading}>
         <FeedbackStatus
           feedback={list.state.error ?? (list.state.loading
@@ -201,7 +245,7 @@ export function ProviderSettings(props: {
             })}
         />
       </div>
-    </section>
+    </>
   );
 }
 
