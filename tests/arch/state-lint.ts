@@ -3,6 +3,7 @@ import { sourceInventory } from "./analysis.ts";
 import { component, derivations, tail } from "./state-lint-derivation.ts";
 import { disclosures } from "./state-lint-disclosure.ts";
 import { inFlowNotices } from "./state-lint-notices.ts";
+import { collectionSummaries } from "./state-lint-collection.ts";
 import { editorPlaceholders } from "./state-lint-placeholder.ts";
 import {
   layoutEffect,
@@ -29,6 +30,7 @@ const rules = {
   S9: "no-hand-rolled-disclosure",
   S10: "no-unreserved-flow-notice",
   S11: "no-editable-placeholder-content",
+  S12: "no-split-collection-summary",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -42,18 +44,30 @@ export type Diagnostic = {
 };
 
 const uiRoots = ["packages/ui/", "web/src/"];
-export const isViewSource = (path: string) =>
-  uiRoots.some((root) => path.startsWith(root)) &&
+const ownerRoots = ["packages/client/", "packages/protocol/", "core/"];
+const productionSource = (path: string) =>
   /\.[cm]?[jt]sx?$/.test(path) &&
   !/\/(?:tests|node_modules|dist|vendor|generated|\.test-state|tmp)\//.test(
     path,
   ) &&
   !/(?:[._-](?:test|spec|generated)|\.d)\.[cm]?[jt]sx?$/.test(path);
+export const isViewSource = (path: string) =>
+  uiRoots.some((root) => path.startsWith(root)) && productionSource(path);
+const isProjectionSource = (path: string) =>
+  ownerRoots.some((root) => path.startsWith(root)) && productionSource(path);
 export const viewSources = (root?: URL) =>
   sourceInventory({
     root,
     directories: uiRoots,
     include: (path) => isViewSource(path) || path.endsWith(".css"),
+  });
+export const lintSources = (root?: URL) =>
+  sourceInventory({
+    root,
+    directories: [...uiRoots, ...ownerRoots],
+    include: (path) =>
+      isViewSource(path) || isProjectionSource(path) ||
+      path.endsWith(".css"),
   });
 
 const protectedFact =
@@ -703,14 +717,28 @@ function scan(
 export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
   const files = new Map<string, ViewSource>();
   for (const [path, text] of sources) {
-    if (isViewSource(path)) {
+    if (isViewSource(path) || isProjectionSource(path)) {
       files.set(path, new ViewSource(path, text, files));
     }
   }
   const styles = new Map(
     [...sources].filter(([path]) => path.endsWith(".css")),
   );
-  return [...files.values()].flatMap((file) => scan(file, styles)).sort((
+  return [...files.values()].flatMap((file) => {
+    const findings = isViewSource(file.path) ? scan(file, styles) : [];
+    collectionSummaries(file, (node, operation) =>
+      findings.push({
+        path: file.path,
+        line: node.loc!.start.line,
+        column: node.loc!.start.column + 1,
+        rule: "S12",
+        message:
+          "Read this summary from the same published projection as its rows.",
+        operation,
+        owner: "collection membership owner",
+      }));
+    return findings;
+  }).sort((
     a,
     b,
   ) =>
@@ -764,6 +792,7 @@ export function report(
     S9: 0,
     S10: 0,
     S11: 0,
+    S12: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -814,7 +843,7 @@ export function render(
 
 export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
   diagnostics.some(({ rule }) =>
-      rule === "S8" || rule === "S9" || rule === "S11" ||
+      rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
       rule !== "S10" && current === "fail"
     )
     ? 1
@@ -827,7 +856,7 @@ if (import.meta.main) {
     console.error("Usage: deno task lint:state [--json]");
     Deno.exit(2);
   }
-  const files = await viewSources();
+  const files = await lintSources();
   const diagnostics = inspect(files);
   if (Deno.args.includes("--json")) {
     console.log(JSON.stringify(report(diagnostics, files.size), null, 2));

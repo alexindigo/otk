@@ -37,7 +37,6 @@ export function registerSessionsPanel(
             return (
               <ProjectSessions
                 project={project}
-                discovered={shell.discovered?.(project)}
                 now={shell.now()}
                 disclosure={shell.disclosures}
                 holdOrder={() => shell.holdTaskOrder?.(project) ?? (() => {})}

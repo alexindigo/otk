@@ -265,6 +265,8 @@ export async function startApplication(
       (directory, tx) => inbox.activate(directory, tx),
       cfg.digest.publishrows,
       index.hierarchy,
+      (roots) =>
+        index.upsertCatalog(roots.filter(({ id }) => !index.getMetadata(id))),
     );
     registerSessionActions(
       rpc,

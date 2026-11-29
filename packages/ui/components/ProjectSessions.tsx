@@ -88,9 +88,8 @@ export interface ProjectSessionsProps {
   connected(id: string): boolean;
   inbox(id: string): InboxSnapshot;
   entities?(id: string): EntityStateStore;
-  onOpen(entry: MergedEntry): void | Promise<unknown>;
+  onOpen(entry: Pick<MergedEntry, "id" | "sidecarId">): void | Promise<unknown>;
   onCreate(project: ProjectSelection): void | Promise<unknown>;
-  discovered?: { count: number; lamp: import("@otk/protocol").EntityLamp };
   page?: boolean;
   canAdd?(id: string): boolean;
 }
@@ -169,15 +168,18 @@ export default function ProjectSessions(
   };
   const hierarchy = createSessionTree();
   const collection = createMemo(() => props.collection?.(query()));
+  const discovered = createMemo(() =>
+    props.page ? collection()?.discovered : undefined
+  );
   const state = () =>
-    collection()?.state ??
+    (props.page ? discovered()?.state : collection()?.state) ??
       snapshotSessionContents(props.entries, allRows());
   const busy = () => state() === "loading" || !!collection()?.progress.busy;
   const bind = ({ kind, sidecarId: scope, id }: SessionTreeTarget) =>
     props.disclosure.bind(SESSION_TREE_DISCLOSURES[kind], { scope, id });
   const allRows = createMemo(() => {
     const answer = collection();
-    if (answer) return props.page ? answer.discoveredRows : answer.rows;
+    if (answer) return props.page ? discovered()!.rows : answer.rows;
     const project = props.project;
     return project && (props.entries || props.rows)
       ? props.rows?.(query()) ?? hierarchy.rows(
@@ -191,7 +193,10 @@ export default function ProjectSessions(
   const groupCounts = createMemo(() => {
     const counts = new Map<string, number>();
     for (const row of allRows()) {
-      if (row.kind === "session") {
+      if (
+        row.kind === "session" &&
+        (row.group !== "discovered" || row.depth === 0)
+      ) {
         counts.set(row.group, (counts.get(row.group) ?? 0) + 1);
       }
     }
@@ -269,6 +274,12 @@ export default function ProjectSessions(
     const row = () => item().row;
     const key = item().key;
     const entry = () => merged(key);
+    // Membership is sufficient to navigate; opening owns native resolution.
+    const destination = () =>
+      entry() ??
+        (props.page
+          ? { id: key, sidecarId: props.project!.sidecarId }
+          : undefined);
     const title = () => entry()?.title ?? row().title;
     const parent = () => {
       const value = row();
@@ -285,7 +296,7 @@ export default function ProjectSessions(
     const bindFocus = selectionFocus("session", selected, () => control);
     const feedbackID = createUniqueId();
     const openRow = () => {
-      const session = entry();
+      const session = destination();
       if (session && !editing()) run(open(session));
     };
     const ref = contextTarget(() => ({
@@ -349,7 +360,7 @@ export default function ProjectSessions(
                       bindFocus(element);
                     },
                     attributes: {
-                      "data-session": entry() ? key : undefined,
+                      "data-session": destination() ? key : undefined,
                       "data-status": entry()
                         ? sessionWorkStatus(entities(), stateKey)
                         : undefined,
@@ -382,7 +393,7 @@ export default function ProjectSessions(
                     `Session ${title()} - open this conversation.`,
                   ].filter(Boolean).join(". ")}
                   mainRef={(element) => control = element}
-                  action={entry() && !editing()
+                  action={destination() && !editing()
                     ? {
                       class: "otk-session-open",
                       "aria-label": description(),
@@ -581,6 +592,7 @@ export default function ProjectSessions(
                     ? entityKey("task", taskEntityID("task", group))
                     : undefined;
                   const status = () => lamp(entities(), taskKey);
+                  const foundLamp = () => collection()?.discoveredLamp;
                   const timer = () =>
                     taskKey && props.now !== undefined
                       ? sidebarTimer(
@@ -603,10 +615,7 @@ export default function ProjectSessions(
                         path={item().path}
                         hasChildren={item().hasChildren}
                         label={item().row.title}
-                        count={found
-                          ? props.discovered?.count ??
-                            groupCounts().get(group) ?? 0
-                          : groupCounts().get(group) ?? 0}
+                        count={groupCounts().get(group) ?? 0}
                         kind={found
                           ? "discovered"
                           : group
@@ -622,7 +631,7 @@ export default function ProjectSessions(
                               fallback={<StatusLight state={status()} />}
                             >
                               <StatusLight
-                                state={lamp(props.discovered?.lamp)}
+                                state={lamp(foundLamp())}
                               />
                             </Show>
                           </Show>

@@ -44,15 +44,20 @@ import { createState, type StateFactory } from "./state.ts";
 import { createProviderControls, type ProviderControls } from "./providers.ts";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
+import {
+  discoveredMembership,
+  discoveredScopes,
+} from "./discovered-membership.ts";
 import { createTaskActions, type TaskActions } from "./task-actions.ts";
 import {
   createSessionTree,
   discoveredSessionRows,
   type SessionListRow,
 } from "./session-tree.ts";
-import { lamp } from "./entity-state.ts";
+import { combinedLamp, lamp } from "./entity-state.ts";
 import {
   createCatalogCodecs,
+  discoveredRootID,
   entityKey,
   entityRetainsVisibility,
   taskEntityID,
@@ -183,7 +188,11 @@ export interface ServerResources {
   sessionCollection(project: ProjectSelection, query?: string): {
     state: CollectionState;
     rows: SessionListRow[];
-    discoveredRows: SessionListRow[];
+    discoveredLamp: import("@otk/protocol").EntityLamp;
+    discovered: {
+      state: CollectionState;
+      rows: SessionListRow[];
+    };
     progress: ProgressDisplay;
   };
   projectsReady(): boolean;
@@ -482,6 +491,10 @@ export function createServerResources(o: {
       listOwner(project.sidecarId).get(input)
     );
   const trees = new Map<string, ReturnType<typeof createSessionTree>>();
+  const discoveredTrees = new WeakMap<
+    ReturnType<typeof createSessionTree>,
+    ReturnType<typeof createSessionTree>
+  >();
   const rowFacts = new WeakMap<SessionListRow[], {
     count: number;
     beforeAnswer: SessionListRow[];
@@ -492,7 +505,11 @@ export function createServerResources(o: {
   }>();
   const listContext = (p: ProjectSelection) => {
     const input = tabInput(p);
-    const rowIDs = [...new Set(projectDemands(p).flatMap(({ rows }) => rows))];
+    const sidebar = rowDemands.get("sessions");
+    const rowIDs = sidebar?.project.sidecarId === p.sidecarId &&
+        sidebar.project.directory === p.directory
+      ? sidebar.rows
+      : [];
     const scope = JSON.stringify([
       selected?.sidecarId === p.sidecarId ? selected.sessionID : null,
       visible?.project.sidecarId === p.sidecarId &&
@@ -883,23 +900,26 @@ export function createServerResources(o: {
     if (!tree) trees.set(key, tree = createSessionTree());
     const input = tabInput(p), model = tabs(p);
     model.update(input);
-    const taskOrder = model.tabs().map((tab) => tab.id);
+    const taskOrder = model.taskTabs().map((tab) => tab.id);
     const owner = listOwner(p.sidecarId);
     const tasksKnown =
       inbox(p.sidecarId).projectTasks(input.directory) !== undefined;
     const answered = tasksKnown && lists.every((page) => owner.confirmed(page));
+    const entities = input.entities ?? model.entities();
+    const scopes = discoveredScopes(input.directory, input.directories);
+    const entries = new Map<string, SessionStructure>();
+    for (const list of lists) {
+      for (const entry of owner.structures(list, listContext(p))) {
+        entries.set(entry.id, entry);
+      }
+    }
+    const directories = projectOwner(p.sidecarId).scopes(input.directory);
     const rows = model.orderRows(tree.rows(
-      [...new Map(
-        lists.flatMap((list) => owner.structures(list, listContext(p))).map((
-          entry,
-        ) => [entry.id, entry]),
-      ).values()],
+      [...entries.values()],
       input.inbox.tasks,
       p.directory,
       query,
-      projectOwner(p.sidecarId).scopes(
-        projectOwner(p.sidecarId).resolve(p.directory),
-      ),
+      directories,
       taskOrder,
     ));
     let facts = rowFacts.get(rows);
@@ -922,18 +942,43 @@ export function createServerResources(o: {
       state: collectionState(answered, tasksKnown ? facts.count : 0),
       // The synthetic heading is not evidence of an empty ungrouped list.
       rows: visible,
-      get discoveredRows() {
-        const fact = (id: string) => projectOwner(p.sidecarId).entry(id);
-        return discoveredSessionRows(visible, (id) => ({
+      get discoveredLamp() {
+        return combinedLamp(entities, scopes);
+      },
+      get discovered() {
+        const membership = discoveredMembership(entities, scopes);
+        let indexed = discoveredTrees.get(tree!);
+        if (!indexed) discoveredTrees.set(tree!, indexed = createSessionTree());
+        const context = [...new Map(
+          [...entries.values(), ...input.context ?? []].map((
+            entry,
+          ) => [entry.id, entry]),
+        ).values()].filter((entry) => {
+          const root = discoveredRootID(entry.hierarchy);
+          return root && root !== entry.id && membership.has(root);
+        });
+        // The page can search the entire known scalar roster and mount only
+        // its viewport. Native pages enrich helpers, not root membership.
+        const families = indexed.rows(
+          [...membership.values(), ...context],
+          [],
+          p.directory,
+          query,
+          directories,
+          undefined,
+          membership,
+        );
+        const rows = discoveredSessionRows(families, (id) => ({
           status: lamp(
-            input.entities,
-            entityKey(
-              "task",
-              taskEntityID("session", fact(id)?.hierarchy?.rootID ?? id),
-            ),
+            entities,
+            entityKey("task", taskEntityID("session", id)),
           ),
-          time: fact(id)?.timeUpdated ?? 0,
+          time: membership.get(id)?.timeUpdated ?? 0,
         }));
+        return {
+          rows,
+          state: collectionState(answered, rows.length),
+        };
       },
       progress: owner.progress(lists.find((page) => page.loading) ?? lists[0]),
     };

@@ -8,6 +8,7 @@ import type {
   Supervision,
 } from "@otk/protocol";
 import {
+  discoveredRoot,
   discoveredRootID,
   entityKey,
   projectSessionHierarchy,
@@ -206,7 +207,7 @@ export function fixtureSnapshot(
   const hierarchy = projectSessionHierarchy(entries, value.tasks);
   const discovered = new Map<
     string,
-    { roots: number; members: EntityState[] }
+    { roster: ReturnType<typeof discoveredRoot>[]; members: EntityState[] }
   >();
   for (const entry of entries) {
     const node = hierarchy.get(entry.id),
@@ -214,12 +215,12 @@ export function fixtureSnapshot(
     const root = discoveredRootID(node);
     if (!root || !node?.rootDirectory || !entity || entry.deleted) continue;
     const id = taskEntityID("discovered", node.rootDirectory);
-    const group = discovered.get(id) ?? { roots: 0, members: [] };
-    group.roots += Number(root === entry.id);
+    const group = discovered.get(id) ?? { roster: [], members: [] };
+    if (root === entry.id) group.roster.push(discoveredRoot(entry));
     group.members.push(entity);
     discovered.set(id, group);
   }
-  for (const [id, { roots, members }] of discovered) {
+  for (const [id, { roster, members }] of discovered) {
     const state = rollupStatus(...members.map((entity) => entity.state));
     const dependencies = members.reduce(
       (sum, entity) => sum + (entity.dependencies ?? 0),
@@ -232,7 +233,7 @@ export function fixtureSnapshot(
         state,
         previous: state,
         dependencies,
-        discovered: { roots, members: members.length },
+        discovered: { roots: roster.length, members: members.length, roster },
         counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
       };
   }

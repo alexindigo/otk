@@ -2,7 +2,7 @@
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { seed } from "../../pages/attention.ts";
 import {
   addCurrentSessionToTask,
@@ -22,6 +22,49 @@ const choose = (page: Page, name: string) =>
     name === "Discovered" || name === "New task..." ? "button" : "option",
     { name, exact: true },
   ).click();
+
+test(
+  "sessions.discovered-shows-known-roots-before-directory-page",
+  { tag },
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    const resident = await seed(state, "Assigned root");
+    await state.product("tasks.create", {
+      directory: state.directory,
+      name: "Assigned task",
+      sessions: [resident.id],
+    });
+    const first = await seed(state, "First discovered root");
+    const second = await seed(state, "Second discovered root");
+    const frames = await wire(page);
+    frames.hold((_frame, request) => request?.method === "sessions.list");
+    try {
+      await openSession(state, page, resident.id, {
+        leftCollapsed: true,
+        rightCollapsed: true,
+      });
+      await expect(tab(page)).toContainText(/Discovered\s*2/);
+      await tab(page).click();
+      await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+      const list = page.getByRole("navigation", {
+        name: "Discovered sessions",
+      });
+      await expect(list).toHaveAttribute("aria-busy", "true");
+      // Issue 2.191 / AXIOM 4: a list has no session usage readout.
+      await expect(page.locator(".otk-breadcrumb-row .otk-context-meter"))
+        .toHaveCount(0);
+      await expect(list.locator(`[data-session="${first.id}"]`)).toBeVisible();
+      await expect(list.locator(`[data-session="${second.id}"]`)).toBeVisible();
+      await expect(list.locator(`[data-session="${resident.id}"]`)).toHaveCount(
+        0,
+      );
+    } finally {
+      frames.release();
+    }
+  },
+);
 
 test("sessions.discovered-pinned-count-page-and-history", { tag }, async ({
   isolatedState: state,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ProjectStatus } from "./inbox.ts";
+import type { SessionMetadata } from "./index.ts";
 import type { PublicFailure } from "./requests.ts";
 import type { SessionSettlement, TerminalOutcome } from "./supervision.ts";
 
@@ -100,8 +101,13 @@ export interface EntityState {
   cause?: BlockedCause;
   previous: ProjectStatus;
   counts: EntityCounts;
-  /** D92: proved top-level sessions and all admitted members in this checkout. */
-  discovered?: { roots: number; members: number };
+  /** D92: proved top-level sessions in this checkout. Bodies and helpers are leased separately. */
+  discovered?: {
+    /** Legacy wire count for older clients. New consumers use the roster. */
+    roots: number;
+    members: number;
+    roster?: readonly DiscoveredRoot[];
+  };
   /** D76: explicit open retains the view without affecting the attention lamp. */
   opened?: true;
   /** Running PTYs; separate from the session's own native activity. */
@@ -126,6 +132,13 @@ export interface EntityState {
    * the client derives the same per-request grace as for each member. */
   requests?: readonly EntityRequestEvidence[];
 }
+export type DiscoveredRoot = Pick<
+  SessionMetadata,
+  "id" | "directory" | "title" | "timeCreated" | "timeUpdated"
+>;
+export const discoveredRoot = (
+  { id, directory, title, timeCreated, timeUpdated }: DiscoveredRoot,
+): DiscoveredRoot => ({ id, directory, title, timeCreated, timeUpdated });
 /** IDs are opaque and connection-local. No path or session identity is rewritten. */
 export const entityKey = (kind: EntityKind, id: string): string =>
   `${kind}:${id}`;
