@@ -231,22 +231,48 @@ test(
     await expect.poll(() =>
       scaleGenerations(frames).filter((g) => g.welcomes).length
     ).toBeGreaterThan(beforeReconnect.length);
-    // Welcome restores the transport before the scoped inbox has rehydrated
-    // all 251 task members. Join that baseline before checking live keyed edits;
-    // retained pre-reconnect labels are not a current-generation baseline.
+    // 2.187: a welcome and inbox snapshot on an overtaken view do not finish
+    // attachment. Join the latest welcomed socket's applied index baseline and
+    // inbox/ready for its current view, not a generation the watchdog can retire.
     await expect.poll(() => {
       const socket = frames.filter((event) =>
         event.direction === "received" && event.frame.t === "welcome"
       ).at(-1)?.socket;
-      return frames.some((event) =>
-        event.socket === socket && event.direction === "received" &&
-        event.frame.t === "inbox.snapshot"
-      );
+      const events = frames.filter((event) => event.socket === socket);
+      const sent = events.filter((event) => event.direction === "sent");
+      const received = events.filter((event) => event.direction === "received");
+      type ViewFrame = {
+        t: string;
+        epoch?: number;
+        rev?: number;
+        view?: { epoch: number };
+      };
+      const view = sent.filter((event) =>
+        event.frame.t === "hello" || event.frame.t === "view"
+      ).at(-1)?.frame as ViewFrame | undefined;
+      const epoch = view?.view?.epoch ?? view?.epoch;
+      const hasCurrent = (t: string) =>
+        received.some(({ frame }) =>
+          frame.t === t && (frame as ViewFrame).epoch === epoch
+        );
+      return epoch !== undefined &&
+        !received.some(({ frame }) => frame.t === "socket.closed") &&
+        hasCurrent("inbox.snapshot") && hasCurrent("view.ready") &&
+        received.some(({ frame }) =>
+          frame.t === "index.snapshot" &&
+          sent.some(({ frame: applied }) =>
+            applied.t === "index.applied" &&
+            (applied as ViewFrame).epoch === (frame as ViewFrame).epoch &&
+            (applied as ViewFrame).rev === (frame as ViewFrame).rev
+          )
+        );
     }, { timeout: 120_000 }).toBe(true);
-    await expect(page.locator(".otk-connection-light")).toHaveAttribute(
-      "data-connection-state",
-      "connected",
-    );
+    // 2.183 also renders a light in the reachability card. Join the serving
+    // connection's own chrome, not a global count of its shared decoration.
+    await expect(
+      page.locator('button[data-connection="local"]').getByRole("img"),
+    )
+      .toHaveAttribute("data-connection-state", "connected");
     await audit("passive", 1);
     await state.product("tasks.rename", {
       id: "scale-task-0",

@@ -566,15 +566,21 @@ export class InboxFeature implements FrameSource {
     const stopTasks = this.stores.tasks.listen(rowsChanged);
     const hydrate = async (signal?: AbortSignal) => {
       const scope = view();
-      const keys = [
-        ...new Set([
-          ...this.keys(scope),
-          ...scope.crumbs,
-          ...scope.rows,
-          ...(scope.selected ? [scope.selected] : []),
-        ]),
-      ];
-      if (keys.length) await this.hydrate?.(keys, signal);
+      const keys = new Set([
+        ...this.keys(scope),
+        ...scope.crumbs,
+        ...scope.rows,
+        ...(scope.selected ? [scope.selected] : []),
+      ]);
+      // A new view epoch needs a new projection, not a reread of the live
+      // index. Still acquire genuinely missing members and their ancestry.
+      const missing: string[] = [];
+      for (const key of keys) {
+        const metadata = this.index.getMetadata(key);
+        if (!metadata) missing.push(key);
+        else if (metadata.parentID) keys.add(metadata.parentID);
+      }
+      if (missing.length) await this.hydrate?.(missing, signal);
     };
     return {
       entriesChanged,
