@@ -315,6 +315,9 @@ for (const [theme, preference] of Object.entries(themes)) {
         "aria-description",
         /OTK was updated.*reload this page/,
       );
+      await expect(
+        page.locator(footer).locator('[data-connection-state="updated"] svg'),
+      ).toBeVisible();
       expect(welcomes.at(-1)?.instance).not.toBe(instance);
       await expect(page.locator("html")).toHaveAttribute(
         "data-otk-theme",
@@ -397,7 +400,7 @@ for (const [theme, preference] of Object.entries(themes)) {
           key: "theme",
           value: preference,
         });
-        const { state, disconnect } = await scenario(page);
+        const { state, disconnect, welcomes } = await scenario(page);
         const session = await isolatedState.native<{ id: string }>(
           "/session",
           "POST",
@@ -558,10 +561,13 @@ for (const [theme, preference] of Object.entries(themes)) {
         await expect(toast).toHaveAttribute("data-mark", "same-toast");
         await expect(toast.getByRole("button", { name: "Reload", exact: true }))
           .toHaveClass(/\botk-primary\b/);
-        await expect(toast.locator("[data-connection-state=connected]"))
+        await expect(toast.locator("[data-connection-state=reachable]"))
+          .toHaveAccessibleName(/Server reachable.*reconnecting/);
+        await expect(server.locator("[data-connection-state=reachable]"))
           .toBeVisible();
         await expect(server.locator("[data-connection-state=connected]"))
-          .toBeVisible();
+          .toHaveCount(0);
+        expect(welcomes).toHaveLength(1);
         const ready = server.getByRole("button", {
           name: "Reload",
           exact: true,
