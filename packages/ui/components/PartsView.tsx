@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Part } from "@otk/protocol";
-import { Show } from "solid-js";
+import { Show, useContext } from "solid-js";
 import {
   contentGeneration,
   ContentIdentityProvider,
@@ -9,6 +9,7 @@ import {
 } from "../features/transcript-context.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { PartProps } from "../registries/renderers.ts";
+import { DisclosureFocusHome } from "./Disclosure.tsx";
 import { TreeItem } from "./Tree.tsx";
 import { ContentWindow } from "./VirtualList.tsx";
 
@@ -42,11 +43,13 @@ export default function PartsView(
       recordTime?(part: Part): number | undefined;
       failureTime?(part: Part): number | undefined;
       preparedTool?(part: Part): PartProps["preparedTool"];
+      focusHome?(part: Part): (() => void) | undefined;
       tree?: boolean;
       after?: boolean;
     },
 ) {
   const generation = contentGeneration();
+  const parentHome = useContext(DisclosureFocusHome);
   return (
     <ContentWindow
       items={props.parts}
@@ -54,21 +57,25 @@ export default function PartsView(
       label="Reply parts"
       render={(part) => {
         const content = () => (
-          <PartView
-            part={part()}
-            prefs={props.prefs}
-            directory={props.directory}
-            permissions={props.permissions}
-            preparedTool={props.preparedTool?.(part())}
-            onOpenChild={props.onOpenChild}
-            user={props.user}
-            streaming={props.streaming}
-            pending={props.pending}
-            sourceID={props.sourceID?.(part())}
-            recordTime={props.recordTime?.(part())}
-            failureTime={props.failureTime?.(part())}
-            row={props.row}
-          />
+          <DisclosureFocusHome
+            value={props.focusHome?.(part()) ?? parentHome}
+          >
+            <PartView
+              part={part()}
+              prefs={props.prefs}
+              directory={props.directory}
+              permissions={props.permissions}
+              preparedTool={props.preparedTool?.(part())}
+              onOpenChild={props.onOpenChild}
+              user={props.user}
+              streaming={props.streaming}
+              pending={props.pending}
+              sourceID={props.sourceID?.(part())}
+              recordTime={props.recordTime?.(part())}
+              failureTime={props.failureTime?.(part())}
+              row={props.row}
+            />
+          </DisclosureFocusHome>
         );
         return (
           <Show when={props.tree} fallback={content()}>

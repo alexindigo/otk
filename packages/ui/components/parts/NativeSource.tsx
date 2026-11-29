@@ -18,7 +18,7 @@ import { TreeItem, TreeNode } from "../Tree.tsx";
 import { WorkLogIcon } from "../ChromeIcons.tsx";
 import ActionButton from "../ActionButton.tsx";
 import { sourcePreview } from "./native-source-preview.ts";
-import Disclosure, { useDisclosure } from "../Disclosure.tsx";
+import { BoundDisclosure, useDisclosure } from "../Disclosure.tsx";
 
 type Loaded =
   | { state: "loading" }
@@ -85,11 +85,10 @@ export default function NativeSource(props: {
   };
   return (
     <section class={["otk-tool-line otk-native-source", { "is-open": open() }]}>
-      <Disclosure
+      <BoundDisclosure
         tooltip="Source record - show or hide the original agent data."
         kind="source"
-        identity={identify()}
-        input={input}
+        binding={state}
         variant="label"
         class="otk-tool-toggle"
         lead={() => <WorkLogIcon />}
@@ -165,7 +164,7 @@ export default function NativeSource(props: {
             />
           </TreeItem>
         )}
-      </Disclosure>
+      </BoundDisclosure>
     </section>
   );
 }
