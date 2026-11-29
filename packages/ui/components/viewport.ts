@@ -192,6 +192,11 @@ export interface ViewportPosition {
     options?: ViewportNavigation,
   ): Promise<void>;
   observe(flow: HTMLElement): () => void;
+  /** Publish box sizes to layout consumers without moving the reader. */
+  observeBox(
+    element: HTMLElement,
+    change: (height: number) => void,
+  ): () => void;
   dispose(): void;
 }
 
@@ -802,7 +807,13 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     }
     notify();
   };
-  const observer = new ResizeObserver(layout);
+  const boxReaders = new Map<Element, (height: number) => void>();
+  const observer = new ResizeObserver((entries) => {
+    for (const { target, contentRect } of entries) {
+      boxReaders.get(target)?.(contentRect.height);
+    }
+    if (entries.some(({ target }) => !boxReaders.has(target))) layout();
+  });
   const mutations = new MutationObserver(() => {
     if (disposed || !flows.size) return;
     if (!postDOM) {
@@ -1079,6 +1090,16 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         }
       };
     },
+    observeBox(element, change) {
+      boxReaders.set(element, change);
+      observer.observe(element);
+      return () => {
+        boxReaders.delete(element);
+        if (!flows.has(element) && element !== viewport) {
+          observer.unobserve(element);
+        }
+      };
+    },
     dispose() {
       disposed = true;
       cancel("Viewport retired");
@@ -1093,6 +1114,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       }
       measurements.clear();
       observer.disconnect();
+      boxReaders.clear();
       mutations.disconnect();
       geometries.clear();
       listeners.clear();

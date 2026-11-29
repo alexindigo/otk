@@ -385,3 +385,10 @@ renamed file and confirms clean staged bytes are used despite unstaged edits.
 
 See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
 for the repo-local installer and report command.
+
+### Transcript boundaries
+
+B1: Producer `layout: "boundary"` facts are classified only by the client owner.
+B2: Boundary consumers render the public phase, not their own native
+classifications. B3: Boundaries and rails use in-flow alignment; only the rail
+light translates. B4: Dotted-trail masks belong to `DotRail.css`.

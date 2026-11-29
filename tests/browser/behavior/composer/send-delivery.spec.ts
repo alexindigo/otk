@@ -180,6 +180,9 @@ test(
     tag: ["@composer", "@messages"],
   },
   async ({ state, page }, info) => {
+    // Keep the seeded notices and both turns within the viewport. This case
+    // measures promotion, not the tail scroll exercised by the next test.
+    await page.setViewportSize({ width: 1280, height: 900 });
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Pending prompt delivery",
     });
@@ -236,6 +239,10 @@ test(
     await expect.poll(() =>
       view.evaluate((el) => getComputedStyle(el, "::after").flexGrow)
     ).toBe("0");
+    const pane = page.getByRole("region", { name: "Transcript", exact: true });
+    const overflow = () =>
+      pane.evaluate((element) => element.scrollHeight - element.clientHeight);
+    expect(await overflow()).toBe(0);
     const before = await receipt.locator(".otk-user-bubble").boundingBox();
     const dock = await page.locator(".otk-prompt").boundingBox();
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
@@ -254,7 +261,6 @@ test(
       hasText: "not been observed",
     });
     await expect(toast).toHaveCount(1, { timeout: 20_000 });
-    const pane = page.getByRole("region", { name: "Transcript", exact: true });
     const action = toast.getByRole("button", {
       name: "Check send",
       exact: true,
@@ -303,6 +309,7 @@ test(
     await expect(page.locator(`[data-message="${messageID}"]`)).toHaveCount(1);
     await expect(receipt).toHaveAttribute("data-send-state", "committed");
     await expect(toast).toHaveCount(0);
+    expect(await overflow()).toBe(0);
     expect(
       await receipt.evaluate((element) =>
         element ===

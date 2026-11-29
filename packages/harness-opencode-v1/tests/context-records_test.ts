@@ -137,6 +137,12 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
     agent: "compaction",
     parentID: "marker",
     summary: true,
+    tokens: {
+      input: 400000,
+      output: 2800,
+      reasoning: 100,
+      cache: { read: 39000, write: 700 },
+    },
     time: { created: 2, completed: 3 },
   };
   const summary = mapMessage(assistant, [text(false)]);
@@ -144,7 +150,8 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
   const boundary = summary.parts.find((part) => part.kind === "external");
   assert(boundary?.kind === "external");
   assertEquals(boundary.activity?.layout, "boundary");
-  assertEquals(boundary.activity?.title, "Session compacted");
+  assertEquals(boundary.activity?.title, "Context compacted");
+  assertEquals(boundary.activity?.detail, "439.7K to 2.9K tokens");
   assert(boundary.activity?.body?.length);
   assert(boundary.activity?.parameters?.some((p) => p.value === "marker"));
   // A finished summary is terminal; a running one is active work.
@@ -156,8 +163,17 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
     text(false),
   ]).parts.find((part) => part.kind === "external");
   assert(running?.kind === "external");
+  assertEquals(running.activity?.title, "Compacting context");
+  assertEquals(running.activity?.detail, undefined);
   assertEquals(running.activity?.state?.key, "running");
   assertEquals(running.activity?.state?.facts.active, true);
+  const failed = mapMessage({
+    ...assistant,
+    error: { name: "ProviderError", data: { message: "Usage limit reached" } },
+  }, [text(false)]).parts.find((part) => part.kind === "external");
+  assert(failed?.kind === "external");
+  assertEquals(failed.activity?.title, "Compaction failed");
+  assertEquals(failed.activity?.detail, "Usage limit reached");
   const aborted = mapMessage({
     ...assistant,
     summary: false,
@@ -175,6 +191,8 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
 
 Deno.test("V1 compaction marker and summary declare the same boundary key", () => {
   const marker = mapPart({ ...text(false), type: "compaction" });
+  assert(marker.kind === "external");
+  assertEquals(marker.activity?.title, "Compacting context");
   const summaryInfo: Info = {
     ...info,
     id: "summary",

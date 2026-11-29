@@ -455,7 +455,7 @@ Deno.test("work model shares each reply revision and updates live weights withou
       return { work: preference ? { start: 0 } : undefined };
     },
     presentationRevision: () => preference,
-    now: () => now,
+    clock: { now: () => now, retain: () => () => {} },
   });
   assertEquals(model.turns(), [reply.key]);
   const first = model.runs(reply.key)!;

@@ -29,6 +29,7 @@ export function sessionPorts(o: {
   session: ClientSession;
   guard: { mark(owner: string, dirty: boolean, input?: string): void };
   prefs(): Preferences;
+  liveClock?: SessionPorts["liveClock"];
   tabs?(): ClientTabs | undefined;
 }): SessionPorts {
   const target = { ...o.target }, { resources, actions, session } = o;
@@ -74,6 +75,7 @@ export function sessionPorts(o: {
         : undefined,
   });
   return {
+    liveClock: o.liveClock,
     supports: (c) =>
       c === "history"
         ? resources.anyAdvertised(c)

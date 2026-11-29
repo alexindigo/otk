@@ -382,12 +382,11 @@ the same work fold. Reply metadata combines contiguous source parts for one
 whole-reply copy.
 
 `frame: "transcript"` places a contributed part outside the ordinary message
-bubble, preserving adjacent normal content in its own frame even in mixed
-messages. Compaction owns that declaration and renders a shared DividerLabel:
-"Compacting..." for a pending request and "Session compacted" afterward. The
-generic message view dispatches no concrete part kinds. Part renderers receive
-the client projection's optional `pending` input; the summary reply retains its
-normal rendering.
+bubble without dispatching concrete part kinds in the message view. Native
+boundary entries are top-level in the transcript; in-reply boundary parts reuse
+`Boundary`. The client `boundaryView` owns lifecycle and presentation facts.
+`DotRail` owns the dotted trail used by both the boundary and the composer. The
+`record` disclosure retains `boundary:<key>` and `boundary:<key>:more`.
 
 Shared message framing separates `userBubble` presentation from `prompt` action
 eligibility. Only ordinary user prompts get bubbles. Neutral `context` records
@@ -424,12 +423,12 @@ Unfinished assistant replies end with a thin in-flow glimmer beneath their last
 content and before metadata. The grouped reply's completion clock owns its
 lifetime, so continued backend steps share one indicator and terminal replies
 have none. A native record its plugin reports as running (`state.facts.active`,
-e.g. a compaction summary still being written) ends with the same indicator. The
-transcript keeps one per active turn: an unfinished reply owns it, otherwise the
-turn's newest active record does. OS reduced motion and the persisted Animations
-off preference replace the shimmer with quiet “response in progress” text
-between flowing rules. The same named status remains available to assistive
-technology in either mode.
+e.g. a scheduled retry) ends with the same indicator. An active compaction uses
+its boundary lamp and rail instead. The transcript keeps one per active turn: an
+unfinished reply owns it, otherwise the turn's newest active record does. OS
+reduced motion and the persisted Animations off preference replace the shimmer
+with quiet “response in progress” text between flowing rules. The same named
+status remains available to assistive technology in either mode.
 
 The plain `activeProgressRecord` projection borrows canonical `queuedIDs`, so
 queued input cannot hide the active record. Real user boundaries, missing source

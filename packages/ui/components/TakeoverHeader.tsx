@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TakeoverHeader.css" with { type: "text" };
 import { type Element, Show } from "solid-js";
+import DotRail from "./DotRail.tsx";
 import StatusLight from "./StatusLight.tsx";
 import { useComposer } from "../registries/composer.tsx";
 import { useOptionalSessionPorts } from "../registries/session.tsx";
@@ -57,9 +58,7 @@ export default function TakeoverHeader(
           {props.trigger}
         </div>
       </div>
-      <div class="otk-takeover-signal" aria-hidden="true">
-        <i />
-      </div>
+      <DotRail class="otk-takeover-signal" state="running" sweep />
     </div>
   );
 }

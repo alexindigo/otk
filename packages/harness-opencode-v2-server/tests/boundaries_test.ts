@@ -138,8 +138,8 @@ Deno.test("NT3 live terminal-only compaction, streamed lifecycle and selection r
     const titles = projection.messages().flatMap((m) =>
       m.parts.flatMap((p) => p.kind === "external" ? [p.activity?.title] : [])
     );
-    assert(titles.includes("Session compacted - 25 in - 5 out"));
-    assert(titles.includes("Session compacted by provider"));
+    assert(titles.includes("Context compacted"));
+    assert(titles.includes("Context compacted by provider"));
     assert(titles.includes("Switched variant to high"));
     assertEquals(
       eventMessage({
@@ -345,22 +345,22 @@ Deno.test("NT3 compaction lifecycle is plugin-owned, usage is request usage, and
   };
   for (
     const [extra, title, active, tone] of [
-      [{ status: "running" }, "Session compaction started", true, "normal"],
+      [{ status: "running" }, "Compacting context", true, "normal"],
       [
         { status: "completed" },
-        "Session compacted - 439.7K in - 2.9K out",
+        "Context compacted",
         false,
         "normal",
       ],
       [
         { status: "completed", native: { messages: [] } },
-        "Session compacted by provider - 439.7K in - 2.9K out",
+        "Context compacted by provider",
         false,
         "normal",
       ],
       [
         { status: "failed", error: { type: "aborted", message: "Stopped" } },
-        "Session compaction cancelled - 439.7K in - 2.9K out",
+        "Compaction cancelled",
         false,
         "normal",
       ],
@@ -369,7 +369,7 @@ Deno.test("NT3 compaction lifecycle is plugin-owned, usage is request usage, and
           status: "failed",
           error: { type: "compaction.interrupted", message: "Interrupted" },
         },
-        "Session compaction interrupted - 439.7K in - 2.9K out",
+        "Compaction interrupted",
         false,
         "normal",
       ],
@@ -381,7 +381,7 @@ Deno.test("NT3 compaction lifecycle is plugin-owned, usage is request usage, and
             message: "The usage limit has been reached",
           },
         },
-        "Session compaction failed - 439.7K in - 2.9K out",
+        "Compaction failed",
         false,
         "error",
       ],
@@ -396,7 +396,11 @@ Deno.test("NT3 compaction lifecycle is plugin-owned, usage is request usage, and
     // Only a real failure keeps its cause on the row.
     assertEquals(
       p.activity?.detail,
-      tone === "error" ? "The usage limit has been reached" : undefined,
+      tone === "error"
+        ? "The usage limit has been reached"
+        : active
+        ? undefined
+        : "439.7K to 2.9K tokens",
     );
     assertEquals(p.content, extra.status === "failed" ? undefined : true);
     assert(p.activity?.body?.length);
@@ -409,10 +413,9 @@ Deno.test("NT3 compaction lifecycle is plugin-owned, usage is request usage, and
       cache: { read: 0, write: 0 },
     }]
   ) {
-    assertEquals(
-      activity({ ...base, tokens, status: "completed" }).activity?.title,
-      "Session compacted",
-    );
+    const p = activity({ ...base, tokens, status: "completed" });
+    assertEquals(p.activity?.title, "Context compacted");
+    assertEquals(p.activity?.detail, undefined);
   }
 });
 Deno.test("NT3 active retry is not historical bookkeeping and its cause stays visible", () => {
@@ -615,7 +618,7 @@ Deno.test("NT3 queued move and compaction delivery retire the queued item withou
     );
     assertEquals(titles, [
       "Moved to /next",
-      "Session compaction started",
+      "Compacting context",
       "Moved to /last",
     ]);
     // Repeated moves keep each record's own previous location.

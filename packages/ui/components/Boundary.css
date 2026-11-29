@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-boundary {
+  --boundary-ink: var(--otk-fg-2);
+  --rail-ink: color-mix(in srgb, var(--otk-fg-3) 40%, transparent);
+  min-inline-size: 0;
+}
+.otk-boundary[data-phase=live] {
+  --boundary-ink: var(--otk-fg);
+  --rail-ink: color-mix(in srgb, var(--otk-fg-3) 45%, transparent);
+}
+.otk-boundary[data-phase=done][data-current=true] {
+  --boundary-ink: var(--otk-accent-text);
+  --rail-ink: color-mix(in srgb, var(--boundary-ink) 70%, transparent);
+}
+.otk-boundary[data-phase=failed] {
+  --boundary-ink: var(--otk-danger);
+  --rail-ink: color-mix(in srgb, var(--boundary-ink) 70%, transparent);
+}
+.otk-boundary-line {
+  display: grid;
+  grid-template-columns: minmax(var(--space-6), 1fr) minmax(0, max-content)
+    minmax(var(--space-6), 1fr);
+  align-items: center;
+  column-gap: var(--space-1);
+  padding-block: var(--space-2);
+}
+.otk-boundary-line > .otk-boundary-plate {
+  grid-column: 2;
+  border: 1px solid color-mix(in srgb, var(--boundary-ink) 40%, transparent);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--boundary-ink) 7%, var(--otk-bg));
+  color: var(--boundary-ink);
+}
+.otk-boundary-line > .otk-boundary-plate:hover {
+  background: color-mix(in srgb, var(--boundary-ink) 13%, var(--otk-bg));
+}
+.otk-boundary-plate:focus-visible {
+  outline-offset: -2px;
+}
+.otk-boundary-title {
+  font-weight: 600;
+}
+.otk-boundary-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 100;
+  min-inline-size: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+  color: var(--otk-fg-3);
+}
+.otk-boundary-meta > :not(.otk-boundary-detail) {
+  flex: none;
+}
+.otk-boundary-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4) var(--space-1);
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-card);
+  background: var(--otk-surface);
+}
+.otk-boundary-body,
+.otk-boundary-record-details {
+  min-inline-size: 0;
+}
+.otk-boundary-body.is-capped {
+  max-block-size: 30cqb;
+  overflow: clip;
+}
+.otk-boundary-body.is-clipped {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--space-8)),
+    transparent);
+}
+.otk-boundary-summary {
+  display: flow-root;
+}
+.otk-boundary-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+}
+.otk-boundary-details {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: end;
+  gap: var(--space-2) var(--space-3);
+  font-size: var(--text-meta);
+  color: var(--otk-fg-3);
+}
+.otk-boundary > .otk-boundary-failure {
+  justify-self: center;
+  margin-inline: auto;
+}
