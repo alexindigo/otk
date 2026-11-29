@@ -393,16 +393,17 @@ web assets, and owns process signals. Root `application.ts` supplies the shipped
 store migrations and feature registrations through
 `startApplication(cfg, instances, staticRoot)`. External-backend fixtures use
 that same composition with `InstanceRegistry.standalone(backend)`. The registry
-holds the sole descriptor and runtime, exposed by `instances.default`. Its
-generation and startup status describe the adapter lifetime, not the native
-connection. The optional fourth `{ upgrades }` list runs in order after the
-user-data schemas are composed and before feature construction/backend startup.
-Only the registered instance that owns a transition, running its target kind,
-can run that upgrade. Plugin storage uses the instance ID; existing instances
-keep their frozen kind-based namespaces without rewriting their stored keys.
-Main injects the native codec into the application-owned atomic beta.1 reference
-upgrade; alternate backends need not supply it. The schema runner stays
-SQL-only. Subprocess fixtures launch `main.ts` directly.
+holds descriptors and runtimes; shipped boot still selects only
+`instances.default`. A runtime's generation and startup status describe the
+adapter lifetime, not the native connection. The optional fourth `{ upgrades }`
+list runs in order after the user-data schemas are composed and before feature
+construction/backend startup. Only the registered instance that owns a
+transition, running its target kind, can run that upgrade. Plugin storage uses
+the instance ID; existing instances keep their frozen kind-based namespaces
+without rewriting their stored keys. Main injects the native codec into the
+application-owned atomic beta.1 reference upgrade; alternate backends need not
+supply it. The schema runner stays SQL-only. Subprocess fixtures launch
+`main.ts` directly.
 `startCore({ cfg, instances, store, prefs, rpc, staticRoot })` starts that
 backend and the application's reflective Pathfinder HTTP/WS service. Its
 `CoreServer` exposes `server`, `instances`, the default `backend` projection,
@@ -880,9 +881,10 @@ eight slices instead of per-row native reads.
 
 The worker's incremental DigestProgress owns scalar scope generations, bounded
 enumeration denominators, completion/queue/chunk/message counts, active work
-time and actual wait reasons. Its one-second fact stream crosses the bridge
-through a view-scoped FrameSource; it opens no progress-only SQL reader or
-history scan.
+time and actual wait reasons. One view-scoped FrameSource aggregates the
+workers' one-second streams into one row per visible scope; it opens no
+progress-only SQL reader or history scan. First-page waits park only the
+selected session owner's optional work.
 
 `core/digest/worker.ts` is an application composition root over public store,
 harness and native entries. It alone opens `digest.db` and the digest's
@@ -924,13 +926,18 @@ tombstones. Persisted unseen routing keys survive restart independently of list
 acquisition. Stop retires caller gates immediately and joins queued/waiting
 cleanup before closing the worker's single SQLite owner.
 
-The shipped composition selects this worker and passes its optional port to the
-native adapter. Catalog parts seed metadata before digest deltas; the shared
-index preserves newer live status and attention. An accepted deletion event
-crosses the generation-fenced `DigestPort.deleted` port and commits
-independently of health/inventory. Current OTK intents classify matching
-deletions; stale generations and duplicate notifications do not change the
-retained outcome.
+Each digest-enabled runtime owns its bridge, worker and derived database
+directory; the provider key still identifies the codec in that database. Host
+keeps `state/digest.db`, and Other keeps
+`state/container-digests/other/digest.db`. The composition passes the port to
+that runtime's adapter and admits its publications through the same scoped index
+as the adapter. The aggregate turn loader, inbox hydration and attention resolve
+the session owner rather than selecting by provider. Catalog parts seed metadata
+before digest deltas; the shared index preserves newer live status and
+attention. An accepted deletion event crosses the generation-fenced
+`DigestPort.deleted` port and commits independently of health/inventory. Current
+OTK intents classify matching deletions; stale generations and duplicate
+notifications do not change the retained outcome.
 
 The bridge coalesces accepted deletion identities and admits one bounded batch
 at a time, retaining them across worker retries. It restores current logical

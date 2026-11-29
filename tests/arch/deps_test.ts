@@ -988,17 +988,27 @@ Deno.test("final application entries compose public kit modules and keep reflect
     imports(await read("application.ts")).filter((name) =>
       name?.startsWith("@otk/")
     ),
-    ["@otk/store", "@otk/harness"],
+    ["@otk/store"],
   );
   assertEquals(
     imports(await read("core/instances.ts")),
-    ["@otk/harness", "./index/ownership.ts"],
+    [
+      "@otk/harness",
+      "@std/path",
+      "./digest/runtime.ts",
+      "./index/ownership.ts",
+    ],
+  );
+  assertEquals(
+    imports(await read("core/digest/runtime.ts")).filter((name) =>
+      name?.startsWith("@otk/")
+    ),
+    ["@otk/harness", "@otk/protocol"],
   );
   assertEquals(
     imports(await read("main.ts")).filter((name) => name?.startsWith("@otk/")),
     // V0 adds a second selected native adapter; application remains the root.
     [
-      "@otk/harness",
       "@otk/harness-opencode-v1",
       "@otk/content",
       "@otk/harness-opencode-v2-server",
