@@ -11,12 +11,35 @@ test("transport.created-before-index", {
   });
   const frames = await wire(page);
   await openSession(state, page, seed.id);
-  frames.hold((frame) =>
-    frame.t === "index.patch" || frame.t === "index.snapshot"
+  const input = page.locator("textarea[name=prompt]");
+  const seedDraft = "Keep this draft in the existing session";
+  await input.fill(seedDraft);
+  let holdDestination = true;
+  frames.hold((frame, request) =>
+    frame.t === "index.patch" || frame.t === "index.snapshot" ||
+    holdDestination && frame.t === "request.result" &&
+      request?.method === "tasks.destination" &&
+      !!request.params?.sessionID && request.params.sessionID !== seed.id
   );
   await page.locator(".otk-project-tabs .otk-new-session").click();
   await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
   const id = new URL(page.url()).hash.split("/").at(-1)!;
+  const heldDestination = () =>
+    frames.held.find(({ request }) =>
+      request?.method === "tasks.destination" &&
+      request.params?.sessionID === id
+    );
+  await expect.poll(heldDestination).toBeDefined();
+  await expect(input).toHaveValue(seedDraft);
+  await expect(input).not.toBeEditable();
+
+  // Replay only the destination's original frame; index delivery stays held.
+  holdDestination = false;
+  const destination = heldDestination()!;
+  frames.held.splice(frames.held.indexOf(destination), 1);
+  destination.deliver();
+  await expect(input).toHaveValue("");
+
   const prompt = "Show the scripted markdown before index delivery";
   await state.queue([
     "# Streaming\n\n",
@@ -24,8 +47,8 @@ test("transport.created-before-index", {
     "- first\n- second\n\n",
     "```ts\nconst otk = 1;\n```\n",
   ]);
-  await page.locator("textarea[name=prompt]").fill(prompt);
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await input.fill(prompt);
+  await input.press("Enter");
   await expect(page.locator(".otk-text pre")).toHaveText("const otk = 1;\n");
   await expect.poll(async () =>
     receivedPrompt(
@@ -59,6 +82,8 @@ test("transport.created-before-index", {
     "page",
   );
   await expect(page.locator(".otk-text pre")).toContainText("const otk = 1;");
+  await openSession(state, page, seed.id);
+  await expect(input).toHaveValue(seedDraft);
 });
 
 test("transport.new-session-held-loads", {

@@ -7,6 +7,13 @@ socket/retry lifetime while retaining request and input owners. The application
 supplies Reload; the client never navigates implicitly. Legacy `error/protocol`
 frames and incompatible welcomes share this classification.
 
+After the connection grace period, `SidecarConnection` owns one outage health
+check with bounded backoff and immediate checks on explicit Reload, online and
+visibility regained. `HttpRequests` supplies the cancellable health read. The
+toast borrows the outage deadline and recovery verdict; dismissal or recovery
+releases the check without affecting normal socket reconnection. Reachability
+alone never navigates or starts the reload checkpoint.
+
 `createReload` joins feature-owned snapshot/restore ports in one tab-local
 sessionStorage checkpoint. It preserves own-undefined values and Sets, writes
 and reads back the complete checkpoint before navigation, and refuses reload

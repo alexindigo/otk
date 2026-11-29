@@ -97,15 +97,17 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     ].filter(Boolean).join("; ");
   };
   const releases: (() => void)[] = [];
-  const change = (update: DraftChange, caret?: number) => {
+  const settleDraft = (update: DraftChange, caret?: number) => {
     const draft = write(update);
-    if (caret !== undefined && active) {
+    if (caret !== undefined && active && !props.suspended) {
       input.value = draft.input;
       input.setSelectionRange(caret, caret);
       setCaret(caret);
     }
     return draft;
   };
+  const change = (update: DraftChange, caret?: number) =>
+    props.suspended ? write((draft) => draft) : settleDraft(update, caret);
   const ctx: PromptContext = {
     ...session,
     commands: ports.commands,
@@ -114,12 +116,13 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     mount: (setup) => onSettled(setup),
     props,
     change,
+    settleDraft,
     caret,
     active: () => active,
     collapsed,
     selection: () => ({ start: input.selectionStart, end: input.selectionEnd }),
     focus: () => {
-      focusControl(input);
+      if (!props.suspended) focusControl(input);
     },
     focused: () =>
       editable() && document.activeElement === input &&
@@ -138,8 +141,9 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       });
     },
     acceptFiles: async (files) => {
-      if (editable()) {
-        for (const feature of features) await feature.drop?.(files);
+      for (const feature of features) {
+        if (!editable()) return;
+        await feature.drop?.(files);
       }
     },
   };
@@ -288,7 +292,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     description:
       "Prompt - send this draft, or queue it next if a reply is running.",
     category: "Prompt",
-    enabled: () => !collapsed(),
+    enabled: editable,
     // Keymap owns routing, not admission: even a refused Enter is consumed.
     run: ({ shortcut }) =>
       shortcut?.toLowerCase() === "enter"
@@ -458,7 +462,9 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
                 ?.placeholder?.() ??
                 "Ask for a change, @ to add files, / for commands"}
               value={props.value.input}
+              readonly={!editable()}
               onPaste={(event) => {
+                if (!editable()) return;
                 for (const feature of features) {
                   if (feature.paste) {
                     interact(() => feature.paste!(event));
@@ -470,6 +476,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
               onClick={(event) => setCaret(event.currentTarget.selectionStart)}
               onBlur={primary.cancelEnter}
               onInput={(event) => {
+                if (!editable()) return;
                 primary.input(event.data);
                 setRefusal(undefined);
                 setCaret(event.currentTarget.selectionStart);
@@ -477,6 +484,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
                 change((current) => editDraft(current, value));
               }}
               onKeyDown={(event) => {
+                if (!editable()) return;
                 if (completion.key?.(event)) return;
                 for (const feature of features) {
                   if (feature.key?.(event)) return;
@@ -613,7 +621,9 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
         </Show>
         <div class={["otk-prompt-send-slot", { "is-join": collapsed() }]}>
           <PrimaryAction
-            state={collapsed() ? joinAction : primaryState()}
+            state={collapsed()
+              ? { ...joinAction, available: !props.suspended }
+              : primaryState()}
             class={collapsed()
               ? "otk-primary otk-join-conversation"
               : "otk-primary otk-send-button"}
@@ -631,6 +641,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
               ? props.deliveryHint?.()?.text
               : undefined}
             onInvoke={() => {
+              if (props.suspended) return;
               if (collapsed()) setJoined(true);
               else void activate("button");
             }}

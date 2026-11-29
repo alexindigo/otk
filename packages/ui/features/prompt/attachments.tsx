@@ -130,7 +130,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
           ctx.change((current) => current, caret);
           for (const { file, id } of uploads) {
             const patch = (value: Partial<Chip>) =>
-              ctx.change((current) =>
+              ctx.settleDraft((current) =>
                 current.chips.some((chip) => chip.id === id)
                   ? {
                     ...current,

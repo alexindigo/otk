@@ -31,6 +31,7 @@ import {
   historyTarget,
   LOCAL_SIDECAR,
   sameView,
+  type Selection,
   shellTitle,
 } from "@otk/client";
 
@@ -529,6 +530,13 @@ export default function Shell(
   const selectedSidecar = createMemo(() =>
     resources.server(session.state.selection?.sidecarId ?? "")
   );
+  // The URL is accepted before its destination is committed. Keep the outgoing
+  // view mounted, but don't admit new composer input against that selection.
+  const composerSuspended = (target: Selection) => {
+    const pending = navigation.state.pendingSelection;
+    return !!pending && (pending.sidecarId !== target.sidecarId ||
+      pending.sessionID !== target.sessionID);
+  };
   const info = createMemo(actions.info);
   let priorSavedCount = 0;
   onCleanup(branchHistory.subscribe(() => {
@@ -1289,6 +1297,9 @@ export default function Shell(
                                     diagnostics={session.state.content
                                       .errorState}
                                     draft={draft()}
+                                    composerSuspended={composerSuspended(
+                                      target,
+                                    )}
                                     forkNote={forkNotes.get(draftKey())}
                                     onDismissForkNote={() =>
                                       forkNotes.dismiss(draftKey())}
@@ -1420,6 +1431,8 @@ export default function Shell(
               <Portal mount={modalLayer() ?? root()}>
                 <Toasts
                   model={notifications.toast}
+                  server={(id) =>
+                    sidecars.state.list.find((entry) => entry.id === id)}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
                   onMore={() => void saveLayout({
