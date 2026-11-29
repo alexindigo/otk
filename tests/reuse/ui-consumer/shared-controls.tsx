@@ -1292,6 +1292,25 @@ export default function SharedControls(
         >
           <button
             type="button"
+            onClick={() =>
+              notices.hub.publish({
+                id: "fixture-action-help",
+                kind: "info",
+                title: "Action descriptions",
+                actions: [
+                  { label: "Keep", command: "test.keep" },
+                  {
+                    label: "Archive",
+                    command: "test.archive",
+                    description: "Keep a read-only copy.",
+                  },
+                ],
+              })}
+          >
+            Show action descriptions
+          </button>
+          <button
+            type="button"
             data-dark
             onClick={() => props.onTheme("otk-dark")}
           >
