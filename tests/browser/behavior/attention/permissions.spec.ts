@@ -122,6 +122,13 @@ test("attention.permission-child-routes-real-parent-dock-to-native-child", {
   );
   await expect(page.locator(".otk-permission-command")).toHaveText("echo otk");
   await expect(page.locator(`[data-tab="${child.id}"]`)).toHaveCount(0);
+  // D82 warms the supervised helper's transcript without selecting it.
+  await expect.poll(() =>
+    frames.sent.some(({ frame }) =>
+      frame.method === "session.messages" &&
+      frame.params?.sessionID === child.id && !frame.params.before
+    )
+  ).toBe(true);
   const childCrumb = page.locator(`[data-crumb="${child.id}"]`);
   const inventory = subagents(page);
   await expect(childCrumb).toHaveCount(0);
@@ -141,7 +148,7 @@ test("attention.permission-child-routes-real-parent-dock-to-native-child", {
   await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
   await reply(page, session.id, "Parent completed");
   // Decision 58: receiving the helper result acknowledges that exact run. Its
-  // parent result remains visible, without acquiring the child's transcript.
+  // parent result remains visible without taking over the parent's view.
   await expect(inventory).toHaveCount(0);
   await expect(childCrumb).toHaveCount(0);
   await expect(
@@ -158,8 +165,7 @@ test("attention.permission-child-routes-real-parent-dock-to-native-child", {
   ).toBe(true);
   expect(
     frames.sent.some(({ frame }) =>
-      frame.method === "session.messages" &&
-      frame.params?.sessionID === child.id
+      frame.t === "view" && frame.selected === child.id
     ),
   ).toBe(false);
   const history = await state.native<
