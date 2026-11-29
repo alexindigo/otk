@@ -2,13 +2,16 @@
 import { fixturePage } from "../../support/message-pages.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import type { Harness } from "@otk/harness";
-import { OtkDb } from "@otk/store";
+import { OtkDb, SessionOwners, sessionOwnersMigrations } from "@otk/store";
 import { registerDigests } from "../../../core/features/digests.ts";
 import {
   type RequestLifetime,
   RpcRegistry,
 } from "../../../core/ws/registry.ts";
 import { tempDir, test } from "../../support/resources.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
+import { stub } from "./rpc_test.ts";
 
 test("visible scopes are validated, optional, connection-owned replacements and release only their own socket", async () => {
   const db = new OtkDb(await tempDir("digest-scope-"), [], { busyms: 5000 });
@@ -98,6 +101,57 @@ test("visible scopes are validated, optional, connection-owned replacements and 
     two.abort();
     second[0]();
     assertEquals(released, ["one", "two"]);
+  } finally {
+    db.close();
+  }
+});
+
+test("visible digest leases partition claimed sessions and retire owners that leave the scope", async () => {
+  const db = new OtkDb(await tempDir("digest-scopes-"), [
+    sessionOwnersMigrations,
+  ], { busyms: 0 });
+  const calls: unknown[][] = [];
+  const releases: (() => void)[] = [];
+  const backend = (name: string) =>
+    stub({
+      digests: {
+        scope: (id, scope) => calls.push([name, id, scope.sessions]),
+        release: (id) => calls.push([name, id, "release"]),
+      },
+    });
+  const host = backend("host"), other = backend("other");
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+  const otherRuntime = instances.add({ id: "other", kind: "stub" }, other);
+  const owners = new OwnershipMap(new SessionOwners(db), () => {});
+  owners.scope(instances.default.publication()).claim("tstv1-h");
+  owners.scope(otherRuntime.publication()).claim("tstv1-o");
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(instances, owners);
+  registerDigests(rpc, host);
+  const request = {
+    id: "socket",
+    signal: new AbortController().signal,
+    defer: (release: () => void) => {
+      releases.push(release);
+    },
+  };
+  try {
+    await rpc.dispatch("digests.scope", {
+      directory: "/p",
+      sessions: ["tstv1-h", "tstv1-o", "tstv1-unknown"],
+    }, request);
+    await rpc.dispatch("digests.scope", {
+      directory: "/p",
+      sessions: ["tstv1-o"],
+    }, request);
+    for (const release of releases) release();
+    assertEquals(calls, [
+      ["host", "socket", ["tstv1-h"]],
+      ["other", "socket", ["tstv1-o"]],
+      ["host", "socket", "release"],
+      ["other", "socket", ["tstv1-o"]],
+      ["other", "socket", "release"],
+    ]);
   } finally {
     db.close();
   }

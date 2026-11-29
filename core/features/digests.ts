@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import { isSessionID } from "@otk/protocol";
+import { type DigestsCapability, isSessionID } from "@otk/protocol";
 import { text } from "../ws/params.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { projectPath } from "./project-scan.ts";
-export function registerDigests(rpc: RpcRegistry, harness: Harness): void {
-  const port = harness.capabilities.digests;
-  if (!port) return;
-  const owners = new Set<string>();
+export function registerDigests(rpc: RpcRegistry, _harness?: Harness): void {
+  const scopes = new Map<string, Set<DigestsCapability>>();
   rpc.register("digests.scope", {
+    legacyCapability: "digests",
     execution: {
       kind: "lease",
       scope: (p: { directory?: string; sessions: string[] }) => ({
@@ -37,14 +36,52 @@ export function registerDigests(rpc: RpcRegistry, harness: Harness): void {
           "Visible scope requires a live connection lifetime",
         );
       }
-      if (!owners.has(request.id)) {
-        owners.add(request.id);
+      const targets = ctx.instanceTargets();
+      const partition = new Map<DigestsCapability, string[]>();
+      if (targets.length === 1) {
+        const port = targets[0].harness.capabilities.digests;
+        if (port) partition.set(port, value.sessions);
+      } else {
+        const ports = new Map(
+          targets.flatMap(({ harness, sessionAdmission }) =>
+            sessionAdmission?.active() && harness.capabilities.digests
+              ? [
+                [
+                  sessionAdmission.instanceID,
+                  harness.capabilities.digests,
+                ] as const,
+              ]
+              : []
+          ),
+        );
+        const owners = ctx.sessionReads.ownership;
+        for (const id of value.sessions) {
+          const owner = owners?.get(id);
+          const port = owner === undefined ? undefined : ports.get(owner);
+          if (!port) continue;
+          let sessions = partition.get(port);
+          if (!sessions) partition.set(port, sessions = []);
+          sessions.push(id);
+        }
+      }
+      let current = scopes.get(request.id);
+      if (!current) {
+        scopes.set(request.id, current = new Set());
         request.defer(() => {
-          owners.delete(request.id);
-          port.release(request.id);
+          scopes.delete(request.id);
+          for (const port of current!) port.release(request.id);
         });
       }
-      port.scope(request.id, value);
+      for (const port of current) {
+        if (!partition.has(port)) {
+          current.delete(port);
+          port.release(request.id);
+        }
+      }
+      for (const [port, sessions] of partition) {
+        current.add(port);
+        port.scope(request.id, { directory: value.directory, sessions });
+      }
       return null;
     },
   });

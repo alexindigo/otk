@@ -84,6 +84,8 @@ export type CatalogValues = {
 };
 export interface DirectoryCatalog {
   directory: string;
+  /** Scoped watch owner; omitted on the legacy singleton. */
+  instance?: string;
   generation: string;
   revision: number;
   paths: PathSemantics;
@@ -95,17 +97,22 @@ export interface CatalogDemand {
   kinds: (keyof DirectoryCatalogKinds)[];
   intent: CatalogDemandIntent;
 }
+interface CatalogLocation {
+  directory: string;
+  /** A pre-session picker may share a directory with the current composer. */
+  placement?: true;
+}
 export interface CatalogRpcMethods {
   "catalogs.watch": {
-    params: { directory: string; files?: true };
+    params: CatalogLocation & { files?: true };
     result: DirectoryCatalog;
   };
   "catalogs.demand": {
-    params: { directory: string } & CatalogDemand;
+    params: CatalogLocation & CatalogDemand;
     result: null;
   };
   "catalogs.refresh": {
-    params: { directory: string; kinds?: (keyof DirectoryCatalogKinds)[] };
+    params: CatalogLocation & { kinds?: (keyof DirectoryCatalogKinds)[] };
     result: null;
   };
 }
@@ -152,6 +159,7 @@ export type CatalogChunk = {
   [K in keyof CatalogChunkKinds]: {
     t: "catalog.chunk";
     directory: string;
+    instance?: string;
     generation: string;
     revision: number;
     transfer: string;

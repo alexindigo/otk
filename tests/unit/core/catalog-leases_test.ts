@@ -62,7 +62,7 @@ test("selected directory catalog operations stay on the selected session owner",
   const runtime = instances.add({ id: "other", kind: "stub" }, other);
   const ownership = new OwnershipMap(new SessionOwners(db), () => {});
   const rpc = new RpcRegistry(host, db);
-  rpc.bindSessions(instances, ownership);
+  rpc.bindSessions(instances, ownership, { resolve: () => "host" });
   registerCatalogs(rpc, host, createCatalogCodecs(), 1);
   const selection = "tstv1-other", directory = "/p";
   const controller = new AbortController();
@@ -82,6 +82,11 @@ test("selected directory catalog operations stay on the selected session owner",
   try {
     assert(ownership.scope(runtime.publication()).claim(selection));
     await rpc.dispatch("catalogs.watch", { directory }, request);
+    const preSession = await rpc.dispatch("catalogs.watch", {
+      directory,
+      placement: true,
+    }, request);
+    assertEquals(Reflect.get(preSession as object, "instance"), "host");
     await rpc.dispatch("catalogs.demand", {
       directory,
       kinds: ["models"],
@@ -91,9 +96,11 @@ test("selected directory catalog operations stay on the selected session owner",
     controller.abort();
     assertEquals(calls, [
       "other:watch:/p",
+      "host:watch:/p",
       "other:demand",
       "other:refresh",
       "other:release",
+      "host:release",
     ]);
   } finally {
     db.close();

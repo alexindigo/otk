@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Harness, HarnessError, requireCapability } from "@otk/harness";
+import { type Harness, HarnessError } from "@otk/harness";
 import type {
   CatalogChunkKinds,
   CatalogCodec,
@@ -16,7 +16,7 @@ import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
 import { readExecution } from "../requests/policies.ts";
-import { sessionCapability } from "./session-capability.ts";
+import { capability } from "./session-capability.ts";
 export { createCatalogCodecs } from "@otk/protocol";
 type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;
 /** Feature-owned wire projection; acquisition remains the harness's directory owner. */
@@ -30,14 +30,23 @@ export function registerCatalogs(
   // No wire selector yet: a selected session supplies directory ownership.
   // Calls for other directories (e.g. before session creation) retain default
   // placement. A watch captures its port and signal once, not on publication.
-  const reader = (ctx: RpcContext, directory: string) => {
+  const targetFor = (ctx: RpcContext, directory: string, placement?: true) => {
     const view = ctx.request?.view?.();
     const id = view?.selected;
     if (
-      id &&
+      !placement && id &&
       (ctx.sessionMetadata?.(id)?.directory ?? view?.directory) === directory
-    ) return sessionCapability(ctx, id, "catalogs");
-    return requireCapability(ctx.harness.capabilities, "catalogs");
+    ) return ctx.sessionTarget(id);
+    return ctx.placedTarget({ directory });
+  };
+  const location = (p: Record<string, unknown>) => {
+    if (p.placement !== undefined && p.placement !== true) {
+      throw new HarnessError("params", "Expected a placement selector");
+    }
+    return {
+      directory: projectPath(text(p, "directory")!),
+      placement: p.placement as true | undefined,
+    };
   };
   const kinds = (value: unknown): (keyof DirectoryCatalogKinds)[] => {
     if (
@@ -60,12 +69,12 @@ export function registerCatalogs(
       recover: () => Promise.resolve({ state: "reload" }),
     },
     params: (p) => ({
-      directory: projectPath(text(p, "directory")!),
+      ...location(p),
       files: (p as { files?: unknown }).files === true
         ? true as const
         : undefined,
     }),
-    async handler(ctx, { directory, files }) {
+    async handler(ctx, { directory, placement, files }) {
       const request = ctx.request;
       if (!request || request.signal.aborted || !request.publish) {
         throw new HarnessError(
@@ -73,7 +82,14 @@ export function registerCatalogs(
           "Catalog watch requires a live connection",
         );
       }
-      const port = reader(ctx, directory);
+      const target = targetFor(ctx, directory, placement);
+      const port = capability(target, "catalogs");
+      // Each instance port owns its path-keyed acquisition; publish the same
+      // pair on metadata/chunks so equal paths cannot alias on the wire.
+      const instance = ctx.instanceTargets().length > 1
+        ? target.sessionAdmission?.instanceID
+        : undefined;
+      const route = instance === undefined ? {} : { instance };
       const publish = request.publish;
       let current: DirectoryCatalog | undefined;
       const versions = new Map<Kind, number>();
@@ -95,6 +111,7 @@ export function registerCatalogs(
             {
               t: "catalog.chunk",
               directory,
+              ...route,
               generation: catalog.generation,
               revision: catalog.revision,
               transfer,
@@ -109,6 +126,7 @@ export function registerCatalogs(
       };
       const metadata = (catalog: DirectoryCatalog): DirectoryCatalog => ({
         ...catalog,
+        ...route,
         values: Object.fromEntries(
           Object.entries(catalog.values).map(([kind, value]) => {
             const before = current?.values[kind as Kind];
@@ -138,7 +156,9 @@ export function registerCatalogs(
         );
       }
       const value = await port.watch(directory, (catalog) => {
-        if (request.signal.aborted) return;
+        if (
+          request.signal.aborted || target.sessionAdmission?.active() === false
+        ) return;
         publish({ t: "catalog.snapshot", catalog: metadata(catalog) });
         for (const kind of Object.keys(catalog.values) as Kind[]) {
           emitKind(catalog, kind);
@@ -153,23 +173,24 @@ export function registerCatalogs(
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
     })),
-    params: (p): CatalogDemand & { directory: string } => {
+    params: (p): CatalogDemand & ReturnType<typeof location> => {
       const intent = text(p, "intent");
       if (intent !== "warm" && intent !== "consumer") {
         throw new HarnessError("params", "Expected catalog demand intent");
       }
       return {
-        directory: projectPath(text(p, "directory")!),
+        ...location(p),
         kinds: kinds(p.kinds),
         intent,
       };
     },
     handler: async (ctx, p) => {
-      await reader(ctx, p.directory).demand(
-        p.directory,
-        p,
-        ctx.execution?.signal,
-      );
+      await capability(targetFor(ctx, p.directory, p.placement), "catalogs")
+        .demand(
+          p.directory,
+          { kinds: p.kinds, intent: p.intent },
+          ctx.execution?.signal,
+        );
       return null;
     },
   });
@@ -179,15 +200,16 @@ export function registerCatalogs(
       directory: p.directory,
     })),
     params: (p) => ({
-      directory: projectPath(text(p, "directory")!),
+      ...location(p),
       kinds: p.kinds === undefined ? undefined : kinds(p.kinds),
     }),
     handler: async (ctx, p) => {
-      await reader(ctx, p.directory).refresh(
-        p.directory,
-        ctx.execution?.signal,
-        p.kinds,
-      );
+      await capability(targetFor(ctx, p.directory, p.placement), "catalogs")
+        .refresh(
+          p.directory,
+          ctx.execution?.signal,
+          p.kinds,
+        );
       return null;
     },
   });
