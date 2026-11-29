@@ -49,6 +49,10 @@ test(
     await note.getByRole("button", { name: "Background B", exact: true })
       .click();
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
+    await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     await badge(page, 0);
     await openSession(state, page, a.id);
     await expect(page.locator("textarea[name=prompt]")).toHaveValue(

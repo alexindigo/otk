@@ -8,7 +8,12 @@ import type {
   PromptInput,
   PromptPart,
 } from "@otk/protocol";
-import { entityKey, isSessionID } from "@otk/protocol";
+import {
+  entityKey,
+  isAssignedTaskRoot,
+  isDiscoveredRoot,
+  isSessionID,
+} from "@otk/protocol";
 import { sessionEvidence, sessionRunning } from "./entity-state.ts";
 import type { SessionActivity } from "./primary-action.ts";
 import type { CurrentClient } from "./current.ts";
@@ -52,6 +57,9 @@ export interface SessionActions {
     target: Selection,
   ): { live: boolean; member: boolean; close: boolean };
   removeFromTask(target: Selection): Promise<void>;
+  taskEdit(
+    target: Selection,
+  ): { kind: "add" } | { kind: "move"; taskID: string } | undefined;
   key(): string;
   selectedEntry(): IndexEntry | undefined;
   info(): ContentSession | undefined;
@@ -268,8 +276,6 @@ export function createSessionActions(o: {
           ),
       directory: () => directory(target),
       inbox: resources.inbox(target.sidecarId),
-      tabs: (directory) =>
-        resources.tabs({ sidecarId: target.sidecarId, directory }),
       beforeDispatch: () => ensureTarget(target),
       wrap: (action, capture, restored) => {
         const admit = async () => {
@@ -567,6 +573,16 @@ export function createSessionActions(o: {
         await resources.taskActions(project).remove(task, target.sessionID);
       }
     },
+    taskEdit(target) {
+      const entry = resources.entry(target.sidecarId, target.sessionID);
+      if (!entry || entry.deleted) return;
+      const node = entry.hierarchy;
+      if (isDiscoveredRoot(node, entry.id)) return { kind: "add" };
+      const taskID = node?.taskID;
+      if (taskID && isAssignedTaskRoot(node, entry.id, taskID)) {
+        return { kind: "move", taskID };
+      }
+    },
     key() {
       const selected = session.state.selection;
       return selected ? sessionKey(selected.sidecarId, selected.sessionID) : "";
@@ -638,16 +654,8 @@ export function createSessionActions(o: {
       const rpc = resources.sidecars.connection(target.sidecarId).rpc;
       return act(
         target,
-        (directory) =>
-          resources.tabs({ sidecarId: target.sidecarId, directory }).rename(
-            target.sessionID,
-            title,
-            () =>
-              rpc.call("session.rename", {
-                sessionID: target.sessionID,
-                title,
-              }),
-          ),
+        () =>
+          rpc.call("session.rename", { sessionID: target.sessionID, title }),
       );
     },
     archive(target, archived) {

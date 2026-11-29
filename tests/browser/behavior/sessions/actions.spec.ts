@@ -419,7 +419,7 @@ test(
       "busy",
     );
     for (
-      const [origin, selector] of [["tab", `[data-tab="${s.id}"]`], [
+      const [origin, selector] of [[
         "chip",
         `[data-crumb="${s.id}"]`,
       ], ["row", `[data-session="${s.id}"]`]]
@@ -440,7 +440,6 @@ test(
       await page.keyboard.press("Enter");
       await expect(editor).toHaveCount(0);
       // Issue 2.122 closes the editor on submit, not on rename settlement.
-      // For a phantom tab, settlement also includes durable task promotion.
       await expect(page.locator(selector).locator(".otk-rename-pending"))
         .toHaveCount(0);
       const label = page.locator(
@@ -449,14 +448,7 @@ test(
       await expect(label).toHaveText(`Renamed from ${origin}`);
       expect((await state.native<{ title: string }>(`/session/${s.id}`)).title)
         .toBe(`Renamed from ${origin}`);
-      if (origin === "tab") {
-        const taskForSession = async () =>
-          (await state.product("tasks.list", { directory: state.directory }))
-            .find((task) => task.sessions.includes(s.id));
-        // Native title publication precedes durable task promotion.
-        await expect.poll(async () => (await taskForSession())?.name)
-          .toBe("Renamed from tab");
-        const task = (await taskForSession())!;
+      if (origin === "chip") {
         await state.release(finishing.gate);
         await expect(page.locator(`[data-session="${s.id}"]`)).toHaveAttribute(
           "data-status",
@@ -467,10 +459,14 @@ test(
           terminal: (await state.product("sessions.finishes", {}))[s.id] ?? 0,
         });
         await page.reload();
-        await expect(page.locator(`[data-tab="${task.id}"]`)).toBeVisible();
-        await expect(page.locator(`[data-tab="${task.id}"]`)).toContainText(
-          "Renamed from tab",
+        await expect(page.locator('[data-tab="discovered"]')).toHaveAttribute(
+          "aria-selected",
+          "true",
         );
+        expect(
+          (await state.product("tasks.list", { directory: state.directory }))
+            .some((task) => task.sessions.includes(s.id)),
+        ).toBe(false);
         await expect(page.locator(`[data-tab="${s.id}"]`)).toHaveCount(0);
       }
     }
@@ -532,13 +528,13 @@ test(
     const item = page.locator(
       `${contextMenu} [data-context-command="session.delete"]`,
     );
-    await sessionContext(page, `[data-tab="${root.id}"]`);
+    await sessionContext(page, `[data-crumb="${root.id}"]`);
     await item.click();
     await expect(item).toHaveText(
       "Press again to stop and delete, including 1 helper",
     );
     await page.keyboard.press("Escape");
-    await sessionContext(page, `[data-tab="${root.id}"]`);
+    await sessionContext(page, `[data-crumb="${root.id}"]`);
     await item.click();
     await expect(item).toHaveClass(/is-armed/);
     await item.click();
@@ -585,7 +581,7 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
     dialogs.push(d.message());
     void d.dismiss();
   });
-  await sessionContext(page, `[data-tab="${s.id}"]`, "session.close");
+  await sessionContext(page, `[data-crumb="${s.id}"]`, "session.close");
   await expect(page).toHaveURL(/#project\//);
   expect(dialogs).toEqual([]);
   await openSession(state, page, s.id);
@@ -613,7 +609,7 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
   await expect(page.locator("textarea[name=prompt]")).toHaveValue(
     "Keep this unsent draft",
   );
-  await sessionContext(page, `[data-tab="${s.id}"]`);
+  await sessionContext(page, `[data-crumb="${s.id}"]`);
   await item.click();
   await expect(item).toHaveText("Press again to delete");
   await item.click();
@@ -627,7 +623,7 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
     title: "Empty draft",
   });
   await openSession(state, page, empty.id);
-  await sessionContext(page, `[data-tab="${empty.id}"]`);
+  await sessionContext(page, `[data-crumb="${empty.id}"]`);
   await expect(
     page.locator(`${contextMenu} [data-context-command="session.compact"]`),
   ).toBeVisible();
@@ -645,7 +641,7 @@ test("sessions.delete-dirty-guard-pointer-keyboard-disarm-native-removal", {
   await expect(item).toHaveText("Press again to delete");
   await page.keyboard.press("Tab");
   await expect(page.locator(contextMenu)).toHaveCount(0);
-  await sessionContext(page, `[data-tab="${empty.id}"]`);
+  await sessionContext(page, `[data-crumb="${empty.id}"]`);
   await item.click();
   await expect(item).toHaveText("Press again to delete");
   await item.click();

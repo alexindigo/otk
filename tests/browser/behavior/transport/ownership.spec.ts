@@ -21,6 +21,15 @@ test.describe("creation ownership", () => {
           : undefined;
         const frames = await wire(page);
         await openSession(state, page, a.id);
+        // Establish the native root through normal session admission before
+        // assigning it. The freeze below targets the subsequent creation.
+        const task = await state.product("tasks.create", {
+          directory: state.directory,
+          name: "Original task",
+          sessions: [a.id],
+        });
+        await expect(page.getByRole("tab", { name: task.name }))
+          .toHaveAttribute("aria-selected", "true");
         // B must be published before the freeze can stall native discovery.
         if (b) {
           await expect(page.locator(`[data-session="${b.id}"]`)).toBeVisible();

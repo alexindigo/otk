@@ -148,6 +148,8 @@ export class EntityStates {
   #archiveLeaves = new Map<string, Set<string>>();
   /** D69/D70: one partition over native ancestry, independent of all views. */
   #taskOf = new Map<string, string>();
+  #discoveredOf = new Map<string, string>();
+  #discoveredRoots = new Map<string, number>();
   #members = new Map<string, Set<string>>();
   #taskTallies = new Map<string, Tally>();
   #global = tally();
@@ -168,6 +170,8 @@ export class EntityStates {
     readonly membership: (
       id: string,
     ) => import("@otk/protocol").TaskMembership | undefined = () => undefined,
+    readonly rootDirectory: (id: string) => string | undefined = (id) =>
+      family.getMetadata(id)?.directory,
   ) {}
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
@@ -221,6 +225,8 @@ export class EntityStates {
     this.#archiveOf.clear();
     this.#archiveLeaves.clear();
     this.#taskOf.clear();
+    this.#discoveredOf.clear();
+    this.#discoveredRoots.clear();
     this.#members.clear();
     this.#taskTallies.clear();
     this.#global = tally();
@@ -592,31 +598,74 @@ export class EntityStates {
     contribution: Contribution,
     tasks: Set<string>,
   ): void {
+    const member = this.#own.has(id) ? this.membership(id) : undefined;
+    const root = member?.kind === "unassigned" ? member.rootID : undefined;
     const before = this.#taskOf.get(id);
-    let next: string | undefined;
-    if (this.#own.has(id)) {
-      const member = this.membership(id);
-      next = member?.kind === "assigned"
-        ? taskEntityID("task", member.taskID)
-        : member?.kind === "unassigned"
-        ? taskEntityID("session", member.rootID)
-        : `pending/${id}`;
+    const next = member?.kind === "assigned"
+      ? taskEntityID("task", member.taskID)
+      : root
+      ? taskEntityID("session", root)
+      : this.#own.has(id)
+      ? `pending/${id}`
+      : undefined;
+    // Keep family supervision independent of the project-wide navigation lamp.
+    // Both consume this one membership verdict and the same own contribution.
+    const directory = root && this.rootDirectory(root);
+    const discovered = directory
+      ? taskEntityID("discovered", directory)
+      : undefined;
+    const oldDiscovered = this.#discoveredOf.get(id);
+    if (oldDiscovered !== discovered) {
+      if (oldDiscovered) {
+        this.#adjustMembership(oldDiscovered, id, contribution, -1, tasks);
+        if (before === taskEntityID("session", id)) {
+          this.#discoveredRoot(oldDiscovered, -1);
+        }
+      }
+      if (discovered) {
+        this.#discoveredOf.set(id, discovered);
+        this.#adjustMembership(discovered, id, contribution, 1, tasks);
+        if (root === id) this.#discoveredRoot(discovered, 1);
+      } else this.#discoveredOf.delete(id);
     }
     if (before === next) return;
+    if (oldDiscovered && oldDiscovered === discovered) {
+      if (before === taskEntityID("session", id)) {
+        this.#discoveredRoot(discovered, -1);
+      }
+      if (root === id) this.#discoveredRoot(discovered, 1);
+      tasks.add(discovered);
+    }
     const checkout = this.#checkoutOf.get(id);
     if (before) {
-      this.#delta(before, contribution, -1, tasks);
-      this.#members.get(before)!.delete(id);
+      this.#adjustMembership(before, id, contribution, -1, tasks);
       if (checkout) this.#list(checkout, before, -1);
     }
     if (next) {
       this.#taskOf.set(id, next);
-      const members = this.#members.get(next) ?? new Set<string>();
-      members.add(id);
-      this.#members.set(next, members);
-      this.#delta(next, contribution, 1, tasks);
+      this.#adjustMembership(next, id, contribution, 1, tasks);
       if (checkout) this.#list(checkout, next, 1);
     } else this.#taskOf.delete(id);
+  }
+
+  #adjustMembership(
+    group: string,
+    id: string,
+    value: Contribution,
+    sign: 1 | -1,
+    dirty: Set<string>,
+  ): void {
+    const members = this.#members.get(group) ?? new Set<string>();
+    if (sign > 0) members.add(id);
+    else members.delete(id);
+    this.#members.set(group, members);
+    this.#delta(group, value, sign, dirty);
+  }
+
+  #discoveredRoot(group: string, sign: 1 | -1): void {
+    const count = (this.#discoveredRoots.get(group) ?? 0) + sign;
+    if (count) this.#discoveredRoots.set(group, count);
+    else this.#discoveredRoots.delete(group);
   }
 
   #delta(
@@ -637,10 +686,14 @@ export class EntityStates {
     removals: string[],
   ): void {
     for (const id of tasks) {
+      const discovered = id.startsWith("discovered/");
+      const key = entityKey("task", id);
       if (!this.#members.get(id)?.size) {
         this.#members.delete(id);
-        const key = entityKey("task", id);
-        if (this.#states.delete(key)) removals.push(key);
+        if (this.#states.delete(key)) {
+          removals.push(key);
+          if (discovered) this.#listingRevision++;
+        }
         this.#taskTallies.delete(id);
       } else {
         const value = this.#aggregate(
@@ -649,7 +702,13 @@ export class EntityStates {
           this.#taskTallies.get(id)!,
           0,
         );
-        value.helpers = this.#taskHelpers(this.#members.get(id)!);
+        if (discovered) {
+          value.discovered = {
+            roots: this.#discoveredRoots.get(id) ?? 0,
+            members: this.#members.get(id)!.size,
+          };
+          if (!this.#states.has(key)) this.#listingRevision++;
+        } else value.helpers = this.#taskHelpers(this.#members.get(id)!);
         if (this.#set(value)) upserts.push(value);
       }
     }
@@ -664,8 +723,8 @@ export class EntityStates {
   ): void {
     const after = this.#contribution(id);
     if (JSON.stringify(before) === JSON.stringify(after)) return;
-    const task = this.#taskOf.get(id);
-    if (task) {
+    for (const task of [this.#taskOf.get(id), this.#discoveredOf.get(id)]) {
+      if (!task) continue;
       this.#delta(task, before, -1, tasks);
       this.#delta(task, after, 1, tasks);
     }

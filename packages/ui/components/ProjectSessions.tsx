@@ -7,6 +7,7 @@ import { solidState } from "../state/binding.ts";
 import { sessionSummary } from "@otk/client";
 import { useOperationReporter } from "../keyboard/context.tsx";
 import "./ProjectSessions.css" with { type: "text" };
+import ActionButton from "./ActionButton.tsx";
 import { type ServerResources, snapshotSessionContents } from "@otk/client";
 import SidebarRow, { SidebarFeedback, SidebarFrame } from "./SidebarRow.tsx";
 import { ControlIcon } from "./ControlValue.tsx";
@@ -64,9 +65,10 @@ import { contextTarget } from "./context-target.ts";
 import { sessionState } from "./selection.ts";
 import { digestLabel, digestProgress } from "@otk/client";
 import { orderInteraction } from "./order-interaction.ts";
+import { ADD_TO_TASK, AddToTaskIcon } from "./TaskPicker.tsx";
 
 /** Reusable presentation of the client-owned task/session hierarchy. */
-export default function ProjectSessions(props: {
+export interface ProjectSessionsProps {
   disclosure: Disclosures;
   entries?: readonly MergedEntry[];
   rows?(query: string): SessionListRow[];
@@ -87,9 +89,14 @@ export default function ProjectSessions(props: {
   inbox(id: string): InboxSnapshot;
   entities?(id: string): EntityStateStore;
   onOpen(entry: MergedEntry): void | Promise<unknown>;
-  onPin?(entry: MergedEntry): void | Promise<unknown>;
   onCreate(project: ProjectSelection): void | Promise<unknown>;
-}): import("solid-js").Element {
+  discovered?: { count: number; lamp: import("@otk/protocol").EntityLamp };
+  page?: boolean;
+  canAdd?(id: string): boolean;
+}
+export default function ProjectSessions(
+  props: ProjectSessionsProps,
+): import("solid-js").Element {
   const local = createListInteraction(solidState);
   const interaction = () => props.interaction ?? local;
   const query = () => interaction().query;
@@ -121,7 +128,7 @@ export default function ProjectSessions(props: {
   onCleanup(() => props.onRows?.([], query()));
   let search!: HTMLInputElement;
   ownedCommand(useCommandPorts(), {
-    id: "session.find",
+    id: props.page ? "session.find-discovered" : "session.find",
     title: "Find a session",
     category: "Session",
     context: { kind: "panel", order: 10 },
@@ -130,15 +137,9 @@ export default function ProjectSessions(props: {
       focusControl(search);
     },
   });
-  const open = ownedAction("project.session.open", props.onOpen, {
-    arguments: {
-      type: "object",
-      properties: { id: { type: "string" }, sidecarId: { type: "string" } },
-    },
-  });
-  const pin = ownedAction(
-    "project.session.pin",
-    (entry: MergedEntry) => props.onPin?.(entry),
+  const open = ownedAction(
+    props.page ? "discovered.session.open" : "project.session.open",
+    props.onOpen,
     {
       arguments: {
         type: "object",
@@ -146,15 +147,20 @@ export default function ProjectSessions(props: {
       },
     },
   );
-  const create = ownedAction("project.session.new", props.onCreate, {
-    arguments: {
-      type: "object",
-      properties: {
-        sidecarId: { type: "string" },
-        directory: { type: "string" },
+  const commands = useCommandPorts().commands;
+  const create = ownedAction(
+    props.page ? "discovered.session.new" : "project.session.new",
+    props.onCreate,
+    {
+      arguments: {
+        type: "object",
+        properties: {
+          sidecarId: { type: "string" },
+          directory: { type: "string" },
+        },
       },
     },
-  });
+  );
   const run = (promise: Promise<unknown>) => {
     const target = props.project;
     void promise.catch((cause) =>
@@ -171,7 +177,7 @@ export default function ProjectSessions(props: {
     props.disclosure.bind(SESSION_TREE_DISCLOSURES[kind], { scope, id });
   const allRows = createMemo(() => {
     const answer = collection();
-    if (answer) return answer.rows;
+    if (answer) return props.page ? answer.discoveredRows : answer.rows;
     const project = props.project;
     return project && (props.entries || props.rows)
       ? props.rows?.(query()) ?? hierarchy.rows(
@@ -282,10 +288,6 @@ export default function ProjectSessions(props: {
       const session = entry();
       if (session && !editing()) run(open(session));
     };
-    const pinRow = () => {
-      const session = entry();
-      if (session && !session.deleted && !editing()) run(pin(session));
-    };
     const ref = contextTarget(() => ({
       kind: "session",
       data: {
@@ -353,7 +355,6 @@ export default function ProjectSessions(props: {
                         : undefined,
                       title: title(),
                       onClick: openRow,
-                      onDblClick: pinRow,
                     },
                   }}
                 >
@@ -406,6 +407,33 @@ export default function ProjectSessions(props: {
                       />
                     )
                     : undefined}
+                  controlSize={props.page ? "text" : undefined}
+                  control={props.page && props.canAdd?.(key)
+                    ? (
+                      <ActionButton
+                        class="otk-discovered-add"
+                        tooltip="Add to task - move this session and its helpers into a task."
+                        action={{
+                          availability: () => ({ available: true }),
+                          subscribe: () => () => {},
+                          async run() {
+                            await commands.run("task.add", {
+                              sidecarId: props.project!.sidecarId,
+                              directory: entry()?.directory ??
+                                props.project!.directory,
+                              sessionID: key,
+                              title: title(),
+                              origin: "row",
+                            });
+                            return { kind: "shown" };
+                          },
+                        }}
+                      >
+                        <AddToTaskIcon />{" "}
+                        <span class="otk-control-label">{ADD_TO_TASK}</span>
+                      </ActionButton>
+                    )
+                    : undefined}
                   meta={
                     <Show when={entry()}>
                       {(session) => (
@@ -450,9 +478,11 @@ export default function ProjectSessions(props: {
   return (
     <nav
       ref={orderInput}
-      class="otk-project-sessions"
+      class={props.page
+        ? "otk-project-sessions otk-discovered-page"
+        : "otk-project-sessions"}
       data-panel-span="full"
-      aria-label="Project sessions"
+      aria-label={props.page ? "Discovered sessions" : "Project sessions"}
       data-session-project={props.project?.directory}
       aria-busy={busy() || progress().busy ? "true" : "false"}
     >
@@ -474,6 +504,12 @@ export default function ProjectSessions(props: {
           <p class="otk-muted">Choose a project to browse its sessions.</p>
         }
       >
+        <Show when={props.page}>
+          <p class="otk-discovered-help">
+            Sessions on this server that aren't in a task: older ones, and ones
+            started outside OTK. Add one to a task to keep working on it there.
+          </p>
+        </Show>
         <div class="otk-project-session-heading">
           <label class="otk-session-search">
             <ControlIcon>
@@ -494,7 +530,7 @@ export default function ProjectSessions(props: {
               }}
             />
           </label>
-          <Show when={props.connected(props.project!.sidecarId)}>
+          <Show when={!props.page && props.connected(props.project!.sidecarId)}>
             <button
               type="button"
               class="otk-icon-button otk-panel-new-session"
@@ -540,6 +576,7 @@ export default function ProjectSessions(props: {
                 const item = () => byKey().get(key) ?? initial;
                 if (initial.row.kind === "heading") {
                   const group = initial.row.group;
+                  const found = group === "discovered";
                   const disclosure = () => tree().bindings.get(key);
                   const taskKey = group
                     ? entityKey("task", taskEntityID("task", group))
@@ -555,7 +592,9 @@ export default function ProjectSessions(props: {
                       : undefined;
                   return (
                     <h3
-                      class="otk-session-group"
+                      class={found
+                        ? "otk-session-group otk-discovered-section"
+                        : "otk-session-group"}
                       data-session-group={group}
                       aria-label={item().row.title}
                     >
@@ -565,14 +604,28 @@ export default function ProjectSessions(props: {
                         path={item().path}
                         hasChildren={item().hasChildren}
                         label={item().row.title}
-                        count={groupCounts().get(group) ?? 0}
-                        kind={group ? "taskHeading" : "noTask"}
+                        count={found
+                          ? props.discovered?.count ??
+                            groupCounts().get(group) ?? 0
+                          : groupCounts().get(group) ?? 0}
+                        kind={found
+                          ? "discovered"
+                          : group
+                          ? "taskHeading"
+                          : "noTask"}
                         binding={disclosure()}
                         focusHome={() =>
                           focusControl(search, { preventScroll: true })}
                         leading={() => (
                           <Show when={group} fallback={<SessionsIcon />}>
-                            <StatusLight state={status()} />
+                            <Show
+                              when={found}
+                              fallback={<StatusLight state={status()} />}
+                            >
+                              <StatusLight
+                                state={lamp(props.discovered?.lamp)}
+                              />
+                            </Show>
                           </Show>
                         )}
                         sidebarMeta={() => <SidebarTimer value={timer()} />}

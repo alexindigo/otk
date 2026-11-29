@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { Page } from "@playwright/test";
+import { expect } from "../../fixtures/evidence.ts";
+import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { openSession } from "../../fixtures/wire.ts";
+import { seed } from "../../pages/attention.ts";
+import { pick, rightClick } from "../../pages/menus.ts";
+import { visibleOnScreen } from "../../pages/sessions.ts";
+
+test.use({ profile: "sessions-tasks" });
+const tag = ["@sessions", "@contracts", "@isolated"];
+const tab = (page: Page) => page.locator("[role=tab][data-tab=discovered]");
+const taskTab = (page: Page, id: string) =>
+  page.locator(`[role=tab][data-tab=${JSON.stringify(id)}]`);
+const row = (page: Page, id: string) =>
+  page.locator(`.otk-right-panel [data-session=${JSON.stringify(id)}]`);
+const crumb = (page: Page, id: string) =>
+  page.locator(`[data-crumb=${JSON.stringify(id)}]`);
+const choose = (page: Page, name: string) =>
+  page.getByRole(
+    name === "Discovered" || name === "New task..." ? "button" : "option",
+    { name, exact: true },
+  ).click();
+
+test("sessions.discovered-pinned-count-page-and-history", { tag }, async ({
+  isolatedState: state,
+  page,
+}) => {
+  const resident = await seed(state, "Existing work");
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Existing task",
+    sessions: [resident.id],
+  });
+  await openSession(state, page, resident.id);
+  await expect(taskTab(page, task.id)).toHaveAttribute("aria-selected", "true");
+  await expect(tab(page)).toHaveCount(0);
+  const external = await seed(state, "Terminal investigation");
+  await expect(tab(page)).toBeVisible();
+  await expect(tab(page)).toContainText(/Discovered\s*1/);
+  const equalPadding = async () => {
+    const { left, right, minimum, whiteSpace } = await tab(page).evaluate(
+      (node) => {
+        const tab = node.getBoundingClientRect();
+        const content = node.querySelector(".otk-selection-content")!;
+        return {
+          left: content.firstElementChild!.getBoundingClientRect().left -
+            tab.left,
+          right: tab.right -
+            content.lastElementChild!.getBoundingClientRect().right,
+          minimum: parseFloat(getComputedStyle(content).paddingInlineStart),
+          whiteSpace:
+            getComputedStyle(node.querySelector(".otk-discovered-label")!)
+              .whiteSpace,
+        };
+      },
+    );
+    expect(Math.abs(left - right)).toBeLessThanOrEqual(1);
+    expect(Math.min(left, right)).toBeGreaterThanOrEqual(minimum - 1);
+    expect(whiteSpace).toBe("nowrap");
+  };
+  await equalPadding();
+  await tab(page).hover();
+  await equalPadding();
+  await tab(page).focus();
+  await equalPadding();
+  for (let i = 0; i < 12; i++) {
+    await state.product("tasks.create", {
+      directory: state.directory,
+      name: `Additional task number ${i + 1}`,
+      sessions: [],
+    });
+  }
+  await state.product("layout.patch", {
+    leftCollapsed: true,
+    rightCollapsed: true,
+  });
+  await page.setViewportSize({ width: 520, height: 850 });
+  await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(13);
+  await visibleOnScreen(tab(page));
+  expect(await tab(page).evaluate((node) => !node.closest(".otk-task-list")))
+    .toBe(true);
+  const pinned = await tab(page).boundingBox();
+  await taskTab(
+    page,
+    (await state.product("tasks.list", { directory: state.directory })).find((
+      { name },
+    ) => name === "Additional task number 12")!.id,
+  ).click();
+  await visibleOnScreen(tab(page));
+  expect((await tab(page).boundingBox())?.x).toBe(pinned?.x);
+  await tab(page).click();
+  await equalPadding();
+  const pageTitle = page.locator(".otk-discovered-crumb");
+  await expect(pageTitle).toBeVisible();
+  const main = page.locator(".otk-discovered-page");
+  await main.getByRole("searchbox").fill("unrelated title");
+  await expect(main.getByText("Terminal investigation")).toHaveCount(0);
+  await main.getByRole("searchbox").fill("investigation");
+  await main.getByText("Terminal investigation").click();
+  await expect(tab(page)).toHaveAttribute("aria-selected", "true");
+  await expect(crumb(page, external.id)).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await pageTitle.click();
+  await expect(main).toBeVisible();
+  await page.goBack();
+  await expect(crumb(page, external.id)).toBeVisible();
+  await page.goForward();
+  await expect(main).toBeVisible();
+  await page.reload();
+  await expect(main).toBeVisible();
+  await visibleOnScreen(tab(page));
+});
+
+test(
+  "sessions.discovered-row-add-retains-page-until-empty",
+  { tag },
+  async ({ isolatedState: state, page }) => {
+    const resident = await seed(state, "Existing work");
+    const first = await seed(state, "First terminal session");
+    const last = await seed(state, "Last terminal session");
+    const task = await state.product("tasks.create", {
+      directory: state.directory,
+      name: "Destination task",
+      sessions: [resident.id],
+    });
+    await page.addInitScript(() => {
+      const violations: string[] = [];
+      Reflect.set(globalThis, "retiredDiscoveredUI", violations);
+      const retired =
+        '[data-kind="phantom"], [data-preview="true"], [aria-label="Not in a task"]';
+      new MutationObserver((mutations) => {
+        for (const change of mutations) {
+          for (
+            const node of [change.target, ...Array.from(change.addedNodes)]
+          ) {
+            if (
+              node instanceof Element &&
+              (node.matches(retired) || node.querySelector(retired))
+            ) {
+              violations.push(node.outerHTML.slice(0, 300));
+            }
+          }
+        }
+      }).observe(document, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-kind", "data-preview", "aria-label"],
+      });
+    });
+    await openSession(state, page, resident.id);
+    await tab(page).click();
+    const found = page.locator(".otk-discovered-page");
+    const addRow = async (id: string) => {
+      const row = found.locator(`[data-session=${JSON.stringify(id)}]`);
+      await row.hover();
+      await row.getByRole("button", { name: "Add to task", exact: true })
+        .click();
+      await choose(page, task.name);
+      await expect(row).toHaveCount(0);
+    };
+    await addRow(first.id);
+    await expect(found).toBeVisible();
+    await expect(tab(page)).toHaveAttribute("aria-selected", "true");
+    await expect(tab(page)).toContainText(/Discovered\s*1/);
+    await addRow(last.id);
+    await expect(tab(page)).toHaveCount(0);
+    await expect(taskTab(page, task.id)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(crumb(page, last.id)).toHaveAttribute("aria-current", "page");
+    expect(
+      await page.evaluate(() => Reflect.get(globalThis, "retiredDiscoveredUI")),
+    ).toEqual([]);
+  },
+);
+
+test("sessions.discovered-add-and-move-subtree", { tag }, async ({
+  isolatedState: state,
+  page,
+}) => {
+  const resident = await seed(state, "Existing work");
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Destination task",
+    sessions: [resident.id],
+  });
+  const external = await seed(state, "Terminal investigation");
+  const helper = await seed(state, "Investigation helper", external.nativeID);
+  const alternate = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Alternate task",
+    sessions: [],
+  });
+  await openSession(state, page, external.id);
+  await page.getByRole("button", { name: "Add to task", exact: true }).first()
+    .click();
+  await choose(page, "Destination task");
+  await expect(taskTab(page, task.id)).toHaveAttribute("aria-selected", "true");
+  await expect(crumb(page, external.id)).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(page.getByText("Added to Destination task", { exact: true }))
+    .toBeVisible();
+  await expect(tab(page)).toHaveCount(0);
+  await expect(row(page, helper.id)).toBeVisible();
+  await rightClick(page, row(page, helper.id));
+  await expect(
+    page.getByRole("menuitem", { name: "Move to task...", exact: true }),
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await rightClick(page, crumb(page, external.id));
+  await pick(page, "Move to task...");
+  await choose(page, alternate.name);
+  await expect(taskTab(page, alternate.id)).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(crumb(page, external.id)).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await rightClick(page, row(page, external.id));
+  await expect(page.getByRole("menuitem", { name: "Remove from task" }))
+    .toHaveCount(0);
+  await pick(page, "Move to task...");
+  await expect(page.getByRole("button", { name: "New task...", exact: true }))
+    .toBeVisible();
+  await expect(page.getByRole("option", { name: "Alternate task" }))
+    .toHaveCount(0);
+  await choose(page, "Discovered");
+  await expect(tab(page)).toHaveAttribute("aria-selected", "true");
+  await expect(tab(page)).toContainText(/Discovered\s*1/);
+  const group = page.locator('.otk-right-panel [aria-label="Discovered"]');
+  await expect(group.locator(`[data-session=${JSON.stringify(external.id)}]`))
+    .toBeVisible();
+  await expect(group.locator(`[data-session=${JSON.stringify(helper.id)}]`))
+    .toBeVisible();
+});
+
+for (const assigned of [false, true]) {
+  test(`sessions.discovered-new-task-from-${assigned ? "move" : "add"}`, {
+    tag,
+  }, async ({ isolatedState: state, page }) => {
+    const external = await seed(state, "Terminal investigation");
+    if (assigned) {
+      await state.product("tasks.create", {
+        directory: state.directory,
+        name: "Original task",
+        sessions: [external.id],
+      });
+    }
+    await openSession(state, page, external.id);
+    await rightClick(page, row(page, external.id));
+    await pick(page, assigned ? "Move to task..." : "Add to task...");
+    await page.getByRole("combobox", { name: "Find a task" }).fill(
+      "no matching tasks",
+    );
+    await choose(page, "New task...");
+    const editor = page.locator(".otk-tab input");
+    await expect(editor).toBeFocused();
+    await expect(editor).toHaveValue("Terminal investigation");
+    await editor.press("Escape");
+    await expect(page.getByRole("tab", { name: /Terminal investigation/ }))
+      .toHaveAttribute("aria-selected", "true");
+    await expect(crumb(page, external.id)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(tab(page)).toHaveCount(0);
+  });
+}
+
+test(
+  "sessions.discovered-helper-lamp-rollup-preserves-foreground",
+  { tag },
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    const control = await seed(state, "Existing work");
+    await state.product("tasks.create", {
+      directory: state.directory,
+      name: "Existing task",
+      sessions: [control.id],
+    });
+    const external = await seed(state, "Terminal investigation");
+    const helper = await seed(state, "Investigation helper", external.nativeID);
+    await openSession(state, page, control.id);
+    const lamp = tab(page).locator(".otk-status-light");
+    await expect(lamp).toHaveAttribute("data-state", "none");
+    const { gate } = await state.queue(["Investigation complete."], "held");
+    try {
+      await state.product("session.prompt", {
+        sessionID: helper.id,
+        mode: "normal",
+        parts: [{ kind: "text", text: "Investigate the reconnect." }],
+      });
+      await expect(lamp).toHaveAttribute("data-state", "working");
+      await expect(tab(page)).toContainText(/Discovered\s*1/);
+    } finally {
+      await state.release(gate);
+    }
+    await expect(lamp).toHaveAttribute("data-state", "finished");
+    await expect(crumb(page, control.id)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  },
+);

@@ -56,7 +56,6 @@ Deno.test("tab chrome has no menus and project row actions share an in-flow trai
   assertEquals(tabErrors(tabs), []);
   for (
     const name of [
-      "task.pin",
       "task.rename",
       "task.reorder",
       "task.close",
@@ -67,7 +66,8 @@ Deno.test("tab chrome has no menus and project row actions share an in-flow trai
       `${name}: keep the command owner`,
     );
   }
-  assert(/ownedCommand\([\s\S]*?id: "task.add"/.test(tabs));
+  assert(tabs.includes('["add", "task.add"'));
+  assert(tabs.includes('["move", "task.moveSession"'));
   assert(!tabs.includes("function AddToTask"));
   const row = await Deno.readTextFile(
     new URL("components/ProjectInbox.tsx", ui),
@@ -87,7 +87,7 @@ Deno.test("tab chrome has no menus and project row actions share an in-flow trai
     new URL("components/SidebarRow.tsx", ui),
   );
   assert(
-    /class="otk-sidebar-slot otk-sidebar-meta"[\s\S]*?<MetaRow whole intrinsic class="otk-sidebar-meta-track">\s*\{props.meta\}\s*<\/MetaRow>\s*<Show when=\{props.control\}>\s*<span class="otk-sidebar-control">\{props.control\}<\/span>/
+    /class="otk-sidebar-slot otk-sidebar-meta"[\s\S]*?<MetaRow whole intrinsic class="otk-sidebar-meta-track">\s*\{props.meta\}\s*<\/MetaRow>\s*<Show when=\{props.control\}>\s*<span\s+class="otk-sidebar-control"(?:\s+data-control-size=\{props.controlSize\})?\s*>\s*\{props.control\}\s*<\/span>/
       .test(sidebar),
   );
   assertEquals(

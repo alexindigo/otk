@@ -90,9 +90,7 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
   current(): Selection | undefined;
   exists(target: Selection): boolean;
   connected(target: Selection): boolean;
-  inTask(target: Selection): boolean;
   open(target: Selection): boolean | Promise<boolean>;
-  pin(target: Selection): Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
   closeNested(target: Selection): Promise<boolean>;
   hasNested(target: Selection): boolean;
@@ -135,35 +133,6 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
           ? { available: false, reason: "Already open", hidden: true }
           : { available: true },
       run: (_ctx, target: Selection) => actions.open(target),
-    }),
-    commands.register({
-      id: "session.pin",
-      title: "Open session as task",
-      category: "Session",
-      arguments: {
-        type: "object",
-        properties: {
-          sidecarId: { type: "string" },
-          sessionID: { type: "string" },
-        },
-      },
-      context: {
-        kind: "session",
-        items: (target?: Selection) => {
-          if (!target) return [];
-          const inTask = actions.inTask(target);
-          return inTask && shown(target) ? [] : [{
-            key: "task",
-            title: inTask ? "Open as task" : "Pin as task",
-            args: target,
-          }];
-        },
-        order: 10,
-      },
-      enabled: (_ctx, target?: Selection) =>
-        !!target && actions.exists(target) && actions.connected(target) &&
-        actions.eligible?.(target).live !== false,
-      run: (_ctx, target: Selection) => actions.pin(target),
     }),
     commands.register({
       id: "session.close",

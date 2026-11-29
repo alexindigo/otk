@@ -141,7 +141,7 @@ test("menus.semantic-links-images-selection-real-clipboard-and-popup", {
     p.append(image);
     host.prepend(p);
   });
-  const tail = ["Pin as task", "Copy session title", "Close session"];
+  const tail = ["Add to task...", "Copy session title", "Close session"];
   await rightClick(page, "#context-probe a");
   expect(await menuLabels(page)).toEqual([
     "Open link in new tab",

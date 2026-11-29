@@ -82,10 +82,10 @@ for (
       const tabs = f.resources.tabs(project);
       assertEquals(f.session.state.selection?.sessionID, "tstv1-helper");
       assertEquals(tabs.state.selected, {
-        kind: "legacy",
-        id: "tstv1-selected",
+        kind: "discovered",
+        sessionID: "tstv1-helper",
       });
-      assertEquals(tabs.tabs().map((tab) => tab.id), ["tstv1-selected"]);
+      assertEquals(tabs.tabs().map((tab) => tab.id), ["discovered"]);
       assertEquals(tabs.crumbs().map((crumb) => crumb.id), [
         "tstv1-selected",
         "tstv1-helper",
@@ -1071,7 +1071,11 @@ for (
       });
       assertEquals(f.navigation.state.project, {
         sidecarId: id,
-        directory: scenario === "closed task" ? task.directory : row.directory,
+        directory: scenario === "closed task"
+          ? task.directory
+          : scenario === "helper" || scenario === "different root"
+          ? "/root"
+          : row.directory,
       });
       assertEquals(f.navigation.state.pendingSelection, undefined);
     } finally {
@@ -1795,7 +1799,7 @@ for (const finishOrder of ["before open", "after open"] as const) {
     }
   });
 }
-Deno.test("shell navigation preview and pin share guarded target transitions and avoid duplicate helper tasks", async () => {
+Deno.test("opening a helper uses its accepted route without creating a task", async () => {
   const f = fixture();
   f.entries("local", [
     shellEntry("tstv1-selected"),
@@ -1812,12 +1816,25 @@ Deno.test("shell navigation preview and pin share guarded target transitions and
     true,
   );
   assertEquals(
-    await f.navigation.pin({ sidecarId: "local", sessionID: "tstv1-helper" }),
+    await f.navigation.openSessionInTask({
+      sidecarId: "local",
+      sessionID: "tstv1-helper",
+    }),
     true,
   );
   assertEquals(f.calls.some((c) => c[1] === "tasks.create"), false);
+  const rpc = f.resources.sidecars.connection("local").rpc;
+  const call = rpc.call.bind(rpc);
+  rpc.call = (method, params, options) =>
+    method === "tasks.destination" &&
+      (params as { sessionID: string }).sessionID === "tstv1-missing"
+      ? Promise.resolve(null as never)
+      : call(method, params, options);
   assertEquals(
-    await f.navigation.pin({ sidecarId: "local", sessionID: "tstv1-missing" }),
+    await f.navigation.openSessionInTask({
+      sidecarId: "local",
+      sessionID: "tstv1-missing",
+    }),
     false,
   );
   await settled();
@@ -2191,8 +2208,8 @@ for (const status of ["working", "blocked", "finished"] as const) {
       assertEquals(await f.navigation.close(), true);
       assertEquals(f.location.hash, "#project/local/%2Fp");
       assertEquals(
-        tabs.tabs().map((tab) => [tab.id, tab.status, tab.preview]),
-        [["tstv1-selected", status, false]],
+        tabs.tabs().map((tab) => [tab.id, tab.status, tab.kind]),
+        [["discovered", status, "discovered"]],
       );
       entry.status = "idle";
       entry.attention.permissions = 0;
@@ -2208,7 +2225,7 @@ for (const status of ["working", "blocked", "finished"] as const) {
       tabs.update(
         f.resources.tabSnapshot({ sidecarId: "local", directory: "/p" }),
       );
-      assertEquals(tabs.tabs(), []);
+      assertEquals(tabs.discovered()?.status, "none");
     } finally {
       f.stop();
     }

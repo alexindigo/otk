@@ -11,9 +11,9 @@ import type {
   TaskRecord,
 } from "@otk/protocol";
 import {
+  discoveredRootID,
   entityKey,
   entityRequiresVisibility,
-  legacyUnassignedRoot,
   type ProjectSelectionPhase,
   projectSelectionTransition,
 } from "@otk/protocol";
@@ -27,6 +27,8 @@ import {
   type NavigationHistory,
 } from "./navigation.ts";
 import {
+  discoveredPageHash,
+  isDiscoveredPage,
   projectHash,
   projectRoute,
   type ProjectSelection,
@@ -45,6 +47,7 @@ import { LOCAL_SIDECAR } from "./sidecars.ts";
 
 export interface ShellNavigationState {
   project?: ProjectSelection;
+  discoveredPage?: true;
   /** Metadata interest while the accepted URL's destination is resolving. */
   pendingSelection?: Selection;
   projectSelection?: ProjectSelectionPhase;
@@ -88,6 +91,9 @@ export function historyTarget(
   if (!entry.hash) return target("the start page", "page");
   const project = projectRoute(entry.hash);
   if (project) {
+    if (isDiscoveredPage(entry.hash)) {
+      return target("Discovered sessions", "page");
+    }
     return target(`the ${label(project)} project page`, "page");
   }
   const selection = route(entry.hash);
@@ -130,8 +136,9 @@ export interface ShellNavigation {
   openChild(id: string): Promise<boolean>;
   projectHome(): boolean;
   selectTask(project: ProjectSelection, id: TaskRecord["id"]): Promise<void>;
+  selectDiscovered(project: ProjectSelection, page?: boolean): Promise<boolean>;
   openSessionInTask(target: Selection): Promise<boolean>;
-  pin(target: Selection): Promise<boolean>;
+  followMembership(target: Selection): Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
   closeNested(target: Selection): Promise<boolean>;
   remove(target: Selection): Promise<boolean>;
@@ -200,7 +207,9 @@ export function createShellNavigation(o: {
   let activeTask: (ProjectSelection & { id: string }) | undefined;
   const pendingProject = (): ProjectSelection | undefined => {
     const entry = navigation.current();
-    return entry && !entry.page ? projectRoute(entry.hash) : undefined;
+    return entry && !entry.page && !isDiscoveredPage(entry.hash)
+      ? projectRoute(entry.hash)
+      : undefined;
   };
   const fail = (error: unknown): void => {
     if (o.reportOperation) {
@@ -384,12 +393,16 @@ export function createShellNavigation(o: {
   const navigation = createNavigation({
     intent: advanceIntent,
     apply(hash, entry, source) {
+      const discovered = isDiscoveredPage(hash);
       store.update((draft) => {
         delete draft.selectionNotice;
+        draft.discoveredPage = discovered ? true : undefined;
         draft.projectSelection = projectSelectionTransition(
           draft.projectSelection,
           {
-            type: projectRoute(hash) && !entry.page ? "lookup" : "route-away",
+            type: projectRoute(hash) && !entry.page && !discovered
+              ? "lookup"
+              : "route-away",
           },
         );
         draft.settings = false;
@@ -440,13 +453,16 @@ export function createShellNavigation(o: {
           activeTask = undefined;
           session.open();
           project(projectTarget);
+          if (discovered && projectTarget) {
+            resources.tabs(projectTarget).select({ kind: "discovered" });
+          }
         }
         if (projectTarget) {
           observeProject(
             projectTarget,
             resources.connected(projectTarget.sidecarId),
           );
-          if (!entry.page) resolveProject(projectTarget);
+          if (!entry.page && !discovered) resolveProject(projectTarget);
         }
       }
       if (changes) guard.clear();
@@ -474,14 +490,11 @@ export function createShellNavigation(o: {
     if (indexBaselines.get(target.sidecarId) !== connection) return;
     const entry = resources.entry(target.sidecarId, target.sessionID);
     const hierarchy = entry?.hierarchy;
-    // Do not resolve ancestry from URL shape or infer assignment from an
-    // empty task list. Only the published, canonical unassigned route is local.
+    // Fresh published proof can already answer the same destination read.
     if (
       !entry?.directory || entry.deleted ||
-      hierarchy?.ancestry !== "complete" ||
-      hierarchy.taskID || hierarchy.membership?.kind !== "unassigned" ||
-      hierarchy.rootID !== hierarchy.membership.rootID ||
-      hierarchy.rootID !== (target.rootID ?? target.sessionID)
+      !hierarchy ||
+      discoveredRootID(hierarchy) !== (target.rootID ?? target.sessionID)
     ) return;
     return { directory: entry.directory, hierarchy };
   }
@@ -505,6 +518,15 @@ export function createShellNavigation(o: {
           : undefined) ??
         await rpc.call("tasks.destination", { sessionID: target.sessionID });
       if (!current()) return;
+      if (
+        !destination && cause === "explicit" &&
+        !resources.entry(id, target.sessionID)
+      ) {
+        pendingRoute = undefined;
+        store.update((draft) => delete draft.pendingSelection);
+        attempt.completion.resolve(false);
+        return;
+      }
       const task = destination?.task;
       if (task?.closed && cause === "default") {
         projectPage({ sidecarId: id, directory: task.directory }, "replace");
@@ -519,7 +541,13 @@ export function createShellNavigation(o: {
         }, { owner: task.id });
         if (!current()) return;
       }
-      const directory = task?.directory ?? destination?.directory;
+      const root = discoveredRootID(destination?.hierarchy);
+      const directory = task?.directory ??
+        (root
+          ? destination?.hierarchy.rootDirectory ??
+            resources.entry(id, root)?.directory
+          : undefined) ??
+        destination?.directory;
       const location = directory && presentation({ sidecarId: id, directory });
       activeTask = task && location ? { ...location, id: task.id } : undefined;
       project(location || undefined);
@@ -718,6 +746,11 @@ export function createShellNavigation(o: {
             create,
           );
           if (task) await taskActions.add(task, created.id, add);
+          else {await rpc.call("tasks.create", {
+              directory,
+              name: created.title || "New task",
+              sessions: [created.id],
+            }, add);}
           if (intent === revision) {
             session.created(sidecarId, created);
             navigate({ sidecarId, sessionID: created.id }, undefined, true);
@@ -829,6 +862,37 @@ export function createShellNavigation(o: {
     subscribe: store.subscribe,
     navigate: (target) => navigate(target, undefined, true),
     openSessionInTask,
+    async followMembership(target) {
+      const current = session.state.selection;
+      if (
+        current?.sidecarId !== target.sidecarId ||
+        current.sessionID !== target.sessionID
+      ) {
+        return await openSessionInTask(target);
+      }
+      const attempt = {
+        target,
+        cause: "explicit" as const,
+        at: advanceIntent(),
+        completion: Promise.withResolvers<boolean>(),
+      };
+      pendingRoute = attempt;
+      resolveSessionRoute(attempt);
+      return await attempt.completion.promise;
+    },
+    async selectDiscovered(location, page = false) {
+      const current = !page &&
+        resources.tabs(location).rememberedFor("discovered");
+      if (current) {
+        return await openSessionInTask({
+          sidecarId: location.sidecarId,
+          sessionID: current,
+        });
+      }
+      return navigation.open(discoveredPageHash(location), undefined, {
+        page: true,
+      });
+    },
     async selectTask(project, id) {
       const { sidecarId } = project;
       if (!resources.connected(sidecarId)) return;
@@ -899,22 +963,6 @@ export function createShellNavigation(o: {
     projectHome: () =>
       !!store.state.project &&
       projectPage(store.state.project),
-    async pin(target) {
-      if (!actions.eligibility(target).live) return false;
-      if (!navigate(target, undefined, true)) return false;
-      const directory = resources.entry(target.sidecarId, target.sessionID)
-        ?.directory;
-      if (!directory) return false;
-      const model = resources.tabs({ sidecarId: target.sidecarId, directory });
-      if (
-        !legacyUnassignedRoot(
-          resources.entry(target.sidecarId, target.sessionID)?.hierarchy
-            ?.membership,
-        )
-      ) return true;
-      await model.pin(target.sessionID);
-      return true;
-    },
     close: (target) => releaseSession(target, "kept"),
     async closeNested({ sidecarId, sessionID }) {
       const intent = revision, selected = session.state.selection;

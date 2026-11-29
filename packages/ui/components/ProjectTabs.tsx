@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import { sessionSummary } from "@otk/client";
-import { exactCount, folderName } from "@otk/client";
+import {
+  createInlineRename,
+  createTaskPickerIntent,
+  DISCOVERED_TAB,
+  exactCount,
+  folderName,
+  lamp,
+} from "@otk/client";
 import "./ProjectTabs.css" with { type: "text" };
-import { selection, sessionState } from "./selection.ts";
+import { location, selection } from "./selection.ts";
+import { nativeAttributes } from "./native-attributes.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import {
   createEffect,
@@ -14,7 +22,6 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
-import { dynamic } from "@solidjs/web";
 import TitleEditor, { TitleFeedback, TitleLabel } from "./TitleEditor.tsx";
 import type {
   ContentSession,
@@ -26,8 +33,8 @@ import type {
 import {
   type ClientTabs,
   digestLabel,
+  failureValue,
   type InboxTab,
-  lamp,
   type MergedEntry,
   type ProjectSelection,
   type SessionRename,
@@ -40,8 +47,9 @@ import { entityKey, MAX_SESSION_TITLE } from "@otk/protocol";
 import EdgeTriangle from "./EdgeTriangle.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import UsageCost from "./UsageCost.tsx";
-import { PlusIcon } from "./ChromeIcons.tsx";
+import { ChevronIcon, PlusIcon } from "./ChromeIcons.tsx";
 import {
+  commandHints,
   ownedAction,
   ownedCommand,
   selectionFocus,
@@ -53,17 +61,25 @@ import { countLabel } from "./tools/count.ts";
 import { contextTarget } from "./context-target.ts";
 import type { SessionContextTarget } from "../features/session-context.ts";
 import TaskTrail from "./TaskTrail.tsx";
-import { nativeAttributes } from "./native-attributes.ts";
 import ProjectChip from "./ProjectChip.tsx";
 import { orderInteraction } from "./order-interaction.ts";
-import { MetaItem, metaList, MetaRow } from "./ChromeMeta.tsx";
+import ChromeMeta, { MetaItem, metaList, MetaRow } from "./ChromeMeta.tsx";
+import TaskPicker, {
+  ADD_TO_TASK,
+  AddToTaskIcon,
+  MOVE_TO_TASK,
+  type TaskPick,
+} from "./TaskPicker.tsx";
+import ActionButton from "./ActionButton.tsx";
+import type { ListPickerControl } from "./ListPicker.tsx";
+import { solidState } from "../state/binding.ts";
 interface TaskContextTarget extends ProjectSelection {
   taskID: string;
 }
 
-/** Presentation and injected actions only; the framework-free tabs owner decides
- * which mandatory, preview and selected-idle tabs exist. */
+/** Presentation and injected actions only. */
 export default function ProjectTabs(props: {
+  projectTitle?: string;
   project: ProjectSelection;
   model: ClientTabs;
   entries?: MergedEntry[];
@@ -84,37 +100,47 @@ export default function ProjectTabs(props: {
   onOpen(id: string): boolean;
   onEmpty(): boolean;
   onSelectTask(id: TaskRecord["id"]): Promise<void>;
+  onSelectDiscovered?(page?: boolean): Promise<boolean>;
+  onFollow?(target: import("@otk/client").Selection): Promise<boolean>;
+  onAdded?(task: TaskRecord): void;
+  taskEdit?(
+    target: import("@otk/client").Selection,
+  ): ReturnType<import("@otk/client").SessionActions["taskEdit"]>;
   onCreateSession(task?: TaskRecord): Promise<void>;
-  actions: TaskActions;
+  actions:
+    & Pick<TaskActions, "create" | "rename" | "reorder" | "close" | "add">
+    & Partial<Pick<TaskActions, "addToTask" | "addToNewTask" | "move">>;
 }): import("solid-js").Element {
   const ports = useCommandPorts();
   const { commands } = ports;
+  const hints = commandHints(ports);
+  const newSessionLabel = () =>
+    active() ? "New session in this task" : "New session in this project";
+  const discoveredPageLocation = nativeAttributes(() =>
+    location({ class: "otk-discovered-crumb", current: true })
+  );
   const orderInput = orderInteraction(
     () => props.model.holdOrder(),
     () => props.model,
   );
   const crumbFeedbackID = createUniqueId();
   const tasks = () => props.model.tasks();
-  const active = () =>
-    tasks().find((t) =>
-      props.model.state.selected?.kind === "task" &&
-      t.id === props.model.state.selected.id
-    );
+  const active = createMemo(() => {
+    const selected = props.model.state.selected;
+    return selected?.kind === "task"
+      ? tasks().find((task) => task.id === selected.id)
+      : undefined;
+  });
   const entry = (id: string) => props.model.entry(id);
-  const select = ownedAction("tabs.select", (tab: InboxTab) => {
-    if (tab.kind === "phantom") {
-      if (props.onOpen(tab.id)) {
-        props.model.select({ kind: "legacy", id: tab.id });
-      }
-      return;
-    }
-    return props.onSelectTask(tab.task.id);
+  const select = ownedAction("tabs.select", async (tab: InboxTab) => {
+    if (tab.kind === "discovered") await props.onSelectDiscovered?.();
+    else await props.onSelectTask(tab.task.id);
   }, {
     arguments: {
       type: "object",
       properties: {
         id: { type: "string" },
-        kind: { type: "string", enum: ["phantom", "task"] },
+        kind: { type: "string", enum: ["discovered", "task"] },
       },
     },
   });
@@ -146,9 +172,6 @@ export default function ProjectTabs(props: {
     onOpen: (id) => props.onOpen(id),
   });
   const run = controls.run;
-  const pin = ownedAction("task.pin", controls.pin, {
-    arguments: { type: "string" },
-  });
   const taskAvailable = (target: TaskContextTarget) =>
     target.sidecarId === props.project.sidecarId &&
     tasks().some((task) =>
@@ -198,55 +221,115 @@ export default function ProjectTabs(props: {
     context: { kind: "task", title: () => "Close task", destructive: true },
     enabled: (_ctx, target) => props.ready && !!target && taskAvailable(target),
   });
-  const addable = (target: SessionContextTarget) =>
-    target.sidecarId === props.project.sidecarId &&
-    props.model.entry(target.sessionID)?.hierarchy?.membership?.kind ===
-      "unassigned";
-  ownedCommand(useCommandPorts(), {
-    id: "task.add",
-    title: "Add to task",
-    description: "Session - put this conversation in the selected task.",
-    category: "Session",
-    arguments: {
-      type: "object",
-      properties: {
-        sidecarId: { type: "string" },
-        sessionID: { type: "string" },
-        taskID: { type: "string" },
-      },
+  const invocation = createTaskPickerIntent<SessionContextTarget>(solidState);
+  const action = (
+    run: () => void | Promise<unknown>,
+  ): import("@otk/client").ActionControl => ({
+    availability: () => ({ available: true }),
+    subscribe: () => () => {},
+    async run() {
+      await run();
+      return { kind: "shown" };
     },
-    context: {
-      kind: "session",
-      arguments: {
-        type: "object",
-        properties: {
-          sidecarId: { type: "string" },
-          sessionID: { type: "string" },
-          directory: { type: "string" },
-        },
-      },
-      items: (target: SessionContextTarget & { taskID?: string }) =>
-        addable(target)
-          ? tasks().map(
-            (task) => ({
-              key: task.id,
-              title: `Add to task: ${task.name}`,
-              args: { ...target, taskID: task.id },
-            }),
-          )
-          : [],
-      order: 20,
-    },
-    enabled: (_ctx, target?: SessionContextTarget & { taskID?: string }) =>
-      props.ready &&
-      !!target && (props.eligible?.(target) ?? true) &&
-      addable(target) && tasks().some((task) => task.id === target.taskID),
-    run: (_ctx, target: SessionContextTarget & { taskID?: string }) =>
-      controls.add({
-        task: tasks().find((task) => task.id === target.taskID)!,
-        sessionID: target.sessionID,
-      }),
   });
+  let picker: ListPickerControl | undefined;
+  let pickerAnchor: HTMLElement | undefined;
+  let addAnchor: HTMLElement | undefined;
+  const nameEditor = createInlineRename<{ id: string; title: string }>({
+    factory: solidState,
+    same: (a, b) => a.id === b.id,
+    rename: (target, value) => props.actions.rename(target.id, value),
+    failure: (error) => failureValue(error, { actionLabel: "Renaming task" }),
+  });
+  onCleanup(() => nameEditor.cancel());
+  const edit = (target: SessionContextTarget | undefined) =>
+    target?.sidecarId === props.project.sidecarId
+      ? props.taskEdit?.(target)
+      : undefined;
+  const currentTarget = () => {
+    const id = props.model.state.sessionID;
+    return id ? sessionTarget(id).data : undefined;
+  };
+  const startPicker = (target: SessionContextTarget, trigger?: HTMLElement) => {
+    const change = edit(target);
+    const origin = trigger ?? pickerAnchor;
+    if (!change || !origin) return;
+    invocation.open(target, change.kind === "move" ? change.taskID : undefined);
+    picker?.open(
+      { origin, bottomLeft: origin, returnTo: trigger },
+      ports.keyboard?.focusOwner.modality() === "pointer"
+        ? "pointer"
+        : "keyboard",
+    );
+  };
+  for (
+    const [kind, id, label] of [
+      ["add", "task.add", `${ADD_TO_TASK}...`],
+      ["move", "task.moveSession", MOVE_TO_TASK],
+    ] as const
+  ) {
+    ownedCommand<SessionContextTarget | undefined>(ports, {
+      id,
+      title: label,
+      category: "Session",
+      arguments: { type: "object", optional: true },
+      context: { kind: "session", order: 20 },
+      enabled: (_ctx, target) =>
+        props.ready && edit(target ?? currentTarget())?.kind === kind,
+      run: (_ctx, target) => {
+        const captured = target ?? currentTarget();
+        if (captured) startPicker(captured);
+      },
+    });
+  }
+  const pickTask = (choice: TaskPick) => {
+    const { target, source } = invocation.state;
+    if (!target) return;
+    const actions = props.actions, lifetime = controlSignal();
+    const current = props.model.state.sessionID;
+    const lastOnPage = !source && current === undefined &&
+      props.model.state.selected?.kind === "discovered" &&
+      props.model.discovered()?.count === 1;
+    const follow = choice.kind === "new" ||
+      target.origin !== "row" && current === target.sessionID || lastOnPage;
+    const title = target.title.trim().slice(0, MAX_SESSION_TITLE) || "Session";
+    const save = async () => {
+      const task = source
+        ? await actions.move?.({
+          id: source,
+          sessionID: target.sessionID,
+          destination: choice.kind === "new"
+            ? { ...choice, name: title }
+            : choice,
+        })
+        : choice.kind === "new"
+        ? await actions.addToNewTask?.(target.sessionID, title)
+        : choice.kind === "task"
+        ? await actions.addToTask?.(target.sessionID, choice.id)
+        : null;
+      if (lifetime.aborted) return;
+      if (!source && task) props.onAdded?.(task);
+      if (
+        follow &&
+        (choice.kind === "new" || props.model.state.sessionID === current)
+      ) {
+        if (
+          await props.onFollow?.(target) && choice.kind === "new" && task &&
+          !lifetime.aborted
+        ) {
+          nameEditor.start({ id: task.id, title: task.name });
+        }
+      } else if (!task && source && current === target.sessionID) {
+        await props.onFollow?.(target);
+      }
+    };
+    run(
+      save(),
+      source ? "Moving session" : "Adding to task",
+      source,
+      target.sessionID,
+    );
+  };
   const sessionTarget = (id: string, origin: "tab" | "chip" = "chip") => ({
     kind: "session",
     data: {
@@ -263,7 +346,11 @@ export default function ProjectTabs(props: {
     "task.session.new",
     () => props.onCreateSession(active()),
   );
-  const tabs = createMemo(() => props.model.tabs());
+  const taskTabs = createMemo(() => props.model.taskTabs());
+  const discovered = createMemo(() => props.model.discovered());
+  const trail = createMemo(() => props.model.trail());
+  const discoveredSelected = () =>
+    props.model.state.selected?.kind === "discovered";
   const separateTitle = createMemo(() => {
     const model = props.model, id = model.state.sessionID;
     const current = id
@@ -273,19 +360,15 @@ export default function ProjectTabs(props: {
       : undefined;
     // The open session's title belongs to the trail's last crumb; a
     // separate label is only for an open session outside the trail.
-    if (id && model.crumbs().some((crumb) => crumb.id === id)) return undefined;
+    if (id && trail().crumbs.some((crumb) => crumb.id === id)) return undefined;
     return current && model.selectedTitle() !== current ? current : undefined;
-  });
-  const trail = createMemo(() => {
-    tabs();
-    return props.model.trail();
   });
   const activeTabKey = createMemo(() =>
     JSON.stringify([
       props.project.sidecarId,
       props.project.directory,
       props.model.state.selected?.kind,
-      props.model.state.selected?.id,
+      active()?.id,
     ])
   );
   const title = (id: string) =>
@@ -331,7 +414,11 @@ export default function ProjectTabs(props: {
       class="otk-project-tabs"
       aria-label="Project tabs"
     >
-      <div class="otk-task-strip">
+      <div
+        class="otk-task-strip"
+        role="tablist"
+        aria-label="Tasks and discovered sessions"
+      >
         {props.projectChip ?? (
           <ProjectChip
             directory={props.project.directory}
@@ -342,8 +429,6 @@ export default function ProjectTabs(props: {
           axis="x"
           scrollbar="hidden"
           class="otk-task-list"
-          role="tablist"
-          aria-label="Tasks and active sessions"
           paging={{
             item: ".otk-tab",
             reveal: {
@@ -368,150 +453,129 @@ export default function ProjectTabs(props: {
             ),
           }}
         >
-          <For each={tabs()} keyed={(tab) => `${tab.kind}/${tab.id}`}>
+          <For each={taskTabs()} keyed={(tab) => tab.id}>
             {(tab) => {
-              const renaming = () =>
-                tab().kind === "phantom" &&
-                props.rename?.matches({
-                  sidecarId: props.project.sidecarId,
-                  sessionID: tab().id,
-                }, "tab");
-              const editing = () => renaming() && props.rename!.editing;
-              const Control = dynamic(() => editing() ? "div" : "button");
+              const editing = () => nameEditor.state.editing?.id === tab().id;
               let control: HTMLElement | undefined;
-              const selected = () =>
-                props.model.state.selected?.id === tab().id;
+              const selected = () => active()?.id === tab().id;
               const bindFocus = selectionFocus("tab", selected, () =>
                 editing() ? undefined : control);
-              const native = nativeAttributes(() => ({
-                onClick: () => {
-                  if (!editing()) {
-                    const value = tab();
-                    const taskID = value.kind === "task" ? value.id : undefined;
-                    run(
-                      select(value),
-                      "Changing session tabs",
-                      taskID,
-                      value.kind === "phantom" ? value.id : undefined,
-                    );
-                  }
-                },
-                onDblClick: () =>
-                  !editing() && tab().kind === "phantom" &&
-                  run(
-                    pin(tab().id),
-                    "Pinning session as task",
-                    undefined,
-                    tab().id,
-                  ),
-              }));
               return (
                 <div
                   class="otk-tab"
                   ref={[
                     bindFocus,
-                    contextTarget<SessionContextTarget | TaskContextTarget>(
-                      () =>
-                        tab().kind === "task"
-                          ? {
-                            kind: "task",
-                            data: {
-                              ...props.project,
-                              directory:
-                                tasks().find((task) => task.id === tab().id)
-                                  ?.directory ?? props.project.directory,
-                              taskID: tab().id,
-                            },
-                          }
-                          : sessionTarget(tab().id, "tab"),
+                    contextTarget<TaskContextTarget>(
+                      () => ({
+                        kind: "task",
+                        data: {
+                          ...props.project,
+                          directory:
+                            tasks().find((task) => task.id === tab().id)
+                              ?.directory ?? props.project.directory,
+                          taskID: tab().id,
+                        },
+                      }),
                     ),
                   ]}
                   data-kind={tab().kind}
-                  data-preview={String(tab().preview)}
                 >
-                  <Control
-                    ref={[native.ref, (node: HTMLElement) =>
-                      control = node]}
-                    type="button"
-                    role="tab"
-                    {...selection({
-                      class: "otk-tab-open " + (
-                        tab().kind === "phantom"
-                          ? sessionState(
-                            props.currentEntry?.(tab().id) ?? entry(tab().id),
-                          )
-                          : ""
-                      ) + (editing() ? " is-editing" : ""),
-                      kind: "selected",
-                      selected: selected(),
-                    })}
-                    data-otk-selection="horizontal"
-                    {...tooltip(
-                      tab().kind === "task"
-                        ? `Task ${tab().title} - switch to this task and open its session.`
-                        : `Session ${tab().title} - open this conversation.`,
-                    )}
-                    aria-label={tab().title || "Session"}
-                    data-tab={tab().id}
-                    data-status={sessionWorkStatus(
-                      props.model.entities(),
-                      entityKey("session", props.model.state.sessionID ?? ""),
-                    )}
-                    data-open-session={!separateTitle() &&
-                        props.model.state.selected?.id === tab().id
-                      ? props.model.state.sessionID
-                      : undefined}
-                    {...native.attributes}
-                  >
-                    <SelectionContent
-                      class="otk-session-selection"
-                      leading={
-                        <StatusLight
-                          small
-                          dependencies={tab().dependencies}
-                          state={lamp(
-                            props.model.entities(),
-                            props.model.tabEntityKey(tab()),
-                          )}
+                  <Show
+                    when={!editing()}
+                    fallback={
+                      <div class="otk-tab-open is-editing">
+                        <TitleEditor
+                          owner={nameEditor}
+                          label="Rename task"
+                          maxLength={MAX_SESSION_TITLE}
                         />
-                      }
+                      </div>
+                    }
+                  >
+                    <button
+                      ref={(node) =>
+                        control = node}
+                      type="button"
+                      role="tab"
+                      {...selection({
+                        class: "otk-tab-open",
+                        kind: "selected",
+                        selected: selected(),
+                      })}
+                      data-otk-selection="horizontal"
+                      {...tooltip(
+                        `Task ${tab().title} - switch to this task and open its session.`,
+                      )}
+                      aria-label={tab().title || "Session"}
+                      data-tab={tab().id}
+                      data-status={sessionWorkStatus(
+                        props.model.entities(),
+                        entityKey("session", props.model.state.sessionID ?? ""),
+                      )}
+                      data-open-session={!separateTitle() && selected()
+                        ? props.model.state.sessionID
+                        : undefined}
+                      onClick={() =>
+                        run(select(tab()), "Changing session tabs", tab().id)}
                     >
-                      <span class="otk-tab-text">
-                        <span class="otk-control-label otk-tab-title">
-                          <Show
-                            when={editing()}
-                            fallback={
-                              <TitleLabel
-                                pending={renaming()
-                                  ? props.rename!.state.pendingTitle
-                                  : undefined}
-                              >
-                                {tab().title || "Session"}
-                              </TitleLabel>
-                            }
-                          >
-                            <TitleEditor
-                              owner={props.rename!}
-                              label="Rename session"
-                              maxLength={MAX_SESSION_TITLE}
-                            />
-                          </Show>
+                      <SelectionContent
+                        class="otk-session-selection"
+                        leading={
+                          <StatusLight
+                            small
+                            dependencies={tab().dependencies}
+                            state={lamp(tab().lamp)}
+                          />
+                        }
+                      >
+                        <span class="otk-tab-text">
+                          <span class="otk-control-label otk-tab-title">
+                            <TitleLabel>{tab().title || "Task"}</TitleLabel>
+                          </span>
                         </span>
-                        <Show when={tab().preview}>
-                          <MetaRow whole intrinsic class="otk-tab-meta">
-                            <MetaItem rank={1}>
-                              <span class="otk-preview-label">Preview</span>
-                            </MetaItem>
-                          </MetaRow>
-                        </Show>
-                      </span>
-                    </SelectionContent>
-                  </Control>
+                      </SelectionContent>
+                    </button>
+                  </Show>
                 </div>
               );
             }}
           </For>
         </ScrollRegion>
+        <Show when={discovered()}>
+          {(tab) => (
+            <div class="otk-tab is-discovered" data-kind="discovered">
+              <button
+                type="button"
+                role="tab"
+                {...selection({
+                  class: "otk-tab-open",
+                  kind: "selected",
+                  selected: discoveredSelected(),
+                })}
+                data-otk-selection="horizontal"
+                data-tab={DISCOVERED_TAB}
+                {...tooltip(
+                  "Discovered - sessions OTK found that aren't in a task.",
+                )}
+                onClick={() =>
+                  run(select(tab()), "Opening Discovered sessions")}
+              >
+                <SelectionContent
+                  leading={
+                    <StatusLight
+                      small
+                      dependencies={tab().dependencies}
+                      state={lamp(tab().lamp)}
+                    />
+                  }
+                >
+                  <span class="otk-discovered-label">Discovered</span>
+                  <ChromeMeta>{tab().count}</ChromeMeta>
+                </SelectionContent>
+              </button>
+            </div>
+          )}
+        </Show>
         <Show when={props.ready}>
           <Show when={separateTitle()}>
             {(title) => (
@@ -539,8 +603,66 @@ export default function ProjectTabs(props: {
         <div class="otk-topbar-end">{props.displayMenu}</div>
         {props.trailing}
       </div>
-      <div class="otk-breadcrumb-row">
+      <div
+        class="otk-breadcrumb-row"
+        data-trail-kind={discoveredSelected() ? "discovered" : "task"}
+        ref={(node) => pickerAnchor = node}
+      >
+        <div class="otk-crumb-primary">
+          <Show when={props.ready && !discoveredSelected()}>
+            <ActionButton
+              class="otk-icon-button otk-new-session"
+              label={newSessionLabel()}
+              tooltip={hints.title("session.new", newSessionLabel())}
+              action={action(() =>
+                run(createSession(), "Creating session", active()?.id)
+              )}
+            >
+              <PlusIcon />
+            </ActionButton>
+          </Show>
+          <Show
+            when={props.ready && discoveredSelected() &&
+              edit(currentTarget())?.kind === "add"}
+          >
+            <ActionButton
+              class="otk-crumb-add"
+              tooltip="Add to task - move this session and its helpers into a task."
+              ref={(element) => addAnchor = element}
+              action={action(() => startPicker(currentTarget()!, addAnchor))}
+            >
+              <AddToTaskIcon /> {ADD_TO_TASK}
+            </ActionButton>
+          </Show>
+        </div>
         <nav class="otk-task-crumbs" aria-label="Task sessions">
+          <Show when={discoveredSelected()}>
+            <Show
+              when={props.model.state.sessionID}
+              fallback={
+                <span
+                  ref={discoveredPageLocation.ref}
+                  {...discoveredPageLocation.attributes}
+                >
+                  Discovered sessions
+                </span>
+              }
+            >
+              <ActionButton
+                class="otk-discovered-crumb"
+                tooltip="Discovered sessions - return to the session list."
+                action={action(() =>
+                  run(
+                    Promise.resolve(props.onSelectDiscovered?.(true)),
+                    "Opening Discovered sessions",
+                  )
+                )}
+              >
+                Discovered sessions
+              </ActionButton>
+              <ChevronIcon />
+            </Show>
+          </Show>
           <TaskTrail
             model={trail()}
             selected={props.model.state.sessionID}
@@ -554,21 +676,6 @@ export default function ProjectTabs(props: {
           />
         </nav>
         <MetaRow whole intrinsic class="otk-context-fit">
-          <Show when={props.ready}>
-            <MetaItem rank={2}>
-              <button
-                type="button"
-                class="otk-new-session"
-                {...tooltip(
-                  "New session - start a conversation in the current project.",
-                )}
-                onClick={() =>
-                  run(createSession(), "Creating session", active()?.id)}
-              >
-                <PlusIcon /> Session
-              </button>
-            </MetaItem>
-          </Show>
           <MetaItem rank={1}>
             <output
               class="otk-context-meter"
@@ -622,15 +729,15 @@ export default function ProjectTabs(props: {
           </MetaItem>
         </MetaRow>
       </div>
-      <Show
-        when={props.rename?.state.editing?.origin === "tab" &&
-          props.rename.state.editing.sidecarId === props.project.sidecarId &&
-          props.rename.state.error}
-      >
-        <div class="otk-crumb-feedback">
-          <TitleFeedback owner={props.rename!} id={crumbFeedbackID} />
-        </div>
-      </Show>
+      <TaskPicker
+        project={props.projectTitle ?? folderName(props.project.directory)}
+        tasks={taskTabs()}
+        discovered={discovered()}
+        sourceTask={invocation.state.source}
+        control={(value) => picker = value}
+        onClose={invocation.close}
+        onPick={pickTask}
+      />
       <Show
         when={props.rename?.state.invalid &&
           trail().crumbs.some((crumb) =>

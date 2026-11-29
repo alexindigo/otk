@@ -34,7 +34,7 @@ test.describe("project catalog", () => {
     const loading = hero.and(page.locator('[data-signal="loading"]'));
     const rest = hero.and(page.locator('[data-signal="rest"]'));
     const start = rest.getByRole("status");
-    const group = page.getByRole("heading", { name: "Not in a task" });
+    const group = page.getByRole("heading", { name: "Discovered" });
 
     await openSession(state, page, session);
     // The catalog can keep indexing after the first list is already reusable.
@@ -127,7 +127,7 @@ test.describe("project catalog", () => {
     }
     frames.release();
     await expect(start).toHaveText(
-      "No sessions yet. Start one with + Session.",
+      "No sessions yet. Start a new session.",
     );
     await expect.poll(plays).toEqual([]);
     await expect(field).not.toHaveCSS("background-color", tint);
@@ -256,7 +256,7 @@ test.describe("project catalog", () => {
       );
     }
     await openSession(state, page, "tstv1-atmosphera");
-    await expect(page.locator("[data-kind=phantom]").first()).toBeVisible();
+    await expect(page.locator("[data-tab=discovered]")).toBeVisible();
     await activity(state, "tstv1-atmosphera", "release");
     await page.locator(".otk-discovered-toggle").click();
     await expect(row(empty)).toBeVisible();

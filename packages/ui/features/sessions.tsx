@@ -37,6 +37,7 @@ export function registerSessionsPanel(
             return (
               <ProjectSessions
                 project={project}
+                discovered={shell.discovered?.(project)}
                 now={shell.now()}
                 disclosure={shell.disclosures}
                 holdOrder={() => shell.holdTaskOrder?.(project) ?? (() => {})}
@@ -58,11 +59,6 @@ export function registerSessionsPanel(
                   )}
                 onOpen={(entry) =>
                   commands.run("session.open-target", {
-                    sidecarId: entry.sidecarId,
-                    sessionID: entry.id,
-                  })}
-                onPin={(entry) =>
-                  commands.run("session.pin", {
                     sidecarId: entry.sidecarId,
                     sessionID: entry.id,
                   })}

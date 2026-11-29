@@ -24,7 +24,9 @@ function parallelTrail(path: string, source: string): boolean {
       node.type === "ImportDeclaration" &&
       node.specifiers.some((s) =>
         s.type === "ImportSpecifier" &&
-        ["buildTrail", "taskBreadcrumbs"].includes(property(s.imported) ?? "")
+        ["buildTrail", "createTrail", "taskBreadcrumbs"].includes(
+          property(s.imported) ?? "",
+        )
       ) &&
       !path.endsWith("/client/tabs.ts")
     ) return true;
@@ -36,7 +38,7 @@ function parallelTrail(path: string, source: string): boolean {
         .includes(property(node.callee) ?? "")
     ) return true;
   }
-  return /(?:function|const)\s+(?:buildTrail|groupBreadcrumbs|taskBreadcrumbs|runningDescendants)\b/
+  return /(?:function|const)\s+(?:buildTrail|createTrail|groupBreadcrumbs|taskBreadcrumbs|runningDescendants)\b/
     .test(source) ||
     /(?:cachedCrumbs|cachedPath|cachedFamily|cachedWorking)\s*=\s*\[/.test(
       source,
@@ -68,6 +70,12 @@ Deno.test("trail ownership guard rejects parallel builders and accepts borrowed 
     ),
   );
   assert(parallelTrail("packages/ui/other.ts", "function buildTrail() {}"));
+  assert(
+    parallelTrail(
+      "packages/ui/other.ts",
+      'import { createTrail as renamed } from "@otk/client"',
+    ),
+  );
   assert(
     parallelTrail(
       "packages/ui/other.ts",
@@ -119,7 +127,7 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
   }
   assertEquals(violations, []);
   const tabs = await Deno.readTextFile("packages/client/tabs.ts");
-  assert(tabs.includes("buildTrail("));
+  assert(tabs.includes("const publishTrail = createTrail()"));
   const ui = await Deno.readTextFile("packages/ui/components/ProjectTabs.tsx");
   assert(ui.includes("props.model.trail()"));
   const renderer = await Deno.readTextFile(

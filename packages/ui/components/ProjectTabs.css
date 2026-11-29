@@ -43,22 +43,13 @@
   padding: 0;
   text-align: left;
 }
-.otk-tab[data-kind=phantom] .otk-tab-open:not(.is-selected) {
-  color: var(--otk-fg-3);
-  font-style: italic;
-}
-.otk-preview-label {
-  font-size: var(--text-meta);
-  color: var(--otk-fg-3);
-  font-style: normal;
-}
 .otk-topbar-end {
   margin-left: auto;
   flex: none;
 }
 .otk-breadcrumb-row {
   display: grid;
-  grid-template-columns: minmax(min-content, 1fr) minmax(0, max-content);
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content);
   container: otk-session-header / inline-size;
   min-height: var(--row-compact);
   padding: 0 var(--lane-gutter);
@@ -69,11 +60,20 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
 }
-.otk-new-session {
+.otk-crumb-primary:empty {
+  display: none;
+}
+.otk-crumb-primary:empty + .otk-task-crumbs {
+  grid-column: 1 / 3;
+}
+.otk-crumb-add {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
   color: var(--otk-fg-3);
+  white-space: nowrap;
+  padding-inline: var(--space-2);
+  min-block-size: var(--row-compact);
 }
 .otk-context-meter {
   color: var(--otk-fg-3);
@@ -90,6 +90,9 @@
 /* Reserve room for the trail by yielding usage items as complete values. */
 @container otk-session-header (inline-size < 32em) {
   .otk-context-meter .otk-context-bar {
+    display: none;
+  }
+  .otk-breadcrumb-row[data-trail-kind=discovered] > .otk-context-fit {
     display: none;
   }
 }
@@ -142,6 +145,35 @@
   flex: 1 1 auto;
   min-inline-size: 0;
 }
-.otk-tab-meta {
-  justify-self: end;
+.otk-tab.is-discovered {
+  flex: none;
+  min-inline-size: 0;
+  margin-inline-start: var(--chrome-inset);
+  font-size: var(--text-meta);
+  white-space: nowrap;
+}
+.otk-tab.is-discovered .otk-tab-open {
+  --selection-padding: 0 var(--space-2);
+  color: var(--otk-fg-3);
+  font-size: inherit;
+}
+.otk-tab.is-discovered .otk-tab-open:is(:hover, .is-selected) {
+  color: var(--otk-fg);
+}
+.otk-task-crumbs:has(.otk-discovered-crumb) {
+  grid-template-columns: max-content auto minmax(0, 1fr);
+}
+.otk-discovered-crumb {
+  white-space: nowrap;
+  color: inherit;
+  line-height: var(--row-compact);
+}
+.otk-discovered-crumb.is-current {
+  color: var(--otk-fg);
+}
+.otk-task-crumbs > svg,
+.otk-crumb-add > svg {
+  inline-size: var(--icon-compact);
+  block-size: var(--icon-compact);
+  flex: none;
 }

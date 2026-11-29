@@ -17,7 +17,6 @@ export default function DeletedSession(props: {
   recoveries?: readonly DraftRecovery[];
   retained?: { owner: string; value: string }[];
   copy(): void;
-  remove?: () => void;
   close?: () => void;
 }): import("solid-js").Element {
   return (
@@ -83,15 +82,6 @@ export default function DeletedSession(props: {
         >
           Copy title
         </button>
-        <Show when={props.remove}>
-          <button
-            {...tooltip("Deleted session - remove its entry from this task.")}
-            type="button"
-            onClick={() => props.remove?.()}
-          >
-            Remove from task
-          </button>
-        </Show>
         <Show when={props.close}>
           <button
             {...tooltip(

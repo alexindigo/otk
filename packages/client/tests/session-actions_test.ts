@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
+import { assertEquals, assertMatch, assertRejects } from "@std/assert";
 import * as client from "@otk/client";
 import { entityKey, type PromptPart } from "@otk/protocol";
 import {
@@ -8,7 +8,6 @@ import {
   shellInfo,
   shellTask,
 } from "./shell-fixture.ts";
-import { fixtureEntries } from "./supervision-fixture.ts";
 
 Deno.test("revert RPC never starts capture; preservation still precedes every shared submission and Compact", async () => {
   const f = shellFixture(), events: string[] = [];
@@ -395,14 +394,14 @@ Deno.test("non-phantom session rename captures the target server and uses act wi
   f.resources.stop();
 });
 
-Deno.test("renaming a phantom promotes once with the captured new name and retains idle seen membership after reload", async () => {
+Deno.test("renaming a discovered session does not create a task or steal a newer selection", async () => {
   const f = shellFixture(), actions = client.createSessionActions(f);
   const root = { ...shellEntry("renamed"), status: "busy" as const };
   f.entries("local", [root, shellEntry("other")]);
   const project = { sidecarId: "local", directory: "/p" };
   const tabs = f.resources.tabs(project);
   tabs.observeSelection(root.id);
-  assertEquals(tabs.state.selected, { kind: "legacy", id: root.id });
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: root.id });
   assertEquals(tabs.taskFor(root.id), undefined);
   const held = Promise.withResolvers<unknown>();
   const entered = Promise.withResolvers<void>();
@@ -439,33 +438,10 @@ Deno.test("renaming a phantom promotes once with the captured new name and retai
         sessionID: root.id,
         title: "New task name",
       }],
-      ["local", "tasks.promote", { sessionID: root.id, name: "New task name" }],
     ],
   );
   assertEquals(tabs.state.sessionID, "other");
-  assert(persisted);
-  const restored = client.createTabs(() => {
-    throw Error("No further promotion");
-  });
-  restored.update({
-    directory: "/p",
-    entries: fixtureEntries([{ ...root, status: "idle" as const }], [
-      persisted,
-    ]),
-    inbox: {
-      projects: [],
-      tasks: [persisted],
-      seen: { [root.id]: 20 },
-      finishes: { [root.id]: 20 },
-      pathTemplates: [],
-    },
-  });
-  assertEquals(
-    restored.tabs().map((tab) => [tab.kind, tab.title, tab.status]),
-    [["task", "New task name", "none"]],
-  );
-  assertEquals(restored.taskFor(root.id)?.id, "persisted");
-  restored.stop();
+  assertEquals(persisted, undefined);
   f.resources.stop();
 });
 
@@ -725,7 +701,11 @@ Deno.test("session actions prompt captures invocation target and enters submissi
   f.session.state.selection = { sidecarId: "remote", sessionID: "newer" };
   held.resolve(undefined);
   await sending;
-  // The native Send and visit settle while legacy persistence is still held.
+  for (
+    let i = 0;
+    i < 12 && !f.calls.some((call) => call[1] === "projects.visit");
+    i++
+  ) await Promise.resolve();
   assertEquals(f.calls, [
     ["remote", "history.attachments", {
       refs: [{ messageID: "m", partID: "foreign" }],
@@ -760,7 +740,6 @@ Deno.test("session actions prompt captures invocation target and enters submissi
       variant: "high",
     }],
     ["local", "projects.visit", { directory: "/p", active: true }],
-    ["local", "tasks.promote", { sessionID: "selected", name: "selected" }],
   ]);
   promotion.resolve(shellTask("task", ["selected"]));
   f.resources.stop();

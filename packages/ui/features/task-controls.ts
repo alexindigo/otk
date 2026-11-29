@@ -11,7 +11,10 @@ export function createTaskControls(ports: {
     options: { taskID?: string },
   ): void;
   signal: AbortSignal;
-  actions(): TaskActions;
+  actions(): Pick<
+    TaskActions,
+    "create" | "rename" | "reorder" | "close" | "add"
+  >;
   model(): ClientTabs;
   tasks(): readonly TaskRecord[];
   project?(): { sidecarId: string; directory: string };

@@ -8,6 +8,7 @@ import type {
   Supervision,
 } from "@otk/protocol";
 import {
+  discoveredRootID,
   entityKey,
   projectSessionHierarchy,
   publishedTaskGroups,
@@ -202,6 +203,39 @@ export function fixtureSnapshot(
   >[],
 ): InboxSnapshot {
   const projection = projected(entries, value);
+  const hierarchy = projectSessionHierarchy(entries, value.tasks);
+  const discovered = new Map<
+    string,
+    { roots: number; members: EntityState[] }
+  >();
+  for (const entry of entries) {
+    const node = hierarchy.get(entry.id),
+      entity = projection.entities[entityKey("session", entry.id)];
+    const root = discoveredRootID(node);
+    if (!root || !node?.rootDirectory || !entity || entry.deleted) continue;
+    const id = taskEntityID("discovered", node.rootDirectory);
+    const group = discovered.get(id) ?? { roots: 0, members: [] };
+    group.roots += Number(root === entry.id);
+    group.members.push(entity);
+    discovered.set(id, group);
+  }
+  for (const [id, { roots, members }] of discovered) {
+    const state = rollupStatus(...members.map((entity) => entity.state));
+    const dependencies = members.reduce(
+      (sum, entity) => sum + (entity.dependencies ?? 0),
+      0,
+    );
+    projection.entities[entityKey("task", id)] =
+      value.entities?.[entityKey("task", id)] ?? {
+        kind: "task",
+        id,
+        state,
+        previous: state,
+        dependencies,
+        discovered: { roots, members: members.length },
+        counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+      };
+  }
   const directories = new Set([
     ...entries.map((e) => e.directory),
     ...value.tasks.map((t) => t.directory),

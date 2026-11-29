@@ -32,7 +32,7 @@ test("sessions.task-hierarchy-filter-preview-draft-promotion-and-reload", {
     title: "Execution",
     ids: ["tstv1-otk", "tstv1-helper", "tstv1-nested"],
   }, {
-    title: "Not in a task",
+    title: "Discovered",
     ids: ["tstv1-finished", "tstv1-preview", "tstv1-blocked"],
   }]);
   await expect(
@@ -64,11 +64,10 @@ test("sessions.task-hierarchy-filter-preview-draft-promotion-and-reload", {
   );
   await search.fill("");
   await page.locator("[data-session=tstv1-preview]").click();
-  await expect(
-    page.locator("[data-tab=tstv1-preview]").locator(
-      "xpath=ancestor::*[contains(@class,'otk-tab')][1]",
-    ),
-  ).toHaveAttribute("data-preview", "true");
+  await expect(page.locator("[data-tab=discovered]")).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   await expect(page.locator(".otk-messages")).toContainText(
     "Transcript for preview",
   );
@@ -81,7 +80,9 @@ test("sessions.task-hierarchy-filter-preview-draft-promotion-and-reload", {
     "Keep this draft",
   );
   await page.locator("textarea[name=prompt]").fill("");
-  await page.locator("[data-session=tstv1-preview]").dblclick();
+  await page.getByRole("button", { name: "Add to task", exact: true }).click();
+  await page.getByRole("button", { name: "New task...", exact: true }).click();
+  await page.locator(".otk-tab input").press("Enter");
   await expect(
     page.locator(".otk-tab[data-kind=task]").filter({
       hasText: "Idle preview",

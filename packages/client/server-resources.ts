@@ -45,11 +45,17 @@ import { createProviderControls, type ProviderControls } from "./providers.ts";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
 import { createTaskActions, type TaskActions } from "./task-actions.ts";
-import { createSessionTree, type SessionListRow } from "./session-tree.ts";
+import {
+  createSessionTree,
+  discoveredSessionRows,
+  type SessionListRow,
+} from "./session-tree.ts";
+import { lamp } from "./entity-state.ts";
 import {
   createCatalogCodecs,
   entityKey,
   entityRetainsVisibility,
+  taskEntityID,
 } from "@otk/protocol";
 import {
   type ClientDirectoryCatalogs,
@@ -104,6 +110,7 @@ export interface ServerResources {
     project: ProjectSelection,
     rows: readonly string[],
     query?: string,
+    surface?: "sessions" | "discovered",
   ): void;
   historyNeighbors(neighbors: readonly Selection[]): void;
   retainSessionReference(sidecarId: string, sessionID: string): () => void;
@@ -170,6 +177,7 @@ export interface ServerResources {
   sessionCollection(project: ProjectSelection, query?: string): {
     state: CollectionState;
     rows: SessionListRow[];
+    discoveredRows: SessionListRow[];
     progress: ProgressDisplay;
   };
   projectsReady(): boolean;
@@ -412,9 +420,15 @@ export function createServerResources(o: {
   let historyNeighbors: readonly Selection[] = [];
   const sessionReferences = new Map<string, Map<string, number>>();
   let referenceViewPending = false;
-  let rowDemand:
-    | { project: ProjectSelection; rows: string[]; query: string }
-    | undefined;
+  const rowDemands = new Map<"sessions" | "discovered", {
+    project: ProjectSelection;
+    rows: string[];
+    query: string;
+  }>();
+  const projectDemands = (p: ProjectSelection) =>
+    [...rowDemands.values()].filter(({ project }) =>
+      project.sidecarId === p.sidecarId && project.directory === p.directory
+    );
   const listOwners = new Map<string, ReturnType<typeof createSessionLists>>();
   const listOwner = (id: string) => {
     let owner = listOwners.get(id);
@@ -465,16 +479,14 @@ export function createServerResources(o: {
   }>();
   const listContext = (p: ProjectSelection) => {
     const input = tabInput(p);
+    const rowIDs = [...new Set(projectDemands(p).flatMap(({ rows }) => rows))];
     const scope = JSON.stringify([
       selected?.sidecarId === p.sidecarId ? selected.sessionID : null,
       visible?.project.sidecarId === p.sidecarId &&
         visible.project.directory === p.directory
         ? [visible.sessions, crumbs]
         : null,
-      rowDemand?.project.sidecarId === p.sidecarId &&
-        rowDemand.project.directory === p.directory
-        ? rowDemand.rows
-        : null,
+      rowIDs,
     ]);
     const previous = listContexts.get(input);
     if (previous?.scope === scope) return previous.values;
@@ -494,12 +506,7 @@ export function createServerResources(o: {
     ) {
       for (const id of [...visible.sessions, ...crumbs]) required.add(id);
     }
-    if (
-      rowDemand?.project.sidecarId === p.sidecarId &&
-      rowDemand.project.directory === p.directory
-    ) {
-      for (const id of rowDemand.rows) required.add(id);
-    }
+    for (const id of rowIDs) required.add(id);
     for (const entry of candidates) {
       const member = entry.hierarchy?.membership;
       if (
@@ -543,11 +550,7 @@ export function createServerResources(o: {
   const sendView = () => {
     for (const sidecar of sidecars.state.list) {
       const active = sidecar.id === visible?.project.sidecarId;
-      const rows = active && visible &&
-          rowDemand?.project.sidecarId === sidecar.id &&
-          rowDemand.project.directory === visible.project.directory
-        ? rowDemand
-        : undefined;
+      const demands = active && visible ? projectDemands(visible.project) : [];
       sidecars.connection(sidecar.id).view({
         directory: active ? visible?.project.directory : undefined,
         selected: sidecar.id === selected?.sidecarId
@@ -556,14 +559,14 @@ export function createServerResources(o: {
           ? visible?.sessions[0]
           : undefined,
         crumbs: active ? crumbs : [],
-        rows: rows?.rows ?? [],
+        rows: [...new Set(demands.flatMap(({ rows }) => rows))],
         references: [...(sessionReferences.get(sidecar.id)?.keys() ?? [])]
           .sort(),
         historyNeighbors: historyNeighbors.length
           ? historyNeighbors.filter((target) => target.sidecarId === sidecar.id)
             .map((target) => target.sessionID)
           : undefined,
-        query: rows?.query,
+        query: demands.at(-1)?.query,
       });
     }
   };
@@ -889,10 +892,24 @@ export function createServerResources(o: {
       };
       rowFacts.set(rows, facts);
     }
+    const visible = answered ? rows : facts.beforeAnswer;
     return {
       state: collectionState(answered, tasksKnown ? facts.count : 0),
       // The synthetic heading is not evidence of an empty ungrouped list.
-      rows: answered ? rows : facts.beforeAnswer,
+      rows: visible,
+      get discoveredRows() {
+        const fact = (id: string) => projectOwner(p.sidecarId).entry(id);
+        return discoveredSessionRows(visible, (id) => ({
+          status: lamp(
+            input.entities,
+            entityKey(
+              "task",
+              taskEntityID("session", fact(id)?.hierarchy?.rootID ?? id),
+            ),
+          ),
+          time: fact(id)?.timeUpdated ?? 0,
+        }));
+      },
       progress: owner.progress(lists.find((page) => page.loading) ?? lists[0]),
     };
   };
@@ -1168,16 +1185,25 @@ export function createServerResources(o: {
         }
       };
     },
-    visibleRows(project, rows, query = "") {
+    visibleRows(project, rows, query = "", surface = "sessions") {
       const next = {
         project,
         rows: [...rows].filter((id) => !id.startsWith("heading:")),
         query,
       };
-      if (JSON.stringify(next) === JSON.stringify(rowDemand)) return;
-      rowDemand = next;
+      if (JSON.stringify(next) === JSON.stringify(rowDemands.get(surface))) {
+        return;
+      }
+      if (!next.rows.length && !rowDemands.has(surface)) return;
+      if (next.rows.length) rowDemands.set(surface, next);
+      else rowDemands.delete(surface);
       sendView();
-      listOwner(project.sidecarId).activate(listInputs(project, query));
+      listOwner(project.sidecarId).activate([
+        ...listInputs(project, query),
+        ...projectDemands(project).flatMap((demand) =>
+          listInputs(project, demand.query)
+        ),
+      ]);
       for (const list of listsFor(project, query)) {
         listOwner(project.sidecarId).viewport(
           list,

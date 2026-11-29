@@ -336,8 +336,11 @@ test.describe("task and session chrome", () => {
           expect(values.find((v) => v.id === task.id)?.selected).toBe(true);
           if (size === 28) await shot(page, info, "chrome-" + theme);
           for (const v of values) {
+            // D92 pads the whole pinned control horizontally; the lamp still
+            // uses the same square slot and is centered vertically.
+            const gaps = v.id === "discovered" ? v.gaps.slice(1) : v.gaps;
             expect.soft(
-              Math.max(...v.gaps) - Math.min(...v.gaps),
+              Math.max(...gaps) - Math.min(...gaps),
               JSON.stringify(v),
             ).toBeLessThanOrEqual(1);
             expect.soft(v.slot[0], JSON.stringify(v)).toBe(v.controlHeight);

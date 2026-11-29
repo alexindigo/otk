@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Element, Show } from "solid-js";
+import { createMemo, type Element, Show } from "solid-js";
 import {
   type ActionControl,
   type ContextTarget,
   hashFor,
+  lamp,
   type SessionRename,
+  type TaskCrumb,
   type TrailCrumb,
   type TrailModel,
 } from "@otk/client";
@@ -56,7 +58,23 @@ export default function TaskTrail(props: {
       </span>
     );
   };
-  const rows = () => breadcrumbRows(props.model.crumbs);
+  // StatusLight reserves its full box for every state. Only the live control
+  // reads paint; the measure frames and fit/reveal inputs borrow stable rows.
+  const rows = createMemo(
+    () =>
+      breadcrumbRows(
+        props.model.crumbs.map(({ status: _, ...crumb }) => crumb),
+      ),
+    {
+      equals: (a, b) =>
+        a.length === b.length && a.every((row, at) => {
+          const next = b[at];
+          return row.id === next.id && row.kind === next.kind &&
+            row.helper === next.helper && row.external === next.external &&
+            row.depth === next.depth;
+        }),
+    },
+  );
   const separator = (first: boolean) => (
     <Show when={!first}>
       <span class="otk-trail-separator" aria-hidden="true">
@@ -64,21 +82,37 @@ export default function TaskTrail(props: {
       </span>
     </Show>
   );
-  const place = (row: TrailCrumb) =>
+  const place = (row: TaskCrumb) =>
     location({
       class: "otk-trail-session otk-session-crumb",
       current: row.id === props.selected,
     });
-  const crumbContent = (row: () => TrailCrumb, title: Element) => (
+  const liveCrumb = (row: TaskCrumb) => {
+    const crumb = props.model.crumbs[row.depth];
+    return crumb?.id === row.id ? crumb : undefined;
+  };
+  const crumbContent = (
+    row: () => TaskCrumb,
+    title: Element,
+    measure = false,
+  ) => (
     <>
-      <StatusLight small state={row().status} />
+      {measure
+        ? <StatusLight small state={lamp(undefined)} />
+        : (
+          <Show when={liveCrumb(row())}>
+            {(crumb: () => TrailCrumb) => (
+              <StatusLight small state={crumb().status} />
+            )}
+          </Show>
+        )}
       {title}
     </>
   );
   // Keep reads inside the mounted label: the fit snapshot can refresh during
   // a pointer gesture without replacing the browser's pressed text node.
   const label = (
-    row: () => TrailCrumb,
+    row: () => TaskCrumb,
     compact: () => boolean,
     measure = false,
   ) =>
@@ -104,8 +138,9 @@ export default function TaskTrail(props: {
           </Show>
         </TitleLabel>
       </span>,
+      measure,
     );
-  const measure = (row: TrailCrumb & { first: boolean }, compact: boolean) => {
+  const measure = (row: TaskCrumb & { first: boolean }, compact: boolean) => {
     const readRow = () => row;
     const readCompact = () => compact;
     return (
@@ -126,7 +161,7 @@ export default function TaskTrail(props: {
           </div>
         )}
       </Show>
-      <OverflowRow<TrailCrumb & { key: string; first: boolean }>
+      <OverflowRow<TaskCrumb & { key: string; first: boolean }>
         singleLine
         items={rows()}
         required={rows().map((row) => row.id)}
