@@ -700,6 +700,9 @@ export class BrowserV2Native implements BrowserNative {
   listSessions(limit = 20) {
     return this.sessionList<{ id: string }>(`/session?limit=${limit}`);
   }
+  readyDirectory(directory: string): Promise<void> {
+    return this.native.readyDirectory(directory);
+  }
   readSession(id: string) {
     return this.request(`/session/${id}`);
   }

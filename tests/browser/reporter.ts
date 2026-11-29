@@ -7,7 +7,7 @@ import type {
   TestCase,
   TestResult,
 } from "@playwright/test/reporter";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { outcome } from "../../scripts/tests/report.ts";
@@ -16,6 +16,34 @@ import {
   validateSmoke,
 } from "../../scripts/tests/selection.ts";
 import quarantine from "./quarantine.json" with { type: "json" };
+
+function optionalText(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return "";
+  }
+}
+
+/** Include every owned controller, even if startup failed before it had a lease. */
+function nativeStartup(root: string): string {
+  const name = "native-startup.json";
+  const records = optionalText(join(root, "units.jsonl")).trim().split("\n")
+    .filter(Boolean).flatMap((line) => {
+      const owned = JSON.parse(line) as { unit: string; root: string };
+      if (!owned.root.startsWith(root + "/")) {
+        throw new Error(`Foreign controller root for ${owned.unit}`);
+      }
+      return optionalText(join(owned.root, "native-startup.jsonl")).trim()
+        .split("\n").filter(Boolean).map((record) => ({
+          ...JSON.parse(record),
+          controller: owned.root.slice(root.length + 1),
+        }));
+    });
+  writeFileSync(join(root, name), JSON.stringify(records, null, 2));
+  return name;
+}
 
 export default class Outcomes implements Reporter {
   private tests: TestCase[] = [];
@@ -115,6 +143,7 @@ export default class Outcomes implements Reporter {
           selection: process.env.OTK_TEST_SELECTION,
           status: result.status,
           collectionError: this.invalid,
+          nativeStartup: nativeStartup(root),
           counts,
           rows,
         },
