@@ -12,6 +12,20 @@ import termios
 import time
 
 name, port = sys.argv[1:]
+local_server = f"0100007F:{int(port):04X}"
+
+
+def server_connected():
+    # Observe the connection from inside the container's network namespace.
+    # The host's published port is independent of this private loopback port.
+    tcp = subprocess.check_output(["podman", "exec", name, "cat", "/proc/net/tcp"], text=True)
+    for line in tcp.splitlines()[1:]:
+        _, local, peer, state, *_ = line.split()
+        if local == local_server and peer.startswith("0100007F:") and state == "01":
+            return True
+    return False
+
+
 child, master = pty.fork()
 if not child:
     os.execvp("podman", ["podman", "exec", "-it", "-e", "TERM=xterm-256color", name, "opencode"])
@@ -29,9 +43,7 @@ try:
                 if error.errno != errno.EIO:
                     raise
                 break
-        if b"\x1b[?1049h" in screen and subprocess.check_output(
-            ["ss", "-Htn", "state", "established", "sport", "=", f":{port}"]
-        ).strip():
+        if b"\x1b[?1049h" in screen and server_connected():
             connected = True
             break
     if not connected:

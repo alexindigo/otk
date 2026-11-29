@@ -17,6 +17,7 @@ import { SHIPPED_TEMPLATE } from "../templates.ts";
 import { createDockerHarness } from "../harness.ts";
 import { DockerInstance, dockerPaths } from "../instance.ts";
 import type { PodmanRunner } from "../podman.ts";
+import { launchFingerprint, saveSnapshot } from "../snapshot.ts";
 
 const newID = "a".repeat(64);
 const oldID = "b".repeat(64);
@@ -26,6 +27,7 @@ const info = (version = "2.2.6") => Response.json({ version, pid: 1 });
 const sink = {} as HarnessSink;
 const binaries = { opencode: "/verified/opencode", claude: "/verified/claude" };
 const releases = () => Promise.resolve(binaries);
+const published = (port = 41414) => ok(`127.0.0.1:${port}`);
 
 Deno.test("docker detaches and reattaches without another run", () =>
   withFixture(async ({ config, paths }) => {
@@ -35,10 +37,10 @@ Deno.test("docker detaches and reattaches without another run", () =>
     let env: string[] = [];
     const ports = {
       releases,
-      choosePort: () => 41414,
       fetcher: () => Promise.resolve(info()),
       runner: (async (args) => {
         calls.push(args[0]);
+        if (args[0] === "port") return published();
         if (args[1] === "exists") return launched ? ok() : failed("", 1);
         if (args[1] === "inspect") {
           return ok(JSON.stringify([{
@@ -76,8 +78,80 @@ Deno.test("docker detaches and reattaches without another run", () =>
     await second.start(signal);
     assert(second.running);
     assertEquals(await Deno.readTextFile(paths.serviceFile), before);
-    assertEquals(calls, ["container", "run", "container", "container"]);
+    assertEquals(calls, [
+      "container",
+      "run",
+      "port",
+      "container",
+      "container",
+      "port",
+    ]);
     await second.stop();
+  }));
+
+Deno.test("legacy Other reattaches to its original single-port launch without Podman relaunch", () =>
+  withFixture(async ({ resolve }) => {
+    const config = await resolve({}, "other");
+    const paths = dockerPaths(config);
+    const snapshot = {
+      config,
+      id: oldID,
+      port: 41414,
+      password: "b".repeat(64),
+      stopped: false,
+    };
+    const url = "http://127.0.0.1:41414";
+    await Deno.mkdir(paths.home, { recursive: true });
+    await Deno.mkdir(paths.control, { recursive: true });
+    await saveSnapshot(snapshot);
+    await Deno.writeTextFile(
+      paths.serviceFile,
+      JSON.stringify({
+        id: crypto.randomUUID(),
+        url,
+        version: "2.2.6",
+        password: snapshot.password,
+        pid: 1,
+      }),
+      { mode: 0o600 },
+    );
+    const instance = new DockerInstance(config, {
+      fetcher: (input) => {
+        assertEquals(input, `${url}/api/info`);
+        return Promise.resolve(info());
+      },
+      runner: async (args) => {
+        assertEquals(args[0], "container");
+        assertEquals(args[2], "otk-oc-other");
+        if (args[1] === "exists") return ok();
+        assertEquals(args[1], "inspect");
+        return ok(JSON.stringify([{
+          Id: oldID,
+          Config: {
+            Labels: {
+              "otk.instance": "other",
+              "otk.data": config.data,
+              "otk.launch": await launchFingerprint(snapshot),
+            },
+            Env: [
+              `OPENCODE_PASSWORD=${snapshot.password}`,
+              `OTK_OPENCODE_SERVER=${url}`,
+            ],
+          },
+          State: { Status: "running", Running: true },
+          Mounts: [{
+            Type: "bind",
+            Source: paths.home,
+            Destination: config.home,
+            RW: true,
+          }],
+        }]));
+      },
+    });
+    await instance.start(new AbortController().signal);
+    assert(instance.running);
+    assertEquals((await Deno.stat(paths.activeServiceFile)).isFile, true);
+    await instance.stop();
   }));
 
 Deno.test("docker will not launch a second writer when the recorded ID was renamed", () =>
@@ -98,7 +172,7 @@ Deno.test("docker will not launch a second writer when the recorded ID was renam
     await assertRejects(() => second.start(signal), Error, "different name");
     assertEquals(
       calls.filter((args) => args[0] !== "container").map((args) => args[0]),
-      ["run"],
+      ["run", "port"],
     );
     assertEquals(calls.at(-1), ["container", "exists", newID]);
   }));
@@ -111,7 +185,6 @@ Deno.test("docker login hint augments only structured provider-auth prompt rejec
       config,
       releases,
       statePath: root,
-      choosePort: () => 41414,
       fetcher: () => Promise.resolve(info()),
       makeInner: () => ({
         ...backend,
@@ -125,6 +198,7 @@ Deno.test("docker login hint augments only structured provider-auth prompt rejec
       runner: (args, opts) => {
         if (args[0] === "container") return Promise.resolve(failed("", 1));
         if (args[0] === "run") return Promise.resolve(ok(newID));
+        if (args[0] === "port") return Promise.resolve(published());
         if (args[0] === "wait") return whenAborted(opts?.signal);
         return Promise.resolve(ok());
       },
@@ -279,11 +353,11 @@ Deno.test("docker prepares the complete private home directory set before Podman
         config,
         releases,
         statePath: root,
-        choosePort: () => 41414,
         fetcher: () => Promise.resolve(info()),
         makeInner: () => inner(),
         runner: async (args, opts) => {
           if (args[0] === "container") return failed("", 1);
+          if (args[0] === "port") return published();
           if (args[0] === "wait") return await whenAborted(opts?.signal);
           if (args[0] !== "run") return ok();
           const dirs: string[] = [];
@@ -366,6 +440,9 @@ for (const network of ["host", "pasta"] as const) {
         switch (args[0]) {
           case "container":
             return failed("", 1);
+          case "port":
+            assertEquals(args, ["port", newID, "4096/tcp"]);
+            return ok("127.0.0.1:41414");
           case "run": {
             const env = await Deno.readTextFile(paths.env);
             assertStringIncludes(env, `HOME=${root}\n`);
@@ -380,7 +457,9 @@ for (const network of ["host", "pasta"] as const) {
             assertStringIncludes(env, "KEY=dont-log-this\n");
             assertStringIncludes(
               env,
-              "OTK_OPENCODE_SERVER=http://127.0.0.1:41414\n",
+              `OTK_OPENCODE_SERVER=http://127.0.0.1:${
+                network === "pasta" ? 4096 : 41414
+              }\n`,
             );
             assertStringIncludes(
               await Deno.readTextFile(paths.cli),
@@ -419,7 +498,7 @@ for (const network of ["host", "pasta"] as const) {
               args[zip],
               "--workdir",
               `${root}/project`,
-              ...(network === "pasta" ? ["-p", "127.0.0.1:41414:41414"] : []),
+              ...(network === "pasta" ? ["-p", "127.0.0.1::4096"] : []),
               "-v",
               `${paths.home}:${root}:rw`,
               "-v",
@@ -441,7 +520,7 @@ for (const network of ["host", "pasta"] as const) {
               "--hostname",
               network === "host" ? "127.0.0.1" : "0.0.0.0",
               "--port",
-              "41414",
+              network === "pasta" ? "4096" : "41414",
             ]);
             return ok(newID);
           }
@@ -535,6 +614,7 @@ for (const network of ["host", "pasta"] as const) {
         "container",
         "releases",
         "run",
+        ...(network === "pasta" ? ["port"] : []),
         "ready",
         "inner.start",
         "wait",
@@ -586,6 +666,7 @@ function fakeContainer(config: Awaited<ReturnType<typeof dockerConfig>>) {
     calls.push(args);
     if (args[1] === "exists") return present ? ok() : failed("", 1);
     if (args[1] === "inspect") return ok(JSON.stringify([container]));
+    if (args[0] === "port") return published();
     if (args[0] === "run") {
       present = true;
       container.Config = {
@@ -622,6 +703,7 @@ for (
     "ID",
     "bind",
     "registration",
+    "port",
     "auth",
     "version",
   ] as const
@@ -632,10 +714,14 @@ for (
       const statuses: string[] = [];
       let innerStarts = 0;
       let probes = 0;
+      let wrongPort = false;
       const opts = {
         config,
         releases,
-        runner,
+        runner: ((args, options) =>
+          wrongPort && args[0] === "port"
+            ? Promise.resolve(published(41415))
+            : runner(args, options)) satisfies PodmanRunner,
         statePath: root,
         makeInner: () =>
           inner({
@@ -644,7 +730,8 @@ for (
               return Promise.resolve();
             },
           }),
-        status: (status: string) => statuses.push(status),
+        status: (status: string) =>
+          statuses.push(status),
       };
       const first = createDockerHarness({
         ...opts,
@@ -652,6 +739,7 @@ for (
       });
       await first.core.start(sink);
       await first.core.stop();
+      wrongPort = mismatch === "port";
       if (mismatch === "instance" || mismatch === "data") {
         container.Config.Labels[`otk.${mismatch}`] = "wrong";
       }
@@ -685,10 +773,15 @@ for (
         mismatch === "auth" || mismatch === "version" ? 1 : 0,
       );
       await second.core.stop();
-      assertEquals(calls.slice(offset).map((args) => args[1]), [
-        "exists",
-        "inspect",
-      ]);
+      assertEquals(
+        calls.slice(offset).filter((args) => args[0] !== "port").map((args) =>
+          args[1]
+        ),
+        [
+          "exists",
+          "inspect",
+        ],
+      );
       assertEquals(await Deno.readTextFile(paths.serviceFile), before);
       await assertRejects(
         () => Deno.stat(paths.activeServiceFile),
@@ -729,9 +822,10 @@ for (const matches of [true, false]) {
       const effects = calls.slice(offset).filter((args) =>
         args[0] !== "container"
       );
-      if (matches) assertEquals(effects, [["start", newID]]);
-      else {
-        assertEquals(effects.map((args) => args[0]), ["rm", "run"]);
+      if (matches) {
+        assertEquals(effects, [["start", newID], ["port", newID, "4096/tcp"]]);
+      } else {
+        assertEquals(effects.map((args) => args[0]), ["rm", "run", "port"]);
         assert(
           effects[1].includes(config.image) &&
             !effects[1].includes(edited.image),
@@ -815,6 +909,7 @@ Deno.test("docker partial startup detaches, preserves a launched ID, and redacts
               } dont-log-this`,
             );
           }
+          if (verb === "port") return published();
           if (verb === "stop") {
             assertEquals(args.at(-1), newID);
             return ok();
@@ -839,7 +934,7 @@ Deno.test("docker partial startup detaches, preserves a launched ID, and redacts
         assertStringIncludes(String(error), "RUN:");
       }
       if (recovery) {
-        assertEquals(trace, ["container", "run", "logs"]);
+        assertEquals(trace, ["container", "run", "port", "logs"]);
         assertStringIncludes(
           String(error),
           "SECRET LOG: [redacted] [redacted] [redacted]",
@@ -849,6 +944,7 @@ Deno.test("docker partial startup detaches, preserves a launched ID, and redacts
         assertEquals(trace, [
           "container",
           "run",
+          "port",
           "inner.start",
           "inner.stop",
         ]);
@@ -886,7 +982,6 @@ Deno.test("docker watcher retries with capped backoff, rotates registration, and
             return Promise.resolve();
           },
         }),
-      choosePort: () => 40000 + runs,
       fetcher: () => Promise.resolve(info()),
       sleep: (ms) => {
         sleeps.push(ms);
@@ -900,6 +995,7 @@ Deno.test("docker watcher retries with capped backoff, rotates registration, and
             runs === 1 ? ok(oldID) : runs < 9 ? failed() : ok(newID),
           );
         }
+        if (args[0] === "port") return Promise.resolve(published(39999 + runs));
         if (args[0] === "wait") {
           if (args[1] === oldID) return initialExit.promise;
           restarted.resolve();
