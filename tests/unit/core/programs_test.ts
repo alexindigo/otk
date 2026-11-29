@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertThrows } from "@std/assert";
-import { entityKey } from "@otk/protocol";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { entityKey, type ExecutionState } from "@otk/protocol";
 import {
   OtkDb,
   programsMigrations,
   ProgramStore,
   ProjectOrderStore,
   projectsMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
 } from "@otk/store";
 import { ProjectPrograms } from "../../../core/features/programs.ts";
 import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
+import { PlacementResolver } from "../../../core/placement.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
+import { stub } from "./rpc_test.ts";
 import { EntityStates } from "../../../core/index/entity-states.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { fixture } from "../../support/config.ts";
@@ -17,10 +24,16 @@ import { test } from "../../support/resources.ts";
 
 async function setup(runtime?: ProgramContainerRuntime) {
   const path = await fixture();
-  const db = new OtkDb(path, [projectsMigrations, programsMigrations], {
+  const db = new OtkDb(path, [
+    projectsMigrations,
+    programsMigrations,
+    sessionOwnersMigrations,
+  ], {
     busyms: 5000,
   });
-  const order = new ProjectOrderStore(db);
+  const order = new ProjectOrderStore(db, (user, retired, survivor, tx) => {
+    programs.mergeExecution(user, retired, survivor, tx);
+  });
   const store = new ProgramStore(db);
   const owners = new Map([["/a", "zeta"], ["/b", "alpha"], ["/c", "zeta"]]);
   const programs = new ProjectPrograms(store, order, {
@@ -46,6 +59,206 @@ async function setup(runtime?: ProgramContainerRuntime) {
   };
 }
 
+const other = { kind: "other", id: "other" } as const;
+const mode = ["inherit", "host", "container"] as const;
+
+test("execution publishes the full project, program and Other precedence matrix", async () => {
+  const { programs, order, db, a, b, close } = await setup();
+  try {
+    const rpc = new RpcRegistry(stub(), db);
+    programs.register(rpc, () => "u", () => 0);
+    const p = {
+      kind: "program",
+      id: programs.create("u", { name: "Work", projects: [a] }),
+    } as const;
+    const project = { kind: "project", id: a } as const;
+    const unassigned = { kind: "project", id: b } as const;
+    order.attach("u", "/a/worktree", a);
+    const set = (
+      scope: typeof other | typeof p | typeof project,
+      choice: typeof mode[number],
+    ) =>
+      rpc.dispatch("execution.set", {
+        scope,
+        mode: choice,
+        ...(choice === "container"
+          ? { template: `template-${scope.kind}` }
+          : {}),
+      });
+    for (const fallback of mode) {
+      await set(other, fallback);
+      for (const program of mode) {
+        await set(p, program);
+        for (const override of mode) {
+          await set(project, override);
+          const { desired, setting } = await rpc.dispatch("execution.get", {
+            scope: project,
+          }) as ExecutionState;
+          assertEquals(setting.mode, override);
+          const source = override !== "inherit"
+            ? project
+            : program !== "inherit"
+            ? p
+            : undefined;
+          const effective = override !== "inherit" ? override : program;
+          assertEquals(
+            desired,
+            effective === "container"
+              ? {
+                mode: "container",
+                scope: source!,
+                template: `template-${source!.kind}`,
+              }
+              : { mode: "host", ...(source ? { scope: source } : {}) },
+          );
+          assertEquals(
+            programs.desiredExecution("u", { directory: "/a/worktree" }),
+            desired,
+          );
+          assertEquals(
+            (await rpc.dispatch("execution.get", {
+              scope: unassigned,
+            }) as ExecutionState).desired,
+            fallback === "container"
+              ? { mode: "container", scope: other, template: "template-other" }
+              : {
+                mode: "host",
+                ...(fallback === "host" ? { scope: other } : {}),
+              },
+          );
+        }
+      }
+    }
+    await set(project, "inherit");
+    await set(p, "container");
+    const desired = () => programs.desiredExecution("u", { directory: "/a" });
+    const resolver = new PlacementResolver(
+      "other",
+      () => desired().mode === "host" ? "host" : "work-profile",
+      (id) => id === "host" || id === "other",
+    );
+    assertEquals(resolver.resolve({ directory: "/a" }), "other");
+    await set(project, "host");
+    assertEquals(resolver.resolve({ directory: "/a" }), "host");
+    await set(project, "inherit");
+    programs.rename("u", p.id, "Renamed");
+    assertEquals(desired(), {
+      mode: "container",
+      scope: p,
+      template: "template-program",
+    });
+    programs.delete("u", p.id);
+    assertEquals(desired(), {
+      mode: "container",
+      scope: other,
+      template: "template-other",
+    });
+    await assertRejects(() => set(p, "host"), Error, "Unknown program");
+    programs.setAuto("u", true);
+    const auto = {
+      kind: "program",
+      id: programs.frame("u").members[a].program!,
+    } as const;
+    await set(auto, "container");
+    programs.delete("u", auto.id);
+    assertEquals(desired(), {
+      mode: "container",
+      scope: other,
+      template: "template-other",
+    });
+    assertEquals(programs.store.policies.execution(auto), undefined);
+  } finally {
+    close();
+  }
+});
+
+test("project retirement keeps the survivor's execution and reports the discarded difference after commit", async () => {
+  const { programs, order, db, a, b, c, close } = await setup();
+  try {
+    const backend = stub();
+    const rpc = new RpcRegistry(backend, db);
+    const oldBackend = stub();
+    const instances = new InstanceRegistry(
+      { id: "host", kind: "stub" },
+      backend,
+    );
+    const oldProfile = instances.add(
+      { id: "profile-b", kind: "stub" },
+      oldBackend,
+    );
+    const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+    const existing = "tstv1-existing";
+    assert(ownership.scope(oldProfile.publication()).claim(existing));
+    rpc.bindSessions(
+      instances,
+      ownership,
+      new PlacementResolver(
+        "host",
+        (scope) =>
+          programs.desiredExecution("u", scope).mode === "host"
+            ? "host"
+            : "profile-b",
+        (id) => !!instances.get(id),
+      ),
+    );
+    programs.register(rpc, () => "u", () => 0);
+    const set = (id: string, choice: "host" | "container") =>
+      rpc.dispatch("execution.set", {
+        scope: { kind: "project", id },
+        mode: choice,
+        ...(choice === "container" ? { template: "work" } : {}),
+      });
+    await set(a, "host");
+    await set(b, "container");
+    assert(
+      rpc.context.placedTarget({ directory: "/b" }).harness === oldBackend,
+    );
+    const notices: unknown[] = [];
+    const stop = programs.executionNotices.listen((frame) =>
+      notices.push(frame)
+    );
+    assertThrows(
+      () =>
+        db.write((tx) => {
+          order.attach("u", "/b", a, tx);
+          throw new Error("rollback");
+        }),
+      Error,
+      "rollback",
+    );
+    assertEquals(notices, []);
+    assertEquals(
+      programs.desiredExecution("u", { directory: "/b" }).mode,
+      "container",
+    );
+    await set(c, "host");
+    order.attach("u", "/c", a);
+    assertEquals(notices, []);
+    order.attach("u", "/b", a);
+    assert(rpc.context.placedTarget({ directory: "/b" }).harness === backend);
+    assert(rpc.context.sessionTarget(existing).harness === oldBackend);
+    assertEquals(programs.desiredExecution("u", { directory: "/b" }), {
+      mode: "host",
+      scope: { kind: "project", id: a },
+    });
+    assertEquals(
+      programs.store.policies.execution({ kind: "project", id: b }),
+      undefined,
+    );
+    assertEquals(notices, [{
+      t: "execution.conflict",
+      survivor: a,
+      retired: b,
+      directory: "/a",
+      kept: { mode: "host" },
+      discarded: { mode: "container", template: "work" },
+    }]);
+    stop();
+  } finally {
+    close();
+  }
+});
+
 test("Other's container setting is server-scoped and independent of the running container", async () => {
   const template = {
     name: "debian",
@@ -59,7 +272,7 @@ test("Other's container setting is server-scoped and independent of the running 
     [template],
     template.name,
   );
-  const { programs, store, close } = await setup(runtime);
+  const { programs, store, db, close } = await setup(runtime);
   try {
     const settings = (user: string) => programs.frame(user).containerSettings!;
     assertEquals(settings("u").setting, {
@@ -75,7 +288,18 @@ test("Other's container setting is server-scoped and independent of the running 
     assertEquals(published, new Set(["u", "v"]));
     assertEquals(settings("v").status, "running");
     stop();
-    store.setContainer("other", true, "debian");
+    const rpc = new RpcRegistry(stub(), db);
+    programs.register(rpc, () => "u", () => 0);
+    await rpc.dispatch("programs.container", {
+      program: "other",
+      container: true,
+      template: "debian",
+    });
+    assertEquals(await rpc.dispatch("execution.get", { scope: other }), {
+      scope: other,
+      setting: { mode: "container", template: "debian" },
+      desired: { mode: "container", scope: other, template: "debian" },
+    });
     const restarted = new ProjectPrograms(
       store,
       programs.order,

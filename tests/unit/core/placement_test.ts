@@ -25,17 +25,16 @@ import { test } from "../../support/resources.ts";
 import { stub } from "./rpc_test.ts";
 import { cfg, fixture } from "./support.ts";
 
-test("placement prefers project, then program, then the legacy default", () => {
-  for (const project of [undefined, "host", "project"]) {
-    for (const program of [undefined, "program"]) {
-      const scope = { directory: "/same-path", projectID: "canonical" };
-      const resolver = new PlacementResolver("host", (input) => {
-        assertEquals(input, scope);
-        return { project, program };
-      });
-      assertEquals(resolver.resolve(scope), project ?? program ?? "host");
-    }
-  }
+test("placement only chooses a registered desired instance", () => {
+  const scope = { directory: "/same-path", projectID: "canonical" };
+  let ready = false;
+  const resolver = new PlacementResolver("host", (input) => {
+    assertEquals(input, scope);
+    return "project";
+  }, (id) => ready && id === "project");
+  assertEquals(resolver.resolve(scope), "host");
+  ready = true;
+  assertEquals(resolver.resolve(scope), "project");
   assertEquals(new PlacementResolver().resolve({ directory: "/p" }), "host");
   assertEquals(
     new PlacementResolver("other").resolve({ directory: "/p" }),

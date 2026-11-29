@@ -1,6 +1,34 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import { createPrograms } from "../programs.ts";
+import { operationFailureNote } from "../failure-features.ts";
+import type { Note } from "../notifications.ts";
+
+Deno.test("an execution merge reports its difference through the shared notification owner", () => {
+  const notes: (Note | undefined)[] = [];
+  const programs = createPrograms(undefined, (report) => {
+    notes.push(operationFailureNote(report));
+  }, "fixture");
+  programs.receive({
+    t: "execution.conflict",
+    survivor: "a",
+    retired: "b",
+    directory: "/work",
+    kept: { mode: "inherit" },
+    discarded: { mode: "container", template: "work" },
+  });
+  assertEquals(
+    notes.map((
+      note,
+    ) => [note?.kind, note?.lifetime, note?.body, note?.operation]),
+    [[
+      "conflict",
+      "sticky",
+      "Kept Inherit for the surviving project; discarded Container (work). Existing sessions were not moved.",
+      { sidecarId: "fixture", directory: "/work", taskID: undefined },
+    ]],
+  );
+});
 
 Deno.test("programs replicate one complete membership revision per connection", async () => {
   const programs = createPrograms();
