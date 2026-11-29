@@ -46,37 +46,33 @@ export class InstanceDigest {
       diagnostic: (error) =>
         diagnostic("warn", `session digest (${instance})`, error),
       metadata: (entries) => {
-        const index = this.#index;
-        if (!index) return;
-        for (const entry of entries) {
-          const current = index.getMetadata(entry.id);
-          index.upsertMetadata(
-            current && options.keepNewerMetadata &&
-              current.timeUpdated > entry.timeUpdated
-              ? {
-                ...current,
-                activity: {
-                  ...current.activity,
-                  delivered: entry.activity?.delivered,
-                },
-              }
-              : current
-              ? {
-                ...entry,
-                status: current.status,
-                retry: current.retry,
-                attention: current.attention,
-                activityAuthority: current.activityAuthority,
-                activity: {
-                  ...entry.activity,
-                  ...current.activity,
-                  ...latestTerminal(entry.activity, current.activity),
-                  delivered: entry.activity?.delivered,
-                },
-              }
-              : entry,
-          );
-        }
+        this.#index?.upsertCatalog(entries, (entry, current) => {
+          if (!current) return entry;
+          if (
+            options.keepNewerMetadata && current.timeUpdated > entry.timeUpdated
+          ) {
+            return {
+              ...current,
+              activity: {
+                ...current.activity,
+                delivered: entry.activity?.delivered,
+              },
+            };
+          }
+          return {
+            ...entry,
+            status: current.status,
+            retry: current.retry,
+            attention: current.attention,
+            activityAuthority: current.activityAuthority,
+            activity: {
+              ...entry.activity,
+              ...current.activity,
+              ...latestTerminal(entry.activity, current.activity),
+              delivered: entry.activity?.delivered,
+            },
+          };
+        });
       },
       publish: ({ sessionID, revision, delta }) => {
         const index = this.#index;

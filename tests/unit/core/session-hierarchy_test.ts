@@ -2,7 +2,13 @@
 import { assertEquals } from "@std/assert";
 import { SessionHierarchy } from "../../../core/index/session-hierarchy.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
-import type { TaskRecord } from "@otk/protocol";
+import { IndexStore } from "../../../core/index/store.ts";
+import {
+  type HierarchySession,
+  projectSessionHierarchy,
+  type SessionMetadata,
+  type TaskRecord,
+} from "@otk/protocol";
 import type { SessionIdentity } from "@otk/harness";
 
 Deno.test("checkout anchors and legacy helper records cannot partition a task", () => {
@@ -203,3 +209,129 @@ for (const publication of ["replacement", "removal", "reset"] as const) {
     );
   });
 }
+
+Deno.test("catalog row observers project only admitted ancestry and reuse the task index", () => {
+  const index = new IndexStore();
+  const placements: string[] = [];
+  const identity = new (class extends ProjectIdentity {
+    override leaf(directory: string, repoID?: string): string {
+      placements.push(directory);
+      return super.leaf(directory, repoID);
+    }
+  })();
+  const row = (id: string, directory: string): SessionMetadata => ({
+    id,
+    directory,
+    projectID: "p",
+    title: id,
+    timeCreated: 1,
+    timeUpdated: 1,
+    archived: false,
+    status: "idle",
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  });
+  const root = row("tstv1-root", "/repo");
+  const parent = { ...row("tstv1-parent", "/tree"), parentID: root.id };
+  const child = { ...row("tstv1-child", "/tree"), parentID: parent.id };
+  let taskReads = 0;
+  const hierarchy = index.hierarchy;
+  hierarchy.configure(identity, () => [{
+    id: "task",
+    name: "Task",
+    directory: root.directory,
+    order: 0,
+    get sessions() {
+      taskReads++;
+      return [root.id];
+    },
+  }], () => false);
+  index.resetMetadata([
+    root,
+    ...Array.from(
+      { length: 256 },
+      (_, i) => row(`tstv1-unrelated-${i}`, "/unrelated"),
+    ),
+  ]);
+  const observed: string[] = [];
+  const stop = index.observe(({ id }) => {
+    observed.push(id);
+    const node = hierarchy.node(child.id);
+    if (id === child.id) {
+      assertEquals(index.snapshotEntry(parent.id), undefined);
+      assertEquals(index.descendants(root.id), new Set([root.id]));
+      assertEquals(hierarchy.node(parent.id), undefined);
+      assertEquals(node?.membership, { kind: "pending" });
+      assertEquals(node?.anchorID, child.id);
+    } else {
+      assertEquals(node?.membership, {
+        kind: "assigned",
+        rootID: root.id,
+        taskID: "task",
+        taskDirectory: root.directory,
+      });
+      assertEquals(node?.anchorID, parent.id);
+    }
+  });
+  index.upsertCatalog([child, parent]);
+  stop();
+  assertEquals(observed, [child.id, parent.id]);
+  assertEquals(placements, ["/tree", "/tree", "/tree", "/repo"]);
+  assertEquals(taskReads, 1);
+  assertEquals(hierarchy.members("task"), [root.id, child.id, parent.id]);
+  assertEquals(taskReads, 1);
+});
+
+Deno.test("keyed and bulk hierarchy agree across ancestry and task changes", () => {
+  const owner = new SessionHierarchy(), identity = new ProjectIdentity();
+  const root = { id: "root", directory: "/repo" };
+  const child = { id: "child", directory: "/tree", parentID: "parent" };
+  const parent = { id: "parent", directory: "/tree", parentID: root.id };
+  const tasks: TaskRecord[] = [{
+    id: "first",
+    name: "First",
+    directory: "/repo",
+    sessions: [root.id],
+    order: 1,
+  }, {
+    id: "second",
+    name: "Second",
+    directory: "/tree",
+    sessions: [root.id, child.id],
+    order: 0,
+  }];
+  let mandatory = false;
+  owner.configure(identity, () => tasks, (id) => mandatory && id === child.id);
+  const verify = (rows: HierarchySession[]) => {
+    const bulk = projectSessionHierarchy(rows, tasks, {
+      project: (directory, repoID) => identity.leaf(directory, repoID),
+      mandatory: (id) => mandatory && id === child.id,
+    });
+    for (const task of tasks) {
+      const assigned = rows.filter(({ id }) =>
+        bulk.get(id)?.taskID === task.id
+      );
+      assertEquals(owner.members(task.id), assigned.map(({ id }) => id));
+    }
+    for (const { id } of rows) assertEquals(owner.node(id), bulk.get(id));
+  };
+  owner.reset([child, root]);
+  verify([child, root]);
+  owner.entry(parent);
+  verify([child, root, parent]);
+  mandatory = true;
+  assertEquals(owner.node(child.id)?.mandatory, true);
+  tasks.shift();
+  owner.invalidate();
+  assertEquals(owner.members("first"), []);
+  verify([child, root, parent]);
+  const cyclic = { ...parent, parentID: child.id };
+  owner.entry(cyclic);
+  verify([child, root, cyclic]);
+  owner.remove(parent.id);
+  verify([child, root]);
+});

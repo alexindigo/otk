@@ -130,6 +130,15 @@ export interface EntityState {
 export const entityKey = (kind: EntityKind, id: string): string =>
   `${kind}:${id}`;
 
+/** D82: transcript residency beyond the open session borrows the own verdict. */
+export function entityRetainsTranscript(
+  value: EntityState | undefined,
+): value is EntityState & { kind: "session" } {
+  return value?.kind === "session" &&
+    (value.state === "working" || value.state === "blocked" ||
+      value.state === "finished");
+}
+
 /** Keep attention and published helpers reachable (D62/D72). */
 export function entityRequiresVisibility(
   value: EntityState | undefined,

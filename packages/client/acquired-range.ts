@@ -301,6 +301,62 @@ export function createAcquiredRange() {
         }
       }
     },
+    /** Bound residency without parking the older still-renderable window.
+     * A deliberate hole retires adjacency; only the prefix of intact page
+     * links can advance the head cursor. Kept bodies retain their proof. */
+    trim(ordered: readonly string[], removed: ReadonlySet<string>) {
+      const next: Range[] = [];
+      for (const range of ranges) {
+        const split: Map<string, Position>[] = [];
+        let run: Map<string, Position> | undefined;
+        for (const id of ordered) {
+          const row = range.ids.get(id);
+          if (!row) continue;
+          if (removed.has(id)) {
+            run = undefined;
+            continue;
+          }
+          if (!run) split.push(run = new Map());
+          run.set(id, row);
+        }
+        if (!split.length) continue;
+        if (![...range.ids.keys()].some((id) => removed.has(id))) {
+          next.push(range);
+          continue;
+        }
+        const proof = new Set(range.observed);
+        for (const [, link] of acquired(range)) {
+          for (const group of link.groups) {
+            for (const id of group) proof.add(id);
+          }
+        }
+        const newestFirst = split.reverse();
+        for (const [i, ids] of newestFirst.entries()) {
+          const last = [...ids.keys()].at(-1)!;
+          const links = new Map<MessageCursor | undefined, PageLink>();
+          let frontier: Frontier = undefined;
+          if (i === 0) {
+            frontier = range.next;
+            // Resume at the first discarded or only partly retained page.
+            for (const [before, link] of acquired(range)) {
+              if (has(link, (id) => !ids.has(id))) {
+                frontier = before;
+                break;
+              }
+              links.set(before, link);
+            }
+          }
+          next.push({
+            ids,
+            key: i === 0 ? range.key : `range:${last}`,
+            links,
+            next: frontier,
+            observed: new Set([...ids.keys()].filter((id) => proof.has(id))),
+          });
+        }
+      }
+      ranges = next;
+    },
     evict(ordered: readonly string[], removed: ReadonlySet<string>) {
       const park: string[] = [];
       const olderIDs = new Set(

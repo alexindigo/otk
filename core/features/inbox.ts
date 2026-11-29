@@ -3,6 +3,7 @@ import {
   type AcknowledgeScope,
   entityKey,
   entityRequiresVisibility,
+  entityRetainsTranscript,
   entityRetainsVisibility,
   type EntityState,
   errorMessage,
@@ -33,7 +34,7 @@ import type {
   StoreWrite,
   Tasks,
 } from "@otk/store";
-import { ProjectOrderStore } from "@otk/store";
+import { ProjectOrderStore, StorageFailure } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { ProjectSummaries } from "../index/project-summaries.ts";
 import { SessionSupervision } from "../index/supervision.ts";
@@ -314,18 +315,13 @@ export class InboxFeature implements FrameSource {
     type Facts = {
       seen?: number;
       finish?: number;
-
       entity?: EntityState;
     };
     let delivered: Map<string, Facts> | undefined;
-    const facts = (id: string): Facts => ({
-      seen: this.#seen.get(this.user)?.get(id),
-      finish: this.#finishes.get(id),
-
-      entity: this.#sessionForView(id, view().selected),
-    });
-    // Facts follow lease admission. Each pass compares only the sessions it
-    // names, so work stays proportional to changed rows, not to the lease.
+    const deliveredLease = new Set<string>();
+    let deliveredSelection: string | undefined;
+    // Marks follow the index lease; entities follow its union with D82. Each
+    // pass compares only the named sessions, including explicit retirements.
     const reconcileSessions = (
       ids: Iterable<string>,
       leased: ReadonlySet<string>,
@@ -333,15 +329,15 @@ export class InboxFeature implements FrameSource {
       if (!delivered) return [];
       const ops: InboxOp[] = [];
       for (const id of ids) {
-        const before = delivered.get(id);
-        if (!leased.has(id)) {
-          delivered.delete(id);
-          if (before?.entity) {
-            ops.push({ op: "entity.remove", key: entityKey("session", id) });
-          }
-          continue;
-        }
-        const current = facts(id);
+        const inView = leased.has(id), before = delivered.get(id);
+        const entity = this.#sessionForView(id, view().selected);
+        const current: Facts = {
+          seen: inView ? this.#seen.get(this.user)?.get(id) : undefined,
+          finish: inView ? this.#finishes.get(id) : undefined,
+          entity: inView || entityRetainsTranscript(entity)
+            ? entity
+            : undefined,
+        };
         if (current.seen !== undefined && current.seen !== before?.seen) {
           ops.push({ op: "seen", sessionID: id, time: current.seen });
         }
@@ -355,7 +351,10 @@ export class InboxFeature implements FrameSource {
               : { op: "entity.remove", key: entityKey("session", id) },
           );
         }
-        delivered.set(id, current);
+        if (inView) deliveredLease.add(id);
+        else deliveredLease.delete(id);
+        if (inView || current.entity) delivered.set(id, current);
+        else delivered.delete(id);
       }
       return ops;
     };
@@ -399,7 +398,7 @@ export class InboxFeature implements FrameSource {
     };
     const baseline = (): InboxBaseline => {
       this.#flush();
-      const inbox = this.get(view(), entries());
+      const scope = view(), leased = entries(), inbox = this.get(scope, leased);
       deliveredTasks = new Map(
         inbox.tasks.map((task) => [task.id, structuredClone(task)]),
       );
@@ -409,12 +408,20 @@ export class InboxFeature implements FrameSource {
         ),
       );
       deliveredListing = this.states.listingRevision;
-      delivered = new Map([...entries()].map((id) => [id, {
+      deliveredLease.clear();
+      for (const id of leased) deliveredLease.add(id);
+      deliveredSelection = scope.selected;
+      delivered = new Map<string, Facts>([...leased].map((id) => [id, {
         seen: inbox.seen[id],
         finish: inbox.finishes[id],
-
         entity: inbox.entities?.[entityKey("session", id)],
       }]));
+      for (const entity of Object.values(inbox.entities ?? {})) {
+        if (entity.kind !== "session") continue;
+        const facts = delivered.get(entity.id);
+        if (facts) facts.entity = entity;
+        else delivered.set(entity.id, { entity });
+      }
       return {
         generation: this.#generation,
         revision,
@@ -492,18 +499,26 @@ export class InboxFeature implements FrameSource {
       entriesScheduled = true;
       queueMicrotask(() => {
         entriesScheduled = false;
-        const whole = wholeLease, tasksOnly = taskTopology, ids = [...named];
+        const whole = wholeLease,
+          tasksOnly = taskTopology,
+          ids = new Set(named);
         wholeLease = taskTopology = false;
         named.clear();
         if (!this.#views.has(id)) return;
         // Publish queued live changes before reading known admission facts.
         this.#flush();
         // Facts for newly leased rows are known state, not new events.
+        const leased = entries(), selected = view().selected;
+        if (selected !== deliveredSelection) {
+          if (deliveredSelection) ids.add(deliveredSelection);
+          if (selected) ids.add(selected);
+          deliveredSelection = selected;
+        }
         if (whole) {
-          const leased = entries();
-          const changed = new Set([...leased, ...delivered?.keys() ?? []]);
-          emitOps(reconcileSessions(changed, leased), true);
-        } else emitOps(reconcileSessions(ids, entries()), true);
+          for (const id of deliveredLease) ids.add(id);
+          for (const id of leased) ids.add(id);
+        }
+        emitOps(reconcileSessions(ids, leased), true);
         if (whole || tasksOnly) {
           emitOps([...reconcileTasks(), ...reconcileTaskStates()]);
         }
@@ -747,6 +762,8 @@ export class InboxFeature implements FrameSource {
     this.#settlementPending.set(id, value ?? null);
     this.#schedule();
   }
+  /** Projection keys for the socket baseline, not a second entity store. */
+  #entityPublication = new Set<string>();
   /** Session rows follow the view lease. Its scalar settlement edge also
    * drives connection-wide notification channels without acquiring a row. */
   #entities(
@@ -755,6 +772,13 @@ export class InboxFeature implements FrameSource {
   ): void {
     for (const value of upserts) {
       const key = entityKey(value.kind, value.id);
+      if (
+        value.kind === "session"
+          ? entityRetainsTranscript(value)
+          : value.kind !== "task"
+      ) {
+        this.#entityPublication.add(key);
+      } else this.#entityPublication.delete(key);
       if (value.kind === "session") {
         this.#settlement(value.id, value.evidence?.settlement);
       }
@@ -767,6 +791,7 @@ export class InboxFeature implements FrameSource {
     }
     const session = entityKey("session", "");
     for (const key of removals) {
+      this.#entityPublication.delete(key);
       if (key.startsWith(session)) this.#settlement(key.slice(session.length));
       this.#capture("entities", key);
       this.#queue(
@@ -885,6 +910,9 @@ export class InboxFeature implements FrameSource {
       [...index.snapshotEntries()].map((entry) => entry.directory),
     );
     this.#stops.push(
+      index.observeCatalogAdmission((entries) =>
+        this.#admitCatalogFinishes(entries)
+      ),
       index.observeDirectories((directories) =>
         this.projectOrder.admit(this.user, directories)
       ),
@@ -964,7 +992,12 @@ export class InboxFeature implements FrameSource {
         this.#summaryDirectories();
       }),
       stores.finishes.listen(({ session, time, terminal }) => {
-        if (terminal === undefined) return;
+        // A reentrant write can deliver a newer notification first.
+        if (
+          terminal === undefined || time < (this.#finishes.get(session) ?? 0)
+        ) {
+          return;
+        }
         this.#finishes.set(session, time);
         this.summaries.mark(session);
         this.#capture("finishes", session);
@@ -1122,6 +1155,7 @@ export class InboxFeature implements FrameSource {
     this.#generation = crypto.randomUUID();
     this.#revision = 0;
     this.#pending.clear();
+    this.#entityPublication.clear();
     this.#summaryPending.clear();
     this.#settlements.clear();
     this.#settlementPending.clear();
@@ -1174,17 +1208,30 @@ export class InboxFeature implements FrameSource {
           })
           : this.#finishes,
       ),
-      // Sessions follow the lease; aggregates are per-user scalars for all views.
+      // Aggregates and retained sessions share the view's revision fence.
       entities: Object.fromEntries(
         leased
           ? [
-            ...[...this.states.values()].filter(([, value]) =>
-              value.kind !== "session" &&
-              (value.kind !== "task" || taskStates.has(value.id))
-            ),
-            ...[...leased].flatMap((id) => {
-              const value = this.#sessionForView(id, view?.selected);
-              return value ? [[entityKey("session", id), value] as const] : [];
+            ...[
+              ...new Set([
+                ...this.#entityPublication,
+                ...[...taskStates].map((id) => entityKey("task", id)),
+                ...[...leased].map((id) => entityKey("session", id)),
+              ]),
+            ].flatMap((key) => {
+              const value = this.states.get(key);
+              if (!value) return [];
+              return [
+                [
+                  key,
+                  value.kind === "session" && value.id === view?.selected
+                    ? {
+                      ...value,
+                      composerLink: this.states.composerLink(value.id),
+                    }
+                    : value,
+                ] as const,
+              ];
             }),
           ]
           : [...this.states.values()].filter(([, value]) =>
@@ -1402,6 +1449,44 @@ export class InboxFeature implements FrameSource {
     this.#settlementPending.clear();
     for (const listener of this.#listeners) listener(structuredClone(frame));
   }
+  #newFinish(entry: IndexMetadata): number | undefined {
+    const terminal = entry.activity?.terminal;
+    if (
+      !entry.deleted && terminal &&
+      terminal > (this.#finishes.get(entry.id) ?? 0)
+    ) {
+      return terminal;
+    }
+  }
+  #admitCatalogFinishes(entries: readonly IndexMetadata[]): void {
+    const finishes = new Map<string, number>();
+    for (const entry of entries) {
+      const terminal = this.#newFinish(entry);
+      if (terminal !== undefined && terminal > (finishes.get(entry.id) ?? 0)) {
+        finishes.set(entry.id, terminal);
+      }
+    }
+    if (!finishes.size) return;
+    const store = this.stores.finishes;
+    try {
+      store.db.write((tx) => {
+        // Expose the committed packet before calling any per-key listener.
+        store.db.afterCommit(tx, () => {
+          for (const [id, terminal] of finishes) {
+            this.#finishes.set(
+              id,
+              Math.max(terminal, this.#finishes.get(id) ?? 0),
+            );
+          }
+        });
+        for (const [id, terminal] of finishes) store.observe(id, terminal, tx);
+      });
+    } catch (error) {
+      if (!(error instanceof StorageFailure)) throw error;
+      // Leave tokens unchanged. The normal row observer reports the failure
+      // after installing the row, which storage recovery can then replay.
+    }
+  }
   #observe(
     entry: IndexMetadata,
     previous?: IndexMetadata,
@@ -1409,11 +1494,8 @@ export class InboxFeature implements FrameSource {
   ): void {
     const s = this.stores;
     this.#bindLegacyTerminal(entry, tx);
-    const terminal = entry.activity?.terminal;
-    if (
-      !entry.deleted && terminal &&
-      terminal > (this.#finishes.get(entry.id) ?? 0)
-    ) s.finishes.observe(entry.id, terminal, tx);
+    const terminal = this.#newFinish(entry);
+    if (terminal !== undefined) s.finishes.observe(entry.id, terminal, tx);
     const supervision = this.states.session(
       entry,
       this.#seenTerminal(entry.id, this.user),

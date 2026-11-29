@@ -231,6 +231,8 @@ export interface Commands {
       | "backgrounds"
       | "summarize"
       | "tabs-pin"
+      | "permission-read"
+      | "model-catalog"
       | "delivery-helpers"
       | "foreign-helper-project"
       | "header-shells"
@@ -473,6 +475,8 @@ export function request(value: unknown): ControlRequest {
           "trail-decisions",
           "trail-delivery",
           "trail-overflow",
+          "permission-read",
+          "model-catalog",
         ]
           .includes(
             String(p.target),

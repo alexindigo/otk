@@ -91,15 +91,23 @@ for (const kind of ["opencode-v1", "opencode-v2-server"] as const) {
         { id: "empty", nativeID: "empty" },
       ]);
       const seen = new Seen(store);
-      assertEquals(seen.tokens(), [{
-        user: "local",
-        session: "seeded",
-        time: 20,
-      }]);
+      if (kind === "opencode-v1") {
+        assertEquals(seen.tokens(), []);
+        assertEquals(seen.runTerminal("local", "seeded", "seed-20"), 20);
+        assertEquals(seen.runTerminal("local", "seeded", "seed-10"), 0);
+        assertEquals(seen.runTerminal("local", "seeded", "later-run"), 0);
+        assertEquals(seen.runTerminal("local", "other", "other-99"), 0);
+      } else {
+        assertEquals(seen.tokens(), [{
+          user: "local",
+          session: "seeded",
+          time: 20,
+        }]);
+        // A later terminal cannot be covered by this historical watermark.
+        assertEquals(21 > seen.tokens()[0].time, true);
+      }
       assertEquals(seen.time("local", "seeded"), 0);
       assertEquals(seen.tokens().some((row) => row.session === "other"), false);
-      // A new terminal cannot be covered by this exact historical watermark.
-      assertEquals(21 > seen.tokens()[0].time, true);
     } finally {
       store.close();
     }
@@ -174,23 +182,23 @@ test("scale viewed-history fixture follows the native V1 terminal inventory", as
       "opencode-v1",
       sessions.map((id) => ({ id, nativeID: id })),
     );
-    const tokens = new Map(
-      new Seen(store).tokens().map((row) => [
-        row.session,
-        row.time,
-      ]),
-    );
-    assertEquals(
-      tokens,
-      new Map([
-        ["error", 30],
-        ["error-completed", 31],
-        ["same-clock", 30],
-        ["tool-calls", 20],
-        ["unknown", 20],
-        ["completion-only", 40],
-      ]),
-    );
+    const seen = new Seen(store);
+    const exact = [
+      ["error", "new-a", 30],
+      ["error-completed", "new-a", 31],
+      ["same-clock", "new-b", 30],
+      ["tool-calls", "old", 20],
+      ["unknown", "old", 20],
+      ["completion-only", "new-a", 40],
+    ] as const;
+    const verify = () => {
+      assertEquals(seen.tokens(), []);
+      for (const [id, run, terminal] of exact) {
+        assertEquals(seen.runTerminal("local", id, run), terminal);
+      }
+      assertEquals(seen.runTerminal("local", "same-clock", "new-a"), 0);
+    };
+    verify();
     const changed = new DatabaseSync(path);
     changed.prepare("INSERT INTO message VALUES(?,?,?,?)").run(
       "new-invalid",
@@ -205,15 +213,8 @@ test("scale viewed-history fixture follows the native V1 terminal inventory", as
       "opencode-v1",
       sessions.map((id) => ({ id, nativeID: id })),
     );
-    assertEquals(
-      new Map(
-        new Seen(store).tokens().map((row) => [
-          row.session,
-          row.time,
-        ]),
-      ),
-      tokens,
-    );
+    verify();
+    assertEquals(seen.runTerminal("local", "error", "new-invalid"), 0);
   } finally {
     store.close();
   }

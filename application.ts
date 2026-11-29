@@ -261,12 +261,14 @@ export async function startApplication(
     registerUsage(rpc, backend);
     registerSource(rpc, backend);
     registerDigests(rpc, backend);
-    registerCatalogs(
+    const catalogs = registerCatalogs(
       rpc,
       backend,
       createCatalogCodecs(),
       cfg.digest.publishrows,
+      index,
     );
+    if (catalogs) sources.push(catalogs);
     registerResources(rpc, backend);
     const approvals = backend.capabilities.permissions
       ? new PermissionFeature(

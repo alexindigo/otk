@@ -642,6 +642,55 @@ function bindTailFixture(
   };
 }
 
+Deno.test("SessionOpened measures the retained anchor and descendants before its first position write", async () => {
+  await viewportFixture(async ({ pane, flush, writes }) => {
+    const lease = acquireViewport(pane), { owner } = lease;
+    let start: number | undefined, measured = false;
+    const unregister = owner.register({
+      id: "transcript",
+      depth: 1,
+      anchor: () => undefined,
+      openingTop: () => 400,
+      resolve: ({ offset }) => measured ? start! + offset : undefined,
+    });
+    let demanded = false;
+    const unsubscribe = owner.subscribe((demand) => {
+      if (typeof demand !== "object" || !demand || demanded) return;
+      assertEquals(demand.source.anchor.key, "saved");
+      assertEquals(pane.scrollTop, 0, "demand is not a position write");
+      demanded = true;
+      const release = owner.hold();
+      owner.measure(() => {
+        start = 450;
+        owner.measure(() => {
+          measured = true;
+          release();
+          return true;
+        });
+        return true;
+      });
+    });
+    try {
+      owner.sessionOpened({
+        source: {
+          id: "transcript",
+          anchor: { key: "saved", offset: 10 },
+        },
+      });
+      await Promise.resolve();
+      assertEquals(pane.scrollTop, 460);
+      assertEquals(writes(), 1);
+      flush();
+      assertEquals(writes(), 1);
+      assertEquals(owner.following(), false);
+    } finally {
+      unsubscribe();
+      unregister();
+      lease.release();
+    }
+  }, { tail: false });
+});
+
 Deno.test("SessionOpened settles the cold tail and descendants before its first position write", async () => {
   await viewportFixture(async ({ pane, height, flush, writes }) => {
     const lease = acquireViewport(pane), { owner } = lease;
@@ -680,7 +729,7 @@ Deno.test("SessionOpened settles the cold tail and descendants before its first 
       });
     });
     try {
-      owner.sessionOpened();
+      owner.sessionOpened({});
       await Promise.resolve();
       assertEquals(demanded, false);
       assertEquals(writes(), 0);
@@ -702,44 +751,45 @@ Deno.test("SessionOpened settles the cold tail and descendants before its first 
   }, { tail: false });
 });
 
-Deno.test("reader input supersedes SessionOpened while the cold tail is unacquired", async () => {
-  await viewportFixture(async ({ pane, height, flush, writes }) => {
-    const lease = acquireViewport(pane), { owner } = lease;
-    let acquired = false;
-    const row = { isConnected: true } as HTMLElement;
-    const unbind = owner.bindTranscript({
-      isConnected: true,
-      contains: (element: HTMLElement) => element === row,
-    } as unknown as HTMLElement);
-    const unregister = owner.register({
-      id: "cold",
-      depth: 1,
-      anchor: () => undefined,
-      resolve: () => undefined,
-      prompt: () => undefined,
-      trailingRow: () => acquired ? row : undefined,
-      openingTop: () => acquired ? 1200 : undefined,
-    });
-    try {
-      owner.sessionOpened();
-      await Promise.resolve();
-      assertEquals(writes(), 0);
-      owner.input(50);
-      acquired = true;
-      height(1200);
-      owner.reconcileAfterDOM();
-      await Promise.resolve();
-      flush();
-      assertEquals(pane.scrollTop, 50);
-      assertEquals(writes(), 1);
-      assertEquals(owner.following(), false);
-    } finally {
-      unregister();
-      unbind();
-      lease.release();
-    }
-  }, { tail: false });
-});
+for (const interrupted of [false, true]) {
+  Deno.test(`SessionOpened waits for cold keys without claiming user input: ${interrupted}`, async () => {
+    await viewportFixture(async ({ pane, height, flush, writes }) => {
+      const lease = acquireViewport(pane), { owner } = lease;
+      let acquired = false;
+      const row = { isConnected: true } as HTMLElement;
+      const unbind = owner.bindTranscript({
+        isConnected: true,
+        contains: (element: HTMLElement) => element === row,
+      } as unknown as HTMLElement);
+      const unregister = owner.register({
+        id: "cold",
+        depth: 1,
+        anchor: () => undefined,
+        resolve: () => undefined,
+        prompt: () => undefined,
+        trailingRow: () => acquired ? row : undefined,
+        openingTop: () => acquired ? 1200 : undefined,
+      });
+      try {
+        owner.sessionOpened({});
+        await Promise.resolve();
+        assertEquals(writes(), 0);
+        if (interrupted) owner.input(50);
+        acquired = true;
+        height(1200);
+        owner.reconcileAfterDOM();
+        await Promise.resolve();
+        flush();
+        assertEquals(pane.scrollTop, interrupted ? 50 : 1100);
+        assertEquals(owner.following(), !interrupted);
+      } finally {
+        unregister();
+        unbind();
+        lease.release();
+      }
+    }, { tail: false });
+  });
+}
 
 Deno.test("Latest keeps the settled tail through a superseded return's leased prepend", async () => {
   await viewportFixture(async ({ pane, height, flush, writes }) => {
