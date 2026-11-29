@@ -268,11 +268,6 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
     action: "hold",
     sessionID: "tstv1-crumb-path",
   });
-  await state.controller.call("scenario", {
-    lease: state.lease.lease,
-    action: "release",
-    sessionID: "tstv1-r2-session-2",
-  });
   await page.goto(`${state.url}/#/local/tstv1-otk`);
   await expect(page.locator(".otk-breadcrumb-row")).toBeVisible();
   const task = await state.product("tasks.create", {
@@ -305,21 +300,31 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
   expect(await menuLabels(page)).not.toContain("Copy");
   await dismiss(page);
   expect(await page.evaluate(() => !!getSelection()!.toString())).toBe(true);
+  // D91: explicitly opened, seen helpers stay listed without Clear finished.
+  const opened = "tstv1-r2-session-2";
+  await state.product("sessions.opened", { sessionID: opened, opened: true });
+  await state.controller.call("scenario", {
+    lease: state.lease.lease,
+    action: "release",
+    sessionID: opened,
+  });
+  await state.product("sessions.acknowledge", {
+    scope: "subtree",
+    sessionID: opened,
+  });
   for (
-    const [trigger, menu, arrow, last, titleAction] of [
+    const [trigger, menu, arrow, last] of [
       [
         '[data-project$="/projects/otk"] .otk-project-menu > button',
         ".otk-project-menu :popover-open [role=menu]",
         "ArrowDown",
         false,
-        undefined,
       ],
       [
         ".otk-subagents > button",
         ".otk-subagents :popover-open [role=menu]",
         "ArrowUp",
         true,
-        "Clear finished",
       ],
     ] as const
   ) {
@@ -335,19 +340,27 @@ test("menus.shared-menu-pointer-keyboard-focus-and-selection-isolation", {
     await page.keyboard.press("Enter");
     const first = panel.getByRole("menuitem").first();
     await keyboardItem(first);
-    // Issue 2.101 adds a title-band action, not a different entry point.
-    if (titleAction) {
-      const clear = page.locator(".otk-subagents :popover-open").getByRole(
-        "button",
-        { name: titleAction, exact: true },
-      );
-      await page.keyboard.press("Tab");
-      await expect(clear).toBeFocused();
-      await page.keyboard.press("Shift+Tab");
-      await keyboardItem(first);
+    if (last) {
+      await expect(
+        panel.getByRole("group", { name: /Opened \d+$/ })
+          .locator(`[data-subagent="${opened}"]`),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Clear finished", exact: true }),
+      )
+        .toHaveCount(0);
     }
     await page.keyboard.press("Escape");
     await expect(page.locator(":popover-open:not(.otk-popover-tooltip)"))
       .toHaveCount(0);
+    if (last) {
+      const origin = page.locator(trigger);
+      await expect(origin).toBeFocused();
+      await page.keyboard.press("Enter");
+      await keyboardItem(first);
+      await page.keyboard.press("Tab");
+      await expect(panel).toHaveCount(0);
+      await expect(origin).toBeFocused();
+    }
   }
 });

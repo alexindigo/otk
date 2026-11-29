@@ -411,13 +411,13 @@ export default function VirtualList(props: {
             released = true;
           } else pending = true;
         }
-        if (changed && tailDemand) {
-          // The window still reflects the previous model's tail interval.
-          // Translate it before exposing smaller measured counts to <For>.
-          // Otherwise a contraction can render an empty window before the
-          // owner's next demand and destroy the rows we just measured.
-          tailDemand.local += model.total() - previousTotal;
-          fitDemand(tailDemand.local, tailDemand.viewportHeight);
+        if (changed) {
+          // Reconcile demand in the new prefix before publishing it to <For>.
+          // The old numeric interval can now cut past a still-visible reply.
+          if (tailDemand) {
+            tailDemand.local += model.total() - previousTotal;
+            fitDemand(tailDemand.local, tailDemand.viewportHeight);
+          } else sync();
         }
         if (changed || released) refresh();
         if (
