@@ -56,13 +56,15 @@ Deno.test("slash parses registered arguments and retains the command draft on re
     mode: "normal",
     chips: [],
   };
+  const writeDraft = (update: (value: typeof draft) => typeof draft) =>
+    draft = update(draft);
   const ctx = {
     commands,
     props: { connected: false },
     active: () => true,
     fail: (error: unknown) => errors.push(error),
-    change: (update: (value: typeof draft) => typeof draft) =>
-      draft = update(draft),
+    change: writeDraft,
+    settleDraft: writeDraft,
     own: (release: () => void) => releases.push(release),
     mount: (setup: () => void | (() => void)) => {
       const release = setup();

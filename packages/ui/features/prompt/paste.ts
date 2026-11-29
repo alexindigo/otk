@@ -43,7 +43,7 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
               : [];
           if (!ctx.active()) return;
           if (path && matches.some((file) => file.path === path)) {
-            ctx.change(
+            ctx.settleDraft(
               (current) =>
                 current === draft
                   ? insertChip(
@@ -62,7 +62,7 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
             );
           }
         } catch (error) {
-          if (ctx.active() && ctx.change((current) => current) === draft) {
+          if (ctx.active() && ctx.settleDraft((current) => current) === draft) {
             ctx.fail(error);
           }
         }

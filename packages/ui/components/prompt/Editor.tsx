@@ -7,6 +7,7 @@ export default function Editor(
   props: {
     value: string;
     title: string;
+    readonly?: boolean;
     onChange(value: string): void;
     onSave(): void;
     onCancel(): void;
@@ -23,6 +24,7 @@ export default function Editor(
         name="editor"
         aria-label="Editor text"
         value={props.value}
+        readonly={props.readonly}
         onInput={(event) => props.onChange(event.currentTarget.value)}
       />
       <footer>
@@ -31,6 +33,7 @@ export default function Editor(
             "Prompt editor - close without applying the editor changes.",
           )}
           type="button"
+          disabled={props.readonly}
           onClick={() => void cancel()}
         >
           Cancel
@@ -40,6 +43,7 @@ export default function Editor(
             "Prompt editor - apply this text to the draft and close the editor.",
           )}
           type="button"
+          disabled={props.readonly}
           onClick={() => void save()}
         >
           Save
