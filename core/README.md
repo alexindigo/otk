@@ -661,9 +661,9 @@ feature contributes `permission.auto` and paged `permission.activity`, and uses
 the existing FrameSource lifetime for authoritative `approvals` snapshots. It is
 not a global preference or a native permanent grant. Its metadata stream
 contains explicit session IDs/revision, not transcripts; activity is read on
-demand in pages of100 for the selected family. Turning a policy off and reading
-its journal remain available while the native backend is offline; enabling
-validates the session through the existing backend lookup. Enabling validates
+demand in pages of 100 for the selected family. Turning an existing policy off
+and reading its journal remain available while the native backend is offline,
+even when the identity is outside the current index window. Enabling validates
 root-only eligibility on authoritative backend metadata; helpers inherit and
 cannot acquire an explicit policy by direct RPC. Explicit index removals delete
 stored policy, including IDs outside the current window; snapshot window
