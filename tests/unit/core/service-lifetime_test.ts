@@ -357,6 +357,11 @@ test("single harness application RPC methods and welcome wire", async () => {
     });
     ownSocket(ws);
     const first = Promise.withResolvers<ServerFrame>();
+    const firstStatus = Promise.withResolvers<ServerFrame>();
+    ws.on("message", (body) => {
+      const status = JSON.parse(body.toString());
+      if (status.t === "harness") firstStatus.resolve(status);
+    });
     ws.once("error", first.reject);
     ws.once("open", () => {
       ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION }));
@@ -421,7 +426,10 @@ test("single harness application RPC methods and welcome wire", async () => {
       "terminal.create",
       "terminal.list",
     ]);
-    assertEquals(frame, {
+    const { roster, ...legacy } = frame as typeof frame & {
+      roster?: unknown;
+    };
+    assertEquals(legacy, {
       t: "welcome",
       protocol: PROTOCOL_VERSION,
       viewAcknowledgements: true,
@@ -448,6 +456,32 @@ test("single harness application RPC methods and welcome wire", async () => {
         },
       },
     });
+    assertEquals(roster, {
+      default: "standalone",
+      instances: [{
+        id: "standalone",
+        kind: "test",
+        version: "1",
+        label: "standalone",
+        status: "connecting",
+        capabilities: ["models"],
+      }],
+    });
+    assertEquals<unknown>(
+      await bounded("harness status", firstStatus.promise),
+      {
+        t: "harness",
+        state: "connecting",
+        target: {
+          id: "standalone",
+          kind: "test",
+          version: "1",
+          label: "standalone",
+          status: "connecting",
+          capabilities: ["models"],
+        },
+      },
+    );
     assert(/^[0-9a-f-]{36}$/.test(frame.sidecar.instance));
     assert(frame.requests.window.id.length > 0);
     assert(Number.isSafeInteger(frame.requests.window.expiresAt));

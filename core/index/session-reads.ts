@@ -147,7 +147,9 @@ export class SessionReads {
     const row = await source.core.getSession(id, signal, purpose);
     signal?.throwIfAborted();
     this.#accept(source, id, row);
-    return row;
+    return source.admission
+      ? { ...row, owner: source.admission.instanceID }
+      : row;
   };
 
   listMessages: HarnessCore["listMessages"] = async (id, opts, signal) => {
@@ -159,7 +161,12 @@ export class SessionReads {
         throw new Error(`Transcript returned ${page.sessionID} for ${id}`);
       }
       this.#accept(source, id, page.session);
-      return page;
+      return source.admission
+        ? {
+          ...page,
+          session: { ...page.session, owner: source.admission.instanceID },
+        }
+        : page;
     };
     return accept(
       await source.core.listMessages(id, {
@@ -187,7 +194,12 @@ export class SessionReads {
       throw new Error(`History returned ${page.sessionID} for ${id}`);
     }
     this.#accept(source, id, page.session);
-    return page;
+    return source.admission
+      ? {
+        ...page,
+        session: { ...page.session, owner: source.admission.instanceID },
+      }
+      : page;
   };
 
   listSessions: HarnessCore["listSessions"] = (input, signal) =>
