@@ -406,21 +406,17 @@ export function createShellNavigation(o: {
           : undefined;
       });
       if (!target && !projectTarget && /^#\/[^/]+\//.test(hash)) {
-        store.update((draft) => {
-          draft.error = errorFeedback(
-            "This session link is from an older version. Open Sessions to choose a session.",
-            { actionLabel: "Opening session link" },
-          )!;
-        });
+        fail(errorFeedback(
+          "This session link is from an older version. Open Sessions to choose a session.",
+          { actionLabel: "Opening session link" },
+        ));
         session.open();
         project();
       } else if (server && !resources.server(server)) {
-        store.update((draft) => {
-          draft.error = errorFeedback(
-            "The URL refers to an unknown server. Add it in Settings.",
-            { actionLabel: "Opening session link" },
-          )!;
-        });
+        fail(errorFeedback(
+          "The URL refers to an unknown server. Add it in Settings.",
+          { actionLabel: "Opening session link" },
+        ));
         session.open();
         project();
       } else {

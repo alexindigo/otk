@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import type { Frame } from "../../fixtures/wire.ts";
 import {
   cleanup,
@@ -185,12 +186,13 @@ test("terminal.dock-chrome.zero-error-keeps-chrome", {
       .toHaveText("Opening terminal...");
     await expect.poll(() => !!failCreate).toBe(true);
     failCreate!();
-    await expect(
-      terminal.locator(".otk-surface-body").getByText(
-        "Terminal host is unavailable",
-        { exact: true },
-      ),
-    ).toBeVisible();
+    await expectOtkNotice(page, {
+      title: "Creating terminal failed",
+      reason: "Terminal host is unavailable",
+      kind: "error",
+      lifetime: "sticky",
+    });
+    await expect(terminal.getByRole("alert")).toHaveCount(0);
     await expect(create).toHaveAttribute("aria-busy", "false");
     await chrome(page, 0, false);
   } finally {

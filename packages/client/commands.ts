@@ -278,6 +278,11 @@ export class CommandHub {
       this.#commands.get(id)?.title,
     );
   }
+  /** The notification delivery owns the action's captured label and reports
+   * its rejection itself, including when the command is replaced meanwhile. */
+  async runNotification(id: string, args: unknown): Promise<unknown> {
+    return await this.#run(id, args, this.context(), false);
+  }
   async #invoke<R>(
     id: string,
     args: unknown,

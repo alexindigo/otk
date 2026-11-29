@@ -952,6 +952,7 @@ Deno.test("independent UI consumer imports public kit entries without applicatio
     "@fontsource/ibm-plex-sans/500.css",
     "@fontsource/ibm-plex-sans/600.css",
     "./shared-controls.tsx",
+    "./notices.tsx",
   ]);
   assertEquals(
     imports(
@@ -959,7 +960,15 @@ Deno.test("independent UI consumer imports public kit entries without applicatio
         new URL("tests/reuse/ui-consumer/shared-controls.tsx", root),
       ),
     ),
-    ["solid-js", "@otk/client", "@otk/protocol", "@otk/ui"],
+    ["solid-js", "@otk/client", "@otk/protocol", "@otk/ui", "./notices.tsx"],
+  );
+  assertEquals(
+    imports(
+      await Deno.readTextFile(
+        new URL("tests/reuse/ui-consumer/notices.tsx", root),
+      ),
+    ),
+    ["solid-js", "@solidjs/web", "@otk/client", "@otk/ui"],
   );
 });
 
