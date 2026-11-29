@@ -144,10 +144,11 @@ for (
             .toHaveText(
               "offline",
             );
-        } else {await expect(
+        } else {
+          await expect(
             page.locator(".otk-composer-model-name:not([inert] *)"),
-          )
-            .toHaveText("restored-model");}
+          ).toHaveText("restored-model");
+        }
         await open();
         if (kind === "missing") {
           await expect(picker.locator("[role=status]")).toHaveText(
@@ -160,11 +161,28 @@ for (
           await expect.poll(async () => (await observe()).calls).toBe(1);
           await scenario("fail");
         }
-        await expect(
-          page.locator(".otk-toast").filter({
-            hasText: "OTK has no further details",
-          }),
-        ).toHaveCount(1);
+        const failure = page.locator(".otk-toast").filter({
+          has: page.getByText("Loading models failed", { exact: true }),
+        });
+        const expectCatalogFailure = async () => {
+          await expect(failure).toHaveCount(1);
+          await expect(failure).toBeVisible();
+          await expect(failure).toHaveAttribute("data-kind", "error");
+          const details = failure.getByRole("button", {
+            name: "Details",
+            exact: true,
+          });
+          await details.click();
+          // 2.188: Details shows the public server cause. These fixture errors
+          // are plain exceptions, so their raw messages stay diagnostic-only.
+          await expect(
+            failure.locator(".otk-toast-details").getByText(
+              "The server could not complete the operation (action.rejected).",
+              { exact: true },
+            ),
+          ).toBeVisible();
+          await page.keyboard.press("Escape");
+        };
         await expect(picker).toContainText("Choices unavailable");
         await expect(picker.locator("[role=alert]")).toHaveCount(0);
         await expect(picker).not.toContainText(
@@ -173,15 +191,18 @@ for (
             : "Catalog offline",
         );
         await expect(picker.locator(".otk-picker-empty")).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        await expectCatalogFailure();
         if (kind === "missing") {
+          await open();
           await picker.getByRole("button", { name: "Retry", exact: true })
             .click();
           await expect(picker).toContainText(
             "disconnected/restored-model — unavailable",
           );
           await expect(picker.locator("[role=alert]")).toHaveCount(0);
+          await page.keyboard.press("Escape");
         }
-        await page.keyboard.press("Escape");
         await prompt(page).fill(
           kind === "missing"
             ? "Send with restored unavailable identity"
@@ -207,20 +228,21 @@ for (
             },
         );
         if (kind === "missing") {
-          const prior = page.locator(".otk-toast").filter({
-            hasText: "OTK has no further details",
-          });
-          await prior.getByRole("button", {
+          await failure.getByRole("button", {
             name: "Dismiss notification",
             exact: true,
           }).click();
+          await expect(failure).toHaveCount(0);
           await open();
           await picker.locator(".otk-picker-status > button").click();
-          await expect(prior).toHaveCount(1);
+          await expect(failure).toHaveCount(1);
           await expect(picker.locator("[role=alert]")).toHaveCount(0);
           await expect(picker).not.toContainText("Refresh failed");
           await expect(picker.locator(".otk-picker-name > span").first())
             .toHaveText("Available model");
+          await page.keyboard.press("Escape");
+          await expectCatalogFailure();
+          await open();
           await picker.getByRole("button", { name: "Retry", exact: true })
             .click();
           await expect(picker.locator("[role=alert], [role=status]"))
