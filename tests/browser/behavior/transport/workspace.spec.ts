@@ -98,7 +98,11 @@ test("transport.incremental-markdown", {
     title: "Existing project",
   });
   await openSession(state, page, seed.id);
-  await page.locator(".otk-project-tabs .otk-new-session").click();
+  // An unassigned native seed is shown in Discovered, where the breadcrumb
+  // action is Add to task. Create through the same command the breadcrumb uses.
+  await page.keyboard.press("Control+k");
+  await page.locator("input[name=command-search]").fill("New session");
+  await page.locator('[data-command="session.new"]').click();
   await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
   const id = new URL(page.url()).hash.split("/").at(-1)!;
   const gate = await state.queue(markdown, "stepped");
