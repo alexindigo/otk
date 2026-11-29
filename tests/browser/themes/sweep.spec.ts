@@ -1556,6 +1556,9 @@ test(
             // the selected task through its ordinary scroll owner.
             expect(g.tabs.map((tab) => tab.id)).toEqual(corpus.tasks);
             await shot(`task-required-${theme.id}-800`);
+            const after = await geometry();
+            expect(after.left).toBe(g.left);
+            expect(after.full).toContain(selected);
           });
         }
       });
