@@ -1,6 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb } from "@otk/store";
 import { isSessionID } from "@otk/protocol";
+import type { InstanceRuntime } from "../instances.ts";
+
+/** Boot-time transition, not a permission to infer ownership from a codec. */
+export type SessionReferenceUpgrade = Readonly<{
+  owner: string;
+  kind: string;
+  run(store: OtkDb, owner: InstanceRuntime): void | Promise<void>;
+}>;
+
+/** The historic unscoped reference tables describe the legacy host transition. */
+export function createOpencodeV1Upgrade(
+  legacy: (value: string) => string,
+): SessionReferenceUpgrade {
+  return {
+    owner: "host",
+    kind: "opencode-v1",
+    run: createSessionReferenceUpgrade(legacy),
+  };
+}
 
 interface UpgradeOptions {
   /** Provider transitions cannot infer browser-side server ownership from native IDs. */

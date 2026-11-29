@@ -84,6 +84,7 @@ import { InlineImages } from "./core/files/inline-images.ts";
 import { ImageRoots } from "./core/files/image-roots.ts";
 import { terminalDataDirectory } from "./core/terminals/env.ts";
 import { registerTerminals } from "./core/features/terminals.ts";
+import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -101,7 +102,7 @@ export async function startApplication(
   instances: InstanceRegistry,
   staticRoot: string,
   options: {
-    upgrade?: (store: OtkDb) => void | Promise<void>;
+    upgrades?: readonly SessionReferenceUpgrade[];
     index?: IndexStore;
     interactive?: (owner: string, active: boolean) => void;
     requested?: () => void;
@@ -157,9 +158,18 @@ export async function startApplication(
     });
     const backend = instance.harness;
     options.signal?.throwIfAborted();
-    await options.upgrade?.(store);
-    options.signal?.throwIfAborted();
-    backend.storage?.(new PluginStore(store).scope(backend.core.kind));
+    for (const upgrade of options.upgrades ?? []) {
+      const owner = instances.get(upgrade.owner);
+      if (
+        owner?.descriptor.upgradeOwner !== upgrade.owner ||
+        owner.descriptor.kind !== upgrade.kind
+      ) continue;
+      await upgrade.run(store, owner);
+      options.signal?.throwIfAborted();
+    }
+    backend.storage?.(
+      new PluginStore(store).scopeInstance(instance.descriptor),
+    );
     options.signal?.throwIfAborted();
     const prefs = new Prefs(store, prefsOptions);
     const index = options.index ?? new IndexStore();

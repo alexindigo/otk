@@ -2,7 +2,12 @@
 import type { Harness, HarnessSink } from "@otk/harness";
 
 /** Core only needs identity; the boot descriptor can also carry native inputs. */
-type InstanceIdentity = Readonly<{ id: string; kind: string }>;
+type InstanceIdentity = Readonly<{
+  id: string;
+  kind: string;
+  pluginNamespace?: string;
+  upgradeOwner?: string | null;
+}>;
 type InstanceStatus =
   | "idle"
   | "starting"
@@ -113,7 +118,11 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
   /** Small / standalone compositions have no native startup configuration. */
   static standalone(harness: Harness): InstanceRegistry {
     return new InstanceRegistry(
-      { id: "standalone", kind: harness.core.kind },
+      {
+        id: "standalone",
+        kind: harness.core.kind,
+        pluginNamespace: harness.core.kind,
+      },
       harness,
     );
   }

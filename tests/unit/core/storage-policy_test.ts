@@ -16,6 +16,12 @@ import {
 import { defaultsPath, fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
 
+const kind = "storage-control";
+const descriptor = { id: kind, kind, upgradeOwner: kind };
+const startup = (
+  run: (db: OtkDb) => void | Promise<void>,
+) => [{ owner: kind, kind, run }];
+
 test("storage busy policy layers leaf overrides and reaches the user-data connection", async () => {
   const { config } = loadServiceConfig({
     defaultsPath,
@@ -29,16 +35,16 @@ test("storage busy policy layers leaf overrides and reaches the user-data connec
     () =>
       startApplication(
         config,
-        new InstanceRegistry({ id: "test", kind: "test" }, {} as Harness),
+        new InstanceRegistry(descriptor, {} as Harness),
         "unused",
         {
-          upgrade(db) {
+          upgrades: startup((db) => {
             assertEquals(
               db.connection.prepare("PRAGMA busy_timeout").get()!.timeout,
               7,
             );
             throw inspected;
-          },
+          }),
         },
       ),
     Error,
@@ -74,7 +80,7 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
       release = Promise.withResolvers<void>();
     let database: OtkDb | undefined, acquired = 0;
     const backend = {
-      core: { kind: "storage-control" },
+      core: { kind },
       storage() {
         acquired++;
       },
@@ -82,15 +88,15 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
     if (phase === "before upgrade") controller.abort(canceled);
     const pending = startApplication(
       config,
-      InstanceRegistry.standalone(backend),
+      new InstanceRegistry(descriptor, backend),
       "unused",
       {
         signal: controller.signal,
-        async upgrade(db) {
+        upgrades: startup(async (db) => {
           database = db;
           entered.resolve();
           await release.promise;
-        },
+        }),
       },
     );
     const outcome = pending.then(() => undefined, (error: unknown) => error);
@@ -125,7 +131,7 @@ test("a completed live upgrade admits storage, while failed upgrade never does",
       inspected = new Error("Storage admitted");
     let upgraded = false, acquired = 0, database: OtkDb | undefined;
     const backend = {
-      core: { kind: "storage-control" },
+      core: { kind },
       storage() {
         assertEquals(upgraded, true);
         acquired++;
@@ -134,15 +140,15 @@ test("a completed live upgrade admits storage, while failed upgrade never does",
     } as unknown as Harness;
     const pending = startApplication(
       config,
-      InstanceRegistry.standalone(backend),
+      new InstanceRegistry(descriptor, backend),
       "unused",
       {
-        async upgrade(db) {
+        upgrades: startup(async (db) => {
           database = db;
           await Promise.resolve();
           if (fails) throw upgradeFailure;
           upgraded = true;
-        },
+        }),
       },
     );
     assertStrictEquals(
@@ -163,7 +169,7 @@ test("storage callback cancellation still fences feature composition", async () 
     canceled = new DOMException("Canceled from storage", "AbortError");
   let database: OtkDb | undefined, acquired = 0;
   const backend = {
-    core: { kind: "storage-control" },
+    core: { kind },
     storage() {
       acquired++;
       controller.abort(canceled);
@@ -171,13 +177,13 @@ test("storage callback cancellation still fences feature composition", async () 
   } as unknown as Harness;
   const pending = startApplication(
     config,
-    InstanceRegistry.standalone(backend),
+    new InstanceRegistry(descriptor, backend),
     "unused",
     {
       signal: controller.signal,
-      upgrade(db) {
+      upgrades: startup((db) => {
         database = db;
-      },
+      }),
     },
   );
   assertStrictEquals(

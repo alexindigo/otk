@@ -10,7 +10,8 @@ import {
   sessionReferenceMigrations,
   tasksMigrations,
 } from "@otk/store";
-import type { DigestPort } from "@otk/harness";
+import type { DigestPort, Harness } from "@otk/harness";
+import { InstanceRuntime } from "../../../core/instances.ts";
 import { createOpencodeV2Upgrade } from "../../../core/features/opencode-v2-upgrade.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { opencodeV2SessionID } from "@otk/harness-opencode-v2-server";
@@ -91,22 +92,30 @@ function reader(
 ): DigestPort {
   return {
     start: () => Promise.resolve(),
+    stop: () => Promise.resolve(),
     read: () => read(),
   } as unknown as DigestPort;
 }
+const host = () =>
+  new InstanceRuntime(
+    { id: "host", kind: "opencode-v2-server" },
+    {} as Harness,
+  );
+
 Deno.test("V2 proven reference upgrade awaits proof, preserves all allowlisted receipts and foreign locations", async () => {
   const f = fixture(),
-    proof = Promise.withResolvers<string[]>();
+    proof = Promise.withResolvers<string[]>(),
+    owner = host();
   try {
     let calls = 0;
-    const run = createOpencodeV2Upgrade(
+    const upgrade = createOpencodeV2Upgrade(
       reader(() => {
         calls++;
         return proof.promise;
       }),
       codec,
     );
-    const pending = run(f.store);
+    const pending = upgrade.run(f.store, owner);
     await Promise.resolve();
     assertEquals(
       f.db.prepare("SELECT session FROM task_sessions ORDER BY position")
@@ -197,14 +206,15 @@ Deno.test("V2 proven reference upgrade awaits proof, preserves all allowlisted r
       ).projectLocations[1].sessionID,
       "opcv2-ses_one",
     );
-    await run(f.store);
+    await upgrade.run(f.store, owner);
     assertEquals(calls, 1);
   } finally {
+    await owner.stop();
     f.close();
   }
 });
 Deno.test("V2 reference collision rolls back every owner and the marker", async () => {
-  const f = fixture();
+  const f = fixture(), owner = host();
   try {
     f.db.exec(
       "INSERT INTO session_seen(user,session,time) VALUES('alice','opcv2-ses_one',99)",
@@ -212,11 +222,11 @@ Deno.test("V2 reference collision rolls back every owner and the marker", async 
     const before = f.db.prepare("SELECT * FROM task_sessions ORDER BY position")
       .all();
     await assertRejects(
-      () =>
-        createOpencodeV2Upgrade(
+      async () =>
+        await createOpencodeV2Upgrade(
           reader(() => Promise.resolve(["ses_one"])),
           codec,
-        )(f.store),
+        ).run(f.store, owner),
       Error,
       "collision",
     );
@@ -234,6 +244,7 @@ Deno.test("V2 reference collision rolls back every owner and the marker", async 
       "opcv1-ses_one",
     );
   } finally {
+    await owner.stop();
     f.close();
   }
 });

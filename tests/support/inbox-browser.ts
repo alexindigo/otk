@@ -208,11 +208,21 @@ export async function inboxBrowserFixture(
   settings.server.port = 0;
   settings.server.origins = origins;
   settings.state.path = join(root, "state");
+  const id = "standalone", kind = backend.core.kind;
   const app = await startApplication(
     settings,
-    InstanceRegistry.standalone(backend),
+    new InstanceRegistry(
+      { id, kind, pluginNamespace: kind, upgradeOwner: id },
+      backend,
+    ),
     assets,
-    { upgrade: (store) => initialize?.(store, entries) },
+    {
+      upgrades: [{
+        owner: id,
+        kind,
+        run: (store) => initialize?.(store, entries),
+      }],
+    },
   );
   const stop = app.stop.bind(app);
   app.stop = scope.defer("inbox application", stop);
