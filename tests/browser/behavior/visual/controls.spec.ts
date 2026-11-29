@@ -175,17 +175,19 @@ test(
       name: "Settings",
       exact: true,
     });
-    // The Docker harness's read-only template display has an accessible label
-    // but is not a submitted field. Inventory the inputs by visible purpose.
+    // Measure the template display and Add server fields at their owners,
+    // independently of other settings inputs such as the provider filter.
+    const template = settings.getByRole("region", { name: "Programs" })
+      .getByRole("textbox", { name: "Container template", exact: true });
+    const addServer = settings.getByRole("group", { name: "Add server" });
+    const fieldsUnderTest = addServer.locator("input").or(template);
     const names = ["Container template", "Base URL", "Label"];
-    const textboxes = settings.getByRole("textbox").and(
-      settings.locator("input"),
-    );
+    const textboxes = settings.getByRole("textbox").and(fieldsUnderTest);
     for (const [index, name] of names.entries()) {
       await expect(textboxes.nth(index)).toBeVisible();
       await expect(textboxes.nth(index)).toHaveAccessibleName(name);
     }
-    const fields = await settings.locator("input").evaluateAll((els) =>
+    const fields = await fieldsUnderTest.evaluateAll((els) =>
       els.filter((el) =>
         ["text", "url"].includes((el as HTMLInputElement).type)
       ).map((el) => ({
