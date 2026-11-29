@@ -28,7 +28,7 @@ import type {
   ServerFrame,
   ViewLease,
 } from "@otk/protocol";
-import { type Harness, HarnessError } from "@otk/harness";
+import { type Harness, type HarnessCore, HarnessError } from "@otk/harness";
 import type { Prefs } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { IndexView } from "../index/view.ts";
@@ -94,6 +94,7 @@ export class Connections {
   readonly contentDelivery = new ContentDeliveryDiagnostics("fanout");
   #connections = new Set<Connection>();
   #counts = new Map<string, number>();
+  #bound = new Map<string, HarnessCore>();
   harnessState: HarnessState = "connecting";
   #stops: (() => void)[] = [];
   #closed = false;
@@ -111,6 +112,23 @@ export class Connections {
     readonly diagnostics?: SectionObserver,
   ) {
     try {
+      const ownership = rpc.context.sessionReads.ownership;
+      if (ownership) {
+        this.#stops.push(ownership.observeAdmission((id) => {
+          if (!this.#counts.has(id)) return;
+          // Adapter subscription replay can publish content synchronously. Bind
+          // after admission and its enclosing index publication have returned.
+          queueMicrotask(() => {
+            const count = this.#counts.get(id);
+            if (this.#closed || !count || this.#bound.has(id)) return;
+            try {
+              this.#updateSubscription(id, count);
+            } catch (cause) {
+              this.#subscriptionFailure(cause);
+            }
+          });
+        }));
+      }
       this.#stops.push(index.listen((frame) => {
         for (const c of this.#connections) {
           if (c.welcomed) c.index.refresh(frame);
@@ -265,7 +283,27 @@ export class Connections {
     const count = (this.#counts.get(id) ?? 0) + (enabled ? 1 : -1);
     if (count) this.#counts.set(id, count);
     else this.#counts.delete(id);
-    this.backend.core.subscriptions(id, count);
+    try {
+      this.#updateSubscription(id, count);
+    } catch (cause) {
+      this.#subscriptionFailure(cause);
+      throw cause;
+    }
+  }
+  #updateSubscription(id: string, count: number): void {
+    const owner = this.#bound.get(id) ??
+      (count ? this.rpc.context.sessionReads.subscribedOwner(id) : undefined);
+    if (!owner) return;
+    if (count) this.#bound.set(id, owner);
+    else this.#bound.delete(id);
+    owner.subscriptions(id, count);
+  }
+  #subscriptionFailure(cause: unknown): void {
+    publicFailure(
+      cause,
+      (id, error) =>
+        this.requests.diagnostic?.("session.subscriptions", id, error),
+    );
   }
   accept(ws: WebSocket): void {
     if (this.#closed) {

@@ -20,7 +20,7 @@ export class NavigationDefault {
     },
   ) {}
   async resolve(
-    core: HarnessCore,
+    sessions: Pick<HarnessCore, "identities" | "listSessions">,
     input: { directory: string; preferred?: string; attention?: boolean },
     signal?: AbortSignal,
   ): Promise<string | null> {
@@ -69,8 +69,8 @@ export class NavigationDefault {
       const root = proven(id);
       if (root) return root;
       await hierarchy.prepare(
-        await core.identities([id], signal),
-        (ids, signal) => core.identities(ids, signal),
+        await sessions.identities([id], signal),
+        (ids, signal) => sessions.identities(ids, signal),
         signal,
       );
       signal?.throwIfAborted();
@@ -80,10 +80,10 @@ export class NavigationDefault {
     // Remembered selection is an explicit destination, not a default candidate.
     // Attention, new helpers and recency must never replace it on project return.
     if (input.preferred && !input.attention) {
-      const rows = await core.identities([input.preferred], signal);
+      const rows = await sessions.identities([input.preferred], signal);
       await hierarchy.prepare(
         rows,
-        (ids, signal) => core.identities(ids, signal),
+        (ids, signal) => sessions.identities(ids, signal),
         signal,
       );
       signal?.throwIfAborted();
@@ -98,14 +98,14 @@ export class NavigationDefault {
     }
     const candidates: SessionMetadata[] = [];
     for (const scope of scopes) {
-      const page = await core.listSessions({
+      const page = await sessions.listSessions({
         directory: scope,
         ...(checkout ? {} : { parentID: null }),
         limit: 1,
       }, signal);
       await hierarchy.prepare(
         page.items,
-        (ids, signal) => core.identities(ids, signal),
+        (ids, signal) => sessions.identities(ids, signal),
         signal,
       );
       candidates.push(

@@ -33,7 +33,11 @@ export function register(
         ...(p.attention === true ? { attention: true } : {}),
       }),
       handler: (ctx, p) =>
-        navigation.resolve(ctx.harness.core, p, ctx.execution?.signal),
+        navigation.resolve(
+          ctx.sessionReads,
+          p,
+          ctx.execution?.signal ?? ctx.request?.signal,
+        ),
     });
   }
   const receipt = preferencesReceipt(prefs.options);
