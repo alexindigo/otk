@@ -3,6 +3,10 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import { activity, visibleOnScreen } from "../../pages/sessions.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 
 test.use({ profile: "contract-sessions-default" });
 test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
@@ -133,16 +137,39 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
   await page.goto("about:blank");
   await page.goto(projectURL);
   await selected("tstv1-newest-root");
-  await expect(page.locator(".otk-selection-notice")).toContainText(
-    "No remembered session",
-  );
+  await expect(page.locator(".otk-selection-notice")).toHaveCount(0);
+  await expect(
+    page.locator(".otk-toast-title").filter({
+      hasText: "No remembered session",
+    }),
+  ).toHaveCount(0);
+  const neighbours = await noticeGeometry(page, [
+    ".otk-project-tabs",
+    ".otk-messages",
+    ".otk-composer",
+  ]);
   await page.goto(`${state.url}/#/local/tstv1-atmosphera`);
   await selected("tstv1-atmosphera");
   await remember("tstv1-missing");
   await page.goto("about:blank");
   await page.goto(projectURL);
   await selected("tstv1-newest-root");
-  await expect(page.locator(".otk-selection-notice")).toContainText(
-    "no longer available",
-  );
+  const note = page.locator(".otk-toast").filter({
+    hasText: "The remembered session is no longer available",
+  });
+  await expect(note).toBeVisible();
+  await expect(page.locator(".otk-selection-notice")).toHaveCount(0);
+  await expectNoticeGeometry(page, neighbours);
+  for (const theme of ["otk-dark", "otk-light"]) {
+    await state.product("prefs.set", { key: "theme", value: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    await note.locator(".otk-toast-close").focus();
+    await page.screenshot({
+      path: info.outputPath(`notice-remembered-${theme}.png`),
+      animations: "disabled",
+    });
+  }
+  await note.locator(".otk-toast-close").click();
+  await expect(note).toHaveCount(0);
+  await expectNoticeGeometry(page, neighbours);
 });

@@ -125,7 +125,9 @@ export default function Subagents(
   return (
     <Show when={presence.mounted}>
       <Menu
-        tooltip="Subagents - open the list of active, unseen, and explicitly opened helpers."
+        tooltip={state() === "loading"
+          ? "Loading subagents"
+          : "Subagents - open the list of active, unseen, and explicitly opened helpers."}
         class="otk-subagents"
         place="bounds-end"
         triggerClass={`${LIVE_COUNT_TRIGGER} otk-subagents-trigger`}
@@ -149,19 +151,14 @@ export default function Subagents(
           presence.closed();
         }}
         trigger={
-          <Show
-            when={state() !== "loading"}
-            fallback={<ProgressStatus text="Loading subagents..." />}
-          >
-            <LiveCount
-              icon={RobotIcon}
-              parts={grouped().map((part) => ({
-                id: part.kind,
-                count: part.count,
-                lamp: part.lamp,
-              }))}
-            />
-          </Show>
+          <LiveCount
+            icon={RobotIcon}
+            parts={grouped().map((part) => ({
+              id: part.kind,
+              count: part.count,
+              lamp: part.lamp,
+            }))}
+          />
         }
       >
         <div class="otk-subagent-list" role="presentation">

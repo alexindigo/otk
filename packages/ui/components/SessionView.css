@@ -35,22 +35,6 @@
   display: block;
   margin: 0 auto var(--space-5);
 }
-.otk-retry-banner {
-  background: var(--otk-surface);
-  border-radius: var(--radius-card);
-  padding: var(--space-3);
-  margin-bottom: var(--space-4);
-  color: var(--otk-fg-2);
-}
-.otk-retry-banner > span,
-.otk-retry-banner > strong,
-.otk-retry-banner > p {
-  display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
-}
 .otk-composer-input {
   position: relative;
   background: var(--otk-bg-elevated);

@@ -47,14 +47,17 @@ test(
         request?.method === "sessions.seen" && frame.t === "request.result"
       )
     ).toBe(true);
-    await expect(page.locator(".otk-composer-notice")).toContainText(
-      "Saving viewed conversation",
+    const primary = page.locator(".otk-prompt [data-primary-action]");
+    await expect(primary).toHaveAccessibleDescription(
+      /Saving viewed conversation/,
     );
     // Opening a session also saves its viewed terminal. A held receipt keeps
-    // that real notice in the composer even after transcript readiness. Compare
+    // that progress on the primary control after transcript readiness. Compare
     // jump visibility only after that operation and the composer have settled.
     frames.release();
-    await expect(page.locator(".otk-composer-notice")).toBeHidden();
+    await expect(primary).not.toHaveAccessibleDescription(
+      /Saving viewed conversation/,
+    );
     await expect(page.getByRole("form", { name: "Composer", exact: true }))
       .toHaveAttribute("aria-busy", "false");
     const pane = page.getByRole("region", { name: "Transcript", exact: true });

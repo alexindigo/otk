@@ -35,7 +35,9 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
     fail() {},
     clear() {},
   };
-  styleTest.feedback = (mode) => {
+  const publishFeedback = (
+    mode: "clear" | "pending" | "connection" | "error",
+  ) => {
     value = mode === "error"
       ? errorFeedback(
         props.structured
@@ -56,6 +58,8 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
         kind: mode,
         text: mode === "pending"
           ? "Sending response"
+          : mode === "connection"
+          ? "Reconnecting. Your pending action is kept."
           : "Could not finish this action. Try again",
       };
     listeners.forEach((listener) => listener());
@@ -63,6 +67,8 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
       reportOperation?.(operationFailure(value));
     }
   };
+  styleTest.feedback = publishFeedback;
+  styleTest.reconnectNotice = () => publishFeedback("connection");
   const drafts = createDrafts(solidState), write = drafts.writer("notice");
   const operation = solidState<SessionRevertState>({
     pending: "undo",

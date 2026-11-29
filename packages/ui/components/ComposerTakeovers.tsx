@@ -20,6 +20,7 @@ export default function ComposerTakeovers(
   props: {
     children?: (suspended: () => boolean) => Element;
     notice?: () => Element;
+    takeoverNotice?: () => Element;
     focusNotice?(): void;
     hasDraft?: boolean;
     suspended?: boolean;
@@ -150,7 +151,9 @@ export default function ComposerTakeovers(
               {(item) =>
                 item().component({
                   get notice() {
-                    return item().id === first() ? props.notice : undefined;
+                    return item().id === first()
+                      ? props.takeoverNotice ?? props.notice
+                      : undefined;
                   },
                   focusNotice: () => props.focusNotice?.(),
                 })}

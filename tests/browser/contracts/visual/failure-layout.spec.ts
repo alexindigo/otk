@@ -334,6 +334,7 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
       }
       if (surface === "reconnect") {
         const server = page.locator(".otk-server-connection");
+        await expect(server.locator(".otk-connection-status")).toHaveCount(0);
         await expect(server.locator(".otk-server-label")).toHaveText(
           "This server",
         );
@@ -344,7 +345,7 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         const label = await server.locator(".otk-server-label").boundingBox();
         expect(
           Math.abs(lamp!.y + lamp!.height / 2 - label!.y - label!.height / 2),
-        ).toBeLessThanOrEqual(1);
+        ).toBeLessThanOrEqual(0.5);
       }
       if (surface === "settings") {
         await expect(page.getByText("This server", { exact: true }))

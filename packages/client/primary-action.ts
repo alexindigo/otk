@@ -206,6 +206,7 @@ export function createComposerAction<T>(options: {
     reason: string,
     source: ComposerSource,
     recheckAs: ComposerSource,
+    admitted?: { activation: string },
   ): void;
   begin(): void;
   clock?: ComposerClock;
@@ -288,9 +289,14 @@ export function createComposerAction<T>(options: {
       }
       const activation = randomID();
       sendDiagnostic("activation", { activation, state: source });
-      const refuse = (reason: string, recheckAs = source) => {
+      const refuse = (reason: string, recheckAs = source, admitted = false) => {
         sendDiagnostic("refused", { activation, state: reason });
-        options.refuse(reason, source, recheckAs);
+        options.refuse(
+          reason,
+          source,
+          recheckAs,
+          admitted ? { activation } : undefined,
+        );
       };
       if (initial.verdict.reason) return refuse(initial.verdict.reason);
       if (initial.verdict.kind === "stop") {
@@ -311,7 +317,7 @@ export function createComposerAction<T>(options: {
         // An attempt to send can never turn into Stop while preparing.
         const prepared = project("enter", draft, true);
         if (prepared.verdict.reason) {
-          return refuse(prepared.verdict.reason, "enter");
+          return refuse(prepared.verdict.reason, "enter", true);
         }
         if (prepared.local) return await prepared.local();
         sendDiagnostic("admitted", { activation });

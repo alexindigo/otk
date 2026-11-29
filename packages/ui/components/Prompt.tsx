@@ -30,9 +30,8 @@ import {
   type ComposerSource,
   createComposerAction,
   effectiveSelection,
+  operationNotice,
 } from "@otk/client";
-import ComposerNotice, { ComposerActionNotice } from "./ComposerNotice.tsx";
-import OperationFeedback from "./OperationFeedback.tsx";
 import { ModelLabel, PromptSetting, selectionLabel } from "./prompt/labels.tsx";
 import { contextTarget } from "./context-target.ts";
 import PrimaryAction from "./PrimaryAction.tsx";
@@ -238,7 +237,14 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     prepare: ctx.ready,
     send: performSend,
     stop: props.onStop,
-    refuse: (reason, _source, recheckAs) => {
+    refuse: (reason, _source, recheckAs, admitted) => {
+      if (admitted) {
+        ports.reportOperation?.(operationNotice("warning", "Prompt not sent", {
+          occurrence: admitted.activation,
+          facts: { reason, target: session?.failureTarget?.() },
+        }));
+        return;
+      }
       if (active) setRefusal({ reason, source: recheckAs });
     },
     begin: () => {
@@ -279,9 +285,11 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     if (primary.verdict(last.source).reason === last.reason) return last.reason;
   };
   createEffect(refusal, (reason, previous) => {
-    props.onActivationNotice?.(reason);
     if (!reason && previous) setRefusal(undefined);
   });
+  const progress = () =>
+    props.progress?.() || (pending() ? "Sending" : undefined);
+  const announcement = () => armed() ? submitTitle() : progress() ?? refusal();
   ownedCommand(ports, {
     id: "prompt.focus",
     title: "Focus prompt",
@@ -425,23 +433,9 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       }}
       onSubmit={(event) => event.preventDefault()}
     >
-      <Show when={!props.onActivationNotice && refusal()}>
-        {(reason) => (
-          <ComposerNotice>
-            <ComposerActionNotice text={reason()} />
-          </ComposerNotice>
-        )}
-      </Show>
-      <Show
-        when={!refusal() && !session?.feedback && pending()}
-      >
-        <ComposerNotice>
-          <OperationFeedback
-            feedback={{ kind: "pending", text: "Sending" }}
-            focusHome={ctx.focus}
-          />
-        </ComposerNotice>
-      </Show>
+      <span class="otk-prompt-announcement" role="status">
+        {announcement()}
+      </span>
       <label for="otk-prompt-input">
         {features.find((feature) => feature.label)?.label?.() ?? "Prompt"}
       </label>
@@ -503,15 +497,6 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
         </div>
       </div>
       <div class="otk-prompt-actions">
-        <Show when={armed()}>
-          <span
-            class="otk-control-label otk-prompt-interrupt"
-            data-interrupt-confirmation="true"
-            role="status"
-          >
-            {submitTitle()}
-          </span>
-        </Show>
         {(() => {
           const settings = (form: "bar" | "popover" | "measure") => (
             <div
@@ -627,11 +612,15 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             state={collapsed()
               ? { ...joinAction, available: !props.suspended }
               : primaryState()}
+            armed={!collapsed() && armed()}
+            progress={collapsed() ? undefined : progress()}
             class={collapsed()
               ? "otk-primary otk-join-conversation"
               : "otk-primary otk-send-button"}
             tooltip={collapsed()
               ? "Child conversation - open the composer to send a message here."
+              : armed()
+              ? submitTitle()
               : primaryState().mode === "stop"
               ? [
                 ports.commands.metadata("session.interrupt")?.description,
@@ -639,10 +628,12 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
                 `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
               ].filter(Boolean).join(" ")
               : hints.tooltip("prompt.submit")}
-            description={primaryState().mode === "send" &&
-                props.value.mode === "normal"
-              ? props.deliveryHint?.()?.text
-              : undefined}
+            description={collapsed() ? undefined : [
+              refusal() !== primaryState().reason ? refusal() : undefined,
+              primaryState().mode === "send" && props.value.mode === "normal"
+                ? props.deliveryHint?.()?.text
+                : undefined,
+            ].filter(Boolean).join(". ")}
             onInvoke={() => {
               if (props.suspended) return;
               if (collapsed()) setJoined(true);
