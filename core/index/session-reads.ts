@@ -12,7 +12,11 @@ import {
   type SessionListInput,
   sessionListKey,
 } from "@otk/protocol";
-import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
+import {
+  type InstanceRegistry,
+  type InstanceRuntime,
+  resolveSessionInstance,
+} from "../instances.ts";
 import {
   foreignSession,
   type OwnershipMap,
@@ -67,17 +71,13 @@ export class SessionReads {
       if (source.admission && !source.admission.allows(id)) foreignSession();
       return source;
     }
-    const owner = this.ownership!.get(id);
     // Legacy singleton reads may precede the first inventory publication after
     // restart. The read itself must prove the identity before claiming it.
-    const instance = owner === undefined
-      ? (this.instances.size === 1 ? this.instances.default : undefined)
-      : this.instances.get(owner);
-    if (
-      owner !== undefined && (!instance || !instance.publication().active())
-    ) {
-      missingSession(`Session ${id} belongs to unavailable instance ${owner}`);
-    }
+    const instance = resolveSessionInstance(
+      this.instances,
+      this.ownership!,
+      id,
+    );
     return instance && this.#source(instance);
   }
 

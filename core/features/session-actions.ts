@@ -7,8 +7,12 @@ import type { ContentSession } from "@otk/protocol";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import type { RpcContext } from "../ws/registry.ts";
 import {
+  capability,
+  recoveryTarget,
+  sessionEffect,
+} from "./session-capability.ts";
+import {
   assertUncontestedRecovery,
-  nativeEffect,
   nativeExecution,
 } from "../requests/policies.ts";
 import {
@@ -24,12 +28,12 @@ import {
 
 export function register(
   rpc: RpcRegistry,
-  harness: Harness,
+  standalone?: Harness,
   created?: (directory: string, tx?: StoreWrite) => void,
 ): void {
-  const archive = harness.capabilities.sessionArchive;
-  if (archive) {
+  if (!standalone || standalone.capabilities.sessionArchive) {
     rpc.register("session.archive", {
+      legacyCapability: "sessionArchive",
       execution: nativeExecution(
         (p: { sessionID: string }) => ({
           sessionID: p.sessionID,
@@ -43,16 +47,20 @@ export function register(
         }
         return { sessionID: sessionID(p)!, archived: p.archived };
       },
-      handler: (ctx, p) =>
-        nativeEffect(
+      handler: (ctx, p) => {
+        const target = ctx.sessionTarget(p.sessionID);
+        const archive = capability(target, "sessionArchive");
+        return sessionEffect(
           ctx,
+          target,
+          p.sessionID,
           (operation) => archive.archive(p.sessionID, p.archived, operation),
           archivedReceipt,
-        ),
+        );
+      },
     });
   }
-  const actions = harness.capabilities.sessionActions;
-  if (!actions) return;
+  if (standalone && !standalone.capabilities.sessionActions) return;
   const compacted = completionReceipt("session-compacted"),
     deleted = completionReceipt("session-deleted");
   const finish = (ctx: RpcContext, value: ContentSession): ContentSession =>
@@ -63,6 +71,7 @@ export function register(
       }, createdReceipt.encode)
       : (created?.(value.directory), value);
   rpc.register("session.compact", {
+    legacyCapability: "sessionActions",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -83,13 +92,17 @@ export function register(
         },
       };
     },
-    handler: (ctx, p) =>
-      nativeEffect(ctx, async (operation) => {
+    handler: (ctx, p) => {
+      const target = ctx.sessionTarget(p.sessionID);
+      const actions = capability(target, "sessionActions");
+      return sessionEffect(ctx, target, p.sessionID, async (operation) => {
         await actions.compact(p.sessionID, p.model, operation);
         return null;
-      }, compacted),
+      }, compacted);
+    },
   });
   rpc.register("session.fork", {
+    legacyCapability: "sessionActions",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
@@ -103,7 +116,8 @@ export function register(
           });
         }
         const value = createdReceipt.restore(record);
-        requireSessionSource(ctx, value.id, value.parentID);
+        const target = recoveryTarget(ctx, record);
+        requireSessionSource(target, value.id, value.parentID);
         return Promise.resolve({
           state: "complete",
           result: record.state === "succeeded"
@@ -117,12 +131,15 @@ export function register(
       through: p.through === undefined ? undefined : text(p, "through"),
     }),
     async handler(ctx, p) {
-      requireSessionSource(ctx, p.sessionID);
-      const session = await nativeEffect(
+      const target = ctx.sessionTarget(p.sessionID);
+      const actions = capability(target, "sessionActions");
+      const session = await sessionEffect(
         ctx,
+        target,
+        p.sessionID,
         (operation) =>
           actions.fork(p.sessionID, p.through, operation).then((value) =>
-            admitCreated(ctx, value)
+            admitCreated(target, value)
           ),
         createdReceipt,
       );
@@ -130,30 +147,40 @@ export function register(
     },
   });
   rpc.register("session.delete", {
+    legacyCapability: "sessionActions",
     execution: {
       ...nativeExecution(
         (id: string) => ({ sessionID: id, resource: "lifetime" }),
         deleted,
       ),
-      recover: (_ctx, record) =>
-        Promise.resolve(
-          record.receipt_kind === deleted.kind ||
-            _ctx.sessionMetadata?.(record.scope_session!)?.deleted
+      recover: (ctx, record) => {
+        const target = record.receipt_kind === deleted.kind
+          ? undefined
+          : recoveryTarget(ctx, record);
+        return Promise.resolve(
+          !target ||
+            (target.sessionAdmission?.owns(record.scope_session!) ?? true) &&
+              ctx.sessionMetadata?.(record.scope_session!)?.deleted
             ? { state: "complete", result: null }
             : {
               state: "pending",
               progress: { phase: "reconciling", code: "checking-outcome" },
             },
-        ),
+        );
+      },
     },
     params: (p) => sessionID(p)!,
-    handler: (ctx, id) =>
-      nativeEffect(ctx, async (operation) => {
+    handler: (ctx, id) => {
+      const target = ctx.sessionTarget(id);
+      const actions = capability(target, "sessionActions");
+      return sessionEffect(ctx, target, id, async (operation) => {
         await actions.remove(id, operation);
         return null;
-      }, deleted),
+      }, deleted);
+    },
   });
   rpc.register("session.rename", {
+    legacyCapability: "sessionActions",
     execution: {
       ...nativeExecution(
         (p: { sessionID: string }) => ({
@@ -173,10 +200,12 @@ export function register(
         if (record.receipt_kind === renameIntent.kind) {
           assertUncontestedRecovery(ctx, record);
           const expected = renameIntent.restore(record);
-          const current = await ctx.harness.core.getSession(
+          const target = recoveryTarget(ctx, record, expected.sessionID);
+          const current = await target.harness.core.getSession(
             expected.sessionID,
             execution.signal,
           );
+          requireSessionSource(target, expected.sessionID);
           assertUncontestedRecovery(ctx, record);
           if (current.title === expected.title) {
             return { state: "complete", result: current };
@@ -200,12 +229,16 @@ export function register(
       return { sessionID: id, title };
     },
     handler: async (ctx, p) => {
+      const target = ctx.sessionTarget(p.sessionID);
+      const actions = capability(target, "sessionActions");
       await ctx.execution?.checkpoint(
         renameIntent.kind,
         renameIntent.encode(p),
       );
-      return await nativeEffect(
+      return await sessionEffect(
         ctx,
+        target,
+        p.sessionID,
         (operation) => actions.rename(p.sessionID, p.title, operation),
         renamedReceipt,
       );

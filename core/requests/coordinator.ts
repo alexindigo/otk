@@ -2,6 +2,7 @@
 import {
   canonicalRequest,
   createRequestMetadata,
+  isCancellation,
   OperationFailure,
   requestFingerprint,
   requestRef,
@@ -766,7 +767,7 @@ export class RequestCoordinator {
               canonicalRequest(
                 entry.policy.completion
                   ? entry.policy.completion(receipt)
-                  : entry.policy.receipt(value),
+                  : entry.policy.receipt(value, entry.record),
               )
           ) throw new Error("Receipt encoder mismatch");
           next = this.options.receipts.transition(
@@ -909,22 +910,34 @@ export class RequestCoordinator {
           this.#complete(entry, result);
         } catch (cause) {
           if (this.#stopped || entry.record.state === "released") return;
+          const failure = () =>
+            this.#failure(
+              cause,
+              entry.record.method,
+              {
+                sessionID: entry.record.scope_session ?? undefined,
+                directory: entry.record.scope_directory ?? undefined,
+              },
+              entry.ref.origin,
+            );
           if (storageProblem(cause)) {
             // The durable state is authoritative. A failed commit is not a
             // terminal result, and trying to persist that failure can fail too.
             this.#storagePending.add(entry);
-            this.options.diagnostic?.(crypto.randomUUID(), cause);
+            failure();
             return;
           }
           // A losing CAS is ownership evidence, never a failed user action.
           if (this.#refresh(entry)) return;
           if (entry.record.state === "succeeded") {
+            if (!isCancellation(cause)) failure();
             this.#progress(entry, { phase: "waiting", code: "publishing" });
             return;
           }
           if (
             cause instanceof OperationFailure && cause.outcome === "unavailable"
           ) {
+            failure();
             this.#progress(entry, {
               phase: "waiting",
               code: "backend-unavailable",
@@ -934,35 +947,26 @@ export class RequestCoordinator {
             !(cause instanceof ExecutionFailure) &&
             !(cause instanceof OperationFailure && cause.outcome === "rejected")
           ) {
+            if (!isCancellation(cause)) failure();
             this.#progress(entry, {
               phase: "reconciling",
               code: "checking-outcome",
             });
           } else {
-            const failure = this.#failure(
-              cause,
-              entry.record.method,
-              {
-                sessionID: entry.record.scope_session ?? undefined,
-                directory: entry.record.scope_directory ?? undefined,
-              },
-              entry.record.origin as
-                | import("@otk/protocol").RequestOrigin
-                | undefined,
-            );
+            const published = failure();
             this.#transition(entry, {
               state: "failed",
-              error_code: failure.code,
-              error_retry: failure.retry,
-              error_field: failure.field ?? null,
-              diagnostic_id: failure.diagnosticID,
-              error_facts: JSON.stringify(failure.facts),
+              error_code: published.code,
+              error_retry: published.retry,
+              error_field: published.field ?? null,
+              diagnostic_id: published.diagnosticID,
+              error_facts: JSON.stringify(published.facts),
             });
             this.#emit(entry, {
               t: "request.result",
               ref: entry.ref,
               seq: entry.record.seq,
-              outcome: { ok: false, error: failure },
+              outcome: { ok: false, error: published },
             });
           }
         } finally {
@@ -1014,7 +1018,7 @@ export class RequestCoordinator {
   }
   #complete(entry: Entry, result: unknown): void {
     if (!terminal(entry.record)) {
-      const receipt = entry.policy.receipt(result);
+      const receipt = entry.policy.receipt(result, entry.record);
       this.#transition(entry, {
         state: "succeeded",
         ...(receipt ? this.#receipt(receipt) : {}),
@@ -1077,6 +1081,7 @@ export class RequestCoordinator {
       owners.delete(recipient);
       if (!owners.size) this.#leases.delete(key);
     };
+    const view = entry.view;
     const lifetime: RequestLifetime = {
       id: JSON.stringify([
         recipient.lease.id,
@@ -1085,7 +1090,7 @@ export class RequestCoordinator {
       ]),
       signal: controller.signal,
       publish: recipient.lease.publish,
-      view: recipient.lease.view,
+      view: view ? () => view : undefined,
       entries: recipient.lease.entries,
       defer(release) {
         if (controller.signal.aborted) release();
