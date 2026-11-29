@@ -16,6 +16,45 @@ import { fixture } from "./support.ts";
 import { prefsOptions } from "./support.ts";
 import { record } from "./request-fixture.ts";
 
+test("receipt instance migration preserves pre-placement rows and pins once", async () => {
+  const path = await fixture();
+  const old = new OtkDb(path, [{
+    ...requestsMigrations,
+    migrations: requestsMigrations.migrations.slice(0, 3),
+  }], { busyms: 0 });
+  const window = new Requests(old).window(0, 100);
+  const input = record(window.id);
+  const columns = Object.keys(input);
+  try {
+    old.connection.prepare(
+      `INSERT INTO request_receipts (${columns.join(",")}) VALUES (${
+        columns.map(() => "?").join(",")
+      })`,
+    ).run(...Object.values(input));
+  } finally {
+    old.close();
+  }
+  const db = new OtkDb(path, [requestsMigrations], { busyms: 0 });
+  try {
+    const receipts = new Requests(db);
+    assertEquals(receipts.get(input), {
+      ...input,
+      error_facts: null,
+      scope_instance: null,
+    });
+    const next = receipts.transition(input, 1, { scope_instance: "other" });
+    assertEquals(next.scope_instance, "other");
+    assertThrows(() =>
+      receipts.transition(input, next.seq, { scope_instance: "host" })
+    );
+    assertThrows(() =>
+      receipts.transition(input, next.seq, { scope_instance: null })
+    );
+  } finally {
+    db.close();
+  }
+});
+
 test("scope conflict witnesses outlive retention while an older native outcome is unknown", async () => {
   const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
   const receipts = new Requests(db), window = receipts.window(0, 100);

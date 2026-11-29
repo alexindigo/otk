@@ -15,6 +15,8 @@ import type {
 } from "../requests/types.ts";
 import type { OwnershipMap, SessionAdmission } from "../index/ownership.ts";
 import { SessionReads } from "../index/session-reads.ts";
+import { PlacementResolver, type PlacementScope } from "../placement.ts";
+import { OperationFailure } from "@otk/protocol";
 import {
   type InstanceRegistry,
   type InstanceRuntime,
@@ -34,6 +36,11 @@ export interface RpcContext {
   execution?: RequestExecution;
   readonly sessionAdmission?: SessionAdmission;
   readonly sessionReads: SessionReads;
+  placedTarget(
+    scope: PlacementScope,
+    execution?: RequestExecution,
+  ): SessionTarget;
+  instanceTarget(instanceID?: string): SessionTarget;
   sessionTarget(sessionID: string): SessionTarget;
   instanceTargets(): SessionTarget[];
   sessionMetadata?(sessionID: string): IndexMetadata | undefined;
@@ -77,7 +84,11 @@ export class RpcRegistry {
   readonly context: RpcContext;
   sessionAdmission?: SessionAdmission;
   #sessionReads: SessionReads;
-  #sessions?: { instances: InstanceRegistry; ownership: OwnershipMap };
+  #sessions?: {
+    instances: InstanceRegistry;
+    ownership: OwnershipMap;
+    placement: Pick<PlacementResolver, "resolve">;
+  };
   #policies = new Map<string, RpcExecutionPolicy<never, unknown>>();
   #legacyCapabilities = new Map<string, CapabilityName>();
   constructor(
@@ -106,6 +117,13 @@ export class RpcRegistry {
       },
       store,
       sessionTarget: (id) => this.#target(id),
+      placedTarget: (scope, execution) => {
+        const id = execution?.instanceID ??
+          this.#sessions?.placement.resolve(scope);
+        if (id && !execution?.instanceID) execution?.pinInstance?.(id);
+        return this.#namedTarget(id);
+      },
+      instanceTarget: (id) => this.#namedTarget(id),
       instanceTargets: () =>
         this.#sessions
           ? [...this.#sessions.instances.values()].map((instance) =>
@@ -120,12 +138,21 @@ export class RpcRegistry {
       sessionDirectory: async (id) => (await this.#directories([id]))[id],
     };
   }
-  bindSessions(instances: InstanceRegistry, ownership: OwnershipMap): void {
+  bindSessions(
+    instances: InstanceRegistry,
+    ownership: OwnershipMap,
+    placement?: Pick<PlacementResolver, "resolve">,
+  ): void {
     if (
       this.#sessions?.instances === instances &&
-      this.#sessions.ownership === ownership
+      this.#sessions.ownership === ownership && !placement
     ) return;
-    this.#sessions = { instances, ownership };
+    this.#sessions = {
+      instances,
+      ownership,
+      placement: placement ??
+        new PlacementResolver(instances.default.descriptor.id),
+    };
     this.sessionAdmission = ownership.scope(instances.default.publication());
     this.#sessionReads = new SessionReads(
       () => ({
@@ -135,6 +162,25 @@ export class RpcRegistry {
       instances,
       ownership,
     );
+  }
+  #namedTarget(id?: string): SessionTarget {
+    const instances = this.#sessions?.instances;
+    if (!instances && id === undefined) {
+      return {
+        harness: this.context.harness,
+        sessionAdmission: this.sessionAdmission,
+      };
+    }
+    const instance = id === undefined ? instances?.default : instances?.get(id);
+    if (!instance?.publication().active()) {
+      throw new OperationFailure(
+        "unavailable",
+        "instance.unavailable",
+        new Error(`Unavailable harness instance: ${id ?? "default"}`),
+        { reason: "The requested harness instance is unavailable." },
+      );
+    }
+    return this.#instanceTarget(instance);
   }
   #target(id: string): SessionTarget {
     if (!this.#sessions) {
@@ -217,6 +263,9 @@ export class RpcRegistry {
             const scoped = execution
               ? {
                 ...execution,
+                get instanceID() {
+                  return execution.instanceID;
+                },
                 progress: (
                   value: Parameters<RequestExecution["progress"]>[0],
                 ) => {
