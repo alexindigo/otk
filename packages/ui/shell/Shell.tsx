@@ -1398,6 +1398,8 @@ export default function Shell(
                                     void resources.setProgramContainer(setting)
                                       .catch(fail);
                                   }}
+                                  onAction={(action) =>
+                                    resources.changeProgramContainer(action)}
                                 />
                                 <ContainerTemplates
                                   templates={settings().templates}

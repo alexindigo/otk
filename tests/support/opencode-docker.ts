@@ -134,10 +134,7 @@ export async function dockerSidecar(
   };
   await cleanup();
   resources().defer("clean Other's container and guest-only data", async () => {
-    const leaked = await cleanup();
-    if (leaked.length) {
-      throw new Error(`${leaked.join(", ")} leaked from the OTK lifecycle`);
-    }
+    await cleanup();
     if (await dockerPodman("ps", "-aq", "--filter", "label=otk.instance")) {
       throw new Error("An OTK container remains after fixture cleanup");
     }

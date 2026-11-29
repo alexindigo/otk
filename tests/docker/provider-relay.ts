@@ -142,6 +142,18 @@ export async function verifyProviderRelay() {
       key,
       { HOME: home, XDG_DATA_HOME: join(root, "data") },
     );
+    resources().defer(`remove provider test container ${key}`, async () => {
+      const id = await dockerPodman(
+        "ps",
+        "-aq",
+        "--no-trunc",
+        "--filter",
+        `label=otk.instance=${key}`,
+        "--filter",
+        `label=otk.data=${docker.data}`,
+      );
+      if (id) await dockerPodman("rm", "-f", id);
+    });
     const backend = createDockerHarness({
       config: docker,
       statePath: cfg.state.path,
@@ -215,8 +227,16 @@ export async function verifyProviderRelay() {
   await host.app.stop();
   await second.app.stop();
   await first.app.stop();
-  assertEquals(
-    await dockerPodman("ps", "-aq", "--filter", "label=otk.instance"),
-    "",
-  );
+  for (const item of [host, second, first]) {
+    assertEquals(
+      await dockerPodman(
+        "container",
+        "inspect",
+        "--format",
+        "{{.State.Running}}",
+        `otk-oc-${item.key}`,
+      ),
+      "true",
+    );
+  }
 }
