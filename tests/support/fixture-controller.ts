@@ -675,9 +675,9 @@ try {
                         requestms: 90000,
                       }
                       : {}),
-                    ...(profile === "transport-freeze" ||
-                        profile === "transport-stall"
-                      ? { heartbeattimeout: 2 }
+                    ...("heartbeatTimeout" in transport &&
+                        transport.heartbeatTimeout !== undefined
+                      ? { heartbeattimeout: transport.heartbeatTimeout }
                       : {}),
                   },
                 }
