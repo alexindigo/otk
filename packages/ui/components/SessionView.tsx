@@ -715,6 +715,9 @@ export default function SessionView(props: {
     const lifetime = new AbortController();
     onCleanup(() => lifetime.abort());
     onSettled(() => {
+      // Reader returns keep their explicit acquisition and restore below.
+      const openAtTail = !!props.transcript && !returnAnchor?.messageID &&
+        props.presence !== "empty";
       following = followViewport(
         list,
         flow,
@@ -725,6 +728,7 @@ export default function SessionView(props: {
           jumpToLatest();
           return true;
         },
+        openAtTail,
       );
       let sendRevision = sessionPorts?.delivery?.state.follow;
       const releaseSends = sessionPorts?.delivery?.subscribe(() => {

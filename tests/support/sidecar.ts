@@ -65,7 +65,7 @@ export class SidecarTest {
   static async start(
     oc:
       & Pick<NativeFixture, "root" | "directory" | "db" | "url">
-      & Partial<Pick<NativeFixture, "kind" | "discoveryEnv">>,
+      & Partial<Pick<NativeFixture, "kind" | "discoveryEnv" | "modelCatalog">>,
     overrides: DeepPartial<
       Omit<ServiceConfig, "server"> & {
         server: Omit<ServiceConfig["server"], "port">;
@@ -94,7 +94,14 @@ export class SidecarTest {
         state: { path: join(oc.root, `otk-${identity}`) },
         harness: oc.kind === "opencode-v2-server"
           ? { type: "opencode-v2-server", db: oc.db }
-          : { type: "opencode-v1", url: oc.url, db: oc.db },
+          : {
+            type: "opencode-v1",
+            url: oc.url,
+            db: oc.db,
+            ...(oc.modelCatalog
+              ? { modelcatalogurl: (await oc.modelCatalog()).url }
+              : {}),
+          },
       };
       // Overrides merge leaf-wise at every nesting level (the loader's own tree
       // merge), so naming one leaf keeps the fixture's other leaves.

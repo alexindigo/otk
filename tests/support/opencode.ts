@@ -11,6 +11,7 @@ import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { isSessionID } from "@otk/protocol";
 import { nativeListeningURL } from "./native-announcement.ts";
 import { announcedEndpoint } from "./bound-endpoint.ts";
+import { startModelCatalogNative } from "./model-catalog-native.ts";
 function sessionFixture<T extends { id: string }>(
   raw: T,
 ): T & { nativeID: string } {
@@ -62,6 +63,28 @@ export class OpencodeTest {
   #env: Record<string, string> = {};
   #proxy!: FreezeProxy;
   #logPath = "";
+  #catalog?: ReturnType<typeof startModelCatalogNative>;
+  #catalogProxy?: FreezeProxy;
+  async modelCatalog() {
+    this.#catalogProxy ??= new FreezeProxy();
+    const catalog = await (this.#catalog ??= this.#startCatalog());
+    return { ...catalog, url: `http://127.0.0.1:${this.#catalogProxy.port}` };
+  }
+  async #startCatalog() {
+    const catalog = await startModelCatalogNative(
+      this.directory,
+      this.#env,
+      Deno.env.get("OTK_TEST_LOG_ROOT") ?? this.root,
+    );
+    this.#catalogProxy!.retarget(Number(new URL(catalog.url).port));
+    return catalog;
+  }
+  async #stopCatalog() {
+    this.#catalogProxy?.retarget();
+    const catalog = this.#catalog;
+    this.#catalog = undefined;
+    if (catalog) await (await catalog).stop();
+  }
   #record(chunk: Uint8Array): void {
     const text = new TextDecoder().decode(chunk);
     this.log += text;
@@ -328,7 +351,9 @@ export class OpencodeTest {
     return response.status === 204 ? undefined as T : await response.json();
   }
   async restart(): Promise<void> {
+    const paired = this.#catalog !== undefined;
     await this.stop();
+    if (paired) await this.modelCatalog();
     await this.#start();
   }
   async #start(): Promise<void> {
@@ -434,7 +459,7 @@ export class OpencodeTest {
   }
   async stop(): Promise<void> {
     this.#proxy.retarget();
-    await this.#stop();
+    await Promise.all([this.#stop(), this.#stopCatalog()]);
   }
 }
 export { OpencodeTest as OpencodeV1Test };

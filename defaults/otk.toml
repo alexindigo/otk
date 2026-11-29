@@ -32,6 +32,8 @@ busyms = 5000 # OTK_STORAGE_BUSYMS — user-data SQLite lock wait in millisecond
 [harness]
 type = "auto" # OTK_HARNESS_TYPE - local V2 service first; V1 URL only without a registration
 url = "http://127.0.0.1:4097" # OTK_HARNESS_URL — opencode server base URL
+# OTK_HARNESS_MODELCATALOGURL - distinct loopback V1 model server origin; empty means models unavailable
+modelcatalogurl = ""
 username = "opencode" # OTK_HARNESS_USERNAME — Basic auth username
 password = "" # OTK_HARNESS_PASSWORD — empty disables Basic auth
 db = "" # OTK_HARNESS_DB — empty means XDG data home/opencode/opencode.db
