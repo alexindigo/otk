@@ -32,6 +32,10 @@ export interface ProviderIntegration {
 export interface ProviderLocation {
   directory?: string;
 }
+/** Only OTK RPCs route instances; adapter inputs keep native location alone. */
+export interface ProviderInstanceSelector {
+  instance?: string;
+}
 export type ProviderStart =
   & ProviderLocation
   & { integrationID: string }
@@ -89,16 +93,22 @@ export interface ProvidersCapabilities {
   providers: ProvidersCapability;
 }
 export interface ProviderRpcMethods {
-  "providers.list": { params: ProviderLocation; result: ProviderIntegration[] };
-  "providers.watch": { params: Record<string, never>; result: null };
+  "providers.list": {
+    params: ProviderLocation & ProviderInstanceSelector;
+    result: ProviderIntegration[];
+  };
+  "providers.watch": { params: ProviderInstanceSelector; result: null };
   "providers.start": {
-    params: ProviderStart;
+    params: ProviderStart & ProviderInstanceSelector;
     result: { id: string; info: ProviderAttemptInfo } | null;
   };
   "providers.status": { params: { id: string }; result: ProviderAttemptState };
   "providers.complete": { params: { id: string; code: string }; result: null };
   "providers.cancel": { params: { id: string }; result: null };
-  "providers.account": { params: ProviderAccountAction; result: null };
+  "providers.account": {
+    params: ProviderAccountAction & ProviderInstanceSelector;
+    result: null;
+  };
 }
 
 export const providerRequestMetadata: Readonly<
