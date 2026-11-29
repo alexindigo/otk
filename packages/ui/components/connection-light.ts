@@ -4,6 +4,7 @@ import {
   LOCAL_SIDECAR,
   SERVER_RELOAD_LABEL,
   serverProblem,
+  unavailableHarnesses,
 } from "@otk/client";
 
 export {
@@ -21,7 +22,9 @@ export const CONNECTION_STATES = {
 } as const;
 export function connectionLabel(connection?: ConnectionInput): string {
   return connection
-    ? `${connection.label}: ${connection.status}; agent service ${connection.harness}`
+    ? `${connection.label}: ${connection.status}; ${
+      unavailableHarnesses(connection) || `agent service ${connection.harness}`
+    }`
     : CONNECTION_STATES.disconnected.label;
 }
 /** Present the connection owner's offer, not an independent reload verdict. */

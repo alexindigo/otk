@@ -341,17 +341,28 @@ export function createSessionActions(o: {
       if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
         return "unavailable";
       }
-      const connection = resources.sidecars.connection(target.sidecarId);
-      if (!resources.linked(target.sidecarId) || compacting(target)) {
+      if (
+        !resources.linked(target.sidecarId, target.sessionID) ||
+        compacting(target)
+      ) {
         return "wait";
       }
+      if (
+        (resources.server(target.sidecarId)?.roster?.instances.length ?? 0) >
+          1 &&
+        !resources.declares(target.sidecarId, "prompt", target.sessionID)
+      ) return "unavailable";
       const evidence = sessionEvidence(
         resources.inbox(target.sidecarId).entities,
         entityKey("session", target.sessionID),
       );
       if (evidence?.nativeRun || evidence?.continuation || evidence?.retry) {
         return prompt.delivery === "steer" &&
-            connection.supports("promptDelivery")
+            resources.advertised(
+              target.sidecarId,
+              "promptDelivery",
+              target.sessionID,
+            )
           ? "steer"
           : "wait";
       }
@@ -445,8 +456,10 @@ export function createSessionActions(o: {
       return {
         text: "Queues after current work",
         steer: !compacting(target) && working(target) &&
-          resources.sidecars.connection(target.sidecarId).supports(
+          resources.advertised(
+            target.sidecarId,
             "promptDelivery",
+            target.sessionID,
           ),
       };
     },

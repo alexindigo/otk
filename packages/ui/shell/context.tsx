@@ -49,7 +49,11 @@ export interface ShellPorts {
     reveal(messageID: string): Promise<void>;
   };
   servers(): SidecarState[];
+  anyDeclared?: import("@otk/client").ServerResources["anyDeclared"];
   forms?: import("@otk/client").ServerResources["forms"];
+  formReady?: import("@otk/client").ServerResources["formReady"];
+  containerTerminal?:
+    import("@otk/client").ServerResources["containerTerminal"];
   filePaths?: FilePathPorts;
   connection(id: string): SidecarConnection;
   inbox(id: string): InboxModel;

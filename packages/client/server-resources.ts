@@ -34,6 +34,7 @@ import {
   type ProjectProjectionRow,
 } from "./project-projection.ts";
 import type { Selection } from "./session.ts";
+import { instance } from "./harnesses.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
 import {
   type ClientSidecars,
@@ -96,8 +97,16 @@ type ProgramMutation = Exclude<
   `programs.container.${string}`
 >;
 export interface ServerResources {
-  providerControls(id: string): ProviderControls;
-  observeProviders(id: string, listener: () => void): () => void;
+  providerControls(id: string, instance?: string): ProviderControls;
+  providerTarget(
+    id: string,
+    selection?: Selection,
+  ): { key: string; instance?: string } | undefined;
+  observeProviders(
+    id: string,
+    listener: () => void,
+    instance?: string,
+  ): () => void;
   mutateProgram<M extends ProgramMutation>(
     sidecarId: string,
     method: M,
@@ -133,7 +142,11 @@ export interface ServerResources {
   ): string;
   sidecars: ClientSidecars;
   inbox(id: string): InboxModel;
-  directoryCatalog(id: string, directory: string): DirectoryCatalogLease;
+  directoryCatalog(
+    id: string,
+    directory: string,
+    sessionID?: string,
+  ): DirectoryCatalogLease;
   openProjectEditor(
     target: ProjectSelection & { projectID?: string },
     options: { signal?: AbortSignal; reportOperation?: OperationReportPort },
@@ -156,10 +169,21 @@ export interface ServerResources {
   entry(sidecarId: string, sessionID: string): IndexEntry | undefined;
   server(id: string): SidecarState | undefined;
   connected(id: string): boolean;
-  linked(id: string): boolean;
-  advertised(id: string, capability: CapabilityName): boolean;
-  declares(id: string, capability: CapabilityName): boolean;
+  linked(id: string, sessionID?: string): boolean;
+  advertised(
+    id: string,
+    capability: CapabilityName,
+    sessionID?: string,
+  ): boolean;
+  declares(id: string, capability: CapabilityName, sessionID?: string): boolean;
+  instanceReady(id: string, target?: string): boolean;
+  formReady(id: string, request: import("@otk/protocol").FormRequest): boolean;
+  containerTerminal(
+    id: string,
+    sessionID?: string,
+  ): import("@otk/protocol").ContainerTerminalStatus | undefined;
   anyAdvertised(capability: CapabilityName): boolean;
+  anyDeclared(capability: CapabilityName): boolean;
   connectionKey(id: string): number | undefined;
   projected(id: string, sessionID: string): IndexEntry | undefined;
   projectedProject(id: string, directory: string): readonly IndexEntry[];
@@ -310,7 +334,7 @@ export function createServerResources(o: {
     }
     return owner;
   };
-  const catalogs = new Map<string, ClientDirectoryCatalogs>();
+  const catalogs = new Map<string, Map<string, ClientDirectoryCatalogs>>();
   const frecencies = new Map<
     string,
     ReturnType<typeof createFrecencyCatalogs>
@@ -321,34 +345,46 @@ export function createServerResources(o: {
     frecency: FrecencyCatalogLease;
     stopReady?: () => void;
   } | undefined;
-  const directoryOwner = (id: string) => {
-    let owner = catalogs.get(id);
+  const directoryOwner = (id: string, target: string) => {
+    let partition = catalogs.get(id);
+    if (!partition) catalogs.set(id, partition = new Map());
+    let owner = partition.get(target);
     if (!owner) {
+      const route = () =>
+        target && (server(id)?.roster?.instances.length ?? 0) > 1
+          ? { instance: target }
+          : {};
       owner = createDirectoryCatalogs({
         codecs: createCatalogCodecs(),
         factory,
         diagnostic: o.error,
         watch: (directory) =>
-          sidecars.connection(id).rpc.start("catalogs.watch", { directory }),
+          sidecars.connection(id).rpc.start("catalogs.watch", {
+            directory,
+            ...route(),
+          }),
         retainFiles: (directory) =>
           sidecars.connection(id).rpc.start("catalogs.watch", {
             directory,
             files: true,
+            ...route(),
           }),
         demand: (directory, kinds, intent, signal) =>
           sidecars.connection(id).rpc.call("catalogs.demand", {
             directory,
             kinds,
             intent,
+            ...route(),
           }, signal).then(() => {}),
         refresh: (directory, kinds, signal) =>
           sidecars.connection(id).rpc.call("catalogs.refresh", {
             directory,
             kinds,
+            ...route(),
           }, signal)
             .then(() => {}),
       });
-      catalogs.set(id, owner);
+      partition.set(target, owner);
     }
     return owner;
   };
@@ -368,17 +404,25 @@ export function createServerResources(o: {
     const project = displayed && current?.directory && !current.deleted
       ? { ...displayed, directory: current.directory }
       : displayed;
-    const key = project &&
-      JSON.stringify([project.sidecarId, project.directory]);
+    const sessionID = selected?.sidecarId === project?.sidecarId
+      ? selected?.sessionID
+      : undefined;
+    const target = project && catalogTarget(project.sidecarId, sessionID);
+    const key = project && target !== undefined &&
+        declares(project.sidecarId, "catalogs", sessionID)
+      ? JSON.stringify([project.sidecarId, target, project.directory])
+      : undefined;
     if (visibleCatalog?.key === key) return;
     visibleCatalog?.stopReady?.();
     visibleCatalog?.directory.release();
     visibleCatalog?.frecency.release();
     visibleCatalog = undefined;
-    if (project && declares(project.sidecarId, "catalogs")) {
+    if (project && key !== undefined && target !== undefined) {
       visibleCatalog = {
-        key: key!,
-        directory: directoryOwner(project.sidecarId).acquire(project.directory),
+        key,
+        directory: directoryOwner(project.sidecarId, target).acquire(
+          project.directory,
+        ),
         frecency: frecencyOwner(project.sidecarId).acquire(project.directory),
       };
       const lease = visibleCatalog.directory;
@@ -609,12 +653,47 @@ export function createServerResources(o: {
     const value = server(id);
     return value?.status === "connected" || value?.attaching === true;
   };
-  const linked = (id: string): boolean =>
-    connected(id) && server(id)?.harness === "connected";
-  const declares = (id: string, capability: CapabilityName): boolean =>
-    server(id)?.capabilities.includes(capability) ?? false;
-  const advertised = (id: string, capability: CapabilityName): boolean =>
-    connected(id) && declares(id, capability);
+  const harnessFor = (id: string, sessionID?: string) => {
+    const roster = server(id)?.roster;
+    const owner = sessionID
+      ? o.index.getMetadata(id, sessionID)?.owner
+      : undefined;
+    if (sessionID && !owner && roster && roster.instances.length > 1) return;
+    return instance(roster, owner);
+  };
+  // Singleton requests retain their exact legacy parameters, including against
+  // an older sidecar. With siblings, a lease must name the captured target.
+  const catalogTarget = (
+    id: string,
+    sessionID?: string,
+  ): string | undefined => {
+    const roster = server(id)?.roster;
+    if (!roster) return "";
+    return harnessFor(id, sessionID)?.id;
+  };
+  const linked = (id: string, sessionID?: string): boolean =>
+    connected(id) &&
+    (server(id)?.roster
+        ? harnessFor(id, sessionID)?.status
+        : server(id)?.harness) === "connected";
+  const declares = (
+    id: string,
+    capability: CapabilityName,
+    sessionID?: string,
+  ): boolean =>
+    (server(id)?.roster
+      ? harnessFor(id, sessionID)?.capabilities
+      : server(id)?.capabilities)?.includes(capability) ?? false;
+  const advertised = (
+    id: string,
+    capability: CapabilityName,
+    sessionID?: string,
+  ): boolean =>
+    (sessionID ? linked(id, sessionID) : connected(id)) &&
+    declares(id, capability, sessionID);
+  const instanceReady = (id: string, target?: string) =>
+    target === undefined ? linked(id) : connected(id) &&
+      instance(server(id)?.roster, target)?.status === "connected";
   const approvals = (id: string): ApprovalModel => {
     live();
     let model = approvalModels.get(id);
@@ -934,10 +1013,15 @@ export function createServerResources(o: {
     };
   };
   const providerListeners = new Map<string, Set<() => void>>();
+  const providerKey = (id: string, target?: string) =>
+    JSON.stringify([id, target ?? server(id)?.roster?.default ?? ""]);
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
     if (frame.t === "providers.changed") {
-      for (const listener of providerListeners.get(id) ?? []) listener();
+      for (
+        const listener
+          of providerListeners.get(providerKey(id, frame.instance)) ?? []
+      ) listener();
     }
     if (frame.t === "programs" || frame.t === "welcome") {
       programs(id).receive(frame);
@@ -995,9 +1079,20 @@ export function createServerResources(o: {
         progressOwner(id).receive(facts.directory ?? "", facts);
       }
     }
-    catalogs.get(id)?.receive(frame);
+    const partition = catalogs.get(id);
+    if (frame.t === "welcome") {
+      for (const owner of partition?.values() ?? []) owner.receive(frame);
+    } else if (frame.t === "catalog.snapshot" || frame.t === "catalog.chunk") {
+      const target = frame.t === "catalog.snapshot"
+        ? frame.catalog.instance
+        : frame.instance;
+      const roster = server(id)?.roster;
+      if (target !== undefined || (roster?.instances.length ?? 0) <= 1) {
+        partition?.get(target ?? roster?.default ?? "")?.receive(frame);
+      }
+    }
     frecencies.get(id)?.receive(frame);
-    if (frame.t === "welcome") bindVisibleCatalog();
+    if (frame.t === "welcome" || frame.t === "harness") bindVisibleCatalog();
     if (frame.t === "sessions.changed") {
       for (
         const directory of projectOwner(id).scopes(
@@ -1028,7 +1123,9 @@ export function createServerResources(o: {
     async openProjectEditor({ sidecarId, directory, projectID }, options) {
       const connection = sidecars.connection(sidecarId);
       const lease = declares(sidecarId, "catalogs")
-        ? directoryOwner(sidecarId).acquire(directory)
+        ? directoryOwner(sidecarId, catalogTarget(sidecarId)!).acquire(
+          directory,
+        )
         : undefined;
       const active = () =>
         !!server(sidecarId) &&
@@ -1248,9 +1345,11 @@ export function createServerResources(o: {
       projectOwner(sidecar).resolve(directory, repoID),
     inbox,
     fileFacts,
-    directoryCatalog: (id, directory) => {
+    directoryCatalog: (id, directory, sessionID) => {
       live();
-      return directoryOwner(id).acquire(directory);
+      const target = catalogTarget(id, sessionID);
+      if (target === undefined) throw new Error("Session harness is unknown");
+      return directoryOwner(id, target).acquire(directory);
     },
     frecencyCatalog: (id, directory) => {
       live();
@@ -1288,6 +1387,24 @@ export function createServerResources(o: {
     linked,
     declares,
     advertised,
+    instanceReady,
+    formReady: (id, request) => {
+      if (request.instance !== undefined) {
+        return instanceReady(id, request.instance) &&
+          !!instance(server(id)?.roster, request.instance)?.capabilities
+            .includes("forms");
+      }
+      const sessionID = request.owner.kind === "session"
+        ? request.owner.sessionID
+        : undefined;
+      return linked(id, sessionID) && declares(id, "forms", sessionID);
+    },
+    containerTerminal: (id, sessionID) => {
+      const target = harnessFor(id, sessionID);
+      return target?.capabilities.includes("containerTerminal")
+        ? target.containerTerminal
+        : undefined;
+    },
     projected: (id, sessionID) => projection(id).get(sessionID),
     projectedProject: (id, directory) => {
       const owner = projection(id);
@@ -1296,15 +1413,32 @@ export function createServerResources(o: {
       ).filter(Boolean);
     },
     observeEntries: (id, listener) => projection(id).subscribe(listener),
-    providerControls: (id) =>
-      createProviderControls(sidecars.connection(id).rpc, factory),
-    observeProviders(id, listener) {
-      const listeners = providerListeners.get(id) ?? new Set<() => void>();
-      providerListeners.set(id, listeners);
+    providerControls: (id, target) =>
+      createProviderControls(sidecars.connection(id).rpc, factory, target),
+    providerTarget(id, selection) {
+      const sessionID = selection?.sidecarId === id
+        ? selection.sessionID
+        : undefined;
+      if (!linked(id, sessionID) || !declares(id, "providers", sessionID)) {
+        return;
+      }
+      const roster = server(id)?.roster;
+      const target = (roster?.instances.length ?? 0) > 1
+        ? harnessFor(id, sessionID)?.id
+        : undefined;
+      return {
+        key: JSON.stringify([server(id)?.connectionVersion, target]),
+        instance: target,
+      };
+    },
+    observeProviders(id, listener, target) {
+      const key = providerKey(id, target);
+      const listeners = providerListeners.get(key) ?? new Set<() => void>();
+      providerListeners.set(key, listeners);
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
-        if (!listeners.size) providerListeners.delete(id);
+        if (!listeners.size) providerListeners.delete(key);
       };
     },
     entries,
@@ -1336,6 +1470,12 @@ export function createServerResources(o: {
     },
     anyAdvertised: (capability) =>
       sidecars.state.list.some((s) => advertised(s.id, capability)),
+    anyDeclared: (capability) =>
+      sidecars.state.list.some((s) =>
+        s.roster?.instances.some((target) =>
+          target.capabilities.includes(capability)
+        ) ?? s.capabilities.includes(capability)
+      ),
     connectionKey: (id) => server(id)?.connectionVersion,
     projectEntries: (p) =>
       projectOwner(p.sidecarId).input(p.directory).entries.flatMap((entry) => {
@@ -1497,7 +1637,7 @@ export function createServerResources(o: {
       }
       fileFactOwners.get(id)?.stop();
       fileFactOwners.delete(id);
-      catalogs.get(id)?.stop();
+      for (const owner of catalogs.get(id)?.values() ?? []) owner.stop();
       catalogs.delete(id);
       frecencies.get(id)?.stop();
       frecencies.delete(id);
@@ -1594,7 +1734,11 @@ export function createServerResources(o: {
       visibleCatalog = undefined;
       for (const owner of fileFactOwners.values()) owner.stop();
       fileFactOwners.clear();
-      for (const owner of catalogs.values()) owner.stop();
+      for (const partition of catalogs.values()) {
+        for (const owner of partition.values()) {
+          owner.stop();
+        }
+      }
       for (const owner of frecencies.values()) owner.stop();
       catalogs.clear();
       frecencies.clear();
