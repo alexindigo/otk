@@ -3,6 +3,7 @@ import { sourceInventory } from "./analysis.ts";
 import { component, derivations, tail } from "./state-lint-derivation.ts";
 import { disclosures } from "./state-lint-disclosure.ts";
 import { inFlowNotices } from "./state-lint-notices.ts";
+import { editorPlaceholders } from "./state-lint-placeholder.ts";
 import {
   layoutEffect,
   listener,
@@ -27,6 +28,7 @@ const rules = {
   S8: "no-operation-error-sink",
   S9: "no-hand-rolled-disclosure",
   S10: "no-unreserved-flow-notice",
+  S11: "no-editable-placeholder-content",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -686,6 +688,14 @@ function scan(
       operation,
       "indicator / reserved slot / toast",
     ));
+  editorPlaceholders(s, (node, operation) =>
+    emit(
+      "S11",
+      node,
+      "Keep placeholders out of the editable document. Bind the owner's empty fact to a sibling hint.",
+      operation,
+      "EditorPlaceholder / native field",
+    ));
   return [...found.values()];
 }
 
@@ -753,6 +763,7 @@ export function report(
     S8: 0,
     S9: 0,
     S10: 0,
+    S11: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -803,7 +814,8 @@ export function render(
 
 export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
   diagnostics.some(({ rule }) =>
-      rule === "S8" || rule === "S9" || rule !== "S10" && current === "fail"
+      rule === "S8" || rule === "S9" || rule === "S11" ||
+      rule !== "S10" && current === "fail"
     )
     ? 1
     : 0;
