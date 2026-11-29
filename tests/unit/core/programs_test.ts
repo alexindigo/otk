@@ -9,12 +9,13 @@ import {
   projectsMigrations,
 } from "@otk/store";
 import { ProjectPrograms } from "../../../core/features/programs.ts";
+import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
 import { EntityStates } from "../../../core/index/entity-states.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { fixture } from "../../support/config.ts";
 import { test } from "../../support/resources.ts";
 
-async function setup() {
+async function setup(runtime?: ProgramContainerRuntime) {
   const path = await fixture();
   const db = new OtkDb(path, [projectsMigrations, programsMigrations], {
     busyms: 5000,
@@ -24,7 +25,7 @@ async function setup() {
   const owners = new Map([["/a", "zeta"], ["/b", "alpha"], ["/c", "zeta"]]);
   const programs = new ProjectPrograms(store, order, {
     owner: (dir) => owners.get(dir),
-  });
+  }, runtime);
   const a = order.create("u", "/a");
   const b = order.create("u", "/b");
   const c = order.create("u", "/c");
@@ -44,6 +45,55 @@ async function setup() {
     },
   };
 }
+
+test("Other's container setting is server-scoped and independent of the running container", async () => {
+  const template = {
+    name: "debian",
+    label: "Debian",
+    network: "host" as const,
+    opencode: "2.2.6",
+    mounts: ["/work"],
+  };
+  const runtime = new ProgramContainerRuntime(
+    template.name,
+    [template],
+    template.name,
+  );
+  const { programs, store, close } = await setup(runtime);
+  try {
+    const settings = (user: string) => programs.frame(user).containerSettings!;
+    assertEquals(settings("u").setting, {
+      program: "other",
+      container: false,
+      template: "debian",
+    });
+    assertEquals(settings("u").status, "starting");
+    assertEquals(settings("v").restartRequired, true);
+    const published = new Set<string>();
+    const stop = programs.listen((user) => published.add(user));
+    runtime.setStatus("running");
+    assertEquals(published, new Set(["u", "v"]));
+    assertEquals(settings("v").status, "running");
+    stop();
+    store.setContainer("other", true, "debian");
+    const restarted = new ProjectPrograms(
+      store,
+      programs.order,
+      programs.identity,
+      runtime,
+    );
+    try {
+      const next = restarted.frame("u").containerSettings!;
+      assertEquals(restarted.frame("v").containerSettings, next);
+      assertEquals(next.setting.container, true);
+      assertEquals(next.restartRequired, false);
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    close();
+  }
+});
 
 test("auto grouping survives reopening without overriding choices or reviving a dismissed owner", async () => {
   const { programs, path, owners, a, b, c, close } = await setup();

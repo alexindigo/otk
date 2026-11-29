@@ -1189,6 +1189,12 @@
           "jsr:@std/path@1.1.5"
         ]
       },
+      "packages/harness-opencode-docker": {
+        "dependencies": [
+          "jsr:@std/path@1.1.5",
+          "jsr:@std/toml@1.0.11"
+        ]
+      },
       "packages/harness-opencode-v1": {
         "dependencies": [
           "jsr:@std/path@1.1.5"

@@ -153,23 +153,28 @@ export class TerminalHost {
     cwd: string,
     cols: number,
     rows: number,
+    argv?: readonly [string, ...string[]],
   ): Promise<() => Promise<ProcessInfo>> {
     if (!isAbsolute(cwd)) {
       throw new Error("Terminal working directory must be absolute");
     }
-    const program = await shellProgram(this.#environment);
+    const program = argv?.[0] ?? await shellProgram(this.#environment);
     const daemon = await this.daemon();
     if (this.#stopped) throw new TerminalUnavailable();
     const request = {
       op: "create_pty" as const,
       program,
-      args: ["-l"],
+      args: argv ? argv.slice(1) : ["-l"],
       cwd,
       cols,
       rows,
       env: shellEnvironment(this.#environment),
-      group_id: terminalGroup({ dir: cwd, session: sessionID }),
-      title: program.split("/").at(-1) || "Shell",
+      group_id: terminalGroup({
+        dir: cwd,
+        session: sessionID,
+        ...(argv ? { target: "container" } : {}),
+      }),
+      title: argv ? "Container shell" : program.split("/").at(-1) || "Shell",
     };
     return async () => {
       if (this.#stopped) throw new TerminalUnavailable();

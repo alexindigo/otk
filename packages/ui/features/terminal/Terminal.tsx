@@ -23,7 +23,7 @@ import type {
   DialogRegistry,
   SurfaceRegistry,
 } from "../../registries/shell.ts";
-import { PlusIcon } from "../../components/ChromeIcons.tsx";
+import { CubePlusIcon, PlusIcon } from "../../components/ChromeIcons.tsx";
 import { TabPanels, TabStrip } from "../../components/Tabs.tsx";
 import { SurfaceDisclosure } from "../../components/Disclosure.tsx";
 import ActionButton from "../../components/ActionButton.tsx";
@@ -191,6 +191,7 @@ function TerminalContent(
     description: string,
     run: () => unknown | Promise<unknown>,
     enabled?: () => boolean,
+    availability?: ActionControl["availability"],
   ) => {
     const command = `${id}@${owner}`;
     ownedCommand(commands, {
@@ -200,6 +201,7 @@ function TerminalContent(
       category: "Terminal",
       scope: "control",
       enabled,
+      availability,
       run,
     });
     return commands.commands.control(command, undefined, {
@@ -220,6 +222,20 @@ function TerminalContent(
     "New terminal",
     "New terminal - open another shell in the current session directory.",
     model.create,
+  );
+  const containerLabel = "New terminal in container";
+  const createContainer = control(
+    "terminal.create-container",
+    containerLabel,
+    `${containerLabel} - open a shell inside this session's container, in the session directory.`,
+    model.createContainer,
+    undefined,
+    () =>
+      model.state.containerTerminal ?? {
+        available: false,
+        reason: "This session does not support container terminals.",
+        hidden: true,
+      },
   );
   const runPending = control(
     "terminal.run-pending",
@@ -316,6 +332,10 @@ function TerminalContent(
             <TabStrip
               label="Terminals"
               tooltip={(tab) => `Terminal ${tab.label} - switch to this shell.`}
+              marker={(tab) =>
+                model.target(tab.id) === "container"
+                  ? <CubePlusIcon marker />
+                  : undefined}
               compact
               tabs={tabs()}
               selected={model.selectedIndex()}
@@ -342,6 +362,17 @@ function TerminalContent(
             >
               <PlusIcon />
             </ActionButton>
+            <Show when={model.state.containerTerminal}>
+              <ActionButton
+                action={createContainer}
+                class="otk-icon-button"
+                label={containerLabel}
+                title={containerLabel}
+                busy={model.state.creating}
+              >
+                <CubePlusIcon />
+              </ActionButton>
+            </Show>
             <SurfaceDisclosure
               mode="terminal"
               face="size"

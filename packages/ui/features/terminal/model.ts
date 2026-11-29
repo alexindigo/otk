@@ -15,7 +15,12 @@ import {
   type TerminalRunTarget,
   TERMINALS_UNAVAILABLE,
 } from "@otk/client";
-import type { FailureTarget, TerminalInfo } from "@otk/protocol";
+import type {
+  ContainerTerminalStatus,
+  FailureTarget,
+  TerminalInfo,
+  TerminalTarget,
+} from "@otk/protocol";
 import type { ThemeEngine } from "../../theme/engine.ts";
 import {
   createTerminalRenderer,
@@ -73,10 +78,16 @@ export function createTerminalPanel(
     preparing: "",
     selection: "",
     creating: false,
+    containerTerminal: undefined as ContainerTerminalStatus | undefined,
     closing: [] as string[],
     error: "" as FailureValue,
   });
   const panes = new Map<string, Pane>();
+  const stopContainerStatus = connection.onContainerTerminal?.((status) =>
+    store.update((state) => {
+      state.containerTerminal = status;
+    })
+  );
   let alive = true,
     started = false,
     wasLoading = false,
@@ -225,27 +236,31 @@ export function createTerminalPanel(
       pane.renderer?.theme(theme.snapshot().colors);
     }
   });
-  const create = (focus: boolean): Promise<void> => {
+  const create = (
+    focus: boolean,
+    target: TerminalTarget = "host",
+  ): Promise<void> => {
     if (creating) return creating;
     store.update((state) => {
       state.creating = true;
       state.error = "";
     });
-    creating = Promise.resolve().then(() => terminals.create(80, 24)).then(
-      (info) => {
-        if (alive) prepare(info.id, focus);
-      },
-    ).catch((cause) => {
-      fail(cause, "Creating terminal");
-    }).finally(() => {
-      creating = undefined;
-      if (alive) {
-        store.update((state) => {
-          state.creating = false;
-        });
-        drain();
-      }
-    });
+    creating = Promise.resolve().then(() => terminals.create(80, 24, target))
+      .then(
+        (info) => {
+          if (alive) prepare(info.id, focus);
+        },
+      ).catch((cause) => {
+        fail(cause, "Creating terminal");
+      }).finally(() => {
+        creating = undefined;
+        if (alive) {
+          store.update((state) => {
+            state.creating = false;
+          });
+          drain();
+        }
+      });
     return creating;
   };
   const pendingRun = () => box?.runs.pending;
@@ -277,6 +292,9 @@ export function createTerminalPanel(
     title,
     select,
     create: () => create(true),
+    createContainer: () => create(true, "container"),
+    target: (id?: string) =>
+      terminals.state.list.find((item) => item.id === id)?.target,
     focus,
     pendingRun,
     runReady,
@@ -377,6 +395,7 @@ export function createTerminalPanel(
       alive = false;
       intent = undefined;
       unlisten();
+      stopContainerStatus?.();
       stopRuns?.();
       stopTheme();
       terminals.dispose();

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
-import { OperationFailure, type TerminalInfo } from "@otk/protocol";
+import {
+  type ContainerTerminalCapability,
+  OperationFailure,
+  type TerminalInfo,
+  type TerminalTarget,
+} from "@otk/protocol";
 import {
   TerminalHost,
   TerminalRejected,
@@ -21,13 +26,15 @@ import { completionReceipt } from "./session-receipts.ts";
 
 export function terminalInfo(process: ProcessInfo): TerminalInfo {
   if (!process.pty) throw new Error("Expected PTY metadata");
+  const owner = terminalOwner(process.group_id);
   return {
-    ...(terminalOwner(process.group_id)
+    ...(owner
       ? {
-        checkout: terminalOwner(process.group_id)!.dir,
-        ownerSessionID: terminalOwner(process.group_id)!.session,
+        checkout: owner.dir,
+        ownerSessionID: owner.session,
       }
       : {}),
+    ...(owner?.target ? { target: owner.target } : {}),
     id: String(process.id),
     title: process.pty.title,
     foreground: process.pty.foreground_process,
@@ -74,7 +81,20 @@ async function available<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-export function registerTerminals(rpc: RpcRegistry, host?: TerminalHost): void {
+function terminalTarget(value: unknown): TerminalTarget {
+  if (value === undefined || value === "host") return "host";
+  if (value === "container") return value;
+  throw new HarnessError(
+    "params",
+    "Expected host or container terminal target",
+  );
+}
+
+export function registerTerminals(
+  rpc: RpcRegistry,
+  host?: TerminalHost,
+  container?: ContainerTerminalCapability,
+): void {
   if (!host) return;
   const metadata = metadataReceipt("terminal-created", (value) => ({
     id: id(object(value).id),
@@ -103,6 +123,7 @@ export function registerTerminals(rpc: RpcRegistry, host?: TerminalHost): void {
       ...session(p),
       cols: dimension(p.cols),
       rows: dimension(p.rows),
+      target: terminalTarget(p.target),
     }),
     execution: {
       ...nativeExecution(
@@ -125,8 +146,21 @@ export function registerTerminals(rpc: RpcRegistry, host?: TerminalHost): void {
     },
     async handler(ctx, p) {
       const cwd = await ctx.sessionDirectory(p.sessionID);
+      const launch = p.target === "container"
+        ? container?.launch(cwd, "xterm-256color") ?? {
+          reason: "This session does not support container terminals.",
+        }
+        : undefined;
+      if (launch && "reason" in launch) {
+        throw new OperationFailure(
+          "rejected",
+          "container-terminal-unavailable",
+          undefined,
+          { reason: launch.reason },
+        );
+      }
       const ready = available(() =>
-        host.prepareCreate(p.sessionID, cwd, p.cols, p.rows)
+        host.prepareCreate(p.sessionID, cwd, p.cols, p.rows, launch?.argv)
       );
       const create = await (ctx.execution?.wait?.(ready) ?? ready);
       return nativeEffect(

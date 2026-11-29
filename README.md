@@ -10,7 +10,7 @@ content into OTK shapes and owns history/database queries.
 The **0.1.0-beta.2** Linux release ships one executable and a systemd user unit.
 Connect it to an already-running opencode server on the same machine, under the
 same user. Tested with opencode **1.18.34, 1.18.35 and 1.19.3**; intermediate
-versions have not each been tested. OTK does not start opencode.
+versions have not each been tested. This mode does not start opencode.
 
 ### Arch Linux
 
@@ -127,6 +127,31 @@ Config layers, operator-file precedence and all keys are documented in
 `OTK_CONFIG` selects an explicit operator file. Unknown keys and invalid types
 stop startup. Keep credential files private. The executable can also run in the
 foreground as `otk`.
+
+### Run OpenCode V2 in a rootless Podman container
+
+On x86-64 Linux with rootless Podman, turn on **Run in a container** in
+**Settings > Programs > Other**, choose a template, then restart OTK. The choice
+is server-wide. OTK owns one harness and one container for Other; it starts and
+stops the container with OTK. Turning the setting off returns to the configured
+host harness on the next start. If a selected template is missing or invalid,
+OTK starts with the host harness and reports the template error in Settings.
+
+The shipped Docker template uses Debian, OpenCode 2.2.6 and Claude Code.
+Settings lists templates without editing them. Add TOML files to
+`$XDG_CONFIG_HOME/otk/templates/` (or `~/.config/otk/templates/`). See the
+[template example and fields](packages/harness-opencode-docker/README.md).
+Workspaces and shared config are live, read-write directories at the same paths
+in and out of the container. The private container home keeps native data and
+logins separate. The terminal panel opens host shells by default and also offers
+**New terminal in container**.
+
+Use **Settings > Providers** on an OpenCode V2 server to connect a provider,
+sign into an MCP server, or manage saved accounts. Credentials stay in the
+selected harness. The OpenCode TUI remains available with
+`podman exec -it otk-oc-other opencode`. Templates with Claude Code also offer
+`podman exec -it otk-oc-other claude auth login --claudeai`.
+`deno task test:docker` is the opt-in Podman integration tier.
 
 ### Upgrade from beta.1
 
@@ -306,7 +331,7 @@ ID. Enabled auto-approve policy is retired on deletion and is not restored.
 | # | Area                                       | Missing or limited                                                                                                                                                                                                                                                                                                                                                                                                        |
 | - | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 2 | M5 B: transcript                           | Whole-transcript copy/export. Existing selection Copy remains available.                                                                                                                                                                                                                                                                                                                                                  |
-| 3 | M5 C: status dialogs                       | MCP, LSP, formatter, provider-connect and plugin management/status dialogs.                                                                                                                                                                                                                                                                                                                                               |
+| 3 | M5 C: status dialogs                       | MCP status beyond sign-in, LSP, formatter and plugin management/status dialogs. Provider connections are available with OpenCode V2.                                                                                                                                                                                                                                                                                      |
 | 4 | M5 D: stash                                | Prompt stash management. Unsent browser drafts are retained separately.                                                                                                                                                                                                                                                                                                                                                   |
 | 5 | M5 E: changes                              | Full changes/diff viewer; inline tool diffs already render.                                                                                                                                                                                                                                                                                                                                                               |
 | 6 | M5 F: navigation                           | Quick session switcher. Use the project's Sessions view.                                                                                                                                                                                                                                                                                                                                                                  |

@@ -17,6 +17,21 @@ import { ownedProcess } from "./process.ts";
 type DeepPartial<T> = {
   [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K];
 };
+
+export function sourceSidecarArgs(container?: boolean): string[] {
+  return [
+    "run",
+    "--allow-net",
+    "--allow-read",
+    "--allow-write",
+    "--allow-env",
+    // The Docker tier exercises production subprocesses, including the host PTY daemon.
+    container ? "--allow-run" : "--allow-run=git",
+    "--allow-sys=systemMemoryInfo",
+    "main.ts",
+  ];
+}
+
 export class SidecarTest {
   process!: ChildProcess;
   port!: number;
@@ -56,7 +71,12 @@ export class SidecarTest {
         server: Omit<ServiceConfig["server"], "port">;
       }
     > = {},
-    options: { stableOrigin?: boolean; home?: string } = {},
+    options: {
+      stableOrigin?: boolean;
+      home?: string;
+      container?: boolean;
+      beforeStart?(statePath: string): void;
+    } = {},
   ): Promise<SidecarTest> {
     return await acquire("sidecar fixture", async () => {
       const instance = new SidecarTest();
@@ -88,6 +108,7 @@ export class SidecarTest {
         env: {},
       }).config;
       instance.statePath = config.state.path;
+      options.beforeStart?.(instance.statePath);
       const env: Record<string, string> = {};
       for (const [key, value] of Object.entries(Deno.env.toObject())) {
         if (!key.startsWith("OTK_")) env[key] = value;
@@ -102,21 +123,11 @@ export class SidecarTest {
       // The listener announcement is an info diagnostic (not a test API).
       if (config.log.level === "warn") env.OTK_LOG_LEVEL = "info";
       const binary = Deno.env.get("OTK_TEST_BINARY");
-      const args = [
-        "run",
-        "--allow-net",
-        "--allow-read",
-        "--allow-write",
-        "--allow-env",
-        "--allow-run=git",
-        "--allow-sys=systemMemoryInfo",
-        "main.ts",
-      ];
       const logDir = Deno.env.get("OTK_TEST_LOG_ROOT") ?? oc.root;
       instance.#launch = async () => {
         const owner = ownedProcess(
           binary ?? Deno.execPath(),
-          binary ? [] : args,
+          binary ? [] : sourceSidecarArgs(options.container),
           {
             cwd: root,
             env,
