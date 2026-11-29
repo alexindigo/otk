@@ -14,10 +14,26 @@ export function breadcrumbRows<T extends TaskCrumb>(
 
 /** Preserve the hub's exact action identity while projecting separators. */
 export function commandRows(actions: readonly ContextAction[]) {
-  return actions.map((action, index) => ({
-    action,
-    separator: (action.destructive &&
-      (index === 0 || !actions[index - 1].destructive)) ||
-      (index > 0 && action.group !== actions[index - 1].group),
-  }));
+  return commandRowGroups([actions])[0] ?? [];
+}
+
+export function commandRowGroups(
+  groups: readonly (readonly ContextAction[])[],
+) {
+  let previous: ContextAction | undefined;
+  return groups.filter((group) => group.length).map((group) =>
+    group.map((action, index) => {
+      const boundary = !previous
+        ? undefined
+        : index === 0
+        ? "target"
+        : previous.group !== action.group
+        ? "action"
+        : action.destructive && !previous.destructive
+        ? "destructive"
+        : undefined;
+      previous = action;
+      return { action, boundary, separator: boundary !== undefined };
+    })
+  );
 }
