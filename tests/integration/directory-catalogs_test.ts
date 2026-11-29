@@ -119,6 +119,25 @@ test("independent directory catalog consumer shares complete native values, watc
     );
     assert(!JSON.stringify(agents).includes("PRIVATE CATALOG PROMPT"));
     assert(models.providers.some((provider) => provider.id === "fake"));
+    const native = await oc.request<{
+      providers: {
+        id: string;
+        name: string;
+        models: Record<string, { name: string }>;
+      }[];
+    }>("/config/providers");
+    const provider = native.providers.find(({ id }) => id === "fake")!;
+    const published = models.providers.find(({ id }) => id === "fake")!;
+    assertEquals(published.name, provider.name);
+    assertEquals(
+      Object.fromEntries(published.models.map(({ id, name }) => [id, name])),
+      Object.fromEntries(
+        Object.entries(provider.models).map(([id, model]) => [id, model.name]),
+      ),
+    );
+    const { model } = await oc.request<{ model: string }>("/config");
+    const [providerID, modelID] = model.split("/");
+    assertEquals(models.default, { provider: providerID, model: modelID });
     assert(
       Array.isArray(commands) && Array.isArray(skills) &&
         Array.isArray(resources),
@@ -163,6 +182,7 @@ test("independent directory catalog consumer shares complete native values, watc
     await Deno.writeTextFile(
       join(oc.directory, "opencode.json"),
       JSON.stringify({
+        model: "fake/gpt-scripted",
         agent: {
           reloaded: {
             mode: "primary",
@@ -187,6 +207,7 @@ test("independent directory catalog consumer shares complete native values, watc
     assert(
       !(await lease.get("agents")).some((agent) => agent.name === "reloaded"),
     );
+    assertEquals((await lease.get("models")).default, models.default);
     await adapter.core.start({
       connection(state) {
         if (state === "connected") connections++;
@@ -211,6 +232,10 @@ test("independent directory catalog consumer shares complete native values, watc
       () => lease.get("agents"),
       (items) => items.some((item) => item.name === "reloaded"),
     );
+    assertEquals((await lease.get("models")).default, {
+      provider: "fake",
+      model: "gpt-scripted",
+    });
     assert(lease.snapshot().generation !== generation);
     assertEquals(
       calls.filter((url) =>

@@ -35,7 +35,7 @@ function violations(path: string, text: string): string[] {
       // A local array or promise may also be named `acquired` (viewport code).
       // Follow the factory binding; guard the owner API for member receivers.
       const coverage = /^createAcquiredRange\.(.+)$/.exec(callee)?.[1] ??
-        /(?:^|\.)acquired\.(head|extend|ranges|gaps|known|observe|remove|current|visit|evict|clear|replace)$/
+        /(?:^|\.)acquired\.(head|extend|ranges|gaps|known|observe|remove|current|visit|trim|evict|clear|replace)$/
           .exec(callee)?.[1];
       const disclosure = /^(?:interaction|createTranscriptInteraction)\.clear$/
         .test(callee);
@@ -92,6 +92,10 @@ function violations(path: string, text: string): string[] {
         result.push("transcript refresh reset");
       }
     }
+    if (
+      path.startsWith("packages/ui/") &&
+      callee === "entityRetainsTranscript"
+    ) result.push("transcript retention bypass");
     if (
       path.startsWith("packages/ui/") && callee === "createWindow" &&
       path !== "packages/ui/components/VirtualList.tsx"

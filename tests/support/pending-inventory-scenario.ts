@@ -30,6 +30,31 @@ export async function pendingInventoryScenario() {
   await client.connect(f.directory);
   resources().defer("pending inventory client", () => client.close());
   const baseline = await client.rpc<Record<string, Json>>("prefs.get", {});
+  // One-shot test gate for a real browser read, not an inventory refresh. The
+  // replacement document can acquire the same scope while this read is held.
+  const readGate = Promise.withResolvers<void>();
+  resources().defer("release pending inventory read", () => readGate.resolve());
+  let holdRead: string | undefined;
+  const registry = app.requests.options.registry;
+  const prepare = registry.prepare.bind(registry);
+  registry.prepare = (method, params) => {
+    const request = prepare(method, params);
+    if (
+      method !== "permission.list" || !holdRead ||
+      request.scope.sessionID !== holdRead
+    ) {
+      return request;
+    }
+    holdRead = undefined;
+    return {
+      ...request,
+      async run(execution, ref) {
+        await (execution?.wait?.(readGate.promise) ?? readGate.promise);
+        execution?.signal.throwIfAborted();
+        return await request.run(execution, ref);
+      },
+    };
+  };
   let lease: TestLease | undefined;
   const info = {
     root,
@@ -60,6 +85,7 @@ export async function pendingInventoryScenario() {
           };
           return lease;
         case "endTest":
+          readGate.resolve();
           lease = undefined;
           return null;
         case "observe":
@@ -75,6 +101,13 @@ export async function pendingInventoryScenario() {
         case "productRpc":
           return await client.rpc(frame.params.method, frame.params.params);
         case "scenario":
+          if (
+            frame.params.action === "hold" &&
+            frame.params.target === "permission-read"
+          ) {
+            holdRead = "opcv2-ses_permission";
+            return null;
+          }
           if (frame.params.action === "fail") {
             f.control.inboxStatus = 404;
             f.control.empty = new Set(["permission", "form"]);
@@ -107,6 +140,7 @@ export async function pendingInventoryScenario() {
           await f.reconnect();
           return null;
         case "stop":
+          readGate.resolve();
           await client.close();
           await app.stop();
           return null;

@@ -237,6 +237,11 @@ export class Transcript {
   readonly reader: Messages;
   readonly recovery: MessageRecovery;
   #baselines = new Map<string, Baseline>();
+  #boundaryUses = new Map<string, {
+    count: number;
+    retire: boolean;
+    controller: AbortController;
+  }>();
   #opening = new Map<
     string,
     {
@@ -1007,7 +1012,7 @@ export class Transcript {
   }
   #next(id: string, baseline: Baseline, before?: string): void {
     if (
-      !before || !this.#cache ||
+      !before || !this.#cache || this.#boundaryUses.get(id)?.retire ||
       (!this.options.prefetch && !this.options.digest)
     ) return;
     const key = this.#key(id, baseline, before);
@@ -1047,23 +1052,57 @@ export class Transcript {
     this.buffers.subscriptions(id, count);
     if (count > 0) {
       this.#subscriptions.add(id);
+      const boundary = this.#boundaryUses.get(id);
+      if (boundary) boundary.retire = false;
       this.buffers.epoch(id, this.replay.clock(id).epoch);
     } else {
       this.#subscriptions.delete(id);
-      this.release(id, true);
+      this.#releaseSubscriberWork(id);
+      const boundary = this.#boundaryUses.get(id);
+      if (boundary) boundary.retire = true;
+      else this.#releaseBoundary(id);
     }
   }
-  release(id?: string, retainLive = false): void {
+
+  /** A page or admitted delivery borrows the baseline, not the live subscription. */
+  async #withBoundary<T>(
+    id: string,
+    signal: AbortSignal | undefined,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const lifetime = this.#lifetime.signal;
+    lifetime.throwIfAborted();
+    signal?.throwIfAborted();
+    let use = this.#boundaryUses.get(id);
+    if (!use) {
+      use = { count: 0, retire: false, controller: new AbortController() };
+      this.#boundaryUses.set(id, use);
+    }
+    use.count++;
+    const owned = AbortSignal.any([
+      lifetime,
+      use.controller.signal,
+      ...(signal ? [signal] : []),
+    ]);
+    try {
+      const result = await run(owned);
+      owned.throwIfAborted();
+      return result;
+    } finally {
+      if (--use.count === 0 && this.#boundaryUses.get(id) === use) {
+        this.#boundaryUses.delete(id);
+        if (use.retire) this.#releaseBoundary(id);
+      }
+    }
+  }
+
+  #releaseSubscriberWork(id?: string): void {
     this.#releaseShellLookups(id);
     this.#releaseHistory(id);
     this.colors?.release(id);
     this.#cancelBackfills(id);
     this.changed(id);
     this.recovery.release(id);
-    if (id === undefined) this.#finished.clear();
-    else this.#finished.delete(id);
-    if (id === undefined) this.#boundaries.clear();
-    else this.#boundaries.delete(id);
     this.#releaseHelpers(id);
     for (const [key, shell] of this.#shells) {
       if (id === undefined || shell.session === id) {
@@ -1071,12 +1110,31 @@ export class Transcript {
         shell.controller.abort();
       }
     }
+    if (id) this.options.digest?.release(`v2-prefetch:${id}`);
+  }
+
+  #releaseBoundary(id?: string): void {
+    if (id === undefined) this.#finished.clear();
+    else this.#finished.delete(id);
+    if (id === undefined) this.#boundaries.clear();
+    else this.#boundaries.delete(id);
     if (id === undefined) this.#shellRecords.clear();
     else this.#shellRecords.delete(id);
     if (id === undefined) this.#compactions.clear();
     else this.#compactions.delete(id);
     if (id === undefined) this.#queued.clear();
     else this.#queued.delete(id);
+    this.#retireBaseline(id);
+    this.replay.reset(id);
+  }
+
+  #retireBaseline(id?: string): void {
+    for (const [key, use] of this.#boundaryUses) {
+      if (id === undefined || key === id) {
+        this.#boundaryUses.delete(key);
+        use.controller.abort();
+      }
+    }
     for (const [key, owner] of this.#opening) {
       if (id === undefined || key === id) {
         this.#opening.delete(key);
@@ -1089,15 +1147,18 @@ export class Transcript {
         baseline.controller.abort();
       }
     }
+  }
+
+  release(id?: string): void {
+    this.#releaseSubscriberWork(id);
+    this.#releaseBoundary(id);
     for (const [key, value] of this.#live) {
-      if (!retainLive && (id === undefined || value.session === id)) {
+      if (id === undefined || value.session === id) {
         this.#live.delete(key);
       }
     }
     if (id === undefined) this.buffers.reset();
-    else if (!retainLive) this.buffers.removeSession(id);
-    this.replay.reset(id);
-    if (id) this.options.digest?.release(`v2-prefetch:${id}`);
+    else this.buffers.removeSession(id);
   }
   invalidate(id?: string, retain = false): void {
     this.#releaseShellLookups(id);
@@ -1118,18 +1179,7 @@ export class Transcript {
     else this.#compactions.delete(id);
     if (id === undefined) this.#queued.clear();
     else this.#queued.delete(id);
-    for (const [key, owner] of this.#opening) {
-      if (id === undefined || key === id) {
-        this.#opening.delete(key);
-        owner.controller.abort();
-      }
-    }
-    for (const [key, baseline] of this.#baselines) {
-      if (id === undefined || key === id) {
-        this.#baselines.delete(key);
-        baseline.controller.abort();
-      }
-    }
+    this.#retireBaseline(id);
     if (!retain) {
       if (id === undefined) this.#finished.clear();
       else this.#finished.delete(id);
@@ -1149,6 +1199,7 @@ export class Transcript {
     }
   }
   disconnect(): void {
+    this.#retireBaseline();
     this.#releaseShellLookups();
     this.#releaseHistory();
     // Undelivered events are missed by contract; watermarks are per connection.
@@ -1416,19 +1467,33 @@ export class Transcript {
   page(
     id: string,
     before?: string,
-    signal: AbortSignal = new AbortController().signal,
+    signal?: AbortSignal,
     publish?: (page: MessagePage) => void,
   ): Promise<MessagePage> {
-    return this.#own(this.#page(id, before, signal, publish));
+    return this.#own(
+      this.#withBoundary(
+        id,
+        signal,
+        (owned) => this.#page(id, before, owned, publish),
+      ),
+    );
   }
   snapshot(
     id: string,
     before?: string,
-    signal: AbortSignal = new AbortController().signal,
+    signal?: AbortSignal,
     scope?: import("@otk/protocol").MessageSnapshotScope,
   ): Promise<MessagePage> {
-    if (scope) return this.#own(this.#snapshotIDs(id, scope, signal));
-    return this.#own(this.#page(id, before, signal, undefined, true));
+    return this.#own(
+      this.#withBoundary(
+        id,
+        signal,
+        (owned) =>
+          scope
+            ? this.#snapshotIDs(id, scope, owned)
+            : this.#page(id, before, owned, undefined, true),
+      ),
+    );
   }
   async #snapshotIDs(
     id: string,
@@ -1550,8 +1615,8 @@ export class Transcript {
   }
   async #page(
     id: string,
-    before?: string,
-    signal: AbortSignal = new AbortController().signal,
+    before: string | undefined,
+    signal: AbortSignal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
   ): Promise<MessagePage> {
@@ -3484,31 +3549,13 @@ export class Transcript {
         this.#publish(id, { op: "message.remove", messageID: nativeID });
         return;
       }
-      let raw: NativeMessage;
-      try {
-        raw = await this.reader.get(id, nativeID, this.#lifetime.signal);
-      } catch (error) {
-        this.#lifetime.signal.throwIfAborted();
-        // An unobserved queued item: absence proves only that delivery
-        // made no native message. Transport and other failures propagate.
-        if (errorTag(error) !== "MessageNotFoundError") throw error;
-        this.#publish(id, { op: "message.remove", messageID: nativeID });
-        return;
-      }
-      const baseline = await this.#baseline(id, this.#lifetime.signal),
-        facts = await this.#facts({
-          sessionID: id,
-          messages: [raw.id],
-          cutoff: baseline.raw.revert?.messageID,
-        }, baseline.controller.signal),
-        context = facts.contexts[raw.id];
-      if (context) {
-        this.#acceptFacts(baseline, facts);
-        baseline.prompt = facts.metadata.prompt;
-        const message = this.#map(raw, id, context);
-        if (message) this.#publish(id, { op: "message.upsert", message });
-      }
-      return;
+      // Join the native generation as well: its dispatcher drains this event
+      // before it can notify us of a disconnect.
+      return await this.#own(this.#withBoundary(
+        id,
+        this.#client?.signal,
+        (signal) => this.#delivered(id, nativeID, signal),
+      ));
     }
     // Known control-only observations have no chronological message. Any other
     // change that did not map above must consult native history, not disappear.
@@ -3528,6 +3575,37 @@ export class Transcript {
         "session.inbox.delivery.changed",
       ]).has(event.type)
     ) this.#repairHistory(id, text(d.messageID) ?? text(d.assistantMessageID));
+  }
+  async #delivered(
+    id: string,
+    nativeID: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let raw: NativeMessage;
+    try {
+      raw = await this.reader.get(id, nativeID, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      // Absence proves only that delivery made no native message.
+      if (errorTag(error) !== "MessageNotFoundError") throw error;
+      this.#publish(id, { op: "message.remove", messageID: nativeID });
+      return;
+    }
+    const baseline = await this.#baseline(id, signal);
+    signal.throwIfAborted();
+    const facts = await this.#facts({
+      sessionID: id,
+      messages: [raw.id],
+      cutoff: baseline.raw.revert?.messageID,
+    }, signal);
+    signal.throwIfAborted();
+    const context = facts.contexts[raw.id];
+    if (context) {
+      this.#acceptFacts(baseline, facts);
+      baseline.prompt = facts.metadata.prompt;
+      const message = this.#map(raw, id, context);
+      if (message) this.#publish(id, { op: "message.upsert", message });
+    }
   }
   #clearRetry(session: string, messageID?: string): void {
     for (const live of this.#live.values()) {
@@ -3775,8 +3853,8 @@ export class Transcript {
   }
   async stop(): Promise<void> {
     this.#checking = false;
-    await this.colors?.stop();
     this.#lifetime.abort();
+    await this.colors?.stop();
     this.#revertCommits.clear();
     this.#watermarks.clear();
     this.#anchors.clear();

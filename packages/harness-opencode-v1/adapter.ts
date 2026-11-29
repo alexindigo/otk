@@ -80,7 +80,7 @@ import { files } from "./files.ts";
 import { mapQuestion, questions } from "./questions.ts";
 import { sessions } from "./sessions.ts";
 import { AgentColors, agents } from "./agents.ts";
-import { models } from "./models.ts";
+import { modelCatalogOrigin, models } from "./models.ts";
 import { usage } from "./usage.ts";
 import { resources } from "./resources.ts";
 import { commands } from "./commands.ts";
@@ -134,6 +134,7 @@ export class OpencodeV1Adapter implements Harness {
   }
   readonly core: HarnessCore;
   readonly capabilities: Readonly<Capabilities>;
+  readonly warmSelectedModels?: Harness["warmSelectedModels"];
   readonly kind = "opencode-v1";
   version = "unknown";
   readonly client: Client;
@@ -297,6 +298,13 @@ export class OpencodeV1Adapter implements Harness {
       diagnostic: (error) =>
         this.diagnostic("warn", "directory catalog", error),
     });
+    if (modelCatalogOrigin(cfg.harness)) {
+      this.warmSelectedModels = (id, directory) => {
+        // The shared index can store other providers' qualified IDs.
+        if (!ids.owns(id) || this.#stopped) return;
+        return this.catalogs.warmModels(directory);
+      };
+    }
     this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic);
     this.#history = new History(catalogReads, cfg.attachments, this.diagnostic);
     this.#messages = new Messages(this.client, (id) => this.#directory(id));
@@ -2182,7 +2190,19 @@ export class OpencodeV1Adapter implements Harness {
       () => {},
     );
     if (!this.#current(controller)) return;
-    if (this.digest) {
+    if (this.digest && sink.index) {
+      // The scoped sink reconciles catalog packets without replacing absent
+      // rows. Admit terminal facts together before observing individual rows.
+      let packet: IndexEntry[] = [];
+      await each(entries.values(), (entry) => {
+        packet.push(entry);
+        if (packet.length >= Math.min(8, budget)) {
+          sink.indexReset(packet);
+          packet = [];
+        }
+      });
+      if (packet.length && this.#current(controller)) sink.indexReset(packet);
+    } else if (this.digest) {
       await each(entries.values(), (entry) => sink.indexUpsert(entry));
     } else sink.indexReset([...entries.values()]);
     if (this.digest) {

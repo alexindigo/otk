@@ -80,6 +80,28 @@ non-default data directory, also set `harness.db` (or `OTK_HARNESS_DB`) to its
 existing `opencode.db`; the default is `$XDG_DATA_HOME/opencode/opencode.db`,
 falling back to `~/.local/share/opencode/opencode.db`.
 
+For **OpenCode V1** model discovery, start a separate stock V1 process on a
+different loopback port. Use the same OpenCode version, user and project
+configuration, provider environment and credentials as the serving process. If
+Basic auth is enabled, use the same `OPENCODE_SERVER_USERNAME` and
+`OPENCODE_SERVER_PASSWORD` (matching the OTK harness credentials). Give the
+catalog process its own in-memory SQLite database, never the serving database:
+
+```sh
+OPENCODE_DB=:memory: opencode serve --hostname 127.0.0.1 --port 4098
+```
+
+Set `modelcatalogurl = "http://127.0.0.1:4098"` in the existing `[harness]`
+section, or set `OTK_HARNESS_MODELCATALOGURL`. OTK does not start or supervise
+either process. Only model discovery uses this endpoint; sessions and other
+catalogs stay on the serving process. If the endpoint is unset or fails, the
+model catalog is unavailable; OTK never falls back to the serving process. When
+provider configuration, credentials or plugins change, refresh both native
+processes together, bringing the companion up before reconnecting the serving
+process. OTK does not reload native provider caches. Plugins used for model
+discovery must not depend on serving-session state. OpenCode V2 does not use
+this setting.
+
 **Keep OTK bound to localhost only.** `server.host = "127.0.0.1"` is the shipped
 default; its environment override is `OTK_SERVER_HOST`. Do not expose it to your
 LAN or the Internet. The security report flags

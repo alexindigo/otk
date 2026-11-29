@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
+import { createRequestMetadata, type RequestControl } from "@otk/protocol";
 import { createDrafts, type Draft } from "../drafts.ts";
 import { createReload, ReloadRefused } from "../reload.ts";
-import { RequestTracker } from "../requests.ts";
+import { type RememberedRequests, RequestTracker } from "../requests.ts";
 import { RequestLifetimes } from "../request-lifetime.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 import { pendingMessage } from "../pending-send.ts";
@@ -80,6 +81,135 @@ Deno.test("reload restores a definitive rejection as the same settled receipt", 
   await assertRejects(() => restored.operations()[0].result, RequestFailure);
   requests.stop();
   restored.stop();
+});
+
+Deno.test("reload carries mutation custody, not unresolved document demand", async (t) => {
+  const metadata = createRequestMetadata();
+  const kind = (method: string) => metadata.get(method)?.kind ?? "mutation";
+  let bookmark: RememberedRequests | undefined;
+  const requests = new RequestTracker({
+    kind,
+    send() {},
+    storage: { load: () => undefined, save: (value) => bookmark = value },
+  });
+  const oldWindow = fixtureRequests().window;
+  requests.connect(oldWindow, 10);
+  const input = { sessionID: "opcv2-ses_blocked" };
+  const read = requests.start("permission.list", input);
+  const lease = requests.capture("catalogs.watch", { directory: "/project" });
+  const prompt = {
+    ...input,
+    mode: "normal" as const,
+    parts: [{ kind: "text" as const, text: "preserve this captured input" }],
+  };
+  const send = requests.start("session.prompt", prompt);
+  const task = requests.start("tasks.create", {
+    directory: "/project",
+    name: "preserve this local intent",
+  });
+  const keys = (operations: readonly { state: { ref: { key: string } } }[]) =>
+    operations.map(({ state }) => state.ref.key);
+  const durable = keys([send, task]);
+  const checkpoint = requests.snapshot() as {
+    server: string;
+    clientID: string;
+    operations: { state: typeof read.state }[];
+  };
+  // Construct old-format records independent of what this version saved.
+  const legacyDemand = [read, lease].map(({ state }) => ({
+    state,
+    params: state.method === "permission.list"
+      ? input
+      : { directory: "/project" },
+    submitted: true,
+  }));
+  const oldBookmark = {
+    ...bookmark!,
+    operations: [
+      ...legacyDemand.map(({ state }) => state),
+      ...bookmark!.operations.filter(({ ref }) => durable.includes(ref.key)),
+    ],
+  };
+  const nextWindow = { ...oldWindow, id: crypto.randomUUID() };
+
+  await t.step("both writers exclude reads and leases", () => {
+    assertEquals(bookmark!.operations.map(({ ref }) => ref.key), durable);
+    assertEquals(keys(checkpoint.operations), durable);
+    assertEquals(keys(requests.operations()), keys([read, lease, send, task]));
+  });
+  await t.step("legacy metadata only resumes durable receipts", () => {
+    const frames: RequestControl[] = [];
+    const next = new RequestTracker({
+      kind,
+      storage: { load: () => oldBookmark, save() {} },
+      send: (frame) => frames.push(frame),
+    });
+    assertEquals(next.clientID, requests.clientID);
+    next.connect(nextWindow, 10);
+    assertEquals(keys(next.operations()), durable);
+    assertEquals(frames.map((frame) => frame.t), ["request.resume"]);
+    const resume = frames[0] as Extract<
+      RequestControl,
+      { t: "request.resume" }
+    >;
+    assertEquals(resume.items.map(({ ref }) => ref.key), durable);
+    next.stop();
+  });
+  await t.step(
+    "legacy checkpoint retains original input but only the new owner reads",
+    () => {
+      const frames: RequestControl[] = [];
+      const next = new RequestTracker({
+        kind,
+        send: (frame) => frames.push(frame),
+      });
+      next.restore({
+        ...checkpoint,
+        operations: [
+          ...legacyDemand,
+          ...checkpoint.operations.filter(({ state }) =>
+            durable.includes(state.ref.key)
+          ),
+        ],
+      });
+      next.connect(nextWindow, 10);
+      assertEquals(keys(next.operations()), durable);
+      assertEquals(frames.map((frame) => frame.t), ["request.resume"]);
+      const resume = frames[0] as Extract<
+        RequestControl,
+        { t: "request.resume" }
+      >;
+      assertEquals(
+        resume.items.map(({ ref, after }) => [ref.key, ref.window, after]),
+        [[durable[0], oldWindow.id, 0], [durable[1], oldWindow.id, 0]],
+      );
+      next.receive({
+        t: "request.rejected",
+        ref: resume.items[0].ref,
+        error: {
+          code: "request.input-required",
+          diagnosticID: "missing-input",
+          retry: "same-intent",
+        },
+      });
+      assertEquals(frames[1], {
+        t: "request",
+        ref: resume.items[0].ref,
+        method: "session.prompt",
+        params: prompt,
+      });
+      const fresh = next.start("permission.list", input);
+      assertEquals(fresh.state.ref.key === read.state.ref.key, false);
+      assertEquals(frames.slice(2), [{
+        t: "request",
+        ref: fresh.state.ref,
+        method: "permission.list",
+        params: input,
+      }]);
+      next.stop();
+    },
+  );
+  requests.stop();
 });
 
 Deno.test("unreadable checkpoint leaves startup usable and blocks overwriting retained work", async () => {

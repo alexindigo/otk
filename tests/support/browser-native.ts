@@ -233,6 +233,10 @@ export class BrowserV2Native implements BrowserNative {
     return this.native.discoveryEnv;
   }
   constructor(readonly native: OpencodeV2Test) {}
+  holdModelCatalog(hold: boolean): void {
+    if (hold) this.native.proxy.freeze();
+    else this.native.proxy.thaw();
+  }
   static async start(
     fake: FakeLlm,
     permission: Record<string, "ask" | "allow" | "deny"> = { bash: "ask" },

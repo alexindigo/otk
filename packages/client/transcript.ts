@@ -166,7 +166,7 @@ export interface TranscriptOwner {
     selection: Selection,
     listener: (part: ToolPart) => void,
   ): () => void;
-  temperature(value: Temperature): void;
+  temperature(value: Temperature, retained?: boolean): void;
   selected(value: boolean): void;
   viewport(value: TranscriptRange | undefined): void;
   ensure(messageID: string, signal?: AbortSignal): Promise<void>;
@@ -255,6 +255,7 @@ export function createTranscript(
     revision: number;
     generation?: string;
     streamed?: boolean;
+    replayStart?: number;
     painted?: boolean;
     prompt?: string;
     complete?: MessagePage & { load: LoadCoverage };
@@ -617,6 +618,7 @@ export function createTranscript(
   let controller: AbortController | undefined;
   let attentionController: AbortController | undefined;
   let range: TranscriptRange | undefined;
+  let readingRange: TranscriptRange | undefined;
   const visited = new Set<string>(), pins = new Map<string, number>();
   let inFlight: Promise<void> | undefined;
   let repairingHead: Promise<void> | undefined;
@@ -950,8 +952,13 @@ export function createTranscript(
       ) throw new Error("Invalid message baseline");
       let nextClock = page.clock;
       const replay: ClockedContent[] = [];
-      for (const frame of buffer) {
+      const replayStart = boundaryRead?.replayStart ?? 0;
+      for (const [at, frame] of buffer.entries()) {
         if (frame.clock.epoch !== page.clock.epoch) {
+          // 2.155/D82 can readmit a session while retired subscription frames
+          // are still in flight. The new read's marker fences those frames;
+          // matching-epoch frames and everything after it still prove continuity.
+          if (at < replayStart) continue;
           throw new Error("Message epoch changed during baseline");
         }
         if (frame.clock.seq <= nextClock.seq) continue;
@@ -1088,19 +1095,54 @@ export function createTranscript(
       void reacquireNewest("open");
     }
   };
+  const RETENTION_MESSAGES = 50;
+  let retainedWindow = false;
+  const addRow = (ids: Set<string>, key: string) => {
+    const { records, repliesByID } = projection.state;
+    for (
+      const member of records.boundaries[key] ?? records.groups[key]?.members ??
+        [key]
+    ) {
+      for (const id of repliesByID[member]?.messageIDs ?? []) ids.add(id);
+    }
+  };
   const trim = () => {
     if (state.temperature !== "warm") return;
+    const ordered = state.messageIDs.filter(projection.committed);
+    const floor = retainedWindow
+      ? RETENTION_MESSAGES
+      : MESSAGE_ADMISSION_WATERMARK;
     setState((draft) => {
-      const tail = new Set(
-        draft.content.messages.slice(-MESSAGE_ADMISSION_WATERMARK).map((m) =>
-          m.id
-        ),
-      );
-      const retained = new Set([...tail, ...visited, ...pins.keys()]);
-      const ordered = draft.messageIDs.filter(projection.committed);
+      const retained = new Set([...ordered.slice(-floor), ...pins.keys()]);
+      if (retainedWindow) {
+        const { records } = projection.state;
+        const rows = new Set<string>();
+        const anchor = interaction.anchor();
+        if (anchor) rows.add(anchor.key);
+        if (anchor && readingRange) {
+          const first = ordered.indexOf(readingRange.first);
+          const last = ordered.indexOf(readingRange.last);
+          if (first >= 0 && last >= first) {
+            for (const id of ordered.slice(first, last + 1)) retained.add(id);
+          }
+        }
+        for (const id of retained) {
+          const reply = projection.entry(id)?.key;
+          if (reply) {
+            rows.add(
+              records.owners[reply] ?? records.parents[reply]?.[0] ?? reply,
+            );
+          }
+        }
+        for (const row of rows) addRow(retained, row);
+      } else for (const id of visited) retained.add(id);
       const removed = new Set(ordered.filter((id) => !retained.has(id)));
-      if (removed.size) projection.park(acquired.evict(ordered, removed));
+      if (removed.size) {
+        if (retainedWindow) acquired.trim(ordered, removed);
+        else projection.park(acquired.evict(ordered, removed));
+      }
       projection.retain(retained);
+      if (removed.size && retainedWindow) publishGaps(draft);
     });
   };
   const reserve = () => {
@@ -1112,14 +1154,19 @@ export function createTranscript(
     ) return;
     const ids = state.messageIDs;
     const first = range ? ids.indexOf(range.first) : -1;
-    if (
-      ids.length < MESSAGE_ADMISSION_WATERMARK ||
+    const normal = ids.length < MESSAGE_ADMISSION_WATERMARK ||
       (acquired.next === undefined && state.temperature === "screen") ||
       (state.temperature === "screen" && first >= 0 &&
-        first <= MESSAGE_ADMISSION_WATERMARK)
-    ) {
+        first <= MESSAGE_ADMISSION_WATERMARK);
+    // Selected newest-page admission has its own path. Do not grow the
+    // resident tail on the first layout before source has intersected it.
+    const fill = retainedWindow && ids.length < RETENTION_MESSAGES &&
+      (state.temperature !== "screen" || range !== undefined);
+    if (normal || fill) {
       automatic = true;
-      const work = owner.older();
+      const work = normal
+        ? owner.older()
+        : paginate(undefined, undefined, undefined, 1);
       automatic = false;
       const length = ids.length;
       void work.then(() => {
@@ -1246,8 +1293,16 @@ export function createTranscript(
         toolListeners.delete(observer);
       };
     },
-    temperature(value) {
-      if (value === state.temperature) return;
+    temperature(value, retained = false) {
+      const retentionChanged = retainedWindow !== retained;
+      retainedWindow = retained;
+      if (value === state.temperature) {
+        if (retentionChanged && value !== "cold") {
+          trim();
+          reserve();
+        }
+        return;
+      }
       const previous = state.temperature;
       setState((draft) => {
         draft.temperature = value;
@@ -1260,6 +1315,7 @@ export function createTranscript(
           draft.recovering = [];
         });
         range = undefined;
+        readingRange = undefined;
         visited.clear();
         pins.clear();
         toolListeners.clear();
@@ -1287,6 +1343,7 @@ export function createTranscript(
     viewport(value) {
       range = value;
       if (value) {
+        readingRange = value;
         const ids = state.messageIDs;
         const first = ids.indexOf(value.first), last = ids.indexOf(value.last);
         if (first >= 0 && last >= first) {
@@ -1463,6 +1520,13 @@ export function createTranscript(
           return;
         }
         if (!coverage(frame.load)) return;
+        if (
+          boundaryRead === pending && fetching && !hasBaseline &&
+          pending.before === undefined && !frame.data.page &&
+          frame.load.state === "loading" &&
+          frame.load.generation === "pending" &&
+          frame.load.revision === 0
+        ) pending.replayStart = buffer.length;
         // Body pages are atomic. Progress cannot install partial source or retire
         // a content clock; only the coordinated page result can do that.
         if (frame.load.state === "complete" && readFacts) {
@@ -1764,6 +1828,7 @@ export function createTranscript(
     gapKey?: string,
     requested = gapKey,
     until?: () => boolean,
+    pages?: number,
   ): Promise<void> => {
     const head = acquired.ranges()[0];
     if (
@@ -1772,7 +1837,7 @@ export function createTranscript(
     ) {
       return Promise.resolve();
     }
-    const limit = policy()?.bridgepages ?? 1;
+    const limit = pages ?? policy()?.bridgepages ?? 1;
     const target = selected,
       id = generation,
       request = load;
@@ -1935,11 +2000,10 @@ export function createTranscript(
       });
     }
   };
-  const stopEntities = entities?.observeChanges((keys) => {
-    if (
-      keys === "all" || keys.includes(entityKey("session", target.sessionID))
-    ) refreshWork();
-  });
+  const stopEntities = entities?.observeChanges(
+    refreshWork,
+    entityKey("session", target.sessionID),
+  );
   refreshWork();
   return owner;
 }

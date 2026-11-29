@@ -146,6 +146,50 @@ test("one-owner snapshot patch and retention trace", async () => {
   }
 });
 
+test("catalog packets admit owned rows before publishing and fence retired writers", async () => {
+  const cfg = await settings(), index = new IndexStore();
+  const host = publisher("host"), other = publisher("other");
+  const app = await startApplication(cfg, host.instances, cfg.state.path, {
+    index,
+  });
+  try {
+    await startInstance(
+      other.instances.default,
+      index,
+      app.ownership,
+      transport(),
+    );
+    host.sink.indexUpsert(row(hostID));
+    const admitted: string[][] = [], published: string[] = [];
+    index.observeCatalogAdmission((rows) => {
+      assertEquals(index.get(childID), undefined);
+      admitted.push(rows.map(({ id }) => id));
+    });
+    index.observe(({ id }) => {
+      published.push(id);
+      assertEquals(admitted, [[childID, parentID]]);
+      other.instances.default.retirePublications();
+    });
+    other.sink.index!.upsertCatalog([
+      { ...row(hostID), title: "collision" },
+      row(otherID, hostID),
+      row(childID, parentID),
+      row(parentID),
+    ]);
+    assertEquals(admitted, [[childID, parentID]]);
+    assertEquals(published, [childID]);
+    assertEquals(index.get(hostID)?.title, hostID);
+    assertEquals(index.get(otherID), undefined);
+    assertEquals(index.get(parentID), undefined);
+  } finally {
+    try {
+      await other.instances.default.stop();
+    } finally {
+      await app.stop();
+    }
+  }
+});
+
 test("duplicate publisher cannot write metadata, digest, removal, content or a cross-owner edge", async () => {
   const cfg = await settings(), index = new IndexStore();
   const host = publisher("host"),

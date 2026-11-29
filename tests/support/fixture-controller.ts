@@ -1127,6 +1127,29 @@ try {
           }
           return null;
         case "scenario":
+          if (frame.params.target === "model-catalog") {
+            const native = fixture?.oc;
+            const { action } = frame.params;
+            if (
+              profile !== "composer-pickers" || !lease ||
+              !native?.holdModelCatalog ||
+              (action !== "hold" && action !== "release")
+            ) throw new Error("Expected the isolated model catalog fixture");
+            native.holdModelCatalog(action === "hold");
+            if (action === "hold") {
+              // The stdio control loop must stay available to release the hold.
+              const refresh = client!.rpc("catalogs.refresh", {
+                directory: lease.directory,
+                kinds: ["models"],
+              });
+              resources().defer("held catalog refresh", async () => {
+                native.holdModelCatalog(false);
+                await refresh;
+              });
+              void refresh.catch(() => {});
+            }
+            return null;
+          }
           if (frame.params.action === "seed-orphaned-job") {
             if (
               profile !== "attention-orphaned-jobs" || !lease ||

@@ -44,6 +44,22 @@ export function models(
   };
 }
 
+export function modelCatalogOrigin(
+  { modelcatalogurl, url }: Client["cfg"],
+): string | undefined {
+  const endpoint = modelcatalogurl ? URL.parse(modelcatalogurl) : null;
+  const servingURL = URL.parse(url);
+  if (
+    !endpoint || !["http:", "https:"].includes(endpoint.protocol) ||
+    !(endpoint.hostname === "localhost" || endpoint.hostname === "[::1]" ||
+      /^127\.(?:\d+\.){2}\d+$/.test(endpoint.hostname)) ||
+    endpoint.username || endpoint.password || endpoint.pathname !== "/" ||
+    endpoint.search || endpoint.hash || !servingURL ||
+    endpoint.origin === servingURL.origin
+  ) return;
+  return endpoint.origin;
+}
+
 /** Both native phases use only the companion, including legacy capability reads. */
 export async function readModelCatalog(
   serving: Client,
@@ -57,17 +73,8 @@ export async function readModelCatalog(
       reason: "Model discovery requires an exact directory.",
     });
   }
-  const { modelcatalogurl, url } = serving.cfg;
-  const endpoint = modelcatalogurl ? URL.parse(modelcatalogurl) : null;
-  const servingURL = URL.parse(url);
-  if (
-    !endpoint || !["http:", "https:"].includes(endpoint.protocol) ||
-    !(endpoint.hostname === "localhost" || endpoint.hostname === "[::1]" ||
-      /^127\.(?:\d+\.){2}\d+$/.test(endpoint.hostname)) ||
-    endpoint.username || endpoint.password || endpoint.pathname !== "/" ||
-    endpoint.search || endpoint.hash || !servingURL ||
-    endpoint.origin === servingURL.origin
-  ) {
+  const origin = modelCatalogOrigin(serving.cfg);
+  if (!origin) {
     const reason =
       "Set harness.modelcatalogurl to the distinct loopback V1 model server origin.";
     throw new OperationFailure("unavailable", "native.unavailable", undefined, {
@@ -75,14 +82,15 @@ export async function readModelCatalog(
     });
   }
   const companion = new Client(
-    { ...serving.cfg, url: endpoint.origin },
+    { ...serving.cfg, url: origin },
     (input, init) => serving.fetcher(input, { ...init, redirect: "error" }),
     serving.wait,
     admission,
   );
   const options = { query: { directory }, signal };
-  // Standalone capability callers own both requests. Scheduled reads instead
-  // borrow the companion's single permit for each exchange in sequence.
+  // The standalone capability has no worker turn to borrow. Keep both
+  // requests in its caller's lifetime, as before; scheduled reads use the
+  // single companion permit sequentially.
   if (!admission) {
     const [native, config] = await Promise.all([
       companion.json<Providers>("/config/providers", options),

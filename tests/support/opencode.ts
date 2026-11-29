@@ -73,6 +73,11 @@ export class OpencodeTest {
     const catalog = await (this.#catalog ??= this.#startCatalog());
     return { ...catalog, url: `http://127.0.0.1:${this.#catalogProxy.port}` };
   }
+  holdModelCatalog(hold: boolean): void {
+    if (!this.#catalogProxy) throw new Error("Model companion not started");
+    if (hold) this.#catalogProxy.freeze();
+    else this.#catalogProxy.thaw();
+  }
   async #startCatalog() {
     const catalog = await startModelCatalogNative(
       this.directory,

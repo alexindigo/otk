@@ -109,6 +109,8 @@ export const deliveryReadCodec: ProviderReadCodec<"supervision.deliveries"> = {
 };
 export interface ProviderReadOptions {
   optional?: boolean;
+  /** The V1 warm-up latch signals consumer demand, not cancellation. */
+  warm?: AbortSignal;
   owner: string;
   priority: "user" | "attention" | "visible" | "background";
   signal?: AbortSignal;

@@ -54,9 +54,10 @@ export class IndexStore extends SessionIndex {
         allows(delta.id) && owns(delta.id) && this.applyDigest(delta),
       upsert,
       upsertMetadata: upsert,
-      resetMetadata: (entries) => {
-        for (const entry of entries) upsert(entry);
-      },
+      upsertCatalog: (entries, merge) =>
+        this.publishCatalog(entries, merge, admit),
+      resetMetadata: (entries) =>
+        this.publishCatalog(entries, undefined, admit),
       remove: (id) => {
         if (claim(id)) this.remove(id);
       },
@@ -145,6 +146,17 @@ export class IndexStore extends SessionIndex {
   }
   constructor(readonly diagnostics?: SectionObserver) {
     super();
+  }
+  #catalogAdmission = new Set<(entries: readonly IndexEntry[]) => void>();
+  /** Durable admission runs before publishing catalog row observations. */
+  observeCatalogAdmission(
+    listener: (entries: readonly IndexEntry[]) => void,
+  ): () => void {
+    this.#catalogAdmission.add(listener);
+    return () => this.#catalogAdmission.delete(listener);
+  }
+  protected override admitCatalog(entries: readonly IndexEntry[]): void {
+    for (const listen of this.#catalogAdmission) listen(entries);
   }
   #observers = new Set<
     (entry: IndexEntry, previous?: IndexEntry, delta?: DigestIndexDelta) => void

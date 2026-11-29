@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type HierarchySession,
+  indexHierarchyTasks,
   MAX_SESSION_LIST_SIZE,
   projectSessionHierarchy,
   sessionAncestors,
@@ -14,8 +15,9 @@ import { ProjectIdentity } from "./project-identity.ts";
  * Only demanded scalar identities and index publications enter this owner. */
 export class SessionHierarchy {
   #entries = new Map<string, HierarchySession>();
-  #projection?: ReadonlyMap<string, SessionHierarchyNode>;
+  #bulkProjection?: ReadonlyMap<string, SessionHierarchyNode>;
   #tasks: () => readonly TaskRecord[] = () => [];
+  #taskIndex?: ReadonlyMap<string, TaskRecord>;
   #mandatory: (id: string) => boolean = () => false;
   #identity = new ProjectIdentity();
   #identityRevision = -1;
@@ -30,8 +32,10 @@ export class SessionHierarchy {
     this.#mandatory = mandatory;
     this.invalidate();
   }
+  /** Task record changes and full resets retire both derived views. */
   invalidate(): void {
-    this.#projection = undefined;
+    this.#taskIndex = undefined;
+    this.#bulkProjection = undefined;
   }
   project(directory: string, repoID?: string): string {
     return this.#identity.leaf(directory, repoID);
@@ -54,7 +58,7 @@ export class SessionHierarchy {
       parentID: entry.parentID,
       projectID,
     });
-    this.invalidate();
+    this.#bulkProjection = undefined;
   }
   reset(entries: readonly HierarchySession[]): void {
     for (const admission of this.#admissions) admission.clear();
@@ -65,7 +69,7 @@ export class SessionHierarchy {
   remove(id: string): void {
     for (const admission of this.#admissions) admission.delete(id);
     this.#entries.delete(id);
-    this.invalidate();
+    this.#bulkProjection = undefined;
   }
   ancestors(id: string): string[] {
     return sessionAncestors(id, (id) => this.#entries.get(id));
@@ -73,25 +77,37 @@ export class SessionHierarchy {
   identity(id: string): HierarchySession | undefined {
     return this.#entries.get(id);
   }
-  #nodes(): ReadonlyMap<string, SessionHierarchyNode> {
-    if (this.#identityRevision !== this.#identity.revision) {
-      this.#identityRevision = this.#identity.revision;
-      this.invalidate();
-    }
-    return this.#projection ??= projectSessionHierarchy(
-      [...this.#entries.values()],
-      this.#tasks(),
+  #project(entries: readonly HierarchySession[]) {
+    return projectSessionHierarchy(
+      entries,
+      this.#taskIndex ??= indexHierarchyTasks(this.#tasks()),
       {
         project: (directory, repoID) => this.project(directory, repoID),
       },
     );
   }
   node(id: string): SessionHierarchyNode | undefined {
-    const node = this.#nodes().get(id);
+    let entry = this.#entries.get(id);
+    if (!entry) return;
+    // Only admitted parent edges can affect this node's family or anchor.
+    const entries: HierarchySession[] = [], seen = new Set<string>();
+    while (entry && !seen.has(entry.id)) {
+      entries.push(entry);
+      seen.add(entry.id);
+      entry = entry.parentID ? this.#entries.get(entry.parentID) : undefined;
+    }
+    const node = this.#project(entries).get(id);
     return node && { ...node, mandatory: this.#mandatory(id) };
   }
   members(taskID: string): string[] {
-    return [...this.#nodes()].flatMap(([id, node]) =>
+    if (this.#identityRevision !== this.#identity.revision) {
+      this.#identityRevision = this.#identity.revision;
+      this.#bulkProjection = undefined;
+    }
+    const nodes = this.#bulkProjection ??= this.#project([
+      ...this.#entries.values(),
+    ]);
+    return [...nodes].flatMap(([id, node]) =>
       node.membership?.kind === "assigned" && node.membership.taskID === taskID
         ? [id]
         : []
