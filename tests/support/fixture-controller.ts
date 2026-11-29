@@ -822,7 +822,12 @@ try {
               await Deno.writeTextFile(target, source);
             }
           }
-          await fixture!.oc.readyDirectory(directory);
+          const oc = fixture!.oc;
+          if (profile === "transport-page" && oc.kind === "opencode-v1") {
+            await oc.readyDirectory(directory, "deferred");
+          } else {
+            await oc.readyDirectory(directory);
+          }
           directories.push(directory);
           lease = { lease: crypto.randomUUID(), directory, baseline };
           return lease;

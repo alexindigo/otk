@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   expectPrimaryBlocked,
   send as composerSend,
@@ -14,6 +16,30 @@ test.describe("native page", () => {
     tag: ["@transport", "@duration", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
     test.setTimeout(120_000);
+    const controller = state.controller;
+    const stack = controller.info!;
+    if (stack.version.startsWith("1.")) {
+      const log = await readFile(join(controller.root, "native-startup.jsonl"));
+      const records = log.toString().trim().split("\n").map((row) =>
+        JSON.parse(row)
+      );
+      const lease = records.filter((row) => row.directory === state.directory);
+      await info.attach("held-page-native-startup", {
+        body: JSON.stringify({ directory: state.directory, records }),
+        contentType: "application/json",
+      });
+      expect(lease).toContainEqual(expect.objectContaining({
+        phase: "tools",
+        status: "ok",
+      }));
+      expect(records).toContainEqual(expect.objectContaining({
+        directory: join(stack.root, "project"),
+        phase: "location",
+        status: "ok",
+      }));
+      expect(lease, "held-page lease must not prewarm its native location")
+        .not.toContainEqual(expect.objectContaining({ phase: "location" }));
+    }
     const session = await state.native<{ id: string; nativeID: string }>(
       "/session",
       "POST",
