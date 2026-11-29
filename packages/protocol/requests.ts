@@ -104,6 +104,8 @@ export interface PublicFailure {
   retry: "same-intent" | "new-intent" | "none";
   field?: string;
   diagnosticID: string;
+  /** The serving operation owner has already logged this occurrence. */
+  diagnosticSource?: "server";
   facts?: FailureFacts;
 }
 export type RequestEvent<R = unknown> =

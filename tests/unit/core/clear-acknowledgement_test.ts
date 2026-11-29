@@ -8,6 +8,7 @@ import {
   entityKey,
   type IndexMetadata,
   latestTerminal,
+  type ServerFrame,
   taskEntityID,
 } from "@otk/protocol";
 import {
@@ -20,11 +21,14 @@ import {
   projectTemplatesMigrations,
   Seen,
   seenMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
   Tasks,
   tasksMigrations,
 } from "@otk/store";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
@@ -73,6 +77,7 @@ function open(
     seenMigrations,
     finishesMigrations,
     projectTemplatesMigrations,
+    sessionOwnersMigrations,
   ], { busyms: 5000 });
   const seen = new Seen(db);
   const clock = new ManualClock();
@@ -104,6 +109,12 @@ function open(
     },
   } as unknown as Harness, db);
   feature.register(rpc);
+  const owners = new SessionOwners(db);
+  rpc.sessionAdmission = new OwnershipMap(owners, () => {}).scope({
+    instanceID: "host",
+    generation: 1,
+    active: () => true,
+  });
   feature.approvalAttention(
     (id) => index.getMetadata(id)?.activity?.permissions?.keys.length ?? 0,
     () => () => {},
@@ -117,6 +128,8 @@ function open(
     clock,
     baseline: () => feature.baseline(),
     helpers: () => feature.states.get(entityKey("task", task))?.helpers,
+    feature,
+    owners,
     state: (id: string) => feature.states.get(entityKey("session", id)),
     close() {
       feature.close();
@@ -133,6 +146,94 @@ const deliveredFailure = row(failure, {
     outcome: "failed",
     delivered: { parentID: root, receipt: "error", terminal: 22 },
   },
+});
+
+test("Clear learns ownership of a legacy indexed helper from native identity", async () => {
+  const f = open(await fixture(), [
+    row(root),
+    row(success, {
+      parentID: root,
+      activity: run(20),
+    }),
+  ]);
+  try {
+    assertEquals(f.owners.get(success), undefined);
+    assertEquals(
+      await f.rpc.dispatch("sessions.acknowledge", { scope: "helpers", task }),
+      {
+        sessions: [{ sessionID: success, terminal: 20 }],
+      },
+    );
+    assertEquals(f.owners.get(success), "host");
+    assertEquals(f.owners.get(root), "host");
+  } finally {
+    f.close();
+  }
+});
+
+test("Clear retires acknowledged inbox entities from a mandatory-only lease", async () => {
+  const f = open(await fixture(), [
+    row(root),
+    row(success, { parentID: root, activity: run(20) }),
+    deliveredFailure,
+  ]);
+  const view = {
+    epoch: 1,
+    directory: "/p",
+    selected: root,
+    crumbs: [],
+    rows: [],
+  };
+  const entries = new Set([root, success, failure]);
+  const source = f.feature.open(() => view, "test-view", () => entries);
+  const frames: ServerFrame[] = [];
+  const off = source.listen((frame) => frames.push(frame));
+  try {
+    await f.rpc.dispatch("sessions.opened", {
+      sessionID: failure,
+      opened: true,
+    });
+    const snapshot = await source.snapshot?.();
+    if (!snapshot || snapshot.t !== "inbox.snapshot") {
+      throw new Error("Missing inbox snapshot");
+    }
+    assertEquals(
+      snapshot.inbox.entities?.[entityKey("session", success)]?.state,
+      "finished",
+    );
+    const pending = f.rpc.dispatch("sessions.acknowledge", {
+      scope: "helpers",
+      task,
+    });
+    // The index lease can retire the row before the batched inbox publication.
+    const unwatch = f.seen.listen(({ session }) => {
+      if (session !== success) return;
+      entries.delete(session);
+      source.entriesChanged?.([session]);
+    });
+    try {
+      assertEquals(await pending, {
+        sessions: [{ sessionID: success, terminal: 20 }],
+      });
+      assertEquals(f.helpers()?.ids, [failure]);
+      assertEquals(
+        frames.flatMap((frame) => frame.t === "inbox.patch" ? frame.ops : [])
+          .filter((op) =>
+            op.op === "entity.remove" &&
+            op.key === entityKey("session", success)
+          ),
+        [
+          { op: "entity.remove", key: entityKey("session", success) },
+        ],
+      );
+    } finally {
+      unwatch();
+    }
+  } finally {
+    off();
+    source.close?.();
+    f.close();
+  }
 });
 
 test("pre-run-key acknowledgements survive the upgrade without covering a successor", async () => {

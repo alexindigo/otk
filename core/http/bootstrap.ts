@@ -61,7 +61,7 @@ export interface BootstrapOptions {
   backend: Harness;
   store: OtkDb;
   window(): RequestWindow;
-  diagnostic?(id: string, cause: unknown): void;
+  diagnostic?(id: string, cause: unknown, operation?: string): void;
 }
 const identity = (origin: string, ref: Pick<RequestRef, "clientID" | "key">) =>
   JSON.stringify([origin, ref.clientID, ref.key]);

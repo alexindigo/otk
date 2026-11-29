@@ -16,6 +16,7 @@ declare module "@pathfinder/pathfinder" {
     staticRoot: string;
     build: string;
     instance: string;
+    operationDiagnostic?(operation: string, id: string, cause: unknown): void;
     terminals?: TerminalSockets;
     inlineImages?: InlineImages;
   }

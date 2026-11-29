@@ -58,7 +58,7 @@ test.describe("unknown summary", () => {
       title: "Loading usage failed",
       kind: "error",
       lifetime: "timed",
-      reason: /OTK has no further details/,
+      reason: /The server could not complete the operation/,
     });
     await expect(page.locator(".otk-turn-usage [role=alert]")).toHaveCount(0);
     await expect(page.locator(".otk-usage-breakdown")).toHaveCount(0);

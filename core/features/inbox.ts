@@ -333,11 +333,15 @@ export class InboxFeature implements FrameSource {
       if (!delivered) return [];
       const ops: InboxOp[] = [];
       for (const id of ids) {
+        const before = delivered.get(id);
         if (!leased.has(id)) {
           delivered.delete(id);
+          if (before?.entity) {
+            ops.push({ op: "entity.remove", key: entityKey("session", id) });
+          }
           continue;
         }
-        const before = delivered.get(id), current = facts(id);
+        const current = facts(id);
         if (current.seen !== undefined && current.seen !== before?.seen) {
           ops.push({ op: "seen", sessionID: id, time: current.seen });
         }
@@ -497,10 +501,8 @@ export class InboxFeature implements FrameSource {
         // Facts for newly leased rows are known state, not new events.
         if (whole) {
           const leased = entries();
-          for (const id of delivered?.keys() ?? []) {
-            if (!leased.has(id)) delivered?.delete(id);
-          }
-          emitOps(reconcileSessions(leased, leased), true);
+          const changed = new Set([...leased, ...delivered?.keys() ?? []]);
+          emitOps(reconcileSessions(changed, leased), true);
         } else emitOps(reconcileSessions(ids, entries()), true);
         if (whole || tasksOnly) {
           emitOps([...reconcileTasks(), ...reconcileTaskStates()]);

@@ -73,6 +73,7 @@ export interface FrameSource {
 }
 export interface ConnectionRequests {
   coordinator: RequestCoordinator;
+  diagnostic?: (operation: string, id: string, cause: unknown) => void;
   identity(): string;
   policy: ClientRequestPolicy;
   helloms: number;
@@ -603,7 +604,9 @@ export class Connections {
             ref,
             error: publicFailure(
               cause,
-              (id, error) => console.warn("request admission", id, error),
+              (id, error) =>
+                this.requests.diagnostic?.("request.admission", id, error),
+              { action: "request.admission" },
             ),
           });
         } else this.#send(c, { t: "error", code: "frame" });

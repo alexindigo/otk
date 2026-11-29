@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { isCancellation, randomID } from "@otk/protocol";
+import { FailureCause, isCancellation, randomID } from "@otk/protocol";
 import type {
   FailureFacts,
   FailureTarget,
@@ -169,7 +169,9 @@ export class FailurePresenter {
         ? { label: "" }
         : this.context.target?.(facts.target ?? {}) ??
           { label: facts.target?.label ?? "OTK" };
-    const known = [facts.reason, enrichment?.text].find((text) => text?.trim());
+    const known = [facts.reason, enrichment?.text, facts.details].find((text) =>
+      text?.trim()
+    );
     const reason = known ?? GENERIC_FAILURE_REASON;
     const status = facts.status === undefined ? "" : ` (HTTP ${facts.status})`;
     const pending = facts.outcome === "unknown" ||
@@ -341,7 +343,12 @@ export function localFailure(
   try {
     diagnostic(diagnosticID, cause);
   } catch { /* Diagnostics do not replace failure facts. */ }
-  return { code: "action.local", retry: "new-intent", diagnosticID, facts };
+  return {
+    code: "action.local",
+    retry: "new-intent",
+    diagnosticID,
+    facts: cause instanceof FailureCause ? { ...facts, ...cause.facts } : facts,
+  };
 }
 
 /** Captured failure facts win; later surface context only fills missing facts. */

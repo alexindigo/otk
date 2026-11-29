@@ -21,6 +21,7 @@ import {
   type OperationReportPort,
   permissionNoteDetail,
   permissionVisible,
+  reportOperationDiagnostic,
   RequestFailure,
   requestIdle,
   type Selection,
@@ -164,7 +165,11 @@ export function applicationNotifications(input: {
       sidecar: target.sidecarId ?? LOCAL_SIDECAR,
       session: target.sessionID ?? "",
     }, target);
-    const record = notificationFailure(note)?.value.facts?.record;
+    const failure = notificationFailure(note);
+    if (failure?.details && !previous) {
+      reportOperationDiagnostic(failure.value, failure.details);
+    }
+    const record = failure?.value.facts?.record;
     const reveal = record && target?.sessionID && input.revealRecord
       ? {
         label: "Show error",

@@ -8,6 +8,16 @@ import {
   presentedEntity,
 } from "../mod.ts";
 
+Deno.test("an empty acknowledgement completes even without a current replica", async () => {
+  const store = createEntityStateStore({ read: () => undefined });
+  store.stale(true);
+  try {
+    await awaitAcknowledged(store, { sessions: [] }, AbortSignal.abort());
+  } finally {
+    store.stop();
+  }
+});
+
 Deno.test("clear feedback waits for published terminals without consuming a newer run", async () => {
   const key = entityKey("session", "s");
   const entries: Record<string, EntityState> = {
