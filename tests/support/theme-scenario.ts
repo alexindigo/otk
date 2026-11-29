@@ -481,7 +481,8 @@ export async function themeScenario() {
     status: "busy",
   });
   const baseline = await c.rpc<Record<string, Json>>("prefs.get", {});
-  await Deno.mkdir(join(root, "projects", "empty"));
+  const emptyProject = join(root, "projects", "empty");
+  await Deno.mkdir(emptyProject);
   await c.rpc("projects.templates", {
     templates: [join(root, "projects", "{project}")],
   });
@@ -529,6 +530,7 @@ export async function themeScenario() {
         case "observe":
           return {
             entries: f.entries,
+            emptyProject,
             lists: await (lists ??= styleListScene(join(root, "lists"))),
             scenes,
             native: {

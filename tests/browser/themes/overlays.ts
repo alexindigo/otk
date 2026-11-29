@@ -4,8 +4,8 @@ import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import { accessoryGeometry } from "../../support/control-geometry.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
-import { fixedContent } from "./content.ts";
-import { revealAcquired as reveal } from "../pages/transcript.ts";
+import { fixedContent, workReply } from "./content.ts";
+import { openWork, revealAcquired as reveal } from "../pages/transcript.ts";
 import { restoreViewport } from "./capture.ts";
 import { diffHunk, expectDiffHunk } from "../pages/diff.ts";
 import { clipboard, copied, pick } from "../pages/menus.ts";
@@ -21,6 +21,7 @@ interface Inputs {
   paint(theme: { id: string }): Promise<void>;
   shot(name: string): Promise<void>;
 }
+const openPopup = ':popover-open:not([role="tooltip"])';
 async function frames(page: Page) {
   await page.evaluate(() =>
     document.fonts.ready.then(() =>
@@ -32,7 +33,9 @@ async function frames(page: Page) {
 }
 async function close(page: Page) {
   await page.keyboard.press("Escape");
-  await expect(page.locator("dialog[open],:popover-open")).toHaveCount(0);
+  // Restored focus can show shared action help; it is not a live surface.
+  await expect(page.locator(`dialog[open],${openPopup}`))
+    .toHaveCount(0);
 }
 async function command(page: Page, id: string, query: string) {
   await page.keyboard.press("Control+k");
@@ -43,7 +46,7 @@ export async function surface(page: Page) {
   // An open overlay owns its direct surface. Closed pickers nested in that
   // surface keep their own panels in the DOM and are not open surfaces.
   const owner = page.locator(
-    "dialog[open] > .otk-surface,:popover-open > .otk-surface",
+    `dialog[open] > .otk-surface,${openPopup} > .otk-surface`,
   );
   await expect(owner).toHaveCount(1);
   await frames(page);
@@ -99,7 +102,7 @@ export async function surface(page: Page) {
 }
 async function positioned(page: Page, anchor?: string) {
   await frames(page);
-  const g = await page.locator(":popover-open > .otk-surface").evaluate(
+  const g = await page.locator(`${openPopup} > .otk-surface`).evaluate(
     (el, anchor) => {
       const r = el.getBoundingClientRect(),
         p = el.closest(".otk-popover-panel")!.getBoundingClientRect(),
@@ -302,11 +305,33 @@ export async function usage(
           await prefs("showCost", cost);
           for (const [width, height] of [[1280, 720], [800, 600]]) {
             await page.setViewportSize({ width, height });
-            await page.locator("textarea[name=prompt]").click();
+            // D74: a narrow right-panel sheet owns focus and makes the
+            // conversation inert. Enter the conversation before testing usage.
+            const back = page.getByRole("button", {
+              name: "Back to conversation",
+              exact: true,
+            });
+            if (width === 800) {
+              await expect(back).toBeVisible();
+              await back.click();
+            }
             const trigger = page.locator(".otk-turn-usage > button");
-            await trigger.focus();
-            await expect(page.locator(".otk-usage-breakdown tbody tr"))
-              .toHaveCount(count);
+            const preview = page.locator(".otk-turn-usage :popover-open");
+            const ledger = page.getByRole("region", {
+              name: "Model calls",
+              exact: true,
+            });
+            const openLedger = async () => {
+              if (await preview.isVisible()) {
+                await page.keyboard.press("Escape");
+              }
+              await expect(preview).toHaveCount(0);
+              await page.locator("textarea[name=prompt]").click();
+              await trigger.focus();
+              await expect(preview).toBeVisible();
+              await expect(ledger.locator("tbody tr")).toHaveCount(count);
+            };
+            await openLedger();
             await expect.poll(() =>
               page.locator(".otk-usage-breakdown tbody tr").evaluateAll(
                 (rows) =>
@@ -364,8 +389,8 @@ export async function usage(
                 ),
               ).toBe(true);
             }
-            for (const position of ["initial", "middle", "end"]) {
-              await page.locator(".otk-usage-scroll").evaluate(
+            const scrollTo = async (position: string) => {
+              await ledger.evaluate(
                 (el, position) => {
                   el.scrollTop = position === "initial"
                     ? 0
@@ -378,7 +403,7 @@ export async function usage(
               );
               await frames(page);
               expect(
-                await page.locator(".otk-usage-scroll").evaluate(
+                await ledger.evaluate(
                   (el, position) => {
                     const r = el.getBoundingClientRect();
                     return [
@@ -393,12 +418,30 @@ export async function usage(
                   position,
                 ),
               ).toBe(true);
+            };
+            // Prove the uninterrupted movement before any CDP capture. Each
+            // frame then acquires its own preview: capture can change the
+            // lifetime of the focus-owned preview, not the scroll contract.
+            for (const position of ["initial", "middle", "end"]) {
+              await scrollTo(position);
+            }
+            for (const position of ["initial", "middle", "end"]) {
+              await openLedger();
+              await scrollTo(position);
               await shot(
                 `usage-${name}-${cost}-${width}-${position}-${theme.id}`,
               );
             }
             await page.keyboard.press("Escape");
             await page.keyboard.press("Tab");
+            if (width === 800) {
+              await page.setViewportSize({ width: 1280, height: 720 });
+              await state.product("layout.patch", { rightCollapsed: false });
+              await expect(
+                page.getByRole("tab", { name: "Sessions", exact: true }),
+              )
+                .toHaveAttribute("aria-selected", "true");
+            }
           }
         }
       }
@@ -433,12 +476,15 @@ export async function usage(
           .toHaveText(label);
         await expect(page.locator(".otk-context-meter .otk-usage-cost"))
           .toBeVisible();
+        // The shared action tooltip appends the opening intent to the cost.
+        const description =
+          `Exact session cost: ${exact}. Session Public content contract - open this conversation.`;
         await expect(
           page.locator(
             `[data-session="${content.sessionID}"] .otk-session-open`,
           ),
         )
-          .toHaveAttribute("aria-description", `Exact session cost: ${exact}`);
+          .toHaveAttribute("aria-description", description);
         await expect(page.locator(".otk-turn-usage > button")).toHaveAttribute(
           "aria-label",
           `Turn usage: 1 model call \u00b7 100 tokens \u00b7 ${label}; exact cost ${exact}`,
@@ -476,7 +522,7 @@ export async function usage(
         expect(
           tree.nodes.some((n) =>
             n.role?.value === "button" &&
-            n.description?.value === `Exact session cost: ${exact}`
+            n.description?.value === description
           ),
         ).toBe(true);
         expect(
@@ -530,6 +576,12 @@ export async function surfaces(
           sessionID: "tstv1-crumb-path",
         });
         await page.setViewportSize({ width: 800, height: 900 });
+        // D74: the narrow Sessions sheet makes the conversation inert until
+        // Back to conversation. Subagents still open at the same narrow width.
+        await page.getByRole("button", {
+          name: "Back to conversation",
+          exact: true,
+        }).click();
         await page.locator(".otk-subagents > button").click();
         await surface(page);
         await menuGeometry(page);
@@ -546,6 +598,9 @@ export async function surfaces(
           sessionID: "tstv1-crumb-path",
         });
         await page.setViewportSize({ width: 1280, height: 900 });
+        await state.product("layout.patch", { rightCollapsed: false });
+        await expect(page.getByRole("tab", { name: "Sessions", exact: true }))
+          .toHaveAttribute("aria-selected", "true");
         await page.keyboard.press("Control+k");
         await allMarks(cdp, ".otk-palette-list [data-otk-selection]", 5);
         await page.locator("input[name=command-search]").fill("Choose theme");
@@ -749,7 +804,7 @@ export async function surfaces(
       await menuGeometry(page);
       await shot(`menu-modal-${theme.id}`);
       await page.keyboard.press("Escape");
-      await expect(page.locator(":popover-open")).toHaveCount(0);
+      await expect(page.locator(openPopup)).toHaveCount(0);
       await close(page);
       for (
         const selector of [
@@ -821,6 +876,12 @@ export async function surfaces(
       );
       for (const [width, height] of [[1280, 657], [720, 360]]) {
         await page.setViewportSize({ width, height });
+        if (width === 720) {
+          await page.getByRole("button", {
+            name: "Back to conversation",
+            exact: true,
+          }).click();
+        }
         for (
           const [i, position] of [{ top: "50%", bottom: "auto" }, {
             top: "0",
@@ -867,6 +928,7 @@ export async function surfaces(
         }
       });
       await page.setViewportSize({ width: 1280, height: 900 });
+      await state.product("layout.patch", { rightCollapsed: false });
     }
     await fixedContent(state, page, content.sessionID, "menus");
     await state.product("prefs.set", {
@@ -890,6 +952,9 @@ export async function surfaces(
           ],
         ]
       ) {
+        if (["bash", "patch", "diff", "hunk"].includes(name)) {
+          await openWork(await workReply(page, "reply"));
+        }
         await reveal(page, selector);
         if (name === "hunk") {
           await expectDiffHunk(

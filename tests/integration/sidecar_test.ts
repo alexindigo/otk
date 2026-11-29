@@ -57,6 +57,7 @@ v1Test(
         "resources",
         "restore",
         "revert",
+        "savedBranches", // Saved branches are now sidecar-owned.
         "sessionActions",
         "shell",
         "source",
