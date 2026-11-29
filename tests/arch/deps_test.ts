@@ -665,8 +665,11 @@ Deno.test("connector and core cannot retain a second session-index map", async (
   assert((await read("core/index/store.ts")).includes("extends SessionIndex"));
   assert(
     (await read("core/service.ts")).includes(
-      "backend.core.start({\n    index,",
+      "instance.start({\n    index,",
     ),
+  );
+  assert(
+    (await read("core/instances.ts")).includes("this.harness.core.start(sink)"),
   );
   assert(
     (await read("packages/harness-opencode-v1/adapter.ts")).includes(
@@ -980,7 +983,11 @@ Deno.test("final application entries compose public kit modules and keep reflect
     imports(await read("application.ts")).filter((name) =>
       name?.startsWith("@otk/")
     ),
-    ["@otk/harness", "@otk/store"],
+    ["@otk/store"],
+  );
+  assertEquals(
+    imports(await read("core/instances.ts")),
+    ["@otk/harness"],
   );
   assertEquals(
     imports(await read("main.ts")).filter((name) => name?.startsWith("@otk/")),

@@ -9,6 +9,7 @@ import {
 } from "@otk/harness-opencode-docker";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { config } from "../../core/config/loader.ts";
 import { resources, tempDir } from "../support/resources.ts";
 import { dockerPodman } from "../support/opencode-docker.ts";
@@ -165,7 +166,11 @@ export async function verifyProviderRelay() {
           fetcher,
         ),
     });
-    const app = await startApplication(cfg, backend, web);
+    const app = await startApplication(
+      cfg,
+      InstanceRegistry.standalone(backend),
+      web,
+    );
     resources().defer(`stop provider harness ${key}`, () => app.stop());
     const base = `http://127.0.0.1:${(app.server.addr as Deno.NetAddr).port}`;
     const providers = backend.capabilities.providers!;

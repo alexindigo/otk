@@ -60,7 +60,7 @@ function receipt(
   }
 }
 export function createOpencodeV2Upgrade(
-  digest: DigestPort,
+  digest: Pick<DigestPort, "start" | "read">,
   codec: {
     source(value: string): string | undefined;
     target(native: string): string;
