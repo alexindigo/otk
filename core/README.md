@@ -275,6 +275,15 @@ re-dispatch; a newer resource witness prevents old intent confirmation. Startup
 scripts and icon bytes never become durable request receipts. This feature does
 not alter session/family permission policy.
 
+`PlacementResolver` selects the instance for a directory or project in project,
+program, then default order. Shipped boot provides only the legacy instance
+(`host` or `other`) and no assignment overrides. Root `session.create`,
+`projects.add` and native project settings use placement; child creation uses
+the parent's owner. A durable mutation pins its instance before native
+preparation or dispatch. Retries and recovery do not consult placement again;
+pre-migration receipts retain the original singleton behavior. A project edit
+still validates the native project witness on the selected instance.
+
 Native registrations use `nativeExecution` and `nativeEffect`: the core fences
 independent backends before invocation, adapters repeat the fence at I/O, and
 feature-owned encoders checkpoint only metadata. Creation/fork outcomes
@@ -790,10 +799,12 @@ Generic request-owned leases remain releasable after their initial result is
 received; socket disposal releases them too. Connection scope hints retain their
 distinct connection-owned lifetime.
 
-Catalog RPCs for the selected session's directory use that session's owner. A
-watch keeps the port selected from its admitted view until release; requests for
-another directory still use default placement. Early model warming and reconnect
-follow the selected session's admitted instance. Startup retention hints are
+Catalog RPCs for the selected session's directory use that session's owner.
+Pre-session pickers use placement, including when an explicit placement request
+shares the composer's directory. A watch keeps its `(instance, directory)` port
+until release. Scoped metadata and chunks carry the same instance; legacy
+singleton catalog frames are unchanged. Early model warming and reconnect follow
+the selected session's admitted instance. Startup retention hints are
 partitioned by admitted owner; only a singleton receives legacy IDs that have
 not yet been admitted.
 
@@ -808,14 +819,18 @@ upload bytes become digest commits or durable read receipts. The layered
 `attachments` policy is injected from the complete defaults into native read and
 prompt/slash preparation; libraries do not read operator environment values or
 invent policy defaults. The shipped `history.attachments` wire/client path
-batches by original sidecar and preserves all-or-fail send preparation. When an
-application hosts multiple instances, recall lists merge active readers and
-attachment references include the origin in the existing opaque part key. An
-unqualified or unavailable origin does not trigger foreign native reads; with
-one instance the existing native references and results are unchanged. Transient
-read failures retain neutral certainty across the worker boundary: definite
-input/attachment rejection completes with safe failure metadata, while provider
-unavailability remains waiting under the existing request lifecycle.
+batches by original sidecar and preserves all-or-fail send preparation. Recall
+lists merge active readers, and recalled attachment references retain the owner
+in the existing opaque part key even if another instance is added later. Raw
+legacy references are accepted only by a singleton. An unavailable origin does
+not trigger foreign native reads. Transient read failures retain neutral
+certainty across the worker boundary: definite input/attachment rejection
+completes with safe failure metadata, while provider unavailability remains
+waiting under the existing request lifecycle.
+
+Provider list, account, start and watch resolve an explicit instance, defaulting
+only for a singleton. A sign-in attempt keeps its original adapter handle,
+generation and principal regardless of later selections.
 
 Inbox hydration keeps one project/task/template/mark projection. Committed store
 deltas update its keys; ordinary visits and seen/finish writes publish only
