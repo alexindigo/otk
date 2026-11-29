@@ -426,7 +426,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         }
         return result;
       },
-      ...catalogReaders(this.#client),
+      ...catalogReaders(this.#client, readiness.admission),
       "message.clock": async (input, signal) => {
         const connection = this.#connection;
         const native = await this.#metadataSource(signal);

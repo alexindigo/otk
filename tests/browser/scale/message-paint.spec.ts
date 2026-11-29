@@ -11,6 +11,19 @@ import {
   type MessagePaintEvidence,
 } from "../../support/message-measurements.ts";
 
+const c7PaintCeilingMs = 500;
+type NativePaintEvidence = {
+  nativeTimeOrigin: number;
+  catalogReads: { path: string; query: string; at: number }[];
+  catalogReleasedAt: number | null;
+  nativeReads: {
+    path: string;
+    query: string;
+    at: number;
+    end?: number;
+  }[];
+};
+
 test.use({ profile: "contract-scale-paint" });
 for (let repetition = 0; repetition < 5; repetition++) {
   test(
@@ -23,7 +36,9 @@ for (let repetition = 0; repetition < 5; repetition++) {
           counts: unknown;
           expectedCounts: { sessions: number };
           ready: string[];
-          manifest: { sessions: { id: string; directory: string }[] };
+          manifest: {
+            sessions: { id: string; nativeID: string; directory: string }[];
+          };
         }
       >();
       expect(initial.counts).toEqual(initial.expectedCounts);
@@ -60,11 +75,26 @@ for (let repetition = 0; repetition < 5; repetition++) {
       expect(await page.evaluate("messageMeasurements.requests.length")).toBe(
         0,
       );
+      const v1 = info.project.name.startsWith("scale-1.");
+      const landingProviders = (read: { path: string; query: string }) =>
+        read.path === "/config/providers" &&
+        new URLSearchParams(read.query).get("directory") === landing.directory;
+      if (v1) {
+        await expect.poll(async () => {
+          const { catalogReads } = await state.observe<NativePaintEvidence>({
+            fields: ["catalogReads"],
+          });
+          return catalogReads.some(landingProviders);
+        }).toBe(true);
+      }
       const before = performance.now(),
         browserNow = await page.evaluate(() => performance.now()),
         sync = { before, browser: browserNow, after: performance.now() };
       await page.locator(openMain).click();
-      const observations: unknown[] = [];
+      const observations: (MessagePaintEvidence & {
+        repetition: number;
+        mode: "cold" | "preloaded";
+      })[] = [];
       try {
         await expect.poll(() =>
           page.evaluate("messageMeasurements.paints.length")
@@ -118,21 +148,61 @@ for (let repetition = 0; repetition < 5; repetition++) {
         observations.push({ repetition, mode: "preloaded", ...preloaded });
         expect(preloaded.paints).toHaveLength(1);
         expect(preloaded.requests.filter((r) => !r.before)).toHaveLength(reads);
+      } finally {
         console.info(
           "Scale paint measurements",
           JSON.stringify({ repetition, observations }),
         );
-      } finally {
+        const server = await state.observe<NativePaintEvidence>();
         await info.attach("population-control-measurements", {
           body: JSON.stringify({
             initial,
             sync,
             observations,
             consumer: await page.evaluate("messageMeasurements"),
-            server: await state.observe(),
+            server,
           }),
           contentType: "application/json",
         });
+        for (const { mode, paints } of observations) {
+          for (const { ms } of paints) {
+            expect.soft(ms, `${mode} click-to-visible-source/footer (ms)`)
+              .toBeLessThanOrEqual(c7PaintCeilingMs);
+          }
+        }
+        const cold = observations.find(({ mode }) => mode === "cold");
+        if (v1 && cold?.paints[0]) {
+          const { at } = cold.paints[0];
+          expect.soft(cold.catalogDemands.filter((demand) => demand.at <= at))
+            .toContainEqual(expect.objectContaining({
+              directory: landing.directory,
+              kinds: ["models", "agents", "commands", "skills"],
+              intent: "warm",
+            }));
+          // Compare the actual browser paint and native trace on the same guest.
+          const paintAtProxy = at + cold.timeOrigin - server.nativeTimeOrigin;
+          const companion = server.catalogReads.find(landingProviders);
+          expect.soft(companion?.at ?? Infinity, "Companion read before paint")
+            .toBeLessThan(paintAtProxy);
+          expect.soft(
+            server.catalogReleasedAt ?? -Infinity,
+            "Held through paint",
+          ).toBeGreaterThan(paintAtProxy);
+          expect.soft(
+            server.nativeReads.filter((read) =>
+              read.path === "/config/providers" || read.path === "/config"
+            ),
+            "Model reads never use the serving process",
+          ).toEqual([]);
+          const newest = server.nativeReads.find((read) => {
+            const query = new URLSearchParams(read.query);
+            return read.path === `/session/${selected.nativeID}/message` &&
+              query.get("directory") === selected.directory &&
+              query.get("limit") === "10" && !query.has("before");
+          });
+          expect.soft(newest?.end ?? Infinity, "Native newest10 before paint")
+            .toBeLessThanOrEqual(paintAtProxy);
+        }
       }
     },
   );

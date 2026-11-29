@@ -360,6 +360,7 @@ export default function VirtualList(props: {
       if (disposed) return;
       // The shared owner drains all sibling DOM updates after measuring.
       {
+        let metricsChanged = false;
         if (metricsDirty) {
           metricsDirty = false;
           const nextMetrics = windowMetrics(
@@ -367,6 +368,7 @@ export default function VirtualList(props: {
             viewport().clientWidth,
           );
           if (nextMetrics !== metrics) {
+            metricsChanged = true;
             // Only a lane/font change revokes previously acquired extents.
             if (intrinsic()) {
               renewFootprint(
@@ -436,8 +438,10 @@ export default function VirtualList(props: {
           releaseGeometryMeasurement = undefined;
           release?.();
           releaseGeometry?.();
+          released ||= !!(release || releaseGeometry);
         } else pending = true;
         if (pending) queueMeasurement();
+        return changed || released || metricsChanged;
       }
     };
     cancelMeasurement = positionOwner.measure(measure, flush);
@@ -509,8 +513,10 @@ export default function VirtualList(props: {
       ),
     };
   };
-  const sync = (demandTop?: number) => {
+  const sync = (demandTop = positionOwner?.openingDemand()) => {
     if (disposed || !container) return;
+    // An unacquired opening prefix is not demand for the head.
+    if (demandTop === null) return;
     const root = viewport(), viewportHeight = windowGeometry.height(root);
     let local: number;
     if (demandTop !== undefined) {
@@ -539,23 +545,25 @@ export default function VirtualList(props: {
         : position(root, rootTop, border);
       tailDemand = undefined;
     }
-    fitDemand(local, viewportHeight);
+    return fitDemand(local, viewportHeight);
   };
   const fitDemand = (local: number, viewportHeight: number) => {
     const available = viewportHeight + Math.min(0, local);
     const remaining = model.total() - Math.max(0, local);
-    setTop(Math.max(0, local));
-    setHeight(
-      Math.max(
-        0,
-        Math.min(
-          available,
-          // A zero-size collection inside the viewport still has a demanded
-          // boundary. Keep its frontier mounted so it can acquire content.
-          remaining === 0 ? available : remaining,
-        ),
+    const start = Math.max(0, local);
+    const size = Math.max(
+      0,
+      Math.min(
+        available,
+        // A zero-size collection inside the viewport still has a demanded
+        // boundary. Keep its frontier mounted so it can acquire content.
+        remaining === 0 ? available : remaining,
       ),
     );
+    if (untrack(top) === start && untrack(height) === size) return false;
+    setTop(start);
+    setHeight(size);
+    return true;
   };
   const pins = () => {
     // Range and consumer retention observe the same measurement-lease revision.
@@ -809,6 +817,7 @@ export default function VirtualList(props: {
           ? element.getBoundingClientRect().height
           : undefined;
       },
+      openingTop: () => currentKeys?.length ? model.total() : undefined,
       resolve: (anchor) => {
         const element = elements.get(anchor.key);
         const base = element?.isConnected ? rowStart(anchor.key) : undefined;
@@ -816,7 +825,7 @@ export default function VirtualList(props: {
       },
       retain: (anchor) => pin(anchor.key),
     });
-    const releasePosition = positionOwner.subscribe(sync);
+    const releasePosition = positionOwner.subscribe(sync, flush);
     observer = new ResizeObserver((entries) => {
       // Observers only invalidate. Publishing inside each observer would scan
       // every sibling window once per child when a whole range mounts.

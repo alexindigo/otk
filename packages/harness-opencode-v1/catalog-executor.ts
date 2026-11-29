@@ -2,6 +2,7 @@
 import {
   type DigestPolicy,
   DigestScheduler,
+  type NativeReadLane,
   type ProviderReaders,
   type ProviderReadKinds,
   type ProviderReadOptions,
@@ -77,7 +78,7 @@ export class CatalogExecutor implements ProviderReadPort {
   }
   #readAdmission(): ReadAdmission {
     return this.#admission ??= new ReadAdmission(
-      () => this.#start().interruptIO(),
+      undefined,
       this.concurrency,
     );
   }
@@ -103,12 +104,19 @@ export class CatalogExecutor implements ProviderReadPort {
     try {
       return await scheduler.execute(
         async (signal, execution) => {
+          const acquire = (signal: AbortSignal, lane?: NativeReadLane) =>
+            admission.acquire(
+              signal,
+              execution.priority === "interactive",
+              () => scheduler.interruptIO(signal),
+              lane,
+            );
           const client = new Client(
             this.cfg.harness,
             this.fetcher,
             (value, join) =>
               join ? execution.join(value) : execution.wait(value, "io"),
-            (signal) => admission.acquire(signal, options.priority === "user"),
+            acquire,
           );
           const metadata = this.#metadata ??= new ReadAdmission(
             undefined,
@@ -149,6 +157,7 @@ export class CatalogExecutor implements ProviderReadPort {
               ),
             ...catalogReaders(
               client,
+              acquire,
               (signal) => metadata.acquire(signal, options.priority === "user"),
             ),
             ...history.reader(

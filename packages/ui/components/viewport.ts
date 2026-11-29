@@ -126,6 +126,8 @@ export interface ViewportGeometry {
   prompt?(): WindowAnchor | undefined;
   /** The keyed node of the current trailing row, not a virtual spacer. */
   trailingRow?(): HTMLElement | undefined;
+  /** Prefix coordinate for materialization only. Undefined while unacquired. */
+  openingTop?(): number | undefined;
 }
 export interface ViewportTarget {
   start: number;
@@ -153,6 +155,10 @@ export interface ViewportNavigation {
   align?: "center" | "nearest" | "start";
   intent?: "user";
 }
+// Observation-only callbacks can return incidental values. Only true means
+// that demand or measurement advanced the opening layout.
+type DemandListener = (demandTop?: number) => unknown;
+type Measurement = () => unknown;
 export interface ViewportPosition {
   following(): boolean;
   acceptsVerticalInput(): boolean;
@@ -169,6 +175,8 @@ export interface ViewportPosition {
     apply: () => Promise<void>,
   ): Promise<void>;
   follow(): void;
+  sessionOpened(): void;
+  openingDemand(): number | null | undefined;
   keepAnchor(): void;
   bindTranscript(
     flow: HTMLElement,
@@ -179,14 +187,14 @@ export interface ViewportPosition {
   layout(): void;
   reconcileAfterDOM(): void;
   transaction(change: () => void): void;
-  measure(change: () => void, settle?: () => void): () => void;
+  measure(change: Measurement, settle?: () => void): () => void;
   hold(): () => void;
   register(geometry: ViewportGeometry): () => void;
   remap(
     id: string,
     change: (anchor: WindowAnchor) => WindowAnchor | undefined,
   ): void;
-  subscribe(change: (demandTop?: number) => void): () => void;
+  subscribe(change: DemandListener, settle?: () => void): () => void;
   navigate(
     target: () => ViewportTarget | undefined,
     options?: ViewportNavigation,
@@ -202,7 +210,7 @@ export interface ViewportPosition {
 
 type Attachment = { id: string; anchor: WindowAnchor };
 type Read = { kind: "Read"; source?: Attachment; top?: number };
-type Follow = { kind: "Follow"; prompt?: Attachment };
+type Follow = { kind: "Follow"; prompt?: Attachment; opening?: true };
 type Reading = Read | Follow;
 type Command =
   | {
@@ -288,10 +296,10 @@ function createRangeTrack(viewport: HTMLElement) {
 
 function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const geometries = new Map<string, ViewportGeometry>();
-  const listeners = new Set<(demandTop?: number) => void>();
+  const listeners = new Map<DemandListener, (() => void) | undefined>();
   const snapshotListeners = new Set<(snapshot: ViewportSnapshot) => void>();
   const flows = new Map<HTMLElement, number>();
-  let measurements = new Map<() => void, (() => void) | undefined>();
+  let measurements = new Map<Measurement, (() => void) | undefined>();
   let measurementFrame: number | undefined, frame: number | undefined;
   let intent: ReaderIntent = { kind: "Read" };
   let disposed = false, applying = false, pending = true, publishing = false;
@@ -378,6 +386,12 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   };
   const resolve = (source?: Attachment) =>
     source && geometries.get(source.id)?.resolve(source.anchor);
+  const opening = () =>
+    intent.kind === "Follow" && intent.opening ? intent : undefined;
+  const openingDemand = () => {
+    if (!opening()) return;
+    return root()?.openingTop?.() === undefined ? null : capture().maximum;
+  };
   const retain = (source = anchored()) => {
     if (
       retained?.id === source?.id && retained?.key === source?.anchor.key &&
@@ -425,6 +439,11 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (command.kind !== "reveal") command.abort.abort(error);
     if (command.kind !== "restore") command.reject(error);
   };
+  const abandonOpening = () => {
+    if (!opening()) return;
+    intent = { kind: "Read", source: captureAnchor() };
+    retain();
+  };
   function applyPosition(top: number, facts: ReturnType<typeof capture>) {
     const value = Math.round(Math.max(0, Math.min(top, facts.maximum)));
     if (facts.top === value) return false;
@@ -439,7 +458,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     releaseBridge();
   };
   const schedule = () => {
-    if (!disposed && frame === undefined) frame = requestAnimationFrame(commit);
+    if (!disposed && frame === undefined) {
+      frame = requestAnimationFrame(() => commit(true));
+    }
   };
   const layout = () => {
     pending = true;
@@ -452,7 +473,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     queueMicrotask(() => {
       if (postDOM && !disposed) {
         postDOM = false;
-        commit();
+        commit(true);
       }
       publishing = false;
       if (materializing && !disposed) {
@@ -462,7 +483,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         const demandTop = owner.following() && !bridge && !insertion()
           ? Math.max(0, viewport.scrollHeight - viewport.clientHeight)
           : undefined;
-        for (const change of listeners) change(demandTop);
+        for (const change of listeners.keys()) change(demandTop);
       }
       if (disposed || pending || changing || leases) return;
       const facts = capture();
@@ -503,6 +524,45 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       }
     });
   };
+  const drainMeasurements = () => {
+    if (measurementFrame !== undefined) cancelAnimationFrame(measurementFrame);
+    measurementFrame = undefined;
+    const batch = measurements;
+    measurements = new Map();
+    const settlements = new Set<() => void>();
+    let progressed = false;
+    for (const [measure, settle] of batch) {
+      if (measure() === true) progressed = true;
+      if (settle) settlements.add(settle);
+    }
+    // Drain keyed updates after the read batch, not between sibling windows.
+    for (const settle of settlements) settle();
+    return progressed;
+  };
+  const settleOpening = (state: Follow) => {
+    // Demand materializes connected witnesses without writing position. A
+    // blocked lease waits for its next invalidation rather than spinning here.
+    while (!disposed && opening() === state) {
+      const demand = openingDemand();
+      if (demand == null) {
+        // Even without keys, ordinary mount measurements can release leases.
+        drainMeasurements();
+        return false;
+      }
+      let progressed = false;
+      const settlements = new Set<() => void>();
+      for (const [change, settle] of listeners) {
+        if (change(demand) !== true) continue;
+        progressed = true;
+        if (settle) settlements.add(settle);
+      }
+      for (const settle of settlements) settle();
+      if (drainMeasurements()) progressed = true;
+      if (progressed) continue;
+      return !leases && !!trailingRow(root());
+    }
+    return false;
+  };
   const targetTop = (
     target: ViewportTarget,
     align: ViewportNavigation["align"],
@@ -519,7 +579,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       : top;
   };
 
-  function commit() {
+  function commit(openingOpportunity = false) {
+    const initial = opening();
+    // Do not drain DOM from transactions inside framework reconciliation.
+    if (initial && !openingOpportunity) return;
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
     if (disposed || applying || changing) return;
@@ -527,6 +590,15 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (!facts.height) return;
     applying = true;
     try {
+      if (initial) {
+        const ready = settleOpening(initial);
+        if (opening() !== initial) return;
+        // Reconcile callbacks from this drain were already included here.
+        postDOM = false;
+        if (!ready) return;
+        initial.opening = undefined;
+        facts = capture();
+      }
       const current = intent, state = reading(), at = revision;
       const command = current.kind === "Navigate" ? current.command : undefined;
       let target: ViewportTarget | undefined;
@@ -803,7 +875,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const scroll = () => {
     if (pending) return;
     if (!tail && !anchored()) {
-      for (const change of listeners) change();
+      for (const change of listeners.keys()) change();
     }
     notify();
   };
@@ -818,7 +890,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (disposed || !flows.size) return;
     if (!postDOM) {
       layout();
-      commit();
+      commit(true);
     }
   });
   const observeMutations = () => {
@@ -876,6 +948,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         );
       }
       cancel();
+      abandonOpening();
       const command = {
         ...Promise.withResolvers<void>(),
         kind: "latest" as const,
@@ -908,6 +981,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     async restore(ready, apply) {
       if (disposed) return;
       cancel();
+      abandonOpening();
       const abort = new AbortController();
       const request = {
         kind: "Navigate" as const,
@@ -935,6 +1009,21 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       retain();
       layout();
     },
+    sessionOpened() {
+      if (disposed) return;
+      cancel();
+      supersedeRange();
+      committedTail = undefined;
+      gesture = undefined;
+      tail = true;
+      newMessages = false;
+      history = Object.freeze({ exhausted: false });
+      intent = { kind: "Follow", opening: true };
+      retain();
+      owner.reconcileAfterDOM();
+      schedule();
+    },
+    openingDemand,
     keepAnchor() {
       cancel();
       const source = captureAnchor();
@@ -990,20 +1079,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       scheduled.set(change, settle);
       measurementFrame ??= requestAnimationFrame(() => {
         measurementFrame = undefined;
-        const batch = measurements;
-        measurements = new Map();
-        if (!disposed && batch.size) {
-          owner.transaction(() => {
-            const settlements = new Set<() => void>();
-            for (const [measure, settle] of batch) {
-              measure();
-              if (settle) settlements.add(settle);
-            }
-            // Drain keyed updates after the read batch, not between sibling
-            // windows. The root still commits only after the DOM has settled.
-            for (const settle of settlements) settle();
-          });
-        }
+        if (disposed || !measurements.size) return;
+        if (opening()) commit(true);
+        else owner.transaction(drainMeasurements);
       });
       return () => scheduled.delete(change);
     },
@@ -1047,8 +1125,8 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       if (bridge && !same(bridge.source, next)) releaseBridge();
       retain();
     },
-    subscribe(change) {
-      listeners.add(change);
+    subscribe(change, settle) {
+      listeners.set(change, settle);
       return () => listeners.delete(change);
     },
     navigate(target, { align = "nearest", intent: explicit } = {}) {
@@ -1063,6 +1141,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         return Promise.resolve();
       }
       cancel();
+      abandonOpening();
       const command = {
         ...Promise.withResolvers<void>(),
         kind: "reveal" as const,
@@ -1139,12 +1218,14 @@ export function followViewport(
   range?: () => void,
   insertion?: () => TranscriptInsertion | undefined,
   endAction?: () => boolean,
+  openAtTail = false,
 ) {
   const lease = acquireViewport(viewport), owner = lease.owner;
   const releaseFlow = owner.bindTranscript(flow, insertion);
   const releaseRange = range ? owner.subscribe(range) : () => {};
   const releaseEnd = endAction && owner.bindEnd(endAction);
-  owner.follow();
+  if (openAtTail) owner.sessionOpened();
+  else owner.follow();
   return {
     following: owner.following,
     snapshot: owner.snapshot,

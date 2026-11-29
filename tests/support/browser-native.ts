@@ -11,7 +11,8 @@ import { OpencodeV2Test } from "./opencode-v2.ts";
 import { nativeKind } from "./native.ts";
 
 export type BrowserNative =
-  & Omit<Pick<OpencodeTest, keyof OpencodeTest>, "kind">
+  & Omit<Pick<OpencodeTest, keyof OpencodeTest>, "kind" | "modelCatalog">
+  & Partial<Pick<OpencodeTest, "modelCatalog">>
   & { readonly kind: "opencode-v1" | "opencode-v2-server" };
 export type BrowserNativeOptions =
   & Omit<NonNullable<Parameters<typeof OpencodeTest.start>[2]>, "prepare">

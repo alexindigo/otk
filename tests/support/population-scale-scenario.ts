@@ -8,7 +8,7 @@ import { beta2Migrations } from "./beta1-state.ts";
 import { browserProvider } from "./browser-native.ts";
 import { waitFor } from "./opencode.ts";
 import { resources, tempDir } from "./resources.ts";
-import { SCALE } from "./session-scale.ts";
+import { SCALE, SessionScale } from "./session-scale.ts";
 import { createScale, scaleDiscovery } from "./scale-native.ts";
 import { remainingFiles } from "./remaining-measurements.ts";
 import { observeCatalogWatches } from "./remaining-generations.ts";
@@ -72,6 +72,41 @@ export async function populationScaleScenario(profile: Profile) {
     ? `http://127.0.0.1:${proxy.addr.port}`
     : native.url;
   config.harness.db = native.db;
+  const catalog = native instanceof SessionScale
+    ? await native.modelCatalog()
+    : undefined;
+  const catalogReads: { path: string; query: string; at: number }[] = [];
+  let catalogReleasedAt: number | undefined;
+  const catalogGate = Promise.withResolvers<void>();
+  const releaseCatalog = () => {
+    catalogReleasedAt ??= performance.now();
+    catalogGate.resolve();
+  };
+  if (catalog && profile === "contract-scale-paint") {
+    const landing = native.manifest.sessions[251].directory;
+    const proxy = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      async (request) => {
+        const { pathname: path, search: query, searchParams } = new URL(
+          request.url,
+        );
+        catalogReads.push({ path, query, at: performance.now() });
+        const response = await fetch(
+          new Request(new URL(path + query, catalog.url), request),
+        );
+        if (
+          path === "/config/providers" &&
+          searchParams.get("directory") === landing
+        ) await catalogGate.promise;
+        return response;
+      },
+    );
+    resources().defer("population catalog observation", async () => {
+      releaseCatalog();
+      await proxy.shutdown();
+    });
+    config.harness.modelcatalogurl = `http://127.0.0.1:${proxy.addr.port}`;
+  } else if (catalog) config.harness.modelcatalogurl = catalog.url;
   await scaleDiscovery(native, config.harness.url);
   let files: string[] = [];
   if (profile === "contract-scale-files") {
@@ -233,7 +268,7 @@ export async function populationScaleScenario(profile: Profile) {
     nativeUrl: native.url,
     binary: nativeBinary,
     version: nativeVersion,
-    pids: [Deno.pid],
+    pids: [Deno.pid, ...(catalog ? [catalog.pid] : [])],
     ports: [app.server.addr.port, native.port, fake.port, proxy.addr.port],
   };
   const record = Deno.env.get("OTK_TEST_CONTROLLER_RECORD");
@@ -292,7 +327,10 @@ export async function populationScaleScenario(profile: Profile) {
             watches: () => watches.records,
             phases: () => phases,
             sections: () => sections,
+            nativeTimeOrigin: () => performance.timeOrigin,
             nativeReads: () => nativeReads,
+            catalogReads: () => catalogReads,
+            catalogReleasedAt: () => catalogReleasedAt ?? null,
             serving: () => serving.samples,
             pressure: () => pressure,
           };
@@ -378,8 +416,10 @@ export async function populationScaleScenario(profile: Profile) {
             );
           }
           serving.stop();
+          releaseCatalog();
           return null;
         case "endTest":
+          releaseCatalog();
           fake.releaseAll();
           await waitFor(() => fake.active, (count) => count === 0);
           if (fake.pending || fake.unexpected) {
@@ -388,6 +428,7 @@ export async function populationScaleScenario(profile: Profile) {
           lease = undefined;
           return null;
         case "stop":
+          releaseCatalog();
           fake.releaseAll();
           await client.close();
           await app.stop();
