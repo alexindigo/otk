@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { type Harness, HarnessError } from "@otk/harness";
+import { capability, unsupported } from "./session-capability.ts";
 import {
   type BranchArchive,
   isRealPrompt,
@@ -122,12 +123,11 @@ export function registerSavedBranches(
   harness: Harness,
   store: SavedBranches,
 ): void {
-  const core = harness.core;
-  const history = harness.capabilities.history;
-  const source = harness.capabilities.source;
-  const snapshot = core.snapshotMessages?.bind(core);
-  if (!history || !snapshot) return;
-  rpc.capabilities.add("savedBranches");
+  if (harness.capabilities.history && harness.core.snapshotMessages) {
+    rpc.capabilities.add("savedBranches");
+  }
+  const register: RpcRegistry["register"] = (method, definition) =>
+    rpc.register(method, { ...definition, legacyCapability: "savedBranches" });
   const scope = async (
     ctx: RpcContext,
     profile: string,
@@ -144,13 +144,13 @@ export function registerSavedBranches(
   const reclaim = async (ctx: RpcContext, owner: BranchScope, id: string) => {
     while (store.reclaim(owner, id)) await wait(ctx, yieldWork());
   };
-  rpc.register("savedBranches.importStatus", {
+  register("savedBranches.importStatus", {
     params: importIdentity,
     execution: readExecution(globalScope),
     handler: async (ctx, p) =>
       store.legacy(await scope(ctx, p.profile), p.legacyKey, p.digest) ?? null,
   });
-  rpc.register("savedBranches.importBegin", {
+  register("savedBranches.importBegin", {
     params(p) {
       const legacy = importIdentity(p);
       if (
@@ -185,7 +185,7 @@ export function registerSavedBranches(
       }, importReceipt);
     },
   });
-  rpc.register("savedBranches.importChunk", {
+  register("savedBranches.importChunk", {
     params(p) {
       const data = text(p, "data")!;
       if (
@@ -228,7 +228,7 @@ export function registerSavedBranches(
       }, written);
     },
   });
-  rpc.register("savedBranches.importFinish", {
+  register("savedBranches.importFinish", {
     params: importIdentity,
     execution: localExecution(globalScope, importReceipt),
     async handler(ctx, p) {
@@ -282,7 +282,7 @@ export function registerSavedBranches(
       }, importReceipt);
     },
   });
-  rpc.register("savedBranches.list", {
+  register("savedBranches.list", {
     params(p) {
       const after = p.after === undefined ? undefined : object(p.after);
       return {
@@ -301,13 +301,13 @@ export function registerSavedBranches(
         p.after,
       ),
   });
-  rpc.register("savedBranches.summary", {
+  register("savedBranches.summary", {
     params: reference,
     execution: readExecution(globalScope),
     handler: async (ctx, p) =>
       store.get(await scope(ctx, p.profile), p.id) ?? null,
   });
-  rpc.register("savedBranches.read", {
+  register("savedBranches.read", {
     params: (p) => ({
       ...reference(p),
       ordinal: integer(p.ordinal),
@@ -330,7 +330,7 @@ export function registerSavedBranches(
         : null;
     },
   });
-  rpc.register("savedBranches.begin", {
+  register("savedBranches.begin", {
     params(p) {
       const boundary = key(p, "boundary");
       const ids = p.restoredIDs;
@@ -355,6 +355,11 @@ export function registerSavedBranches(
     execution: preparedLocalExecution(globalScope, written),
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
+      const target = ctx.sessionTarget(p.sessionID);
+      capability(target, "history");
+      const core = target.harness.core;
+      const snapshot = core.snapshotMessages?.bind(core) ??
+        unsupported("savedBranches.begin");
       const current = await wait(
         ctx,
         core.getSession(p.sessionID, ctx.execution?.signal),
@@ -396,7 +401,7 @@ export function registerSavedBranches(
       }, written);
     },
   });
-  rpc.register("savedBranches.draftChunk", {
+  register("savedBranches.draftChunk", {
     params(p) {
       const data = text(p, "data")!;
       if (
@@ -435,19 +440,24 @@ export function registerSavedBranches(
       }, written);
     },
   });
-  rpc.register("savedBranches.settle", {
+  register("savedBranches.settle", {
     params: reference,
     execution: preparedLocalExecution(globalScope, written),
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
       const branch = store.get(owner, p.id);
       if (!branch) throw stale();
+      const target = ctx.sessionTarget(branch.session);
+      capability(target, "history");
+      if (!target.harness.core.snapshotMessages) {
+        unsupported("savedBranches.settle");
+      }
       const native = await wait(
         ctx,
-        core.getSession(branch.session, ctx.execution?.signal),
+        target.harness.core.getSession(branch.session, ctx.execution?.signal),
       );
       if (native.revert?.boundaryID === branch.boundary) throw stale();
-      const committed = harness.capabilities.revertCommit?.latest(
+      const committed = target.harness.capabilities.revertCommit?.latest(
         branch.session,
       );
       return localWrite(ctx, (tx) => {
@@ -464,6 +474,7 @@ export function registerSavedBranches(
 
   const materialize = async (
     ctx: RpcContext,
+    source: Harness["capabilities"]["source"],
     session: string,
     message: Message,
   ) => {
@@ -496,7 +507,7 @@ export function registerSavedBranches(
     }
   };
 
-  rpc.register("savedBranches.capture", {
+  register("savedBranches.capture", {
     params: (p) => ({
       ...reference(p),
       sessionID: sessionID(p)!,
@@ -547,6 +558,11 @@ export function registerSavedBranches(
       };
       const turnIDs = new Set<string>();
       try {
+        const target = ctx.sessionTarget(p.sessionID);
+        const history = capability(target, "history");
+        const { core, capabilities: { source } } = target.harness;
+        const snapshot = core.snapshotMessages?.bind(core) ??
+          unsupported("savedBranches.capture");
         for (let i = 0; i < witness.ids.length; i += MESSAGE_PAGE_SIZE) {
           const ids = witness.ids.slice(i, i + MESSAGE_PAGE_SIZE);
           const page = await wait(
@@ -559,7 +575,7 @@ export function registerSavedBranches(
             const found = page.items.find((row) => row.id === id);
             if (!found) throw stale();
             const message = structuredClone(found);
-            await materialize(ctx, p.sessionID, message);
+            await materialize(ctx, source, p.sessionID, message);
             if (isRealPrompt(message)) {
               const entry = await wait(
                 ctx,
@@ -636,7 +652,7 @@ export function registerSavedBranches(
       false,
     ]] as const
   ) {
-    rpc.register(method, {
+    register(method, {
       params: reference,
       execution: localExecution(globalScope, written),
       async handler(ctx, p) {

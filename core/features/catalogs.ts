@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Harness, HarnessError } from "@otk/harness";
+import { type Harness, HarnessError, requireCapability } from "@otk/harness";
 import type {
   CatalogChunkKinds,
   CatalogCodec,
@@ -12,10 +12,11 @@ import type {
 } from "@otk/protocol";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
-import type { RpcRegistry } from "../ws/registry.ts";
+import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
 import { readExecution } from "../requests/policies.ts";
+import { sessionCapability } from "./session-capability.ts";
 export { createCatalogCodecs } from "@otk/protocol";
 type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;
 /** Feature-owned wire projection; acquisition remains the harness's directory owner. */
@@ -26,8 +27,18 @@ export function registerCatalogs(
   rows: number,
   index?: IndexStore,
 ): FrameSource | undefined {
-  const port = harness.capabilities.catalogs;
-  if (!port) return;
+  // No wire selector yet: a selected session supplies directory ownership.
+  // Calls for other directories (e.g. before session creation) retain default
+  // placement. A watch captures its port and signal once, not on publication.
+  const reader = (ctx: RpcContext, directory: string) => {
+    const view = ctx.request?.view?.();
+    const id = view?.selected;
+    if (
+      id &&
+      (ctx.sessionMetadata?.(id)?.directory ?? view?.directory) === directory
+    ) return sessionCapability(ctx, id, "catalogs");
+    return requireCapability(ctx.harness.capabilities, "catalogs");
+  };
   const kinds = (value: unknown): (keyof DirectoryCatalogKinds)[] => {
     if (
       !Array.isArray(value) ||
@@ -40,6 +51,7 @@ export function registerCatalogs(
     return [...new Set(value)] as (keyof DirectoryCatalogKinds)[];
   };
   rpc.register("catalogs.watch", {
+    legacyCapability: "catalogs",
     execution: {
       kind: "lease",
       lifetime: "request",
@@ -61,6 +73,7 @@ export function registerCatalogs(
           "Catalog watch requires a live connection",
         );
       }
+      const port = reader(ctx, directory);
       const publish = request.publish;
       let current: DirectoryCatalog | undefined;
       const versions = new Map<Kind, number>();
@@ -136,6 +149,7 @@ export function registerCatalogs(
     },
   });
   rpc.register("catalogs.demand", {
+    legacyCapability: "catalogs",
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
     })),
@@ -151,11 +165,16 @@ export function registerCatalogs(
       };
     },
     handler: async (ctx, p) => {
-      await port.demand(p.directory, p, ctx.execution?.signal);
+      await reader(ctx, p.directory).demand(
+        p.directory,
+        p,
+        ctx.execution?.signal,
+      );
       return null;
     },
   });
   rpc.register("catalogs.refresh", {
+    legacyCapability: "catalogs",
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
     })),
@@ -164,11 +183,34 @@ export function registerCatalogs(
       kinds: p.kinds === undefined ? undefined : kinds(p.kinds),
     }),
     handler: async (ctx, p) => {
-      await port.refresh(p.directory, ctx.execution?.signal, p.kinds);
+      await reader(ctx, p.directory).refresh(
+        p.directory,
+        ctx.execution?.signal,
+        p.kinds,
+      );
       return null;
     },
   });
-  if (index && harness.warmSelectedModels) {
+  const { instances, ownership } = rpc.context.sessionReads;
+  if (
+    index && instances && ownership &&
+    [...instances.values()].some(({ harness }) => harness.warmSelectedModels)
+  ) {
+    return selectedModelWarmSource(
+      index,
+      (id, directory) => {
+        const instance = instances.get(ownership.get(id) ?? "");
+        if (instance?.publication().active()) {
+          return instance.harness.warmSelectedModels?.(id, directory);
+        }
+      },
+      (id) => ownership.get(id),
+    );
+  }
+  if (
+    index && !instances && harness.capabilities.catalogs &&
+    harness.warmSelectedModels
+  ) {
     return selectedModelWarmSource(
       index,
       (id, directory) => harness.warmSelectedModels!(id, directory),
@@ -180,10 +222,12 @@ export function registerCatalogs(
 export function selectedModelWarmSource(
   index: IndexStore,
   warm: NonNullable<Harness["warmSelectedModels"]>,
+  owner?: (id: string) => string | undefined,
 ): FrameSource {
   type Update = () => void;
   const selected = new Map<string, Set<Update>>();
   let connected = false, closed = false;
+  const connectedOwners = new Set<string>();
   const listen = () => () => {};
   const refresh = (id: string) => {
     for (const update of selected.get(id) ?? []) update();
@@ -207,9 +251,20 @@ export function selectedModelWarmSource(
   return {
     listen,
     connection(state: HarnessState) {
-      if (closed || connected === (state === "connected")) return;
+      if (owner || closed || connected === (state === "connected")) return;
       connected = state === "connected";
       refreshAll();
+    },
+    instanceConnection(instance: string, state: HarnessState) {
+      if (
+        !owner || closed ||
+        connectedOwners.has(instance) === (state === "connected")
+      ) return;
+      if (state === "connected") connectedOwners.add(instance);
+      else connectedOwners.delete(instance);
+      for (const id of selected.keys()) {
+        if (owner(id) === instance) refresh(id);
+      }
     },
     close() {
       closed = true;
@@ -221,7 +276,8 @@ export function selectedModelWarmSource(
       let id: string | undefined, directory: string | undefined;
       let release: (() => void) | undefined, detached = false;
       const update = () => {
-        const entry = !closed && connected && id
+        const entry = !closed && id &&
+            (owner ? connectedOwners.has(owner(id) ?? "") : connected)
           ? index.snapshotEntry(id)
           : undefined;
         const next = entry?.deleted ? undefined : entry?.directory;

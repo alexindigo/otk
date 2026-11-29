@@ -9,12 +9,12 @@ import {
 } from "@otk/protocol";
 import { mappedReceipt, metadataReceipt } from "../requests/policies.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import type { RpcContext } from "../ws/registry.ts";
+import type { SessionTarget } from "../ws/registry.ts";
 import { foreignSession } from "../index/ownership.ts";
 
 /** Existing targets and legacy receipts aren't new ownership witnesses. */
 export function requireSessionSource(
-  ctx: RpcContext,
+  ctx: SessionTarget,
   ...ids: (string | undefined)[]
 ): void {
   const scope = ctx.sessionAdmission;
@@ -25,7 +25,7 @@ export function requireSessionSource(
 
 /** Admit the native result before any receipt or activation can publish it. */
 export function admitCreated(
-  ctx: RpcContext,
+  ctx: SessionTarget,
   session: ContentSession,
 ): ContentSession {
   if (

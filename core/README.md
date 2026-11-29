@@ -454,30 +454,33 @@ Validators still accept untrusted wire objects and may return their own parsed
 representation; that representation types the handler's input.
 
 `registerSessions`, `registerPrefs` and `registerFrecency` provide core and
-store features; prefs/frecency take their store as a third argument. Optional
-`registerPrompt`, `registerShell`, `registerCommands`, `registerHistory`,
-`registerFiles`, `registerAgents`, `registerModels`, `registerUsage`,
-`registerResources`, `registerPermissions`, `registerQuestions` and
-`registerRevert` register only when their backend capability exists. Registry
-machinery never composes those features; `application.ts` does. `prefsOptions`
-and `frecencyOptions` retain OTK preference/path validation. `agents.list` keeps
-mention-list behavior by default and accepts optional boolean `primary` for the
-essential agent-cycle command. The neutral agents capability receives that
-optional selection; the native backend excludes hidden agents and selects
-primary/all agents for cycling, or subagent/all agents for mentions.
+store features; prefs/frecency take their store as a third argument. Shipped
+session capability methods register once and select the session's owner at
+execution. The singleton retains the existing optional method surface. With
+several instances a missing target capability rejects without consulting other
+ports. `sessionTarget` borrows the harness and admission for the same lifetime;
+a mutation proves an unadmitted singleton ID through its narrow identity port
+before fencing dispatch. Recovery uses that durable session claim, not the view
+or default harness. Registry machinery never composes those features;
+`application.ts` does. `prefsOptions` and `frecencyOptions` retain OTK
+preference/path validation. `agents.list` keeps mention-list behavior by default
+and accepts optional boolean `primary` for the essential agent-cycle command.
+The neutral agents capability receives that optional selection; the native
+backend excludes hidden agents and selects primary/all agents for cycling, or
+subagent/all agents for mentions.
 
 `models.list` validates a session ID and delegates to the optional models
 capability. Its catalog and agent metadata are neutral protocol shapes; native
 provider/config requests and credential filtering belong to the adapter.
 
-`registerSessionActions` contributes `session.rename` only when the optional
-`sessionActions` capability is present. It validates the session ID and a
-trimmed 1–200-character title, then forwards to that capability. Application
-composition selects this feature alongside the existing session registrations.
-It also contributes validated `session.delete` through `sessionActions.remove`.
-Authoritative deletion publishes a retained tombstone, preserving task
-membership. Explicit index eviction never mutates tasks. Removing a deleted
-member is a separate idempotent user-metadata operation.
+`registerSessionActions` requires `sessionActions` on the session's owner for
+`session.rename`. It validates the session ID and a trimmed 1–200-character
+title, then forwards to that capability. Application composition selects this
+feature alongside the existing session registrations. It also contributes
+validated `session.delete` through `sessionActions.remove`. Authoritative
+deletion publishes a retained tombstone, preserving task membership. Explicit
+index eviction never mutates tasks. Removing a deleted member is a separate
+idempotent user-metadata operation.
 
 `session.fork` validates its optional inclusive `through` message and activates
 the returned session's project through the same creation bookkeeping port as
@@ -777,6 +780,13 @@ Generic request-owned leases remain releasable after their initial result is
 received; socket disposal releases them too. Connection scope hints retain their
 distinct connection-owned lifetime.
 
+Catalog RPCs for the selected session's directory use that session's owner. A
+watch keeps the port selected from its admitted view until release; requests for
+another directory still use default placement. Early model warming and reconnect
+follow the selected session's admitted instance. Startup retention hints are
+partitioned by admitted owner; only a singleton receives legacy IDs that have
+not yet been admitted.
+
 Provider-backed prompt recall and attachment batches use that same transient
 read channel. Their feature-owned readers borrow the worker's existing native
 SQLite connection; no serving-isolate history connection is composed. Global
@@ -788,10 +798,14 @@ upload bytes become digest commits or durable read receipts. The layered
 `attachments` policy is injected from the complete defaults into native read and
 prompt/slash preparation; libraries do not read operator environment values or
 invent policy defaults. The shipped `history.attachments` wire/client path
-batches by original sidecar and preserves all-or-fail send preparation.
-Transient read failures retain neutral certainty across the worker boundary:
-definite input/attachment rejection completes with safe failure metadata, while
-provider unavailability remains waiting under the existing request lifecycle.
+batches by original sidecar and preserves all-or-fail send preparation. When an
+application hosts multiple instances, recall lists merge active readers and
+attachment references include the origin in the existing opaque part key. An
+unqualified or unavailable origin does not trigger foreign native reads; with
+one instance the existing native references and results are unchanged. Transient
+read failures retain neutral certainty across the worker boundary: definite
+input/attachment rejection completes with safe failure metadata, while provider
+unavailability remains waiting under the existing request lifecycle.
 
 Inbox hydration keeps one project/task/template/mark projection. Committed store
 deltas update its keys; ordinary visits and seen/finish writes publish only
