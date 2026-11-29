@@ -5,10 +5,29 @@ export interface ServerIdentity {
   build?: string;
   instance?: string;
 }
+/** HTTP reachability during a noticed outage, independent of socket admission. */
+export type ServerCheck =
+  & { readonly attempts: number }
+  & (
+    | {
+      readonly kind: "waiting";
+      readonly nextCheckAt: number;
+      readonly waitMs: number;
+    }
+    | { readonly kind: "checking" }
+    | { readonly kind: "back" }
+  );
 export type ServerContinuity =
-  | { kind: "away" | "unreachable"; since: number; refused?: string }
-  | { kind: "live"; restarted?: { instance: string; updated: boolean } }
-  | { kind: "updated"; build?: string; protocol?: number; refused?: string };
+  & (
+    | { kind: "away" | "unreachable"; since: number; refused?: string }
+    | {
+      kind: "live";
+      restarted?: { instance: string; updated: boolean };
+      refused?: string;
+    }
+    | { kind: "updated"; build?: string; protocol?: number; refused?: string }
+  )
+  & { outage?: { readonly since: number; readonly check: ServerCheck } };
 
 export interface ContinuityMemory {
   /** Present only for the connection that served this page. */
@@ -68,7 +87,7 @@ export function refused(
   state: ServerContinuity,
   reason?: string,
 ): ServerContinuity {
-  return state.kind === "live" || state.refused === reason
+  return (state.kind === "live" && !state.outage) || state.refused === reason
     ? state
     : { ...state, refused: reason };
 }
@@ -77,7 +96,13 @@ export function refused(
 export function serverProblem(
   state: ServerContinuity | undefined,
   label: string,
-): { title: string; body: string; refusal?: string; key: string } | undefined {
+): {
+  title: string;
+  body: string;
+  refusal?: string;
+  key: string;
+  outage?: NonNullable<ServerContinuity["outage"]>;
+} | undefined {
   if (state?.kind === "updated") {
     return {
       title: `${label} was updated`,
@@ -86,12 +111,26 @@ export function serverProblem(
       key: `updated:${state.build ?? `protocol-${state.protocol}`}`,
     };
   }
-  if (
-    state?.kind === "unreachable" || (state?.kind === "away" && state.refused)
-  ) {
+  if (state?.outage) {
+    const { since, check } = state.outage;
+    return {
+      title: check.kind === "back"
+        ? `${label} is back`
+        : `Can't reach ${label}`,
+      body: check.kind === "back"
+        ? "Reload when you're ready."
+        : check.kind === "checking"
+        ? "Checking now..."
+        : "Checking connection",
+      refusal: state.refused,
+      key: `unreachable:${since}`,
+      outage: state.outage,
+    };
+  }
+  if (state?.kind === "away" && state.refused) {
     return {
       title: `Can't reach ${label}`,
-      body: "Retrying. Drafts are kept.",
+      body: state.refused,
       refusal: state.refused,
       key: `unreachable:${state.since}`,
     };
@@ -100,3 +139,4 @@ export function serverProblem(
 
 export const SERVER_RELOAD = "server.reload";
 export const SERVER_RELOAD_LABEL = "Reload";
+export const SERVER_DISMISS_OUTAGE = "server.dismiss-outage";

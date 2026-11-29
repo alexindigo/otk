@@ -21,7 +21,7 @@ export default function ConnectionLight(
       : connectionLabel();
   return (
     <span
-      class="otk-connection-light"
+      class="otk-connection-light otk-connection-color"
       data-connection-state={state()}
       data-small={props.small || undefined}
       role="img"

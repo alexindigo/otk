@@ -11,3 +11,7 @@
   visibility: hidden;
   pointer-events: none;
 }
+:is(.otk-toast, .otk-toast-gap)[data-variant=system] {
+  display: grid;
+  grid-template-columns: minmax(0, var(--toast-system-width));
+}
