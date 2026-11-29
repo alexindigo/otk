@@ -43,6 +43,26 @@ test("composer.mention-releases-file-watch-and-finds-new-file", {
   await expect(chips(page)).toContainText("@docs/fresh-mention.ts");
 });
 
+test("composer.empty-replacement-clears-draft-and-completion", {
+  tag: ["@composer", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Clear a mention draft",
+  });
+  await openSession(state, page, session.id);
+  const input = prompt(page), completion = page.locator(".otk-autocomplete");
+  await input.fill("@README");
+  await expect(completion).toContainText("README.md");
+  await input.press("Control+a");
+  await page.keyboard.insertText("");
+  await expectPrompt(input, "");
+  await expect(completion).toHaveCount(0);
+  await expect(input).toBeFocused();
+  await input.press("Control+z");
+  await expectPrompt(input, "@README");
+  await expect(completion).toContainText("README.md");
+});
+
 test("composer.empty-completion-preserves-enter-native-up-and-escape", {
   tag: ["@composer", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
