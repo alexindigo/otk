@@ -12,6 +12,7 @@ import {
 } from "@otk/store";
 import {
   IndexStore,
+  InstanceRegistry,
   prefsOptions,
   RequestCoordinator,
   RpcRegistry,
@@ -233,7 +234,7 @@ test("index replay failure cannot veto request storage recovery in the service",
   settings.auth.type = "none";
   const service = await startCore({
     cfg: settings,
-    backend: f.backend,
+    instances: InstanceRegistry.standalone(f.backend),
     store: f.db,
     prefs: new Prefs(f.db, prefsOptions),
     rpc: f.registry,

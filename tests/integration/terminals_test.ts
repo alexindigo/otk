@@ -10,6 +10,7 @@ import {
   type TerminalInfo,
 } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { PtyDaemon, readHandoff } from "../../core/terminals/daemon.ts";
 import { embeddedPtyBinary } from "../../core/terminals/binary.ts";
 import { bounded, resources, tempDir, test } from "../support/resources.ts";
@@ -126,7 +127,7 @@ async function application(
   if (options.unavailable) environment.OTK_PTY_BIN = join(root, "missing-pty");
   const app = await startApplication(
     settings,
-    backend,
+    InstanceRegistry.standalone(backend),
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
     { environment },
   );

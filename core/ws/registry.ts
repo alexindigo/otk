@@ -58,13 +58,17 @@ export class RpcRegistry {
   readonly context: RpcContext;
   #policies = new Map<string, RpcExecutionPolicy<never, unknown>>();
   constructor(
-    harness: Harness,
+    harness: Harness | (() => Harness),
     store: OtkDb,
     readonly observe?: (owner: string, active: boolean) => void,
     readonly metadata?: (sessionID: string) => IndexMetadata | undefined,
   ) {
     this.context = {
-      harness,
+      // Composed applications provide the default instance projection. Small
+      // registries can still dispatch directly against a standalone harness.
+      get harness() {
+        return typeof harness === "function" ? harness() : harness;
+      },
       store,
       sessionMetadata: (id) => this.metadata?.(id),
       sessionDirectories: (ids, signal) => this.#directories(ids, signal),

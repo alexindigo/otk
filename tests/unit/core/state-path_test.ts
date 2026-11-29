@@ -7,7 +7,12 @@ import type { Harness } from "@otk/harness";
 import { OtkDb, Prefs, prefsMigrations } from "@otk/store";
 import { startApplication } from "../../../application.ts";
 import { serveBackend } from "../../../core/example.ts";
-import { AuthState, config, prefsOptions } from "../../../core/mod.ts";
+import {
+  AuthState,
+  config,
+  InstanceRegistry,
+  prefsOptions,
+} from "../../../core/mod.ts";
 import { defaultsPath, fixture } from "../../support/config.ts";
 import { HttpRequests } from "@otk/client";
 import { originFetch } from "../../support/request-wire.ts";
@@ -93,11 +98,24 @@ for (
 }
 
 for (
-  const [name, start] of [["application", startApplication], ["minimal core", (
-    settings: Parameters<typeof startApplication>[0],
-    backend: Harness,
-    root: string,
-  ) => serveBackend(backend, settings, root)]] as const
+  const [name, start] of [
+    [
+      "application",
+      (settings, backend, root) =>
+        startApplication(settings, InstanceRegistry.standalone(backend), root),
+    ],
+    [
+      "minimal core",
+      (settings, backend, root) => serveBackend(backend, settings, root),
+    ],
+  ] satisfies readonly [
+    string,
+    (
+      settings: Parameters<typeof startApplication>[0],
+      backend: Harness,
+      root: string,
+    ) => ReturnType<typeof startApplication>,
+  ][]
 ) {
   test(`${name} starts with default state path and restores setup from the database directory`, async () => {
     const root = await fixture();

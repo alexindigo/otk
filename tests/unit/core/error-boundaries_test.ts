@@ -6,6 +6,7 @@ import { type Capabilities, type Harness, HarnessError } from "@otk/harness";
 import type { PermissionReply } from "@otk/protocol";
 import { OtkDb, Prefs, prefsMigrations } from "@otk/store";
 import {
+  InstanceRegistry,
   prefsOptions,
   registerPermissions,
   registerSessions,
@@ -135,7 +136,7 @@ test("unknown backend failures always reach the real WS caller with nonempty tex
   registerSessions(rpc, harness);
   const app = await startCore({
     cfg: settings,
-    backend: harness,
+    instances: InstanceRegistry.standalone(harness),
     store: db,
     prefs: new Prefs(db, prefsOptions),
     rpc,
