@@ -10,6 +10,7 @@ export default function Toast(props: {
   lifetime: "timed" | "sticky";
   signal?: "error" | "warning" | "info";
   anchorName?: string;
+  systemLabel?: string;
   vacant?: boolean;
   onHold?(held: boolean): void;
   children: Element;
@@ -21,9 +22,11 @@ export default function Toast(props: {
       class={props.vacant ? "otk-toast-gap" : "otk-toast"}
       inert={props.vacant}
       aria-hidden={props.vacant ? "true" : undefined}
+      aria-labelledby={props.vacant ? undefined : props.systemLabel}
       style={{ "anchor-name": props.anchorName }}
       ref={card}
       data-note={props.vacant ? undefined : props.id}
+      data-variant={props.systemLabel ? "system" : undefined}
       data-kind={props.vacant ? undefined : props.kind}
       data-lifetime={props.vacant ? undefined : props.lifetime}
     >

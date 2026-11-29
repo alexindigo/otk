@@ -699,13 +699,15 @@ Deno.test("UI convention: framed composer rows borrow their owner's inline inset
   }
 });
 
-Deno.test("UI convention: informational connection actions keep the shared feedback row", async () => {
+Deno.test("D89 / 2.184: server status stays in the badge, with a labelled icon for the owner action", async () => {
   const source = await Deno.readTextFile(
-    "packages/ui/components/ConnectionStatus.tsx",
+    "packages/ui/components/ConnectionBadge.tsx",
   );
-  assert(source.includes("<FeedbackStatus"));
-  assert(source.includes("subgrid={props.subgrid}"));
-  assert(!source.includes(".failure"));
+  assert(source.includes("<ConnectionLight"));
+  assert(source.includes("serverReload(props.sidecar)"));
+  assert(source.includes("<ReloadIcon"));
+  assert(source.includes("tooltip={offer().tooltip}"));
+  assert(!/ConnectionStatus|FeedbackStatus|\.failure/.test(source));
 });
 
 Deno.test("UI convention: transcript rhythm supplies the tail gap without a second inset", async () => {

@@ -8,6 +8,7 @@ import {
   type EntryChanges,
   LOCAL_SIDECAR,
   type Note,
+  noteServerCheck,
   notificationFailure,
   NotificationHub,
   notificationPolicy,
@@ -24,6 +25,7 @@ import {
   requestIdle,
   type Selection,
   type SendNotice,
+  SERVER_DISMISS_OUTAGE,
   serverNote,
   type ServerResources,
   type SidecarConnection,
@@ -86,7 +88,11 @@ export function serverNotifications(hub: NotificationHub) {
         present.add(id);
         const previous = published.get(id);
         if (previous && previous.dismissalKey === note.dismissalKey) {
-          if (previous.title === note.title && previous.body === note.body) {
+          if (
+            previous.title === note.title && previous.body === note.body &&
+            JSON.stringify(noteServerCheck(previous)) ===
+              JSON.stringify(noteServerCheck(note))
+          ) {
             continue;
           }
           const next = hub.replace(previous, note);
@@ -259,6 +265,14 @@ export function applicationNotifications(input: {
     (id, args) => {
       if (id === "notification.recover-operation" && typeof args === "string") {
         return Promise.resolve(recovery.get(args)?.run());
+      }
+      if (id === SERVER_DISMISS_OUTAGE) {
+        const { sidecarId, since } = args as {
+          sidecarId: string;
+          since: number;
+        };
+        input.connection(sidecarId).dismissOutage(since);
+        return Promise.resolve();
       }
       if (id === "notification.reveal-record" && input.revealRecord) {
         const { sidecarId, sessionID, messageID } = args as Selection & {

@@ -333,32 +333,29 @@ test("visual.failure-layout-shares-placement-disclosure-and-metadata", {
         );
       }
       if (surface === "reconnect") {
-        const geometry = await page.locator(".otk-server-connection").evaluate(
-          (el) => {
-            const label = el.querySelector(".otk-server-label")!,
-              status = el.querySelector(".otk-connection-status")!;
-            return {
-              label: (() => {
-                const range = document.createRange();
-                range.selectNodeContents(label);
-                return range.getBoundingClientRect().left;
-              })(),
-              status: status.getBoundingClientRect().left,
-              labelColor: getComputedStyle(label).color,
-              statusColor: getComputedStyle(status).color,
-            };
-          },
+        const server = page.locator(".otk-server-connection");
+        await expect(server.locator(".otk-server-label")).toHaveText(
+          "This server",
         );
-        expect(Math.abs(geometry.label - geometry.status)).toBeLessThanOrEqual(
-          1,
-        );
-        expect(geometry.labelColor).toBe(geometry.statusColor);
+        await expect(server.getByRole("img", { name: /reconnecting/i }))
+          .toBeVisible();
+        const lamp = await server.locator(".otk-connection-light")
+          .boundingBox();
+        const label = await server.locator(".otk-server-label").boundingBox();
+        expect(
+          Math.abs(lamp!.y + lamp!.height / 2 - label!.y - label!.height / 2),
+        ).toBeLessThanOrEqual(1);
       }
       if (surface === "settings") {
         await expect(page.getByText("This server", { exact: true }))
           .toHaveCount(1);
         await expect(page.getByText("Reconnecting to OTK...", { exact: true }))
-          .toHaveCount(1);
+          .toHaveCount(0);
+        await expect(
+          page.locator(".otk-connection").getByRole("img", {
+            name: /reconnecting/i,
+          }),
+        ).toBeVisible();
         await expect(
           page.getByText("Agent service reconnecting", { exact: true }),
         ).toHaveCount(0);

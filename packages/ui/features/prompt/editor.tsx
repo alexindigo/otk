@@ -14,7 +14,9 @@ export function registerEditorDialog(dialogs: DialogRegistry): void {
     size: "editor",
     title: (input) => input.title,
     commandId: "editor",
-    dismiss: (input) => input.onCancel(),
+    dismiss: (input) => {
+      if (!input.readonly) input.onCancel();
+    },
     component: (props) => <Editor {...props.input} />,
   });
 }
@@ -50,6 +52,7 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
         id: "prompt.editor.save",
         title: "Save editor",
         category: "Prompt",
+        enabled: () => !ctx.props.suspended,
         run: () => {
           ctx.change(editorSave);
           dialog?.close();
@@ -60,6 +63,7 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
         id: "prompt.editor.cancel",
         title: "Cancel editor",
         category: "Prompt",
+        enabled: () => !ctx.props.suspended,
         run: () => {
           ctx.change((current) => ({ ...current, editor: undefined }));
           dialog?.close();
@@ -88,6 +92,9 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
                   },
                   get value() {
                     return ctx.props.value.editor?.text ?? "";
+                  },
+                  get readonly() {
+                    return ctx.props.suspended;
                   },
                   onChange: (text: string) =>
                     ctx.change((current) =>

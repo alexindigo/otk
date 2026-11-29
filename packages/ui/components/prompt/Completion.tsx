@@ -42,6 +42,7 @@ export function createCompletion(
     id: "prompt.complete.move",
     title: "Move completion",
     category: "Prompt",
+    enabled: () => !ctx.props.suspended,
     arguments: { type: "number" },
     run: (_context, delta: number) => owner.move(delta),
   });
@@ -49,6 +50,7 @@ export function createCompletion(
     id: "prompt.complete.choose",
     title: "Choose completion",
     category: "Prompt",
+    enabled: () => !ctx.props.suspended,
     arguments: {
       type: "object",
       properties: {

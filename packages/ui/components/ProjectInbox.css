@@ -76,11 +76,6 @@
 .otk-server-connection {
   min-inline-size: 0;
 }
-.otk-server-connections.has-status {
-  flex-basis: 100%;
-  margin-inline: 0;
-  min-inline-size: 0;
-}
 .otk-inbox-resizer {
   position: absolute;
   right: -4px;

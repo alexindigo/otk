@@ -53,6 +53,8 @@ export interface PromptContext extends SessionPorts {
   /** Prompt-owned presentation and admission state. */
   collapsed(): boolean;
   change(update: DraftChange, caret?: number): Draft;
+  /** Finish already admitted work against its retained, session-bound draft. */
+  settleDraft(update: DraftChange, caret?: number): Draft;
   selection(): { start: number; end: number };
   caret(): number;
   focus(): void;

@@ -210,7 +210,9 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
               });
             } catch (error) {
               if (ctx.active()) {
-                ctx.change((current) => current === prepared ? draft : current);
+                ctx.settleDraft((current) =>
+                  current === prepared ? draft : current
+                );
               }
               ctx.fail(error);
             }

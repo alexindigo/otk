@@ -1,0 +1,68 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-server-check {
+  display: grid;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  pointer-events: auto;
+}
+.otk-server-check-head {
+  display: grid;
+  grid-template-columns: var(--control-size) minmax(0, 1fr) var(--control-size);
+  align-items: center;
+  gap: var(--space-2);
+}
+.otk-server-check-head h3 {
+  margin: 0;
+  font: 600 var(--text-heading)/var(--line-heading) var(--font-ui);
+}
+.otk-server-check-screen {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  margin-inline: var(--space-1);
+  padding: var(--space-3);
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-control);
+  background: var(--otk-bg);
+}
+.otk-server-check-readout,
+.otk-server-check-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+}
+.otk-server-check-readout {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-ui);
+  font-weight: 500;
+}
+.otk-server-check-readout > :last-child,
+.otk-server-check-foot > span {
+  font-size: var(--text-meta);
+  font-weight: 400;
+  color: var(--otk-fg-3);
+}
+.otk-server-check-foot {
+  padding: 0 var(--space-1) var(--space-1);
+}
+.otk-server-check-action {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+  min-block-size: var(--control-size);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--otk-border);
+  font-size: var(--text-ui);
+}
+.otk-server-check-action[aria-disabled=true] {
+  cursor: default;
+  color: var(--otk-fg-3);
+}
+.otk-server-check-action.otk-primary {
+  background: color-mix(in oklab, var(--otk-action) 72%, var(--otk-bg));
+  color: var(--otk-action-on);
+}

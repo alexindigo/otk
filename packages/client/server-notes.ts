@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Note } from "./notifications.ts";
 import {
+  SERVER_DISMISS_OUTAGE,
   SERVER_RELOAD,
   SERVER_RELOAD_LABEL,
+  type ServerCheck,
   serverProblem,
 } from "./server-continuity.ts";
 import type { SidecarState } from "./sidecars.ts";
+
+export function noteServerCheck(note: Note): ServerCheck | undefined {
+  return note.kind === "server"
+    ? note.detail as ServerCheck | undefined
+    : undefined;
+}
 
 export function serverNote(
   { id, label, continuity }: Pick<SidecarState, "id" | "label" | "continuity">,
@@ -14,16 +22,38 @@ export function serverNote(
   const owner = local ? "OTK" : label;
   const problem = serverProblem(continuity, owner);
   if (problem) {
+    const check = problem.outage?.check;
+    const action = check?.kind === "waiting"
+      ? {
+        label: "Check now",
+        description: "Check the connection now. Your drafts stay.",
+      }
+      : check?.kind === "checking"
+      ? { label: "Checking...", description: "Checking the connection." }
+      : {
+        label: SERVER_RELOAD_LABEL,
+        description: check && "Reload this page. Your drafts stay.",
+      };
     return {
       id: `server/${id}`,
       kind: "server",
       operation: { sidecarId: id, label: owner },
       lifetime: "sticky",
       title: problem.title,
-      body: problem.refusal ?? problem.body,
+      body: problem.refusal ??
+        (check ? "Your drafts stay in this page." : problem.body),
+      ...(problem.outage && {
+        // Sidecar state may be a reactive proxy; publish a plain data snapshot.
+        detail: { ...problem.outage.check },
+        dismissAction: {
+          label: "Dismiss notification",
+          command: SERVER_DISMISS_OUTAGE,
+          args: { sidecarId: id, since: problem.outage.since },
+        },
+      }),
       dismissalKey: problem.key,
       actions: [{
-        label: SERVER_RELOAD_LABEL,
+        ...action,
         command: SERVER_RELOAD,
         args: { sidecarId: id },
         default: true,

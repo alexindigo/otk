@@ -56,6 +56,11 @@ export const PlusIcon = () => (
     <path d="M5 12h14M12 5v14" />
   </Icon>
 );
+export const ReloadIcon = () => (
+  <Icon>
+    <path d="M20 5v5h-5m5 0a8 8 0 1 0-.9 7" />
+  </Icon>
+);
 export const TerminalIcon = () => (
   <Icon>
     <rect x="3" y="4" width="18" height="16" rx="2" />

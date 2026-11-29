@@ -142,6 +142,7 @@ export default function SessionView(props: {
   sessionError?: string;
   diagnostics?: SessionErrorState;
   draft: Draft;
+  composerSuspended?: boolean;
   forkNote?: import("@otk/client").ForkNote;
   onDismissForkNote?(): void;
   connected: boolean;
@@ -1276,18 +1277,16 @@ export default function SessionView(props: {
               hasDraft={draftHasInput(props.draft)}
               focusNotice={() => noticeControl?.focus()}
               notice={noticed() ? notice : undefined}
+              suspended={props.composerSuspended}
             >
-              {(active) => (
-                <div
-                  class={["otk-composer-stack", {}]}
-                  inert={active()}
-                >
+              {(suspended) => (
+                <div class={["otk-composer-stack", {}]}>
                   <div
                     class={["otk-composer-input", {}]}
                   >
                     <Prompt
                       joinRequired={props.child}
-                      suspended={active()}
+                      suspended={suspended()}
                       context={props.latestPrompt}
                       activity={props.activity}
                       deliveryHint={props.deliveryHint}

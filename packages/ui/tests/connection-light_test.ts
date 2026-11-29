@@ -3,38 +3,49 @@ import { assertEquals } from "@std/assert";
 import type { ServerContinuity } from "@otk/client";
 import {
   CONNECTION_STATES,
-  connectionFeedback,
   type ConnectionInput,
   connectionLabel,
   connectionState,
+  serverReload,
 } from "../components/connection-light.ts";
 
-Deno.test("the footer offers the same Reload for update, outage and refusal", () => {
-  let reloads = 0;
-  const cases: ServerContinuity[] = [
-    { kind: "updated" },
-    { kind: "unreachable", since: 1 },
-    {
-      kind: "away",
+Deno.test("the footer borrows its lamp and action from the same outage", () => {
+  const state = (continuity: ServerContinuity): ConnectionInput => ({
+    ...healthy,
+    status: "reconnecting",
+    continuity,
+  });
+  const outage = { kind: "unreachable", since: 1 } as const;
+  const waiting = state({
+    ...outage,
+    outage: {
       since: 1,
-      refused: "Still unreachable. Page not reloaded.",
+      check: { kind: "waiting", nextCheckAt: 1000, waitMs: 1000, attempts: 0 },
     },
-  ];
-  for (const continuity of cases) {
-    const state = {
-      label: "This server",
-      id: "local",
-      status: "reconnecting",
-      harness: "connected",
-      continuity,
-    } as const;
-    const feedback = connectionFeedback(state, () => reloads++);
-    assertEquals(feedback?.text, "Reload available");
-    assertEquals(feedback?.failure, undefined);
-    assertEquals(feedback?.action?.label, "Reload");
-    feedback?.action?.run();
-  }
-  assertEquals(reloads, cases.length);
+  });
+  const back = state({
+    ...outage,
+    outage: { since: 1, check: { kind: "back", attempts: 1 } },
+  });
+  assertEquals(serverReload(waiting), {
+    label: "Check now",
+    ready: false,
+    tooltip: "Can't reach OTK - check now.",
+  });
+  assertEquals(connectionState(waiting), "reconnecting");
+  assertEquals(serverReload(back), {
+    label: "Reload",
+    ready: true,
+    tooltip: "OTK is back - reload this page. Your drafts stay.",
+  });
+  assertEquals(connectionState(back), "connected");
+  assertEquals(serverReload(state({ kind: "updated" }))?.ready, true);
+  assertEquals(
+    serverReload(state({ kind: "away", since: 1, refused: "Still offline" }))
+      ?.label,
+    "Reload",
+  );
+  assertEquals(serverReload(state(outage)), undefined);
 });
 
 const healthy: ConnectionInput = {
@@ -42,19 +53,13 @@ const healthy: ConnectionInput = {
   status: "connected",
   harness: "connected",
 };
-Deno.test("connection notice presents reconnecting as information and clears when connected", () => {
-  assertEquals(connectionFeedback({ ...healthy, status: "reconnecting" }), {
-    kind: "info",
-    text: "Reconnecting to OTK...",
-  });
-  assertEquals(connectionFeedback(healthy), undefined);
-  const invalid = connectionFeedback({
-    ...healthy,
-    status: "reconnecting",
-    error: "Invalid OTK request reference",
-  });
-  assertEquals(invalid?.kind, "info");
-  assertEquals(invalid?.failure, undefined);
+Deno.test("ordinary reconnecting and connection errors do not offer Reload", () => {
+  assertEquals(serverReload(healthy), undefined);
+  assertEquals(serverReload({ ...healthy, status: "reconnecting" }), undefined);
+  assertEquals(
+    serverReload({ ...healthy, error: "Invalid OTK request reference" }),
+    undefined,
+  );
 });
 Deno.test("connection health requires both links and gives failures precedence over a stale connected status", () => {
   assertEquals(connectionState(healthy), "connected");
