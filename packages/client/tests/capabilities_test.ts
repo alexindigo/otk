@@ -91,6 +91,7 @@ Deno.test("welcome consumers retain legacy capabilities while honoring explicit 
             requests: fixtureRequests(),
             sidecar: {
               version: "legacy",
+              instance: "legacy",
               harness: {
                 kind: "legacy",
                 version: "1",
@@ -155,6 +156,7 @@ Deno.test("welcome consumers retain legacy capabilities while honoring explicit 
             requests: fixtureRequests(),
             sidecar: {
               version: "reconnected",
+              instance: "reconnected",
               harness: {
                 kind: "backend",
                 version: "1",
