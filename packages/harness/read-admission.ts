@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-export type NativeReadLane = "interactive" | "bulk" | "control";
+export type NativeReadLane = "interactive" | "bulk" | "control" | "isolated";
 interface Waiting {
   essential: boolean;
   lane: NativeReadLane;

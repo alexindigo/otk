@@ -248,7 +248,10 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   });
   const activate = (source: ComposerSource) =>
     primary.activate(source).catch(ctx.fail);
-  createEffect(() => props.value.input, primary.cancelEnter);
+  createEffect(() => props.value.input, (input, previous) => {
+    // A draft republication is not an edit and must not cancel Enter.
+    if (previous !== undefined && input !== previous) primary.cancelEnter();
+  });
   createEffect(() => !editable() || !!props.value.editor, (unavailable) => {
     if (unavailable) primary.cancelEnter();
   });

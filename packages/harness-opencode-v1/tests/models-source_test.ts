@@ -1,13 +1,36 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
+import { OperationFailure } from "@otk/protocol";
 import { Client } from "../client.ts";
 import { sessionDirectory } from "../directory.ts";
 import { models } from "../models.ts";
+import { cfg } from "../../../tests/support/config.ts";
+
+Deno.test("model discovery never falls back to the serving origin", async () => {
+  const settings = cfg().harness;
+  const directory = sessionDirectory(() => "/project", () => {
+    throw new Error("Expected cached directory");
+  });
+  for (const modelcatalogurl of ["", settings.url, "https://native.invalid"]) {
+    let calls = 0;
+    const client = new Client({ ...settings, modelcatalogurl }, () => {
+      calls++;
+      return Promise.resolve(Response.json({ providers: [] }));
+    });
+    const error = await assertRejects(
+      () => models(client, directory).listModels("opcv1-session"),
+      OperationFailure,
+    );
+    assertEquals(error.code, "native.unavailable");
+    assertEquals(calls, 0);
+  }
+});
 
 Deno.test("model catalog acquires connected providers only and keeps the explicit configured default", async () => {
   const calls: string[] = [];
   const client = new Client({
     url: "http://native.invalid",
+    modelcatalogurl: "http://127.0.0.1:4097",
     username: "opencode",
     password: "",
     db: "",
@@ -16,6 +39,7 @@ Deno.test("model catalog acquires connected providers only and keeps the explici
     requestms: 60000,
   }, (input) => {
     const url = new URL(String(input));
+    assertEquals(url.origin, "http://127.0.0.1:4097");
     assertEquals(url.searchParams.get("directory"), "/project");
     calls.push(url.pathname);
     if (url.pathname === "/config/providers") {
