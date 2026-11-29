@@ -159,6 +159,35 @@ export class CheckoutRepositories {
       return;
     }
   }
+  #lookup(checkout: string): Promise<Repository | undefined> {
+    let lookup = this.#lookups.get(checkout);
+    if (!lookup) {
+      this.#lookups.set(checkout, lookup = this.#resolve(checkout));
+    }
+    return lookup;
+  }
+  /** A pruned native inventory can leave only a session's nested scope. */
+  async #removedBoundary(
+    scope: string,
+    canonicalRoot: string,
+    signal: AbortSignal,
+  ): Promise<Repository | undefined> {
+    let name: Repository | undefined;
+    for (let dir = scope, parent = dirname(dir); parent !== dir;) {
+      signal.throwIfAborted();
+      const candidate = await this.#lookup(parent);
+      // Stop at the first existing or inaccessible directory. An absent scope
+      // inside a surviving checkout is not evidence that checkout was removed.
+      if (!candidate || candidate.present) break;
+      if (candidate.evidence === "worktree-metadata") return candidate;
+      if (candidate.evidence === "name" && candidate.root === canonicalRoot) {
+        name ??= candidate;
+      }
+      dir = parent;
+      parent = dirname(dir);
+    }
+    return name;
+  }
   /** Adds evidence to repository-affiliated facts; other facts are unchanged. */
   async seeds(
     rows: readonly ProjectSeed[],
@@ -178,11 +207,14 @@ export class CheckoutRepositories {
           identities.push(fact);
           continue;
         }
-        let lookup = this.#lookups.get(checkout);
-        if (!lookup) {
-          this.#lookups.set(checkout, lookup = this.#resolve(checkout));
+        let repository = await this.#lookup(checkout);
+        if (fact.recordedRoot == null && repository?.evidence === "none") {
+          repository = await this.#removedBoundary(
+            checkout,
+            fact.canonicalRoot,
+            signal,
+          ) ?? repository;
         }
-        const repository = await lookup;
         identities.push(repository ? { ...fact, repository } : fact);
       }
       result.push({ ...row, identities });
