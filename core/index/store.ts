@@ -10,9 +10,26 @@ import type { ServerFrame } from "@otk/protocol";
 import { SessionIndex, type SessionIndexView } from "@otk/harness";
 import { SessionHierarchy } from "./session-hierarchy.ts";
 import type { SectionObserver } from "../diagnostics.ts";
-import type { SessionAdmission } from "./ownership.ts";
+import type { OwnershipMap, SessionAdmission } from "./ownership.ts";
+type ProjectMetadataListener = (
+  project: import("@otk/harness").ProjectMetadata,
+  source: "event" | "reply",
+  instance: string,
+) => boolean;
 export class IndexStore extends SessionIndex {
-  readonly hierarchy = new SessionHierarchy();
+  #owners?: OwnershipMap;
+  #defaultInstance = "";
+  get defaultInstance(): string {
+    return this.#defaultInstance;
+  }
+  bindProjectOwners(owners: OwnershipMap, defaultInstance: string): void {
+    this.#owners = owners;
+    this.#defaultInstance = defaultInstance;
+  }
+  projectInstance(id: string): string {
+    return this.#owners?.get(id) ?? this.#defaultInstance;
+  }
+  readonly hierarchy = new SessionHierarchy((id) => this.projectInstance(id));
 
   /** A port, not another index. All writes reuse the aggregate publication hooks. */
   scoped(admission: SessionAdmission): SessionIndexView {
@@ -98,39 +115,52 @@ export class IndexStore extends SessionIndex {
   flush(): void {
     this.#flush();
   }
-  #authority = new Set<(value: "current" | "stale" | "unknown") => void>();
+  #authority = new Set<
+    (value: "current" | "stale" | "unknown", instance: string) => void
+  >();
   observeAuthority(
-    listener: (value: "current" | "stale" | "unknown") => void,
+    listener: (
+      value: "current" | "stale" | "unknown",
+      instance: string,
+    ) => void,
   ): () => void {
     this.#authority.add(listener);
     return () => {
       this.#authority.delete(listener);
     };
   }
-  projectAuthority(value: "current" | "stale" | "unknown"): void {
-    for (const listener of this.#authority) listener(value);
+  projectAuthority(
+    value: "current" | "stale" | "unknown",
+    instance = this.defaultInstance,
+  ): void {
+    for (const listener of this.#authority) listener(value, instance);
   }
   #seeds = new Set<
-    (values: readonly import("@otk/harness").ProjectSeed[]) => void
+    (
+      values: readonly import("@otk/harness").ProjectSeed[],
+      instance: string,
+    ) => void
   >();
   observeSeeds(
-    listener: (values: readonly import("@otk/harness").ProjectSeed[]) => void,
+    listener: (
+      values: readonly import("@otk/harness").ProjectSeed[],
+      instance: string,
+    ) => void,
   ): () => void {
     this.#seeds.add(listener);
     return () => {
       this.#seeds.delete(listener);
     };
   }
-  projectSeeds(values: readonly import("@otk/harness").ProjectSeed[]): void {
-    for (const listener of this.#seeds) listener(values);
+  projectSeeds(
+    values: readonly import("@otk/harness").ProjectSeed[],
+    instance = this.defaultInstance,
+  ): void {
+    for (const listener of this.#seeds) listener(values, instance);
   }
-  #projectMetadata?: NonNullable<
-    import("@otk/harness").HarnessSink["projectMetadata"]
-  >;
+  #projectMetadata?: ProjectMetadataListener;
   observeProjectMetadata(
-    listener: NonNullable<
-      import("@otk/harness").HarnessSink["projectMetadata"]
-    >,
+    listener: ProjectMetadataListener,
   ): () => void {
     this.#projectMetadata = listener;
     return () => {
@@ -138,11 +168,11 @@ export class IndexStore extends SessionIndex {
     };
   }
   projectMetadata(
-    ...args: Parameters<
-      NonNullable<import("@otk/harness").HarnessSink["projectMetadata"]>
-    >
+    project: import("@otk/harness").ProjectMetadata,
+    source: "event" | "reply",
+    instance = this.defaultInstance,
   ): boolean {
-    return this.#projectMetadata?.(...args) ?? false;
+    return this.#projectMetadata?.(project, source, instance) ?? false;
   }
   constructor(readonly diagnostics?: SectionObserver) {
     super();

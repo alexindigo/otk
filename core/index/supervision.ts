@@ -30,6 +30,11 @@ export interface SessionInputs {
 /** The sole server-side interpreter of adapter evidence and OTK acknowledgements.
  * Population/digest freshness is intentionally not an activity input. */
 export class SessionSupervision {
+  constructor(readonly instance: (id: string) => string = () => "") {}
+  #fresh(entry: IndexMetadata): boolean {
+    return !this.#stale.has(this.instance(entry.id)) &&
+      entry.activityAuthority !== "stale";
+  }
   /** A first publication or replay is not an occurrence. Compare the native
    * evidence only for an already known identity and borrow the current verdict. */
   newAttention(
@@ -37,7 +42,7 @@ export class SessionSupervision {
     previous: IndexMetadata,
     verdict: Supervision,
   ): boolean {
-    if (entry.deleted || !this.#fresh || entry.activityAuthority === "stale") {
+    if (entry.deleted || !this.#fresh(entry)) {
       return false;
     }
     const before = previous.activity, after = entry.activity;
@@ -50,10 +55,11 @@ export class SessionSupervision {
       !!verdict.settlement?.live && verdict.settlement.unseen &&
         verdict.settlement.id > (before?.terminal ?? 0);
   }
-  #fresh = true;
+  #stale = new Set<string>();
   #permissions?: (id: string) => number;
-  freshness(fresh: boolean): void {
-    this.#fresh = fresh;
+  freshness(fresh: boolean, instance = ""): void {
+    if (fresh) this.#stale.delete(instance);
+    else this.#stale.add(instance);
   }
   permissions(lookup: (id: string) => number): void {
     this.#permissions = lookup;
@@ -92,7 +98,7 @@ export class SessionSupervision {
         ...inputs,
         deleted: !!entry.deleted,
         archived: entry.archived,
-        fresh: this.#fresh && entry.activityAuthority !== "stale",
+        fresh: this.#fresh(entry),
         helper: !!entry.parentID,
         opened,
         operation,
@@ -112,7 +118,7 @@ export class SessionSupervision {
   }
   inputs(entry: IndexMetadata): SessionInputs {
     const evidence = entry.activity;
-    if (!this.#fresh || entry.activityAuthority === "stale") {
+    if (!this.#fresh(entry)) {
       return { work: false, permissions: 0, questions: 0 };
     }
     const permissions = evidence?.permissions?.fresh &&
