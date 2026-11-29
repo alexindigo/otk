@@ -22,7 +22,7 @@ export interface FailureFeedbackRow {
 
 /** Safe facts shared by the native record and the notification card. */
 export function FailureDetailsFacts(
-  props: { failure: FailurePresentation },
+  props: { failure: FailurePresentation; shownReason?: string },
 ): Element {
   return (
     <>
@@ -42,7 +42,10 @@ export function FailureDetailsFacts(
           </code>
         </div>
       </Show>
-      <Show when={props.failure.details}>
+      <Show
+        when={props.failure.details !== props.shownReason &&
+          props.failure.details}
+      >
         {(details) => <p class="otk-failure-diagnostic">{details()}</p>}
       </Show>
     </>

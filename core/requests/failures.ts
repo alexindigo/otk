@@ -1,12 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type DiagnosticSink,
+  errorMessage,
+  FailureCause,
   type FailureFacts,
   OperationFailure,
+  operationFailureDetail,
   type PublicFailure,
+  publicFailureReason,
   REQUEST_WINDOW_EXPIRED_FACTS,
 } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 import { storageProblem } from "@otk/store";
+
+export function operationDiagnostic(
+  sink: DiagnosticSink,
+  operation: string,
+  id: string,
+  cause: unknown,
+): void {
+  const underlying = cause instanceof OperationFailure
+    ? cause.cause ?? cause.facts?.details ?? cause.facts?.reason ?? cause.code
+    : cause instanceof ExecutionFailure
+    ? cause.cause ?? cause.failure.facts?.details ??
+      cause.failure.facts?.reason ?? cause.failure.code
+    : cause;
+  const line = (value: string) =>
+    // deno-lint-ignore no-control-regex
+    value.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ");
+  // Log the occurrence, not the Error object. Two operations may have failed
+  // with the same Error and each receipt needs its own searchable ID.
+  sink(
+    "warn",
+    `operation ${line(operation)} ${id}: ${
+      line(publicFailureReason(errorMessage(underlying)))
+    }`,
+  );
+}
 
 export function storageFailure(
   problem: "full" | "io",
@@ -57,9 +87,17 @@ export function publicFailure(
   const problem = storageProblem(cause);
   if (problem) {
     const failure = storageFailure(problem, diagnosticID);
-    return { ...failure, facts: { ...context, ...failure.facts } };
+    return {
+      ...failure,
+      diagnosticSource: "server",
+      facts: {
+        ...context,
+        ...failure.facts,
+        details: operationFailureDetail(failure),
+      },
+    };
   }
-  return {
+  const failure: PublicFailure = {
     ...(cause instanceof ExecutionFailure
       ? cause.failure
       : cause instanceof HarnessError
@@ -80,11 +118,12 @@ export function publicFailure(
       }
       : { code: "action.rejected", retry: "new-intent" as const }),
     diagnosticID,
+    diagnosticSource: "server",
     facts: {
       ...context,
       ...(cause instanceof ExecutionFailure
         ? cause.failure.facts
-        : cause instanceof OperationFailure || cause instanceof HarnessError
+        : cause instanceof OperationFailure || cause instanceof FailureCause
         ? cause.facts
         : undefined),
       ...(cause instanceof OperationFailure ? { outcome: cause.outcome } : {}),
@@ -93,5 +132,9 @@ export function publicFailure(
         ? { outcome: "rejected" as const }
         : {}),
     },
+  };
+  return {
+    ...failure,
+    facts: { ...failure.facts, details: operationFailureDetail(failure) },
   };
 }

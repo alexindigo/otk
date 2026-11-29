@@ -1,9 +1,163 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 
 test.use({ profile: "contract-sessions-hierarchy" });
+
+test("composer.subagents-clear-logs-a-browser-observation-failure", {
+  tag: ["@composer", "@attention", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const main = "tstv1-otk";
+  const capture = await wire(page);
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Review helper results",
+    sessions: [main],
+  });
+  await openSession(state, page, main);
+  await state.controller.call("scenario", {
+    lease: state.lease.lease,
+    action: "hold",
+    target: "helper-review",
+  });
+  await page.getByRole("button", { name: /^Subagents:.*4 finished/ }).click();
+  // Settle the RPC but hold its authoritative inbox publication.
+  capture.hold((frame) => frame.t === "inbox.patch");
+  try {
+    await page.evaluate(() => {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = (ms) => timeout(ms === 75_000 ? 500 : ms);
+    });
+    const diagnostic = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/api/operation-diagnostic" &&
+      response.request().headers()["x-otk-operation"]?.startsWith(
+        "subagents.clearFinished@",
+      )
+    );
+    await page.getByRole("button", { name: "Clear finished", exact: true })
+      .click();
+    const failure = page.getByRole("alert", {
+      name: /^Clear finished subagents failed/,
+    });
+    const toast = page.locator(".otk-toast").filter({ has: failure });
+    await expect(failure).toBeVisible();
+    await toast.getByRole("button", { name: "Details", exact: true }).click();
+    const details = page.locator(".otk-toast-details");
+    const reason = "The lamps did not update. Reload to see the current state.";
+    await expect(details).toContainText(reason);
+    expect((await diagnostic).status()).toBe(204);
+    const diagnosticID = await details.locator("code").innerText();
+    const pattern = new RegExp(
+      `operation browser:subagents.clearFinished@[^ ]+ ${diagnosticID}:`,
+    );
+    await expect.poll(async () => {
+      const root = state.controller.root;
+      const paths = (await readdir(root, { recursive: true }))
+        .filter((path) => /(?:sidecar|controller)[^/]*\.log$/.test(path));
+      const logs = await Promise.all(
+        paths.map((path) => readFile(join(root, path), "utf8")),
+      );
+      const { log } = await state.controller.evidence() as { log: string };
+      return [log, ...logs].join("\n").split("\n").find((line) =>
+        pattern.test(line)
+      );
+    }).toContain(reason);
+  } finally {
+    capture.release();
+  }
+});
+
+test("composer.subagents-clear-settles-when-helpers-leave-the-view", {
+  tag: ["@composer", "@sessions", "@attention", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  const transport = await wire(page);
+  const main = "tstv1-otk";
+  await state.product("prefs.set", { key: "notify.toast", value: false });
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Review finished helpers",
+    sessions: [main],
+  });
+  await openSession(state, page, main, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+  await state.controller.call("scenario", {
+    lease: state.lease.lease,
+    action: "hold",
+    target: "helper-review",
+  });
+  const opened = "tstv1-disp-5";
+  await state.product("sessions.opened", { sessionID: opened, opened: true });
+  const pill = page.getByRole("button", { name: /^Subagents:/ });
+  await expect(pill).toHaveAccessibleName(/4 finished.*1 opened/);
+  await pill.click();
+  const menu = page.getByRole("menu", { name: "Subagents", exact: true });
+  const clear = page.getByRole("button", {
+    name: "Clear finished",
+    exact: true,
+  });
+  const diagnostics: string[] = [];
+  page.on("console", (message) => {
+    if (message.text().startsWith("Action diagnostic")) {
+      diagnostics.push(message.text());
+    }
+  });
+  // Run the real post-commit deadline without spending 75 seconds on a red.
+  await page.evaluate(() => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    AbortSignal.timeout = (ms) => timeout(ms === 75_000 ? 2_000 : ms);
+  });
+  await clear.click();
+  await expect.poll(() =>
+    transport.received.find((frame) =>
+      frame.t === "request.result" &&
+      transport.sent.some(({ frame: request }) =>
+        request.method === "sessions.acknowledge" &&
+        request.ref?.key === frame.ref?.key
+      )
+    )?.outcome
+  ).toMatchObject({ ok: true, result: { sessions: expect.any(Array) } });
+  await expect(pill).not.toHaveAccessibleName(/finished/);
+  await expect(menu.locator(`[data-subagent="${opened}"]`)).toBeVisible();
+  try {
+    // The task roster can remove the control even while its operation is
+    // stranded waiting on a stale entity. Require the replica retirement.
+    await expect.poll(
+      () =>
+        transport.received.some((frame) =>
+          frame.t === "inbox.patch" &&
+          (frame.ops as { op: string; key?: string }[])
+            .some((op) =>
+              op.op === "entity.remove" && op.key === "session:tstv1-disp-8"
+            )
+        ),
+      { timeout: 4_000 },
+    ).toBe(true);
+    await expect(
+      page.getByText("Clear finished subagents failed", { exact: true }),
+    ).toHaveCount(0);
+  } finally {
+    await info.attach("clear-publication", {
+      body: JSON.stringify({
+        diagnostics,
+        frames: transport.received.filter((frame) =>
+          ["inbox.patch", "index.patch", "request.result"].includes(frame.t)
+        ),
+      }),
+      contentType: "application/json",
+    });
+  }
+  expect(
+    await state.product("sessions.acknowledge", {
+      scope: "helpers",
+      task: `task/${task.id}`,
+    }),
+  ).toEqual({ sessions: [] });
+});
 
 test("composer.subagents-clear-removes-only-finished", {
   tag: ["@composer", "@sessions", "@isolated"],

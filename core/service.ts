@@ -16,6 +16,7 @@ import type { RpcRegistry } from "./ws/registry.ts";
 import { bind } from "./http/server.ts";
 import { servedBuild } from "./http/served-build.ts";
 import { diagnosticsLog } from "./diagnostics-log.ts";
+import { operationDiagnostic } from "./requests/failures.ts";
 import type { SectionObserver } from "./diagnostics.ts";
 import { RequestCoordinator } from "./requests/coordinator.ts";
 import { BootstrapRequests } from "./http/bootstrap.ts";
@@ -185,7 +186,8 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       registry: rpc,
       receipts: new StorageRequests(new Requests(store)),
       policy: cfg.requests,
-      diagnostic: (id, cause) => diagnostic("warn", `request ${id}`, cause),
+      diagnostic: (id, cause, method) =>
+        operationDiagnostic(diagnostic, method ?? "request", id, cause),
     });
     sources.push(
       new StorageFeature(
@@ -220,6 +222,8 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       cfg.messages,
       {
         coordinator,
+        diagnostic: (operation, id, cause) =>
+          operationDiagnostic(diagnostic, operation, id, cause),
         server: identity,
         identity: () => cfg.auth.username.toLowerCase() || "local",
         policy: clientRequestPolicy(cfg),
@@ -242,8 +246,8 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       backend,
       store,
       window: () => coordinator.window(),
-      diagnostic: (id, cause) =>
-        diagnostic("warn", `bootstrap request ${id}`, cause),
+      diagnostic: (id, cause, method) =>
+        operationDiagnostic(diagnostic, method ?? "bootstrap", id, cause),
     });
     await bootstrap.start();
     check();
@@ -267,6 +271,8 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       ...identity,
       terminals: options.terminals,
       inlineImages: options.inlineImages,
+      operationDiagnostic: (operation, id, cause) =>
+        operationDiagnostic(diagnostic, operation, id, cause),
     });
     check();
     return {

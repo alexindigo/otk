@@ -4,7 +4,7 @@ import {
   createEntityStateStore,
   type EntityStateStore,
 } from "./entity-state.ts";
-import { entityKey } from "@otk/protocol";
+import { entityKey, FailureCause } from "@otk/protocol";
 import type {
   AcknowledgedSessions,
   AcknowledgeScope,
@@ -40,15 +40,14 @@ export function awaitAcknowledged(
   { sessions, closed }: AcknowledgedSessions,
   signal: AbortSignal,
 ): Promise<void> {
+  if (!sessions.length && !closed?.length) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const finish = () => {
       if (signal.aborted || store.isStale) {
         cleanup();
-        reject(
-          new Error(
-            "The lamps did not update. Reload to see the current state.",
-          ),
-        );
+        const reason =
+          "The lamps did not update. Reload to see the current state.";
+        reject(new FailureCause(reason, { reason }));
       } else if (
         (closed ?? []).every((id) =>
           !store.get(entityKey("session", id))?.opened
