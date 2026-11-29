@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  type HarnessInstance,
+  type HarnessRoster,
+  type ServerFrame,
+  welcomeCapabilities,
+} from "@otk/protocol";
+
+type Welcome = Extract<ServerFrame, { t: "welcome" }>;
+type Status = Extract<ServerFrame, { t: "harness" }>;
+
+export function instance(roster: HarnessRoster | undefined, id?: string) {
+  return roster?.instances.find((value) => value.id === (id ?? roster.default));
+}
+
+export function acceptHarnesses(frame: Welcome): HarnessRoster {
+  if (frame.roster) {
+    const { instances, default: id } = frame.roster;
+    const keys = new Set(instances.map(check));
+    if (!keys.has(id) || keys.size !== instances.length || keys.has("")) {
+      throw new TypeError("Invalid harness roster");
+    }
+    return frame.roster;
+  }
+  const { kind, version } = frame.sidecar.harness;
+  const capabilities = welcomeCapabilities(frame);
+  if (!Array.isArray(capabilities)) throw new TypeError("Invalid capabilities");
+  // The empty ID is private to a genuinely legacy attachment; never send it.
+  return {
+    default: "",
+    instances: [{
+      id: "",
+      label: kind,
+      kind,
+      version,
+      status: "connecting",
+      capabilities,
+    }],
+  };
+}
+
+function check(value: HarnessInstance): string {
+  if (
+    typeof value.id !== "string" || typeof value.kind !== "string" ||
+    typeof value.version !== "string" || typeof value.label !== "string" ||
+    !["connecting", "connected", "reconnecting"].includes(value.status) ||
+    !Array.isArray(value.capabilities) ||
+    value.capabilities.some((name) => typeof name !== "string")
+  ) throw new TypeError("Invalid harness instance");
+  return value.id;
+}
+
+export function updateHarnesses(
+  roster: HarnessRoster,
+  frame: Status,
+): HarnessRoster {
+  if (frame.target) {
+    try {
+      check(frame.target);
+    } catch {
+      return roster;
+    }
+  }
+  const target = frame.target ?? {
+    ...instance(roster)!,
+    status: frame.state,
+    containerTerminal: frame.containerTerminal,
+  };
+  if (!instance(roster, target.id)) return roster;
+  return {
+    ...roster,
+    instances: roster.instances.map((value) =>
+      value.id === target.id ? target : value
+    ),
+  };
+}

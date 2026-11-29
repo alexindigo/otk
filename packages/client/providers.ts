@@ -2,6 +2,7 @@
 import type {
   ProviderAccountAction,
   ProviderAttemptInfo,
+  ProviderInstanceSelector,
   ProviderIntegration,
   ProviderLocation,
   ProviderStart,
@@ -51,7 +52,7 @@ function providerRow(integration: ProviderIntegration): ProviderRow {
 
 function createProviderList(
   rpc: Rpc,
-  target: ProviderLocation,
+  target: ProviderLocation & ProviderInstanceSelector,
   factory: StateFactory = createState,
 ): ProviderList {
   const store = factory<
@@ -61,7 +62,10 @@ function createProviderList(
     loading: true,
   });
   const controller = new AbortController();
-  const watch = rpc.start("providers.watch", {});
+  const watch = rpc.start(
+    "providers.watch",
+    target.instance === undefined ? {} : { instance: target.instance },
+  );
   void watch.result.catch(() => {});
   let reading = false, dirty = false;
   const refresh = async () => {
@@ -313,12 +317,15 @@ export interface ProviderControls {
 export function createProviderControls(
   rpc: Rpc,
   factory: StateFactory,
+  instance?: string,
 ): ProviderControls {
+  const pinned = <T extends ProviderLocation>(target: T): T =>
+    instance === undefined ? target : { ...target, instance };
   return {
-    list: (target) => createProviderList(rpc, target, factory),
+    list: (target) => createProviderList(rpc, pinned(target), factory),
     signIn: (target, changed) =>
-      createProviderSignIn(rpc, target, changed, factory),
+      createProviderSignIn(rpc, pinned(target), changed, factory),
     account: (target, changed) =>
-      createProviderAccount(rpc, target, changed, factory),
+      createProviderAccount(rpc, pinned(target), changed, factory),
   };
 }

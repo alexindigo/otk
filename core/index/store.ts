@@ -41,11 +41,21 @@ export class IndexStore extends SessionIndex {
 
   /** A port, not another index. All writes reuse the aggregate publication hooks. */
   scoped(admission: SessionAdmission): SessionIndexView {
-    const { active, owns, claim, allows } = admission;
+    const { active, owns, claim, allows, instanceID } = admission;
     const admit = ({ id, parentID }: SessionMetadata) => claim(id, parentID);
+    const tag = (entry: SessionMetadata) => ({ ...entry, owner: instanceID });
     const upsert = (entry: SessionMetadata) => {
-      if (admit(entry)) this.upsertMetadata(entry);
+      if (admit(entry)) this.upsertMetadata(tag(entry));
     };
+    const catalog = (
+      entries: readonly SessionMetadata[],
+      merge?: Parameters<SessionIndexView["upsertCatalog"]>[1],
+    ) =>
+      this.publishCatalog(
+        entries.map(tag),
+        merge && ((entry, previous) => tag(merge(entry, previous))),
+        admit,
+      );
     const snapshotEntries = () =>
       active()
         ? Object.freeze(this.snapshotEntries().filter(({ id }) => owns(id)))
@@ -79,16 +89,14 @@ export class IndexStore extends SessionIndex {
         allows(delta.id) && owns(delta.id) && this.applyDigest(delta),
       upsert,
       upsertMetadata: upsert,
-      upsertCatalog: (entries, merge) =>
-        this.publishCatalog(entries, merge, admit),
-      resetMetadata: (entries) =>
-        this.publishCatalog(entries, undefined, admit),
+      upsertCatalog: catalog,
+      resetMetadata: catalog,
       remove: (id) => {
         if (claim(id)) this.remove(id);
       },
       reset: (entries) => {
         if (!active()) return;
-        const accepted = entries.filter(admit);
+        const accepted = entries.filter(admit).map(tag);
         // A partial/conflicting inventory is not evidence to evict anything.
         if (accepted.length !== entries.length) {
           this.resetMetadata(accepted);

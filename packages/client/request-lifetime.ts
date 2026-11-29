@@ -265,10 +265,17 @@ export class RequestLifetimes {
       }
     }
   }
-  resetPermissionScopes(): void {
-    this.#permissionScopes.clear();
-    for (const read of this.#permissionReads.values()) read.controller.abort();
-    this.#permissionReads.clear();
+  resetPermissionScopes(
+    matches: (scope: string, entry: SessionLookup) => boolean = () => true,
+  ): void {
+    for (const [scope, { entry }] of this.#permissionScopes) {
+      if (matches(scope, entry)) this.#permissionScopes.delete(scope);
+    }
+    for (const [scope, read] of this.#permissionReads) {
+      if (!matches(scope, read.entry)) continue;
+      read.controller.abort();
+      this.#permissionReads.delete(scope);
+    }
   }
   receive(op: ContentOp): void {
     if (op.op === "permission.upsert" || op.op === "permission.remove") {

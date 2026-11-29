@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomID } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
-import {
-  type CapabilityName,
-  type HarnessState,
-  type ServerFrame,
-  welcomeCapabilities,
+import type {
+  CapabilityName,
+  HarnessRoster,
+  HarnessState,
+  ServerFrame,
 } from "@otk/protocol";
 import { apiBase, bootstrapRequestMetadata, normalizeBase } from "./auth.ts";
 import {
@@ -25,6 +25,7 @@ import {
   type ConnectionState,
   SidecarConnection,
 } from "./connection.ts";
+import { instance } from "./harnesses.ts";
 
 export interface SidecarSpec {
   id: string;
@@ -41,7 +42,9 @@ export interface SidecarState extends SidecarSpec {
   /** Retain the owner's facts instead of reparsing the compatibility text. */
   feedback?: Feedback;
   authType?: string;
-  capabilities: CapabilityName[];
+  capabilities: readonly CapabilityName[];
+  /** Last roster accepted by the socket owner; transport authority is separate. */
+  roster?: HarnessRoster;
   /** Changes on each welcomed transport connection, including reconnects. */
   connectionVersion?: number;
   defaults?: PublicDefaults;
@@ -197,20 +200,24 @@ export function createSidecars(
             }
           });
         },
+        harnesses(value) {
+          setState((draft) => {
+            const item = draft.list.find((item) => item.id === spec.id);
+            if (item) {
+              item.roster = value;
+              const primary = instance(value)!;
+              item.capabilities = primary.capabilities;
+              item.harness = primary.status;
+            }
+          });
+        },
         frame(frame) {
           if (frame.t === "welcome") {
             setState((draft) => {
               const item = draft.list.find((item) => item.id === spec.id);
               if (item) {
-                item.capabilities = [...welcomeCapabilities(frame)];
                 if (frame.viewAcknowledgements) item.attaching = true;
               }
-            });
-          }
-          if (frame.t === "harness") {
-            setState((draft) => {
-              const item = draft.list.find((item) => item.id === spec.id);
-              if (item) item.harness = frame.state;
             });
           }
           return onFrame(spec.id, frame);

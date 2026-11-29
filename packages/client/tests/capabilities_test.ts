@@ -102,7 +102,10 @@ Deno.test("welcome consumers retain legacy capabilities while honoring explicit 
           }),
         });
         const expected = capabilities ?? legacy;
-        assertEquals(sidecars.state.list[0].capabilities, expected);
+        assertEquals<readonly string[]>(
+          sidecars.state.list[0].capabilities,
+          expected,
+        );
         assertEquals(sidecars.state.list[0].connectionVersion, 1);
         assertEquals(
           connection.supports("permissions"),
@@ -144,7 +147,10 @@ Deno.test("welcome consumers retain legacy capabilities while honoring explicit 
         assertEquals(settled, false);
         assertEquals(sidecars.state.list[0].status, "reconnecting");
         assertEquals(sidecars.state.list[0].connectionVersion, 1);
-        assertEquals(sidecars.state.list[0].capabilities, expected);
+        assertEquals<readonly string[]>(
+          sidecars.state.list[0].capabilities,
+          expected,
+        );
         assertEquals(connection.supports("prompt"), false);
         await connection.connect();
         Socket.current.onopen?.();

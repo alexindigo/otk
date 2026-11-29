@@ -997,6 +997,7 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@std/path",
       "./digest/runtime.ts",
       "./index/ownership.ts",
+      "@otk/protocol",
     ],
   );
   assertEquals(
