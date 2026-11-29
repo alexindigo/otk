@@ -14,7 +14,11 @@ import {
   RecordedAt,
   recordFailure,
 } from "./parts/RecordDetails.tsx";
-import { unknownPartPreview, unknownPartSource } from "./parts/unknown-part.ts";
+import {
+  unknownPartHasPreview,
+  unknownPartPreview,
+  unknownPartSource,
+} from "./parts/unknown-part.ts";
 
 export default function RecordBoundary(props: {
   view: BoundaryView;
@@ -32,6 +36,23 @@ export default function RecordBoundary(props: {
   };
   const preview = createMemo(() => unknownPartPreview(part()));
   const reference = () => unknownPartSource(part());
+  const source = () =>
+    reference() !== undefined || unknownPartHasPreview(part());
+  const detail = createMemo(() => {
+    const parameters = activity()?.parameters;
+    const blocks = props.view.compaction ? undefined : activity()?.body;
+    return {
+      parameters: parameters?.length ? parameters : undefined,
+      blocks: blocks?.length ? blocks : undefined,
+      time: props.view.time,
+      source: source(),
+    };
+  });
+  const hasDetails = () => {
+    const { parameters, blocks, time, source } = detail();
+    return time !== undefined || source ||
+      !props.view.summary?.length && !!(parameters || blocks);
+  };
   return (
     <Boundary
       view={props.view}
@@ -65,33 +86,36 @@ export default function RecordBoundary(props: {
           )}
         </Show>
       }
+      hasDetails={hasDetails}
       details={(hasSummary) => (
         <>
-          <Show when={!hasSummary}>
+          <Show when={!hasSummary && (detail().parameters || detail().blocks)}>
             <div class="otk-boundary-record-details">
-              <RecordDetails parameters={activity()?.parameters} />
-              <Show when={!props.view.compaction && activity()?.body}>
+              <RecordDetails parameters={detail().parameters} />
+              <Show when={detail().blocks}>
                 {(body) => (
                   <Blocks blocks={body()} conceal={props.prefs.conceal} />
                 )}
               </Show>
             </div>
           </Show>
-          <div class="otk-boundary-details">
-            <Show when={props.view.time !== undefined}>
-              <span>
-                Recorded at <RecordedAt time={props.view.time!} />
-              </span>
-            </Show>
-            <Show when={reference() || preview()}>
-              <NativeSource
-                presentation="flat"
-                reference={reference()}
-                preview={preview()}
-                prefs={props.prefs}
-              />
-            </Show>
-          </div>
+          <Show when={detail().time !== undefined || detail().source}>
+            <div class="otk-boundary-details">
+              <Show when={detail().time !== undefined}>
+                <span>
+                  Recorded at <RecordedAt time={detail().time!} />
+                </span>
+              </Show>
+              <Show when={detail().source}>
+                <NativeSource
+                  presentation="flat"
+                  reference={reference()}
+                  preview={preview()}
+                  prefs={props.prefs}
+                />
+              </Show>
+            </div>
+          </Show>
         </>
       )}
     />

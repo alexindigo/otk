@@ -107,6 +107,7 @@ export default function Boundary(props: {
   workingLamp?: () => Element;
   failure?: Element;
   nativeRecord?: string;
+  hasDetails(): boolean;
   details(hasSummary: boolean): Element;
   triggerRef?(element: HTMLButtonElement): void;
 }) {
@@ -115,6 +116,7 @@ export default function Boundary(props: {
   const rail = () => live() ? "running" : "idle";
   const detail = () =>
     props.view.phase === "failed" || live() ? undefined : props.view.detail;
+  const hasContent = () => !!props.view.summary?.length || props.hasDetails();
   return (
     <section
       class="otk-boundary"
@@ -135,7 +137,7 @@ export default function Boundary(props: {
           prefs: () => props.prefs,
         }}
         variant="label"
-        framed
+        framed={hasContent()}
         label={props.view.title}
         accessibleLabel={props.view.title}
         labelContent={() => (
@@ -147,7 +149,7 @@ export default function Boundary(props: {
           </span>
         )}
         class="otk-boundary-plate"
-        hasContent={() => true}
+        hasContent={hasContent}
         triggerRef={props.triggerRef}
         lead={() => (
           <Show when={live()}>
@@ -155,28 +157,36 @@ export default function Boundary(props: {
           </Show>
         )}
         meta={() => (
-          <span class="otk-boundary-meta">
-            <Show when={detail()}>
-              {(value) => (
-                <span
-                  class="otk-boundary-detail otk-control-label"
-                  title={value()}
-                >
-                  {value()}
-                </span>
-              )}
-            </Show>
-            <Show
-              when={live() && props.clock && props.view.since !== undefined}
-              fallback={
-                <Show when={!live() && props.view.time !== undefined}>
-                  <Clock at={props.view.time!} />
-                </Show>
-              }
-            >
-              <BoundaryElapsed clock={props.clock!} since={props.view.since!} />
-            </Show>
-          </span>
+          <Show
+            when={detail() || props.view.time !== undefined ||
+              live() && props.clock && props.view.since !== undefined}
+          >
+            <span class="otk-boundary-meta">
+              <Show when={detail()}>
+                {(value) => (
+                  <span
+                    class="otk-boundary-detail otk-control-label"
+                    title={value()}
+                  >
+                    {value()}
+                  </span>
+                )}
+              </Show>
+              <Show
+                when={live() && props.clock && props.view.since !== undefined}
+                fallback={
+                  <Show when={!live() && props.view.time !== undefined}>
+                    <Clock at={props.view.time!} />
+                  </Show>
+                }
+              >
+                <BoundaryElapsed
+                  clock={props.clock!}
+                  since={props.view.since!}
+                />
+              </Show>
+            </span>
+          </Show>
         )}
         layout={({ frame, trigger, region }) => (
           <>
@@ -186,13 +196,16 @@ export default function Boundary(props: {
               <DotRail flow="start" fade state={rail()} />
             </div>
             {props.failure}
-            {region()}
+            <Show when={hasContent()}>{region()}</Show>
           </>
         )}
       >
         {() => (
           <div class="otk-boundary-card">
-            <Show when={props.view.summary} fallback={props.details(false)}>
+            <Show
+              when={props.view.summary?.length ? props.view.summary : undefined}
+              fallback={props.details(false)}
+            >
               {(blocks) => (
                 <SummaryPreview
                   key={props.view.key}
