@@ -38,6 +38,11 @@ const systemClock: EntityClock = {
 
 /** Session family facts the owner borrows; it never scans the catalog. */
 export interface EntityFamily {
+  requestID?(
+    session: string,
+    kind: "permission" | "question",
+    id: string,
+  ): string;
   getMetadata(id: string): IndexMetadata | undefined;
   ancestors(id: string): readonly string[];
   descendants(id: string): ReadonlySet<string>;
@@ -1131,9 +1136,13 @@ export class EntityStates {
       questions: inputs.questions,
       descendants: this.#descendants(entry.id),
       requests: {
-        permissions: permissionIDs.map((id) => ({ id })),
+        permissions: permissionIDs.map((id) => ({
+          id: this.family.requestID?.(entry.id, "permission", id) ?? id,
+        })),
         questions: inputs.questions > 0
-          ? (activity?.inputs?.keys ?? []).map((id) => ({ id }))
+          ? (activity?.inputs?.keys ?? []).map((id) => ({
+            id: this.family.requestID?.(entry.id, "question", id) ?? id,
+          }))
           : [],
       },
       ...(items.length > shells.length || helpers.length

@@ -26,6 +26,7 @@ import { StorageRequests } from "./requests/storage.ts";
 import type { TerminalSockets } from "./terminals/mux.ts";
 import type { InlineImages } from "./files/inline-images.ts";
 import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
+import type { RequestHandles } from "./features/request-handles.ts";
 
 export interface CoreOptions {
   cfg: ServiceConfig;
@@ -37,6 +38,7 @@ export interface CoreOptions {
   index?: IndexStore;
   ownership?: OwnershipMap;
   sources?: readonly FrameSource[];
+  requestHandles?: RequestHandles;
   projectOrder?: ConnectionRequests["projectOrder"];
   programs?: ConnectionRequests["programs"];
   diagnostics?: SectionObserver;
@@ -70,6 +72,7 @@ export function startInstance(
     & Partial<Pick<Connections, "instanceConnection">>,
   sources: readonly FrameSource[] = [],
   allowUnownedRetained = false,
+  requestHandles?: RequestHandles,
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
@@ -119,7 +122,11 @@ export function startInstance(
         ? event.sessionID
         : undefined;
       if ((!related || allows(related)) && claim(id)) {
-        connections.content(id, event, clock);
+        connections.content(
+          id,
+          requestHandles?.content(admission, event) ?? event,
+          clock,
+        );
       }
     },
     bootstrapComplete: () => {
@@ -251,6 +258,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       transport,
       sources,
       instances.size === 1,
+      options.requestHandles,
     );
     check();
     await coordinator.start();

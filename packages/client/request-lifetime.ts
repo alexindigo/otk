@@ -12,6 +12,7 @@ import {
 import { type EntryChanges, permissionRouting } from "./entry-observations.ts";
 import type { ParkDeletedInput } from "./input-guard.ts";
 import type { DisclosureIdentity } from "./disclosure.ts";
+import { formQuestionID } from "./forms.ts";
 
 export type RequestKind = "permission" | "question" | "form";
 type Request = PermissionRequest | QuestionRequest | FormRequest;
@@ -79,6 +80,7 @@ type PermissionRead = {
 /** One identity owns authority, local presentation and retained input. Views only project it. */
 export class RequestLifetimes {
   #records = new Map<string, RequestLifetime>();
+  #questionForms = new Map<string, string>();
   #consumed = new WeakSet<RequestLifetime>();
   #listeners = new Set<() => void>();
   #revision = 0;
@@ -116,6 +118,9 @@ export class RequestLifetimes {
     for (const [key, row] of value as [string, RequestLifetime][]) {
       // Saved input is custody, not fresh server authority or a new arrival.
       this.#records.set(key, { ...row, arrivedAt: undefined });
+      if (row.form?.questionID) {
+        this.#questionForms.set(row.form.questionID, row.form.id);
+      }
     }
     this.#changed();
   }
@@ -152,7 +157,9 @@ export class RequestLifetimes {
     }
   }
   get(kind: RequestKind, id: string): RequestLifetime | undefined {
-    return this.#records.get(key(kind, id));
+    return this.#records.get(
+      key(kind, kind === "question" ? this.#questionForms.get(id) ?? id : id),
+    );
   }
   /** Transcript and background delivery lease the same scoped inventory. */
   readPermissions(
@@ -327,6 +334,20 @@ export class RequestLifetimes {
       op.op !== "permission.upsert" && op.op !== "question.upsert" &&
       op.op !== "form.upsert"
     ) return;
+    if (op.op === "form.upsert" && op.request.questionID) {
+      const questionID = formQuestionID(op.request);
+      if (questionID && questionID !== op.request.id) {
+        const source = key("question", questionID),
+          target = key("form", op.request.id);
+        const question = this.#records.get(source);
+        if (question && !this.#records.has(target)) {
+          question.id = op.request.id;
+          this.#records.set(target, question);
+        }
+        this.#records.delete(source);
+        this.#questionForms.set(questionID, op.request.id);
+      }
+    }
     const previous = this.get(kind, op.request.id);
     const { phase } = inputTransition(previous, { type: "observe" });
     if (!phase) return;
@@ -370,7 +391,7 @@ export class RequestLifetimes {
       if (op.request.presentation !== "question") row.question = undefined;
       else if (row.sessionID) {
         row.question = {
-          id: row.id,
+          id: formQuestionID(op.request)!,
           sessionID: row.sessionID,
           questions: op.request.fields.map((field) => ({
             header: field.title,
@@ -440,7 +461,7 @@ export class RequestLifetimes {
     if (kind === "permission") this.#retirePermissionScopes(id);
     Object.assign(row, phase);
     row.reason = reason;
-    this.#records.set(key(kind, id), row);
+    this.#records.set(key(kind, row.id), row);
     this.#retireFolds(row);
     this.#changed();
   }
@@ -591,11 +612,11 @@ export class RequestLifetimes {
           row.state === "pending" && present &&
           (!scope ||
             this.#inScope(row, scope, entry)) &&
-          !ids.has(row.id)
+          !ids.has(present.id)
         ) {
           this.retire(
             kind,
-            row.id,
+            present.id,
             "retired",
             "authoritative inventory absence",
           );

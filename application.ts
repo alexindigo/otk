@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { RequestHandles } from "./core/features/request-handles.ts";
 import {
   Checkouts,
   checkoutsMigrations,
@@ -170,6 +171,11 @@ export async function startApplication(
     );
     if (digests.bridges.size) sources.push(digestProgressSource(digests));
     const backend = instance.harness;
+    const requestHandles = new RequestHandles(instances);
+    if (requestHandles.qualified) {
+      index.requestID = (session, kind, id) =>
+        requestHandles.observedID(index.sessionInstance(session), kind, id);
+    }
     options.signal?.throwIfAborted();
     for (const upgrade of options.upgrades ?? []) {
       const owner = instances.get(upgrade.owner);
@@ -272,11 +278,15 @@ export async function startApplication(
     );
     if (catalogs) sources.push(catalogs);
     registerResources(rpc);
-    const approvals = backend.capabilities.permissions
+    const runtimes = [...instances.values()];
+    const approvals = runtimes.some((owner) =>
+        owner.harness.capabilities.permissions
+      )
       ? new PermissionFeature(
         new PermissionStore(store),
         index,
         backend.capabilities.permissions,
+        instances,
       )
       : undefined;
     if (approvals) sources.push(approvals);
@@ -298,13 +308,15 @@ export async function startApplication(
       rpc,
       backend,
       approvals && ((input, operation) => approvals.reply(input, operation)),
+      requestHandles,
     );
-    registerQuestions(rpc, backend);
-    registerForms(rpc, backend);
-    if (backend.capabilities.forms) {
+    registerQuestions(rpc, backend, requestHandles);
+    registerForms(rpc, backend, requestHandles);
+    if (runtimes.some((owner) => owner.harness.capabilities.forms)) {
       const forms = new FormsFeature(
         backend.capabilities.forms,
         options.diagnostic ?? console.error,
+        requestHandles,
       );
       sources.push(forms);
       inbox.locationAttention(
@@ -360,6 +372,7 @@ export async function startApplication(
       index,
       ownership,
       sources,
+      requestHandles,
       projectOrder: inbox.projectOrder,
       programs: inbox.programs,
       diagnostics: options.diagnostics,
