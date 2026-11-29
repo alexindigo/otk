@@ -2,9 +2,10 @@
 import { basename } from "node:path";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { focusNotifications } from "../../pages/notifications.ts";
 import { sessionContext } from "../../pages/sessions.ts";
+import { taskTab } from "../../pages/task-strip.ts";
 
 test.use({ profile: "isolated" });
 test("attention.native-failure-toast-identifies-the-background-session", {
@@ -22,6 +23,7 @@ test("attention.native-failure-toast-identifies-the-background-session", {
   const other = await state.native<{ id: string }>("/session", "POST", {
     title: "Current conversation",
   });
+  const traffic = await wire(page);
   // Seed both rows before the first directory acquisition and wait for its
   // actual publication before selecting the second conversation.
   await openSession(state, page, failed.id);
@@ -88,7 +90,7 @@ test("attention.native-failure-toast-identifies-the-background-session", {
       JSON.stringify(failed.id)
     }] .otk-status-light`,
   );
-  const tab = page.locator(`[data-tab=${JSON.stringify(failed.id)}]`);
+  const tab = taskTab(page, "discovered");
   if (info.project.name === "oc-2.2.6") {
     await expect(project).toHaveAttribute("data-state", "blocked");
     await expect(session).toHaveAttribute("data-state", "blocked");
@@ -128,7 +130,19 @@ test("attention.native-failure-toast-identifies-the-background-session", {
       "data-state",
       "none",
     );
-    await sessionContext(page, `[data-tab="${failed.id}"]`, "session.close");
-    await expect(tab).toHaveCount(0);
+    await sessionContext(
+      page,
+      `[data-session="${failed.id}"]`,
+      "session.close",
+    );
+    await expect.poll(() =>
+      traffic.sent.some(({ frame }) =>
+        frame.method === "sessions.opened" &&
+        frame.params?.sessionID === failed.id &&
+        frame.params?.opened === false
+      )
+    ).toBe(true);
+    await expect(tab).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`${other.id}$`));
   }
 });

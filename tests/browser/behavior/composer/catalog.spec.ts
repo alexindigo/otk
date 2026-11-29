@@ -3,6 +3,8 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt, reply } from "../../pages/composer.ts";
+import { seedSessionTask } from "../../pages/crumbs.ts";
+import { taskTab } from "../../pages/task-strip.ts";
 
 test.use({ profile: "composer-catalog" });
 test(
@@ -16,6 +18,11 @@ test(
     const sibling = await state.native<{ id: string }>("/session", "POST", {
       title: "Shared directory",
     });
+    const task = await seedSessionTask(
+      state,
+      session.id,
+      "Directory-owned choices",
+    );
     const other = await state.newContext(browser), b = await other.newPage();
     const aFrames = await wire(page), bFrames = await wire(b);
     await openSession(state, page, session.id);
@@ -104,10 +111,6 @@ test(
     expect(
       JSON.stringify((await state.observe<{ requests: unknown[] }>()).requests),
     ).toContain("Candidate 229 provider content");
-    const tasks = await state.product("tasks.list", {
-      directory: state.directory,
-    });
-    const task = tasks.find((task) => task.sessions.includes(session.id))!;
     await state.product("tasks.rename", {
       id: task.id,
       name: "Shared keyed task",
@@ -117,7 +120,7 @@ test(
       sessionID: sibling.id,
     });
     for (const target of [page, b]) {
-      await expect(target.locator(".otk-task-list")).toContainText(
+      await expect(taskTab(target, task.id)).toHaveAccessibleName(
         "Shared keyed task",
       );
     }

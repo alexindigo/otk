@@ -3,6 +3,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import { activity, visibleOnScreen } from "../../pages/sessions.ts";
+import { taskCrumb } from "../../pages/crumbs.ts";
 import {
   expectNoticeGeometry,
   noticeGeometry,
@@ -26,11 +27,7 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
   const selected = async (id: string) => {
     await expect(page).toHaveURL(new RegExp(`${id}$`));
     await visibleOnScreen(
-      page.locator(
-        `[data-open-session=${JSON.stringify(id)}], [data-crumb=${
-          JSON.stringify(id)
-        }], [data-tab=${JSON.stringify(id)}][aria-selected=true]`,
-      ).first(),
+      taskCrumb(page, id).and(page.locator('[aria-current="page"]')),
     );
   };
   await state.product("layout.patch", { rightCollapsed: true });
