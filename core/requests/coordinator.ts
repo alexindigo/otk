@@ -688,6 +688,18 @@ export class RequestCoordinator {
   #execution(entry: Entry, queue?: string): RequestExecution {
     return {
       principal: entry.record.principal,
+      get instanceID() {
+        return entry.record.scope_instance ?? undefined;
+      },
+      pinInstance: (instanceID) => {
+        entry.controller.signal.throwIfAborted();
+        if (entry.record.scope_instance === instanceID) return;
+        if (
+          entry.policy.kind !== "native" || entry.record.scope_instance ||
+          entry.record.dispatched_at !== null
+        ) throw new Error("Cannot change a native receipt's instance");
+        this.#checkpoint(entry, { scope_instance: instanceID });
+      },
       key: {
         clientID: entry.ref.clientID,
         key: entry.ref.key,
