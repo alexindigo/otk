@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fromFileUrl, join } from "@std/path";
+import { fromFileUrl } from "@std/path";
 import {
   config as loadConfig,
   type CoreServer,
@@ -10,7 +10,6 @@ import {
 } from "./core/mod.ts";
 import { readProgramContainer, startApplication } from "./application.ts";
 import {
-  harnessDb,
   OpencodeV1Adapter,
   opencodeV1ReadCodecs,
   opencodeV1SessionID,
@@ -30,12 +29,11 @@ import {
 } from "@otk/harness-opencode-v2-server";
 import {
   createDockerHarness,
-  dockerPaths,
   loadContainerTemplates,
   SHIPPED_TEMPLATE,
 } from "@otk/harness-opencode-docker";
 import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
-import { selectStartupHarness } from "./harness-selection.ts";
+import { describeInstance, selectStartupHarness } from "./harness-selection.ts";
 import { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 let memo: ServiceConfig | undefined;
 export function config(): ServiceConfig {
@@ -76,6 +74,10 @@ export async function start(
     setting,
     signal,
   );
+  if ("templateError" in selected && selected.templateError) {
+    diagnostic("warn", selected.templateError);
+  }
+  const instance = describeInstance(cfg, selected, env);
   const programContainers = new ProgramContainerRuntime(
     SHIPPED_TEMPLATE.name,
     templates.map((entry) => {
@@ -90,28 +92,17 @@ export async function start(
         mounts,
       };
     }),
-    selected.kind === "opencode-in-docker" ? selected.config.name : undefined,
+    instance.kind === "opencode-in-docker" ? instance.docker.name : undefined,
   );
-  if ("templateError" in selected && selected.templateError) {
-    diagnostic("warn", selected.templateError);
-  }
-  if (selected.kind !== "opencode-v1") {
-    const docker = selected.kind === "opencode-in-docker"
-      ? selected.config
+  if (instance.kind !== "opencode-v1") {
+    const { native } = instance;
+    const docker = instance.kind === "opencode-in-docker"
+      ? instance.docker
       : undefined;
-    const native = selected.kind === "opencode-v2-server"
-      ? { serviceFile: selected.file, db: harnessDb(cfg) }
-      : {
-        serviceFile: dockerPaths(selected.config).activeServiceFile,
-        db: dockerPaths(selected.config).db,
-      };
     const index = new IndexStore(diagnostics?.section);
     const digest = new DigestBridge({
       reads: opencodeV2ReadCodecs,
-      // Stock and container OpenCode instances have separate native inventories.
-      statePath: docker
-        ? join(cfg.state.path, "container-digests", docker.instance)
-        : cfg.state.path,
+      statePath: instance.digestStatePath,
       provider: "opencode-v2-server",
       native: {
         serviceFile: native.serviceFile,
@@ -185,7 +176,7 @@ export async function start(
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
         },
-        selected.kind === "opencode-v2-server" ? selected.service : undefined,
+        "initialService" in native ? native.initialService : undefined,
         (error) => diagnostic("warn", "opencode V2", error),
         fetch,
         digest,
@@ -229,7 +220,7 @@ export async function start(
         sources: [digestProgressSource(digest)],
         // A docker instance has independent native state, not a takeover of
         // the host service. Nothing starts its digest before core.start().
-        upgrade: docker ? undefined : async (store) => {
+        upgrade: instance.upgradeOwner === null ? undefined : async (store) => {
           try {
             await createOpencodeV2Upgrade(digest, {
               source: (value) => {
@@ -252,18 +243,10 @@ export async function start(
   const index = new IndexStore(diagnostics?.section);
   const digest = new DigestBridge({
     reads: opencodeV1ReadCodecs,
-    statePath: cfg.state.path,
+    statePath: instance.digestStatePath,
     provider: "opencode-v1",
     native: {
-      harness: {
-        url: cfg.harness.url,
-        username: cfg.harness.username,
-        password: cfg.harness.password,
-        db: harnessDb(cfg),
-        heartbeattimeout: cfg.harness.heartbeattimeout,
-        reconnectmax: cfg.harness.reconnectmax,
-        requestms: cfg.harness.requestms,
-      },
+      harness: instance.native,
       index: cfg.index,
       attachments: cfg.attachments,
     },
@@ -319,7 +302,7 @@ export async function start(
   });
   leaseTurnDetail(index, digest, diagnostic, signal);
   const backend = new OpencodeV1Adapter(
-    cfg,
+    { ...cfg, harness: instance.native },
     new StreamBuffers(),
     fetch,
     digest,
