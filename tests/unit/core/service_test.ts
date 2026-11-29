@@ -177,7 +177,7 @@ test("core service with a composed backend/assets discovers HTTP routes and adve
     // Q5 adds boundary coverage beside the unchanged coordinated session fields.
     const { load, ...value } = result.outcome
       .result as import("@otk/protocol").RpcResult<"session.get">;
-    assertEquals(value, session);
+    assertEquals(value, { ...session, owner: "standalone" });
     assertEquals(load.id, owned.key);
     assertEquals(load.state, "complete");
     assertEquals(load.scope, {

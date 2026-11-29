@@ -16,6 +16,7 @@ import type {
   ClientRequestPolicy,
   ContentClock,
   ContentOp,
+  HarnessInstance,
   HarnessState,
   IndexEntry,
   MessagePolicy,
@@ -37,6 +38,7 @@ import type { RpcRegistry } from "./registry.ts";
 import type { SectionObserver } from "../diagnostics.ts";
 import type { RequestCoordinator } from "../requests/coordinator.ts";
 import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
+import type { InstanceRuntime } from "../instances.ts";
 
 interface Connection {
   ws: WebSocket;
@@ -245,20 +247,49 @@ export class Connections {
     this.publishHarness();
   }
   instanceConnection(instance: string, state: HarnessState): void {
+    const registry = this.rpc.context.sessionReads.instances;
+    const target = registry?.get(instance);
+    if (target) target.connectionState = state;
     for (const source of this.sources) {
       source.instanceConnection?.(instance, state);
     }
+    if (target !== registry?.default) this.publishHarness(instance);
   }
-  publishHarness(): void {
-    this.broadcast(this.#harnessFrame());
+  publishHarness(instance?: string): void {
+    this.broadcast(this.#harnessFrame(instance));
   }
-  #harnessFrame(): Extract<ServerFrame, { t: "harness" }> {
+  #describe(instance: InstanceRuntime): HarnessInstance {
+    const { descriptor, harness } = instance;
+    const containerTerminal = harness.capabilities.containerTerminal?.status();
+    return {
+      id: descriptor.id,
+      label: descriptor.label ?? descriptor.id,
+      kind: descriptor.kind,
+      version: harness.core.version,
+      status: instance.connectionState,
+      capabilities: [
+        ...new Set([
+          ...capabilityNames(harness.capabilities),
+          ...(instance === this.rpc.context.sessionReads.instances?.default
+            ? this.rpc.capabilities
+            : []),
+        ]),
+      ],
+      ...(containerTerminal ? { containerTerminal } : {}),
+    };
+  }
+  #harnessFrame(instance?: string): Extract<ServerFrame, { t: "harness" }> {
+    const registry = this.rpc.context.sessionReads.instances;
+    const target = instance === undefined
+      ? registry?.default
+      : registry?.get(instance);
     const containerTerminal = this.backend.capabilities.containerTerminal
       ?.status();
     return {
       t: "harness",
       state: this.harnessState,
       ...(containerTerminal ? { containerTerminal } : {}),
+      ...(target ? { target: this.#describe(target) } : {}),
     };
   }
   content(sessionID: string, event: ContentOp, clock?: ContentClock): void {
@@ -525,11 +556,22 @@ export class Connections {
           this.index.flush();
           c.welcomed = true;
           clearTimeout(helloDeadline);
+          const registry = this.rpc.context.sessionReads.instances;
           this.#send(c, {
             t: "welcome",
             protocol: PROTOCOL_VERSION,
             viewAcknowledgements: true,
             messages: this.messages,
+            ...(registry
+              ? {
+                roster: {
+                  default: registry.default.descriptor.id,
+                  instances: [...registry.values()].map((instance) =>
+                    this.#describe(instance)
+                  ),
+                },
+              }
+              : {}),
             ...(this.requests.attachments
               ? {
                 attachments: {

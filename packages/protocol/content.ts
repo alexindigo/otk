@@ -465,6 +465,7 @@ export function compareMessages(a: Message, b: Message): number {
 export interface ContentSession {
   hierarchy?: import("./session-hierarchy.ts").SessionHierarchyNode;
   id: string;
+  owner?: string;
   directory: string;
   title: string;
   parentID?: string;

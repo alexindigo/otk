@@ -45,6 +45,7 @@ export class RequestHandles {
     if (!this.qualified) return request;
     return {
       ...request,
+      instance: owner.instanceID,
       id: this.id(owner, "form", request.id),
       ...(request.presentation === "question" &&
           request.owner.kind === "session"

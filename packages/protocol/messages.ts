@@ -30,6 +30,20 @@ export function checkClientFrameSize(serialized: string): void {
   }
 }
 export type HarnessState = "connecting" | "connected" | "reconnecting";
+/** An instance declaration is scoped to one OTK process and never a capability union. */
+export interface HarnessInstance {
+  id: string;
+  kind: string;
+  version: string;
+  label: string;
+  status: HarnessState;
+  capabilities: readonly CapabilityName[];
+  containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
+}
+export interface HarnessRoster {
+  default: string;
+  instances: readonly HarnessInstance[];
+}
 export interface StorageState {
   degraded: boolean;
   problem?: "full" | "io";
@@ -61,6 +75,7 @@ type ServerMessage =
     viewAcknowledgements?: true;
     messages: MessagePolicy;
     attachments?: AttachmentPolicy & { uploadbytes: number };
+    roster?: HarnessRoster;
     requests: {
       window: RequestWindow;
       policy: ClientRequestPolicy;
@@ -80,8 +95,10 @@ type ServerMessage =
   }
   | {
     t: "harness";
+    /** Legacy fields are always the default instance, even for a sibling update. */
     state: HarnessState;
     containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
+    target?: HarnessInstance;
   }
   | { t: "view.ready"; epoch: number }
   | { t: "storage"; state: StorageState }
