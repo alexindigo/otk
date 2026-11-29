@@ -150,9 +150,10 @@ export async function remainder(
         );
         await page.evaluate(`styleTest.fieldFailure('${name}')`);
         const rejection = await rejectedForm();
-        // A backend field hint does not invalidate the retained native input.
+        // Form marks the named rejected field for accessibility; D87 keeps
+        // the operation reason in the toast, not in its field feedback.
         const field = page.locator(`[name=${name}]:not([type=hidden])`);
-        await expect(field).not.toHaveAttribute("aria-invalid", "true");
+        await expect(field).toHaveAttribute("aria-invalid", "true");
         const description = await field.evaluate((el) => {
           const ids = el.getAttribute("aria-describedby")?.split(" ") ?? [];
           return {
