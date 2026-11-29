@@ -62,6 +62,7 @@ import type { Disclosures } from "./disclosure.ts";
 import { sessionKey } from "./index.ts";
 import {
   createTranscriptProjection,
+  type TranscriptInsertion,
   type TranscriptProjection,
   type TranscriptReply,
 } from "./transcript-projection.ts";
@@ -96,6 +97,8 @@ export type TranscriptPresence = "unknown" | "empty" | "messages";
 
 export interface TranscriptState {
   presence: TranscriptPresence;
+  /** Last insertion proven by its producing projection publication. */
+  insertion?: TranscriptInsertion;
   appendRevision?: number;
   temperature: Temperature;
   revision: number;
@@ -794,6 +797,14 @@ export function createTranscript(
     cause: NewestCause,
   ) => {
     const { items, session: info } = page;
+    const live = [...buffer, ...page.catchup].flatMap(({ clock, event }) =>
+      clock.epoch === page.clock.epoch &&
+        (lastClock?.epoch !== clock.epoch || clock.seq > lastClock.seq) &&
+        event.op === "message.upsert"
+        ? [event.message.id]
+        : []
+    );
+    const insertion = projection.insertion("live-commit", live);
     const same = authority !== undefined &&
       compareTranscriptVersion(page.version, authority) === 0 &&
       lastClock?.epoch === page.clock.epoch &&
@@ -849,6 +860,7 @@ export function createTranscript(
       projection.boundaries(
         Object.values(page.turns).map((turn) => turn.boundary),
       );
+      draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
       publishGaps(draft);
       draft.info = info;
       draft.clock = clock;
@@ -1642,9 +1654,14 @@ export function createTranscript(
             });
             return;
           }
+          const insertion = projection.insertion(
+            "live-commit",
+            frame.event.op === "message.upsert" ? [frame.event.message.id] : [],
+          );
           setState((draft) => {
             draft.content = apply(draft.content, frame.event);
             draft.clock = clock;
+            draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
             if (frame.event.op === "message.remove" && draft.gaps.length) {
               publishGaps(draft);
             }
@@ -1840,6 +1857,10 @@ export function createTranscript(
           const next = acquired.ranges()[0]?.next;
           let again = i + 1 < limit && next != null &&
             (requested ? gaps.some(({ key }) => key === requested) : !added);
+          const insertion = projection.insertion(
+            "older-page",
+            messages.map(({ id }) => id),
+          );
           setState((draft) => {
             projection.reconcile(
               messages,
@@ -1853,6 +1874,7 @@ export function createTranscript(
             projection.boundaries(
               Object.values(page.turns).map((turn) => turn.boundary),
             );
+            draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
             const reread = new Set(messages.map(({ id }) => id));
             draft.content = attach({
               ...contentMetadata(content),

@@ -63,6 +63,77 @@ export async function groups(page: Page) {
 export async function pick(page: Page, name: string) {
   await contextMenu(page).getByRole("menuitem", { name, exact: true }).click();
 }
+
+/** Follow the live projection of a fitted action, not its mounted copies. */
+export async function clickFittedAction(scope: Locator, name: string) {
+  const row = scope.locator(".otk-fitted-actions");
+  const inline = row.locator(".otk-overflow-items")
+    .getByRole("button", { name, exact: true }).filter({ visible: true });
+  const more = row.locator(".otk-overflow-more").getByRole("button", {
+    name: "More actions",
+    exact: true,
+    expanded: false,
+  }).filter({ visible: true });
+  const bounds = (elements: Element[]) =>
+    elements.map((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return { x, y, width, height };
+    });
+  type Projection = { control: Locator; panel?: Locator; key: string };
+  async function projection(): Promise<Projection | undefined> {
+    const boxes = await inline.evaluateAll(bounds);
+    if (boxes.length === 1) {
+      return { control: inline, key: JSON.stringify(boxes[0]) };
+    }
+    if (boxes.length) return;
+
+    const targets = await more.evaluateAll((buttons) =>
+      buttons.map((button) => button.getAttribute("popovertarget"))
+    );
+    const id = targets.length === 1 ? targets[0] : null;
+    if (!id) return;
+    const page = scope.page();
+    const control = more.and(
+      page.locator(`[popovertarget=${JSON.stringify(id)}]`),
+    );
+    const panel = page.locator(`[id=${JSON.stringify(id)}][popover]`);
+    const menu = panel.getByRole("menu", {
+      name: "More actions",
+      exact: true,
+      includeHidden: true,
+    });
+    // Before its first open, Menu has not yet assigned menuitem roles.
+    const options = { name, exact: true, includeHidden: true };
+    const folded = menu.getByRole("button", options).or(
+      menu.getByRole("menuitem", options),
+    );
+    if (await folded.count() !== 1) return;
+    const moreBoxes = await control.evaluateAll(bounds);
+    if (moreBoxes.length !== 1 || await inline.count()) return;
+    return { control, panel, key: JSON.stringify([id, moreBoxes[0]]) };
+  }
+
+  // Observe the same positive route and geometry twice. A missing inline
+  // action alone is not evidence of overflow while ResizeObserver is fitting.
+  let previous: string | undefined;
+  let ready: Projection | undefined;
+  await expect.poll(async () => {
+    const current = await projection();
+    if (current && current.key === previous) ready = current;
+    previous = current?.key;
+    return !!ready;
+  }, { message: `Wait for a stable fitted projection of ${name}` }).toBe(true);
+
+  // Do not retry activations: a failed click may already have dispatched.
+  const { control, panel } = ready!;
+  await control.click();
+  if (panel) {
+    await panel.and(scope.page().locator(":popover-open"))
+      .getByRole("menu", { name: "More actions", exact: true })
+      .getByRole("menuitem", { name, exact: true }).click();
+  }
+}
+
 export async function dismiss(page: Page) {
   await page.keyboard.press("Escape");
   await expect(contextMenu(page)).toHaveCount(0);

@@ -912,11 +912,12 @@ One root-shared position owner in `viewport.ts` alone writes the viewport's
 scroll position. Every borrowed window registers identity geometry from
 `createWindow` and requests layout/reveal/restoration intents; it never restores
 the root independently. `followViewport` is an intent facade over that same
-owner. The owner retains anchored identity through measurement transactions,
-distinguishes native clamping from newer input, and follows the physical bottom
-only while follow intent is active. Frame/hunk scopes distinguish sibling
-collections without duplicating geometry math. Scrollbar input calls that same
-position owner's input port, including anchor capture and navigation
+owner. Its intent is Follow, Read at a painted identity, or Navigate to an
+explicit target. Only scoped reader input, navigation, accepted own send, or
+opening a selection can replace the intent. Native clamps and owner echoes are
+geometry notifications, never reader input. Frame/hunk scopes distinguish
+sibling collections without duplicating geometry math. Scrollbar input calls
+that same position owner's input port, including anchor capture and navigation
 cancellation. Thumb paint consumes committed scrollTop/contentHeight in the
 revisioned snapshot, never provisional virtual estimates. Message's exposed
 reveal control focuses its visible bubble after owner-controlled positioning.
@@ -933,15 +934,18 @@ and retirement cancel it, including late readiness. SessionView registers
 an absolute overlay inside a relative transcript wrapper, centred at its bottom
 edge with one `--jump-bottom-inset`. Composer/takeover content stays outside
 that wrapper, so the control never covers it. The live transcript's block rhythm
-supplies its only tail gap; there is no additional scrollport inset after a
-reply. Delivery feedback joins that flow only while a receipt needs a visible
-status. Hidden or shown, the jump control reserves no layout space and never
-changes transcript/composer geometry. It appears only more than one viewport
-from the bottom; temporary coverage of transcript text is permitted there. Only
-the visible button accepts pointer input; the lane passes it through. The
-existing icon button borrows menu/popover background, border, foreground and
-shadow tokens, so its raised surface separates the arrow from underlying text
-without introducing paint tokens or changing its geometry.
+supplies its tail gap. The viewport can temporarily bridge a natural range
+shortfall only for the measured extent of revision-proven live rows inserted
+ahead of the same painted prompt. Older pages, baseline repairs, focus and
+layout cannot earn that extent. Natural growth or reader input retires it.
+Delivery feedback joins that flow only while a receipt needs a visible status.
+Hidden or shown, the jump control reserves no layout space and never changes
+transcript/composer geometry. It appears only more than one viewport from the
+bottom; temporary coverage of transcript text is permitted there. Only the
+visible button accepts pointer input; the lane passes it through. The existing
+icon button borrows menu/popover background, border, foreground and shadow
+tokens, so its raised surface separates the arrow from underlying text without
+introducing paint tokens or changing its geometry.
 
 The same viewport intent owner admits return-anchor acquisition through
 `restore(ready, apply)`. Later latest/reveal/input or retirement aborts its
