@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import type { TestState } from "../fixtures/test-state.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
 import { prompt, seed, tool } from "../pages/attention.ts";
+import { noticeCapture, rects, sameRects } from "../pages/notice-geometry.ts";
 
 async function nativeProjectSession(state: TestState) {
   // The ordinary fixture's empty Git repository is native-global. A real root
@@ -42,6 +43,39 @@ async function nativeProjectSession(state: TestState) {
 }
 
 test.use({ profile: "isolated" });
+test("projects.discard-review-keeps-editor-geometry", {
+  tag: ["@projects", "@visual"],
+}, async ({ isolatedState: state, page }) => {
+  const session = await nativeProjectSession(state);
+  await page.setViewportSize({ width: 1360, height: 900 });
+  await openSession(state, page, session.id);
+  for (const [theme, label] of [["otk-dark", "dark"], ["otk-light", "linen"]]) {
+    await state.product("prefs.set", { key: "theme", value: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    await page.locator(".otk-project-chip-trigger").click();
+    await page.getByRole("menuitem", { name: "Edit project", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog");
+    const name = dialog.getByRole("textbox", { name: "Project name" });
+    const close = dialog.getByRole("button", { name: /^Close / });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    await name.fill("Keep this name");
+    const neighbours = [name, close, save];
+    const before = await rects(...neighbours);
+    await noticeCapture(page, `project-settings-editing-${label}`);
+    await close.click();
+    const keep = dialog.getByRole("button", { name: "Keep editing" });
+    await expect(keep).toBeVisible();
+    await noticeCapture(page, `project-settings-discard-${label}`);
+    sameRects(before, await rects(...neighbours));
+    await keep.click();
+    await expect(name).toHaveValue("Keep this name");
+    await close.click();
+    await dialog.getByRole("button", { name: "Discard changes" }).click();
+    await expect(dialog).toBeHidden();
+  }
+});
+
 test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
   tag: ["@projects", "@visual"],
 }, async ({ isolatedState: state, page }, info) => {

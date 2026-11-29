@@ -43,5 +43,19 @@
   color: var(--otk-warning);
 }
 .otk-project-availability {
+  display: grid;
+  block-size: calc(2 * var(--line-ui));
   margin-block: 0 var(--space-3);
+}
+.otk-project-availability p,
+.otk-project-dismiss p {
+  margin: 0;
+}
+.otk-project-dismiss:not(.is-confirming) {
+  visibility: hidden;
+}
+.otk-project-conflict-slot {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  block-size: calc(2 * var(--form-control-size));
 }
