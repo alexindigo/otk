@@ -65,6 +65,8 @@ export interface FormRequest {
   fresh?: boolean;
   /** Stable renderer ownership for a form also projected through the question port. */
   presentation?: "question";
+  /** Handle of the deliberate compatibility projection, when different from id. */
+  questionID?: string;
   owner: FormOwner;
   directory: string;
   title: string;

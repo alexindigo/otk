@@ -506,6 +506,15 @@ it. Policy revisions are separate from `approval.activity` invalidations, which
 name the affected stored session families without carrying transcript or journal
 rows.
 
+With multiple instances, pending request IDs on the wire are opaque handles
+bound to the instance lifetime and the request kind. Reply, reject and cancel
+echo the handle; they never resolve a native ID across backends. The existing ID
+fields keep singleton frames and actions unchanged and avoid repeating owner
+selectors on every client action. A form's optional `questionID` links its
+deliberate compatibility projection without making the two reply handles
+interchangeable. `forms.pending` remains one complete snapshot. Project approval
+RPCs accept an optional `instance` selector; omission uses the default instance.
+
 ## Example
 
 Within the OTK workspace, Deno resolves the package by its name:

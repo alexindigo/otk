@@ -297,3 +297,11 @@ export function questionFields(request: QuestionRequest): FormField[] {
     options: q.options.map((o) => ({ ...o, value: o.label })),
   }));
 }
+
+/** Legacy form-backed questions used the form's own ID. A qualified form and
+ * its compatibility question have separate reply handles. */
+export function formQuestionID(form: FormRequest): string | undefined {
+  return form.presentation === "question" && form.owner.kind === "session"
+    ? form.questionID ?? form.id
+    : undefined;
+}

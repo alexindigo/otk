@@ -8,6 +8,8 @@ import {
   PermissionStore,
   Requests,
   requestsMigrations,
+  SessionOwners,
+  sessionOwnersMigrations,
 } from "@otk/store";
 import type { Harness } from "@otk/harness";
 import {
@@ -25,6 +27,9 @@ import {
   RpcRegistry,
 } from "../../../core/mod.ts";
 import { register as registerPermissions } from "../../../core/features/permissions.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
+import { RequestHandles } from "../../../core/features/request-handles.ts";
 import { fixture } from "../../support/config.ts";
 import { waitFor } from "../../support/opencode.ts";
 import { cfg } from "./support.ts";
@@ -110,6 +115,189 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 
+test("permissions v3 upgrades project choices to host alone without rewriting activity", async () => {
+  const root = await fixture();
+  const legacy = new OtkDb(root, [{
+    ...permissionMigrations,
+    migrations: permissionMigrations.migrations.slice(0, 3),
+  }], { busyms: 5000 });
+  legacy.connection.exec(`
+    INSERT INTO permission_project VALUES ('p',1), ('off',0);
+    INSERT INTO permission_auto VALUES ('tstv1-root');
+    INSERT INTO permission_ask VALUES ('tstv1-other');
+    INSERT INTO permission_activity(session,request_id,request,reply,source,owner,time,outcome,rule) VALUES
+      ('tstv1-root','same','{}','once','auto','tstv1-root',1,'confirmed',NULL),
+      ('tstv1-other','same','{}','once','auto',NULL,2,'started','{"scope":"project","id":"p","enabled":true}');
+    INSERT INTO permission_activity_family VALUES ('tstv1-root',1),('tstv1-other',2);
+  `);
+  const tables = [
+    "permission_auto",
+    "permission_ask",
+    "permission_activity",
+    "permission_activity_family",
+  ];
+  const read = (db: OtkDb) =>
+    tables.map((table) =>
+      db.connection.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()
+    );
+  const before = read(legacy);
+  legacy.close();
+  const db = new OtkDb(root, [permissionMigrations], { busyms: 5000 });
+  try {
+    assertEquals(read(db), before);
+    assertEquals(
+      db.connection.prepare("SELECT * FROM permission_project ORDER BY project")
+        .all().map((row) => ({ ...row })),
+      [
+        { instance: "host", project: "off", enabled: 0 },
+        { instance: "host", project: "p", enabled: 1 },
+      ],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("equal native projects and permission IDs keep D90 precedence and independent replies across a reconnect", async () => {
+  const root = await fixture();
+  const db = new OtkDb(root, [permissionMigrations, sessionOwnersMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db);
+  const index = new IndexStore();
+  const owners = new OwnershipMap(new SessionOwners(db), () => {});
+  const replied: unknown[][] = [];
+  const hostID = "tstv1-host", otherID = "tstv1-other";
+  const hostPending = deferred<PermissionRequest[]>();
+  const hostEntered = deferred<void>();
+  function harness(id: string, projectRoot: string): Harness {
+    const instance = backend({
+      listPermissions: () => {
+        if (id === hostID) {
+          hostEntered.resolve();
+          return hostPending.promise;
+        }
+        return Promise.resolve([request("same", id)]);
+      },
+      replyPermission: (reply) => {
+        replied.push([id, reply.requestID, reply.reply]);
+        return Promise.resolve();
+      },
+    });
+    return {
+      ...instance,
+      capabilities: {
+        ...instance.capabilities,
+        projectEdit: {
+          read: (directory: string) => {
+            assertEquals(directory, projectRoot);
+            return Promise.resolve({
+              directory,
+              projectID: "p",
+              values: { name: "", color: "", icon: "", startScript: "" },
+              fields: [],
+              colors: [],
+              hints: [],
+            });
+          },
+          prepare: () =>
+            Promise.reject(new Error("No native edits in this fixture")),
+        },
+      },
+    };
+  }
+  const host = harness(hostID, "/host"), other = harness(otherID, "/other");
+  const instances = new InstanceRegistry({ id: "host", kind: "test" }, host);
+  const peer = instances.add({ id: "other", kind: "test" }, other);
+  index.bindProjectOwners(owners, "host");
+  const feature = new PermissionFeature(store, index, undefined, instances);
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(instances, owners);
+  feature.register(rpc);
+  registerPermissions(
+    rpc,
+    host,
+    (input, operation) => feature.reply(input, operation),
+    new RequestHandles(instances),
+  );
+  try {
+    owners.scope(instances.default.publication()).claim(hostID);
+    owners.scope(peer.publication()).claim(otherID);
+    index.upsert({
+      ...entry(hostID),
+      directory: "/host",
+      attention: { ...entry(hostID).attention, permissions: 1 },
+    });
+    index.upsert({
+      ...entry(otherID),
+      directory: "/other",
+      attention: { ...entry(otherID).attention, permissions: 1 },
+    });
+    const hostTarget = { directory: "/host", projectID: "p" };
+    const otherTarget = {
+      directory: "/other",
+      projectID: "p",
+      instance: "other",
+    };
+    await rpc.dispatch("permission.project.set", {
+      ...hostTarget,
+      enabled: true,
+      expected: false,
+    });
+    assertEquals(await rpc.dispatch("permission.project.get", otherTarget), {
+      enabled: false,
+    });
+    assertEquals(feature.decision(otherID), {
+      scope: "default",
+      enabled: false,
+    });
+    feature.instanceConnection("host", "connected");
+    await hostEntered.promise;
+    feature.instanceConnection("host", "reconnecting");
+    feature.instanceConnection("other", "connected");
+    store.setAuto(otherID, false);
+    await rpc.dispatch("permission.project.set", {
+      ...otherTarget,
+      enabled: true,
+      expected: false,
+    });
+    assertEquals(feature.decision(otherID), {
+      scope: "session",
+      id: otherID,
+      enabled: false,
+    });
+    assertEquals(replied, []);
+    store.setAuto(otherID, null);
+    await waitFor(
+      () => Promise.resolve(store.confirmed(otherID, "same")),
+      Boolean,
+    );
+    feature.instanceConnection("host", "connected");
+    hostPending.resolve([request("same", hostID)]);
+    await waitFor(
+      () => Promise.resolve(store.confirmed(hostID, "same")),
+      Boolean,
+    );
+    assertEquals(replied, [[otherID, "same", "once"], [
+      hostID,
+      "same",
+      "once",
+    ]]);
+    for (const id of [hostID, otherID]) {
+      const [row] = store.list([id], undefined, 2);
+      assertEquals(row.requestID, "same");
+      assertEquals(
+        row.rule,
+        JSON.stringify({ scope: "project", id: "p", enabled: true }),
+      );
+    }
+  } finally {
+    hostPending.resolve([]);
+    feature.close();
+    db.close();
+  }
+});
+
 test("approval v2 state upgrades without converting missing choices to explicit asks", async () => {
   const root = await fixture();
   const legacy = new OtkDb(root, [{
@@ -183,9 +371,9 @@ test("approval v2 state upgrades without converting missing choices to explicit 
     assertEquals(activity.entries[0].rule, rule);
     assertEquals(activity.entries[1].owner, "tstv1-root");
     assert(!Object.hasOwn(activity.entries[1], "rule"));
-    store.setProject("p", true);
-    store.setProject("other", false);
-    store.setProject("global", true);
+    store.setProject("host", "p", true);
+    store.setProject("host", "other", false);
+    store.setProject("host", "global", true);
     const decision = (id: string) => feature.decision(`tstv1-${id}`);
     assertEquals(decision("helper"), {
       scope: "session",
