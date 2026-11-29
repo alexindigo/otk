@@ -15,8 +15,13 @@ Deno.test("toggle consumers cannot acquire selection marks; shared checkboxes an
   const read = (path: string) =>
     Deno.readTextFile(new URL(`../${path}`, import.meta.url));
   const auto = await read("features/prompt/approvals.tsx");
-  assert(auto.includes("...toggle({"));
-  assert(!/selection\(|SelectionContent|data-otk-selection/.test(auto));
+  const trigger = auto.match(/<Menu\b[\s\S]*?tooltip=/)?.[0];
+  assert(trigger);
+  assert(trigger.includes("triggerOn={on()}"));
+  assert(!/selection\(|SelectionContent|data-otk-selection/.test(trigger));
+  const disclosure = await read("components/Disclosure.tsx");
+  assert(/\.\.\.toggle\(\{\s*on: props\.popup\?\.on/.test(disclosure));
+  assertEquals(toggle({ class: "disclosure" }), { class: "disclosure" });
   const controls = await read("components/PreferenceControls.tsx");
   const binary = controls.match(
     /<label class="otk-preference-toggle">[\s\S]*?<\/label>/,

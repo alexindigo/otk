@@ -37,7 +37,8 @@ Deno.test("checkout anchors and legacy helper records cannot partition a task", 
   assertEquals(owner.node("leaf")?.taskID, "task");
   assertEquals(owner.members("task"), ["root", "child", "leaf"]);
   assertEquals(owner.members("near"), []);
-  assertEquals(owner.owner("leaf", new Set(["root"])), "root");
+  assertEquals(owner.identity("leaf")?.parentID, "child");
+  assertEquals(owner.identity("root")?.parentID, undefined);
   assertEquals(owner.ancestors("leaf"), ["child", "root"]);
 });
 

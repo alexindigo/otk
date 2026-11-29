@@ -2,11 +2,12 @@
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { TestState } from "../fixtures/test-state.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
+import { prompt, seed, tool } from "../pages/attention.ts";
 
 async function nativeProjectSession(state: TestState) {
   // The ordinary fixture's empty Git repository is native-global. A real root
@@ -31,9 +32,13 @@ async function nativeProjectSession(state: TestState) {
     lease: state.lease.lease,
     target: "sidecar",
   });
-  return await state.native<{ id: string }>("/session", "POST", {
-    title: "Project settings fixture",
-  });
+  return await state.native<{ id: string; nativeID: string }>(
+    "/session",
+    "POST",
+    {
+      title: "Project settings fixture",
+    },
+  );
 }
 
 test.use({ profile: "isolated" });
@@ -66,7 +71,7 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
   });
   await expect(settings).toBeVisible();
   await expect(settings.getByText("Auto-accept permissions", { exact: true }))
-    .toHaveCount(0);
+    .toBeVisible();
   await settings.getByRole("textbox", { name: "Project name", exact: true })
     .fill("WP9 Native Project");
   await settings.getByRole("button", { name: "Blue color", exact: true })
@@ -190,6 +195,168 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
     (await state.product("project.settings", { directory: state.directory }))
       .values
   ).toEqual(original.values);
+});
+
+test("projects.auto-accept-defers-to-native-and-session-rules", {
+  tag: ["@projects", "@attention"],
+}, async ({ isolatedState: state, page }, info) => {
+  const shellRules = {
+    "*": "ask",
+    "printf native-block*": "deny",
+    "printf native-allow*": "allow",
+  };
+  const v2 = state.controller.info!.version === "2.2.6";
+  await writeFile(
+    join(state.directory, "opencode.json"),
+    JSON.stringify(
+      v2
+        ? {
+          permissions: Object.entries(shellRules).map(([resource, effect]) => ({
+            action: "shell",
+            resource,
+            effect,
+          })),
+        }
+        : { permission: { bash: shellRules } },
+    ),
+  );
+  const root = await nativeProjectSession(state);
+  await state.product("project.update", {
+    ...await state.product("project.settings", { directory: state.directory }),
+    patch: { name: "Release tools" },
+  });
+  const other = await seed(state, "Manual release check");
+  const helper = await seed(state, "Release helper", other.id);
+  const traffic = await wire(page);
+  await openSession(state, page, root.id);
+  await page.locator(".otk-project-chip-trigger").click();
+  await page.getByRole("menuitem", { name: "Edit project", exact: true })
+    .click();
+  const settings = page.getByRole("dialog");
+  const projectPolicy = settings.getByRole("switch", {
+    name: "Auto-accept permissions",
+  });
+  await expect(projectPolicy).not.toBeChecked();
+  await projectPolicy.click();
+  await settings.getByRole("button", { name: "Save changes" }).click();
+  await expect(settings.getByRole("button", { name: "Save changes" }))
+    .toBeDisabled();
+  await expect(projectPolicy).toBeChecked();
+  const geometry = await projectPolicy.evaluate((input) => {
+    const mark = input.getBoundingClientRect();
+    const text = input.closest("label")!.querySelector(".otk-control-label")!
+      .getBoundingClientRect();
+    return {
+      gap: text.left - mark.right,
+      center: Math.abs(text.top + text.height / 2 - mark.top - mark.height / 2),
+    };
+  });
+  expect(geometry.gap).toBeGreaterThan(0);
+  expect(geometry.center).toBeLessThanOrEqual(1);
+  const capture = async (stage: string) => {
+    if (process.env.OTK_CAPTURE_PROJECT_AUTO !== "1") return;
+    for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
+      await state.product("prefs.set", { key: "theme", value: theme });
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        theme,
+      );
+      await page.screenshot({
+        path: info.outputPath(`auto-accept-${stage}-${theme}.png`),
+        animations: "disabled",
+        fullPage: true,
+      });
+    }
+  };
+  await page.mouse.move(0, 0);
+  await capture("project");
+  await settings.getByRole("button", { name: /^Close / }).click();
+  const shield = page.locator(".otk-auto-approve-toggle");
+  await expect(shield).toHaveAttribute("aria-pressed", "true");
+  const run = async (name: string) => {
+    await tool(state, "bash", {
+      command: `printf ${name} > ${name}.txt`,
+      description: name,
+    });
+    await state.queue([`${name} complete`]);
+    await prompt(page, `Run ${name}`);
+  };
+  const contents = (name: string) =>
+    readFile(join(state.directory, `${name}.txt`), "utf8").catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+  const completed = async (session: { nativeID: string }, name: string) => {
+    await expect(page.locator("[data-role=assistant] .otk-text").last())
+      .toHaveText(`${name} complete`);
+    await expect.poll(async () =>
+      (await state.native<Record<string, unknown>>("/session/status"))[
+        session.nativeID
+      ]
+    ).toBeUndefined();
+  };
+  await run("project-approved");
+  await completed(root, "project-approved");
+  expect(await contents("project-approved")).toBe("project-approved");
+  await page.locator('[data-panel-view="activity"]').click();
+  const activity = page.locator(".otk-permission-activity");
+  await expect(activity).toContainText("project-approved.txt");
+  await expect(activity).toContainText("Project auto-accept");
+  await page.mouse.move(0, 0);
+  await capture("history");
+  await run("native-block");
+  await completed(root, "native-block");
+  expect(await contents("native-block")).toBeNull();
+  await run("native-allow");
+  await completed(root, "native-allow");
+  expect(await contents("native-allow")).toBe("native-allow");
+  await expect(activity.locator("[data-activity]")).toHaveCount(1);
+  expect(
+    traffic.sent.filter(({ frame }) => frame.method === "permission.reply"),
+  ).toHaveLength(0);
+
+  await openSession(state, page, other.id);
+  await expect(shield).toHaveAttribute("aria-pressed", "true");
+  await shield.click();
+  await page.getByRole("menuitem", { name: "Always ask" }).click();
+  await expect(shield).toHaveAttribute("aria-pressed", "false");
+  const ask = async (session: typeof other, name: string) => {
+    await run(name);
+    const dock = page.locator(".otk-permission-dock");
+    await expect(dock).toContainText(`${name}.txt`);
+    await expect(page.locator(`[data-crumb="${session.id}"] .otk-status-light`))
+      .toHaveAttribute("data-state", "blocked");
+    expect(await contents(name)).toBeNull();
+    await dock.getByRole("button", { name: "Allow once", exact: true }).click();
+    await completed(session, name);
+    expect(await contents(name)).toBe(name);
+  };
+  await ask(other, "session-asks");
+  await openSession(state, page, helper.id);
+  await expect(shield).toHaveAttribute("aria-pressed", "false");
+  // Prompt the helper natively; the composer initially keeps helpers collapsed.
+  await tool(state, "bash", {
+    command: "printf helper-asks > helper-asks.txt",
+    description: "helper-asks",
+  });
+  await state.queue(["helper-asks complete"]);
+  await state.product("session.prompt", {
+    sessionID: helper.id,
+    parts: [{ kind: "text", text: "Run helper-asks" }],
+    mode: "normal",
+  });
+  await expect(page.locator(".otk-permission-dock")).toContainText(
+    "helper-asks.txt",
+  );
+  await expect(page.locator(`[data-crumb="${helper.id}"] .otk-status-light`))
+    .toHaveAttribute("data-state", "blocked");
+  expect(await contents("helper-asks")).toBeNull();
+  await page.locator(".otk-permission-dock").getByRole("button", {
+    name: "Allow once",
+    exact: true,
+  }).click();
+  await completed(helper, "helper-asks");
+  expect(await contents("helper-asks")).toBe("helper-asks");
 });
 
 // The lease's native registration belongs to this isolated test stack. Use its

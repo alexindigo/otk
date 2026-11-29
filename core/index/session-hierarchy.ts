@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  autoApproveOwner,
   type HierarchySession,
   MAX_SESSION_LIST_SIZE,
   projectSessionHierarchy,
@@ -71,8 +70,8 @@ export class SessionHierarchy {
   ancestors(id: string): string[] {
     return sessionAncestors(id, (id) => this.#entries.get(id));
   }
-  owner(id: string, enabled: ReadonlySet<string>): string | undefined {
-    return autoApproveOwner(id, [...enabled], (id) => this.#entries.get(id));
+  identity(id: string): HierarchySession | undefined {
+    return this.#entries.get(id);
   }
   #nodes(): ReadonlyMap<string, SessionHierarchyNode> {
     if (this.#identityRevision !== this.#identity.revision) {

@@ -714,6 +714,10 @@ export async function collections456(input: Inputs) {
             const toggle = page.locator(".otk-auto-approve-toggle");
             if (await toggle.getAttribute("aria-pressed") !== String(on)) {
               await toggle.click();
+              await page.getByRole("menuitem", {
+                name: on ? "Auto-accept" : "Always ask",
+                exact: true,
+              }).click();
             }
             await prompt.click();
             await expect(toggle).toHaveAttribute("aria-pressed", String(on));
