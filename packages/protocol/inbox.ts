@@ -184,6 +184,8 @@ export interface ProjectTopology {
   repoID: string;
   /** Identity owner's group key. Legacy/injected topology can omit it. */
   group?: string;
+  /** Instance-qualified native group when the legacy repository ID is insufficient. */
+  nativeGroup?: string;
   /** The project's anchor, or `UNKNOWN_REPOSITORY`. */
   canonicalRoot: string;
   leafDirectory: string;
@@ -193,7 +195,8 @@ export interface ProjectTopology {
 export const projectTopologyGroup = (
   topology?: ProjectTopology,
 ): string | undefined =>
-  topology && (topology.group ?? `repo:${topology.repoID}`);
+  topology && (remoteProjectGroup(topology) ?? topology.nativeGroup ??
+    `repo:${topology.repoID}`);
 export const remoteProjectGroup = (
   topology?: ProjectTopology,
 ): string | undefined =>

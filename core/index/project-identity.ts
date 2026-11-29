@@ -32,6 +32,9 @@ interface IdentityRecord extends CheckoutRecord {
   /** Live coverage cannot survive restart as authority for absence. */
   inventory: "current" | "unknown";
 }
+export const nativeProjectKey = (instance: string, id: string): string =>
+  JSON.stringify([instance, id]);
+const instanceSourcePrefix = "instance:";
 type RemoteGroup = {
   key: string;
   anchor: string;
@@ -78,6 +81,8 @@ export class ProjectIdentity {
         anchors?: readonly CheckoutRemoteAnchor[],
       ): void;
     },
+    /** Only this instance can supply the unqualified, pre-registry history. */
+    readonly legacyInstance = "",
   ) {
     for (const r of history?.list() ?? []) {
       this.#records.set(key(r), {
@@ -109,6 +114,28 @@ export class ProjectIdentity {
     ).groups;
     this.#index();
   }
+  #source(instance: string, source: string): string {
+    return instance === this.legacyInstance &&
+        !source.startsWith(instanceSourcePrefix)
+      ? source
+      : instanceSourcePrefix + nativeProjectKey(instance, source);
+  }
+  #contributor(source: string): [instance: string, native: string] {
+    if (source.startsWith(instanceSourcePrefix)) {
+      try {
+        const parts = JSON.parse(source.slice(instanceSourcePrefix.length));
+        if (
+          Array.isArray(parts) && parts.length === 2 &&
+          parts.every((v) => typeof v === "string")
+        ) {
+          return [parts[0], parts[1]];
+        }
+      } catch {
+        // Old sources are opaque strings, not necessarily qualified keys.
+      }
+    }
+    return [this.legacyInstance, source];
+  }
   records(): CheckoutRecord[] {
     return structuredClone([...this.#records.values()]);
   }
@@ -116,9 +143,11 @@ export class ProjectIdentity {
     directory: string,
     repoID: string,
     recordedRoot?: string,
+    instance = this.legacyInstance,
   ): IdentityChange {
     const rows = [...this.#records.values()].filter((r) =>
-      this.#sources.has(r.source) && r.repoID === repoID
+      this.#sources.has(r.source) && r.repoID === repoID &&
+      this.#contributor(r.source)[0] === instance
     );
     if (!rows.length || new Set(rows.map((r) => r.source)).size !== 1) {
       return unchanged();
@@ -128,7 +157,8 @@ export class ProjectIdentity {
       previous &&
       (recordedRoot === undefined || previous.leafDirectory === recordedRoot)
     ) return unchanged();
-    const leafDirectory = recordedRoot ?? this.leaf(directory, repoID);
+    const leafDirectory = recordedRoot ??
+      this.leaf(directory, repoID, instance);
     const known = rows.find((r) => r.leafDirectory === leafDirectory);
     const { repository: _, ...base } = rows[0];
     const record: IdentityRecord = {
@@ -150,13 +180,19 @@ export class ProjectIdentity {
       this.#authoritative,
     );
   }
-  learn(seeds: readonly ProjectSeed[]): IdentityChange {
+  learn(
+    seeds: readonly ProjectSeed[],
+    instance = this.legacyInstance,
+  ): IdentityChange {
     const records = new Map(this.#records);
     const current = new Map(this.#current);
     const reported = new Map<string, Set<string>>();
     for (const seed of seeds) {
       for (const fact of seed.identities ?? []) {
-        const scope = JSON.stringify([fact.source, seed.directory]);
+        const scope = JSON.stringify([
+          this.#source(instance, fact.source),
+          seed.directory,
+        ]);
         const owners = reported.get(scope) ?? new Set<string>();
         owners.add(fact.repoID);
         reported.set(scope, owners);
@@ -167,10 +203,16 @@ export class ProjectIdentity {
     for (const [scope, owners] of reported) current.set(scope, owners);
     const sources = new Set(
       seeds.flatMap((seed) =>
-        seed.identities?.map((fact) => fact.source) ?? []
+        seed.identities?.map((fact) => this.#source(instance, fact.source)) ??
+          []
       ),
     );
-    const selected = sources.size ? sources : new Set(this.#sources);
+    const selected = new Set(
+      [...this.#sources].filter((source) =>
+        !sources.size || this.#contributor(source)[0] !== instance
+      ),
+    );
+    for (const source of sources) selected.add(source);
     const put = (r: IdentityRecord) => {
       const k = key(r);
       const before = records.get(k);
@@ -198,7 +240,9 @@ export class ProjectIdentity {
       const facts = seed.identities ??
         (seed.topology &&
             ![...records.values()].some((r) =>
-              r.scope === seed.directory && r.source !== "injected"
+              r.scope === seed.directory &&
+              this.#contributor(r.source)[0] === instance &&
+              r.source !== this.#source(instance, "injected")
             )
           ? [{
             source: "injected",
@@ -208,9 +252,10 @@ export class ProjectIdentity {
           }]
           : []);
       for (const fact of facts) {
-        selected.add(fact.source);
+        const source = this.#source(instance, fact.source);
+        selected.add(source);
         const same = [...records.values()].filter((r) =>
-          r.source === fact.source && r.repoID === fact.repoID
+          r.source === source && r.repoID === fact.repoID
         );
         const canonicalRoot = fact.canonicalRoot ?? same[0]?.canonicalRoot ??
           "";
@@ -229,7 +274,7 @@ export class ProjectIdentity {
         }
         const previous = records.get(
           key({
-            source: fact.source,
+            source,
             repoID: fact.repoID,
             scope: seed.directory,
           }),
@@ -256,7 +301,7 @@ export class ProjectIdentity {
           same.find((r) => r.leafDirectory === leafDirectory)?.kind ??
           (leafDirectory === canonicalRoot ? "checkout" : "unknown");
         put({
-          source: fact.source,
+          source,
           repoID: fact.repoID,
           scope: seed.directory,
           canonicalRoot,
@@ -276,7 +321,10 @@ export class ProjectIdentity {
       // Legacy null means loss of inventory, not loss of a durable native edge.
       if (seed.topology === null && !seed.identities) {
         for (const r of records.values()) {
-          if (r.scope === seed.directory) {
+          if (
+            r.scope === seed.directory &&
+            this.#contributor(r.source)[0] === instance
+          ) {
             put({
               ...r,
               availability: "unknown",
@@ -287,9 +335,15 @@ export class ProjectIdentity {
       }
     }
     for (const [checkout, fact] of evidence) {
-      const repository = recordedRepository(records, checkout, fact);
+      const owned = [...records.values()].filter((r) =>
+        this.#contributor(r.source)[0] === instance
+      );
+      const repository = recordedRepository(owned, checkout, fact);
       for (const [k, r] of records) {
-        if (r.leafDirectory !== checkout) continue;
+        if (
+          r.leafDirectory !== checkout ||
+          this.#contributor(r.source)[0] !== instance
+        ) continue;
         const next: IdentityRecord = {
           ...r,
           repository,
@@ -394,7 +448,7 @@ export class ProjectIdentity {
         !(r.repository && targetChanges.has(r.repository)) &&
         !affectedScopes.has(JSON.stringify([r.source, r.scope]))
       ) continue;
-      repos.add(r.repoID);
+      repos.add(nativeProjectKey(this.#contributor(r.source)[0], r.repoID));
       for (const directory of [r.scope, r.leafDirectory, r.canonicalRoot]) {
         if (directory) directories.add(directory);
       }
@@ -500,9 +554,16 @@ export class ProjectIdentity {
     }
     return { groups, anchors };
   }
-  leaf(directory: string, repoID?: string): string {
+  /** Unqualified paths use only exact, unambiguous shared checkout evidence. */
+  leaf(
+    directory: string,
+    repoID?: string,
+    instance = repoID === undefined ? undefined : this.legacyInstance,
+  ): string {
+    const relevant = (r: IdentityRecord) =>
+      instance === undefined || this.#contributor(r.source)[0] === instance;
     const rows = (this.#scopes.get(directory) ?? []).filter((r) =>
-      repoID === undefined || r.repoID === repoID
+      relevant(r) && (repoID === undefined || r.repoID === repoID)
     );
     const roots = new Set(rows.map((r) => r.leafDirectory));
     if (roots.size === 1) return [...roots][0];
@@ -510,7 +571,8 @@ export class ProjectIdentity {
     // A live metadata scope can arrive before its grouped seed. Only this owner
     // may use native-qualified learned boundaries; clients use exact projection.
     return [...this.#records.values()].filter((r) =>
-      this.#sources.has(r.source) && r.repoID === repoID && r.proven &&
+      relevant(r) && this.#sources.has(r.source) && r.repoID === repoID &&
+      r.proven &&
       within(directory, r.leafDirectory)
     ).sort((a, b) => b.leafDirectory.length - a.leafDirectory.length)[0]
       ?.leafDirectory ?? directory;
@@ -528,12 +590,17 @@ export class ProjectIdentity {
         : this.#leaves.get(root)?.length
         ? this.#leaves.get(root)!
         : rows;
-      const repoID = owners.map((r) => r.repoID).sort()[0];
+      const owner = [...owners].sort((a, b) =>
+        (a.repoID < b.repoID ? -1 : a.repoID > b.repoID ? 1 : 0) ||
+        this.#ownerOrder(a, b)
+      )[0];
+      const repoID = owner.repoID;
       const group = this.#groups.get(root);
       const parent = group?.anchor ?? root;
       return {
         repoID,
         group: group?.key ?? `repo:${repoID}`,
+        ...this.#nativeTopology(owner),
         canonicalRoot: parent,
         leafDirectory: directory,
         ...(parent === directory || parent === UNKNOWN_REPOSITORY
@@ -541,20 +608,50 @@ export class ProjectIdentity {
           : { parentDirectory: parent }),
       };
     }
-    const owners = new Set(
-      rows.map((r) => JSON.stringify([r.source, r.repoID, r.canonicalRoot])),
-    );
-    if (owners.size !== 1) return;
-    const r = rows[0];
+    // Independent contributors may describe the same checkout, but an
+    // ambiguous native parent is not proof to merge physical directories.
+    if (!rows.length || new Set(rows.map((r) => r.canonicalRoot)).size !== 1) {
+      return;
+    }
+    const contributors = new Map<string, string>();
+    for (const row of rows) {
+      const instance = this.#contributor(row.source)[0];
+      const native = nativeProjectKey(row.source, row.repoID);
+      const before = contributors.get(instance);
+      if (before && before !== native) return;
+      contributors.set(instance, native);
+    }
+    const canonical = rows[0].canonicalRoot;
+    const canonicalRows = this.#leaves.get(canonical);
+    const r = [
+      ...canonicalRows?.filter((r) => r.canonicalRoot === canonical) ?? [],
+      ...rows,
+    ]
+      .sort((a, b) => this.#ownerOrder(a, b))[0];
     if (!r.canonicalRoot) return;
     return {
       repoID: r.repoID,
       group: `repo:${r.repoID}`,
+      ...this.#nativeTopology(r),
       canonicalRoot: r.canonicalRoot,
       leafDirectory: directory,
       ...(directory === r.canonicalRoot
         ? {}
         : { parentDirectory: r.canonicalRoot }),
+    };
+  }
+  #ownerOrder(a: IdentityRecord, b: IdentityRecord): number {
+    const [left] = this.#contributor(a.source),
+      [right] = this.#contributor(b.source);
+    return Number(right === this.legacyInstance) -
+        Number(left === this.legacyInstance) ||
+      left.localeCompare(right) || a.repoID.localeCompare(b.repoID) ||
+      a.source.localeCompare(b.source);
+  }
+  #nativeTopology(row: IdentityRecord): Pick<ProjectTopology, "nativeGroup"> {
+    const [instance] = this.#contributor(row.source);
+    return instance === this.legacyInstance ? {} : {
+      nativeGroup: `instance:${nativeProjectKey(instance, row.repoID)}`,
     };
   }
   owner(directory: string): string | undefined {
@@ -592,7 +689,7 @@ export class ProjectIdentity {
   }
   memberships(directory: string) {
     return (this.#leaves.get(directory) ?? []).map((r) => ({
-      source: r.source,
+      source: this.#contributor(r.source)[1],
       repoID: r.repoID,
       directory: r.scope,
       leafDirectory: r.leafDirectory,
@@ -624,12 +721,11 @@ export class ProjectIdentity {
  * affiliation records, then `<repo>.<name>` naming of an existing repository.
  */
 function recordedRepository(
-  records: ReadonlyMap<string, CheckoutRecord>,
+  rows: readonly CheckoutRecord[],
   checkout: string,
   fact: NonNullable<ProjectIdentityFact["repository"]>,
 ): string {
   if (fact.present && fact.root) return fact.root;
-  const rows = [...records.values()];
   const sole = (values: (string | undefined)[]) => {
     const set = new Set(values.filter((v): v is string => !!v));
     return set.size === 1 ? [...set][0] : undefined;
