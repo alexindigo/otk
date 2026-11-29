@@ -355,7 +355,7 @@ staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
 including plain feature helpers and their direct re-exports. Tests, declaration
 files and generated/vendor artifacts are not view consumers. The checked-in
 `mode` is `report` for rollout: findings are not exemptions or a saved baseline.
-Parse and inventory failures and S8/S9 findings are errors in both modes.
+Parse and inventory failures and S8/S9/S11 findings are errors in both modes.
 
 The seven checks cover copied domain state, raw evidence, event-driven mutation,
 duplicated semantic derivation, unmanaged layout, unmanaged browser lifetimes,
@@ -382,6 +382,13 @@ a reversible local write driving the same region even without ARIA. Tab and
 scrollbar relationships and the search combobox's bound Popover publication are
 not alternative fold triggers. The stage fixture covers bad bytes in a new and a
 renamed file and confirms clean staged bytes are used despite unstaged edits.
+
+S11 (`no-editable-placeholder-content`, D85) keeps placeholder markup and
+authored hint text out of `contenteditable` subtrees, including non-editable
+descendants. Use the shared `EditorPlaceholder` sibling projection of the editor
+owner's empty fact and provide the textbox's accessible hint as
+`aria-describedby`. Native fields use their built-in `placeholder` attribute
+without copying the hint into `value` or children.
 
 See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
 for the repo-local installer and report command.

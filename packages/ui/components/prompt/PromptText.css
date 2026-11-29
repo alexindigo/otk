@@ -5,21 +5,14 @@
   inline-size: 100%;
   min-height: var(--prompt-input-min-height);
   max-height: var(--prompt-input-max-height);
-  font: 400 var(--text-prose)/var(--line-prose) var(--font-ui);
   background: transparent;
   resize: none;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 .otk-prompt-input[data-otk-focus="content"]:focus-visible {
   outline: var(--prompt-input-outline, 2px solid var(--control-focus));
 }
-.otk-prompt-input[data-placeholder]::before {
-  content: attr(data-placeholder);
-  color: var(--otk-fg-2);
-  pointer-events: none;
-}
-/* Only the draft, not the wrapped placeholder, can grow the composer. */
-.otk-prompt-input[data-placeholder] {
-  block-size: var(--prompt-input-min-height);
+.otk-prompt-text {
+  font: 400 var(--text-prose)/var(--line-prose) var(--font-ui);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
