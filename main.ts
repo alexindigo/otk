@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl } from "@std/path";
-import type { SessionIndexView } from "@otk/harness";
 import {
   config as loadConfig,
   type CoreServer,
   type DiagnosticSink,
   InstanceRegistry,
   isCancellation,
-  latestTerminal,
   type ServiceConfig,
 } from "./core/mod.ts";
 import { readProgramContainer, startApplication } from "./application.ts";
@@ -20,8 +18,7 @@ import { createOpencodeV1Upgrade } from "./core/features/session-ids.ts";
 import { createOpencodeV2Upgrade } from "./core/features/opencode-v2-upgrade.ts";
 import { StreamBuffers } from "@otk/content";
 import { IndexStore } from "./core/index/store.ts";
-import { DigestBridge } from "./core/digest/bridge.ts";
-import { digestProgressSource } from "./core/features/digest-progress.ts";
+import { InstanceDigest } from "./core/digest/runtime.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
@@ -44,21 +41,6 @@ export function config(): ServiceConfig {
     overlayPath: fromFileUrl(new URL("./config/otk.toml", import.meta.url)),
     env: Deno.env.toObject(),
   });
-}
-/** Turn detail stays in the digest store; a view lease loads it by key. */
-function leaseTurnDetail(
-  index: IndexStore,
-  digest: DigestBridge,
-  diagnostic: DiagnosticSink,
-  signal = new AbortController().signal,
-): void {
-  index.turnLoader = (id) => {
-    void digest.hydrate([id], signal, true).catch((error) => {
-      if (!isCancellation(error)) {
-        diagnostic("warn", "session digest", error);
-      }
-    });
-  };
 }
 export async function start(
   cfg: ServiceConfig,
@@ -102,72 +84,23 @@ export async function start(
       ? instance.docker
       : undefined;
     const index = new IndexStore(diagnostics?.section);
-    let published: SessionIndexView;
-    const digest = new DigestBridge({
-      reads: opencodeV2ReadCodecs,
-      statePath: instance.digestStatePath,
-      provider: "opencode-v2-server",
-      native: {
-        serviceFile: native.serviceFile,
-        db: native.db,
-        requestms: cfg.harness.requestms,
-        attachments: cfg.attachments,
+    const digest = new InstanceDigest(
+      instance,
+      {
+        reads: opencodeV2ReadCodecs,
+        provider: "opencode-v2-server",
+        native: {
+          serviceFile: native.serviceFile,
+          db: native.db,
+          requestms: cfg.harness.requestms,
+          attachments: cfg.attachments,
+        },
+        policy: cfg.digest,
+        keepNewerMetadata: true,
       },
-      policy: cfg.digest,
-      section: diagnostics?.section,
-      pressure: diagnostics?.pressure,
-      admission: diagnostics?.admission,
-      metadata: (entries) => {
-        for (const entry of entries) {
-          const current = published.getMetadata(entry.id);
-          published.upsertMetadata(
-            current && current.timeUpdated > entry.timeUpdated
-              ? {
-                ...current,
-                activity: {
-                  ...current.activity,
-                  delivered: entry.activity?.delivered,
-                },
-              }
-              : current
-              ? {
-                ...entry,
-                status: current.status,
-                retry: current.retry,
-                attention: current.attention,
-                activityAuthority: current.activityAuthority,
-                activity: {
-                  ...entry.activity,
-                  ...current.activity,
-                  ...latestTerminal(entry.activity, current.activity),
-                  delivered: entry.activity?.delivered,
-                },
-              }
-              : entry,
-          );
-        }
-      },
-      publish: ({ sessionID, revision, delta }) => {
-        published.applyDigest({ id: sessionID, revision, ...delta });
-      },
-      unready: (keys) => {
-        for (const id of keys) {
-          const entry = published.get(id);
-          if (entry) {
-            const { turns: _turns, ...summary } = entry.digest;
-            published.applyDigest({
-              id,
-              revision: summary.revision,
-              summary: { ...summary, refreshing: true, stale: true },
-              turns: { upsert: {}, remove: [] },
-              deleted: entry.deleted ?? null,
-            });
-          }
-        }
-      },
-      diagnostic: (error) => diagnostic("warn", "session digest", error),
-    });
-    leaseTurnDetail(index, digest, diagnostic, signal);
+      diagnostic,
+      diagnostics,
+    );
     let dispatchReportAt = 0;
     const makeInner = () =>
       new OpencodeV2ServerAdapter(
@@ -180,18 +113,18 @@ export async function start(
           attachments: cfg.attachments,
         },
         "initialService" in native ? native.initialService : undefined,
-        (error) => diagnostic("warn", "opencode V2", error),
+        (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),
         fetch,
-        digest,
+        digest.bridge,
         (pressure) => {
-          diagnostics?.dispatch?.(pressure);
+          diagnostics?.dispatch?.(pressure, instance.id);
           diagnostics?.section(
             `native:dispatch:${pressure.activeType ?? "idle"}`,
             pressure.handlerMs,
           );
           if (Date.now() - dispatchReportAt >= 10_000) {
             dispatchReportAt = Date.now();
-            diagnostic("info", "native dispatch", pressure);
+            diagnostic("info", `native dispatch (${instance.id})`, pressure);
           }
         },
       );
@@ -208,6 +141,7 @@ export async function start(
     const instances = new InstanceRegistry(
       instance,
       dockerBackend ?? makeInner(),
+      digest,
     );
     return await startApplication(
       cfg,
@@ -218,18 +152,11 @@ export async function start(
         programContainers,
         signal,
         index,
-        bindDigestIndex: (view) => published = view,
-        interactive: (owner, active) => digest.interactive(owner, active),
-        requested: () => digest.requested(),
-        attention: (id) => digest.attention(id),
-        discoveryProject: (directory, active) =>
-          digest.discoveryProject(directory, active),
-        sources: [digestProgressSource(digest)],
         // A docker instance has independent native state, not a takeover of
         // the host service. Nothing starts its digest before core.start().
         upgrades: instance.upgradeOwner === null
           ? []
-          : [createOpencodeV2Upgrade(digest, {
+          : [createOpencodeV2Upgrade(digest.bridge, {
             source: (value) => {
               try {
                 return opencodeV1SessionID.decode(value);
@@ -243,92 +170,43 @@ export async function start(
     );
   }
   const index = new IndexStore(diagnostics?.section);
-  let published: SessionIndexView;
-  const digest = new DigestBridge({
-    reads: opencodeV1ReadCodecs,
-    statePath: instance.digestStatePath,
-    provider: "opencode-v1",
-    native: {
-      harness: instance.native,
-      index: cfg.index,
-      attachments: cfg.attachments,
+  const digest = new InstanceDigest(
+    instance,
+    {
+      reads: opencodeV1ReadCodecs,
+      provider: "opencode-v1",
+      native: {
+        harness: instance.native,
+        index: cfg.index,
+        attachments: cfg.attachments,
+      },
+      policy: cfg.digest,
+      deletionChanged: (id, deleted) => {
+        if (deleted) backend.retireSession(id);
+        else backend.restoreSession(id);
+      },
     },
-    policy: cfg.digest,
-    section: diagnostics?.section,
-    pressure: diagnostics?.pressure,
-    admission: diagnostics?.admission,
-    metadata: (entries) => {
-      for (const entry of entries) {
-        const current = published.get(entry.id);
-        published.upsertMetadata(
-          current
-            ? {
-              ...entry,
-              status: current.status,
-              retry: current.retry,
-              attention: current.attention,
-              activityAuthority: current.activityAuthority,
-              activity: {
-                ...entry.activity,
-                ...current.activity,
-                ...latestTerminal(entry.activity, current.activity),
-                delivered: entry.activity?.delivered,
-              },
-            }
-            : entry,
-        );
-      }
-    },
-    publish: ({ sessionID, revision, delta }) => {
-      const wasDeleted = !!published.get(sessionID)?.deleted;
-      if (published.applyDigest({ id: sessionID, revision, ...delta })) {
-        if (delta.deleted) backend.retireSession(sessionID);
-        else if (wasDeleted) backend.restoreSession(sessionID);
-      }
-    },
-    unready: (ids) => {
-      for (const id of ids) {
-        const entry = published.get(id);
-        if (entry) {
-          const { turns: _turns, ...summary } = entry.digest;
-          published.applyDigest({
-            id,
-            revision: entry.digest.revision,
-            summary: { ...summary, refreshing: true, stale: true },
-            turns: { upsert: {}, remove: [] },
-            deleted: entry.deleted ?? null,
-          });
-        }
-      }
-    },
-    diagnostic: (error) => diagnostic("warn", "session digest", error),
-  });
-  leaseTurnDetail(index, digest, diagnostic, signal);
+    diagnostic,
+    diagnostics,
+  );
   const backend = new OpencodeV1Adapter(
     { ...cfg, harness: instance.native },
     new StreamBuffers(),
     fetch,
-    digest,
+    digest.bridge,
     diagnostic,
   );
   return await startApplication(
     cfg,
-    new InstanceRegistry(instance, backend),
+    new InstanceRegistry(instance, backend, digest),
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
       programContainers,
       upgrades: [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)],
       index,
-      bindDigestIndex: (view) => published = view,
-      interactive: (owner, active) => digest.interactive(owner, active),
-      requested: () => digest.requested(),
-      attention: (sessionID) => digest.attention(sessionID),
-      discoveryProject: (directory, active) =>
-        digest.discoveryProject(directory, active),
       diagnostics: diagnostics?.section,
       diagnostic,
       signal,
-      sources: [digestProgressSource(digest)],
     },
   );
 }

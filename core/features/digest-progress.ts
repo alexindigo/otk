@@ -1,34 +1,100 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DigestBridge } from "../digest/bridge.ts";
+import type { ProgressFacts } from "@otk/protocol";
 import type { FrameSource } from "../ws/connections.ts";
 
-/** Only global scalar progress and this socket's current project cross the wire. */
+type ProgressPort = Pick<
+  DigestBridge,
+  "progress" | "observeProgress" | "scope" | "release"
+>;
+
+function combine(values: ProgressFacts[]): ProgressFacts {
+  if (values.length === 1) return values[0];
+  const sum = (
+    key: "completed" | "queued" | "chunks" | "messages" | "activeMs",
+  ) => values.reduce((total, value) => total + value[key], 0);
+  const queued = sum("queued");
+  const eligible = values.some((value) => value.eligible === null)
+    ? null
+    : values.reduce((total, value) => total + value.eligible!, 0);
+  return {
+    directory: values[0].directory,
+    generation: JSON.stringify(values.map((value) => value.generation)),
+    phase: queued ? "summaries" : eligible === null ? "enumerating" : "ready",
+    eligible,
+    queued,
+    completed: sum("completed"),
+    chunks: sum("chunks"),
+    messages: sum("messages"),
+    activeMs: sum("activeMs"),
+    started: Math.min(...values.map((value) => value.started)),
+    advanced: Math.max(...values.map((value) => value.advanced)),
+    wait: values.find((value) => value.wait)?.wait,
+  };
+}
+
+/** One frame, one record per visible scope; a page parks only its own worker. */
 export function digestProgressSource(
-  bridge: Pick<
-    DigestBridge,
-    "progress" | "observeProgress" | "scope" | "release"
-  >,
+  source: ProgressPort | {
+    bridges: ReadonlyMap<string, ProgressPort>;
+    owner(id: string): string | undefined;
+  },
 ): FrameSource {
+  const { bridges, owner } = "bridges" in source
+    ? source
+    : { bridges: new Map([["default", source]]), owner: () => "default" };
   return {
     listen: () => () => {},
     open(view, socketID) {
-      const owner = `view:${socketID}`;
-      const frame = (values = bridge.progress()) => ({
-        t: "digest.progress" as const,
-        values: values.filter((value) =>
-          value.directory === undefined || value.directory === view().directory
-        ),
-      });
+      const lease = `view:${socketID}`;
+      const frame = () => {
+        const scopes = new Map<string | undefined, ProgressFacts[]>();
+        const directory = view().directory;
+        for (const bridge of bridges.values()) {
+          for (const value of bridge.progress()) {
+            if (
+              value.directory !== undefined && value.directory !== directory
+            ) continue;
+            const group = scopes.get(value.directory);
+            if (group) group.push(value);
+            else scopes.set(value.directory, [value]);
+          }
+        }
+        return {
+          t: "digest.progress" as const,
+          values: [...scopes.values()].map(combine),
+        };
+      };
+      let pending: string | undefined;
+      const scope = () => {
+        const { selected, pageSettled } = view();
+        return selected && !pageSettled ? owner(selected) : undefined;
+      };
+      const update = () => {
+        pending = scope();
+        for (const [id, bridge] of bridges) {
+          bridge.scope(lease, { sessions: [], pendingPage: id === pending });
+        }
+      };
       return {
-        viewChanged: () =>
-          bridge.scope(owner, {
-            sessions: [],
-            pendingPage: !!view().selected && !view().pageSettled,
-          }),
-        close: () => bridge.release(owner),
-        snapshot: () => frame(),
-        listen: (listener) =>
-          bridge.observeProgress((values) => listener(frame(values))),
+        viewChanged: update,
+        entriesChanged: (rows) => {
+          const selected = view().selected;
+          if (
+            selected && (!rows || rows.includes(selected)) &&
+            scope() !== pending
+          ) update();
+        },
+        close: () => {
+          for (const bridge of bridges.values()) bridge.release(lease);
+        },
+        snapshot: frame,
+        listen: (listener) => {
+          const stops = [...bridges.values()].map((bridge) =>
+            bridge.observeProgress(() => listener(frame()))
+          );
+          return () => stops.forEach((stop) => stop());
+        },
       };
     },
   };
