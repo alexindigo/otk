@@ -71,11 +71,11 @@ export async function composerAccessories(
     owners.add(settings.mode === "full" ? "inline" : "folded");
     const [agent] = settings.pickers;
     await page.mouse.move(1, 1);
-    await settings.frame.locator("textarea[name=prompt]").focus();
+    await promptBox(page).focus();
     for (const mode of ["normal", "focus", "hover"]) {
       if (mode === "focus") await agent.focus();
       if (mode === "hover") {
-        await settings.frame.locator("textarea[name=prompt]").focus();
+        await promptBox(page).focus();
         await agent.hover();
       }
       await frames(page);
