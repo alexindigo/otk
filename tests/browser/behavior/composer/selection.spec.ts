@@ -277,12 +277,19 @@ test.describe("native picker choices", () => {
     await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
     await expect(page.locator(".otk-variant-picker:not([inert] *)"))
       .toHaveCount(0);
+    // 2.23 / D90: the composer shield still owns the session override in Shell;
+    // only the model variant is omitted from this context.
     expect(
-      await page.locator(".otk-prompt-context > .otk-popover > button")
+      await page.getByRole("group", {
+        name: "Next message settings",
+        exact: true,
+      })
+        .getByRole("button")
         .evaluateAll((elements) =>
           elements.map((element) => element.getAttribute("aria-label"))
         ),
     ).toEqual([
+      "Auto-approve",
       "Agent: Reviewer",
       "Model: Second fixture provider Scripted with variants",
     ]);
