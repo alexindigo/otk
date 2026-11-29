@@ -14,6 +14,7 @@ import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import "./project-settings.css" with { type: "text" };
 import { retainForReload } from "../state/reload.tsx";
 import ActionButton from "../components/ActionButton.tsx";
+import ScrollRegion from "../components/ScrollRegion.tsx";
 
 export interface ProjectSettingsInput {
   key?: string;
@@ -185,45 +186,55 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
   const iconPicker = nativeFilePicker((file) => void upload(file));
   return (
     <section class="otk-native-project-settings" aria-label="Project settings">
-      <Show when={editor.state.confirming}>
-        <section
-          class="otk-project-dismiss"
-          aria-label="Unsaved project settings"
-        >
-          <p>Discard unsaved changes? Any save already sent will finish.</p>
-          <div class="otk-control-row">
-            <button
-              {...tooltip(
-                "Unsaved project settings - return to editing without losing changes.",
-              )}
-              type="button"
-              onClick={() =>
-                editor.keepEditing()}
-            >
-              Keep editing
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                props.close()}
-              {...tooltip(
-                "Unsaved project settings - discard these edits and close the dialog.",
-              )}
-            >
-              Discard changes
-            </button>
-          </div>
-        </section>
-      </Show>
-      <Show when={editor.state.availability !== "ready"}>
-        <p role="status" class="otk-project-availability">
-          {editor.state.availability === "updating"
-            ? "Checking current project settings..."
-            : editor.state.availability === "retargeted"
-            ? "This folder now belongs to another project. Copy any edits you want to keep, then reopen Project settings."
-            : "Current project settings are unavailable. Your edits are kept."}
-        </p>
-      </Show>
+      <section
+        class={["otk-project-dismiss", {
+          "is-confirming": editor.state.confirming,
+        }]}
+        aria-label="Unsaved project settings"
+        inert={!editor.state.confirming}
+      >
+        <p>Discard unsaved changes? Any save already sent will finish.</p>
+        <div class="otk-control-row">
+          <button
+            {...tooltip(
+              "Unsaved project settings - return to editing without losing changes.",
+            )}
+            type="button"
+            onClick={() =>
+              editor.keepEditing()}
+          >
+            Keep editing
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              props.close()}
+            {...tooltip(
+              "Unsaved project settings - discard these edits and close the dialog.",
+            )}
+          >
+            Discard changes
+          </button>
+        </div>
+      </section>
+      <div class="otk-project-availability">
+        <ScrollRegion axis="y" aria-label="Project settings review">
+          <Show when={editor.state.availability !== "ready"}>
+            <p role="status">
+              {editor.state.availability === "updating"
+                ? "Checking current project settings..."
+                : editor.state.availability === "retargeted"
+                ? "This folder now belongs to another project. Copy any edits you want to keep, then reopen Project settings."
+                : "Current project settings are unavailable. Your edits are kept."}
+            </p>
+          </Show>
+          {review("name", "project name")}
+          {review("icon", "project icon")}
+          {review("color", "project color")}
+          {review("autoAccept", "auto-accept permissions")}
+          {review("startScript", "startup script")}
+        </ScrollRegion>
+      </div>
       <Show when={editor.state.fields.length}>
         <Form
           spacious
@@ -250,7 +261,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 onInput={(e) => editor.edit("name", e.currentTarget.value)}
               />
             </label>
-            {review("name", "project name")}
           </Show>
           <Show when={has("icon")}>
             <div
@@ -300,7 +310,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 </Show>
               </div>
             </div>
-            {review("icon", "project icon")}
           </Show>
           <Show when={has("color")}>
             <fieldset
@@ -349,7 +358,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                 </For>
               </div>
             </fieldset>
-            {review("color", "project color")}
           </Show>
           <Show when={has("autoAccept")}>
             <SettingsToggle
@@ -360,7 +368,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
               onChange={(value) =>
                 editor.edit("autoAccept", value ? "on" : "off")}
             />
-            {review("autoAccept", "auto-accept permissions")}
           </Show>
           <Show when={has("startScript")}>
             <label>
@@ -375,7 +382,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
                   editor.edit("startScript", e.currentTarget.value)}
               />
             </label>
-            {review("startScript", "startup script")}
             <div class="otk-project-startup-hints">
               <p>Runs when a new worktree is created.</p>
               <For each={editor.state.hints} keyed={(hint) => hint.variable}>
@@ -390,12 +396,14 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
         </Form>
       </Show>
       <Show when={!editor.state.fields.length}>
-        <FeedbackStatus
-          feedback={{
-            kind: "info",
-            text: "This server has no writable project settings.",
-          }}
-        />
+        <div class="otk-project-availability">
+          <FeedbackStatus
+            feedback={{
+              kind: "info",
+              text: "This server has no writable project settings.",
+            }}
+          />
+        </div>
       </Show>
     </section>
   );
