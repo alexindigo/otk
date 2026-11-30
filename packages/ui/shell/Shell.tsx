@@ -1425,10 +1425,11 @@ export default function Shell(
                                           server().id,
                                           instance,
                                         )}
-                                      controls={(scope) =>
+                                      controls={(scope, unavailable) =>
                                         resources.providerControls(
                                           server().id,
                                           scope,
+                                          unavailable,
                                         )}
                                       label={server().label}
                                       directory={project()?.sidecarId ===
