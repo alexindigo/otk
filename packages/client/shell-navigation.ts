@@ -47,6 +47,7 @@ import { LOCAL_SIDECAR } from "./sidecars.ts";
 import {
   type CreateSessionIntent,
   createTaskNavigation,
+  sessionCreationOffer,
   type TaskNavigation,
 } from "./task-navigation.ts";
 
@@ -1006,12 +1007,7 @@ export function createShellNavigation(o: {
       if (store.state.pendingSelection) return;
       const intent = taskNavigation.creation();
       if (!intent || !resources.connected(intent.sidecarId)) return;
-      return {
-        intent,
-        label: intent.kind === "task"
-          ? "New session in this task"
-          : "New session in this project",
-      };
+      return sessionCreationOffer(intent);
     },
     fail,
     clearError,

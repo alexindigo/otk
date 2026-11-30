@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { newSessionAction } from "../../pages/crumbs.ts";
-import { subagentRows, subagents } from "../../pages/crumbs.ts";
+import {
+  newSessionInTask,
+  subagentRows,
+  subagents,
+} from "../../pages/crumbs.ts";
 import type { InboxSnapshot, IndexEntry } from "@otk/protocol";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
@@ -454,7 +457,7 @@ test(
     ).toBe(true);
     // D67 moved the helper menu out of this row. The row's existing Session
     // control still proves that ending an editor cannot move its press target.
-    const sessionAction = newSessionAction(page, "project");
+    const sessionAction = newSessionInTask(page);
     const sessionBounds = () =>
       sessionAction.evaluate((el) => {
         const { x, y, width, height } = el.getBoundingClientRect();
@@ -463,7 +466,12 @@ test(
     const sessionBefore = await sessionBounds();
     await sessionAction.click();
     await expect.poll(() => page.evaluate("styleTest.createdSessions()"))
-      .toBe(1);
+      .toEqual([{
+        kind: "task",
+        sidecarId: "local",
+        directory: lists.inbox.tasks[0].directory,
+        taskID: lists.inbox.tasks[0].id,
+      }]);
     expect(
       (await sessionBounds()).every((value, index) =>
         Math.abs(value - sessionBefore[index]) <= 1

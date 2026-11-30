@@ -24,6 +24,16 @@ export type CreateSessionIntent =
     | { kind: "task"; taskID: string }
     | { kind: "project" }
   );
+export function sessionCreationOffer(
+  intent: CreateSessionIntent,
+): { intent: CreateSessionIntent; label: string } {
+  return {
+    intent,
+    label: intent.kind === "task"
+      ? "New session in this task"
+      : "New session in this project",
+  };
+}
 export interface TaskMember {
   id: string;
   title: string;
