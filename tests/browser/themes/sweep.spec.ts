@@ -20,8 +20,9 @@ import {
 } from "../pages/task-strip.ts";
 import {
   assertCrumbCoverage,
+  assertCrumbGeometry,
+  crumbContextMeter,
   newSessionAction,
-  newSessionInTask,
   taskCrumb,
 } from "../pages/crumbs.ts";
 import { cssLength } from "../pages/css-length.ts";
@@ -1228,84 +1229,33 @@ test(
                     mobile: false,
                   });
                   await settled(page);
-                  const crumbRow = page.locator(".otk-breadcrumb-row");
-                  const sessionAction = await newSessionInTask(page)
-                    .elementHandle();
-                  const g = await crumbRow.evaluate(
-                    (row, sessionAction) => {
-                      const r = row.getBoundingClientRect(),
-                        chips = Array.from(
-                          row.querySelectorAll<HTMLElement>("[data-crumb]"),
-                        ).filter((el) =>
-                          el.getBoundingClientRect().width &&
-                          getComputedStyle(el).visibility !== "hidden"
-                        ),
-                        meter = row.querySelector("output")!
-                          .getBoundingClientRect(),
-                        lane = row.querySelector(".otk-overflow-items")!,
-                        items = lane.getBoundingClientRect(),
-                        action = sessionAction.getBoundingClientRect();
-                      return {
-                        height: r.height,
-                        controlsHeight: items.height,
-                        paged: lane.closest(".otk-overflow-row")!.classList
-                          .contains("is-paged"),
-                        trackBelowControls: r.bottom - items.bottom,
-                        centres: chips.map((el) => {
-                          const b = el.getBoundingClientRect();
-                          return b.y + b.height / 2;
-                        }),
-                        selected: chips.some((el) =>
-                          el.dataset.crumb === "tstv1-otk"
-                        ),
-                        menus:
-                          row.querySelectorAll(".otk-folded-crumbs").length,
-                        // The meter yields at narrow widths. Keep the same
-                        // non-overlap check against the occupied boundary.
-                        trailingGap: (meter.width ? meter.left : r.right) -
-                          items.right,
-                        leadingGap: items.left - action.right,
-                        chipsFit: chips.every((el) => {
-                          const b = el.getBoundingClientRect(),
-                            label = el.querySelector(".otk-crumb-title")!,
-                            first = el.querySelector(".otk-trail-first")
-                              ?.getBoundingClientRect(),
-                            range = document.createRange();
-                          range.selectNodeContents(label);
-                          // D67 retains every ancestor in its clipped scroll
-                          // lane; each frame keeps its whole first word.
-                          return (!first ||
-                            first.left >= b.left - 1 &&
-                              first.right <= b.right + 1) &&
-                            range.getBoundingClientRect().height <=
-                              parseFloat(getComputedStyle(label).lineHeight) +
-                                1;
-                        }),
-                      };
-                    },
-                    sessionAction,
+                  // 2.191 (AXIOM 4): without tokens or visible cost the
+                  // meter doesn't exist, but the breadcrumb row still does.
+                  const meter = crumbContextMeter(page);
+                  await expect(meter).toHaveCount(0);
+                  const withoutMeter = await assertCrumbGeometry(
+                    page,
+                    "tstv1-otk",
                   );
-                  // D67's paged trail keeps the same single control line and
-                  // reserves a separate, in-flow horizontal scroll track.
-                  expect(g.controlsHeight).toBeLessThanOrEqual(32);
-                  if (g.paged) {
-                    const [track, gap] = await Promise.all([
-                      cssLength(crumbRow, "--space-2"),
-                      cssLength(crumbRow, "--space-1"),
-                    ]);
-                    expect(g.trackBelowControls).toBe(track + gap);
-                    expect(g.height).toBeLessThanOrEqual(32 + track + gap);
-                  } else {
-                    expect(g.height).toBeLessThanOrEqual(32);
+                  await state.controller.call("scenario", {
+                    lease: state.lease.lease,
+                    action: "hold",
+                    sessionID: "tstv1-crumb-context",
+                  });
+                  await expect(meter).toHaveAttribute("data-tokens", "240");
+                  if (physical === 1280 && zoom === 1) {
+                    await expect(meter).toBeVisible();
                   }
-                  expect(g.selected).toBe(true);
-                  expect(g.leadingGap).toBeGreaterThanOrEqual(-1);
-                  expect(g.trailingGap).toBeGreaterThanOrEqual(-1);
-                  expect(g.chipsFit).toBe(true);
-                  expect(Math.max(...g.centres) - Math.min(...g.centres))
-                    .toBeLessThanOrEqual(1);
-                  expect(g.menus).toBe(0);
+                  await settled(page);
+                  expect(await assertCrumbGeometry(page, "tstv1-otk"))
+                    .toEqual(withoutMeter);
                   await shot(`breadcrumbs-${theme.id}-${physical}-zoom${zoom}`);
+                  await state.controller.call("scenario", {
+                    lease: state.lease.lease,
+                    action: "release",
+                    sessionID: "tstv1-crumb-context",
+                  });
+                  await expect(meter).toHaveCount(0);
                 });
               }
             }
