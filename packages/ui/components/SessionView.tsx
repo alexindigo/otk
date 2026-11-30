@@ -381,7 +381,7 @@ export default function SessionView(props: {
               items={group().children ?? []}
               identity={group().key}
               label="Background records"
-              count={(child) => child.members.length}
+              members={(child) => child.members}
               prefs={props.prefs}
               activity={(child) => {
                 const reply = projection().repliesByID[child.members[0]];

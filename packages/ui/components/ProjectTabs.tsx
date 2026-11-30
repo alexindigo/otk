@@ -32,7 +32,6 @@ import type {
 } from "@otk/protocol";
 import {
   type ClientTabs,
-  digestLabel,
   failureValue,
   type InboxTab,
   type MergedEntry,
@@ -402,6 +401,7 @@ export default function ProjectTabs(props: {
     });
   const meter = createMemo(() => summaryMeter(props.entry, props.catalog));
   const cost = () => sessionSummary(props.entry)?.cost ?? undefined;
+  const shownCost = () => props.showCost === false ? undefined : cost();
   const contextRange = () =>
     countLabel(
       meter().limit!,
@@ -679,59 +679,59 @@ export default function ProjectTabs(props: {
             feedbackID={crumbFeedbackID}
           />
         </nav>
-        <MetaRow whole intrinsic class="otk-context-fit">
-          <MetaItem rank={1}>
-            <output
-              class="otk-context-meter"
-              aria-label={props.showCost === false
-                ? "Session context"
-                : "Session context and cost"}
-              title={`${"Session context"}; latest reported context tokens; ${
-                meter().limit === undefined
-                  ? "context window unavailable"
-                  : `${contextRange()}, ${
-                    (meter().tokens! / meter().limit! * 100).toFixed(1)
-                  }%`
-              }`}
-              data-tokens={meter().tokens}
-              data-cost={props.showCost === false ? undefined : cost()}
-              data-limit={meter().limit}
-            >
-              <Show when={meter().tokens !== undefined}>
-                <span>
-                  {countLabel(
-                    meter().tokens!,
-                    "token",
-                    undefined,
-                    exactCount(meter().tokens!),
-                  )}
-                </span>
-                <Show when={meter().fraction !== undefined}>
-                  <span
-                    class="otk-context-bar"
-                    role="meter"
-                    aria-label="Context window used"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={meter().fraction! * 100}
-                    aria-valuetext={contextRange()}
-                  >
-                    <span style={{ width: `${meter().fraction! * 100}%` }} />
-                  </span>
-                </Show>
-              </Show>
-              <Show when={props.showCost !== false && cost() !== undefined}>
-                <UsageCost value={cost()!} />
-              </Show>
-              <Show
-                when={meter().tokens === undefined &&
-                  (props.showCost === false || cost() === undefined)}
+        <Show when={meter().tokens !== undefined || shownCost() !== undefined}>
+          <MetaRow whole intrinsic class="otk-context-fit">
+            <MetaItem rank={1}>
+              <output
+                class="otk-context-meter"
+                aria-label={meter().tokens === undefined
+                  ? "Session cost"
+                  : props.showCost === false
+                  ? "Session context"
+                  : "Session context and cost"}
+                title={meter().tokens === undefined
+                  ? "Session cost"
+                  : `${"Session context"}; latest reported context tokens; ${
+                    meter().limit === undefined
+                      ? "context window unavailable"
+                      : `${contextRange()}, ${
+                        (meter().tokens! / meter().limit! * 100).toFixed(1)
+                      }%`
+                  }`}
+                data-tokens={meter().tokens}
+                data-cost={shownCost()}
+                data-limit={meter().limit}
               >
-                <span>{digestLabel(props.entry)}</span>
-              </Show>
-            </output>
-          </MetaItem>
-        </MetaRow>
+                <Show when={meter().tokens !== undefined}>
+                  <span>
+                    {countLabel(
+                      meter().tokens!,
+                      "token",
+                      undefined,
+                      exactCount(meter().tokens!),
+                    )}
+                  </span>
+                  <Show when={meter().fraction !== undefined}>
+                    <span
+                      class="otk-context-bar"
+                      role="meter"
+                      aria-label="Context window used"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={meter().fraction! * 100}
+                      aria-valuetext={contextRange()}
+                    >
+                      <span style={{ width: `${meter().fraction! * 100}%` }} />
+                    </span>
+                  </Show>
+                </Show>
+                <Show when={shownCost() !== undefined}>
+                  <UsageCost value={shownCost()!} />
+                </Show>
+              </output>
+            </MetaItem>
+          </MetaRow>
+        </Show>
       </div>
       <TaskPicker
         project={props.projectTitle ?? folderName(props.project.directory)}

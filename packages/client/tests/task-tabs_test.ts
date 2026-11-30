@@ -209,7 +209,17 @@ Deno.test("D92 redraw: tab aggregate and irrelevant evidence do not walk or repu
   const checkoutKey = entityKey("task", checkoutID);
   const checkout = (roots: number) => ({
     ...presentedEntity("task", checkoutID, "working"),
-    discovered: { roots, members: roots },
+    discovered: {
+      roots,
+      members: roots,
+      roster: Array.from(
+        { length: roots },
+        (_, index) => ({
+          ...entry(`discovered-${index}`),
+          directory: "/p/checkout",
+        }),
+      ),
+    },
   });
   const replica = meta.entities = {
     [checkoutKey]: checkout(1),

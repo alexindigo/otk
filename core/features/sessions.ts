@@ -3,6 +3,7 @@ import { type Harness, HarnessError } from "@otk/harness";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
 import {
+  isDiscoveredRoot,
   isSessionID,
   type LoadCoverage,
   MAX_MESSAGE_CURSOR_LENGTH,
@@ -11,6 +12,7 @@ import {
   SESSION_LIST_SIZE,
   type SessionListInput,
   type SessionListPage,
+  type SessionMetadata,
 } from "@otk/protocol";
 import { projectPath } from "./project-scan.ts";
 import {
@@ -35,6 +37,7 @@ export function register(
   created?: (directory: string, tx?: StoreWrite) => void,
   publishrows = SESSION_LIST_SIZE,
   hierarchy?: SessionHierarchy,
+  admitDiscovered?: (roots: readonly SessionMetadata[]) => void,
 ): void {
   const generation = crypto.randomUUID();
   const begin = (
@@ -192,6 +195,15 @@ export function register(
       signal,
     );
     signal.throwIfAborted();
+    // A bounded native page can prove a root before background indexing finds
+    // it. Admit it to the same roster rather than publishing a list-only root.
+    if (hierarchy && admitDiscovered) {
+      admitDiscovered(
+        value.items.filter((row) =>
+          isDiscoveredRoot(hierarchy.node(row.id), row.id)
+        ),
+      );
+    }
     const result: SessionListPage = {
       items: value.items.map((
         { id, directory, parentID, title, timeCreated },
