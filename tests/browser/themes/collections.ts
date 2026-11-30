@@ -220,7 +220,7 @@ async function nativeInput(page: Page) {
 }
 type ComposerSettings = Awaited<ReturnType<typeof composerSettings>>;
 const settingOrder = ["Auto-approve", "Agent", "Model", "Variant"];
-const actionOrder = ["Attach files", "Open terminal"];
+const toolLabels = { attach: "Attach files", terminal: "Open terminal" };
 
 async function footer(settings: ComposerSettings) {
   const { frame, toolbar, group, mode } = settings;
@@ -228,20 +228,61 @@ async function footer(settings: ComposerSettings) {
   const controls = toolbar.locator(`${liveButtons}:not([popover] *)`);
   const names = (els: Element[]) =>
     els.map((el) => el.getAttribute("aria-label")?.split(":")[0]);
-  expect(await controls.evaluateAll(names)).toEqual([
-    ...(folded ? ["Next message settings"] : settingOrder),
-    ...(mode === "collapsed" ? ["More actions"] : actionOrder),
-    "Send",
-  ]);
+  // 2.194 / S14: the named tracks own footer order, not the order of
+  // Prompt's input list. Compare that contract with live DOM and geometry.
+  const slots = await toolbar.evaluate((el) => {
+    const fitted = el.querySelector(":scope > .otk-prompt-fitted-slots")!;
+    const names = (grid: Element) =>
+      Array.from(
+        getComputedStyle(grid).gridTemplateColumns.matchAll(
+          /\[([^\]]+)\]/g,
+        ),
+        ([, group]) => group.split(/\s+/),
+      ).flat();
+    const tracks = names(el);
+    const start = getComputedStyle(fitted).gridColumnStart;
+    const end = getComputedStyle(fitted).gridColumnEnd;
+    return {
+      tracks,
+      fittedTracks: tracks.slice(tracks.indexOf(start), tracks.indexOf(end)),
+      split: names(fitted),
+      keys: Array.from(
+        fitted.querySelectorAll(
+          ":scope > .otk-overflow-leading-slot > [data-overflow-key]",
+        ),
+        (item) => item.getAttribute("data-overflow-key")!,
+      ),
+      send:
+        getComputedStyle(el.querySelector(":scope > .otk-prompt-send-slot")!)
+          .gridColumnStart,
+    };
+  });
+  expect([...slots.tracks].sort()).toEqual(["chips", "send", "steer", "tools"]);
+  expect([...slots.fittedTracks].sort()).toEqual(["chips", "tools"]);
+  expect([...slots.split].sort()).toEqual(["leading", "value"]);
+  expect([...slots.keys].sort()).toEqual(Object.keys(toolLabels).sort());
+  expect(slots.send).toBe("send");
+  const split = {
+    leading: mode === "collapsed"
+      ? ["More actions"]
+      : slots.keys.map((key) => toolLabels[key as keyof typeof toolLabels]),
+    value: folded ? ["Next message settings"] : settingOrder,
+  };
+  const fitted = Object.fromEntries(slots.fittedTracks.map((track, index) => [
+    track,
+    split[slots.split[index] as keyof typeof split],
+  ]));
+  expect(await controls.evaluateAll(names)).toEqual(
+    slots.tracks.flatMap((track) =>
+      track === slots.send ? ["Send"] : fitted[track] ?? []
+    ),
+  );
   if (mode !== "collapsed") {
-    for (
-      const [key, name] of [["attach", "Attach files"], [
-        "terminal",
-        "Open terminal",
-      ]]
-    ) {
+    for (const [key, name] of Object.entries(toolLabels)) {
       await expect(
-        toolbar.locator(`[data-overflow-key="${key}"]`).getByRole(
+        toolbar.locator(
+          `.otk-overflow-leading-slot [data-overflow-key="${key}"]`,
+        ).getByRole(
           "button",
           { name, exact: true },
         ),
