@@ -13,7 +13,7 @@ export function sessions(
   directory: Directory,
   lifecycle: Pick<
     HarnessCore,
-    "kind" | "version" | "start" | "stop" | "subscriptions"
+    "kind" | "version" | "start" | "stop" | "subscriptions" | "resumeTranscript"
   >,
   transcript: Transcript,
   lists: HarnessCore["listSessions"],
@@ -27,10 +27,11 @@ export function sessions(
     },
     start: (sink) => lifecycle.start(sink),
     stop: () => lifecycle.stop(),
-    subscriptions: (id, count) => {
+    subscriptions: (id, count, resumed) => {
       ids.decode(id);
-      lifecycle.subscriptions(id, count);
+      lifecycle.subscriptions(id, count, resumed);
     },
+    resumeTranscript: lifecycle.resumeTranscript,
     identities: (ids, signal) => directory.validate(ids, signal),
     async findTaskCreateMarker(directory, marker, signal) {
       // A receipt witness is not a UI page: do not borrow its cache, cursor

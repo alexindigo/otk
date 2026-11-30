@@ -15,7 +15,21 @@ test(
     tag: ["@messages", "@contracts", "@load"],
   },
   async ({ state, page }, info) => {
-    const frames = await wire(page);
+    // This journey holds an unproven reconnect's newest page. A retained
+    // producer can now resume without issuing that page at all (2.196).
+    const frames = await wire(
+      page,
+      (frame) =>
+        frame.t === "subscribe" && frame.from
+          ? {
+            ...frame,
+            from: {
+              clock: { epoch: "retired-fixture", seq: 0 },
+              version: { generation: 0, revision: 0 },
+            },
+          }
+          : frame,
+    );
     frames.hold((frame, request) =>
       request?.method === "sessions.seen" && frame.t === "request.result"
     );

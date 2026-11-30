@@ -2,6 +2,40 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { ContentReplay } from "../content-replay.ts";
 
+Deno.test("resume proves only the retained contiguous suffix of the same authority", () => {
+  const replay = new ContentReplay({
+    replayops: 2,
+    replaybytes: 256,
+    nonce: () => crypto.randomUUID(),
+    emit() {},
+  });
+  replay.subscribed("s", true);
+  const here = () => ({
+    clock: replay.clock("s"),
+    version: replay.version("s"),
+  });
+  const before = here();
+  assertEquals(replay.since("s", before)?.events, []);
+  const operation = { op: "todo.set", items: [] } as const;
+  const first = replay.publish("s", { ...operation, items: [] });
+  const afterFirst = here();
+  const second = replay.publish("s", { ...operation, items: [] });
+  assertEquals(replay.since("s", before)?.events.map(({ clock }) => clock), [
+    first,
+    second,
+  ]);
+  replay.publish("s", { ...operation, items: [] });
+  assertEquals(replay.since("s", before), undefined);
+  assertEquals(replay.since("other", afterFirst), undefined);
+  replay.publish("s", { op: "session.error", error: "界".repeat(1000) });
+  assertEquals(replay.since("s", afterFirst), undefined);
+  const current = here();
+  replay.invalidate("s");
+  assertEquals(replay.since("s", current), undefined);
+  replay.subscribed("s", false);
+  assertEquals(replay.since("s", here()), undefined);
+});
+
 Deno.test("content captures seal one clock, isolate attention and reject overflowing baselines", () => {
   const emitted: unknown[] = [];
   let nonce = 0;

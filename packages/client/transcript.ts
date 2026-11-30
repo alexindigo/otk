@@ -12,6 +12,8 @@ import {
   type MessageCursor,
   type MessagePage,
   type MessagePolicy,
+  type TranscriptDelta,
+  type TranscriptPosition,
   type TranscriptVersion,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
@@ -659,6 +661,7 @@ export function createTranscript(
   let clock: ContentClock | undefined;
   // Keep the last accepted clock even when live admission drops its clock.
   let lastClock: ContentClock | undefined;
+  let resuming = false;
   let missing = false, retry: ReturnType<typeof setTimeout> | undefined;
   let recoveryAttempted = false;
   let hasBaseline = false;
@@ -850,7 +853,7 @@ export function createTranscript(
     | "recovery"
     | "invalidated"
     | "resync"
-    | "welcome"
+    | "resume-miss"
     | "latest"
     | "send"
     | "retry"
@@ -1071,6 +1074,86 @@ export function createTranscript(
       } else schedule();
     }
   };
+  const resumePosition = (): TranscriptPosition | undefined =>
+    hasBaseline && !fetching && !missing && lastClock && authority
+      ? { clock: lastClock, version: authority }
+      : undefined;
+  const resumeMiss = () => {
+    sources.invalidate();
+    void reacquireNewest("resume-miss");
+  };
+  const applyLive = (draft: TranscriptState, event: ContentOp) => {
+    if (
+      draft.temperature === "warm" && event.op === "message.upsert" &&
+      !projection.state.messagesByID[event.message.id] &&
+      (acquired.known(event.message.id) ||
+        (() => {
+          const first = draft.content.messages.at(-MESSAGE_ADMISSION_WATERMARK);
+          return first !== undefined &&
+            compareMessages(event.message, first) < 0;
+        })())
+    ) return; // Old, parked identities do not resurrect their source.
+    draft.content = apply(draft.content, event);
+    if (event.op === "session.selection") {
+      if (draft.latestPrompt) {
+        draft.latestPrompt = mergePromptSelection(
+          draft.latestPrompt,
+          event.selection,
+        );
+      }
+      if (draft.info) {
+        draft.info = {
+          ...draft.info,
+          selection: mergePromptSelection(
+            draft.info.selection ?? {},
+            event.selection,
+          ),
+        };
+      }
+    }
+    if (event.op === "message.upsert") {
+      draft.latestPrompt = promptAfter(
+        draft.latestPrompt,
+        event.message,
+        (id) => projection.state.messagesByID[id],
+      );
+    }
+  };
+  const resume = (delta: TranscriptDelta | undefined): boolean => {
+    const here = resumePosition();
+    if (!here || !delta) return false;
+    let seq = here.clock.seq;
+    const epoch = here.clock.epoch;
+    if (
+      delta.from.clock.epoch !== epoch || delta.from.clock.seq !== seq ||
+      compareTranscriptVersion(delta.from.version, here.version) !== 0 ||
+      delta.clock.epoch !== epoch ||
+      delta.events.some(({ clock, event }) =>
+        clock.epoch !== epoch || clock.seq !== ++seq ||
+        isAttentionOp(event) || event.op === "stream.reconcile"
+      ) || seq !== delta.clock.seq
+    ) return false;
+    if (delta.events.length) {
+      setState((draft) => {
+        for (const { event } of delta.events) {
+          if (event.op === "message.upsert") baseline([event.message]);
+          if (event.op === "part.upsert") notePart(event.part, false);
+          applyLive(draft, event);
+        }
+        publishGaps(draft);
+        draft.clock = delta.clock;
+      });
+      if (
+        delta.events.some(({ event }) =>
+          event.op === "message.upsert" || event.op === "message.remove"
+        )
+      ) trim();
+    }
+    clock = lastClock = delta.clock;
+    refreshAttention();
+    connection(target.sidecarId).firstPage?.(target.sessionID)();
+    return true;
+  };
   const open = (
     selection?: Selection,
     force = false,
@@ -1105,6 +1188,7 @@ export function createTranscript(
     buffer = [];
     bufferBytes = 0;
     clock = lastClock = undefined;
+    resuming = false;
     authority = minimum = undefined;
     retriedVersion = undefined;
     acquired.clear();
@@ -1152,7 +1236,11 @@ export function createTranscript(
       }
     });
     if (selection && !deleted?.deleted) {
-      connection(selection.sidecarId).subscribe(selection.sessionID, true);
+      connection(selection.sidecarId).subscribe(
+        selection.sessionID,
+        true,
+        resumePosition,
+      );
       subscribed = true;
       void reacquireNewest("open");
     }
@@ -1476,7 +1564,8 @@ export function createTranscript(
             finish(new DOMException("Transcript demand ended", "AbortError"));
           } else if (
             connection(target.sidecarId).connected && nativeConnected &&
-            hasBaseline && !fetching && !missing && clock && authority &&
+            hasBaseline && !resuming && !fetching && !missing && clock &&
+            authority &&
             state.continuity === "ready"
           ) {
             finish();
@@ -1654,9 +1743,27 @@ export function createTranscript(
         return;
       }
       if (frame.t === "welcome") {
-        sources.invalidate();
         minimum = retriedVersion = undefined;
-        void reacquireNewest("welcome");
+        resuming =
+          connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
+        if (!resuming) {
+          resumeMiss();
+        }
+        return;
+      }
+      if (frame.t === "transcript.resume") {
+        if (frame.sessionID !== target.sessionID) return;
+        resuming = false;
+        try {
+          if (resume(frame.delta)) {
+            // An empty suffix still settles waiting Latest commands.
+            if (!frame.delta!.events.length) setState(() => {});
+            return;
+          }
+        } catch (cause) {
+          console.error("Transcript resume diagnostic", target, cause);
+        }
+        resumeMiss();
         return;
       }
       if (frame.t !== "content") return;
@@ -1760,70 +1867,16 @@ export function createTranscript(
             return;
           }
           if (duplicate) return;
-          if (
-            state.temperature === "warm" &&
-            frame.event.op === "message.upsert" &&
-            !state.messagesByID[frame.event.message.id] &&
-            (acquired.known(frame.event.message.id) ||
-              (() => {
-                const first = state.content.messages.at(
-                  -MESSAGE_ADMISSION_WATERMARK,
-                );
-                return first !== undefined &&
-                  compareMessages(frame.event.message, first) < 0;
-              })())
-          ) {
-            // Only retained pages and the live tail own bodies; old identities do not resurrect their source.
-            setState((draft) => {
-              draft.clock = clock;
-            });
-            deliveryDiagnostics.record({
-              ...target,
-              operation: frame.event.op,
-              clock,
-              state: "accepted",
-              ...(frame.event.op === "message.upsert"
-                ? { messageID: frame.event.message.id }
-                : {}),
-            });
-            return;
-          }
           const insertion = projection.insertion(
             "live-commit",
             frame.event.op === "message.upsert" ? [frame.event.message.id] : [],
           );
           setState((draft) => {
-            draft.content = apply(draft.content, frame.event);
+            applyLive(draft, frame.event);
             draft.clock = clock;
             draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
             if (frame.event.op === "message.remove" && draft.gaps.length) {
               publishGaps(draft);
-            }
-            if (frame.event.op === "session.selection") {
-              if (draft.latestPrompt) {
-                draft.latestPrompt = mergePromptSelection(
-                  draft.latestPrompt,
-                  frame.event.selection,
-                );
-              }
-              if (draft.info) {
-                draft.info = {
-                  ...draft.info,
-                  selection: mergePromptSelection(
-                    draft.info.selection ?? {},
-                    frame.event.selection,
-                  ),
-                };
-              }
-            }
-            if (
-              frame.event.op === "message.upsert"
-            ) {
-              draft.latestPrompt = promptAfter(
-                draft.latestPrompt,
-                frame.event.message,
-                (id) => state.messagesByID[id],
-              );
             }
           });
           lastClock = clock;

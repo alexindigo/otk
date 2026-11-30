@@ -81,7 +81,19 @@ for (
       for (let i = 0; i < 8; i++) {
         lastPrompt = await send(`Later prompt ${i}`, `Later reply ${i}`);
       }
-      const socket = await wire(page);
+      // This suite exercises 2.112's page fallback, not the 2.196 retained
+      // producer path (covered by tab-return.spec.ts). Force a proof miss on
+      // same-sidecar reconnect, leaving the actual connection and rows intact.
+      const socket = await wire(page, (frame) =>
+        frame.t === "subscribe" && frame.from && frame.sessionID === session.id
+          ? {
+            ...frame,
+            from: {
+              clock: { epoch: "retired-fixture", seq: 0 },
+              version: { generation: 0, revision: 0 },
+            },
+          }
+          : frame);
       let documents = 0;
       page.on("request", (request) => {
         if (request.resourceType() === "document") {
@@ -113,7 +125,9 @@ for (
       // moving start until the exact tool arrives, without racing a button
       // that paging removes. Bookkeeping also counts towards page size.
       await expect.poll(async () => {
-        if (await historyPublished()) return true;
+        if (await historyPublished()) {
+          return true;
+        }
         await scrollTranscript(page, false);
         return await historyPublished();
       }, { timeout: 30_000 }).toBe(true);
@@ -130,7 +144,11 @@ for (
       const sample = (keep = false) =>
         page.evaluate(async ({ article, keep }) => {
           await new Promise<void>((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() =>
+                resolve()
+              )
+            )
           );
           const pane = document.querySelector<HTMLElement>(".otk-messages")!;
           const bounds = pane.getBoundingClientRect();
