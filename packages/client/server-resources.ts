@@ -42,7 +42,8 @@ import {
   type SidecarState,
 } from "./sidecars.ts";
 import { createState, type StateFactory } from "./state.ts";
-import { createProviderControls, type ProviderControls } from "./providers.ts";
+import type { ProviderControls } from "./providers.ts";
+import { createServerProviders } from "./server-providers.ts";
 import type { ProviderDialogTarget } from "@otk/protocol";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
@@ -989,18 +990,21 @@ export function createServerResources(o: {
     visibleProject: () => visible?.project,
     selection: () => selected,
   });
-  const providerListeners = new Map<string, Set<() => void>>();
-  const providerChoices = factory<Record<string, string>>({});
-  const providerKey = (id: string, target?: string) =>
-    JSON.stringify([id, target ?? server(id)?.roster?.default ?? ""]);
+  const { receive: receiveProviders, ...providerPorts } = createServerProviders(
+    {
+      factory,
+      reportOperation: o.reportOperation,
+      server,
+      connection: (id) => sidecars.connection(id),
+      connected,
+      linked,
+      declares,
+      harnessFor,
+    },
+  );
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
-    if (frame.t === "providers.changed") {
-      for (
-        const listener
-          of providerListeners.get(providerKey(id, frame.instance)) ?? []
-      ) listener();
-    }
+    receiveProviders(id, frame);
     if (
       frame.t === "programs" || frame.t === "welcome" ||
       frame.t === "execution.conflict"
@@ -1381,95 +1385,7 @@ export function createServerResources(o: {
       ).filter(Boolean);
     },
     observeEntries: (id, listener) => projection(id).subscribe(listener),
-    providerControls: (id, scope, unavailable) => {
-      const sidecar = server(id);
-      const selected = scope?.instance &&
-        instance(sidecar?.roster, scope.instance);
-      return createProviderControls(
-        sidecars.connection(id).rpc,
-        factory,
-        scope,
-        {
-          report: o.reportOperation,
-          target: {
-            sidecarId: id,
-            label: selected ? selected.label : sidecar?.label,
-          },
-          unavailable,
-        },
-      );
-    },
-    chooseProviderInstance(id, target) {
-      const roster = server(id)?.roster;
-      if ((roster?.instances.length ?? 0) > 1 && instance(roster, target)) {
-        providerChoices.update((state) => {
-          state[id] = target;
-        });
-      }
-    },
-    providerTarget(id, selection) {
-      const sidecar = server(id);
-      if (!connected(id)) return;
-      const sessionID = selection?.sidecarId === id
-        ? selection.sessionID
-        : undefined;
-      const roster = sidecar?.roster;
-      const many = !!roster && roster.instances.length > 1;
-      if (
-        many
-          ? !roster.instances.some((i) => i.capabilities.includes("providers"))
-          : !linked(id, sessionID) || !declares(id, "providers", sessionID)
-      ) return;
-      const target = many
-        ? (providerChoices.state[id]
-          ? instance(roster, providerChoices.state[id])
-          : undefined) ??
-          (sessionID ? harnessFor(id, sessionID) : undefined) ??
-          instance(roster, "host") ?? instance(roster)
-        : instance(roster);
-      const principal = sidecars.connection(id).principal;
-      const scope = {
-        ...(many && target ? { instance: target.id } : {}),
-        ...(target?.providerGeneration && principal !== undefined
-          ? { generation: target.providerGeneration, principal }
-          : {}),
-      };
-      const unavailable =
-        many && target && !target.capabilities.includes("providers")
-          ? "This instance does not support provider settings."
-          : many && target?.status !== "connected"
-          ? "This instance is not connected."
-          : undefined;
-      return {
-        key: JSON.stringify([
-          sidecar?.connectionVersion,
-          target?.id,
-          scope,
-          unavailable,
-        ]),
-        scope,
-        choices: many && target
-          ? {
-            selected: target.id,
-            options: roster.instances.map(({ id, label }) => ({
-              value: id,
-              label,
-            })),
-          }
-          : undefined,
-        unavailable,
-      };
-    },
-    observeProviders(id, listener, target) {
-      const key = providerKey(id, target);
-      const listeners = providerListeners.get(key) ?? new Set<() => void>();
-      providerListeners.set(key, listeners);
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-        if (!listeners.size) providerListeners.delete(key);
-      };
-    },
+    ...providerPorts,
     entries,
     metadataEntries: () =>
       sidecars.state.list.flatMap((s) => projectOwner(s.id).metadata()),
