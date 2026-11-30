@@ -6,7 +6,10 @@ import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { readyMenuBox } from "../../pages/menus.ts";
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import {
+  expectBrowserOperationDiagnostic,
+  expectOtkNotice,
+} from "../../pages/otk-notice.ts";
 test.use({ profile: "contract-visual-styles" });
 const tags = { tag: ["@visual", "@isolated"] };
 async function scene(page: Page, url: string, name: string) {
@@ -164,14 +167,13 @@ test(
       await expect(surface.getByRole("status")).not.toHaveText("");
       await expect(surface.getByRole("status")).toBeFocused();
       await page.evaluate("styleTest.settlePreference()");
-      const { close } = await expectOtkNotice(page, {
-        title: name === "theme"
+      const { close } = await expectBrowserOperationDiagnostic(
+        page,
+        name === "theme"
           ? "Saving theme failed"
           : "Saving keyboard shortcuts failed",
-        reason: "OTK has no further details",
-        kind: "error",
-        lifetime: "sticky",
-      });
+        "/secret/path",
+      );
       await expect(surface.getByRole("alert")).toHaveCount(0);
       expect(await bounds(page, `[data-preference-surface=${name}]`)).toEqual(
         before,
@@ -204,15 +206,11 @@ test(
     await expect(page.locator("input").first()).toHaveValue("perf");
     expect(await bounds(page, ".otk-form")).toEqual(before);
     await page.evaluate("styleTest.feedback('error')");
-    await expectOtkNotice(page, {
-      title: "Save task failed",
-      reason: "OTK has no further details",
-      kind: "error",
-      lifetime: "sticky",
-      inspectDetails: async (details) => {
-        await expect(details).not.toContainText("/secret/path");
-      },
-    });
+    await expectBrowserOperationDiagnostic(
+      page,
+      "Save task failed",
+      "/secret/path",
+    );
     expect(await bounds(page, ".otk-form")).toEqual(before);
     await expect(page.locator("body")).not.toContainText("/secret/path");
     await expect(page.locator("input").first()).not.toHaveAttribute("readonly");
@@ -398,12 +396,7 @@ test(
     await expect(action).toBeFocused();
     expect((await panel.boundingBox())!.width).toBe(before.width);
     expect((await panel.boundingBox())!.height).toBe(before.height);
-    await expectOtkNotice(page, {
-      title: "one failed",
-      reason: "OTK has no further details",
-      kind: "error",
-      lifetime: "sticky",
-    });
+    await expectBrowserOperationDiagnostic(page, "one failed", "/secret/path");
     await expect(panel.getByRole("alert")).toHaveCount(0);
     await page.getByRole("button", { name: "Reactive list menu", exact: true })
       .click();
