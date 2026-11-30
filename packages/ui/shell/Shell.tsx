@@ -903,7 +903,6 @@ export default function Shell(
             openProjectEditor: resources.openProjectEditor,
             metadataEntry: resources.metadataEntry,
             sessionCollection: resources.sessionCollection,
-            discovered: (target) => resources.tabs(target).discovered(),
             holdTaskOrder: resources.holdTaskOrder,
             visibleRows: resources.visibleRows,
             projectProgress: resources.projectProgress,

@@ -44,7 +44,7 @@ state_stage() {
   LC_ALL=C sort -z "$stage/expected" > "$stage/sorted"
   cmp -s "$stage/actual" "$stage/sorted" || state_die 'Archive omitted staged paths (check export-ignore or gitlinks).'
   # A staged program or workspace config cannot be substituted with a symlink.
-  if (cd "$stage/src" && find deno.json deno.lock tests/arch packages/ui web/src -type l -print -quit) | grep -q .; then
+  if (cd "$stage/src" && find deno.json deno.lock tests/arch packages/ui packages/client packages/protocol core web/src -type l -print -quit) | grep -q .; then
     state_die 'Symlink in a staged lint input.'
   fi
   [[ -f $stage/src/deno.json && -f $stage/src/deno.lock && -f $stage/src/tests/arch/state-lint.ts ]] ||

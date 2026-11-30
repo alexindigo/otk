@@ -43,7 +43,7 @@
     "test:v2-foundation": "deno task test:integration --areas tests/integration/harness-probe_test.ts,tests/integration/v2-foundation_test.ts",
     "test:v2-transcripts": "deno task test:integration --areas tests/integration/v2-transcripts_test.ts",
     "test:arch": "deno test --allow-read tests/arch/",
-    "lint:state": "deno run --cached-only --frozen --node-modules-dir=none --allow-read=packages/ui,web/src tests/arch/state-lint.ts",
+    "lint:state": "deno run --cached-only --frozen --node-modules-dir=none --allow-read=packages/ui,packages/client,packages/protocol,core,web/src tests/arch/state-lint.ts",
     "test:reuse": "deno task test tests/reuse/",
     "lint": "deno lint",
     "fmt": "deno fmt"

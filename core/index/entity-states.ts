@@ -3,6 +3,8 @@ import {
   aggregateTransition,
   archiveEntityID,
   type ComposerLinkState,
+  type DiscoveredRoot,
+  discoveredRoot,
   type EntityCounts,
   entityKey,
   type EntityState,
@@ -154,7 +156,7 @@ export class EntityStates {
   /** D69/D70: one partition over native ancestry, independent of all views. */
   #taskOf = new Map<string, string>();
   #discoveredOf = new Map<string, string>();
-  #discoveredRoots = new Map<string, number>();
+  #discoveredRoots = new Map<string, Map<string, DiscoveredRoot>>();
   #members = new Map<string, Set<string>>();
   #taskTallies = new Map<string, Tally>();
   #global = tally();
@@ -540,6 +542,10 @@ export class EntityStates {
         );
       }
     }
+    const discovered = this.#discoveredOf.get(entry.id);
+    if (discovered && this.#discoveredRoots.get(discovered)?.has(entry.id)) {
+      this.#updateDiscoveredRoot(discovered, entry.id, tasks);
+    }
     const current = this.#states.get(entityKey("session", entry.id));
     const task = this.#taskOf.get(entry.id);
     if (
@@ -624,21 +630,22 @@ export class EntityStates {
       if (oldDiscovered) {
         this.#adjustMembership(oldDiscovered, id, contribution, -1, tasks);
         if (before === taskEntityID("session", id)) {
-          this.#discoveredRoot(oldDiscovered, -1);
+          this.#removeDiscoveredRoot(oldDiscovered, id);
         }
       }
       if (discovered) {
         this.#discoveredOf.set(id, discovered);
         this.#adjustMembership(discovered, id, contribution, 1, tasks);
-        if (root === id) this.#discoveredRoot(discovered, 1);
       } else this.#discoveredOf.delete(id);
+    }
+    if (discovered && root === id) {
+      this.#updateDiscoveredRoot(discovered, id, tasks);
     }
     if (before === next) return;
     if (oldDiscovered && oldDiscovered === discovered) {
       if (before === taskEntityID("session", id)) {
-        this.#discoveredRoot(discovered, -1);
+        this.#removeDiscoveredRoot(discovered, id);
       }
-      if (root === id) this.#discoveredRoot(discovered, 1);
       tasks.add(discovered);
     }
     const checkout = this.#checkoutOf.get(id);
@@ -667,10 +674,25 @@ export class EntityStates {
     this.#delta(group, value, sign, dirty);
   }
 
-  #discoveredRoot(group: string, sign: 1 | -1): void {
-    const count = (this.#discoveredRoots.get(group) ?? 0) + sign;
-    if (count) this.#discoveredRoots.set(group, count);
-    else this.#discoveredRoots.delete(group);
+  #removeDiscoveredRoot(group: string, id: string): void {
+    const roots = this.#discoveredRoots.get(group);
+    roots?.delete(id);
+    if (!roots?.size) this.#discoveredRoots.delete(group);
+  }
+
+  #updateDiscoveredRoot(group: string, id: string, dirty: Set<string>): void {
+    const entry = this.family.getMetadata(id);
+    if (!entry || entry.deleted) return;
+    const roots = this.#discoveredRoots.get(group) ?? new Map();
+    const old = roots.get(id);
+    if (
+      old?.title === entry.title && old.directory === entry.directory &&
+      old.timeCreated === entry.timeCreated &&
+      old.timeUpdated === entry.timeUpdated
+    ) return;
+    roots.set(id, discoveredRoot(entry));
+    this.#discoveredRoots.set(group, roots);
+    dirty.add(group);
   }
 
   #delta(
@@ -708,9 +730,11 @@ export class EntityStates {
           0,
         );
         if (discovered) {
+          const roster = [...this.#discoveredRoots.get(id)?.values() ?? []];
           value.discovered = {
-            roots: this.#discoveredRoots.get(id) ?? 0,
+            roots: roster.length,
             members: this.#members.get(id)!.size,
+            roster,
           };
           if (!this.#states.has(key)) this.#listingRevision++;
         } else value.helpers = this.#taskHelpers(this.#members.get(id)!);

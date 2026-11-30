@@ -27,7 +27,8 @@ export const useRecordKindsRegion = () => useContext(RecordKindsRegion);
 export default function RecordKinds<T>(props: {
   items: readonly T[];
   activity(item: T): Activity | undefined;
-  count?(item: T): number;
+  /** Nested records contribute their own member collection, not a second total. */
+  members?(item: T): readonly unknown[];
   prefs: Preferences;
   identity: string;
   label: string;
@@ -65,7 +66,7 @@ export default function RecordKinds<T>(props: {
       props.items,
       props.activity,
       (category) => binding(category).open(),
-      props.count,
+      (item) => props.members?.(item).length ?? 1,
     )
   );
   const meta = () => (

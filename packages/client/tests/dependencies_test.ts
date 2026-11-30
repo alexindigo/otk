@@ -76,7 +76,7 @@ Deno.test("task and Discovered lamps count only their own sessions and dependenc
     [tab("task", "task")]: entity("task", taskEntityID("task", "task"), 2),
     [tab("/p", "discovered")]: {
       ...entity("task", taskEntityID("discovered", "/p"), 1),
-      discovered: { roots: 1, members: 1 },
+      discovered: { roots: 1, members: 1, roster: [entries[1]] },
     },
   };
   const store = createEntityStateStore({ read: () => inbox.entities });
