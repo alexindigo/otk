@@ -105,9 +105,12 @@ export function registerCatalogs(
       const emitKind = <K extends Kind>(catalog: DirectoryCatalog, kind: K) => {
         const value = catalog.values[kind], before = current?.values[kind];
         if (
-          value?.state !== "ready" || value.value === undefined ||
+          !value || value.value === undefined ||
+          (value.state !== "ready" && value.transferState !== "refreshing") ||
           (current?.generation === catalog.generation &&
-            before?.revision === value.revision && before.state === value.state)
+            before?.revision === value.revision &&
+            before.state === value.state &&
+            before.transferState === value.transferState)
         ) return;
         const codec = codecs[kind] as CatalogCodec<K> | undefined;
         if (!codec) throw new Error("Missing selected catalog codec");
@@ -124,6 +127,7 @@ export function registerCatalogs(
               generation: catalog.generation,
               revision: catalog.revision,
               transfer,
+              ...(value.transferState ? { state: value.transferState } : {}),
               kind,
               part: part++,
               last: !!next.done,
@@ -142,7 +146,8 @@ export function registerCatalogs(
             if (
               current?.generation !== catalog.generation ||
               before?.revision !== value.revision ||
-              before?.state !== value.state
+              before?.state !== value.state ||
+              before?.transferState !== value.transferState
             ) versions.set(kind as Kind, catalog.revision);
             return [kind, {
               state: value.state === "ready" &&

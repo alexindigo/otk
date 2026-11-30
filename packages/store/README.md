@@ -156,6 +156,11 @@ durable installations still require process supervision.
 
 ### Composable writes and request receipts
 
+`CatalogSnapshots` and `catalogSnapshotsMigrations` add the optional
+`catalog_snapshots` feature. It replaces only the complete models or agents
+payload for one `(instance, directory, kind)` at a time. The upgrade does not
+read or rewrite pre-existing data; payload encoding belongs to composition.
+
 `OtkDb.write(tx => result)` opens one synchronous immediate transaction. An
 opaque `StoreWrite` is valid only for that callback and connection. Pass it as
 the final argument to task, project, preference, seen, frecency, template and

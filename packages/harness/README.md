@@ -172,6 +172,11 @@ restarting it in the same kind lifetime. Complete last-good values, invalidation
 and native-generation fences remain owned by that resource. Refresh can select
 kinds; unused catalogs and unopened directories are not bootstrapped.
 
+Composition can inject a snapshot port into this owner for model and agent
+catalogs bound to one instance. A new watch may publish a complete last-good
+value as refreshing; it is not a native result or an implicit demand. Only a
+complete successful replacement updates the stored kind.
+
 `DigestPort` separates catalog/detail reads and their cancellation from metadata
 invalidations, visible-scope priority, deletion intents and lifecycle. Libraries
 receive `DigestPolicy`; they do not read application environment variables or

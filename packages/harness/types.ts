@@ -225,6 +225,9 @@ export interface HarnessCore {
   ): Promise<ContentSession>;
 }
 export interface Harness {
+  catalogSnapshots?(
+    snapshots: import("./directory-catalogs.ts").DirectoryCatalogSnapshots,
+  ): void;
   /** Composition injects this plugin's isolated, semantics-free storage before start. */
   storage?(storage: import("./plugin-storage.ts").PluginStorage): void;
   readonly core: HarnessCore;

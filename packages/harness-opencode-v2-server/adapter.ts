@@ -73,6 +73,9 @@ export class OpencodeV2ServerAdapter implements Harness {
     this.transcript.requests.bind(storage);
     this.transcript.helperEdges.bind(storage);
   }
+  catalogSnapshots: NonNullable<Harness["catalogSnapshots"]> = (snapshots) => {
+    this.catalogs?.catalogs.bindSnapshots(snapshots);
+  };
   readonly core: HarnessCore;
   readonly capabilities: Readonly<Capabilities>;
   readonly digest?: DigestPort;

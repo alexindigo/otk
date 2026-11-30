@@ -18,6 +18,22 @@ type Acquire<K extends keyof DirectoryCatalogKinds> = (
   intent: CatalogDemandIntent,
   promotion?: AbortSignal,
 ) => Promise<DirectoryCatalogKinds[K]>;
+export type SnapshotCatalogKind = "agents" | "models";
+export interface DirectoryCatalogSnapshots {
+  read<K extends SnapshotCatalogKind>(
+    directory: string,
+    kind: K,
+  ): DirectoryCatalogKinds[K] | undefined;
+  save<K extends SnapshotCatalogKind>(
+    directory: string,
+    kind: K,
+    value: DirectoryCatalogKinds[K],
+  ): void;
+}
+const snapshotKinds = ["agents", "models"] as const;
+const snapshotKind = (
+  kind: keyof DirectoryCatalogKinds,
+): kind is SnapshotCatalogKind => kind === "agents" || kind === "models";
 export type CatalogContributions = {
   [K in keyof DirectoryCatalogKinds]?: Acquire<K> | { read: Acquire<K> };
 };
@@ -26,6 +42,7 @@ interface KindState {
   dirty: boolean;
   work?: Promise<unknown>;
   intent: CatalogDemandIntent;
+  demanded?: boolean;
   acquisition?: AbortController;
   promotion?: AbortController;
 }
@@ -90,6 +107,7 @@ export class DirectoryCatalogs {
   #callers = new Map<string, number>();
   #pending = new Set<Promise<unknown>>();
   #contributions: CatalogContributions;
+  #snapshots?: DirectoryCatalogSnapshots;
   constructor(
     readonly reads: ProviderReadPort,
     readonly options: DirectoryCatalogOptions,
@@ -137,6 +155,9 @@ export class DirectoryCatalogs {
   get size(): number {
     return this.#resources.size;
   }
+  bindSnapshots(snapshots: DirectoryCatalogSnapshots): void {
+    this.#snapshots = snapshots;
+  }
   /** Last complete native value, including while refreshing; never a readiness signal or new demand. */
   peek<K extends keyof DirectoryCatalogKinds>(
     directory: string,
@@ -179,6 +200,26 @@ export class DirectoryCatalogs {
         this.options.pending,
       );
       this.#resources.set(directory, resource);
+      for (const kind of snapshotKinds) {
+        if (!this.#contributions[kind] || !this.#snapshots) continue;
+        try {
+          const value = this.#snapshots.read(directory, kind);
+          if (value !== undefined) {
+            resource.kinds.set(kind, {
+              state: {
+                state: "digesting",
+                transferState: "refreshing",
+                revision: 0,
+                value,
+              },
+              intent: "warm",
+              dirty: true,
+            });
+          }
+        } catch (error) {
+          this.options.diagnostic?.(error);
+        }
+      }
     }
     resource.refs++;
     if (subscription) resource.subscriptions++;
@@ -406,6 +447,7 @@ export class DirectoryCatalogs {
       if (item.promotion) item.promotion.abort();
       else item.acquisition?.abort(promoted);
     }
+    item.demanded = true;
     if (
       kind === "files" && intent && !item.work && resource.observation?.degraded
     ) {
@@ -456,6 +498,7 @@ export class DirectoryCatalogs {
                 revision: current.state.revision + 1,
                 value,
               };
+              this.#save(resource.directory, kind, value);
               this.#publish(resource);
             }
           } catch (error) {
@@ -467,6 +510,7 @@ export class DirectoryCatalogs {
             current.state = {
               ...current.state,
               state: "unavailable",
+              transferState: undefined,
               failure: preserveFailure(error, {
                 code: "native.unavailable",
                 retry: "same-intent",
@@ -499,6 +543,22 @@ export class DirectoryCatalogs {
       () => this.#pending.delete(work),
     );
   }
+  #save<K extends keyof DirectoryCatalogKinds>(
+    directory: string,
+    kind: K,
+    value: DirectoryCatalogKinds[K],
+  ): void {
+    if (!snapshotKind(kind) || !this.#snapshots) return;
+    try {
+      this.#snapshots.save<SnapshotCatalogKind>(
+        directory,
+        kind,
+        value as DirectoryCatalogKinds[SnapshotCatalogKind],
+      );
+    } catch (error) {
+      this.options.diagnostic?.(error);
+    }
+  }
   invalidate(
     directory: string,
     kinds?: readonly (keyof DirectoryCatalogKinds)[],
@@ -510,7 +570,7 @@ export class DirectoryCatalogs {
     for (const [kind, item] of resource.kinds) {
       if (kinds && !kinds.includes(kind)) continue;
       item.dirty = true;
-      if (!item.work) {
+      if (!item.work && item.demanded) {
         void this.#get(resource, kind).catch(
           () => {/* the resource publishes unavailable */},
         );
@@ -553,6 +613,7 @@ export class DirectoryCatalogs {
       revision: item.state.revision + 1,
       value: structuredClone(value),
     };
+    this.#save(directory, kind, value);
     this.#publish(resource);
   }
   /** Native lifecycle authority renews values while preserving borrowed leases. */
@@ -578,10 +639,17 @@ export class DirectoryCatalogs {
       for (const item of resource.kinds.values()) {
         item.dirty = true;
         item.work = undefined;
-        item.state = { ...item.state, state: "digesting" };
+        item.state = {
+          ...item.state,
+          state: "digesting",
+          transferState: item.state.value === undefined
+            ? undefined
+            : "refreshing",
+        };
       }
       this.#publish(resource);
       for (const kind of resource.kinds.keys()) {
+        if (!resource.kinds.get(kind)?.demanded) continue;
         void this.#get(resource, kind).catch(
           () => {/* resource owns unavailable state */},
         );

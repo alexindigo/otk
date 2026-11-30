@@ -133,6 +133,9 @@ export class OpencodeV1Adapter implements Harness {
   storage(storage: import("@otk/harness").PluginStorage): void {
     this.#retention.bind(storage);
   }
+  catalogSnapshots: NonNullable<Harness["catalogSnapshots"]> = (snapshots) => {
+    this.catalogs.bindSnapshots(snapshots);
+  };
   readonly core: HarnessCore;
   readonly capabilities: Readonly<Capabilities>;
   readonly warmSelectedModels?: Harness["warmSelectedModels"];
