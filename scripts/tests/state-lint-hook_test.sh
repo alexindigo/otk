@@ -102,6 +102,24 @@ grep -Eq "^$renamed:1:[0-9]+: \[S9\]" result.log
 git add "$renamed"
 hook 0
 
+# S13 uses staged source, including aliases carried by a second file.
+meaning=web/src/meaning.tsx
+rail=web/src/rail.ts
+printf 'export { default as Rail } from "../../packages/ui/components/DotRail.tsx";\n' > "$rail"
+git add "$rail"
+meaning_good() {
+  printf 'import { Rail } from "./rail.ts"; import type { ServerCheck } from "@otk/client";\nexport const View = (props: {fact: ServerCheck}) => <Rail variant="check" check={props.fact} />;\n';
+}
+meaning_bad() {
+  printf 'import * as art from "./rail.ts";\nexport const View = () => <art.Rail variant="check" state="idle" />;\n';
+}
+meaning_bad > "$meaning"; git add "$meaning"; meaning_good > "$meaning"
+hook 1
+grep -Eq "^$meaning:2:[0-9]+: \[S13\].*DotRail" result.log
+meaning_good > "$meaning"; git add "$meaning"; meaning_bad > "$meaning"
+hook 0
+grep -Fq 'state-lint (report): 0 findings' result.log
+
 printf 'const broken = ;\n' > "$timer"
 git add "$timer"
 hook 1

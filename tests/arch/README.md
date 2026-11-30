@@ -355,7 +355,7 @@ staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
 including plain feature helpers and their direct re-exports. Tests, declaration
 files and generated/vendor artifacts are not view consumers. The checked-in
 `mode` is `report` for rollout: findings are not exemptions or a saved baseline.
-Parse and inventory failures and S8/S9/S11/S12 findings are errors in both
+Parse and inventory failures and S8/S9/S11/S12/S13 findings are errors in both
 modes.
 
 The seven checks cover copied domain state, raw evidence, event-driven mutation,
@@ -398,6 +398,14 @@ published snapshot. A full count can accompany its paged rows in that snapshot;
 another selector, query or scope is not the same snapshot. This lexical check
 follows immutable aliases and local accessors. The fixtures include the old
 Discovered tab's independent directory count and empty session membership.
+
+S13 (`no-unbound-visual`) blocks in both modes. Reachability rails, connection
+lamps, the Work extent, composer links and boundary detail affordances need
+their publication on every rendered branch. A literal paint state, cast or
+`idle` fallback is not a fact. Keep paired fixtures for a guarded fact and its
+missing-input mutant; the staged check also exercises import aliases. The two
+named pending exceptions are only the unchanged PaneHero field and takeover
+sweep in 2.189's open questions (#7 and #9).
 
 See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
 for the repo-local installer and report command.
