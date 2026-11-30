@@ -355,7 +355,7 @@ staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
 including plain feature helpers and their direct re-exports. Tests, declaration
 files and generated/vendor artifacts are not view consumers. The checked-in
 `mode` is `report` for rollout: findings are not exemptions or a saved baseline.
-Parse and inventory failures and S8/S9/S11/S12/S13/S14/S15/S16/S17/S18/S20
+Parse and inventory failures and S8/S9/S11/S12/S13/S14/S15/S16/S17/S18/S19/S20
 findings are errors in both modes.
 
 The seven checks cover copied domain state, raw evidence, event-driven mutation,
@@ -440,6 +440,11 @@ opening edge synchronously calls the layer owner before it can paint. Only
 TooltipHost mounts manual action help; previews remain ordinary Popover
 consumers. Native surface ownership is also checked by S9. Browser contracts
 verify actual layer order and the restoration of help on fresh intent.
+
+S19 (`bind-owner-verdict`, D85) blocks in both modes. The Steer slot binds
+visibility, availability and copy from one session delivery verdict. Session
+diagnostics and neutral retry readouts bind their owner-assigned placements;
+views do not classify event provenance or deduplicate operation failures.
 
 S20 (`status-copy-has-subject`, D85) blocks in both modes. Readiness publishes
 its own subject and copy. Do not case-convert or strip tokens from action labels
