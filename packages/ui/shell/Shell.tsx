@@ -749,6 +749,11 @@ export default function Shell(
       command: "help.keys",
       key: "?",
     });
+    const unbindCreateSession = keyboard.keymap.bind({
+      id: "session.new",
+      command: "session.new",
+      key: "",
+    });
     const unbindAuto = keyboard.keymap.bind({
       id: "permission.auto",
       command: "permission.auto",
@@ -767,6 +772,7 @@ export default function Shell(
       stopKeyboard();
       unbindPalette();
       unbindHelp();
+      unbindCreateSession();
       unbindAuto();
       navigation.stop();
       revert.dispose();
