@@ -161,7 +161,14 @@ export default function Scene() {
         onEmpty={() => true}
         onSelectTask={(id) =>
           Promise.resolve(tabs.select({ kind: "task", id }))}
-        createOffer={() => undefined}
+        createOffer={() => ({
+          intent: {
+            kind: "project",
+            sidecarId: "local",
+            directory: directory(),
+          },
+          label: "New session in this project",
+        })}
         onCreateSession={() => {
           createdSessions++;
           return Promise.resolve();

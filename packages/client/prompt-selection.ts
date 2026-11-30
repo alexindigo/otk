@@ -15,6 +15,23 @@ export type SelectionSource =
   | "default"
   | "absent";
 
+/** Provenance is independent of whether the corresponding catalog can be picked. */
+export function selectionProvenance(
+  source: SelectionSource,
+): string | undefined {
+  switch (source) {
+    case "explicit":
+      return "Draft choice";
+    case "restored":
+      return "Session choice";
+    case "configured":
+    case "default":
+      return "Native default";
+    case "absent":
+      return undefined;
+  }
+}
+
 export interface SelectionField<T> {
   value?: T;
   source: SelectionSource;

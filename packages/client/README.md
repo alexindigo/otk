@@ -192,25 +192,26 @@ transcripts do not acquire another inventory.
 
 `createDirectoryCatalogs({watch,demand,refresh,codecs,factory?})` owns one
 demanded resource per canonical directory; `ServerResources` owns one such
-collection per sidecar. `acquire(directory)` returns an identity-bound borrower
-with `state`, `subscribe`, `ready(kind?)`, `refresh`, `view(kind)` and
-`release`. Kind views implement the existing catalog-owner contract without
-another read or cache. The shipped selected session, composer and meter borrow
-those views. Active-project demand keeps them across same-directory session
-visits. Last release retires the watch, incomplete transfers and volatile
-values; reconnect rebinds current demand and fences old results. Watching alone
-performs no native acquisition. `warm(kinds)` releases low-priority, revocable
-reads without an idle delay; `ready(kind)` promotes/joins that kind on consumer
-intent. A kind view refreshes only itself. File mentions request files, and
-resources only when supported. ServerResources has one injected
-`pageReady(project, release)` input; its current default releases models,
-agents, commands and skills at project acquisition. The selected session's
-native working folder wins over its displayed repository root; project-only
-routes use the project folder. Metadata moves rebind the same directory lease
-and release input. The input can move once decision 30 is settled without
-changing the owner. External compositions inject equivalent leases through the
-ordinary session/composer ports. Standalone `createModelCatalog` and load-port
-composers remain independently usable.
+collection per sidecar and harness instance. `acquire(directory)` returns an
+identity-bound borrower with `state`, `subscribe`, `ready(kind?)`, `refresh`,
+`view(kind)` and `release`. Kind views implement the existing catalog-owner
+contract without another read or cache. The shipped selected session, composer
+and meter borrow those views. Active-project demand keeps them across
+same-directory session visits. Last release retires the watch, incomplete
+transfers and volatile values; reconnect rebinds current demand and fences old
+results. A durable server snapshot can supply a refreshing value on the first
+watch. Watching alone performs no native acquisition. `warm(kinds)` releases
+low-priority, revocable reads without an idle delay; `ready(kind)`
+promotes/joins that kind on consumer intent. A kind view refreshes only itself.
+File mentions request files, and resources only when supported. ServerResources
+has one injected `pageReady(project, release)` input; its current default
+releases models, agents, commands and skills at project acquisition. The
+selected session's native working folder wins over its displayed repository
+root; project-only routes use the project folder. Metadata moves rebind the same
+directory lease and release input. The input can move once decision 30 is
+settled without changing the owner. External compositions inject equivalent
+leases through the ordinary session/composer ports. Standalone
+`createModelCatalog` and load-port composers remain independently usable.
 
 Session bootstrap/reconnect facts are scoped to the selected server. A borrowed
 directory model view keeps its own native invalidation lifetime; the selected
@@ -841,9 +842,12 @@ owns composer catalogs and intents without a UI framework. Its derived
 `state.pending` reports current catalog work, including an unknown initial
 directory catalog while connected; consumers borrow it without another readiness
 store. Its StateFactory notification uses the same revision pattern as
-`createDrafts`: owner-current snapshots expose
-capability/loading/error/last-good data even before a framework publishes its
-revision. `connect()` keys in-flight work to the welcomed connection identity,
+`createDrafts`: owner-current snapshots expose tagged unsupported,
+first-loading, ready, refreshing or failed state even before a framework
+publishes its revision. `agentPicker()` and `modelPicker()` admit only nonempty
+post-filter choices; a complete empty result is a readout, not an actionable
+list. Draft, session and native-default provenance is independent of catalog
+admission. `connect()` keys in-flight work to the welcomed connection identity,
 never joining or applying older work; `ready()` follows invalidation and waits
 for current work. Refresh errors retain good data and do not repeatedly retry on
 submission. `choose*`, serialized `cycleAgent`, `cycleVariant`, serialized

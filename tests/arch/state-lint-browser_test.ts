@@ -101,8 +101,8 @@ Deno.test("owned browser lifetimes and native DOM effects are not file waivers",
     ],
     [
       "components/VirtualList.tsx",
-      "focusObserver.disconnect()",
-      "observer?.disconnect()",
+      "afterFocusLayout(() => {",
+      "queueMicrotask(() => {",
       "S6",
     ],
     [

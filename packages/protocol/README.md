@@ -250,6 +250,11 @@ values. Contiguous `catalog.chunk` transfers stage one complete kind before
 publication; chunks never expose a partial usable list. Catalogs declare server
 path style and canonical file paths.
 
+An optional `catalog.chunk.state: "refreshing"` marks one complete last-good
+value restored from the server's per-instance, per-directory snapshot. Old
+clients can consume the same chunks as before. The new client shows the retained
+value during replacement without treating it as a completed native acquisition.
+
 The additive `project` and `repository` directory kinds carry harness-provided
 project identity/avatar and working-folder branch/change facts. They share the
 existing catalog watch, demand, chunk and invalidation lifetimes. Native color
