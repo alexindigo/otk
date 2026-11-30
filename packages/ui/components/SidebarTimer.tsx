@@ -15,10 +15,14 @@ export default function SidebarTimer(
           <ChromeMeta
             class={props.class}
             title={timer().kind === "run"
-              ? "Current run duration"
+              ? "Time since the oldest active run was first recorded, not time spent working"
               : "Time since last visit"}
           >
-            <TimeText time={timer().time} tone={timer().tone} />
+            <TimeText
+              time={timer().time}
+              tone={timer().tone}
+              prefix={timer().kind === "run" ? "Run" : undefined}
+            />
           </ChromeMeta>
         </MetaItem>
       )}
