@@ -896,7 +896,9 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
         rule,
         message: rule === "S17"
           ? "Use the task navigation or Discovered membership publication."
-          : "Forward the captured task-create intent to its single operation.",
+          : rule === "S18"
+          ? "Forward the captured task-create intent to its single operation."
+          : "Bind the published verdict for the same task or session identity.",
         operation,
         owner: "task navigation",
       }));
