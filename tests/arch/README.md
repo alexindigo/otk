@@ -372,7 +372,11 @@ S8 protects the notification boundary: operation reports and exception copy do
 not flow into JSX, attributes or DOM writes. Publish at the operation owner and
 use the shell's one toast host; native records, input validation and neutral
 availability remain separate. A type cast or a `placement` prop does not confer
-ownership. The staged-tree fixture exercises both accepted and rejected bytes.
+ownership. Provider list, sign-in and account error fields retain operation
+provenance even when forwarded as generic feedback through local selectors. The
+provider Retry control keeps ActionButton's default operation reporting; it
+cannot install an `onFeedback` override. The staged-tree fixture exercises both
+accepted and rejected bytes.
 
 S9 (`no-hand-rolled-disclosure`) reserves the fold trigger, box glyph and
 expansion markup for `Disclosure`, and native popup settlement for `Popover`.

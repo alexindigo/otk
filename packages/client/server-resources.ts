@@ -103,7 +103,11 @@ type ProgramMutation = Exclude<
   `programs.container.${string}`
 >;
 export interface ServerResources {
-  providerControls(id: string, scope?: ProviderDialogTarget): ProviderControls;
+  providerControls(
+    id: string,
+    scope?: ProviderDialogTarget,
+    unavailable?: string,
+  ): ProviderControls;
   chooseProviderInstance(id: string, instance: string): void;
   providerTarget(
     id: string,
@@ -1474,8 +1478,24 @@ export function createServerResources(o: {
       ).filter(Boolean);
     },
     observeEntries: (id, listener) => projection(id).subscribe(listener),
-    providerControls: (id, scope) =>
-      createProviderControls(sidecars.connection(id).rpc, factory, scope),
+    providerControls: (id, scope, unavailable) => {
+      const sidecar = server(id);
+      const selected = scope?.instance &&
+        instance(sidecar?.roster, scope.instance);
+      return createProviderControls(
+        sidecars.connection(id).rpc,
+        factory,
+        scope,
+        {
+          report: o.reportOperation,
+          target: {
+            sidecarId: id,
+            label: selected ? selected.label : sidecar?.label,
+          },
+          unavailable,
+        },
+      );
+    },
     chooseProviderInstance(id, target) {
       const roster = server(id)?.roster;
       if ((roster?.instances.length ?? 0) > 1 && instance(roster, target)) {
@@ -1511,8 +1531,19 @@ export function createServerResources(o: {
           ? { generation: target.providerGeneration, principal }
           : {}),
       };
+      const unavailable =
+        many && target && !target.capabilities.includes("providers")
+          ? "This instance does not support provider settings."
+          : many && target?.status !== "connected"
+          ? "This instance is not connected."
+          : undefined;
       return {
-        key: JSON.stringify([sidecar?.connectionVersion, scope]),
+        key: JSON.stringify([
+          sidecar?.connectionVersion,
+          target?.id,
+          scope,
+          unavailable,
+        ]),
         scope,
         choices: many && target
           ? {
@@ -1523,12 +1554,7 @@ export function createServerResources(o: {
             })),
           }
           : undefined,
-        unavailable:
-          many && target && !target.capabilities.includes("providers")
-            ? "This instance does not support provider settings."
-            : many && target?.status !== "connected"
-            ? "This instance is not connected."
-            : undefined,
+        unavailable,
       };
     },
     observeProviders(id, listener, target) {

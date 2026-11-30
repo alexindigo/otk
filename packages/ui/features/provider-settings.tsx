@@ -82,7 +82,7 @@ export function ProviderSettings(props: {
     unavailable?: string;
   };
   choose(instance: string): void;
-  controls(scope: ProviderDialogTarget): ProviderControls;
+  controls(scope: ProviderDialogTarget, unavailable?: string): ProviderControls;
   label: string;
   directory?: string;
   observe(listener: () => void, instance?: string): () => void;
@@ -101,15 +101,14 @@ export function ProviderSettings(props: {
         )}
       </Show>
       <Show
-        when={!props.target.unavailable && props.target.key}
+        when={JSON.stringify([props.target.key, props.directory])}
         keyed
-        fallback={<p>{props.target.unavailable}</p>}
       >
         {(_key) => {
           const scope = props.target.scope;
           return (
             <ProviderListSettings
-              controls={props.controls(scope)}
+              controls={props.controls(scope, props.target.unavailable)}
               label={props.label}
               directory={props.directory}
               observe={(listener) => props.observe(listener, scope.instance)}
@@ -136,11 +135,11 @@ function ProviderListSettings(props: {
   const refresh = ownedAction("providers.refresh", () => list.refresh());
   const refreshControl = commands.control(refresh.commandId, undefined, {
     target: { label: props.label },
-    shown: () => !list.state.error,
-    unshown: "The provider list could not be refreshed.",
-    recovery: "Try refreshing the provider list again.",
+    shown: () => true, // The intent joined the refresh; the list owns its RPC outcome.
+    unshown: "The refresh action did not run.",
+    recovery: "Select Refresh providers again.",
   });
-  onCleanup(props.observe(changed));
+  if (list.state.tag !== "unsupported") onCleanup(props.observe(changed));
   onCleanup(list.dispose);
   changed();
   const capture = (integration: ProviderIntegration): ConnectInput => ({
@@ -149,10 +148,23 @@ function ProviderListSettings(props: {
     changed,
     integration,
   });
-  const visible = createMemo(list.visible);
+  const unsupported = () => {
+    const state = list.state;
+    return state.tag === "unsupported" ? state.reason : undefined;
+  };
+  const progress = () => {
+    const tag = list.state.tag;
+    return tag === "first-loading"
+      ? "Loading providers..."
+      : tag === "refreshing"
+      ? "Refreshing providers..."
+      : undefined;
+  };
   const groups = createMemo(() => [{
     key: "providers",
-    items: list.picker().map(({ integration, connected }) => ({
+    items: (list.snapshot()?.choices ?? []).map((
+      { integration, connected },
+    ) => ({
       key: integration.id,
       value: integration,
       label: integration.name,
@@ -165,29 +177,29 @@ function ProviderListSettings(props: {
   }]);
   return (
     <>
-      <Show when={list.state.error || list.state.loading}>
-        <FeedbackStatus
-          feedback={list.state.error ?? (list.state.loading
-            ? { kind: "pending", text: "Loading providers..." }
-            : undefined)}
-        />
+      <Show when={unsupported()}>
+        {(reason) => <p>{reason()}</p>}
       </Show>
-      <Show when={list.state.error}>
+      <Show when={progress()}>
+        {(text) => (
+          <FeedbackStatus feedback={{ kind: "pending", text: text() }} />
+        )}
+      </Show>
+      <Show when={list.state.tag === "failed"}>
         <ActionButton
           class="otk-pill"
           action={refreshControl}
-          onFeedback={() => {/* The provider list owns its refresh result. */}}
         >
           Refresh providers
         </ActionButton>
       </Show>
-      <Show
-        when={!list.state.loading && !list.state.error &&
-          !visible().length}
-      >
+      <Show when={list.state.tag === "ready" && list.state.value.empty}>
         <p>No providers connected</p>
       </Show>
-      <For each={visible()} keyed={(row) => row.integration.id}>
+      <For
+        each={list.snapshot()?.visible ?? []}
+        keyed={(row) => row.integration.id}
+      >
         {(row) => (
           <article
             class="otk-provider-group"
@@ -231,20 +243,22 @@ function ProviderListSettings(props: {
           </article>
         )}
       </For>
-      <div class="otk-provider-picker">
-        <ListPicker
-          label="Add provider"
-          trigger={<span>Add provider</span>}
-          triggerClass="otk-pill"
-          search="Search providers"
-          groups={groups()}
-          onPick={(integration) =>
-            void commands.run("dialog.open", {
-              id: "provider-connect",
-              input: capture(integration),
-            })}
-        />
-      </div>
+      <Show when={list.snapshot()}>
+        <div class="otk-provider-picker">
+          <ListPicker
+            label="Add provider"
+            trigger={<span>Add provider</span>}
+            triggerClass="otk-pill"
+            search="Search providers"
+            groups={groups()}
+            onPick={(integration) =>
+              void commands.run("dialog.open", {
+                id: "provider-connect",
+                input: capture(integration),
+              })}
+          />
+        </div>
+      </Show>
     </>
   );
 }
@@ -321,7 +335,11 @@ function ProviderRowMenu(
 function ConnectProvider(props: DialogProps<ConnectInput>) {
   const input = props.input;
   const target = { ...input.target, integrationID: input.integration.id };
-  const signIn = input.controls.signIn(target, input.changed);
+  const signIn = input.controls.signIn(
+    target,
+    input.changed,
+    input.integration.name,
+  );
   const close = ownedAction("providers.close-connect", () => props.close());
   const closeControl = useCommandPorts().commands.control(
     close.commandId,
@@ -450,9 +468,6 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
       <Show when={signIn.state.phase === "complete"}>
         <FeedbackStatus feedback={{ kind: "info", text: "Connected" }} />
       </Show>
-      <Show when={signIn.state.error}>
-        <FeedbackStatus feedback={signIn.state.error} fullReason />
-      </Show>
       <ActionButton class="otk-pill" action={closeControl}>
         {signIn.state.phase === "complete" ? "Done" : "Cancel"}
       </ActionButton>
@@ -553,6 +568,7 @@ function ProviderAccount(props: DialogProps<AccountInput>) {
       connectionID: input.connection.id,
     },
     input.changed,
+    input.connection.label,
   );
   const label = input.action === "rename"
     ? "Save name"
@@ -564,7 +580,6 @@ function ProviderAccount(props: DialogProps<AccountInput>) {
       title={label}
       submitLabel={label}
       pending={account.state.pending}
-      feedback={account.state.error}
       onSubmit={async (values) => {
         if (
           await account.apply(
