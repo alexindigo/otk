@@ -12,6 +12,12 @@ const extent = `${ui}work-log.ts:WorkExtent`;
 const work = `${ui}work-log.ts:WorkRuns`;
 const boundary = `${client}:BoundaryView`;
 const link = "@otk/protocol:ComposerLinkState";
+const request = `${client}:AttentionRequest`;
+const requestTypes = new Set([
+  "@otk/protocol:PermissionRequest",
+  "@otk/protocol:QuestionRequest",
+  "@otk/protocol:FormRequest",
+]);
 
 // Only these exact linted mounts are temporarily admitted (see README.md).
 const pending = {
@@ -19,11 +25,6 @@ const pending = {
     "PaneHero.tsx",
     "PaneHero",
     '<DotSignal moving={props.signal === "loading"} field />',
-  ],
-  takeoverSweepQuestion9: [
-    "TakeoverHeader.tsx",
-    "TakeoverHeader",
-    '<DotRail class="otk-takeover-signal" state="running" sweep />',
   ],
   workTimeBar2198: [
     "WorkRunList.tsx",
@@ -223,7 +224,8 @@ export function visuals(
     if (type.type === "TSTypeReference") {
       const id = origin(type.typeName);
       if (!keys.length) {
-        return id === wanted || wanted === connection && id === sidecar;
+        return id === wanted || wanted === connection && id === sidecar ||
+          wanted === request && !!id && requestTypes.has(id);
       }
       if (keys[0] === "()" && id === "solid-js:Accessor") {
         return typed(
@@ -425,6 +427,8 @@ export function visuals(
       signal = "DotRail";
       if (literal("variant") === "check") {
         supported = input("check", check) && !attr("state") && !attr("charge");
+      } else if (literal("variant") === "arrival") {
+        supported = input("request", request) && !attr("state");
       } else if (inOwner(n, "LiveLink.tsx", "DotSignal")) {
         const state = attr("state");
         supported = !attr("variant") && !!state &&
@@ -441,6 +445,9 @@ export function visuals(
           ["start", "end"].includes(literal("flow") ?? "") &&
           reads(attr("state"), boundary);
       }
+    } else if (id === `${ui}TakeoverHeader.tsx:default`) {
+      signal = "Takeover header";
+      supported = input("request", request);
     } else if (
       id === `${ui}LiveLink.tsx:DotSignal` ||
       s.path === `${ui}LiveLink.tsx` && local === "DotSignal"

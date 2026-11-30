@@ -5,9 +5,14 @@ import DotRail from "./DotRail.tsx";
 import StatusLight from "./StatusLight.tsx";
 import { useComposer } from "../registries/composer.tsx";
 import { useOptionalSessionPorts } from "../registries/session.tsx";
-import { type EntityStateStore, lamp } from "@otk/client";
+import {
+  type AttentionRequest,
+  type EntityStateStore,
+  lamp,
+} from "@otk/client";
 export default function TakeoverHeader(
   props: {
+    request: AttentionRequest;
     title: string;
     entityKey: string;
     entities?: EntityStateStore;
@@ -58,7 +63,11 @@ export default function TakeoverHeader(
           {props.trigger}
         </div>
       </div>
-      <DotRail class="otk-takeover-signal" state="running" sweep />
+      <DotRail
+        class="otk-takeover-signal"
+        variant="arrival"
+        request={props.request}
+      />
     </div>
   );
 }

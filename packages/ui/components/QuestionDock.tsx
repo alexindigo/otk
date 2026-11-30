@@ -379,6 +379,7 @@ function Request(
         )}
         title={(trigger) => (
           <TakeoverHeader
+            request={props.request}
             entityKey={`session:${props.request.sessionID}`}
             title="The agent asks"
             where={props.where}
