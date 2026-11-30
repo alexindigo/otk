@@ -6,6 +6,7 @@ import { inFlowNotices } from "./state-lint-notices.ts";
 import { collectionSummaries } from "./state-lint-collection.ts";
 import { editorPlaceholders } from "./state-lint-placeholder.ts";
 import { visuals } from "./state-lint-visuals.ts";
+import { taskNavigationContract } from "./state-lint-task-navigation.ts";
 import {
   layoutEffect,
   listener,
@@ -33,6 +34,8 @@ const rules = {
   S11: "no-editable-placeholder-content",
   S12: "no-split-collection-summary",
   S13: "no-unbound-visual",
+  S17: "task-navigation-binds-membership",
+  S18: "one-captured-task-intent",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -750,6 +753,18 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
         operation,
         owner: "collection membership owner",
       }));
+    taskNavigationContract(file, (node, rule, operation) =>
+      findings.push({
+        path: file.path,
+        line: node.loc!.start.line,
+        column: node.loc!.start.column + 1,
+        rule,
+        message: rule === "S17"
+          ? "Use the task navigation or Discovered membership publication."
+          : "Forward the captured task-create intent to its single operation.",
+        operation,
+        owner: "task navigation",
+      }));
     return findings;
   }).sort((
     a,
@@ -807,6 +822,8 @@ export function report(
     S11: 0,
     S12: 0,
     S13: 0,
+    S17: 0,
+    S18: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -858,7 +875,8 @@ export function render(
 export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
   diagnostics.some(({ rule }) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
-      rule === "S13" || rule !== "S10" && current === "fail"
+      rule === "S13" || rule === "S17" || rule === "S18" ||
+      rule !== "S10" && current === "fail"
     )
     ? 1
     : 0;
