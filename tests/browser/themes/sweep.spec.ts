@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import type { TestState } from "../fixtures/test-state.ts";
-import { wire } from "../fixtures/wire.ts";
+import { themePublications } from "./publications.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
 import { collections456 } from "./collections.ts";
 import { collections789 } from "./overlays.ts";
@@ -50,20 +50,17 @@ async function tokens(page: Page, theme: Theme) {
     theme.id,
   );
   await expect.poll(() =>
-    page.locator("html").evaluate((el) => {
+    page.locator("html").evaluate((el, names) => {
       const css = getComputedStyle(el);
-      return Object.fromEntries(
-        Array.from(css).filter((key) => key.startsWith("--otk-")).map((
-          key,
-        ) => [key.slice(6), css.getPropertyValue(key).trim()]),
-      );
-    })
-  ).toMatchObject(theme.colors);
-  expect(
-    await page.locator("html").evaluate((el) =>
-      getComputedStyle(el).colorScheme
-    ),
-  ).toBe(theme.mode);
+      return {
+        colors: Object.fromEntries(names.map((name) => [
+          name,
+          css.getPropertyValue(`--otk-${name}`).trim(),
+        ])),
+        mode: css.colorScheme,
+      };
+    }, Object.keys(theme.colors))
+  ).toEqual({ colors: theme.colors, mode: theme.mode });
 }
 async function layout(
   state: TestState,
@@ -187,7 +184,7 @@ test(
     );
     expect(checked.collections).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     const witnessed = new Set<string>();
-    const traffic = await wire(page);
+    const traffic = themePublications(page);
     await page.addInitScript(() => {
       // Keep fixture dates reproducible without freezing elapsed-time deadlines
       // (including the code renderer's worker capture admission).
@@ -208,7 +205,7 @@ test(
       await expect.poll(() =>
         traffic.received.slice(before).some((event) =>
           event.t === "prefs" &&
-          (event.prefs as { theme: string }).theme === theme.id
+          event.prefs.theme === theme.id
         )
       ).toBe(true);
       await tokens(page, theme);
@@ -1589,6 +1586,7 @@ test(
         ).sort(),
       );
       const proofMap: Record<string, string[]> = {};
+      const missingWitnesses: string[] = [];
       // Check fixed-state evidence independently of historical assertion groups.
       for (
         const id of [
@@ -1631,7 +1629,7 @@ test(
             );
           }
           for (const name of names) {
-            expect(witnessed.has(name), id + ": " + name).toBe(true);
+            if (!witnessed.has(name)) missingWitnesses.push(id + ": " + name);
           }
         }
       }
@@ -1664,8 +1662,9 @@ test(
                       "{zoom}",
                       String(zoom),
                     ).replaceAll("{reduced}", String(reduced));
-                  expect(witnessed.has(name), assertion.legacy + ": " + name)
-                    .toBe(true);
+                  if (!witnessed.has(name)) {
+                    missingWitnesses.push(assertion.legacy + ": " + name);
+                  }
                   names.push(name);
                 }
               }
@@ -1674,6 +1673,7 @@ test(
         }
         proofMap[assertion.legacy] = names;
       }
+      expect(missingWitnesses, "Missing theme captures").toEqual([]);
       await info.attach("checked-state-manifest", {
         body: JSON.stringify({
           ...checked,
