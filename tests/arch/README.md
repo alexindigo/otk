@@ -433,7 +433,10 @@ mounts its fitted leading/value subgrid and trailing Steer and Send wrappers
 unconditionally. The scanner checks the JSX and actual styles, including
 conditional selectors, against their explicit one-row placement. The shared
 OverflowRow must fit the first two tracks as a single line. Conditional content
-inside a reservation is allowed; replacing or hiding the slot is not.
+inside a reservation is allowed; replacing or hiding the slot is not. The
+composer takeover header also reserves its destination and live-work tracks in
+one row. Its pane-width rules may give live work more room or drop the
+decorative connector, but neither track can disappear or wrap.
 
 S15 (`owned-help-admission`, D85) blocks in both modes. The sole native Popover
 opening edge synchronously calls the layer owner before it can paint. Only
