@@ -170,6 +170,11 @@ export class ProjectPrograms {
     const choice = runtime.templates.find(({ name }) =>
       name === setting.template
     );
+    const error = !setting.container || (choice && !("error" in choice))
+      ? undefined
+      : choice
+      ? `Container template "${setting.template}": ${choice.error}`
+      : `Container template "${setting.template}" not found`;
     if (runtime.configured()) {
       const target = setting.container
         ? runtime.instanceFor({
@@ -181,16 +186,14 @@ export class ProjectPrograms {
       return {
         setting,
         restartRequired: false,
+        livePlacement: true,
         templates: runtime.templates,
-        controls: setting.container,
-        status: runtime.statusFor(target),
+        controls: setting.container && !error,
+        status: runtime.statusFor(target) ??
+          (setting.container && !error ? "not-started" : undefined),
+        error: target ? undefined : error,
       };
     }
-    const error = !setting.container || (choice && !("error" in choice))
-      ? undefined
-      : choice
-      ? `Container template "${setting.template}": ${choice.error}`
-      : `Container template "${setting.template}" not found`;
     const restartRequired = setting.container
       ? setting.template !== runtime.activeTemplate
       : runtime.activeTemplate !== undefined;
