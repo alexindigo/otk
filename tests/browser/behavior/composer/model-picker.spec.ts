@@ -290,6 +290,9 @@ test("composer.v1-cold-model-picker-demands-before-warm-idle", {
     await expect(picker.locator("[role=status]")).toHaveText(
       "Loading models...",
     );
+    await expect(page.locator(trigger)).not.toHaveAccessibleDescription(
+      /loading/i,
+    );
     expect(consumer()!.frame.params).toMatchObject({
       intent: "consumer",
       kinds: ["models"],
