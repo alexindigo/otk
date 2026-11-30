@@ -23,17 +23,15 @@ import {
 /** The receipt owns the reservation; neither the browser nor native metadata owns membership. */
 export function taskCreate(tasks: Tasks, index: IndexStore) {
   const requests = new Requests(tasks.db);
+  const reservations = new Set(requests.taskCreateReservations());
   const pending = (root: HierarchySession): boolean => {
-    const correlation = root.taskCreateMarker
-      ? { kind: "marker", key: root.taskCreateMarker }
-      : root.id.startsWith("opcv2-ses_otk_")
-      ? { kind: "identity", key: root.id }
-      : undefined;
-    return !!correlation && requests.pendingTaskCreate(
+    const marker = root.taskCreateMarker;
+    const key = marker ?? root.id;
+    return reservations.has(key) && requests.pendingTaskCreate(
       index.projectInstance(root.id),
       root.directory,
-      correlation.kind,
-      correlation.key,
+      marker ? "marker" : "identity",
+      key,
     );
   };
   return {
@@ -116,12 +114,13 @@ export function taskCreate(tasks: Tasks, index: IndexStore) {
               if (session) {
                 return {
                   state: "complete",
-                  result: finish(
+                  result: place(
                     { ...ctx, execution },
                     record.scope_resource ?? undefined,
                     receipt.directory,
                     admitCreated(target, session),
                     receipt.name,
+                    receipt.key,
                   ),
                 };
               }
@@ -176,6 +175,7 @@ export function taskCreate(tasks: Tasks, index: IndexStore) {
             pendingTaskCreate.encode(receipt),
           );
           await execution?.beforeEffect();
+          reservations.add(correlation.key);
           const creating = core.createSession(
             { directory, correlation },
             execution,
@@ -196,9 +196,21 @@ export function taskCreate(tasks: Tasks, index: IndexStore) {
               confirmed: encodeCreatedSession(session),
             }),
           );
-          return finish(ctx, taskID, directory, session, name);
+          return place(ctx, taskID, directory, session, name, receipt.key);
         },
       });
+      function place(
+        ctx: RpcContext,
+        taskID: string | undefined,
+        directory: string,
+        session: ContentSession,
+        name: string | undefined,
+        key: string,
+      ) {
+        const result = finish(ctx, taskID, directory, session, name);
+        reservations.delete(key);
+        return result;
+      }
     },
   };
 }
