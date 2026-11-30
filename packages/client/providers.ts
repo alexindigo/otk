@@ -1,28 +1,52 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  ProviderAccountAction,
-  ProviderAttemptInfo,
-  ProviderDialogTarget,
-  ProviderInstanceSelector,
-  ProviderIntegration,
-  ProviderLocation,
-  ProviderStart,
+import {
+  type FailureTarget,
+  isCancellation,
+  type ProviderAccountAction,
+  type ProviderAttemptInfo,
+  type ProviderDialogTarget,
+  type ProviderInstanceSelector,
+  type ProviderIntegration,
+  type ProviderLocation,
+  type ProviderStart,
+  type RpcMethod,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import type { Operation } from "./requests.ts";
 import type { Rpc } from "./rpc.ts";
-import type { Feedback } from "./failures.ts";
-import { actionFeedback, errorFeedback } from "./failure-features.ts";
+import { type Feedback, RequestReleased } from "./failures.ts";
+import {
+  actionFeedback,
+  errorFeedback,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
 
-interface ProviderList {
-  state: Readonly<
-    { rows: ProviderIntegration[]; loading: boolean; error?: Feedback }
-  >;
-  visible(): ProviderRow[];
-  picker(): ProviderRow[];
+interface ProviderSnapshot {
+  readonly visible: readonly ProviderRow[];
+  readonly choices: readonly ProviderRow[];
+  readonly empty: boolean;
+}
+
+export type ProviderListState =
+  | { readonly tag: "first-loading" }
+  | { readonly tag: "ready"; readonly value: ProviderSnapshot }
+  | { readonly tag: "refreshing"; readonly lastGood?: ProviderSnapshot }
+  | {
+    readonly tag: "failed";
+    readonly cause: unknown;
+    readonly lastGood?: ProviderSnapshot;
+  }
+  | { readonly tag: "unsupported"; readonly reason: string };
+
+export interface ProviderList {
+  readonly state: ProviderListState;
+  snapshot(): ProviderSnapshot | undefined;
   refresh(): Promise<void>;
   dispose(): void;
 }
+
+type ReportFailure = (action: RpcMethod, cause: unknown) => void;
 
 export interface ProviderRow {
   integration: ProviderIntegration;
@@ -54,65 +78,96 @@ function providerRow(integration: ProviderIntegration): ProviderRow {
 function createProviderList(
   rpc: Rpc,
   target: ProviderLocation & ProviderInstanceSelector,
-  factory: StateFactory = createState,
+  factory: StateFactory,
+  fail: ReportFailure,
+  unavailable?: string,
 ): ProviderList {
-  const store = factory<
-    { rows: ProviderIntegration[]; loading: boolean; error?: Feedback }
-  >({
-    rows: [],
-    loading: true,
+  const store = factory<{ current: ProviderListState }>({
+    current: unavailable
+      ? { tag: "unsupported", reason: unavailable }
+      : { tag: "first-loading" },
   });
+  const publish = (state: ProviderListState) =>
+    store.update((s) => {
+      s.current = state;
+    });
   const controller = new AbortController();
-  const watch = rpc.start(
+  const watch = unavailable ? undefined : rpc.start(
     "providers.watch",
     target.instance === undefined ? {} : { instance: target.instance },
   );
-  void watch.result.catch(() => {});
-  let reading = false, dirty = false;
-  const refresh = async () => {
-    dirty = true;
-    if (reading) return;
-    reading = true;
-    try {
-      while (dirty && !controller.signal.aborted) {
-        dirty = false;
-        try {
-          const rows = await rpc.call(
-            "providers.list",
-            target,
-            controller.signal,
-          );
-          if (!controller.signal.aborted) {
-            store.update((s) => {
-              s.rows = rows;
-              delete s.error;
-              s.loading = false;
-            });
-          }
-        } catch (error) {
-          if (!controller.signal.aborted) {
-            store.update((s) => {
-              s.error = actionFeedback(error);
-              s.loading = false;
-            });
-          }
-        }
+  void watch?.result.catch((cause) => {
+    if (!controller.signal.aborted) fail("providers.watch", cause);
+  });
+  function snapshot() {
+    const state = store.state.current;
+    return state.tag === "ready"
+      ? state.value
+      : state.tag === "refreshing" || state.tag === "failed"
+      ? state.lastGood
+      : undefined;
+  }
+  let batch: Promise<void> | undefined;
+  let dirty = false;
+  async function readPending() {
+    while (dirty && !controller.signal.aborted) {
+      dirty = false;
+      const lastGood = snapshot();
+      const before = store.state.current;
+      if (before.tag !== "first-loading") {
+        publish({ tag: "refreshing", lastGood });
       }
-    } finally {
-      reading = false;
-    }
-  };
-  return {
-    state: store.state,
-    visible: () =>
-      store.state.rows.map(providerRow).filter((row) =>
+      let rows: ProviderIntegration[];
+      try {
+        rows = await rpc.call("providers.list", target, controller.signal);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        publish(
+          dirty
+            ? { tag: "refreshing", lastGood }
+            : { tag: "failed", cause, lastGood },
+        );
+        fail("providers.list", cause);
+        continue;
+      }
+      if (controller.signal.aborted) return;
+      const choices = rows.map(providerRow);
+      const visible = choices.filter((row) =>
         row.connected || row.integration.mcpNeedsAuth
-      ),
-    picker: () => store.state.rows.map(providerRow),
-    refresh,
+      );
+      const value = { choices, visible, empty: visible.length === 0 };
+      publish(
+        dirty
+          ? { tag: "refreshing", lastGood: value }
+          : { tag: "ready", value },
+      );
+    }
+  }
+  return {
+    get state() {
+      return store.state.current;
+    },
+    snapshot,
+    refresh() {
+      if (unavailable || controller.signal.aborted) return Promise.resolve();
+      dirty = true;
+      if (!batch) {
+        // Install the shared settlement before publishing a reactive update.
+        batch = Promise.resolve().then(async () => {
+          try {
+            do {
+              await readPending();
+            } while (dirty && !controller.signal.aborted);
+          } finally {
+            batch = undefined;
+          }
+        });
+      }
+      return batch;
+    },
     dispose() {
       controller.abort();
-      watch.release();
+      watch?.release();
     },
   };
 }
@@ -322,17 +377,34 @@ export interface ProviderControls {
 
 export function createProviderControls(
   rpc: Rpc,
-  factory: StateFactory,
+  factory: StateFactory = createState,
   scope: ProviderDialogTarget = {},
+  context: {
+    report?: OperationReportPort;
+    target?: FailureTarget;
+    unavailable?: string;
+  } = {},
 ): ProviderControls {
   const { instance } = scope;
   const pinned = { ...scope };
+  const report: ReportFailure = (action, cause) => {
+    if (cause instanceof RequestReleased || isCancellation(cause)) return;
+    context.report?.(operationFailure(cause, {
+      facts: {
+        action,
+        actionLabel: rpc.metadata.get(action)?.pending,
+        target: context.target,
+      },
+    }));
+  };
   return {
     list: (target) =>
       createProviderList(
         rpc,
         instance === undefined ? target : { ...target, instance },
         factory,
+        report,
+        context.unavailable,
       ),
     signIn: (target, changed) =>
       createProviderSignIn(rpc, { ...target, ...pinned }, changed, factory),
