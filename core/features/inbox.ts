@@ -64,6 +64,7 @@ import {
   visitReceipt,
 } from "./inbox-receipts.ts";
 import { receiptTarget } from "./placed-target.ts";
+import { type InboxPublication, openInboxView } from "./inbox-view.ts";
 import { registerInboxTasks } from "./inbox-tasks.ts";
 import { taskCreate } from "./task-create.ts";
 import {
@@ -106,12 +107,6 @@ interface InboxMaps {
 interface InboxAssembly {
   dirty: Map<string, { kind: keyof InboxMaps; id: string }>;
   overflow: boolean;
-}
-interface InboxPublication {
-  value: InboxOp;
-  directory?: string;
-  sessionID?: string;
-  taskID?: string;
 }
 /** Application-owned metadata only; the index remains the sole session owner. */
 export class InboxFeature implements FrameSource {
@@ -273,362 +268,33 @@ export class InboxFeature implements FrameSource {
       hierarchy: this.index.hierarchy.node(entry.id),
     };
   }
-  #sessionForView(id: string, selected?: string): EntityState | undefined {
-    const value = this.states.get(entityKey("session", id));
-    return value && id === selected
-      ? { ...value, composerLink: this.states.composerLink(id) }
-      : value;
-  }
   open(
     view: () => ViewLease,
     id: string,
     entries: () => ReadonlySet<string>,
   ): FrameSource {
-    this.#taskScopes.set(id, view);
-    const listeners = new Set<(frame: ServerFrame) => void>();
-    let revision = 0;
-    let deliveredTasks = new Map<string, TaskRecord>();
-    let deliveredTaskStates = new Map<string, EntityState>();
-    let deliveredListing = this.states.listingRevision;
-    const reconcileTaskStates = (): InboxOp[] => {
-      if (!delivered) return [];
-      const ops: InboxOp[] = [], next = new Map<string, EntityState>();
-      for (const id of this.#listedTasks(view())) {
-        const key = entityKey("task", id);
-        const value = this.states.get(key);
-        if (!value || next.has(key)) continue;
-        next.set(key, value);
-        if (value !== deliveredTaskStates.get(key)) {
-          ops.push({ op: "entity.upsert", value });
-        }
-      }
-      for (const key of deliveredTaskStates.keys()) {
-        if (!next.has(key)) ops.push({ op: "entity.remove", key });
-      }
-      deliveredTaskStates = next;
-      deliveredListing = this.states.listingRevision;
-      return ops;
-    };
-    type Facts = {
-      seen?: number;
-      finish?: number;
-      entity?: EntityState;
-    };
-    let delivered: Map<string, Facts> | undefined;
-    const deliveredLease = new Set<string>();
-    let deliveredSelection: string | undefined;
-    // Marks follow the index lease; entities follow its union with D82. Each
-    // pass compares only the named sessions, including explicit retirements.
-    const reconcileSessions = (
-      ids: Iterable<string>,
-      leased: ReadonlySet<string>,
-    ): InboxOp[] => {
-      if (!delivered) return [];
-      const ops: InboxOp[] = [];
-      for (const id of ids) {
-        const inView = leased.has(id), before = delivered.get(id);
-        const entity = this.#sessionForView(id, view().selected);
-        const current: Facts = {
-          seen: inView ? this.#seen.get(this.user)?.get(id) : undefined,
-          finish: inView ? this.#finishes.get(id) : undefined,
-          entity: inView || entityRetainsTranscript(entity)
-            ? entity
-            : undefined,
-        };
-        if (current.seen !== undefined && current.seen !== before?.seen) {
-          ops.push({ op: "seen", sessionID: id, time: current.seen });
-        }
-        if (current.finish !== undefined && current.finish !== before?.finish) {
-          ops.push({ op: "finish", sessionID: id, time: current.finish });
-        }
-        if (JSON.stringify(current.entity) !== JSON.stringify(before?.entity)) {
-          ops.push(
-            current.entity
-              ? { op: "entity.upsert", value: current.entity }
-              : { op: "entity.remove", key: entityKey("session", id) },
-          );
-        }
-        if (inView) deliveredLease.add(id);
-        else deliveredLease.delete(id);
-        if (inView || current.entity) delivered.set(id, current);
-        else delivered.delete(id);
-      }
-      return ops;
-    };
-    const reconcileTasks = (): InboxOp[] => {
-      if (!delivered) return [];
-      const ops: InboxOp[] = [];
-      const scope = view(), directory = this.#directory(scope);
-      const tasks = new Map(
-        (directory ? this.#projectTasks(directory, entries()) : []).map((
-          task,
-        ) => [task.id, task]),
-      );
-      for (const id of deliveredTasks.keys()) {
-        if (!tasks.has(id)) ops.push({ op: "task.remove", id });
-      }
-      for (const [id, task] of tasks) {
-        if (JSON.stringify(deliveredTasks.get(id)) !== JSON.stringify(task)) {
-          ops.push({ op: "task.upsert", task: structuredClone(task) });
-        }
-      }
-      deliveredTasks = new Map(
-        [...tasks].map(([id, task]) => [id, structuredClone(task)]),
-      );
-      return ops;
-    };
-    const emit = (frame: ServerFrame) => {
-      for (const listener of listeners) listener(frame);
-    };
-    const emitOps = (ops: InboxOp[], admitted = false) => {
-      if (!ops.length) return;
-      const from = revision;
-      revision += ops.length;
-      emit({
-        t: "inbox.patch",
-        generation: this.#generation,
-        from,
-        revision,
-        ops,
-        ...(admitted ? { admitted: true as const } : {}),
-      });
-    };
-    const baseline = (): InboxBaseline => {
-      this.#flush();
-      const scope = view(), leased = entries(), inbox = this.get(scope, leased);
-      deliveredTasks = new Map(
-        inbox.tasks.map((task) => [task.id, structuredClone(task)]),
-      );
-      deliveredTaskStates = new Map(
-        Object.entries(inbox.entities ?? {}).filter(([, value]) =>
-          value.kind === "task"
-        ),
-      );
-      deliveredListing = this.states.listingRevision;
-      deliveredLease.clear();
-      for (const id of leased) deliveredLease.add(id);
-      deliveredSelection = scope.selected;
-      delivered = new Map<string, Facts>([...leased].map((id) => [id, {
-        seen: inbox.seen[id],
-        finish: inbox.finishes[id],
-        entity: inbox.entities?.[entityKey("session", id)],
-      }]));
-      for (const entity of Object.values(inbox.entities ?? {})) {
-        if (entity.kind !== "session") continue;
-        const facts = delivered.get(entity.id);
-        if (facts) facts.entity = entity;
-        else delivered.set(entity.id, { entity });
-      }
-      return {
-        generation: this.#generation,
-        revision,
-        epoch: view().epoch,
-        summaryRevision: this.#summaryRevision,
-        inbox,
-      };
-    };
-    this.#views.set(id, baseline);
-    const stop = this.listen((frame) => {
-      if (frame.t === "inbox.settlement" && !delivered) return;
-      if (frame.t !== "inbox.patch") emit(frame);
+    return openInboxView(view, id, entries, {
+      index: this.index,
+      states: this.states,
+      summaries: this.summaries,
+      tasks: this.stores.tasks,
+      taskScopes: this.#taskScopes,
+      views: this.#views,
+      publications: this.#publications,
+      generation: () => this.#generation,
+      summaryRevision: () => this.#summaryRevision,
+      listedTasks: (view) => this.#listedTasks(view),
+      directory: (view) => this.#directory(view),
+      projectTasks: (directory, entries) =>
+        this.#projectTasks(directory, entries),
+      seen: (id) => this.#seen.get(this.user)?.get(id),
+      finish: (id) => this.#finishes.get(id),
+      flush: () => this.#flush(),
+      get: (view, leased) => this.get(view, leased),
+      listen: (listener) => this.listen(listener),
+      keys: (view) => this.keys(view),
+      hydrate: this.hydrate && ((ids, signal) => this.hydrate!(ids, signal)),
     });
-    const publish = (changes: readonly InboxPublication[]) => {
-      if (!delivered) return;
-      const scope = view(),
-        directory = this.#directory(scope);
-      const ops = changes.filter((change) =>
-        change.sessionID === undefined && change.taskID === undefined
-      )
-        .filter((change) =>
-          change.directory !== undefined
-            ? directory !== undefined &&
-              (this.summaries.values.get(directory)?.scopes ?? [directory])
-                .includes(change.directory)
-            : true
-        ).map((change) => change.value).filter((op) =>
-          !(op.op === "entity.upsert" && op.value.kind === "task") &&
-          !(op.op === "entity.remove" &&
-            op.key.startsWith(entityKey("task", "")))
-        );
-      const listingChanged = deliveredListing !== this.states.listingRevision;
-      for (const { value } of listingChanged ? [] : changes) {
-        if (value.op !== "entity.upsert" || value.value.kind !== "task") {
-          continue;
-        }
-        const key = entityKey("task", value.value.id);
-        if (!deliveredTaskStates.has(key)) continue;
-        deliveredTaskStates.set(key, value.value);
-        ops.push(value);
-      }
-      const sessions = new Set(
-        changes.flatMap((change) =>
-          change.sessionID === undefined ? [] : [change.sessionID]
-        ),
-      );
-      if (
-        scope.selected &&
-        (listingChanged ||
-          changes.some(({ value }) =>
-            value.op === "entity.upsert" && value.value.kind === "task" ||
-            value.op === "entity.remove" && value.key.startsWith("task:")
-          ))
-      ) sessions.add(scope.selected);
-      // Task projection can scan the scope's catalog, so it runs only when a
-      // task itself changed, never for every publication.
-      emitOps([
-        ...ops,
-        ...reconcileSessions(sessions, entries()),
-        ...(listingChanged ||
-            changes.some((change) => change.taskID !== undefined)
-          ? reconcileTasks()
-          : []),
-        ...(listingChanged ? reconcileTaskStates() : []),
-      ]);
-    };
-    this.#publications.add(publish);
-    // One coalesced pass per microtask, sized to what changed: the index view
-    // names the rows a patch admits or retires, view and topology changes
-    // re-project tasks, and only a lease snapshot reconciles the whole lease.
-    let entriesScheduled = false, wholeLease = false, taskTopology = false;
-    const named = new Set<string>();
-    const schedule = () => {
-      if (entriesScheduled) return;
-      entriesScheduled = true;
-      queueMicrotask(() => {
-        entriesScheduled = false;
-        const whole = wholeLease,
-          tasksOnly = taskTopology,
-          ids = new Set(named);
-        wholeLease = taskTopology = false;
-        named.clear();
-        if (!this.#views.has(id)) return;
-        // Publish queued live changes before reading known admission facts.
-        this.#flush();
-        // Facts for newly leased rows are known state, not new events.
-        const leased = entries(), selected = view().selected;
-        if (selected !== deliveredSelection) {
-          if (deliveredSelection) ids.add(deliveredSelection);
-          if (selected) ids.add(selected);
-          deliveredSelection = selected;
-        }
-        if (whole) {
-          for (const id of deliveredLease) ids.add(id);
-          for (const id of leased) ids.add(id);
-        }
-        emitOps(reconcileSessions(ids, leased), true);
-        if (whole || tasksOnly) {
-          emitOps([...reconcileTasks(), ...reconcileTaskStates()]);
-        }
-      });
-    };
-    const entriesChanged = (rows?: readonly string[]) => {
-      if (!delivered) return;
-      if (rows) {
-        if (!rows.length) return;
-        for (const row of rows) named.add(row);
-      } else wholeLease = true;
-      schedule();
-    };
-    const topologyChanged = () => {
-      if (!delivered) return;
-      taskTopology = true;
-      schedule();
-    };
-    let rowsScheduled = false;
-    const rowsChanged = () => {
-      if (rowsScheduled) return;
-      rowsScheduled = true;
-      const directory = this.#directory(view());
-      queueMicrotask(() => {
-        rowsScheduled = false;
-        if (
-          directory && this.#views.has(id) &&
-          directory === this.#directory(view())
-        ) {
-          emit({ t: "sessions.changed", directory });
-        }
-      });
-    };
-    const stopRows = this.index.observe((entry, previous, delta) => {
-      if (delta) return;
-      const directory = this.#directory(view());
-      const scopes = this.summaries.values.get(directory ?? "")?.scopes ??
-        (directory ? [directory] : []);
-      const local = scopes.some((scope) =>
-        entry.directory === scope || previous?.directory === scope
-      );
-      // Lease membership arrives as index frames. Only a parent link or a
-      // moved, re-projected or deleted row can move inherited task
-      // membership; those re-project tasks without scanning the lease.
-      if (
-        (!previous || entry.parentID !== previous.parentID ||
-          entry.directory !== previous.directory ||
-          entry.projectID !== previous.projectID ||
-          JSON.stringify(entry.deleted) !== JSON.stringify(previous.deleted))
-      ) topologyChanged();
-      if (!local) return;
-      if (
-        !previous || entry.title !== previous.title ||
-        entry.parentID !== previous.parentID ||
-        entry.directory !== previous.directory ||
-        entry.timeUpdated !== previous.timeUpdated ||
-        JSON.stringify(entry.deleted) !== JSON.stringify(previous.deleted)
-      ) rowsChanged();
-    });
-    const stopRemoval = this.index.observeRemoval(() => {
-      topologyChanged();
-      rowsChanged();
-    });
-    // Cached page structures carry task ownership too. Reproject a demanded
-    // page after membership changes, through the existing list resource owner.
-    const stopTasks = this.stores.tasks.listen(rowsChanged);
-    const hydrate = async (signal?: AbortSignal) => {
-      const scope = view();
-      const keys = new Set([
-        ...this.keys(scope),
-        ...scope.crumbs,
-        ...scope.rows,
-        ...(scope.selected ? [scope.selected] : []),
-      ]);
-      // A new view epoch needs a new projection, not a reread of the live
-      // index. Still acquire genuinely missing members and their ancestry.
-      const missing: string[] = [];
-      for (const key of keys) {
-        const metadata = this.index.getMetadata(key);
-        if (!metadata) missing.push(key);
-        else if (metadata.parentID) keys.add(metadata.parentID);
-      }
-      if (missing.length) await this.hydrate?.(missing, signal);
-    };
-    return {
-      entriesChanged,
-      // A view change re-projects tasks; rows it admits arrive as frames.
-      viewChanged: topologyChanged,
-      snapshot: async (signal) => {
-        await hydrate(signal);
-        const value = baseline();
-        return { t: "inbox.snapshot", ...value };
-      },
-      listen: (listener) => {
-        listeners.add(listener);
-        return () => {
-          listeners.delete(listener);
-        };
-      },
-      close: () => {
-        delivered = undefined;
-        deliveredTasks.clear();
-        deliveredTaskStates.clear();
-        stop();
-        this.#publications.delete(publish);
-        stopRows();
-        stopRemoval();
-        stopTasks();
-        listeners.clear();
-        this.#views.delete(id);
-        this.#taskScopes.delete(id);
-      },
-    };
   }
   #listeners = new Set<(frame: ServerFrame) => void>();
   #publications = new Set<(changes: readonly InboxPublication[]) => void>();
