@@ -477,6 +477,8 @@ function deriveMessage(
       previous = raw.type === "model-switched" ? raw.previous : undefined,
       variantOnly = model && previous?.providerID === model.providerID &&
         previous?.id === model.id;
+    const label = (ref: NonNullable<typeof model>) =>
+      `${ref.providerID}/${ref.id}${ref.variant ? ` - ${ref.variant}` : ""}`;
     return {
       ...common,
       role: "context",
@@ -490,10 +492,14 @@ function deriveMessage(
           : raw.type === "location-switched"
           ? `Moved to ${raw.location.directory}`
           : variantOnly
-          ? `Switched variant to ${model?.variant || "Default"}`
-          : `Switched to ${model?.id}${
-            model?.variant ? ` - ${model.variant}` : ""
-          }`,
+          ? `Switched variant to ${
+            model.variant || "Default"
+          } (${model.providerID}/${model.id})`
+          : model
+          ? previous
+            ? `Switched from ${label(previous)} to ${label(model)}`
+            : `Switched to ${label(model)}`
+          : "Model selection changed",
         parameters: parameters({
           previous: raw.previous,
           ...(raw.type === "model-switched"
