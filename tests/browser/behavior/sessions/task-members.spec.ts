@@ -35,7 +35,7 @@ test(
       const seen: string[] = [];
       new MutationObserver((changes) => {
         for (const { addedNodes } of changes) {
-          for (const node of addedNodes) {
+          for (const node of Array.from(addedNodes)) {
             if (
               node instanceof Element &&
               (node.matches('[data-tab="discovered"]') ||

@@ -939,6 +939,9 @@ export function createShellNavigation(o: {
         completion: Promise.withResolvers<boolean>(),
       };
       pendingRoute = attempt;
+      store.update((draft) => {
+        draft.pendingSelection = target;
+      });
       resolveSessionRoute(attempt);
       return await attempt.completion.promise;
     },
@@ -993,7 +996,7 @@ export function createShellNavigation(o: {
     traverse: (direction) => navigation.traverse(direction === "back" ? -1 : 1),
     dispatchCreate,
     createOffer() {
-      if (pendingRoute) return;
+      if (store.state.pendingSelection) return;
       const intent = taskNavigation.creation();
       if (!intent || !resources.connected(intent.sidecarId)) return;
       return {
