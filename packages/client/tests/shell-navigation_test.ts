@@ -1656,11 +1656,20 @@ Deno.test("creating preserves the previous draft; removing its server asks first
   const key = f.actions.key();
   f.reply((_id, method) =>
     Promise.resolve(
-      method === "session.create" ? shellInfo("tstv1-created") : null,
+      method === "tasks.createSession"
+        ? {
+          task: shellTask("task", ["tstv1-created"]),
+          session: shellInfo("tstv1-created"),
+        }
+        : null,
     )
   );
-  await f.navigation.createIn("local", "/p");
-  assertEquals(f.calls.some((row) => row[1] === "session.create"), true);
+  await f.navigation.dispatchCreate({
+    kind: "project",
+    sidecarId: "local",
+    directory: "/p",
+  });
+  assertEquals(f.calls.some((row) => row[1] === "tasks.createSession"), true);
   assertEquals(f.drafts.current(key).editor, { text: "keep" });
   assertEquals(f.messages, []);
   f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-selected" });
@@ -1676,14 +1685,21 @@ for (const rejected of [false, true]) {
   Deno.test(`shell navigation later intent supersedes pending creation ${rejected ? "failure" : "success"}`, async () => {
     const f = fixture(), held = Promise.withResolvers<unknown>();
     f.reply((_id, method) =>
-      method === "session.create" ? held.promise : Promise.resolve(null)
+      method === "tasks.createSession" ? held.promise : Promise.resolve(null)
     );
     const creating = rejected
-      ? f.navigation.createIn("local", "/p")
+      ? f.navigation.dispatchCreate({
+        kind: "project",
+        sidecarId: "local",
+        directory: "/p",
+      })
       : f.navigation.create({ sidecarId: "local", directory: "/p" });
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
     if (rejected) held.reject(new Error("old failure"));
-    else held.resolve(shellInfo("tstv1-created"));
+    else {held.resolve({
+        task: shellTask("task", ["tstv1-created"]),
+        session: shellInfo("tstv1-created"),
+      });}
     await creating;
     assertEquals(f.session.state.selection?.sessionID, "tstv1-other");
     assertEquals(f.navigation.state.error, "");
@@ -1691,44 +1707,51 @@ for (const rejected of [false, true]) {
     f.stop();
   });
 }
-Deno.test("shell navigation create-in-task captures the owning task action before awaiting creation", async () => {
+Deno.test("shell navigation create-in-task submits only the captured task placement", async () => {
   const f = fixture(), held = Promise.withResolvers<unknown>();
   f.reply((_id, method) =>
-    method === "session.create" ? held.promise : Promise.resolve(null)
+    method === "tasks.createSession" ? held.promise : Promise.resolve(null)
   );
-  const creating = f.navigation.createIn(
-    "remote",
-    "/remote",
-    shellTask("task", ["old"], "/remote"),
-  );
+  const creating = f.navigation.dispatchCreate({
+    kind: "task",
+    sidecarId: "remote",
+    directory: "/remote",
+    taskID: "task",
+  });
   f.resources.taskActions = () => {
     throw new Error("must use captured actions");
   };
-  held.resolve(shellInfo("tstv1-created", "/remote"));
+  held.resolve({
+    task: shellTask("task", ["tstv1-created"], "/remote"),
+    session: shellInfo("tstv1-created", "/remote"),
+  });
   await creating;
-  assertEquals(f.calls.slice(0, 2), [["remote", "session.create", {
-    directory: "/remote",
-  }], ["remote", "tasks.addSession", {
-    id: "task",
-    sessionID: "tstv1-created",
-  }]]);
+  assertEquals(f.calls[0], ["remote", "tasks.createSession", {
+    taskID: "task",
+  }]);
+  assert(!f.calls.some((call) => call[1] === "tasks.addSession"));
   assertEquals(f.location.hash, "#/remote/tstv1-created");
   f.stop();
 });
-Deno.test("shell navigation create resolves current directory but drops on settings revision change", async () => {
+Deno.test("shell navigation create uses the accepted project and does not follow after opening settings", async () => {
   const f = fixture(), held = Promise.withResolvers<unknown>();
+  await settled();
   f.entries("local", []);
   f.session.state.info = undefined;
   f.reply((_id, method) =>
-    method === "session.get" ? held.promise : Promise.resolve(null)
+    method === "tasks.createSession" ? held.promise : Promise.resolve(null)
   );
+  f.calls.length = 0;
   assertEquals(f.navigation.available(), true);
   const creating = f.navigation.create();
   f.navigation.showSettings();
-  held.resolve(shellInfo("tstv1-selected", "/resolved"));
+  held.resolve({
+    task: shellTask("task", ["tstv1-created"]),
+    session: shellInfo("tstv1-created", "/p"),
+  });
   await creating;
-  assertEquals(f.calls, [["local", "session.get", {
-    sessionID: "tstv1-selected",
+  assertEquals(f.calls, [["local", "tasks.createSession", {
+    directory: "/p",
   }]]);
   f.navigation.closeSettings();
   assertEquals(f.navigation.state.settings, false);
@@ -1925,7 +1948,7 @@ Deno.test("close session clears only its view and retains its task membership an
       ),
       false,
     );
-    assertEquals(tabs.state.sessionID, undefined);
+    assertEquals(tabs.state.sessionID, "tstv1-other");
     assertEquals(
       f.navigation.state.history.at,
       0,
@@ -2199,7 +2222,8 @@ Deno.test("close helper returns to its immediate parent without removing inherit
       ).map((c) => c.id),
       ["tstv1-selected"],
     );
-    tabs.observeSelection("tstv1-helper");
+    assertEquals(tabs.state.sessionID, "tstv1-selected");
+    await f.navigation.openChild("tstv1-helper");
     assertEquals(tabs.state.sessionID, "tstv1-helper");
   } finally {
     f.stop();

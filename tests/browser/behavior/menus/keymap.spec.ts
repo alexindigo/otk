@@ -42,7 +42,9 @@ test("menus.palette-project-and-slash-share-native-create-command", {
       row.directory === state.directory
     ),
   ).toHaveLength(4);
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.create"))
+  expect(
+    frames.sent.filter(({ frame }) => frame.method === "tasks.createSession"),
+  )
     .toHaveLength(3);
 });
 

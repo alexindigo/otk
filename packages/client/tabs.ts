@@ -32,6 +32,7 @@ import {
   discoveredMembership,
   discoveredScopes,
 } from "./discovered-membership.ts";
+import { createTaskNavigation, type TaskLocation } from "./task-navigation.ts";
 export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
   kind: "discovered";
   sessionID?: string;
@@ -89,6 +90,8 @@ export interface TabSources {
   input(): TabInput;
   /** Resolve a session not yet present in the streamed index. */
   session(sessionID: string): Promise<TabSession>;
+  /** Production tabs only borrow the accepted location. */
+  navigation?(): TaskLocation | undefined;
 }
 export interface TabState {
   selected?: TabSelection;
@@ -148,7 +151,47 @@ export function createTabs(
   factory: StateFactory = createState,
   sources?: TabSources,
 ): ClientTabs {
-  const store = factory<TabState>({ revision: 0 });
+  const store = factory({ revision: 0 });
+  const standaloneRoute = sources?.navigation
+    ? undefined
+    : createTaskNavigation(() => undefined, factory);
+  const route = sources?.navigation ?? standaloneRoute!.follow;
+  const local = (selection?: TabSelection, member?: string) =>
+    standaloneRoute?.accept(
+      selection?.kind === "task"
+        ? {
+          sidecarId: "",
+          directory: input.directory,
+          kind: "task",
+          taskID: selection.id,
+          member,
+        }
+        : {
+          sidecarId: "",
+          directory: input.directory,
+          kind: selection ? "discovered" : "project",
+          member,
+        },
+    );
+  const state: TabState = {
+    get revision() {
+      return store.state.revision;
+    },
+    get sessionID() {
+      return route()?.member;
+    },
+    get selected(): TabSelection | undefined {
+      const location = route();
+      if (location?.kind === "task") {
+        return { kind: "task", id: location.taskID };
+      }
+      if (location?.kind === "discovered") {
+        return location.member
+          ? { kind: "discovered", sessionID: location.member }
+          : { kind: "discovered" };
+      }
+    },
+  };
   const promotions = new Map<string, Promise<TaskRecord>>();
   const remembered = new Map<string, { id: string; closeRevision?: number }>();
   let awaitingTask = false;
@@ -339,7 +382,7 @@ export function createTabs(
       grouping().owners,
       byID,
       entities(),
-      store.state.sessionID,
+      state.sessionID,
     );
   };
   const lookup = (id: string) => {
@@ -428,18 +471,18 @@ export function createTabs(
     return promotions.get(sessionID)!;
   }
   const model: ClientTabs = {
-    state: store.state,
+    state,
     entities,
     tabEntityKey: (tab) =>
       tab.kind === "task" ? groupKey(tab.id, "task") : undefined,
     discovered,
-    subscribe: store.subscribe,
+    subscribe: (listener) => store.subscribe(() => listener(state)),
     tabs,
     taskTabs,
     selectedTitle() {
       void store.state.revision;
       prepare();
-      const selected = store.state.selected;
+      const selected = state.selected;
       return selected?.kind === "task"
         ? taskByID.get(selected.id)?.name
         : selected
@@ -516,8 +559,7 @@ export function createTabs(
         for (const task of tasks) if (task.closed) remembered.delete(task.id);
         if (changedProject) {
           awaitingTask = false;
-          delete draft.selected;
-          delete draft.sessionID;
+          standaloneRoute?.accept();
         }
         const saved = remembered.get(DISCOVERED_TAB);
         if (
@@ -526,26 +568,19 @@ export function createTabs(
         ) {
           remembered.delete(DISCOVERED_TAB);
         }
+        const previous = state.selected;
         if (
-          draft.selected?.kind === "task" &&
-          !input.inbox.tasks.some((t) =>
-            draft.selected?.kind === "task" && t.id === draft.selected.id &&
-            tasks.some((task) => task.id === t.id && !task.closed)
-          )
-        ) delete draft.selected;
-        const id = draft.sessionID;
+          previous?.kind === "task" &&
+          !tasks.some(({ id, closed }) => id === previous.id && !closed)
+        ) {
+          local(undefined, state.sessionID);
+        }
+        const id = state.sessionID;
         if (id && byID.has(id)) {
           const task = taskFor(id);
-          const selected = selectionFor(id), previous = draft.selected;
-          if (
-            selected?.kind !== previous?.kind ||
-            (selected?.kind === "task" && previous?.kind === "task" &&
-              selected.id !== previous.id) ||
-            (selected?.kind === "discovered" &&
-              previous?.kind === "discovered" &&
-              selected.sessionID !== previous.sessionID)
-          ) draft.selected = selected;
+          if (standaloneRoute) local(selectionFor(id), id);
           if (task) remember(task, id);
+          else if (inDiscovered(id)) remembered.set(DISCOVERED_TAB, { id });
         }
       });
       for (const [id, waiters] of taskWaiters) {
@@ -597,9 +632,9 @@ export function createTabs(
         remembered.set(DISCOVERED_TAB, { id: selectedID });
       }
       selectionRevision++;
+      local(selection, selectedID);
       store.update((draft) => {
-        draft.selected = { ...selection };
-        draft.sessionID = selectedID;
+        draft.revision++;
       });
     },
     observeSelection(sessionID: string, taskMember?: true): void {
@@ -610,10 +645,10 @@ export function createTabs(
       const task = taskFor(sessionID);
       awaitingTask = !!taskMember && !task;
       selectionRevision++;
+      local(selectionFor(sessionID), sessionID);
+      if (task) remember(task, sessionID);
       store.update((draft) => {
-        draft.selected = selectionFor(sessionID);
-        draft.sessionID = sessionID;
-        if (task) remember(task, sessionID);
+        draft.revision++;
       });
     },
     ensureTask(sessionID, options) {
@@ -629,9 +664,9 @@ export function createTabs(
       const task = await pending;
       if (!stopped && revision === selectionRevision) {
         selectionRevision++;
+        local({ kind: "task", id: task.id }, sessionID);
         store.update((draft) => {
-          draft.selected = { kind: "task", id: task.id };
-          draft.sessionID = sessionID;
+          draft.revision++;
         });
       }
       return task;
@@ -663,12 +698,12 @@ export function createTabs(
       for (const [task, saved] of remembered) {
         if (saved.id === sessionID) remembered.delete(task);
       }
+      if (state.sessionID === sessionID) {
+        awaitingTask = false;
+        standaloneRoute?.accept();
+      }
       store.update((draft) => {
-        if (draft.sessionID === sessionID) {
-          awaitingTask = false;
-          delete draft.selected;
-          delete draft.sessionID;
-        }
+        draft.revision++;
       });
     },
     stop() {
@@ -694,9 +729,8 @@ export function createTabs(
           pathTemplates: [],
         },
       };
+      standaloneRoute?.accept();
       store.update((draft) => {
-        delete draft.selected;
-        delete draft.sessionID;
         draft.revision++;
       });
     },
