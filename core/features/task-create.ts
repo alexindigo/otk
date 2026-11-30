@@ -6,7 +6,7 @@ import type {
   RpcParams,
   TaskCreateCorrelation,
 } from "@otk/protocol";
-import { Requests, type StoreWrite, type Tasks } from "@otk/store";
+import type { Requests, StoreWrite, Tasks } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { localWrite, nativeExecution } from "../requests/policies.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
@@ -21,13 +21,16 @@ import {
 } from "./session-receipts.ts";
 
 /** The receipt owns the reservation; neither the browser nor native metadata owns membership. */
-export function taskCreate(tasks: Tasks, index: IndexStore) {
-  const requests = new Requests(tasks.db);
-  const reservations = new Set(requests.taskCreateReservations());
+export function taskCreate(
+  tasks: Tasks,
+  index: IndexStore,
+  requests?: Requests,
+) {
+  const reservations = new Set(requests?.taskCreateReservations());
   const pending = (root: HierarchySession): boolean => {
     const marker = root.taskCreateMarker;
     const key = marker ?? root.id;
-    return reservations.has(key) && requests.pendingTaskCreate(
+    return reservations.has(key) && !!requests?.pendingTaskCreate(
       index.projectInstance(root.id),
       root.directory,
       marker ? "marker" : "identity",
@@ -89,24 +92,17 @@ export function taskCreate(tasks: Tasks, index: IndexStore) {
               let session = receipt.confirmed &&
                 decodeCreatedSession(receipt.confirmed);
               if (!session) {
-                let witnessed = receipt.kind === "identity"
+                const witnessed = receipt.kind === "identity"
                   ? receipt.key
                   : index.snapshotEntries().find((row) =>
                     row.owner === record.scope_instance &&
                     row.directory === receipt.directory &&
                     !row.parentID && row.taskCreateMarker === receipt.key
-                  )?.id;
-                if (receipt.kind === "marker" && !witnessed) {
-                  // Reconciliation borrows one scoped recent page; no whole catalog scan.
-                  const page = await core.listSessions({
-                    directory: receipt.directory,
-                    parentID: null,
-                    limit: 20,
-                  }, execution.signal);
-                  witnessed = page.items.find((row) =>
-                    row.taskCreateMarker === receipt.key
-                  )?.id;
-                }
+                  )?.id ?? await core.findTaskCreateMarker?.(
+                    receipt.directory,
+                    receipt.key,
+                    execution.signal,
+                  );
                 if (witnessed) {
                   session = await core.getSession(witnessed, execution.signal);
                 }

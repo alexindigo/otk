@@ -32,6 +32,19 @@ export function sessions(
       lifecycle.subscriptions(id, count);
     },
     identities: (ids, signal) => directory.validate(ids, signal),
+    async findTaskCreateMarker(directory, marker, signal) {
+      // A receipt witness is not a UI page: do not borrow its cache, cursor
+      // generation, or index publication. Only this exact root may match.
+      const rows = await client.json<Session[]>("/experimental/session", {
+        query: { directory, roots: "true", limit: 20 },
+        signal,
+      });
+      const matches = rows.filter((row) =>
+        row.directory === directory && !row.parentID &&
+        row.metadata?.["otk.task-create"] === marker
+      );
+      return matches.length === 1 ? ids.encode(matches[0].id) : undefined;
+    },
     getSession: (id, signal) => transcript.session(id, signal),
     listSessions: lists,
     listMessages: (id, opts, signal) =>
