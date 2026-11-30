@@ -22,7 +22,7 @@ import {
   type EntityStateStore,
   lamp,
   type Note,
-  noteServerCheck,
+  noteServerNotice,
   notificationBody,
   notificationFailure,
   notificationSessionLabel,
@@ -133,7 +133,7 @@ export default function Toasts(
             const item = () => slot().item;
             const vacant = () => slot().vacant;
             const note = () => item().note;
-            const check = () => noteServerCheck(note());
+            const serverNotice = createMemo(() => noteServerNotice(note()));
             const failure = createMemo(() => notificationFailure(note()));
             const signal = () => {
               switch (note().kind) {
@@ -303,7 +303,7 @@ export default function Toasts(
                 }}
               </Show>
             );
-            const urgent = () => !check() && (note().kind === "server" ||
+            const urgent = () => !serverNotice() && (note().kind === "server" ||
               note().lifetime === "sticky" && !!note().operation ||
               note().kind === "error" && !note().operation);
             const anchor = `--otk-toast-${
@@ -365,14 +365,14 @@ export default function Toasts(
                 signal={signal()}
                 anchorName={anchor}
                 vacant={vacant()}
-                systemLabel={check() ? titleId : undefined}
+                systemLabel={serverNotice() ? titleId : undefined}
                 onHold={(held) => {
                   cardHeld = held;
                   hold();
                 }}
               >
                 <Show
-                  when={check()}
+                  when={serverNotice()}
                   fallback={
                     <div class="otk-toast-row">
                       <span class="otk-toast-lead">
@@ -512,10 +512,7 @@ export default function Toasts(
                                   <button
                                     class="otk-toast-action"
                                     type="button"
-                                    {...tooltip(
-                                      action.description ??
-                                        `${action.label} - perform this notification action.`,
-                                    )}
+                                    {...tooltip(action.description)}
                                     onClick={() =>
                                       void item().delivery.invoke(action)}
                                   >
@@ -534,8 +531,7 @@ export default function Toasts(
                     <ServerCheck
                       titleId={titleId}
                       title={note().title}
-                      check={value()}
-                      note={note().body ?? ""}
+                      notice={value()}
                       action={note().actions[0]}
                       connection={props.server?.(
                         note().operation?.sidecarId ?? "",

@@ -61,6 +61,7 @@ export type ConnectionInput = Pick<
 export type ConnectionLightState =
   | "updated"
   | "connected"
+  | "reachable"
   | "connecting"
   | "reconnecting"
   | "disconnected"
@@ -90,7 +91,7 @@ export function connectionState(
   ) return "updated";
   const outage = connection.continuity?.outage;
   if (outage) {
-    return outage.check.kind === "back" ? "connected" : "reconnecting";
+    return outage.check.kind === "back" ? "reachable" : "reconnecting";
   }
   if (
     connection.error || connection.status === "login required" ||

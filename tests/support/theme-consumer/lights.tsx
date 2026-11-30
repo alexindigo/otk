@@ -55,7 +55,26 @@ export default function Lights() {
             harness: "connected",
           }}
         />
-        <ConnectionLight />
+        <ConnectionLight
+          connection={{
+            label: "Fixture",
+            status: "reconnecting",
+            harness: "reconnecting",
+            continuity: {
+              kind: "unreachable",
+              since: 1,
+              outage: { since: 1, check: { kind: "back", attempts: 1 } },
+            },
+          }}
+        />
+        <ConnectionLight
+          connection={{
+            label: "Fixture",
+            status: "client outdated",
+            harness: "reconnecting",
+            continuity: { kind: "updated", reason: "protocol" },
+          }}
+        />
         <ConnectionLight
           connection={{
             label: "Fixture",

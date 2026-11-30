@@ -181,7 +181,7 @@ test(
       .getByRole("textbox", { name: "Container template", exact: true });
     const addServer = settings.getByRole("group", { name: "Add server" });
     const fieldsUnderTest = addServer.locator("input").or(template);
-    const names = ["Container template", "Base URL", "Label"];
+    const names = ["Container template", "Base URL", "Name (optional)"];
     const textboxes = settings.getByRole("textbox").and(fieldsUnderTest);
     for (const [index, name] of names.entries()) {
       await expect(textboxes.nth(index)).toBeVisible();

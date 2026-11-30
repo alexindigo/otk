@@ -752,7 +752,9 @@ export function Indicators(props: { onTheme(id: string): void }): Element {
           </button>
         </div>
         <section data-independent-connection>
-          <ConnectionLight connection={server()} />
+          <Show when={server()}>
+            {(connection) => <ConnectionLight connection={connection()} />}
+          </Show>
         </section>
         <section data-independent-activity>
           <ActivityIndicator small />
@@ -1288,6 +1290,25 @@ export default function SharedControls(
           aria-label="Fixture controls"
           style={{ display: "flex", gap: "8px" }}
         >
+          <button
+            type="button"
+            onClick={() =>
+              notices.hub.publish({
+                id: "fixture-action-help",
+                kind: "info",
+                title: "Action descriptions",
+                actions: [
+                  { label: "Keep", command: "test.keep" },
+                  {
+                    label: "Archive",
+                    command: "test.archive",
+                    description: "Keep a read-only copy.",
+                  },
+                ],
+              })}
+          >
+            Show action descriptions
+          </button>
           <button
             type="button"
             data-dark

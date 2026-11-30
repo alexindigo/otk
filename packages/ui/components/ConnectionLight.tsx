@@ -10,15 +10,11 @@ import {
 
 /** Connection health is independent of session completion/attention semantics. */
 export default function ConnectionLight(
-  props: { connection?: ConnectionInput; small?: boolean },
+  props: { connection: ConnectionInput; small?: boolean },
 ): import("solid-js").Element {
   const state = () => connectionState(props.connection);
   const label = () =>
-    props.connection
-      ? `${CONNECTION_STATES[state()].label}. ${
-        connectionLabel(props.connection)
-      }`
-      : connectionLabel();
+    `${CONNECTION_STATES[state()].label}. ${connectionLabel(props.connection)}`;
   return (
     <span
       class="otk-connection-light otk-connection-color"

@@ -1890,9 +1890,13 @@ export async function collections456(input: Inputs) {
             ).toEqual(["added", "modified", "deleted", "moved"]);
           }
           if (name === "chips") {
-            await expect(
-              page.locator('.otk-boundary[data-native-record="compaction"]'),
-            ).toBeVisible();
+            const boundary = page.locator(
+              '.otk-boundary[data-native-record="compaction"]',
+            );
+            await expect(boundary).toBeVisible();
+            await expect(boundary).toHaveAccessibleName("Context compacted");
+            await expect(boundary.getByRole("button")).toHaveCount(0);
+            await expect(boundary.locator(".otk-boundary-card")).toHaveCount(0);
             await expect(
               page.locator(
                 '.otk-user-bubble .otk-boundary[data-native-record="compaction"]',

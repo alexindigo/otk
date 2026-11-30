@@ -26,12 +26,14 @@
 }
 .otk-boundary-line > .otk-boundary-plate {
   grid-column: 2;
+  color: var(--boundary-ink);
+}
+.otk-boundary-line > button.otk-boundary-plate {
   border: 1px solid color-mix(in srgb, var(--boundary-ink) 40%, transparent);
   border-radius: var(--radius-control);
   background: color-mix(in srgb, var(--boundary-ink) 7%, var(--otk-bg));
-  color: var(--boundary-ink);
 }
-.otk-boundary-line > .otk-boundary-plate:hover {
+.otk-boundary-line > button.otk-boundary-plate:hover {
   background: color-mix(in srgb, var(--boundary-ink) 13%, var(--otk-bg));
 }
 .otk-boundary-plate:focus-visible {

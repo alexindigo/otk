@@ -73,7 +73,7 @@ test("transport.server-discovery-outcomes-and-cancel", {
     await page.locator(".otk-settings-entry").click();
     const settings = page.locator(".otk-settings");
     const url = settings.getByLabel("Base URL", { exact: true });
-    const label = settings.getByLabel("Label", { exact: true });
+    const label = settings.getByLabel("Name (optional)", { exact: true });
     const steps = settings.getByRole("list", { name: "Server discovery" });
     const capture = async (state: string) => {
       for (
@@ -279,7 +279,7 @@ test(
       await page.locator(".otk-settings-entry").click();
       const settings = page.locator(".otk-settings"),
         url = settings.getByLabel("Base URL", { exact: true }),
-        label = settings.getByLabel("Label", { exact: true });
+        label = settings.getByLabel("Name (optional)", { exact: true });
       const counters = async () =>
         await (await page.request.get(e.counters)).json() as {
           held: number;
@@ -378,7 +378,7 @@ test(
       await page.locator(".otk-settings-entry").click();
       const settings = page.locator(".otk-settings");
       await settings.getByLabel("Base URL", { exact: true }).fill(e.password);
-      await settings.getByLabel("Label", { exact: true }).fill(
+      await settings.getByLabel("Name (optional)", { exact: true }).fill(
         "Follow-up failure",
       );
       await settings.getByRole("button", { name: "Add server", exact: true })

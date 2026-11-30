@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { noteServerCheck, serverNote } from "../server-notes.ts";
+import { noteServerNotice, serverNote } from "../server-notes.ts";
 import type { ServerContinuity } from "../server-continuity.ts";
 
 Deno.test("server notes are selected from continuity and use one action and dismissal key", () => {
@@ -19,7 +19,11 @@ Deno.test("server notes are selected from continuity and use one action and dism
     kind: "server",
     title: "Can't reach OTK",
     body: "Your drafts stay in this page.",
-    detail: offline.outage.check,
+    detail: {
+      kind: "reachability",
+      check: offline.outage.check,
+      protection: { kind: "kept", text: "Your drafts stay in this page." },
+    },
     dismissAction: {
       label: "Dismiss notification",
       command: "server.dismiss-outage",
@@ -33,7 +37,6 @@ Deno.test("server notes are selected from continuity and use one action and dism
       command: "server.reload",
       args: { sidecarId: "x" },
       default: true,
-      description: "Check the connection now. Your drafts stay.",
     }],
   });
   assertEquals(note({ kind: "away", since: 12 }), undefined);
@@ -44,12 +47,13 @@ Deno.test("server notes are selected from continuity and use one action and dism
     outage: { since: 12, check: { kind: "back", attempts: 1 } },
   })!;
   assertEquals(back.title, "OTK is back");
-  assertEquals(noteServerCheck(back), { kind: "back", attempts: 1 });
+  assertEquals(noteServerNotice(back), {
+    kind: "reachability",
+    check: { kind: "back", attempts: 1 },
+    protection: { kind: "kept", text: "Your drafts stay in this page." },
+  });
   assertEquals(back.dismissalKey, note(offline)?.dismissalKey);
-  assertEquals(
-    back.actions[0].description,
-    "Reload this page. Your drafts stay.",
-  );
+  assertEquals(back.actions[0].label, "Reload");
   const refusal = note(
     { kind: "away", since: 12, refused: "Still offline" },
     false,
@@ -58,7 +62,15 @@ Deno.test("server notes are selected from continuity and use one action and dism
   assertEquals(refusal.body, "Still offline");
   const update = note({ kind: "updated", reason: "assets", build: "b" });
   assertEquals(update?.title, "OTK was updated");
-  assertEquals(update?.detail, { kind: "updated", reason: "assets" });
+  assertEquals(noteServerNotice(update!), {
+    kind: "update",
+    reload: "advisory",
+    protection: { kind: "kept", text: "Drafts are kept" },
+  });
+  assertEquals(
+    noteServerNotice({ ...update!, detail: { kind: "reachability" } }),
+    undefined,
+  );
   assertEquals(
     note({ kind: "updated", reason: "protocol", protocol: 999 }, false)
       ?.dismissalKey,
@@ -82,4 +94,26 @@ Deno.test("server notes are selected from continuity and use one action and dism
       ?.title,
     "Lab was updated",
   );
+});
+
+Deno.test("health-only assets require reload without inventing a check or replacing the refusal", () => {
+  const note = serverNote({
+    id: "x",
+    label: "Lab",
+    continuity: {
+      kind: "updated",
+      reason: "attachment",
+      refused: "Finish reading the attachment first.",
+    },
+  }, true)!;
+  assertEquals(note.detail, {
+    kind: "update",
+    reload: "required",
+    protection: {
+      kind: "refused",
+      text: "Finish reading the attachment first.",
+    },
+  });
+  assertEquals(note.actions.map((action) => action.label), ["Reload"]);
+  assertEquals(note.actions[0].description, undefined);
 });
