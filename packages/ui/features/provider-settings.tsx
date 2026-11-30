@@ -335,7 +335,11 @@ function ProviderRowMenu(
 function ConnectProvider(props: DialogProps<ConnectInput>) {
   const input = props.input;
   const target = { ...input.target, integrationID: input.integration.id };
-  const signIn = input.controls.signIn(target, input.changed);
+  const signIn = input.controls.signIn(
+    target,
+    input.changed,
+    input.integration.name,
+  );
   const close = ownedAction("providers.close-connect", () => props.close());
   const closeControl = useCommandPorts().commands.control(
     close.commandId,
@@ -464,9 +468,6 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
       <Show when={signIn.state.phase === "complete"}>
         <FeedbackStatus feedback={{ kind: "info", text: "Connected" }} />
       </Show>
-      <Show when={signIn.state.error}>
-        <FeedbackStatus feedback={signIn.state.error} fullReason />
-      </Show>
       <ActionButton class="otk-pill" action={closeControl}>
         {signIn.state.phase === "complete" ? "Done" : "Cancel"}
       </ActionButton>
@@ -567,6 +568,7 @@ function ProviderAccount(props: DialogProps<AccountInput>) {
       connectionID: input.connection.id,
     },
     input.changed,
+    input.connection.label,
   );
   const label = input.action === "rename"
     ? "Save name"
@@ -578,7 +580,6 @@ function ProviderAccount(props: DialogProps<AccountInput>) {
       title={label}
       submitLabel={label}
       pending={account.state.pending}
-      feedback={account.state.error}
       onSubmit={async (values) => {
         if (
           await account.apply(

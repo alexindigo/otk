@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  FailureCause,
   type FailureTarget,
   isCancellation,
   type ProviderAccountAction,
@@ -14,10 +15,8 @@ import {
 import { createState, type StateFactory } from "./state.ts";
 import type { Operation } from "./requests.ts";
 import type { Rpc } from "./rpc.ts";
-import { type Feedback, RequestReleased } from "./failures.ts";
+import { RequestReleased } from "./failures.ts";
 import {
-  actionFeedback,
-  errorFeedback,
   operationFailure,
   type OperationReportPort,
 } from "./failure-features.ts";
@@ -176,9 +175,8 @@ interface AttemptView {
   pending: boolean;
   attempt?: ProviderAttemptInfo;
   phase: "idle" | "waiting" | "complete" | "failed" | "expired";
-  error?: Feedback;
 }
-interface ProviderSignIn {
+export interface ProviderSignIn {
   state: Readonly<AttemptView>;
   connect(input: ProviderStart): Promise<void>;
   complete(code: string): Promise<void>;
@@ -189,7 +187,8 @@ function createProviderSignIn(
   rpc: Rpc,
   target: ProviderLocation & ProviderDialogTarget & { integrationID: string },
   changed: () => void,
-  factory: StateFactory = createState,
+  factory: StateFactory,
+  fail: ReportFailure,
 ): ProviderSignIn {
   const store = factory<AttemptView>({
     pending: false,
@@ -201,6 +200,11 @@ function createProviderSignIn(
     | undefined;
   let id: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancel = (attempt: string) => {
+    void rpc.call("providers.cancel", { id: attempt }).catch((cause) =>
+      fail("providers.cancel", cause)
+    );
+  };
   const poll = async () => {
     if (!id || controller.signal.aborted) return;
     try {
@@ -218,45 +222,47 @@ function createProviderSignIn(
       start?.release();
       store.update((s) => {
         s.phase = status;
-        s.error = errorFeedback(
-          status === "expired"
-            ? "Sign-in expired. Start again."
-            : status === "failed"
-            ? "Sign-in failed. Start again."
-            : undefined,
-        );
         delete s.attempt;
       });
       if (status === "complete") changed();
-    } catch (error) {
+      else {
+        const reason = status === "expired"
+          ? "The provider sign-in attempt expired."
+          : "The provider reported that the sign-in attempt failed.";
+        fail(
+          "providers.status",
+          new FailureCause(reason, {
+            reason,
+            recovery: "Start sign-in again.",
+          }),
+        );
+      }
+    } catch (cause) {
       if (!controller.signal.aborted) {
         const failed = id;
         id = undefined;
-        if (failed) {
-          void rpc.call("providers.cancel", { id: failed }).catch(() => {});
-        }
+        if (failed) cancel(failed);
+        start?.release();
         store.update((s) => {
           s.phase = "failed";
-          s.error = actionFeedback(error);
           delete s.attempt;
         });
+        fail("providers.status", cause);
       }
     }
   };
-  async function run(work: () => Promise<void>) {
+  async function run(
+    action: "providers.start" | "providers.complete",
+    work: () => Promise<void>,
+  ) {
     if (store.state.pending || controller.signal.aborted) return;
     store.update((s) => {
       s.pending = true;
-      delete s.error;
     });
     try {
       await work();
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        store.update((s) => {
-          s.error = actionFeedback(error);
-        });
-      }
+    } catch (cause) {
+      fail(action, cause);
     } finally {
       if (!controller.signal.aborted) {
         store.update((s) => {
@@ -268,17 +274,13 @@ function createProviderSignIn(
   return {
     state: store.state,
     connect(input: ProviderStart) {
-      return run(async () => {
+      return run("providers.start", async () => {
         if (id) return;
         start?.release();
         start = rpc.start("providers.start", { ...input, ...target });
         const result = await start.result;
         if (controller.signal.aborted) {
-          if (result) {
-            void rpc.call("providers.cancel", { id: result.id }).catch(
-              () => {},
-            );
-          }
+          if (result) cancel(result.id);
           return;
         }
         if (result) {
@@ -297,14 +299,14 @@ function createProviderSignIn(
       });
     },
     complete(code: string) {
-      return run(async () => {
+      return run("providers.complete", async () => {
         if (id) await rpc.call("providers.complete", { id, code });
       });
     },
     dispose() {
       clearTimeout(timer);
       controller.abort();
-      if (id) void rpc.call("providers.cancel", { id }).catch(() => {});
+      if (id) cancel(id);
       start?.release();
     },
   };
@@ -313,8 +315,8 @@ function createProviderSignIn(
 type AccountAction = { kind: "rename"; label: string } | {
   kind: "activate" | "remove";
 };
-interface ProviderAccount {
-  state: Readonly<{ pending: boolean; error?: Feedback }>;
+export interface ProviderAccount {
+  state: Readonly<{ pending: boolean }>;
   apply(action: AccountAction): Promise<boolean>;
 }
 
@@ -325,9 +327,10 @@ function createProviderAccount(
     connectionID: string;
   },
   changed: () => void,
-  factory: StateFactory = createState,
+  factory: StateFactory,
+  fail: ReportFailure,
 ): ProviderAccount {
-  const store = factory<{ pending: boolean; error?: Feedback }>({
+  const store = factory({
     pending: false,
   });
   return {
@@ -338,7 +341,6 @@ function createProviderAccount(
       if (store.state.pending) return false;
       store.update((s) => {
         s.pending = true;
-        delete s.error;
       });
       try {
         await rpc.call(
@@ -349,10 +351,8 @@ function createProviderAccount(
         );
         changed();
         return true;
-      } catch (error) {
-        store.update((s) => {
-          s.error = actionFeedback(error);
-        });
+      } catch (cause) {
+        fail("providers.account", cause);
         return false;
       } finally {
         store.update((s) => {
@@ -368,10 +368,12 @@ export interface ProviderControls {
   signIn(
     target: ProviderLocation & { integrationID: string },
     changed: () => void,
+    label: string,
   ): ProviderSignIn;
   account(
     target: ProviderLocation & { integrationID: string; connectionID: string },
     changed: () => void,
+    label: string,
   ): ProviderAccount;
 }
 
@@ -387,13 +389,16 @@ export function createProviderControls(
 ): ProviderControls {
   const { instance } = scope;
   const pinned = { ...scope };
-  const report: ReportFailure = (action, cause) => {
+  const report = (label?: string): ReportFailure => (action, cause) => {
     if (cause instanceof RequestReleased || isCancellation(cause)) return;
     context.report?.(operationFailure(cause, {
       facts: {
         action,
         actionLabel: rpc.metadata.get(action)?.pending,
-        target: context.target,
+        target: {
+          ...context.target,
+          label: label ?? context.target?.label,
+        },
       },
     }));
   };
@@ -403,12 +408,24 @@ export function createProviderControls(
         rpc,
         instance === undefined ? target : { ...target, instance },
         factory,
-        report,
+        report(),
         context.unavailable,
       ),
-    signIn: (target, changed) =>
-      createProviderSignIn(rpc, { ...target, ...pinned }, changed, factory),
-    account: (target, changed) =>
-      createProviderAccount(rpc, { ...target, ...pinned }, changed, factory),
+    signIn: (target, changed, label) =>
+      createProviderSignIn(
+        rpc,
+        { ...target, ...pinned },
+        changed,
+        factory,
+        report(label),
+      ),
+    account: (target, changed, label) =>
+      createProviderAccount(
+        rpc,
+        { ...target, ...pinned },
+        changed,
+        factory,
+        report(label),
+      ),
   };
 }

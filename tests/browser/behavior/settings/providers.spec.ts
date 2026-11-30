@@ -158,3 +158,51 @@ test("transport.providers-list-and-retry-failures-have-frame-details", {
   await expect(panel.getByRole("alert")).toHaveCount(0);
   await expect(retry).toBeEnabled();
 });
+
+test("transport.provider-account-and-sign-in-failures-stay-out-of-forms", {
+  tag: ["@transport", "@isolated"],
+}, async ({ isolatedState, page }) => {
+  const rpc = await fixture(page);
+  const panel = await settings(page, isolatedState.url);
+  (await rpc.take("providers.list")).ok([provider]);
+  const actions = panel.getByRole("button", {
+    name: `Provider actions for ${provider.name}`,
+  });
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+  const rename = page.getByRole("dialog", { name: "Rename: Example account" });
+  await rename.getByRole("button", { name: "Save name", exact: true }).click();
+  (await rpc.take("providers.account")).fail(
+    "provider-account-id",
+    "Account store refused the name.",
+  );
+  await failure(
+    page,
+    "Updating account failed",
+    "provider-account-id",
+    "Account store refused the name.",
+  );
+  await expect(rename.getByRole("alert")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await actions.click();
+  await page.getByRole("menuitem", {
+    name: "Connect another account",
+    exact: true,
+  }).click();
+  const connect = page.getByRole("dialog", {
+    name: `Connect ${provider.name}`,
+  });
+  await connect.getByLabel("API key", { exact: true }).fill("fixture-key");
+  await connect.getByRole("button", { name: "Connect", exact: true }).click();
+  (await rpc.take("providers.start")).fail(
+    "provider-start-id",
+    "This sign-in method was refused.",
+  );
+  await failure(
+    page,
+    "Connecting provider failed",
+    "provider-start-id",
+    "This sign-in method was refused.",
+  );
+  await expect(connect.getByRole("alert")).toHaveCount(0);
+});
