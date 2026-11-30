@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  createEffect,
   createMemo,
   createSignal,
   type Element,
-  onSettled,
+  onCleanup,
   Show,
 } from "solid-js";
 import {
@@ -11,8 +12,8 @@ import {
   type ContextTarget,
   hashFor,
   lamp,
-  observeTime,
-  remaining,
+  observeLiveSeconds,
+  retryTimingLabel,
   type SessionRename,
   type TaskCrumb,
   type TrailCrumb,
@@ -49,25 +50,14 @@ export default function TaskTrail(props: {
   feedbackID: string;
 }) {
   const [now, setNow] = createSignal(Date.now());
-  onSettled(() =>
-    observeTime(1000, (at) => {
-      if (
-        props.selected && props.retry?.(props.selected)?.next !== undefined
-      ) setNow(at);
-    })
-  );
+  const retry = () =>
+    props.selected ? props.retry?.(props.selected) : undefined;
+  createEffect(() => retry()?.next !== undefined, (active) => {
+    if (active) onCleanup(observeLiveSeconds(setNow));
+  });
   const retryLabel = (id: string) => {
-    if (id !== props.selected) return;
-    const retry = props.retry?.(id);
-    if (!retry) return;
-    const next = retry.next === undefined
-      ? undefined
-      : remaining(retry.next - now(), "second").spoken;
-    return [
-      `Retrying: attempt ${retry.attempt}`,
-      retry.message,
-      next && `Next attempt in ${next}`,
-    ].filter(Boolean).join(". ");
+    const value = id === props.selected ? retry() : undefined;
+    if (value) return retryTimingLabel(value, now());
   };
   const editing = (id: string) =>
     props.rename?.matches(

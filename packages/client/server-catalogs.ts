@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  type CapabilityName,
+  createCatalogCodecs,
+  type ServerFrame,
+} from "@otk/protocol";
+import type { SidecarConnection } from "./connection.ts";
+import type { ClientIndex } from "./index.ts";
+import type { ProjectSelection } from "./project-navigation.ts";
+import type { Selection } from "./session.ts";
+import type { SidecarState } from "./sidecars.ts";
+import type { StateFactory } from "./state.ts";
+import { instance } from "./harnesses.ts";
+import {
+  type ClientDirectoryCatalogs,
+  createDirectoryCatalogs,
+  type DirectoryCatalogLease,
+} from "./directory-catalogs.ts";
+import {
+  createFrecencyCatalogs,
+  type FrecencyCatalogLease,
+} from "./frecency-catalogs.ts";
+
+export function createServerCatalogs(o: {
+  factory: StateFactory;
+  index: Pick<ClientIndex, "getMetadata">;
+  error?: (cause: unknown) => void;
+  pageReady?: (
+    project: ProjectSelection,
+    release: () => void,
+  ) => void | (() => void);
+  server(id: string): SidecarState | undefined;
+  connection(id: string): SidecarConnection;
+  catalogTarget(id: string, sessionID?: string): string | undefined;
+  declares(id: string, capability: CapabilityName, sessionID?: string): boolean;
+  visibleProject(): ProjectSelection | undefined;
+  selection(): Selection | undefined;
+}) {
+  const { factory, server, catalogTarget, declares } = o;
+  const catalogs = new Map<string, Map<string, ClientDirectoryCatalogs>>();
+  const frecencies = new Map<
+    string,
+    ReturnType<typeof createFrecencyCatalogs>
+  >();
+  let visibleCatalog: {
+    key: string;
+    directory: DirectoryCatalogLease;
+    frecency: FrecencyCatalogLease;
+    stopReady?: () => void;
+  } | undefined;
+  const directoryOwner = (id: string, target: string) => {
+    let partition = catalogs.get(id);
+    if (!partition) catalogs.set(id, partition = new Map());
+    let owner = partition.get(target);
+    if (!owner) {
+      const route = () =>
+        target && (server(id)?.roster?.instances.length ?? 0) > 1
+          ? { instance: target }
+          : {};
+      owner = createDirectoryCatalogs({
+        codecs: createCatalogCodecs(),
+        factory,
+        diagnostic: o.error,
+        supportsChoice: (kind) => {
+          const value = server(id);
+          const capabilities = value?.roster
+            ? instance(value.roster, target || undefined)?.capabilities
+            : value?.capabilities;
+          return capabilities?.includes(kind) ?? false;
+        },
+        watch: (directory) =>
+          o.connection(id).rpc.start("catalogs.watch", {
+            directory,
+            ...route(),
+          }),
+        retainFiles: (directory) =>
+          o.connection(id).rpc.start("catalogs.watch", {
+            directory,
+            files: true,
+            ...route(),
+          }),
+        demand: (directory, kinds, intent, signal) =>
+          o.connection(id).rpc.call("catalogs.demand", {
+            directory,
+            kinds,
+            intent,
+            ...route(),
+          }, signal).then(() => {}),
+        refresh: (directory, kinds, signal) =>
+          o.connection(id).rpc.call("catalogs.refresh", {
+            directory,
+            kinds,
+            ...route(),
+          }, signal)
+            .then(() => {}),
+      });
+      partition.set(target, owner);
+    }
+    return owner;
+  };
+  const frecencyOwner = (id: string) => {
+    let owner = frecencies.get(id);
+    if (!owner) {
+      owner = createFrecencyCatalogs(o.connection(id).rpc, factory);
+      frecencies.set(id, owner);
+    }
+    return owner;
+  };
+  const bindVisibleCatalog = () => {
+    const displayed = o.visibleProject();
+    const selected = o.selection();
+    const current = selected && selected.sidecarId === displayed?.sidecarId
+      ? o.index.getMetadata(selected.sidecarId, selected.sessionID)
+      : undefined;
+    const project = displayed && current?.directory && !current.deleted
+      ? { ...displayed, directory: current.directory }
+      : displayed;
+    const sessionID = selected?.sidecarId === project?.sidecarId
+      ? selected?.sessionID
+      : undefined;
+    const target = project && catalogTarget(project.sidecarId, sessionID);
+    const key = project && target !== undefined &&
+        declares(project.sidecarId, "catalogs", sessionID)
+      ? JSON.stringify([project.sidecarId, target, project.directory])
+      : undefined;
+    if (visibleCatalog?.key === key) return;
+    visibleCatalog?.stopReady?.();
+    visibleCatalog?.directory.release();
+    visibleCatalog?.frecency.release();
+    visibleCatalog = undefined;
+    if (project && key !== undefined && target !== undefined) {
+      visibleCatalog = {
+        key,
+        directory: directoryOwner(project.sidecarId, target).acquire(
+          project.directory,
+        ),
+        frecency: frecencyOwner(project.sidecarId).acquire(project.directory),
+      };
+      const lease = visibleCatalog.directory;
+      const release = () => {
+        if (visibleCatalog?.directory !== lease) return;
+        void lease.warm(["models", "agents", "commands", "skills"]).catch((
+          cause,
+        ) => o.error?.(cause));
+      };
+      const stopReady = (o.pageReady ?? ((_project, ready) => ready()))(
+        project,
+        release,
+      );
+      if (stopReady) visibleCatalog.stopReady = stopReady;
+    }
+  };
+  return {
+    directoryOwner,
+    frecencyOwner,
+    bindVisibleCatalog,
+    receive(id: string, frame: ServerFrame) {
+      const partition = catalogs.get(id);
+      if (frame.t === "welcome") {
+        for (const owner of partition?.values() ?? []) owner.receive(frame);
+      } else if (
+        frame.t === "catalog.snapshot" || frame.t === "catalog.chunk"
+      ) {
+        const target = frame.t === "catalog.snapshot"
+          ? frame.catalog.instance
+          : frame.instance;
+        const roster = server(id)?.roster;
+        if (target !== undefined || (roster?.instances.length ?? 0) <= 1) {
+          partition?.get(target ?? roster?.default ?? "")?.receive(frame);
+        }
+      }
+      frecencies.get(id)?.receive(frame);
+      if (frame.t === "welcome" || frame.t === "harness") bindVisibleCatalog();
+    },
+    remove(id: string) {
+      for (const owner of catalogs.get(id)?.values() ?? []) owner.stop();
+      catalogs.delete(id);
+      frecencies.get(id)?.stop();
+      frecencies.delete(id);
+    },
+    releaseVisible() {
+      visibleCatalog?.stopReady?.();
+      visibleCatalog?.directory.release();
+      visibleCatalog?.frecency.release();
+      visibleCatalog = undefined;
+    },
+    stop() {
+      for (const partition of catalogs.values()) {
+        for (const owner of partition.values()) {
+          owner.stop();
+        }
+      }
+      for (const owner of frecencies.values()) owner.stop();
+      catalogs.clear();
+      frecencies.clear();
+    },
+  };
+}

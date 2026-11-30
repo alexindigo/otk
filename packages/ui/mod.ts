@@ -60,7 +60,7 @@ export { default as ListRow } from "./components/ListRow.tsx";
 export { default as RightPanel } from "./components/RightPanel.tsx";
 export { registerSessionsPanel } from "./features/sessions.tsx";
 export { registerTimelinePanel } from "./features/timeline.tsx";
-export { registerWorkPanel } from "./features/work.tsx";
+export { registerWorkPanel } from "./features/work-panel.tsx";
 export { default as Timeline } from "./components/Timeline.tsx";
 export { registerActivityPanel } from "./features/approvals.tsx";
 export {
@@ -233,10 +233,10 @@ export {
   type NotificationPreference,
 } from "./components/NotificationSettings.tsx";
 export { registerCompactPrompt } from "./features/prompt/compact.ts";
+export { default as FormDock } from "./components/FormDock.tsx";
 export {
-  default as FormDock,
   registerFormTakeover,
   registerGlobalForms,
-} from "./components/FormDock.tsx";
+} from "./features/forms.tsx";
 export { registerFilePreviewDialog } from "./components/FilePreview.tsx";
 export { registerProviderDialogs } from "./features/provider-settings.tsx";
