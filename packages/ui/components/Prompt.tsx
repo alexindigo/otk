@@ -566,6 +566,8 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
           );
           return (
             <OverflowRow
+              class="otk-prompt-fitted-slots"
+              splitAt={SETTINGS_KEY}
               items={toolbarItems()}
               required={[SETTINGS_KEY]}
               grow={SETTINGS_KEY}
@@ -624,19 +626,21 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             </OverflowRow>
           );
         })()}
-        <Show
-          when={editable() && props.value.mode === "normal" &&
-            primaryState().mode === "send" && primaryState().available &&
-            props.deliveryHint?.()?.steer}
-        >
-          <ActionButton
-            action={steer}
-            class="otk-button"
-            tooltip="Steers at the next model step"
+        <div class="otk-prompt-steer-slot">
+          <Show
+            when={editable() && props.value.mode === "normal" &&
+              primaryState().mode === "send" && primaryState().available &&
+              props.deliveryHint?.()?.steer}
           >
-            Steer
-          </ActionButton>
-        </Show>
+            <ActionButton
+              action={steer}
+              class="otk-button"
+              tooltip="Steers at the next model step"
+            >
+              Steer
+            </ActionButton>
+          </Show>
+        </div>
         <div class={["otk-prompt-send-slot", { "is-join": collapsed() }]}>
           <PrimaryAction
             state={collapsed()
