@@ -32,6 +32,7 @@
     "messages": [
       "bounded_history_test.ts",
       "helper-pages_test.ts",
+      "inline-image-route_test.ts",
       "tool-results_test.ts",
       "session-digest_test.ts",
       "enrichment-order_test.ts",
@@ -53,6 +54,7 @@
       "inbox_test.ts",
       "local-session-effects_test.ts",
       "project-location_test.ts",
+      "remote-grouping-upgrade_test.ts",
       "session_actions_test.ts",
       "task-membership_test.ts",
       "identity-batch_test.ts",
@@ -101,6 +103,7 @@
       "background-viewers_test.ts",
       "view-lease_test.ts",
       "view-epoch_test.ts",
+      "version-skew_test.ts",
       "beta2-upgrade_test.ts",
       "bootstrap-cost_test.ts",
       "catalog-native_test.ts",
@@ -168,6 +171,40 @@
     "transport",
     "harness",
     "terminal"
+  ],
+  "browserOwners": [
+    {
+      "area": "composer",
+      "owners": [
+        "core/features/agents.ts",
+        "core/features/catalogs.ts",
+        "core/features/models.ts",
+        "packages/client/catalog-resource.ts",
+        "packages/client/composer-selection.ts",
+        "packages/client/connection.ts",
+        "packages/client/directory-catalogs.ts",
+        "packages/client/harnesses.ts",
+        "packages/client/model-catalog.ts",
+        "packages/client/prompt-selection.ts",
+        "packages/client/server-resources.ts",
+        "packages/harness-opencode-v1/catalog-executor.ts",
+        "packages/harness-opencode-v1/catalog-files.ts",
+        "packages/harness-opencode-v1/catalog-reads.ts",
+        "packages/harness-opencode-v1/catalogs.ts",
+        "packages/harness-opencode-v2-server/catalog-readers.ts",
+        "packages/harness-opencode-v2-server/catalogs.ts",
+        "packages/harness/catalog-file-watch.ts",
+        "packages/harness/catalog-files.ts",
+        "packages/harness/catalog-reads.ts",
+        "packages/harness/directory-catalogs.ts",
+        "packages/protocol/catalogs.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/composer/model-picker.spec.ts",
+        "tests/browser/behavior/composer/prompt-toolbar.spec.ts",
+        "tests/browser/behavior/composer/send-queue.spec.ts"
+      ]
+    }
   ],
   "rules": [
     {
