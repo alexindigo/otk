@@ -12,12 +12,18 @@ export function breadcrumbRows<T extends TaskCrumb>(
   }));
 }
 
-/** Preserve the hub's exact action identity while projecting separators. */
-export function commandRows(actions: readonly ContextAction[]) {
-  return actions.map((action, index) => ({
-    action,
-    separator: (action.destructive &&
-      (index === 0 || !actions[index - 1].destructive)) ||
-      (index > 0 && action.group !== actions[index - 1].group),
-  }));
+/** Each adjacent pair can contribute one separator, whatever the reason. */
+export function commandRows(groups: readonly (readonly ContextAction[])[]) {
+  return groups.filter((actions) => actions.length).map((actions, group) =>
+    actions.map((action, index) => {
+      const previous = actions[index - 1];
+      return {
+        action,
+        separator: previous
+          ? action.group !== previous.group ||
+            (action.destructive && !previous.destructive)
+          : group > 0,
+      };
+    })
+  );
 }
