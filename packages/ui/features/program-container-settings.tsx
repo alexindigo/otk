@@ -53,6 +53,7 @@ export function ContainerTemplates(
 }
 
 const states = {
+  "not-started": "Not started",
   starting: "Starting",
   running: "Running",
   restarting: "Restarting",
@@ -96,7 +97,7 @@ export function OtherContainerSettings(props: {
         </header>
         <SettingsToggle
           label="Run in a container"
-          tooltip="Run Other's projects in a container after restarting OTK."
+          tooltip="Choose where Other's new sessions run."
           role="switch"
           checked={props.settings.setting.container}
           disabled={!props.ready}
@@ -105,7 +106,7 @@ export function OtherContainerSettings(props: {
         />
         <Select
           label="Container template"
-          tooltip="Choose the template to use after restarting OTK."
+          tooltip="Choose the template for Other's container."
           value={props.settings.setting.template}
           options={props.settings.templates.flatMap((template) =>
             "error" in template
@@ -116,9 +117,13 @@ export function OtherContainerSettings(props: {
           onValue={(template) =>
             props.onChange({ ...props.settings.setting, template })}
         />
-        <Show when={props.settings.restartRequired}>
+        <Show
+          when={props.settings.restartRequired || props.settings.livePlacement}
+        >
           <p>
-            {props.settings.controls && props.settings.setting.container
+            {props.settings.livePlacement
+              ? "Applies to new sessions"
+              : props.settings.controls && props.settings.setting.container
               ? "The existing profile keeps its launch snapshot"
               : "Takes effect after restart"}
           </p>
@@ -134,7 +139,8 @@ export function OtherContainerSettings(props: {
               </Show>
               <Show
                 when={props.settings.controls &&
-                  ["stopped", "needs-recovery", "error"].includes(status())}
+                  ["not-started", "stopped", "needs-recovery", "error"]
+                    .includes(status())}
               >
                 <ActionButton action={startControl}>
                   Start

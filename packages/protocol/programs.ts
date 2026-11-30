@@ -58,6 +58,7 @@ export type ProgramTemplate = {
 } | { name: string; error: string };
 
 export type ProgramContainerStatus =
+  | "not-started"
   | "starting"
   | "running"
   | "restarting"
@@ -70,6 +71,7 @@ export interface ProgramContainerSettings {
   setting: ProgramContainer;
   templates: readonly ProgramTemplate[];
   restartRequired: boolean;
+  livePlacement?: boolean;
   status?: ProgramContainerStatus;
   controls?: boolean;
   error?: string;
