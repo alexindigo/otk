@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertMatch } from "@std/assert";
 import { FailurePresenter } from "../../packages/client/failures.ts";
 import { productionSources, Source, sourceInventory } from "./analysis.ts";
 import { nodes, property, type t } from "./syntax.ts";
@@ -1187,6 +1187,40 @@ Deno.test("UI convention: one composer destination row uses muted nonwrapping me
       rule.declarations.get("flex-wrap") === "wrap"
     ),
   );
+});
+
+Deno.test("UI convention: server update copy and actions share the title track", async () => {
+  const css = rules(
+    await Deno.readTextFile(
+      new URL("../../packages/ui/components/ServerCheck.css", import.meta.url),
+    ),
+  );
+  const declaration = (selector: string, key: string) =>
+    css.find((rule) => rule.selector === selector && !rule.condition)
+      ?.declarations.get(key);
+  for (
+    const selector of [".otk-server-check", ".otk-server-check.has-leading"]
+  ) {
+    assertMatch(
+      declaration(selector, "grid-template-columns") ?? "",
+      /\[title\]/,
+    );
+  }
+  assertEquals(
+    declaration(".otk-server-check-head", "grid-template-columns"),
+    "subgrid",
+  );
+  for (
+    const selector of [
+      ".otk-server-check-meaning",
+      ".otk-server-check-foot.otk-server-check-update-foot",
+    ]
+  ) {
+    assertEquals(
+      declaration(selector, "grid-column")?.replaceAll(" ", ""),
+      "title/-1",
+    );
+  }
 });
 
 Deno.test("UI convention: overflow More keeps the first control track when required items reflow", async () => {
