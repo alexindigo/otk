@@ -1,18 +1,24 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-server-check {
   display: grid;
+  grid-template-columns: [title] minmax(0, 1fr) var(--control-size);
   gap: var(--space-2);
   min-inline-size: 0;
   pointer-events: auto;
 }
 .otk-server-check-head {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--control-size);
+  grid-template-columns: subgrid;
   align-items: center;
-  gap: var(--space-2);
 }
-.otk-server-check-head.has-leading {
-  grid-template-columns: var(--control-size) minmax(0, 1fr) var(--control-size);
+.otk-server-check.has-leading {
+  grid-template-columns: var(--control-size) [title] minmax(0, 1fr)
+    var(--control-size);
+}
+.otk-server-check-head,
+.otk-server-check-screen,
+.otk-server-check-foot {
+  grid-column: 1 / -1;
 }
 .otk-server-check-head h3 {
   margin: 0;
@@ -70,4 +76,14 @@
 .otk-server-check-action.otk-primary {
   background: color-mix(in oklab, var(--otk-action) 72%, var(--otk-bg));
   color: var(--otk-action-on);
+}
+.otk-server-check-meaning,
+.otk-server-check-foot.otk-server-check-update-foot {
+  grid-column: title / -1;
+}
+.otk-server-check-meaning {
+  margin: 0;
+}
+.otk-server-check-update-foot {
+  padding: 0;
 }
