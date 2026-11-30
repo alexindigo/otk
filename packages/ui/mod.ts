@@ -44,6 +44,10 @@ export {
 } from "./components/tools/GenericTool.tsx";
 export { default as Prompt } from "./components/Prompt.tsx";
 export { default as SessionView } from "./components/SessionView.tsx";
+export {
+  bindSessionPresentation,
+  type SessionPresentation,
+} from "./state/session-presentation.ts";
 export { default as Shell } from "./shell/Shell.tsx";
 export { default as ProjectSessions } from "./components/ProjectSessions.tsx";
 export {

@@ -13,6 +13,7 @@ import {
 } from "@otk/client";
 import { DEFAULT_PREFS } from "@otk/protocol";
 import {
+  bindSessionPresentation,
   browserThemeEnvironment,
   Code,
   CommandProvider,
@@ -309,6 +310,14 @@ function Consumer() {
               history: () => Promise.resolve([]),
               attachments: (parts) => Promise.resolve(parts),
             };
+            const presentation = bindSessionPresentation({
+              retry: () => current.refetch(),
+              failures: () => ({
+                target,
+                transcript: state(),
+                pageFailure: state().error,
+              }),
+            });
             return (
               <SessionProvider ports={ports}>
                 <SessionView
@@ -322,7 +331,7 @@ function Consumer() {
                   paging={state().paging}
                   exhausted={state().exhausted}
                   continuity={state().continuity}
-                  error={state().error}
+                  presentation={presentation}
                   draft={drafts.get(key)}
                   onDraft={(change) => {
                     owner.interact(scope(target));
@@ -336,7 +345,6 @@ function Consumer() {
                   busy={false}
                   onOpenChild={() => {}}
                   onOlder={() => current.older()}
-                  onRetry={() => current.refetch()}
                   onPrompt={() => Promise.resolve()}
                   activity={() => ({ running: false, unstarted: 0 })}
                   onStop={() => Promise.resolve()}

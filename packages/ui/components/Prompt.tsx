@@ -4,7 +4,14 @@ import "./Prompt.css" with { type: "text" };
 import PromptText, { type PromptTextControl } from "./prompt/PromptText.tsx";
 import PromptPill from "./prompt/PromptPill.tsx";
 import Chips from "./prompt/Chips.tsx";
-import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onSettled,
+  Show,
+} from "solid-js";
 import {
   type Chip,
   type Draft,
@@ -220,6 +227,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       ) ?? ctx.supports("prompt"),
     stopSupported: ctx.supports("prompt"),
     content: hasDraftContent(draft),
+    normal: draft.mode === "normal",
     chips: draft.chips,
     ...props.activity(),
   });
@@ -259,6 +267,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   };
   const primary = createComposerAction({
     facts,
+    delivery: props.deliveryVerdict,
     draft: () => props.value,
     local: (draft) => {
       for (const feature of features) {
@@ -294,23 +303,8 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   createEffect(() => !editable() || !!props.value.editor, (unavailable) => {
     if (unavailable) primary.cancelEnter();
   });
-  const primaryState = bindPrimaryAction(primary);
-  const steer = {
-    subscribe: primary.subscribe,
-    availability() {
-      const verdict = primary.verdict("steer");
-      return verdict.available && props.deliveryHint?.()?.steer
-        ? { available: true as const }
-        : {
-          available: false as const,
-          reason: verdict.reason ?? "No active turn to steer",
-        };
-    },
-    async run() {
-      await activate("steer");
-      return { kind: "shown" as const };
-    },
-  };
+  const primaryState = createMemo(bindPrimaryAction(primary));
+  const delivery = () => primaryState().delivery;
   const refusal = () => {
     const last = lastRefusal();
     if (!last) return;
@@ -627,17 +621,20 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
           );
         })()}
         <div class="otk-prompt-steer-slot">
-          <Show
-            when={editable() && props.value.mode === "normal" &&
-              primaryState().mode === "send" && primaryState().available &&
-              props.deliveryHint?.()?.steer}
-          >
+          <Show when={delivery()?.steer.visible}>
             <ActionButton
-              action={steer}
+              action={{
+                subscribe: primary.subscribe,
+                availability: () => delivery()!.steer,
+                async run() {
+                  await activate("steer");
+                  return { kind: "shown" };
+                },
+              }}
               class="otk-button"
-              tooltip="Steers at the next model step"
+              tooltip={delivery()?.steer.tooltip}
             >
-              Steer
+              {delivery()?.steer.label}
             </ActionButton>
           </Show>
         </div>
@@ -664,9 +661,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
               : hints.tooltip("prompt.submit")}
             description={collapsed() ? undefined : [
               refusal() !== primaryState().reason ? refusal() : undefined,
-              primaryState().mode === "send" && props.value.mode === "normal"
-                ? props.deliveryHint?.()?.text
-                : undefined,
+              delivery()?.queueHint,
             ].filter(Boolean).join(". ")}
             onInvoke={() => {
               if (props.suspended) return;

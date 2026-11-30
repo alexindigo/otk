@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomID } from "@otk/protocol";
 import { sendDiagnostic } from "./diagnostics.ts";
+import type {
+  DeliveryComposerInput,
+  DeliveryVerdict,
+} from "./session-actions.ts";
 export interface PrimaryActionState<M = unknown> {
   readonly mode?: M;
   readonly label: string;
@@ -110,6 +114,8 @@ export interface ComposerFacts extends SessionActivity {
     validation?: "upload-size";
   }[];
   sending: boolean;
+  /** False for draft modes whose submission is not a normal prompt. */
+  normal?: boolean;
   /** Explicit local commands are input, not a native submission. */
   local?: boolean;
 }
@@ -122,7 +128,7 @@ export interface ComposerVerdict {
 /** The same live facts decide the affordance and every activation. */
 export function composerAction(
   facts: ComposerFacts,
-  source: ComposerSource,
+  source: Exclude<ComposerSource, "steer">,
 ): ComposerVerdict {
   const mode = composerMode({
     ...facts,
@@ -139,7 +145,7 @@ export function composerAction(
     ? "Answer the pending request first"
     : undefined;
   if (source === "interrupt" || mode === "stop") {
-    if (source === "enter" || source === "shortcut" || source === "steer") {
+    if (source === "enter" || source === "shortcut") {
       return verdict("none", "Type a message to send");
     }
     return verdict(
@@ -179,7 +185,10 @@ export function composerAction(
 }
 
 export interface ComposerActionOwner {
-  readonly state: PrimaryActionState<ComposerMode> & { sending: boolean };
+  readonly state: PrimaryActionState<ComposerMode> & {
+    sending: boolean;
+    delivery?: DeliveryVerdict;
+  };
   verdict(source: ComposerSource): ComposerVerdict;
   subscribe(listener: () => void): () => void;
   input(inserted: string | null): void;
@@ -197,6 +206,7 @@ type ComposerClock = {
 
 export function createComposerAction<T>(options: {
   facts(draft: T): Omit<ComposerFacts, "sending" | "local">;
+  delivery?(input: DeliveryComposerInput): DeliveryVerdict;
   draft(): T;
   local?(draft: T): (() => Promise<void>) | undefined;
   prepare(): Promise<void>;
@@ -239,28 +249,46 @@ export function createComposerAction<T>(options: {
   const project = (source: ComposerSource, draft: T, current = false) => {
     const facts = options.facts(draft);
     const local = source === "interrupt" ? undefined : options.local?.(draft);
-    return {
-      verdict: composerAction({
-        ...facts,
-        sending: sending && !current,
-        local: !!local,
-      }, source),
-      facts,
-      local,
-    };
+    const primary = composerAction({
+      ...facts,
+      sending: sending && !current,
+      local: !!local,
+    }, source === "steer" ? "button" : source);
+    const mode: ComposerMode = primary.kind === "stop" ? "stop" : "send";
+    const delivery = source === "steer" || source === "button"
+      ? options.delivery?.({
+        editable: facts.active && !facts.suspended,
+        normal: facts.normal ?? true,
+        primary: { ...primary, mode },
+      })
+      : undefined;
+    const steer = delivery?.steer;
+    const verdict: ComposerVerdict = source !== "steer"
+      ? primary
+      : steer?.available
+      ? { kind: "send", available: true }
+      : {
+        kind: "none",
+        available: false,
+        reason: steer?.reason ?? "No active turn to steer",
+      };
+    return { verdict, mode, facts, local, delivery };
   };
   return {
     verdict: (source: ComposerSource) =>
       project(source, options.draft()).verdict,
-    get state(): PrimaryActionState<ComposerMode> & { sending: boolean } {
-      const { verdict, facts, local } = project("button", options.draft());
-      const mode = verdict.kind === "stop" ? "stop" : "send";
+    get state() {
+      const { verdict, mode, facts, local, delivery } = project(
+        "button",
+        options.draft(),
+      );
       return {
         ...verdict,
         mode,
         label: composerLabel(mode),
-        visible: true,
+        visible: true as const,
         sending,
+        delivery,
         pending: mode === "stop" ? !!facts.stopping : sending && !local,
       };
     },

@@ -17,6 +17,7 @@ import ComposerNotice from "../../components/ComposerNotice.tsx";
 import OperationFeedback from "../../components/OperationFeedback.tsx";
 import FeedbackStatus from "../../components/FeedbackStatus.tsx";
 import SessionError from "../../components/SessionError.tsx";
+import { sessionFailurePlacement } from "@otk/client";
 import PaneState from "../../components/PaneState.tsx";
 import FieldFeedback from "../../components/FieldFeedback.tsx";
 import Settings from "../../components/Settings.tsx";
@@ -329,26 +330,27 @@ export default function ErrorSurfaces() {
               body={() => <p>Command output remains available.</p>}
             />
             <SessionError
-              state={{
-                revision: 1,
-                observations: [{
-                  id: "sample-execution",
-                  source: "event",
-                  message: "The model provider did not accept this request",
-                  failure: {
-                    diagnosticID: "sample-execution",
-                    code: "native.execution",
-                    retry: "none",
-                    facts: {
-                      reason: "The model provider did not accept this request",
+              record={sessionFailurePlacement({
+                target: { ...target, label: "Error presentation review" },
+                transcript: { messageIDs: [] },
+                diagnostics: {
+                  revision: 1,
+                  observations: [{
+                    id: "sample-execution",
+                    source: "event",
+                    message: "The model provider did not accept this request",
+                    failure: {
+                      diagnosticID: "sample-execution",
+                      code: "native.execution",
+                      retry: "none",
+                      facts: {
+                        reason:
+                          "The model provider did not accept this request",
+                      },
                     },
-                  },
-                }],
-              }}
-              target={{
-                sessionID: "opcv2-ses_review",
-                label: "Error presentation review",
-              }}
+                  }],
+                },
+              }).sessionRecord}
             />
           </section>
           <section data-review-region="composer">
