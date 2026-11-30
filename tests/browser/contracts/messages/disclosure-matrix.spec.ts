@@ -8,6 +8,7 @@ import {
   openWork,
   prompt,
   recordToggle,
+  scrollTranscript,
 } from "../../pages/transcript.ts";
 import {
   controlledRegion,
@@ -201,6 +202,7 @@ test.describe("background activity", () => {
       await transcriptVisibility(page, false);
       await expect(trigger).toHaveCount(0);
       await transcriptVisibility(page, true);
+      await scrollTranscript(page, true);
       await expect(trigger).toHaveAttribute("aria-expanded", "true");
       await page.reload();
       await expect(trigger).toHaveAttribute("aria-expanded", "false");

@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { HarnessSink } from "@otk/harness";
 import { SessionIndex } from "@otk/harness";
 import { cfg, fixture } from "../../../tests/support/config.ts";
+import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
 import { Client } from "../client.ts";
 import type { Session } from "../types.ts";
@@ -39,7 +40,11 @@ const stages = [
 type Stage = typeof stages[number] | "event colour" | "event message";
 const retiredColor = "#123456", currentColor = "#abcdef";
 
-async function recording(stage?: Stage, watchdog = false, failStatus = false) {
+async function recording(
+  stage?: Stage,
+  watchdogClock?: ManualClock,
+  failStatus = false,
+) {
   const root = await fixture(), settings = cfg();
   settings.harness.db = join(root, "activity.db");
   // Lifecycle barriers exercise an admitted candidate, not directory discovery.
@@ -58,7 +63,6 @@ async function recording(stage?: Stage, watchdog = false, failStatus = false) {
     JSON.stringify({ role: "user" }),
   );
   db.close();
-  if (watchdog) settings.harness.heartbeattimeout = 0.1;
   const held = Promise.withResolvers<void>();
   const reached = Promise.withResolvers<void>();
   const returned = Promise.withResolvers<void>();
@@ -169,9 +173,6 @@ async function recording(stage?: Stage, watchdog = false, failStatus = false) {
           }
           options?.signal?.addEventListener("abort", () => {
             streamAborts++;
-            // Only the original connection is meant to expire. Later barriers
-            // control the replacement's optional work without racing its timer.
-            if (eventStage) settings.harness.heartbeattimeout = 30;
             try {
               controller.close();
             } catch { /* test already closed it */ }
@@ -183,7 +184,14 @@ async function recording(stage?: Stage, watchdog = false, failStatus = false) {
       }),
     );
   };
-  const adapter = new Opencode1Adapter(settings, undefined, fetcher);
+  const adapter = new Opencode1Adapter(
+    settings,
+    undefined,
+    fetcher,
+    undefined,
+    undefined,
+    watchdogClock,
+  );
   const sink: HarnessSink = {
     index,
     connection: (state) => published.push(state),
@@ -320,11 +328,14 @@ for (const stage of stages) {
 
 for (const ending of ["disconnect", "watchdog"] as const) {
   test(`connection ${ending} retires bootstrap before reconnect`, async () => {
-    const record = await recording("next page", ending === "watchdog");
+    const clock = ending === "watchdog" ? new ManualClock() : undefined;
+    const record = await recording("next page", clock);
     try {
       await record.reached;
       const before = [...record.published];
-      if (ending === "disconnect") record.streams[0].close();
+      assertEquals(record.streamAborts(), 0);
+      if (clock) clock.runNext();
+      else record.streams[0].close();
       await wait(() => record.streamAborts() === 1);
       const aborted = record.signals[0]?.aborted;
       record.release();
@@ -338,6 +349,8 @@ for (const ending of ["disconnect", "watchdog"] as const) {
       ], "Retired bootstrap leaked into the replacement connection");
       assertEquals(aborted, true);
       assertEquals(record.index.get("opcv1-stale"), undefined);
+      assertEquals(record.streams.length, 2);
+      assertEquals(record.streamAborts(), 1);
     } finally {
       await record.close();
     }
@@ -373,10 +386,13 @@ test("repeated start rejects without replacing the active sink or connection", a
 
 for (const stage of ["event colour", "event message"] as const) {
   test(`watchdog fences asynchronous ${stage} publication`, async () => {
-    const record = await recording(stage, true);
+    const clock = new ManualClock();
+    const record = await recording(stage, clock);
     try {
       await record.reached;
       const before = [...record.published];
+      assertEquals(record.streamAborts(), 0);
+      clock.runNext();
       await wait(() => record.streamAborts() === 1);
       await wait(() => record.streams.length === 2);
       await wait(() =>
@@ -422,6 +438,8 @@ for (const stage of ["event colour", "event message"] as const) {
         }],
         "Only replacement-generation decoration may publish after the fence",
       );
+      assertEquals(record.streams.length, 2);
+      assertEquals(record.streamAborts(), 1);
       await record.adapter.core.stop();
       assertEquals(
         record.published.slice(before.length),
@@ -464,7 +482,7 @@ test("native finite read deadline remains active with an owner signal", async ()
 });
 
 test("failed candidate status settles before readiness without blocking independent input inventories", async () => {
-  const record = await recording("status", false, true);
+  const record = await recording("status", undefined, true);
   try {
     await record.reached;
     const joined = !record.published.includes("connected");

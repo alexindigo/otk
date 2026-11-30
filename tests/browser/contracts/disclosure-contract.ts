@@ -100,13 +100,10 @@ export async function labelDisclosure(
   return region;
 }
 
-/** Retire the transcript DOM without changing the tab's disclosure owner. */
+/** Settings replace the transcript surface, unlike browser-tab visibility. */
 export async function transcriptVisibility(page: Page, visible: boolean) {
-  await page.evaluate((value) => {
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => value ? "visible" : "hidden",
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-  }, visible);
+  await page.getByRole("button", {
+    name: visible ? "Close settings" : "Settings",
+    exact: true,
+  }).click();
 }

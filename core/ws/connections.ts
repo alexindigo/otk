@@ -10,6 +10,7 @@ import {
   requestFingerprint,
   requestRef,
   SIDECAR_VERSION,
+  transcriptPosition,
 } from "@otk/protocol";
 import type {
   ClientFrame,
@@ -44,6 +45,7 @@ interface Connection {
   ws: WebSocket;
   welcomed: boolean;
   principal: string;
+  transcriptResume?: true;
   orderRevision?: number;
   programsRevision?: number;
   sessions: Set<string>;
@@ -99,6 +101,8 @@ export class Connections {
   #connections = new Set<Connection>();
   #counts = new Map<string, number>();
   #bound = new Map<string, HarnessCore>();
+  /** Last-subscriber transport handover; explicit unsubscribe is immediate. */
+  #handovers = new Map<string, ReturnType<typeof setTimeout>>();
   harnessState: HarnessState = "connecting";
   #stops: (() => void)[] = [];
   #closed = false;
@@ -324,27 +328,53 @@ export class Connections {
       ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
     });
   }
-  #subscribe(c: Connection, id: string, enabled: boolean): void {
+  #subscribe(
+    c: Connection,
+    id: string,
+    enabled: boolean,
+    options?: { detached?: true; resumed?: boolean },
+  ): void {
     if (enabled === c.sessions.has(id)) return;
     if (enabled) c.sessions.add(id);
     else c.sessions.delete(id);
+    if (enabled && this.#handovers.has(id)) {
+      clearTimeout(this.#handovers.get(id));
+      this.#handovers.delete(id);
+      return; // transfer the existing native subscription without retiring its epoch
+    }
     const count = (this.#counts.get(id) ?? 0) + (enabled ? 1 : -1);
+    if (
+      count === 0 && options?.detached && !this.#closed && c.transcriptResume &&
+      this.#bound.get(id)?.resumeTranscript
+    ) {
+      const expiry = setTimeout(() => {
+        this.#handovers.delete(id);
+        this.#counts.delete(id);
+        try {
+          this.#updateSubscription(id, 0);
+        } catch (cause) {
+          this.#subscriptionFailure(cause);
+        }
+      }, this.requests.policy.silencems);
+      this.#handovers.set(id, expiry);
+      return;
+    }
     if (count) this.#counts.set(id, count);
     else this.#counts.delete(id);
     try {
-      this.#updateSubscription(id, count);
+      this.#updateSubscription(id, count, options?.resumed);
     } catch (cause) {
       this.#subscriptionFailure(cause);
       throw cause;
     }
   }
-  #updateSubscription(id: string, count: number): void {
+  #updateSubscription(id: string, count: number, resumed?: boolean): void {
     const owner = this.#bound.get(id) ??
       (count ? this.rpc.context.sessionReads.subscribedOwner(id) : undefined);
     if (!owner) return;
     if (count) this.#bound.set(id, owner);
     else this.#bound.delete(id);
-    owner.subscriptions(id, count);
+    owner.subscriptions(id, count, resumed);
   }
   #subscriptionFailure(cause: unknown): void {
     publicFailure(
@@ -353,7 +383,7 @@ export class Connections {
         this.requests.diagnostic?.("session.subscriptions", id, error),
     );
   }
-  accept(ws: WebSocket): void {
+  accept(ws: WebSocket, controlHeartbeat = false): void {
     if (this.#closed) {
       ws.close(1001, "server stopping");
       return;
@@ -487,10 +517,16 @@ export class Connections {
     }, this.requests.helloms);
     const ping = setInterval(() => this.#send(c, { t: "ping" }), policy.pingms);
     const silent = () => ws.close(1001, "heartbeat timeout");
-    let silenceDeadline = setTimeout(silent, policy.silencems);
+    let socketHeartbeat = false;
+    let silenceDeadline: ReturnType<typeof setTimeout> | undefined = setTimeout(
+      silent,
+      policy.silencems,
+    );
     const refresh = () => {
       clearTimeout(silenceDeadline);
-      silenceDeadline = setTimeout(silent, policy.silencems);
+      if (!socketHeartbeat) {
+        silenceDeadline = setTimeout(silent, policy.silencems);
+      }
     };
     const dispose = () => {
       if (!this.#connections.delete(c)) return;
@@ -510,7 +546,7 @@ export class Connections {
       releases.clear();
       for (const id of c.sessions) {
         try {
-          this.#subscribe(c, id, false);
+          this.#subscribe(c, id, false, { detached: true });
         } catch (error) {
           errors.push(error);
         }
@@ -556,6 +592,9 @@ export class Connections {
           }
           if (welcoming) return;
           welcoming = true;
+          socketHeartbeat = controlHeartbeat && frame.socketHeartbeat === true;
+          if (socketHeartbeat) clearTimeout(silenceDeadline);
+          if (frame.transcriptResume === true) c.transcriptResume = true;
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
           if (!this.#connections.has(c)) return;
@@ -571,6 +610,7 @@ export class Connections {
             t: "welcome",
             protocol: PROTOCOL_VERSION,
             viewAcknowledgements: true,
+            ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
             ...(registry
               ? {
@@ -659,7 +699,20 @@ export class Connections {
         } else if (frame.t === "subscribe" || frame.t === "unsubscribe") {
           const id = sessionID(raw)!;
           this.requests.requested?.();
-          this.#subscribe(c, id, frame.t === "subscribe");
+          let resumed = false;
+          if (
+            frame.t === "subscribe" && raw.from !== undefined &&
+            c.transcriptResume
+          ) {
+            const from = transcriptPosition(raw.from);
+            const delta = from &&
+              this.#bound.get(id)?.resumeTranscript?.(id, from);
+            resumed = delta !== undefined;
+            // Use one synchronous cut: no newer publication can overtake this
+            // acknowledgement on the newly attached socket.
+            this.#send(c, { t: "transcript.resume", sessionID: id, delta });
+          }
+          this.#subscribe(c, id, frame.t === "subscribe", { resumed });
         } else if (frame.t === "resnapshot") {
           this.requests.requested?.();
           c.index.snapshot();
@@ -726,6 +779,12 @@ export class Connections {
       };
     for (const stop of this.#stops.splice(0).reverse()) attempt(stop);
     for (const source of this.sources) attempt(() => source.close?.());
+    for (const [id, timer] of this.#handovers) {
+      clearTimeout(timer);
+      this.#counts.delete(id);
+      attempt(() => this.#updateSubscription(id, 0));
+    }
+    this.#handovers.clear();
     for (const c of this.#connections) {
       attempt(() => c.close());
       attempt(() => c.ws.close(1001, "server stopping"));
