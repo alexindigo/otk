@@ -87,6 +87,45 @@ names even when a fixture uses an untyped frame. A method still registered for
 other callers is not a registry error: owner-to-spec edges select the browser
 witnesses that verify which intent the UI actually sends.
 
+### Canonical visual check
+
+The `ride` gate compares 16 viewport PNGs (Dark at 1280x800 and 600x800) with
+the approved images from its exact base commit. This independent project runs
+once with managed Chromium, one worker and no retries. It does not replace the
+native behavior witnesses or the three-theme sweep.
+
+For an intentional UI change, add one new
+`tests/browser/visual/intents/<id>.json` before capture. Example:
+
+```json
+{
+  "schema": 1,
+  "reason": "Align the composer toolbar",
+  "changes": [
+    { "scene": "composer-idle", "width": 1280, "region": "composer-toolbar" }
+  ]
+}
+```
+
+Use only listed scene/width/region entries in `scenes.json`. Historical intents
+are not permissions. An unused declaration, a single undeclared pixel, an
+undeclared PNG rewrite or a candidate PNG not matching its capture fails the
+gate. The frame remainder is always checked and cannot be declared.
+
+In the assigned DigitalOcean guest, sync the draft with unchanged `ride` goldens
+and run
+`OTK_VISUAL_DRAFT_INTENT=tests/browser/visual/intents/<id>.json
+deno task test:visual --export-only`
+in the disk-backed guest tree. This writes proposed frames and diagnostics only
+under `.test-state/runs/`; it does not qualify a merge. Review the whole
+before/after frame first, then each changed region's crops and diff. Fix any
+spill. Explicitly copy only the reviewed replacement files to
+`baselines/dark-<width>/`, and include them with the intent and product change.
+The exact check-only merge repeats the pixel comparison and exports
+`visual.json` and changed-frame evidence. Neither mode rewrites baselines.
+Geometry, scenes and renderer changes are separate reviewed test-infrastructure
+work, not part of a product intent.
+
 ### Install the state ownership hook
 
 On Ark or a Linux laptop, from a checkout that contains the hook, run
