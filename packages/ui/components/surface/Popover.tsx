@@ -56,6 +56,60 @@ export function anchorBounds(origin: HTMLElement): DOMRect {
 
 export const POPOVER_BOUNDS = "otk-popover-bounds";
 
+type Layer = {
+  panel: HTMLElement;
+  origin?: HTMLElement;
+  kind: "interactive" | "passive";
+  dismiss(): void;
+};
+const documents = new WeakMap<Document, {
+  layers: Set<Layer>;
+  cancelHelp: Set<() => void>;
+}>();
+function layerOwner(document: Document) {
+  let owner = documents.get(document);
+  if (!owner) {
+    owner = { layers: new Set(), cancelHelp: new Set() };
+    documents.set(document, owner);
+  }
+  return owner;
+}
+
+export function canShowHelp(origin: HTMLElement): boolean {
+  return origin.isConnected &&
+    ![...layerOwner(origin.ownerDocument).layers].some((layer) =>
+      layer.kind === "interactive"
+    );
+}
+
+export function cancelHelpOnOpen(document: Document, cancel: () => void) {
+  const { cancelHelp } = layerOwner(document);
+  cancelHelp.add(cancel);
+  return () => {
+    cancelHelp.delete(cancel);
+  };
+}
+
+/** Native beforetoggle is the common edge for trigger, point and control opens. */
+function beforePopoverOpens(event: ToggleEvent, layer: Layer) {
+  const { layers, cancelHelp } = layerOwner(layer.panel.ownerDocument);
+  if (layer.kind === "passive" && !canShowHelp(layer.origin ?? layer.panel)) {
+    event.preventDefault();
+    return;
+  }
+  layers.add(layer);
+  if (layer.kind === "interactive") {
+    // Fence reentrant focus/hover before retiring intent and visible passive layers.
+    for (const cancel of cancelHelp) cancel();
+    for (const previous of layers) {
+      if (previous.kind === "passive") previous.dismiss();
+    }
+  }
+  return () => {
+    layers.delete(layer);
+  };
+}
+
 const rootClass = (extra?: string) => `otk-popover ${extra ?? ""}`;
 const triggerClass = (extra?: string) =>
   ["otk-popover-trigger", extra].filter(Boolean).join(" ");
@@ -135,12 +189,15 @@ export default function Popover(props: {
   let restoringFocus = false;
   let hover: ReturnType<typeof hoverIntent> | undefined;
   let releaseHoverPanel: (() => void) | undefined;
+  let releaseLayer: (() => void) | undefined;
   let stopWatching: (() => void) | undefined;
   let releaseOrigin: (() => void)[] = [];
   let activateOrigin: (() => void)[] = [];
   const ports = useCommandPorts(), closeId = `${anchor}.close`;
   const release = () => {
     invocation++;
+    releaseLayer?.();
+    releaseLayer = undefined;
     hover?.cancel();
     releaseHoverPanel?.();
     releaseHoverPanel = undefined;
@@ -250,6 +307,11 @@ export default function Popover(props: {
         return;
       }
       panel.showPopover({ source: next.origin });
+      if (current !== invocation) return;
+      if (!panel.matches(":popover-open")) {
+        release();
+        return;
+      }
       releaseHoverPanel?.();
       releaseHoverPanel = hover?.retain(panel);
       stopWatching?.();
@@ -518,6 +580,17 @@ export default function Popover(props: {
             onBeforeToggle={(event) => {
               // Closing is non-cancellable and must not disappear into coalesced
               // toggle tasks. Opening/focus waits until the panel is actually shown.
+              if (event.newState === "open") {
+                releaseLayer = beforePopoverOpens(event, {
+                  panel,
+                  origin: request()?.origin ?? trigger,
+                  kind: props.tooltipOnly || props.panelRole === "tooltip"
+                    ? "passive"
+                    : "interactive",
+                  dismiss: () => dismiss(false),
+                });
+                return;
+              }
               if (event.newState === "closed") {
                 if (props.restoreOnLightDismiss && active && !restoringFocus) {
                   const invoker = trigger;

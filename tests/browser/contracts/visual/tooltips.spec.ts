@@ -2,7 +2,7 @@
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, throughDuration } from "../../fixtures/wire.ts";
 
 test.use({ profile: "contract-visual-inbox" });
 
@@ -130,6 +130,64 @@ test("visual.tooltips-cover-visible-actions", {
   await page.keyboard.press("Control+j");
   await assertPaletteShortcut("Ctrl+J");
   await assertHelp(page, "remapped palette");
+});
+
+test.describe("help competes with an interactive surface", () => {
+  test.use({ profile: "composer-pickers" });
+
+  test("visual.open-picker-owns-admission-of-control-help", {
+    tag: ["@visual", "@composer", "@isolated", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Open picker and control help",
+    });
+    await openSession(state, page, id);
+    const model = page.locator(".otk-model-picker > button");
+    const help = page.locator(".otk-popover-tooltip:popover-open");
+    const search = page.getByRole("combobox", { name: "Search models..." });
+    const attach = page.getByRole("button", {
+      name: "Attach files",
+      exact: true,
+    });
+    const duration = await page.locator("html").evaluate((html) => {
+      const token = getComputedStyle(html).getPropertyValue(
+        "--hover-open-delay",
+      )
+        .trim();
+      return parseFloat(token) * (token.endsWith("ms") ? 1 : 1000);
+    });
+    // Absence has to survive the actual hover deadline, not just the next paint.
+    const noHelpThroughHoverDelay = () =>
+      throughDuration(duration, async () => expect(await help.count()).toBe(0));
+
+    await model.hover();
+    await expect(help).toHaveText(/choose which model/);
+    const description = await model.getAttribute("aria-description");
+    await page.keyboard.press("Control+'");
+    await expect(search).toBeFocused();
+    await expect(help).toHaveCount(0);
+    await expect(model).toHaveAccessibleDescription(description!);
+
+    await page.mouse.move(2, 2);
+    await model.hover();
+    await noHelpThroughHoverDelay();
+    await expect(search).toBeVisible();
+
+    await attach.hover();
+    await noHelpThroughHoverDelay();
+    await expect(search).toBeVisible();
+    await search.fill("scripted");
+    const option = page.getByRole("option").first();
+    await option.locator(".otk-picker-option").hover();
+    await noHelpThroughHoverDelay();
+
+    await page.keyboard.press("Escape");
+    await expect(search).toBeHidden();
+    await noHelpThroughHoverDelay();
+    await page.mouse.move(2, 2);
+    await model.hover();
+    await expect(help).toHaveText(/choose which model/);
+  });
 });
 
 test.describe("typed request controls", () => {
