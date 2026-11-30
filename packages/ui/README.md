@@ -58,10 +58,12 @@ class slots or its own grid track, never a selector reaching into a child. The
 syntax-aware style-boundary check inventories native classes and state bindings.
 `Disclosure` owns the compact box; Tree positions its slot. Surface likewise
 owns its fill/popover layout and signal variants. Containers own their chrome: a
-frame renders its heading and actions at every item count, including an explicit
-empty body. Tabs is an item collection without chrome slots. The terminal frame
-uses Surface's `panel` density, independent of the shells its tab strip and
-panels render.
+frame renders its heading and available actions around an explicit empty body.
+Tabs is an item collection without chrome slots. The terminal frame uses
+Surface's `panel` density. Known-empty terminals offer New terminal in the body;
+once a terminal exists the same action is offered in the header. Creating from
+the body retains focus while pending and transfers it to the header action if
+settlement would otherwise leave focus on the document.
 
 Projects, Sessions and their section headers pass lamps, labels and feedback to
 `TreeNode`. `Tree` owns the shared row grid and all lane paint; `--tree-indent`
@@ -266,8 +268,8 @@ indicators; their state definitions name shapes rather than font glyphs.
 SessionView never renders acquisition status inside its message flow. Shell
 routes the published transcript readout to PaneHero on initial acquisition or to
 its reserved header slot while paging and refreshing. PaneHero also owns the
-welcome and project landing presentations, with the same four rows while a
-project is loading, empty or unavailable. A known empty session instead uses
+welcome and project landing presentations. Its grid reserves the context track
+without mounting a paragraph unless context exists. A known empty session uses
 equal transcript and spacer tracks around the same composer dock. A read failure
 notifies separately from the neutral pane state. Permission scope and failure
 Details use the same `Disclosure`, which owns its tracks, gap and inline

@@ -26,15 +26,25 @@ test(
       "Close reply",
     ]);
     await expect(contextMenu(page).getByRole("group")).toHaveCount(2);
-    await expect(contextMenu(page).getByRole("separator")).toHaveCount(2);
+    await expect.poll(() =>
+      contextMenu(page).locator("[role=menuitem], [role=separator]")
+        .evaluateAll(
+          (items) => items.map((item) => item.getAttribute("role")),
+        )
+    ).toEqual(["menuitem", "separator", "menuitem", "separator", "menuitem"]);
     await page.keyboard.press("End");
     await page.keyboard.press("Space");
     await expect(result).toHaveText("closed");
     await expect(contextMenu(page)).toHaveCount(0);
+    await rightClick(page, "#confirm-target");
+    expect(await menuLabels(page)).toEqual(["Destroy probe"]);
+    await expect(contextMenu(page).getByRole("separator")).toHaveCount(0);
+    await dismiss(page);
     await page.locator("#rename").click();
     await page.locator("#disable").click();
     await rightClick(page, inner);
     expect(await menuLabels(page)).toEqual(["Inspect code", "Inspect changed"]);
+    await expect(contextMenu(page).getByRole("separator")).toHaveCount(1);
     await pick(page, "Inspect code");
     await expect(result).toHaveText("code:changed");
     await inner.click();
