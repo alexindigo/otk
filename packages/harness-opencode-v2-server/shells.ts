@@ -104,6 +104,33 @@ export class V2Shells {
     this.clear();
     for (const shell of rows) this.#add(shell);
   }
+  /** Review previously observed shells without waking historical locations. */
+  async reconcile(
+    client: V2Client,
+    signal: AbortSignal,
+    current: () => boolean,
+  ): Promise<Set<string>> {
+    const captured = [...this.#running.values()];
+    const locations = new Map(captured.map((shell) => [
+      JSON.stringify([shell.location.directory, shell.location.workspaceID]),
+      shell.location,
+    ]));
+    const present = new Set(
+      (await this.snapshot(client, [...locations.values()], signal)).map((
+        { id },
+      ) => id),
+    );
+    const dirty = new Set<string>();
+    if (!current()) return dirty;
+    for (const shell of captured) {
+      if (present.has(shell.id) || this.#running.get(shell.id) !== shell) {
+        continue;
+      }
+      this.#remove(shell.id);
+      dirty.add(shell.sessionID);
+    }
+    return dirty;
+  }
   #map(info: Info, location: Location): RunningShell | undefined {
     const sessionID = info.metadata.sessionID;
     if (
