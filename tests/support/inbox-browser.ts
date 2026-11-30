@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl, join } from "@std/path";
-import type { Harness, HarnessSink } from "@otk/harness";
+import type { Capabilities, Harness, HarnessSink } from "@otk/harness";
 import type { ContentSession, IndexEntry, Message } from "@otk/protocol";
 import type { OtkDb } from "@otk/store";
 import { startApplication } from "../../application.ts";
@@ -17,6 +17,11 @@ export async function inboxBrowserFixture(
   messages: Record<string, Message[]> = {},
   assets?: string,
   initialize?: (store: OtkDb, entries: IndexEntry[]) => void,
+  setup?: {
+    capabilities: Capabilities;
+    seed(entries: IndexEntry[]): void;
+    now(): number;
+  },
 ) {
   const scope = resources();
   const names = ["otk", "atmosphera", "globnotes", "luch"],
@@ -47,6 +52,7 @@ export async function inboxBrowserFixture(
     id: "tstv1-other-finished",
     title: "Other session",
   });
+  setup?.seed(entries);
   const newSessionTemplate = entries[0];
   let sink!: HarnessSink;
   const content = (entry: IndexEntry): ContentSession => ({
@@ -67,7 +73,7 @@ export async function inboxBrowserFixture(
     requests?: { permissions: string[]; inputs: string[] },
   ): IndexEntry["activity"] => ({
     terminal: entry.status === "idle" && previous?.activity?.work?.keys.length
-      ? Date.now()
+      ? (setup?.now() ?? Date.now())
       : previous?.activity?.terminal,
     terminalOrigin:
       entry.status === "idle" && previous?.activity?.work?.keys.length
@@ -166,7 +172,11 @@ export async function inboxBrowserFixture(
               id: `${id.slice(6)}-message`,
               sessionID: id,
               role: "user",
-              time: { created: 1 },
+              time: {
+                created: setup
+                  ? entries.find((entry) => entry.id === id)!.timeCreated
+                  : 1,
+              },
               parts: [{
                 id: `${id.slice(6)}-text`,
                 kind: "text",
@@ -202,6 +212,7 @@ export async function inboxBrowserFixture(
         prompt: () => Promise.resolve(),
         abort: () => Promise.resolve(),
       },
+      ...setup?.capabilities,
     },
   };
   const settings = cfg();
@@ -241,6 +252,12 @@ export async function inboxBrowserFixture(
     app,
     entries,
     update,
+    publish(
+      sessionID: string,
+      operation: Parameters<HarnessSink["content"]>[1],
+    ) {
+      sink.content(sessionID, operation);
+    },
     add(entry: IndexEntry) {
       // A new native session has no earlier facts; copied activity is not its own.
       entry = { ...entry, activity: evidence(entry) };
