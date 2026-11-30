@@ -249,14 +249,19 @@ test(
       await expect(page.locator("textarea")).toHaveAttribute("readonly", "");
       await expect(page.locator(".otk-select-value")).toHaveValue("Alpha");
       await page.evaluate(`styleTest.fieldFailure('${name}')`);
-      // A server operation rejection with a field hint is not client validation.
+      // Form's rejected-field accessibility contract (b3e54d04): mark
+      // the named field, but keep the operation reason in the D87 toast.
       const { close } = await expectOtkNotice(page, {
         title: "Save task failed",
         reason: "OTK has no further details",
         kind: "error",
         lifetime: "sticky",
       });
-      await expect(field).not.toHaveAttribute("aria-invalid", "true");
+      await expect(field).toHaveAttribute("aria-invalid", "true");
+      const other = page.locator(
+        name === "notes" ? 'button[name="kind"]' : 'textarea[name="notes"]',
+      );
+      await expect(other).not.toHaveAttribute("aria-invalid", "true");
       const description = await field.evaluate((el) => {
         const ids = el.getAttribute("aria-describedby")!.split(" ");
         return {
@@ -267,7 +272,12 @@ test(
         };
       });
       expect(description.errors).toBe(0);
-      if (name === "notes") expect(description.ids).toContain("notes-help");
+      if (name === "notes") {
+        expect(description.ids).toContain("notes-help");
+        await expect(field).toHaveAccessibleDescription(
+          "Notes stay with this action",
+        );
+      }
       expect(await bounds(page, ".otk-form")).toEqual(before);
       await expect(page.locator("textarea")).toHaveValue("Keep this text");
       await close.click();
