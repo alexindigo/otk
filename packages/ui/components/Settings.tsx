@@ -183,9 +183,8 @@ export default function Settings(props: {
               />
             </label>
             <label>
-              Label<FormInput
+              Name (optional)<FormInput
                 name="label"
-                placeholder="Optional name"
                 value={props.addition?.label}
                 onInput={(event) =>
                   props.onEditAdd?.({ label: event.currentTarget.value })}
