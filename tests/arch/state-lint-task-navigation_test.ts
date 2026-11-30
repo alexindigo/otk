@@ -86,7 +86,7 @@ Deno.test("S17 rejects the independent selection and the page-only Discovered tr
   );
   assertEquals(copied.map(({ rule }) => rule), ["S17", "S17"]);
   const split = checks(
-    "packages/client/server-resources.ts",
+    "packages/client/server-session-rows.ts",
     `
     const membership = discoveredMembership(entities, scopes);
     const rows = tree.rows([...entries.values()], tasks, dir);
@@ -97,7 +97,7 @@ Deno.test("S17 rejects the independent selection and the page-only Discovered tr
   assertEquals(verdict(split, "report"), 1);
   assertEquals(
     checks(
-      "packages/client/server-resources.ts",
+      "packages/client/server-session-rows.ts",
       `
     const membership = discoveredMembership(entities, scopes);
     const snapshot = membership;

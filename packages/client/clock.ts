@@ -36,3 +36,42 @@ export function observeTime(
     }
   };
 }
+
+/** Live retry and work displays borrow the same second ticks. Each reader
+ * samples on admission and releases the shared interval when it goes idle. */
+export function observeLiveSeconds(observe: (now: number) => void): () => void {
+  observe(Date.now());
+  return observeTime(1000, observe);
+}
+
+/** One publication port for several consumers of the same live clock. */
+export function createLiveClock(publish: (now: number) => void): {
+  retain(): () => void;
+  stop(): void;
+} {
+  let releaseClock: (() => void) | undefined;
+  let readers = 0;
+  let stopped = false;
+  const clear = () => {
+    releaseClock?.();
+    releaseClock = undefined;
+  };
+  return {
+    retain() {
+      if (stopped) return () => {};
+      if (++readers === 1) {
+        releaseClock = observeLiveSeconds(publish);
+      }
+      let retained = true;
+      return () => {
+        if (!retained) return;
+        retained = false;
+        if (--readers === 0) clear();
+      };
+    },
+    stop() {
+      stopped = true;
+      clear();
+    },
+  };
+}

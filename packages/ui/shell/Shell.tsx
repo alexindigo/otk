@@ -1513,7 +1513,7 @@ export default function Shell(
                       onClose={() => void commands.run("settings.close")}
                     />
                   </Show>
-                  <GlobalSurfaces />
+                  <GlobalSurfaces available={resources.anyDeclared} />
                 </div>
               </main>
               <RightPanel

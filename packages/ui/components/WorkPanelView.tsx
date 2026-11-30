@@ -5,13 +5,16 @@ import {
   messageOutcomeAt,
   messagePresentation,
   messageTimeValue,
+  type Selection,
   sessionResult,
+  type TranscriptOwner,
 } from "@otk/client";
 import { createMemo, type Element, Show } from "solid-js";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { focusControl } from "../keyboard/focus.ts";
 import { useUiRegistries } from "../registries/context.tsx";
-import { useShellPorts } from "../shell/context.tsx";
+import type { IndexEntry, PermissionRequest, Preferences } from "@otk/protocol";
+import type { WorkRead } from "../features/work-ports.ts";
 import {
   ContentIdentityProvider,
   replySourceIncomplete,
@@ -101,28 +104,37 @@ function WorkTurnHeader(props: {
   );
 }
 
-export default function WorkPanelView(): Element {
-  const shell = useShellPorts();
+export default function WorkPanelView(props: {
+  session?: Selection;
+  prefs: Preferences;
+  records?: Pick<
+    TranscriptOwner,
+    "state" | "interaction" | "nativeSource" | "projection" | "source"
+  >;
+  read?: Pick<WorkRead, "shown" | "reply" | "runs" | "title" | "mountKey">;
+  entry?: IndexEntry;
+  answered: boolean;
+  exhausted: boolean;
+  permissions: PermissionRequest[];
+  reportFailure?(cause: unknown): void;
+}): Element {
   const { parts } = useUiRegistries();
   const { commands } = useCommandPorts();
-  const session = () => shell.selection();
-  const prefs = () => shell.toggles.state.prefs;
-  const records = () => shell.transcript.records?.();
-  const read = shell.work.read;
+  const session = () => props.session;
+  const prefs = () => props.prefs;
+  const records = () => props.records;
+  const read = () => props.read;
   const shown = () => read()?.shown;
   const reply = () => read()?.reply;
   const work = () => read()?.runs;
-  const entry = () => {
-    const selected = session();
-    return selected && shell.entry(selected.sidecarId, selected.sessionID);
-  };
+  const entry = () => props.entry;
   const display = createMemo(() => {
     const message = reply()?.message;
     return message &&
       messagePresentation(message, sessionResult(entry(), message));
   });
   const run = (id: string, args?: unknown) =>
-    void commands.run(id, args).catch((cause) => shell.reportFailure?.(cause));
+    void commands.run(id, args).catch((cause) => props.reportFailure?.(cause));
   const target = () => ({ ...session(), label: entry()?.title });
   const child = (sessionID: string) =>
     sessionOpenControl(commands, sessionID, entry()?.title ?? "", undefined, {
@@ -145,10 +157,10 @@ export default function WorkPanelView(): Element {
     };
   };
   const onFeedback: Report = (outcome) =>
-    shell.reportFailure?.(outcome.feedback);
+    props.reportFailure?.(outcome.feedback);
   const state = () =>
     collectionState(
-      shell.transcript.answered?.() === true,
+      props.answered,
       Number(!!(reply() && work() && records())),
     );
   const identity = () => ({
@@ -165,7 +177,7 @@ export default function WorkPanelView(): Element {
       kind: "reply",
       data: replyCopyTarget(
         identity(),
-        replySourceIncomplete(owner, value, shell.transcript.exhausted()) ||
+        replySourceIncomplete(owner, value, props.exhausted) ||
           !!work()?.copyable(),
         () =>
           owner.source(
@@ -244,14 +256,7 @@ export default function WorkPanelView(): Element {
                         selected={shown()?.run}
                         prefs={prefs()}
                         directory={entry()?.directory}
-                        permissions={session()
-                          ? shell.connection(session()!.sidecarId).attention
-                            .permissions(
-                              session()!.sessionID,
-                              (id) => shell.entry(session()!.sidecarId, id),
-                              true,
-                            )
-                          : []}
+                        permissions={props.permissions}
                         streaming={!!display()?.streaming}
                         onOpenChild={(id) => run("session.child", id)}
                         childAction={child}

@@ -171,7 +171,9 @@ export function taskNavigationContract(
       ? name(node.callee.property)
       : name(node.callee);
     if (
-      path === "packages/client/server-resources.ts" && method === "rows" &&
+      (path === "packages/client/server-resources.ts" ||
+        path === "packages/client/server-session-rows.ts") &&
+      method === "rows" &&
       node.callee.type === "MemberExpression" &&
       name(node.callee.object) === "tree" &&
       !resolved(node.arguments[6], "discoveredMembership")

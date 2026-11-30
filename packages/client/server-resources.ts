@@ -11,7 +11,6 @@ import type {
   RpcParams,
   RpcResult,
   ServerFrame,
-  SessionStructure,
   SessionTreeTarget,
   ShellLayout,
 } from "@otk/protocol";
@@ -42,39 +41,20 @@ import {
   type SidecarState,
 } from "./sidecars.ts";
 import { createState, type StateFactory } from "./state.ts";
-import { createProviderControls, type ProviderControls } from "./providers.ts";
+import type { ProviderControls } from "./providers.ts";
+import { createServerProviders } from "./server-providers.ts";
 import type { ProviderDialogTarget } from "@otk/protocol";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
-import {
-  discoveredMembership,
-  discoveredScopes,
-} from "./discovered-membership.ts";
 import { createTaskActions, type TaskActions } from "./task-actions.ts";
-import {
-  createSessionTree,
-  discoveredSessionRows,
-  type SessionListRow,
-} from "./session-tree.ts";
-import { combinedLamp, lamp } from "./entity-state.ts";
-import {
-  createCatalogCodecs,
-  discoveredRootID,
-  entityKey,
-  entityRetainsVisibility,
-  taskEntityID,
-} from "@otk/protocol";
-import {
-  type ClientDirectoryCatalogs,
-  createDirectoryCatalogs,
-  type DirectoryCatalogLease,
-} from "./directory-catalogs.ts";
-import {
-  createFrecencyCatalogs,
-  type FrecencyCatalogLease,
-} from "./frecency-catalogs.ts";
+import type { SessionListRow } from "./session-tree.ts";
+import { createServerSessionRows } from "./server-session-rows.ts";
+import { entityKey } from "@otk/protocol";
+import type { DirectoryCatalogLease } from "./directory-catalogs.ts";
+import type { FrecencyCatalogLease } from "./frecency-catalogs.ts";
+import { createServerCatalogs } from "./server-catalogs.ts";
 import { createSessionLists } from "./session-lists.ts";
-import { type CollectionState, collectionState } from "./collection-state.ts";
+import type { CollectionState } from "./collection-state.ts";
 import { createProjectOrder, orderProjectRows } from "./project-order.ts";
 import { createPrograms, type ProjectProgram } from "./programs.ts";
 import { createFileFacts, type FileFacts } from "./file-facts.ts";
@@ -362,118 +342,6 @@ export function createServerResources(o: {
     }
     return owner;
   };
-  const catalogs = new Map<string, Map<string, ClientDirectoryCatalogs>>();
-  const frecencies = new Map<
-    string,
-    ReturnType<typeof createFrecencyCatalogs>
-  >();
-  let visibleCatalog: {
-    key: string;
-    directory: DirectoryCatalogLease;
-    frecency: FrecencyCatalogLease;
-    stopReady?: () => void;
-  } | undefined;
-  const directoryOwner = (id: string, target: string) => {
-    let partition = catalogs.get(id);
-    if (!partition) catalogs.set(id, partition = new Map());
-    let owner = partition.get(target);
-    if (!owner) {
-      const route = () =>
-        target && (server(id)?.roster?.instances.length ?? 0) > 1
-          ? { instance: target }
-          : {};
-      owner = createDirectoryCatalogs({
-        codecs: createCatalogCodecs(),
-        factory,
-        diagnostic: o.error,
-        supportsChoice: (kind) => {
-          const value = server(id);
-          const capabilities = value?.roster
-            ? instance(value.roster, target || undefined)?.capabilities
-            : value?.capabilities;
-          return capabilities?.includes(kind) ?? false;
-        },
-        watch: (directory) =>
-          sidecars.connection(id).rpc.start("catalogs.watch", {
-            directory,
-            ...route(),
-          }),
-        retainFiles: (directory) =>
-          sidecars.connection(id).rpc.start("catalogs.watch", {
-            directory,
-            files: true,
-            ...route(),
-          }),
-        demand: (directory, kinds, intent, signal) =>
-          sidecars.connection(id).rpc.call("catalogs.demand", {
-            directory,
-            kinds,
-            intent,
-            ...route(),
-          }, signal).then(() => {}),
-        refresh: (directory, kinds, signal) =>
-          sidecars.connection(id).rpc.call("catalogs.refresh", {
-            directory,
-            kinds,
-            ...route(),
-          }, signal)
-            .then(() => {}),
-      });
-      partition.set(target, owner);
-    }
-    return owner;
-  };
-  const frecencyOwner = (id: string) => {
-    let owner = frecencies.get(id);
-    if (!owner) {
-      owner = createFrecencyCatalogs(sidecars.connection(id).rpc, factory);
-      frecencies.set(id, owner);
-    }
-    return owner;
-  };
-  const bindVisibleCatalog = () => {
-    const displayed = visible?.project;
-    const current = selected && selected.sidecarId === displayed?.sidecarId
-      ? o.index.getMetadata(selected.sidecarId, selected.sessionID)
-      : undefined;
-    const project = displayed && current?.directory && !current.deleted
-      ? { ...displayed, directory: current.directory }
-      : displayed;
-    const sessionID = selected?.sidecarId === project?.sidecarId
-      ? selected?.sessionID
-      : undefined;
-    const target = project && catalogTarget(project.sidecarId, sessionID);
-    const key = project && target !== undefined &&
-        declares(project.sidecarId, "catalogs", sessionID)
-      ? JSON.stringify([project.sidecarId, target, project.directory])
-      : undefined;
-    if (visibleCatalog?.key === key) return;
-    visibleCatalog?.stopReady?.();
-    visibleCatalog?.directory.release();
-    visibleCatalog?.frecency.release();
-    visibleCatalog = undefined;
-    if (project && key !== undefined && target !== undefined) {
-      visibleCatalog = {
-        key,
-        directory: directoryOwner(project.sidecarId, target).acquire(
-          project.directory,
-        ),
-        frecency: frecencyOwner(project.sidecarId).acquire(project.directory),
-      };
-      const lease = visibleCatalog.directory;
-      const release = () => {
-        if (visibleCatalog?.directory !== lease) return;
-        void lease.warm(["models", "agents", "commands", "skills"]).catch((
-          cause,
-        ) => o.error?.(cause));
-      };
-      const stopReady = (o.pageReady ?? ((_project, ready) => ready()))(
-        project,
-        release,
-      );
-      if (stopReady) visibleCatalog.stopReady = stopReady;
-    }
-  };
   const approvalModels = new Map<string, ApprovalModel>();
   const projections = new Map<string, AttentionProjection>();
   const projectOwners = new Map<
@@ -555,93 +423,6 @@ export function createServerResources(o: {
     listInputs(project, query).map((input) =>
       listOwner(project.sidecarId).get(input)
     );
-  const trees = new Map<string, ReturnType<typeof createSessionTree>>();
-  const discoveredTrees = new WeakMap<
-    ReturnType<typeof createSessionTree>,
-    ReturnType<typeof createSessionTree>
-  >();
-  const rowFacts = new WeakMap<SessionListRow[], {
-    count: number;
-    beforeAnswer: SessionListRow[];
-  }>();
-  const listContexts = new WeakMap<TabInput, {
-    scope: string;
-    values: (SessionStructure & { retained: boolean })[];
-  }>();
-  const listContext = (p: ProjectSelection) => {
-    const input = tabInput(p);
-    const sidebar = rowDemands.get("sessions");
-    const rowIDs = sidebar?.project.sidecarId === p.sidecarId &&
-        sidebar.project.directory === p.directory
-      ? sidebar.rows
-      : [];
-    const scope = JSON.stringify([
-      selected?.sidecarId === p.sidecarId ? selected.sessionID : null,
-      visible?.project.sidecarId === p.sidecarId &&
-        visible.project.directory === p.directory
-        ? [visible.sessions, crumbs]
-        : null,
-      rowIDs,
-    ]);
-    const previous = listContexts.get(input);
-    if (previous?.scope === scope) return previous.values;
-    const scopes = new Set(input.directories ?? [p.directory]);
-    const candidates = input.context ?? input.entries;
-    const values = new Map(candidates.map((entry) => [entry.id, entry]));
-    const required = new Set(
-      input.inbox.tasks.filter((task) =>
-        (input.directories ?? [p.directory]).includes(task.directory)
-      )
-        .flatMap((task) => task.sessions),
-    );
-    if (selected?.sidecarId === p.sidecarId) required.add(selected.sessionID);
-    if (
-      visible?.project.sidecarId === p.sidecarId &&
-      visible.project.directory === p.directory
-    ) {
-      for (const id of [...visible.sessions, ...crumbs]) required.add(id);
-    }
-    for (const id of rowIDs) required.add(id);
-    for (const entry of candidates) {
-      const member = entry.hierarchy?.membership;
-      if (
-        !scopes.has(entry.directory) &&
-        !(member?.kind === "assigned" && scopes.has(member.taskDirectory))
-      ) {
-        continue;
-      }
-      if (
-        entry.deleted ||
-        entityRetainsVisibility(
-          input.entities?.get(entityKey("session", entry.id)),
-        )
-      ) {
-        required.add(entry.id);
-      }
-    }
-    for (const id of required) {
-      const entry = values.get(id);
-      if (entry?.parentID && values.has(entry.parentID)) {
-        required.add(entry.parentID);
-      }
-    }
-    const context = [...required].flatMap((id) => {
-      const entry = values.get(id);
-      return entry
-        ? [{
-          id: entry.id,
-          directory: entry.directory,
-          title: entry.title,
-          timeCreated: entry.timeCreated,
-          parentID: entry.parentID,
-          retained: !!entry.deleted,
-          hierarchy: entry.hierarchy,
-        }]
-        : [];
-    });
-    listContexts.set(input, { scope, values: context });
-    return context;
-  };
   const sendView = () => {
     for (const sidecar of sidecars.state.list) {
       const active = sidecar.id === visible?.project.sidecarId;
@@ -1001,113 +782,45 @@ export function createServerResources(o: {
     }
     return model;
   };
-  const sessionCollection = (
-    p: ProjectSelection,
-    query?: string,
-  ) => {
-    const lists = listsFor(p, query),
-      key = JSON.stringify([p.sidecarId, p.directory]);
-    let tree = trees.get(key);
-    if (!tree) trees.set(key, tree = createSessionTree());
-    const input = tabInput(p), model = tabs(p);
-    model.update(input);
-    const taskOrder = model.taskTabs().map((tab) => tab.id);
-    const owner = listOwner(p.sidecarId);
-    const tasksKnown =
-      inbox(p.sidecarId).projectTasks(input.directory) !== undefined;
-    const answered = tasksKnown && lists.every((page) => owner.confirmed(page));
-    const entities = input.entities ?? model.entities();
-    const scopes = discoveredScopes(input.directory, input.directories);
-    const entries = new Map<string, SessionStructure>();
-    for (const list of lists) {
-      for (const entry of owner.structures(list, listContext(p))) {
-        entries.set(entry.id, entry);
-      }
-    }
-    const directories = projectOwner(p.sidecarId).scopes(input.directory);
-    const membership = discoveredMembership(entities, scopes);
-    // The roster owns grouping, not acquisition, order or viewport size.
-    const rows = model.orderRows(tree.rows(
-      [...entries.values()],
-      input.inbox.tasks,
-      p.directory,
-      query,
-      directories,
-      taskOrder,
-      membership,
-    ));
-    let facts = rowFacts.get(rows);
-    if (!facts) {
-      const ungrouped = rows.some((row) =>
-        row.kind === "session" && !row.group
-      );
-      const count = rows.reduce(
-        (count, row) => count + Number(row.kind === "session" || !!row.group),
-        0,
-      );
-      facts = {
-        count,
-        beforeAnswer: ungrouped ? rows : rows.filter((row) => !!row.group),
-      };
-      rowFacts.set(rows, facts);
-    }
-    const visible = answered ? rows : facts.beforeAnswer;
-    return {
-      state: collectionState(answered, tasksKnown ? facts.count : 0),
-      // The synthetic heading is not evidence of an empty ungrouped list.
-      rows: visible,
-      get discoveredLamp() {
-        return combinedLamp(entities, scopes);
-      },
-      get discovered() {
-        let indexed = discoveredTrees.get(tree!);
-        if (!indexed) discoveredTrees.set(tree!, indexed = createSessionTree());
-        const context = [...new Map(
-          [...entries.values(), ...input.context ?? []].map((
-            entry,
-          ) => [entry.id, entry]),
-        ).values()].filter((entry) => {
-          const root = discoveredRootID(entry.hierarchy);
-          return root && root !== entry.id && membership.has(root);
-        });
-        // The page can search the entire known scalar roster and mount only
-        // its viewport. Native pages enrich helpers, not root membership.
-        const families = indexed.rows(
-          [...membership.values(), ...context],
-          [],
-          p.directory,
-          query,
-          directories,
-          undefined,
-          membership,
-        );
-        const rows = discoveredSessionRows(families, (id) => ({
-          status: lamp(
-            entities,
-            entityKey("task", taskEntityID("session", id)),
-          ),
-          time: membership.get(id)?.timeUpdated ?? 0,
-        }));
-        return {
-          rows,
-          state: collectionState(answered, rows.length),
-        };
-      },
-      progress: owner.progress(lists.find((page) => page.loading) ?? lists[0]),
-    };
-  };
-  const providerListeners = new Map<string, Set<() => void>>();
-  const providerChoices = factory<Record<string, string>>({});
-  const providerKey = (id: string, target?: string) =>
-    JSON.stringify([id, target ?? server(id)?.roster?.default ?? ""]);
+  const sessionCollection = createServerSessionRows({
+    listOwner,
+    listsFor,
+    tabInput,
+    tabs,
+    inbox,
+    projectOwner,
+    selection: () => selected,
+    visible: () => visible,
+    crumbs: () => crumbs,
+    rows: () => rowDemands.get("sessions"),
+  });
+  const catalogs = createServerCatalogs({
+    factory,
+    index: o.index,
+    error: o.error,
+    pageReady: o.pageReady,
+    server,
+    connection: (id) => sidecars.connection(id),
+    catalogTarget,
+    declares,
+    visibleProject: () => visible?.project,
+    selection: () => selected,
+  });
+  const { receive: receiveProviders, ...providerPorts } = createServerProviders(
+    {
+      factory,
+      reportOperation: o.reportOperation,
+      server,
+      connection: (id) => sidecars.connection(id),
+      connected,
+      linked,
+      declares,
+      harnessFor,
+    },
+  );
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
-    if (frame.t === "providers.changed") {
-      for (
-        const listener
-          of providerListeners.get(providerKey(id, frame.instance)) ?? []
-      ) listener();
-    }
+    receiveProviders(id, frame);
     if (
       frame.t === "programs" || frame.t === "welcome" ||
       frame.t === "execution.conflict"
@@ -1152,7 +865,7 @@ export function createServerResources(o: {
           if (
             selected?.sidecarId === id &&
             o.index.changes(id)!.metadata.includes(selected.sessionID)
-          ) bindVisibleCatalog();
+          ) catalogs.bindVisibleCatalog();
         }
       }
     }
@@ -1167,20 +880,7 @@ export function createServerResources(o: {
         progressOwner(id).receive(facts.directory ?? "", facts);
       }
     }
-    const partition = catalogs.get(id);
-    if (frame.t === "welcome") {
-      for (const owner of partition?.values() ?? []) owner.receive(frame);
-    } else if (frame.t === "catalog.snapshot" || frame.t === "catalog.chunk") {
-      const target = frame.t === "catalog.snapshot"
-        ? frame.catalog.instance
-        : frame.instance;
-      const roster = server(id)?.roster;
-      if (target !== undefined || (roster?.instances.length ?? 0) <= 1) {
-        partition?.get(target ?? roster?.default ?? "")?.receive(frame);
-      }
-    }
-    frecencies.get(id)?.receive(frame);
-    if (frame.t === "welcome" || frame.t === "harness") bindVisibleCatalog();
+    catalogs.receive(id, frame);
     if (frame.t === "sessions.changed") {
       for (
         const directory of projectOwner(id).scopes(
@@ -1211,7 +911,7 @@ export function createServerResources(o: {
     async openProjectEditor({ sidecarId, directory, projectID }, options) {
       const connection = sidecars.connection(sidecarId);
       const lease = declares(sidecarId, "catalogs")
-        ? directoryOwner(sidecarId, catalogTarget(sidecarId)!).acquire(
+        ? catalogs.directoryOwner(sidecarId, catalogTarget(sidecarId)!).acquire(
           directory,
         )
         : undefined;
@@ -1350,7 +1050,7 @@ export function createServerResources(o: {
       selected = selection;
       crumbs = nextCrumbs;
       sendView();
-      bindVisibleCatalog();
+      catalogs.bindVisibleCatalog();
       if (project) {
         listOwner(project.sidecarId).activate(listInputs(project));
       }
@@ -1437,11 +1137,11 @@ export function createServerResources(o: {
       live();
       const target = catalogTarget(id, sessionID);
       if (target === undefined) throw new Error("Session harness is unknown");
-      return directoryOwner(id, target).acquire(directory);
+      return catalogs.directoryOwner(id, target).acquire(directory);
     },
     frecencyCatalog: (id, directory) => {
       live();
-      return frecencyOwner(id).acquire(directory);
+      return catalogs.frecencyOwner(id).acquire(directory);
     },
     approvals,
     forms: (id) => requests(id).forms(),
@@ -1501,95 +1201,7 @@ export function createServerResources(o: {
       ).filter(Boolean);
     },
     observeEntries: (id, listener) => projection(id).subscribe(listener),
-    providerControls: (id, scope, unavailable) => {
-      const sidecar = server(id);
-      const selected = scope?.instance &&
-        instance(sidecar?.roster, scope.instance);
-      return createProviderControls(
-        sidecars.connection(id).rpc,
-        factory,
-        scope,
-        {
-          report: o.reportOperation,
-          target: {
-            sidecarId: id,
-            label: selected ? selected.label : sidecar?.label,
-          },
-          unavailable,
-        },
-      );
-    },
-    chooseProviderInstance(id, target) {
-      const roster = server(id)?.roster;
-      if ((roster?.instances.length ?? 0) > 1 && instance(roster, target)) {
-        providerChoices.update((state) => {
-          state[id] = target;
-        });
-      }
-    },
-    providerTarget(id, selection) {
-      const sidecar = server(id);
-      if (!connected(id)) return;
-      const sessionID = selection?.sidecarId === id
-        ? selection.sessionID
-        : undefined;
-      const roster = sidecar?.roster;
-      const many = !!roster && roster.instances.length > 1;
-      if (
-        many
-          ? !roster.instances.some((i) => i.capabilities.includes("providers"))
-          : !linked(id, sessionID) || !declares(id, "providers", sessionID)
-      ) return;
-      const target = many
-        ? (providerChoices.state[id]
-          ? instance(roster, providerChoices.state[id])
-          : undefined) ??
-          (sessionID ? harnessFor(id, sessionID) : undefined) ??
-          instance(roster, "host") ?? instance(roster)
-        : instance(roster);
-      const principal = sidecars.connection(id).principal;
-      const scope = {
-        ...(many && target ? { instance: target.id } : {}),
-        ...(target?.providerGeneration && principal !== undefined
-          ? { generation: target.providerGeneration, principal }
-          : {}),
-      };
-      const unavailable =
-        many && target && !target.capabilities.includes("providers")
-          ? "This instance does not support provider settings."
-          : many && target?.status !== "connected"
-          ? "This instance is not connected."
-          : undefined;
-      return {
-        key: JSON.stringify([
-          sidecar?.connectionVersion,
-          target?.id,
-          scope,
-          unavailable,
-        ]),
-        scope,
-        choices: many && target
-          ? {
-            selected: target.id,
-            options: roster.instances.map(({ id, label }) => ({
-              value: id,
-              label,
-            })),
-          }
-          : undefined,
-        unavailable,
-      };
-    },
-    observeProviders(id, listener, target) {
-      const key = providerKey(id, target);
-      const listeners = providerListeners.get(key) ?? new Set<() => void>();
-      providerListeners.set(key, listeners);
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-        if (!listeners.size) providerListeners.delete(key);
-      };
-    },
+    ...providerPorts,
     entries,
     metadataEntries: () =>
       sidecars.state.list.flatMap((s) => projectOwner(s.id).metadata()),
@@ -1790,10 +1402,7 @@ export function createServerResources(o: {
       }
       fileFactOwners.get(id)?.stop();
       fileFactOwners.delete(id);
-      for (const owner of catalogs.get(id)?.values() ?? []) owner.stop();
-      catalogs.delete(id);
-      frecencies.get(id)?.stop();
-      frecencies.delete(id);
+      catalogs.remove(id);
       o.index.remove(id);
       for (const observer of observers) observer.removed?.(id);
       inboxes.get(id)?.stop();
@@ -1881,20 +1490,10 @@ export function createServerResources(o: {
       projectReleases.clear();
       projectOwners.clear();
       tabInputs.clear();
-      visibleCatalog?.stopReady?.();
-      visibleCatalog?.directory.release();
-      visibleCatalog?.frecency.release();
-      visibleCatalog = undefined;
+      catalogs.releaseVisible();
       for (const owner of fileFactOwners.values()) owner.stop();
       fileFactOwners.clear();
-      for (const partition of catalogs.values()) {
-        for (const owner of partition.values()) {
-          owner.stop();
-        }
-      }
-      for (const owner of frecencies.values()) owner.stop();
-      catalogs.clear();
-      frecencies.clear();
+      catalogs.stop();
       for (const [id, model] of approvalModels) {
         model.stop();
         o.retirePermissionActivityDisclosures?.(id);

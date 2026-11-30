@@ -9,20 +9,7 @@ import type { ShellLayout } from "@otk/protocol";
 import { type CommandPorts, ownedCommand } from "../keyboard/context.tsx";
 import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
 import type { ShellWork } from "../state/shell.ts";
-import WorkPanelView from "../components/WorkPanelView.tsx";
-import { WorkLogIcon } from "../components/ChromeIcons.tsx";
-
-export function registerWorkPanel(
-  registry: SurfaceRegistry<PanelDefinition>,
-): void {
-  registry.register({
-    id: "work",
-    title: "Work log",
-    description: "Work log - show the reply's work details.",
-    icon: WorkLogIcon,
-    component: WorkPanelView,
-  });
-}
+import type { WorkSessionActions } from "./work-ports.ts";
 
 export type WorkOpenTarget = Selection & { turn: string; run?: string };
 export const workOpenTarget = (
@@ -34,7 +21,7 @@ export const workOpenTarget = (
 /** Only explicit reading intent pauses following; virtual reveal owns its own intent. */
 export function workOpenAction(
   commands: CommandHub,
-  work: ShellWork | undefined,
+  work: Pick<WorkSessionActions, "shows"> | undefined,
   target: WorkOpenTarget,
   onReveal: () => void,
 ): ActionControl {

@@ -15,7 +15,7 @@ import {
 } from "../../registries/session.tsx";
 import { registerQuestionTakeover } from "../../components/QuestionDock.tsx";
 import { registerPermissionTakeover } from "../../components/PermissionDock.tsx";
-import { registerFormTakeover } from "../../components/FormDock.tsx";
+import { registerFormTakeover } from "../../features/forms.tsx";
 import ComposerTakeovers from "../../components/ComposerTakeovers.tsx";
 import "./request-lifetime.css" with { type: "text" };
 import { CommandProvider } from "../../keyboard/context.tsx";
