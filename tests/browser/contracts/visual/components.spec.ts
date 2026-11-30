@@ -566,7 +566,12 @@ test(
     await page.evaluate(
       `styleTest.lists(${JSON.stringify([`root ${tail}`, "leaf"])},'leaf')`,
     );
-    const trail = page.locator(".otk-task-crumbs");
+    // T2 gives task members their own crumb fitting lane. This contract still
+    // measures the selected member's real ancestry (D67), not the outer lane.
+    const sessions = page.getByRole("navigation", { name: "Task sessions" });
+    const trail = sessions.getByRole("listitem").filter({
+      has: page.getByRole("link", { name: "leaf", exact: true }),
+    }).locator(".otk-trail");
     await expect(trail.locator("[data-fit-mode]")).toHaveAttribute(
       "data-fit-mode",
       "compact",
