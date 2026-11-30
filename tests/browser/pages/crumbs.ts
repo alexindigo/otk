@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, type Page } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
+import { cssLength } from "./css-length.ts";
 import { sessionStatus } from "./transcript.ts";
 
 export const taskCrumb = (page: Page, id: string) =>
@@ -30,6 +31,79 @@ export const newSessionAction = (page: Page, scope: "task" | "project") =>
   });
 
 export const newSessionInTask = (page: Page) => newSessionAction(page, "task");
+
+export const crumbRow = (page: Page) => page.locator(".otk-breadcrumb-row");
+
+export const crumbContextMeter = (page: Page) =>
+  crumbRow(page).locator("output.otk-context-meter");
+
+/** Verify the trail's control and overflow geometry; return the outer row. */
+export async function assertCrumbGeometry(page: Page, current: string) {
+  const row = crumbRow(page);
+  const action = await newSessionInTask(page).elementHandle();
+  const g = await row.evaluate((row, { action, current }) => {
+    const r = row.getBoundingClientRect(),
+      chips = Array.from(row.querySelectorAll<HTMLElement>("[data-crumb]"))
+        .filter((el) =>
+          el.getBoundingClientRect().width &&
+          getComputedStyle(el).visibility !== "hidden"
+        ),
+      meter = row.querySelector("output.otk-context-meter")
+        ?.getBoundingClientRect(),
+      lane = row.querySelector(".otk-overflow-items")!,
+      items = lane.getBoundingClientRect();
+    return {
+      row: { x: r.x, y: r.y, width: r.width, height: r.height },
+      controlsHeight: items.height,
+      paged: lane.closest(".otk-overflow-row")!.classList.contains("is-paged"),
+      trackBelowControls: r.bottom - items.bottom,
+      centres: chips.map((el) => {
+        const box = el.getBoundingClientRect();
+        return box.y + box.height / 2;
+      }),
+      selected: chips.some((el) => el.dataset.crumb === current),
+      menus: row.querySelectorAll(".otk-folded-crumbs").length,
+      // The optional meter also yields at narrow widths. Check overlap
+      // against the occupied boundary in both cases.
+      trailingGap: (meter?.width ? meter.left : r.right) - items.right,
+      leadingGap: items.left - action.getBoundingClientRect().right,
+      chipsFit: chips.every((el) => {
+        const b = el.getBoundingClientRect(),
+          label = el.querySelector(".otk-crumb-title")!,
+          first = el.querySelector(".otk-trail-first")?.getBoundingClientRect(),
+          range = document.createRange();
+        range.selectNodeContents(label);
+        // D67 retains every ancestor in its clipped scroll lane; each frame
+        // keeps its whole first word.
+        return (!first ||
+          first.left >= b.left - 1 && first.right <= b.right + 1) &&
+          range.getBoundingClientRect().height <=
+            parseFloat(getComputedStyle(label).lineHeight) + 1;
+      }),
+    };
+  }, { action, current });
+  // D67's paged trail reserves a separate, in-flow horizontal scroll track.
+  expect(g.controlsHeight).toBeLessThanOrEqual(32);
+  if (g.paged) {
+    const [track, gap] = await Promise.all([
+      cssLength(row, "--space-2"),
+      cssLength(row, "--space-1"),
+    ]);
+    expect(g.trackBelowControls).toBe(track + gap);
+    expect(g.row.height).toBeLessThanOrEqual(32 + track + gap);
+  } else {
+    expect(g.row.height).toBeLessThanOrEqual(32);
+  }
+  expect(g.selected).toBe(true);
+  expect(g.leadingGap).toBeGreaterThanOrEqual(-1);
+  expect(g.trailingGap).toBeGreaterThanOrEqual(-1);
+  expect(g.chipsFit).toBe(true);
+  expect(Math.max(...g.centres) - Math.min(...g.centres)).toBeLessThanOrEqual(
+    1,
+  );
+  expect(g.menus).toBe(0);
+  return g.row;
+}
 
 /** Set up an assigned root for tests of the task crumb's new-session action. */
 export const seedSessionTask = (state: TestState, id: string, name: string) =>
