@@ -512,10 +512,7 @@ export default function Toasts(
                                   <button
                                     class="otk-toast-action"
                                     type="button"
-                                    {...tooltip(
-                                      action.description ??
-                                        `${action.label} - perform this notification action.`,
-                                    )}
+                                    {...tooltip(action.description)}
                                     onClick={() =>
                                       void item().delivery.invoke(action)}
                                   >
