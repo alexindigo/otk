@@ -171,12 +171,7 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
   });
   const card = page.locator(serverToast).locator("[data-check=updated]");
   await Promise.all([restart, expect(card).toBeVisible({ timeout: 15_000 })]);
-  await expect(
-    card.locator(
-      ".otk-dot-rail, .otk-server-check-screen, .otk-connection-light",
-    ),
-  )
-    .toHaveCount(0);
+  await expect(card.locator(".otk-dot-rail")).toHaveCount(0);
   await expect(card).toContainText("This page can't reconnect yet");
   await expectPrompt(prompt, "Keep this draft when the socket stalls");
   expect(welcomes).toHaveLength(1);
@@ -316,7 +311,9 @@ for (const [theme, preference] of Object.entries(themes)) {
         /OTK was updated.*reload this page/,
       );
       await expect(
-        page.locator(footer).locator('[data-connection-state="updated"] svg'),
+        page.locator(footer).locator(
+          '[data-connection-state="updated"] .otk-connection-dot',
+        ),
       ).toBeVisible();
       expect(welcomes.at(-1)?.instance).not.toBe(instance);
       await expect(page.locator("html")).toHaveAttribute(
@@ -325,12 +322,11 @@ for (const [theme, preference] of Object.entries(themes)) {
       );
       await auditUiRules(page, info, `server-updated-${theme}`);
       await shot(page, info, "updated", theme);
-      await expect(
-        toast.locator(
-          ".otk-dot-rail, .otk-server-check-screen, .otk-connection-light",
-        ),
-      )
-        .toHaveCount(0);
+      await expect(toast.locator(".otk-dot-rail")).toHaveCount(0);
+      await expect(toast.locator(".otk-connection-dot")).toBeVisible();
+      const panel = toast.locator(".otk-server-check-screen");
+      await expect(panel).toBeVisible();
+      await expect(panel.locator(".otk-server-check-count")).toBeEmpty();
       await expect(toast.getByRole("button", { name: "Reload", exact: true }))
         .toHaveCount(1);
       await auditToastSpacing(page);
@@ -491,6 +487,14 @@ for (const [theme, preference] of Object.entries(themes)) {
         const geometry = () => toast.boundingBox();
         const initial = await geometry();
         const charge = toast.locator(".otk-dot-rail-charge");
+        const rail = toast.locator('.otk-dot-rail[data-variant="check"]');
+        expect(
+          await rail.evaluate((el) => {
+            const style = getComputedStyle(el);
+            return style.maskSize.split(" ").at(-1) === style.height &&
+              style.maskRepeat === "space no-repeat";
+          }),
+        ).toBe(true);
         await expect.poll(() =>
           charge.evaluate((el) => el.getAnimations().length)
         ).toBe(1);
@@ -558,6 +562,18 @@ for (const [theme, preference] of Object.entries(themes)) {
           /Reachable again|Connection restored/,
         );
         await expect(toast).toContainText(/Answered check \d+/);
+        await expect(rail).toHaveAttribute("data-state", "found");
+        expect(
+          await rail.evaluate((el) => {
+            const probe = document.createElement("span");
+            probe.style.color = "var(--connection-light-connected)";
+            el.append(probe);
+            const green = getComputedStyle(probe).color;
+            probe.remove();
+            return getComputedStyle(el).backgroundColor === green &&
+              el.getAnimations({ subtree: true }).length === 0;
+          }),
+        ).toBe(true);
         await expect(toast).toHaveAttribute("data-mark", "same-toast");
         await expect(toast.getByRole("button", { name: "Reload", exact: true }))
           .toHaveClass(/\botk-primary\b/);

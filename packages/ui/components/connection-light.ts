@@ -13,7 +13,7 @@ export {
   connectionState,
 } from "@otk/client";
 export const CONNECTION_STATES = {
-  updated: { label: "OTK was updated", shape: "reload" },
+  updated: { label: "OTK was updated", shape: "retry" },
   connected: { label: "Connected", shape: "check" },
   reachable: { label: "Server reachable", shape: "half-disc" },
   connecting: { label: "Connecting", shape: "loading" },

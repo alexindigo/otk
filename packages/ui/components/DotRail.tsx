@@ -34,13 +34,16 @@ export default function DotRail(
     <span
       class={["otk-dot-rail", props.class]}
       data-state={props.variant === "check"
-        ? props.check.kind === "waiting" ? "idle" : "running"
+        ? props.check.kind === "back"
+          ? "found"
+          : props.check.kind === "checking"
+          ? "running"
+          : "idle"
         : props.state}
       data-flow={props.flow ?? "end"}
       data-fade={props.fade || undefined}
       data-variant={props.variant ??
         (props.field ? "field" : props.sweep ? "sweep" : undefined)}
-      data-sweep={props.check?.kind === "back" || undefined}
       aria-hidden="true"
     >
       <span class={["otk-dot-rail-light", props.lightClass]} />

@@ -35,10 +35,10 @@
 .otk-connection-shape {
   display: none;
 }
-.otk-connection-light:is([data-connection-state=updated], [data-connection-state=reachable]) .otk-connection-dot {
+.otk-connection-light[data-connection-state=reachable] .otk-connection-dot {
   display: none;
 }
-.otk-connection-light:is([data-connection-state=updated], [data-connection-state=reachable]) .otk-connection-shape {
+.otk-connection-light[data-connection-state=reachable] .otk-connection-shape {
   display: block;
   color: var(--connection-color);
 }
