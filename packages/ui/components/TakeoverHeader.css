@@ -36,7 +36,5 @@
   }
 }
 .otk-takeover-signal {
-  --rail-ink: color-mix(in srgb, var(--takeover-signal) 55%, transparent);
-  --rail-sweep-ink: var(--takeover-signal);
   margin-block: calc(2 * var(--otk-unit)) var(--space-1);
 }

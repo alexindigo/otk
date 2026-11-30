@@ -115,7 +115,22 @@ export function UnguardedPanel(props: { check?: ServerCheck }) {
   assertEquals(verdict(issues, "report"), 1);
 });
 
-Deno.test("S13 admits only the three still-pending visual sites", async () => {
+Deno.test("S13 accepts takeovers bound to the published request, not paint defaults", () => {
+  const source = `import type { FormRequest } from "@otk/protocol";
+import Header from "./TakeoverHeader.tsx";
+import { Rail } from "./visual-barrel.ts";
+function Form(props: { request: FormRequest }) {
+  return <><Header request={props.request} /><Rail variant="arrival" request={props.request} /></>;
+}`;
+  assertEquals(scan(source), []);
+  assertEquals(
+    scan(source.replaceAll("request={props.request}", 'request={"form"}'))
+      .map(({ operation }) => operation),
+    ["Takeover header", "DotRail"],
+  );
+});
+
+Deno.test("S13 admits only the two still-pending visual sites", async () => {
   const tree = await viewSources();
   const findings = () => inspect(tree).filter(({ rule }) => rule === "S13");
   assertEquals(findings(), []);
@@ -131,7 +146,7 @@ Deno.test("S13 admits only the three still-pending visual sites", async () => {
   );
   tree.set(
     header,
-    tree.get(header)!.replace('state="running" sweep', 'state="idle" sweep'),
+    tree.get(header)!.replace('variant="arrival"', 'state="running" sweep'),
   );
   tree.set(
     work,

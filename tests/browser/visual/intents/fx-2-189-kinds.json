@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "reason": "Color the question takeover header line by request kind (Axiom 4, row 9); leave lamps and card outlines unchanged.",
+  "changes": [
+    { "scene": "question-dock", "width": 1280, "region": "question-dock" },
+    { "scene": "question-dock", "width": 600, "region": "question-dock" }
+  ]
+}

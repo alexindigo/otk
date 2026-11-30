@@ -11,6 +11,14 @@ test("attention.form-disclosure-contract", {
 }, async ({ page, isolatedState: state }) => {
   await openSession(state, page, "tstv1-forms");
   const dock = page.locator('[data-form="typed-session"]');
+  const rail = dock.locator(".otk-dot-rail");
+  await expect(rail).toHaveAttribute("data-variant", "arrival");
+  const yellow = await page.locator("html").evaluate((root) =>
+    getComputedStyle(root).getPropertyValue("--status-light-finished").trim()
+  );
+  expect(yellow).not.toBe("");
+  await expect(rail).toHaveCSS("--rail-sweep-ink", yellow);
+  await expect(rail).not.toHaveAttribute("data-state", "running");
   const toggle = dock.getByRole("button", {
     name: /^(Hide|Show) the (question|form)$/,
   });

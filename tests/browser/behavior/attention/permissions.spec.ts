@@ -71,6 +71,14 @@ test("attention.permission-once-completes-native-output-and-idle", {
   await state.queue(["Permission completed"]);
   await prompt(page, "Run the permission probe");
   await expect(page.locator(".otk-permission-command")).toHaveText("echo otk");
+  const rail = page.locator(".otk-permission-dock .otk-dot-rail");
+  await expect(rail).toHaveAttribute("data-variant", "arrival");
+  const blocked = await page.locator("html").evaluate((root) =>
+    getComputedStyle(root).getPropertyValue("--status-light-blocked").trim()
+  );
+  expect(blocked).not.toBe("");
+  await expect(rail).toHaveCSS("--rail-sweep-ink", blocked);
+  await expect(rail).not.toHaveAttribute("data-state", "running");
   const bounds = await page.locator(".otk-permission-dock").evaluate((
     dock,
   ) => ({

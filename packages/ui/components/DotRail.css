@@ -7,6 +7,7 @@
   --live-link-light: calc(56 * var(--otk-unit));
   --live-link-rest: color-mix(in srgb, var(--otk-fg-3) 45%, transparent);
   --live-link-live: var(--status-light-working);
+  --rail-sweep-ink: transparent;
   flex: 1 1 0;
   min-inline-size: var(--space-6);
   block-size: calc(var(--live-link-rows, 1) * var(--live-link-pitch));
@@ -107,15 +108,25 @@
   }
 }
 
-.otk-dot-rail[data-variant=sweep] {
+.otk-dot-rail[data-variant=arrival] {
   --live-link-light: calc(180 * var(--otk-unit));
+  --rail-ink: color-mix(in srgb, var(--rail-sweep-ink) 80%, transparent);
   min-inline-size: 0;
 }
-.otk-dot-rail[data-variant=sweep][data-state=running] .otk-dot-rail-light {
-  background: linear-gradient(to right, transparent, var(--rail-sweep-ink,
-    var(--status-light-working)) 70%,
-    color-mix(in srgb, var(--rail-sweep-ink, var(--status-light-working)) 30%,
-    white) 92%, transparent);
+.otk-dot-rail[data-request-kind=permission] {
+  --rail-sweep-ink: var(--status-light-blocked);
+}
+.otk-dot-rail[data-request-kind=question] {
+  --rail-sweep-ink: var(--status-light-finished);
+}
+.otk-dot-rail[data-request-kind=form] {
+  --rail-sweep-ink: var(--status-light-finished);
+}
+.otk-dot-rail[data-variant=arrival] .otk-dot-rail-light {
+  visibility: visible;
+  background: linear-gradient(to right, transparent, var(--rail-sweep-ink) 70%,
+    color-mix(in srgb, var(--rail-sweep-ink) 35%, var(--otk-fg)) 92%,
+    transparent);
   animation: otk-takeover-sweep 1.6s ease-out 1 both;
 }
 @keyframes otk-takeover-sweep {
@@ -123,12 +134,17 @@
     translate: 100cqi 0;
   }
 }
-:root[data-otk-animations-off] .otk-dot-rail[data-variant=sweep][data-state=running] {
-  background: var(--rail-ink, var(--live-link-rest, transparent));
+:root[data-otk-reduced-colors] .otk-dot-rail[data-variant=arrival] {
+  --rail-sweep-ink: var(--otk-fg);
+}
+:root[data-otk-animations-off] .otk-dot-rail[data-variant=arrival] .otk-dot-rail-light {
+  visibility: hidden;
+  animation: none;
 }
 @media (prefers-reduced-motion: reduce) {
-  .otk-dot-rail[data-variant=sweep][data-state=running] {
-    background: var(--rail-ink, var(--live-link-rest, transparent));
+  .otk-dot-rail[data-variant=arrival] .otk-dot-rail-light {
+    visibility: hidden;
+    animation: none;
   }
 }
 .otk-dot-rail[data-variant=check] {

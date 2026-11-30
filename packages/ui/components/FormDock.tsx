@@ -134,6 +134,7 @@ export default function FormDock(
             )}
             title={(trigger) => (
               <TakeoverHeader
+                request={props.request}
                 entities={props.entities}
                 entityKey={props.request.owner.kind === "session"
                   ? `session:${props.request.owner.sessionID}`
