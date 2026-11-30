@@ -161,6 +161,7 @@ export default function Scene() {
         onEmpty={() => true}
         onSelectTask={(id) =>
           Promise.resolve(tabs.select({ kind: "task", id }))}
+        createOffer={() => undefined}
         onCreateSession={() => {
           createdSessions++;
           return Promise.resolve();

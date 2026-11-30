@@ -151,6 +151,7 @@ export function sessionTree<T extends SessionStructure>(
   const scopes = new Set(directories);
   const all = new Map(entries.map((entry) => [entry.id, entry]));
   const discovered = (entry: T) => {
+    if (entry.hierarchy?.membership?.kind === "pending") return false;
     if (roster?.has(entry.id)) return true;
     const id = discoveredRootID(entry.hierarchy);
     return !!id && (roster ? roster.has(id) : scopes.has(
@@ -186,7 +187,6 @@ export function sessionTree<T extends SessionStructure>(
   const partition = publishedTaskGroups(entries, ordered);
   const pending = "membership-pending";
   const groupFor = (entry: T): string => {
-    if (roster?.has(entry.id)) return "discovered";
     const owner = partition.owners.get(entry.id);
     const id = owner?.kind === "task" ? owner.id : undefined;
     // Hierarchy and inbox metadata publish independently. Until the named task
@@ -365,6 +365,13 @@ export function createSessionTree(): {
             kind: "heading" as const,
             group: group.id,
             title: group.title,
+            count: group.id === "discovered"
+              ? group.rows.filter(({ session }) =>
+                roster
+                  ? roster.has(session.id)
+                  : discoveredRootID(session.hierarchy) === session.id
+              ).length
+              : group.rows.length,
           },
           ...group.rows.map((row) => ({
             key: row.session.id,

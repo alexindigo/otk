@@ -44,6 +44,9 @@ const outcomeProjection = (session: string) =>
 export function nativeMetadata(row: Record<string, unknown>): SessionMetadata {
   return {
     id: ids.encode(String(row.id)),
+    ...(typeof row.task_create_marker === "string" && {
+      taskCreateMarker: row.task_create_marker,
+    }),
     ...(row.parent_id == null
       ? {}
       : { parentID: ids.encode(String(row.parent_id)) }),
@@ -66,15 +69,16 @@ export function nativeMetadata(row: Record<string, unknown>): SessionMetadata {
 
 /** Older V1 databases do not record an agent on the session. */
 export function sessionProjection(db: DatabaseSync): string {
-  const agent =
-    db.prepare("PRAGMA table_info(session)").all().some((row) =>
-        row.name === "agent"
-      )
-      ? "s.agent"
-      : "NULL AS agent";
+  const columns = db.prepare("PRAGMA table_info(session)").all();
+  const agent = columns.some((row) => row.name === "agent")
+    ? "s.agent"
+    : "NULL AS agent";
+  const marker = columns.some((row) => row.name === "metadata")
+    ? `json_extract(s.metadata,'$."otk.task-create"')`
+    : "NULL";
   return `s.id,s.parent_id,s.directory,s.project_id,s.title,s.time_created,s.time_updated,s.time_archived,${agent},${
     terminalProjection("s")
-  }`;
+  },${marker} AS task_create_marker`;
 }
 
 /** Bounded positive terminal inventory, never bodies or unfinished candidates. */

@@ -171,6 +171,9 @@ export interface ServerResources {
   frecencyCatalog(id: string, directory: string): FrecencyCatalogLease;
   approvals(id: string): ApprovalModel;
   tabs(project: ProjectSelection): ClientTabs;
+  bindTaskNavigation?(
+    navigation: import("./task-navigation.ts").TaskNavigation,
+  ): void;
   holdTaskOrder(project: ProjectSelection): () => void;
   moveProject(sidecarId: string, move: ProjectMove): Promise<void>;
   programs(
@@ -962,6 +965,7 @@ export function createServerResources(o: {
     });
     return value;
   };
+  let taskNavigation: import("./task-navigation.ts").TaskNavigation | undefined;
   const tabs = (p: ProjectSelection): ClientTabs => {
     live();
     p = { ...p, directory: projectOwner(p.sidecarId).resolve(p.directory) };
@@ -970,6 +974,15 @@ export function createServerResources(o: {
     if (!model) {
       model = createTabs(inbox(p.sidecarId).promote, factory, {
         input: () => tabInput(p),
+        ...(taskNavigation && {
+          navigation: () => {
+            const live = taskNavigation?.follow();
+            return live?.sidecarId === p.sidecarId &&
+                live.directory === p.directory
+              ? live
+              : undefined;
+          },
+        }),
         session: (sessionID) =>
           sidecars.connection(p.sidecarId).rpc.call("session.get", {
             sessionID,
@@ -1004,6 +1017,8 @@ export function createServerResources(o: {
       }
     }
     const directories = projectOwner(p.sidecarId).scopes(input.directory);
+    const membership = discoveredMembership(entities, scopes);
+    // The roster owns grouping, not acquisition, order or viewport size.
     const rows = model.orderRows(tree.rows(
       [...entries.values()],
       input.inbox.tasks,
@@ -1011,6 +1026,7 @@ export function createServerResources(o: {
       query,
       directories,
       taskOrder,
+      membership,
     ));
     let facts = rowFacts.get(rows);
     if (!facts) {
@@ -1036,7 +1052,6 @@ export function createServerResources(o: {
         return combinedLamp(entities, scopes);
       },
       get discovered() {
-        const membership = discoveredMembership(entities, scopes);
         let indexed = discoveredTrees.get(tree!);
         if (!indexed) discoveredTrees.set(tree!, indexed = createSessionTree());
         const context = [...new Map(
@@ -1714,10 +1729,14 @@ export function createServerResources(o: {
       void input.inbox;
       return input;
     },
+    bindTaskNavigation(navigation) {
+      taskNavigation = navigation;
+    },
     syncTabs(p, input, selected) {
       const model = tabs(p);
       input = tabInput(p);
       model.update(input);
+      if (taskNavigation) return;
       const id = selected?.sidecarId === p.sidecarId
         ? selected.sessionID
         : undefined;

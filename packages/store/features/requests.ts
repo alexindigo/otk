@@ -190,6 +190,23 @@ function validate(record: RequestRecord): void {
 /** Metadata-only duplicate fences. Feature encoders own safe receipt JSON shapes. */
 export class Requests {
   constructor(readonly db: OtkDb) {}
+  /** Restart rebuilds only reservations that might still have a native outcome. */
+  taskCreateReservations(): string[] {
+    return this.db.connection.prepare(
+      `SELECT json_extract(receipt_json,'$.key') AS key FROM request_receipts WHERE method='tasks.createSession' AND receipt_kind='task-create-pending' AND dispatched_at IS NOT NULL AND ${active}`,
+    ).all().flatMap(({ key }) => typeof key === "string" ? [key] : []);
+  }
+  /** Only exact, dispatched creation evidence can hold a native root pending. */
+  pendingTaskCreate(
+    instance: string,
+    directory: string,
+    kind: string,
+    key: string,
+  ): boolean {
+    return !!this.db.connection.prepare(
+      `SELECT 1 FROM request_receipts WHERE method='tasks.createSession' AND scope_instance=? AND receipt_kind='task-create-pending' AND dispatched_at IS NOT NULL AND ${active} AND json_extract(receipt_json,'$.directory')=? AND json_extract(receipt_json,'$.kind')=? AND json_extract(receipt_json,'$.key')=? LIMIT 1`,
+    ).get(instance, directory, kind, key);
+  }
   /** Durable admission order, including equal millisecond clocks. Features name conflict resources. */
   superseded(record: RequestRecord): boolean {
     return !!this.db.connection.prepare(

@@ -38,7 +38,6 @@ import {
   type ProjectSelection,
   sessionEvidence,
   type SessionRename,
-  sessionWorkStatus,
   summaryMeter,
   type TaskActions,
 } from "@otk/client";
@@ -106,7 +105,8 @@ export default function ProjectTabs(props: {
   taskEdit?(
     target: import("@otk/client").Selection,
   ): ReturnType<import("@otk/client").SessionActions["taskEdit"]>;
-  onCreateSession(task?: TaskRecord): Promise<void>;
+  createOffer: import("@otk/client").ShellNavigation["createOffer"];
+  onCreateSession: import("@otk/client").ShellNavigation["dispatchCreate"];
   actions:
     & Pick<TaskActions, "create" | "rename" | "reorder" | "close" | "add">
     & Partial<Pick<TaskActions, "addToTask" | "addToNewTask" | "move">>;
@@ -114,8 +114,6 @@ export default function ProjectTabs(props: {
   const ports = useCommandPorts();
   const { commands } = ports;
   const hints = commandHints(ports);
-  const newSessionLabel = () =>
-    active() ? "New session in this task" : "New session in this project";
   const discoveredPageLocation = nativeAttributes(() =>
     location({ class: "otk-discovered-crumb", current: true })
   );
@@ -342,10 +340,6 @@ export default function ProjectTabs(props: {
         : entry(id)?.title ?? "Session",
     },
   });
-  const createSession = ownedAction(
-    "task.session.new",
-    () => props.onCreateSession(active()),
-  );
   const taskTabs = createMemo(() => props.model.taskTabs());
   const discovered = createMemo(() => props.model.discovered());
   const trail = createMemo(() => props.model.trail());
@@ -509,10 +503,6 @@ export default function ProjectTabs(props: {
                       )}
                       aria-label={tab().title || "Session"}
                       data-tab={tab().id}
-                      data-status={sessionWorkStatus(
-                        props.model.entities(),
-                        entityKey("session", props.model.state.sessionID ?? ""),
-                      )}
                       data-open-session={!separateTitle() && selected()
                         ? props.model.state.sessionID
                         : undefined}
@@ -610,17 +600,17 @@ export default function ProjectTabs(props: {
         ref={(node) => pickerAnchor = node}
       >
         <div class="otk-crumb-primary">
-          <Show when={props.ready && !discoveredSelected()}>
-            <ActionButton
-              class="otk-icon-button otk-new-session"
-              label={newSessionLabel()}
-              tooltip={hints.title("session.new", newSessionLabel())}
-              action={action(() =>
-                run(createSession(), "Creating session", active()?.id)
-              )}
-            >
-              <PlusIcon />
-            </ActionButton>
+          <Show when={!discoveredSelected() && props.createOffer()}>
+            {(offer) => (
+              <ActionButton
+                class="otk-icon-button otk-new-session"
+                label={offer().label}
+                tooltip={hints.title("session.new", offer().label)}
+                action={action(() => props.onCreateSession(offer().intent))}
+              >
+                <PlusIcon />
+              </ActionButton>
+            )}
           </Show>
           <Show
             when={props.ready && discoveredSelected() &&

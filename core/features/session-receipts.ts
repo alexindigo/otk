@@ -37,7 +37,7 @@ export function admitCreated(
   return session;
 }
 
-function session(value: unknown): CreatedSessionReceipt {
+export function parseCreatedSession(value: unknown): CreatedSessionReceipt {
   const row = object(value);
   const id = text(row, "id")!;
   if (
@@ -59,7 +59,9 @@ function session(value: unknown): CreatedSessionReceipt {
     ...(row.parentID === undefined ? {} : { parentID: String(row.parentID) }),
   };
 }
-const project = (value: ContentSession): CreatedSessionReceipt => ({
+export const encodeCreatedSession = (
+  value: ContentSession,
+): CreatedSessionReceipt => ({
   id: value.id,
   directory: value.directory,
   title: value.title,
@@ -69,7 +71,9 @@ const project = (value: ContentSession): CreatedSessionReceipt => ({
   timeUpdated: value.time.updated,
   ...(value.parentID ? { parentID: value.parentID } : {}),
 });
-const restore = (value: CreatedSessionReceipt): ContentSession => ({
+export const decodeCreatedSession = (
+  value: CreatedSessionReceipt,
+): ContentSession => ({
   id: value.id,
   directory: value.directory,
   title: value.title,
@@ -80,21 +84,21 @@ const restore = (value: CreatedSessionReceipt): ContentSession => ({
 });
 export const createdReceipt = mappedReceipt(
   "session-created",
-  session,
-  project,
-  restore,
+  parseCreatedSession,
+  encodeCreatedSession,
+  decodeCreatedSession,
 );
 export const renamedReceipt = mappedReceipt(
   "session-renamed",
-  session,
-  project,
-  restore,
+  parseCreatedSession,
+  encodeCreatedSession,
+  decodeCreatedSession,
 );
 export const archivedReceipt = mappedReceipt(
   "session-archived",
-  session,
-  project,
-  restore,
+  parseCreatedSession,
+  encodeCreatedSession,
+  decodeCreatedSession,
 );
 export const skillReceipt = metadataReceipt(
   "command-skill-activated",

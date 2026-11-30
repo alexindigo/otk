@@ -169,6 +169,14 @@ export interface SessionIdentity {
 export interface HarnessCore {
   readonly kind: string;
   readonly version: string;
+  /** Reserve a qualified native identity when the backend accepts one on create. */
+  reserveSessionID?(): string;
+  /** Find a root carrying the exact opaque creation marker on this native instance. */
+  findTaskCreateMarker?(
+    directory: string,
+    marker: string,
+    signal: AbortSignal,
+  ): Promise<string | undefined>;
   start(sink: HarnessSink): Promise<void>;
   stop(): Promise<void>;
   hydrate?(ids: readonly string[], signal?: AbortSignal): Promise<void>;
@@ -207,7 +215,12 @@ export interface HarnessCore {
     signal?: AbortSignal,
   ): Promise<MessagePage>;
   createSession(
-    input: { directory: string; title?: string; parentID?: string },
+    input: {
+      directory: string;
+      title?: string;
+      parentID?: string;
+      correlation?: import("@otk/protocol").TaskCreateCorrelation;
+    },
     operation?: OperationContext,
   ): Promise<ContentSession>;
 }

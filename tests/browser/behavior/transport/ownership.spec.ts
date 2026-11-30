@@ -38,14 +38,15 @@ test.describe("creation ownership", () => {
         // Freezing all native traffic also stalls discovery, independently of
         // whether the creation receipt can still replace the current route.
         frames.hold((frame, request) =>
-          frame.t === "request.result" && request?.method === "session.create"
+          frame.t === "request.result" &&
+          request?.method === "tasks.createSession"
         );
         let created: ContentSession;
         try {
           await newSessionInTask(page).click();
           const creates = () =>
             frames.sent.filter(({ frame }) =>
-              frame.method === "session.create"
+              frame.method === "tasks.createSession"
             );
           await expect.poll(() => creates().length).toBe(1);
           if (b) {
@@ -64,10 +65,10 @@ test.describe("creation ownership", () => {
             .toEqual(new Set([key]));
           const outcome = frames.held[0].frame.outcome as {
             ok: boolean;
-            result: ContentSession;
+            result: { session: ContentSession };
           };
           expect(outcome.ok).toBe(true);
-          created = outcome.result;
+          created = outcome.result.session;
           expect(created.directory).toBe(state.directory);
         } finally {
           frames.release();
