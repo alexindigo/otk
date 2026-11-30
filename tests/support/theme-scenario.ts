@@ -571,6 +571,25 @@ export async function themeScenario() {
             directory: native.oc.directory,
           });
         case "scenario": {
+          if (frame.params.sessionID === "tstv1-crumb-context") {
+            const { action } = frame.params;
+            if (action !== "hold" && action !== "release") {
+              throw new Error("Unknown crumb context state");
+            }
+            // Publish explicit unreported values, not omitted properties in a
+            // digest patch (which would retain the preceding usage in clients).
+            const collection = action === "hold"
+              ? "usage-small"
+              : "usage-unreported";
+            const call = usageHeader(
+              usage.collections[collection][1] as AssistantMessage,
+            );
+            publishUsage(
+              f.app.index,
+              new UsageLedger(base.id, [call]).snapshot(),
+            );
+            return null;
+          }
           if (
             ["hold", "release"].includes(frame.params.action) &&
             frame.params.sessionID === "tstv1-crumb-path"
