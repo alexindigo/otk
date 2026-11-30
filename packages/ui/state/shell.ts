@@ -45,9 +45,7 @@ import {
   type ShellNavigation,
   toolWaitingForPermission,
   type TranscriptOwner,
-  type TranscriptReply,
   WorkPanel,
-  type WorkShown,
 } from "@otk/client";
 import {
   projectLayoutKey,
@@ -55,31 +53,18 @@ import {
   treeLayoutKey,
 } from "@otk/protocol";
 import { createToggles, type Toggles } from "../components/Toggles.ts";
-import { createWorkModel, type WorkRuns } from "../components/work-log.ts";
+import { createWorkModel } from "../components/work-log.ts";
 import type { PartRegistry, ToolRegistry } from "../registries/renderers.ts";
+import type { WorkRead, WorkSessionActions } from "../features/work-ports.ts";
 import { solidState } from "./binding.ts";
 import { createIndex } from "./index.ts";
 import { createSession } from "./session.ts";
 import { createSidecars } from "./sidecars.ts";
 
-export interface WorkRead {
-  target: Selection;
-  scope: string;
-  turns: readonly string[];
-  shown: WorkShown;
-  visible: boolean;
-  reply?: TranscriptReply;
-  runs?: WorkRuns;
-  title: string;
-  mountKey?: object;
-}
-
-export interface ShellWork {
+export interface ShellWork extends WorkSessionActions {
   read(): WorkRead | undefined;
-  runs(session: Selection, turn: string): WorkRuns | undefined;
   show(target: Selection & { turn: string; run?: string }): void;
   step(delta: -1 | 1): void;
-  shows(session: Selection, turn: string): boolean;
 }
 
 export interface ShellState {

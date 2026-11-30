@@ -46,7 +46,7 @@ import { useSessionPorts } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { ComposerDockHost } from "../registries/shell.ts";
 import { workOpenAction, workOpenTarget } from "../features/work.tsx";
-import type { ShellWork } from "../state/shell.ts";
+import type { WorkSessionActions } from "../features/work-ports.ts";
 import SessionError from "./SessionError.tsx";
 import {
   createRevertRecordProjection,
@@ -123,7 +123,7 @@ export default function SessionView(props: {
   latestPrompt?: import("@otk/protocol").LatestPrompt;
   catalog?: ModelCatalog;
   usageOwner?: SessionUsageOwner;
-  work?: ShellWork;
+  work?: WorkSessionActions;
   entry?: IndexEntry;
   openUsage?(turnID: string): () => void;
   usageError?(turnID: string): FailureValue | undefined;
