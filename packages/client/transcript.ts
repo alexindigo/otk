@@ -1179,15 +1179,19 @@ export function createTranscript(
       if (retainedWindow) {
         const { records } = projection.state;
         const rows = new Set<string>();
+        const visible = new Set<string>();
         const anchor = interaction.anchor();
         if (anchor) rows.add(anchor.key);
         if (anchor && readingRange) {
           const first = ordered.indexOf(readingRange.first);
           const last = ordered.indexOf(readingRange.last);
           if (first >= 0 && last >= first) {
-            for (const id of ordered.slice(first, last + 1)) retained.add(id);
+            for (const id of ordered.slice(first, last + 1)) visible.add(id);
           }
         }
+        if (anchor) addRow(visible, anchor.key);
+        acquired.leaseAnchor(visible);
+        acquired.retainLeases(retained);
         for (const id of retained) {
           const reply = projection.entry(id)?.key;
           if (reply) {
@@ -1197,7 +1201,11 @@ export function createTranscript(
           }
         }
         for (const row of rows) addRow(retained, row);
-      } else for (const id of visited) retained.add(id);
+      } else {
+        acquired.leaseAnchor([]);
+        acquired.retainLeases(retained);
+        for (const id of visited) retained.add(id);
+      }
       const removed = new Set(ordered.filter((id) => !retained.has(id)));
       if (removed.size) {
         if (retainedWindow) acquired.trim(ordered, removed);
@@ -1892,18 +1900,16 @@ export function createTranscript(
     until?: () => boolean,
     pages?: number,
   ): Promise<void> => {
-    const head = acquired.ranges()[0];
-    if (
-      !selected || state.loading || state.paging || missing || !head ||
-      head.next == null
-    ) {
+    if (!selected || state.loading || state.paging || missing) {
       return Promise.resolve();
     }
+    let lease = acquired.leasePage();
+    if (!lease) return Promise.resolve();
     const limit = pages ?? policy()?.bridgepages ?? 1;
     const target = selected,
       id = generation,
       request = load;
-    let before = head.next;
+    let repair = false;
     const retain = !automatic && !gapKey;
     if (retain) {
       for (const message of state.content.messages) visited.add(message.id);
@@ -1917,7 +1923,9 @@ export function createTranscript(
     });
     const read = async () => {
       try {
-        for (let i = 0; i < limit; i++) {
+        for (let i = 0; i < limit && lease;) {
+          const boundary = lease;
+          const { before } = boundary;
           const progressGeneration = `${id}:${request}:older:${
             before ?? "tail"
           }`;
@@ -1930,8 +1938,16 @@ export function createTranscript(
             () => {
               readStage("reading", progressGeneration);
             },
-          );
+          ).catch((error) => {
+            if (boundary.current()) throw error;
+          });
           if (!current(id, request)) return;
+          if (!page || !boundary.current()) {
+            boundary.release();
+            lease = acquired.leasePage();
+            repair = !lease && acquired.ranges()[0]?.next === undefined;
+            continue;
+          }
           if (boundaryRead) boundaryRead.deliver = undefined;
           if (page.load && !coverage(page.load)) {
             throw new Error("Invalid message coverage");
@@ -1969,12 +1985,8 @@ export function createTranscript(
             !acquired.current(message.id) ||
             (pageIDs.has(message.id) && page.clock.seq >= clock!.seq)
           );
-          const { deleted } = acquired.extend(
-            head.key,
-            before,
-            page.older,
-            page.items,
-          );
+          const { deleted } = boundary.extend(page)!;
+          i++;
           if (retain) {
             for (const message of messages) visited.add(message.id);
           }
@@ -1982,7 +1994,7 @@ export function createTranscript(
           const added = messages.some((m) => !projection.materialized(m.id));
           const gaps = acquired.gaps();
           const next = acquired.ranges()[0]?.next;
-          let again = i + 1 < limit && next != null &&
+          let again = i < limit && next != null &&
             (requested ? gaps.some(({ key }) => key === requested) : !added);
           const insertion = projection.insertion(
             "older-page",
@@ -2027,7 +2039,8 @@ export function createTranscript(
           if (boundaryRead) boundaryRead.painted = true;
           finishCoverage();
           if (!again || next == null) return;
-          before = next;
+          lease = acquired.leasePage();
+          boundary.release();
         }
       } catch (error) {
         if (current(id, request)) {
@@ -2045,7 +2058,19 @@ export function createTranscript(
       }
     };
     const work = read().finally(() => {
+      lease?.release();
       if (inFlight === work) inFlight = undefined;
+      if (current(id, request)) {
+        if (state.paging) {
+          setState((draft) => {
+            draft.paging = false;
+            bridging = undefined;
+            publishGaps(draft);
+          });
+        }
+        trim();
+        if (repair) return owner.older();
+      }
     });
     inFlight = work;
     return work;

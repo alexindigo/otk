@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PublicFailure } from "@otk/protocol";
+import {
+  errorMessage,
+  FailureCause,
+  type PublicFailure,
+  publicFailureReason,
+} from "@otk/protocol";
+import type { OperationReport } from "./failure-features.ts";
+import { localFailureCause, RequestFailure } from "./failures.ts";
 
 /** The app's own server can receive browser failures even when WS is offline. */
 export function reportOperationDiagnostic(
   failure: PublicFailure,
-  cause: string,
+  report: OperationReport,
 ): void {
   if (
     !globalThis.location || failure.diagnosticSource === "server" ||
@@ -13,6 +20,18 @@ export function reportOperationDiagnostic(
   const operation = failure.facts?.action ?? failure.facts?.actionLabel ??
     "operation";
   const safe = operation.replace(/[^\w./:@-]+/g, "-").slice(0, 128);
+  const cause = localFailureCause(failure) ??
+    (report.cause instanceof RequestFailure ? report.cause.cause : undefined);
+  const detail = publicFailureReason(
+    cause instanceof FailureCause
+      ? errorMessage(
+        cause.cause ?? cause.facts.details ?? cause.facts.reason ?? cause,
+      )
+      : cause != null
+      ? errorMessage(cause)
+      : failure.facts?.reason?.trim() || failure.facts?.details?.trim() ||
+        failure.code,
+  );
   void fetch(new URL("/api/operation-diagnostic", location.origin), {
     method: "POST",
     keepalive: true,
@@ -21,7 +40,7 @@ export function reportOperationDiagnostic(
       "X-OTK-Diagnostic-Id": failure.diagnosticID,
       "X-OTK-Operation": safe || "operation",
       "X-OTK-Diagnostic-Cause": encodeURIComponent(
-        [...cause].slice(0, 190).join(""),
+        [...detail.toWellFormed()].slice(0, 190).join(""),
       ),
     },
   }).catch(() => {/* The local diagnostic remains available if offline. */});
