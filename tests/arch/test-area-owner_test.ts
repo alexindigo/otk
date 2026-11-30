@@ -51,7 +51,7 @@ Deno.test("browser owner rows name real production owners and standard specs in 
     assertEquals(new Set(specs).size, specs.length);
     for (const path of owners) {
       assert(
-        /^(?:core|packages)\/(?!.*\btests\/)[\w/-]+\.tsx?$/.test(path),
+        /^(?:core|packages)\/(?!.*\btests\/)[\w/-]+\.(?:tsx?|css)$/.test(path),
         path,
       );
       assert((await Deno.lstat(path)).isFile, path);
@@ -118,4 +118,49 @@ Deno.test("S18 create owners select the session and transport witnesses", () => 
       ]
     ) assert(specs.has(`tests/browser/${spec}`), `${owner}: missing ${spec}`);
   }
+});
+
+Deno.test("shared notice, trail, time and catalog owners select their browser witnesses", () => {
+  const covers = (owners: string[], witnesses: string[]) => {
+    for (const owner of owners) {
+      const specs = new Set(
+        browserOwnership([owner]).flatMap(({ specs }) => specs),
+      );
+      for (const spec of witnesses) {
+        assert(specs.has(`tests/browser/${spec}`), `${owner}: missing ${spec}`);
+      }
+    }
+  };
+  covers([
+    "packages/client/failures.ts",
+    "packages/client/failure-features.ts",
+    "packages/ui/shell/notifications.ts",
+  ], [
+    "contracts/composer/public-ui.spec.ts",
+    "contracts/harness/public-ui.spec.ts",
+    "contracts/menus/command-failure-labels.spec.ts",
+    "contracts/menus/context-binding.spec.ts",
+    "contracts/menus/dialog-feedback.spec.ts",
+    "contracts/visual/shared-controls.spec.ts",
+  ]);
+  covers([
+    "packages/client/task-navigation.ts",
+    "packages/ui/components/TaskTrail.tsx",
+    "packages/ui/components/TaskTrail.css",
+  ], ["contracts/menus/overflow-intrinsic.spec.ts"]);
+  covers([
+    "packages/ui/components/MetaRow.tsx",
+    "packages/ui/components/Subagents.tsx",
+    "packages/ui/components/Subagents.css",
+    "packages/ui/components/TimeValue.tsx",
+  ], ["contracts/visual/time-units.spec.ts"]);
+  covers([
+    "packages/harness/directory-catalogs.ts",
+    "packages/harness/catalog-files.ts",
+    "packages/harness-opencode-v1/catalog-files.ts",
+    "packages/client/directory-catalogs.ts",
+  ], [
+    "behavior/composer/catalog.spec.ts",
+    "behavior/composer/mentions.spec.ts",
+  ]);
 });
