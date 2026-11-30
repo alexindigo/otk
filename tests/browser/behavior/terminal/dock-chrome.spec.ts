@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Page, WebSocketRoute } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import type {
+  ContainerTerminalStatus,
+  ServerFrame,
+  TerminalInfo,
+} from "@otk/protocol";
 import { expect, test } from "../../fixtures/evidence.ts";
+import { patchHarnessCapabilities } from "../../fixtures/harness-roster.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import type { Frame } from "../../fixtures/wire.ts";
 import {
@@ -135,15 +141,14 @@ test(
   "terminal.dock-chrome.container-target",
   { tag: "@terminal" },
   async ({ state, page }, info) => {
-    let browser: WebSocketRoute | undefined;
+    let publishStatus: ((next: ContainerTerminalStatus) => void) | undefined;
     let createKey: string | undefined;
     let containerID: string | undefined;
-    const unavailable = {
+    let status: ContainerTerminalStatus = {
       available: false,
       reason: "The session's container is not running.",
     };
     await page.routeWebSocket("**/api/ws", (socket) => {
-      browser = socket;
       const server = socket.connectToServer();
       socket.onMessage((message) => {
         const frame = JSON.parse(message.toString());
@@ -157,16 +162,31 @@ test(
         } else server.send(message);
       });
       server.onMessage((message) => {
-        const frame = JSON.parse(message.toString());
-        if (frame.t === "welcome") {
-          (frame.sidecar.harness.capabilities ??= []).push("containerTerminal");
-        } else if (frame.t === "harness") {
-          frame.containerTerminal = unavailable;
-        } else if (frame.t === "request.result" && frame.outcome.ok) {
+        const frame = JSON.parse(message.toString()) as ServerFrame;
+        if (frame.t === "welcome" || frame.t === "harness") {
+          const publish = () =>
+            socket.send(JSON.stringify(
+              patchHarnessCapabilities(frame, ({ capabilities }) => ({
+                capabilities: capabilities.includes("containerTerminal")
+                  ? capabilities
+                  : [...capabilities, "containerTerminal"],
+                containerTerminal: status,
+              })),
+            ));
+          if (frame.t === "harness") {
+            publishStatus = (next) => {
+              status = next;
+              publish();
+            };
+          }
+          return publish();
+        }
+        if (frame.t === "request.result" && frame.outcome.ok) {
           const value = frame.outcome.result;
           if (createKey && frame.ref.key === createKey) {
-            containerID = value.id;
-            value.target = "container";
+            const terminal = value as TerminalInfo;
+            containerID = terminal.id;
+            terminal.target = "container";
           } else if (Array.isArray(value)) {
             for (const entry of value) {
               if (entry?.id === containerID) entry.target = "container";
@@ -185,13 +205,8 @@ test(
       });
       await expect(control).toBeVisible();
       await expect(control).toBeDisabled();
-      browser!.send(
-        JSON.stringify({
-          t: "harness",
-          state: "connected",
-          containerTerminal: { available: true },
-        }),
-      );
+      await expect.poll(() => Boolean(publishStatus)).toBe(true);
+      publishStatus!({ available: true });
       await expect(control).toBeEnabled();
       await control.click();
       await expect(tabs(page)).toHaveCount(2);
