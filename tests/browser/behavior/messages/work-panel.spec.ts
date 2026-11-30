@@ -6,6 +6,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { expectViewportEnd } from "../../pages/viewport-commit.ts";
 import {
   prompt,
   settledNativeReply,
@@ -228,19 +229,26 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     const session = await start(state, page);
-    await command(state, page, session, latestPrompt, latestAction);
     await state.product("layout.patch", { rightCollapsed: true });
+    await expect(page.getByRole("button", { name: "Open right panel" }))
+      .toBeVisible();
+    // Start the journey after the conversation has its final narrow geometry.
+    // Keep this single-reply fixture scrollable without estimated older rows.
+    await page.setViewportSize({ width: 720, height: 520 });
+    await command(state, page, session, latestPrompt, latestAction);
     await expect(panel(page)).toHaveCount(0);
     const strip = strips(page).last();
     const transcript = page.locator(".otk-messages");
     await expect(strip).toBeInViewport();
-    await page.setViewportSize({ width: 720, height: 800 });
+    await expectViewportEnd(page);
     const position = await transcript.evaluate((port) => port.scrollTop);
+    expect(position).toBeGreaterThan(0);
     await strip.click();
     const back = page.getByRole("button", { name: "Back to conversation" });
     await expect(back).toBeFocused();
     await back.click();
     await expect(strip).toBeFocused();
+    await expectViewportEnd(page);
     expect(await transcript.evaluate((port) => port.scrollTop)).toBe(position);
   },
 );
