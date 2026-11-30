@@ -2,6 +2,7 @@
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { taskAncestry, taskCrumb } from "../../pages/crumbs.ts";
 
 test.use({ profile: "contract-visual-styles" });
 
@@ -49,7 +50,9 @@ test("menus.narrow-trail-items-start-at-the-row-edge", {
   await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
   const titles = JSON.stringify(["root" + "w".repeat(100), "leaf"]);
   await page.evaluate(`styleTest.lists(${titles},'leaf')`);
-  const row = page.locator(".otk-task-crumbs .otk-overflow-row");
+  // T2 gives the member picker and selected member's ancestry separate lanes.
+  const row = taskAncestry(page, taskCrumb(page, "leaf"))
+    .locator(".otk-overflow-row");
   await expect(row).toHaveAttribute("data-fit-mode", "scroll");
   const lane = row.locator(".otk-overflow-items");
   await lane.evaluate((el) => el.scrollTo({ left: 0, behavior: "instant" }));
