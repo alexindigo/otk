@@ -180,7 +180,11 @@ export interface HarnessCore {
   start(sink: HarnessSink): Promise<void>;
   stop(): Promise<void>;
   hydrate?(ids: readonly string[], signal?: AbortSignal): Promise<void>;
-  subscriptions(sessionID: string, count: number): void;
+  subscriptions(sessionID: string, count: number, resumed?: boolean): void;
+  resumeTranscript?(
+    sessionID: string,
+    position: import("@otk/protocol").TranscriptPosition,
+  ): import("@otk/protocol").TranscriptDelta | undefined;
   identities(
     ids: readonly string[],
     signal?: AbortSignal,

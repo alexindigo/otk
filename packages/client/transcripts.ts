@@ -494,7 +494,10 @@ export function createTranscripts(o: {
       if (frame.t === "welcome") {
         policies.set(server, messagePolicy(frame.messages));
       }
-      if (frame.t === "content" && !isAttentionOp(frame.event)) {
+      if (
+        frame.t === "transcript.resume" ||
+        (frame.t === "content" && !isAttentionOp(frame.event))
+      ) {
         resources.get(sessionKey(server, frame.sessionID))?.owner.receive(
           server,
           frame,

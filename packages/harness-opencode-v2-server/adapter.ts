@@ -554,6 +554,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         this.transcript.subscriptions(id, count);
         if (!count) this.#errors.release(id);
       },
+      resumeTranscript: (id, from) => this.transcript.replay.since(id, from),
       hydrate: (keys, signal = new AbortController().signal) =>
         this.#hydrate(keys, signal),
       identities: async (keys, signal) => {

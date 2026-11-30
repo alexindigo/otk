@@ -13,6 +13,7 @@ import type {
   MessagePolicy,
   RequestControl,
   ServerFrame,
+  TranscriptPosition,
   ViewLease,
 } from "@otk/protocol";
 import { apiBase, type AuthStatus, bootstrapRequestMetadata } from "./auth.ts";
@@ -208,7 +209,7 @@ export class SidecarConnection {
   #policy?: ClientRequestPolicy;
   #stopped = false;
   #welcomed = false;
-  #subscriptions = new Set<string>();
+  #subscriptions = new Map<string, () => TranscriptPosition | undefined>();
   #harnesses?: HarnessRoster;
   #principal?: string;
   get principal(): string | undefined {
@@ -254,6 +255,7 @@ export class SidecarConnection {
     baseline: boolean;
     acknowledgedEpoch?: number;
     confirmsViews?: true;
+    resuming?: Set<string>;
     recovered: boolean;
     welcome?: {
       identity: ServerIdentity & { instance: string };
@@ -451,12 +453,19 @@ export class SidecarConnection {
       (instance(this.#harnesses, target)?.capabilities.includes(capability) ??
         false);
   }
-  subscribe(sessionID: string, enabled: boolean): void {
-    if (enabled) this.#subscriptions.add(sessionID);
+  subscribe(
+    sessionID: string,
+    enabled: boolean,
+    position: () => TranscriptPosition | undefined = () => undefined,
+  ): void {
+    if (enabled) this.#subscriptions.set(sessionID, position);
     else this.#subscriptions.delete(sessionID);
     if (this.#welcomed) {
       this.send({ t: enabled ? "subscribe" : "unsubscribe", sessionID });
     }
+  }
+  resumingTranscript(sessionID: string): boolean {
+    return this.#attachment?.resuming?.has(sessionID) ?? false;
   }
   async connect(discovered?: AuthStatus): Promise<ConnectionAttempt> {
     if (this.#stopped) return { kind: "superseded" };
@@ -508,6 +517,23 @@ export class SidecarConnection {
           : "ws:";
       const socket = this.#socket = this.options.socket?.(url) ??
         new WebSocket(url);
+      const document = globalThis.document;
+      const watchSilence = () => {
+        clearTimeout(this.#silence);
+        const policy = this.#policy;
+        if (!policy || !this.#attachment || document?.hidden) return;
+        this.#silence = setTimeout(() => {
+          if (current() && !document?.hidden) {
+            this.#retire();
+            this.#schedule();
+          }
+        }, policy.silencems);
+      };
+      // A renderer clock expiring after suspension cannot prove wire silence.
+      // On return give incoming frames a full opportunity to be delivered.
+      document?.addEventListener("visibilitychange", watchSilence, {
+        signal: controller.signal,
+      });
       socket.onopen = () => {
         if (current() && socket === this.#socket) {
           this.#attachment = {
@@ -520,6 +546,8 @@ export class SidecarConnection {
               t: "hello",
               protocol: PROTOCOL_VERSION,
               view: this.#view,
+              transcriptResume: true,
+              socketHeartbeat: true,
             }),
           );
         }
@@ -545,15 +573,7 @@ export class SidecarConnection {
           frame.epoch !== undefined &&
           frame.epoch < this.#view.epoch
         ) return;
-        if (this.#policy) {
-          clearTimeout(this.#silence);
-          this.#silence = setTimeout(() => {
-            if (current()) {
-              this.#retire();
-              this.#schedule();
-            }
-          }, this.#policy.silencems);
-        }
+        watchSilence();
         if (frame.t === "ping") {
           socket.send(JSON.stringify({ t: "pong" }));
           return;
@@ -595,8 +615,12 @@ export class SidecarConnection {
           this.#publishHarnesses(harnesses);
           this.http.policy(this.#policy);
           this.#reconcileView();
-          for (const id of this.#subscriptions) {
-            this.send({ t: "subscribe", sessionID: id });
+          for (const [id, position] of this.#subscriptions) {
+            const from = frame.transcriptResume === true
+              ? position()
+              : undefined;
+            if (from) (attachment.resuming ??= new Set()).add(id);
+            this.send({ t: "subscribe", sessionID: id, from });
           }
           this.requests.connect(
             frame.requests.window,
@@ -615,6 +639,9 @@ export class SidecarConnection {
           return;
         }
         if (!this.#welcomed) return;
+        if (frame.t === "transcript.resume") {
+          if (!attachment.resuming?.delete(frame.sessionID)) return;
+        }
         if (frame.t === "view.ready") {
           if (frame.epoch === attachment.sentEpoch) {
             attachment.acknowledgedEpoch = frame.epoch;
