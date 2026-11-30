@@ -40,8 +40,7 @@ export default function Select(props: SelectProps): Element {
           label={props.label}
           tooltip={props.tooltip ??
             `${props.label} - open the list of choices.`}
-          optionTooltip={(item) =>
-            `${item.label} - set ${props.label.toLowerCase()} to this value.`}
+          optionTooltip={(item) => `${props.label} - set to ${item.label}.`}
           triggerLabel={`${props.label}: ${label()}`}
           trigger={label()}
           triggerClass="otk-select-trigger"
