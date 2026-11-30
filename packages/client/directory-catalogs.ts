@@ -348,7 +348,11 @@ export function createDirectoryCatalogs(o: {
         revision: Math.max(catalog.revision, frame.revision),
         values: {
           ...catalog.values,
-          [frame.kind]: { state: "ready", revision: frame.revision, value },
+          [frame.kind]: {
+            state: frame.state === "refreshing" ? "digesting" : "ready",
+            revision: frame.revision,
+            value,
+          },
         },
       };
       r.notify();

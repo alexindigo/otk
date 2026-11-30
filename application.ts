@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { RequestHandles } from "./core/features/request-handles.ts";
 import {
+  CatalogSnapshots,
+  catalogSnapshotsMigrations,
   Checkouts,
   checkoutsMigrations,
   Finishes,
@@ -162,6 +164,7 @@ export async function startApplication(
       requestsMigrations,
       pluginStorageMigrations,
       savedBranchesMigrations,
+      catalogSnapshotsMigrations,
     ], {
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
@@ -193,8 +196,20 @@ export async function startApplication(
       options.signal?.throwIfAborted();
     }
     const pluginStorage = new PluginStore(store);
-    const installStorage = (owner: typeof instance) =>
+    const catalogSnapshots = new CatalogSnapshots(store);
+    const installStorage = (owner: typeof instance) => {
       owner.harness.storage?.(pluginStorage.scopeInstance(owner.descriptor));
+      const id = owner.descriptor.id;
+      owner.harness.catalogSnapshots?.({
+        read(directory, kind) {
+          const saved = catalogSnapshots.read(id, directory, kind);
+          return saved === undefined ? undefined : JSON.parse(saved);
+        },
+        save(directory, kind, value) {
+          catalogSnapshots.save(id, directory, kind, JSON.stringify(value));
+        },
+      });
+    };
     for (const owner of instances.values()) installStorage(owner);
     const stopStorage = instances.onAdd(installStorage);
     sources.push({ listen: () => () => {}, close: stopStorage });

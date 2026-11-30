@@ -75,6 +75,8 @@ export interface DirectoryCatalogKinds
     ProjectCatalogKinds {}
 export interface CatalogValue<T> {
   state: "digesting" | "ready" | "unavailable";
+  /** Additive transfer state. Legacy readers continue to see a digesting header. */
+  transferState?: "refreshing";
   revision: number;
   value?: T;
   failure?: PublicFailure;
@@ -165,6 +167,8 @@ export type CatalogChunk = {
     generation: string;
     revision: number;
     transfer: string;
+    /** A complete last-good value, not the settled result of this generation's read. */
+    state?: "refreshing";
     part: number;
     last: boolean;
     kind: K;
