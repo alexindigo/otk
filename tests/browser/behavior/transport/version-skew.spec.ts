@@ -63,6 +63,9 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       path: screenshot,
       contentType: "image/png",
     });
+    await expect(
+      card.locator(".otk-server-check-screen, .otk-server-check-count"),
+    ).toHaveCount(0);
     await reload.click();
     await expectPrompt(
       prompt,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertMatch } from "@std/assert";
 import { inspect, render, report, verdict, viewSources } from "./state-lint.ts";
 
 const path = "packages/ui/components/visual-fixture.tsx";
@@ -89,6 +89,30 @@ function Bad(props: { extent?: WorkExtent; connection?: ConnectionInput; check?:
     19,
     20,
   ]);
+});
+
+Deno.test("S13 rejects a server readout panel that survives when its slots disappear", () => {
+  const issues = scan(`import { Show as When } from "solid-js";
+import type { ServerCheck } from "@otk/client";
+import { Rail as Signal } from "./visual-barrel.ts";
+export function Card(props: { check?: ServerCheck; required: boolean }) {
+  return <When when={props.check} fallback={
+    <div class="otk-server-check-screen">
+      <p class="otk-server-check-readout">
+        <When when={props.required}><span>This page can't reconnect yet.</span></When>
+        <span class="otk-server-check-count" />
+      </p>
+    </div>
+  }>{(check) => <div class="otk-server-check-screen"><Signal variant="check" check={check()} /></div>}</When>;
+}
+export function UnguardedPanel(props: { check?: ServerCheck }) {
+  return <div class="otk-server-check-screen">
+    <When when={props.check}>{(check) => <Signal variant="check" check={check()} />}</When>
+  </div>;
+}`);
+  assertEquals(issues.map(({ line }) => line), [6, 15]);
+  assertMatch(issues[0].operation, /readout panel/i);
+  assertEquals(verdict(issues, "report"), 1);
 });
 
 Deno.test("S13 pending exceptions track user review 2.189, not new copies", async () => {
