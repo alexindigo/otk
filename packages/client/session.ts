@@ -226,7 +226,10 @@ export function createSession(
     const data = selected && entry(selected.sidecarId, selected.sessionID);
     const ready = selected && !selected.metadataOnly && !data?.deleted &&
       (!waitForIndex || indexed.has(selected.sidecarId) || data);
-    if (!ready) {
+    // A new index baseline can temporarily hide data for the same selected
+    // session. Keep its borrowed ports alive; their own generation fences
+    // handle the reconnect. Retire them only when this selection actually ends.
+    if (!selected || selected.metadataOnly || data?.deleted) {
       models?.dispose();
       models = undefined;
       releaseCatalog();

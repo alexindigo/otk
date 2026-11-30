@@ -386,6 +386,13 @@ export function createServerResources(o: {
         codecs: createCatalogCodecs(),
         factory,
         diagnostic: o.error,
+        supportsChoice: (kind) => {
+          const value = server(id);
+          const capabilities = value?.roster
+            ? instance(value.roster, target || undefined)?.capabilities
+            : value?.capabilities;
+          return capabilities?.includes(kind) ?? false;
+        },
         watch: (directory) =>
           sidecars.connection(id).rpc.start("catalogs.watch", {
             directory,

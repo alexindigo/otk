@@ -30,7 +30,7 @@ export default function ProjectLocation(props: {
     lease?.release();
   });
   onSettled(() => {
-    void project?.ready().catch(() => {});
+    void project?.settle().catch(() => {});
   });
   return (
     <ProjectChip
@@ -90,7 +90,7 @@ export default function ProjectLocation(props: {
         }
         : undefined}
       onOpen={() => {
-        if (repository?.state.available) {
+        if (repository && repository.state.tag !== "unsupported") {
           void repository.refresh().catch(
             () => {},
           );
