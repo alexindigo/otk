@@ -2,7 +2,7 @@
 import { projectEditor } from "./project-edit.ts";
 import { V2Providers } from "./providers.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
-import { DeliveryBackfill, DeliveryJoin } from "@otk/harness";
+import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
 import {
   type DigestPolicy,
   type DigestPort,
@@ -89,6 +89,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     this.#index.getMetadata(id)
   );
   #running = new Map<string, number>();
+  #activityReview?: Promise<void>;
   #finished = new Map<string, TerminalEvidence>();
   #deliveries?: DeliveryBackfill;
   #deliveryJoin?: DeliveryJoin;
@@ -160,6 +161,16 @@ export class OpencodeV2ServerAdapter implements Harness {
           this.catalogs?.reset();
           this.#sink?.connection("connected");
           this.#sink?.bootstrapComplete();
+          this.#activityReview = reviewActivity(client.signal, () => {
+            if (this.#running.size || this.#shells.sessions().length) {
+              const refresh = this.#refresh;
+              refresh?.request(
+                "activity-review",
+                (current) =>
+                  this.#reviewActivity(client, refresh.signal, current),
+              );
+            }
+          });
         },
         disconnected: (generation) => {
           this.#refresh?.cancel();
@@ -525,6 +536,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         this.#topologyListener?.();
         this.#topologyListener = undefined;
         await this.stream.stop();
+        await this.#activityReview;
         await this.#refresh?.stop();
         await this.transcript.stop();
         await digest?.stop();
@@ -1259,6 +1271,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     reconnect = true,
   ): Promise<() => Promise<void>> {
     if (reconnect) {
+      await this.#activityReview;
       await this.#refresh?.stop();
       this.#metadataRefresh.clear();
       this.#activeRead = undefined;
@@ -1522,15 +1535,16 @@ export class OpencodeV2ServerAdapter implements Harness {
         // Lost ownership with no newer terminal is just absence of evidence.
         this.#execution(entry, ended);
       }
-      for (const sid of [...this.#running.keys()]) {
-        if (active[sid]) continue;
-        this.#running.delete(sid);
+      for (const sid of new Set([...this.#running.keys(), ...previousShells])) {
+        if (!active[sid]) this.#running.delete(sid);
         if (sessions.some((raw) => raw.id === sid)) continue;
         const previous = this.#index.getMetadata(ids.encode(sid));
         if (previous) {
           this.#upsert({
             ...previous,
-            status: "idle",
+            status: this.#running.has(sid) || this.#shells.busy(sid)
+              ? "busy"
+              : "idle",
             activityAuthority: "current",
           });
         }
@@ -1869,6 +1883,66 @@ export class OpencodeV2ServerAdapter implements Harness {
       };
     }
     return this.#activeRead.value;
+  }
+  async #reviewActivity(
+    client: V2Client,
+    signal: AbortSignal,
+    current: () => boolean,
+  ): Promise<void> {
+    try {
+      const revision = this.#executionRevision;
+      const running = [...this.#running];
+      const active = running.length
+        ? await client.read((api) => api.session.active({ signal }), signal)
+        : {};
+      if (!current() || revision !== this.#executionRevision) return;
+      const shellOwners = await this.#shells.reconcile(client, signal, current);
+      if (!current()) return;
+      for (const [sid, run] of running) {
+        // A later stream edge can own a successor even if the captured roster
+        // was empty. The next review can qualify that successor instead.
+        if (
+          active[sid] || revision !== this.#executionRevision ||
+          this.#running.get(sid) !== run
+        ) continue;
+        const id = ids.encode(sid);
+        let raw: SessionFacts | undefined;
+        try {
+          raw = await client.read(
+            (api) => api.session.get({ sessionID: sid }, { signal }),
+            signal,
+          );
+        } catch (error) {
+          if (!(error instanceof V2MissingSession)) this.diagnostic(error);
+        }
+        if (!current()) return;
+        if (
+          revision !== this.#executionRevision ||
+          this.#running.get(sid) !== run ||
+          (raw && millis(raw.time.busy) > run &&
+            millis(raw.time.busy) > millis(raw.time.idle))
+        ) continue;
+        this.#running.delete(sid);
+        const completion = this.#completion.get(id);
+        if (completion?.continuation?.length) {
+          this.#completion.set(id, { ...completion, continuation: [] });
+        }
+        if (raw) this.#execution(this.#metadata(raw, false));
+        else shellOwners.add(sid);
+      }
+      for (const sid of shellOwners) {
+        const entry = this.#index.getMetadata(ids.encode(sid));
+        if (!entry) continue;
+        const busy = this.#running.has(sid) || this.#shells.busy(sid);
+        this.#upsert({
+          ...entry,
+          status: busy ? entry.status === "retry" ? "retry" : "busy" : "idle",
+          retry: busy ? entry.retry : undefined,
+        });
+      }
+    } catch (error) {
+      if (current()) this.diagnostic(error);
+    }
   }
   async #refreshMetadata(
     value: MetadataRefresh,

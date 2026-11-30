@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { projectEditor } from "./project-edit.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
-import { DeliveryBackfill, DeliveryJoin } from "@otk/harness";
+import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
 import {
   type DiagnosticSink,
   errorMessage,
@@ -100,6 +100,7 @@ import { CatalogExecutor } from "./catalog-executor.ts";
 import { type PendingQuestion, PendingQuestions } from "./pending-questions.ts";
 const BOOTSTRAP_EVENT_LIMIT = 128;
 const BOOTSTRAP_TEXT_BUDGET = 4 * 1024 * 1024;
+type ObservedExecution = { key: string; generation: number; startedAt: number };
 const contentEvents = new Set([
   ...catalogEventTypes,
   "session.created",
@@ -1119,10 +1120,7 @@ export class OpencodeV1Adapter implements Harness {
       },
     }, signal);
   }
-  #liveWork = new Map<
-    string,
-    { key: string; generation: number; startedAt: number }
-  >();
+  #liveWork = new Map<string, ObservedExecution>();
   /** V1 has no busy timestamp. Keep the first positive observation until idle. */
   #observeExecution(id: string): void {
     if (this.#liveWork.get(id)?.generation === this.#connection) return;
@@ -1131,6 +1129,56 @@ export class OpencodeV1Adapter implements Harness {
       generation: this.#connection,
       startedAt: Date.now(),
     });
+  }
+  async #reviewActivity(controller: AbortController): Promise<void> {
+    const connection = this.#connection;
+    const byDirectory = new Map<string, Map<string, ObservedExecution>>();
+    for (const [id, work] of this.#liveWork) {
+      const directory = this.#index.getMetadata(id)?.directory;
+      if (!directory || work.generation !== connection) continue;
+      const group = byDirectory.get(directory) ?? new Map();
+      group.set(id, work);
+      byDirectory.set(directory, group);
+    }
+    for (const [directory, owners] of byDirectory) {
+      if (!this.#current(controller) || connection !== this.#connection) return;
+      try {
+        const rows = await this.#catalogReads.read("activity.status", {
+          directory,
+        }, {
+          owner: JSON.stringify(["activity", directory, connection]),
+          priority: "attention",
+          signal: controller.signal,
+        });
+        if (!this.#current(controller) || connection !== this.#connection) {
+          return;
+        }
+        const running = new Set(
+          rows.filter((row) => row.status !== "idle").map((row) => row.id),
+        );
+        for (const [id, owner] of owners) {
+          const entry = this.#index.getMetadata(id);
+          if (
+            running.has(id) || this.#liveWork.get(id) !== owner ||
+            entry?.directory !== directory
+          ) continue;
+          this.#liveWork.delete(id);
+          this.#idle.set(id, connection);
+          this.#pendingPrompts.delete(id);
+          this.#recovery.terminal(id);
+          this.#sink.indexUpsert({
+            ...entry,
+            status: "idle",
+            retry: undefined,
+          });
+          this.#confirmCompletion(id);
+        }
+      } catch (error) {
+        if (this.#current(controller)) {
+          this.diagnostic("warn", "native activity review", error);
+        }
+      }
+    }
   }
   #pendingPrompts = new Map<string, Set<string>>();
   #completionReads = new Map<string, object>();
@@ -1647,6 +1695,7 @@ export class OpencodeV1Adapter implements Harness {
         () => controller.abort(),
       );
       let chain = Promise.resolve(), bootstrapping = false, ready = false;
+      let review: Promise<void> | undefined;
       const buffered: Envelope[] = [];
       let bufferedBytes = 0;
       try {
@@ -1688,6 +1737,10 @@ export class OpencodeV1Adapter implements Harness {
                   if (!this.#current(controller)) break;
                   await this.#handle(pending, controller);
                 }
+                review = reviewActivity(
+                  controller.signal,
+                  () => this.#reviewActivity(controller),
+                );
               }).catch((error) => {
                 if (this.#current(controller)) {
                   this.diagnostic("warn", "bootstrap", error);
@@ -1743,6 +1796,7 @@ export class OpencodeV1Adapter implements Harness {
         watchdog.stop();
         controller.abort();
         await chain;
+        await review;
         buffered.length = 0;
         await this.#tasks.stop();
         this.#recovery.release();
@@ -1956,6 +2010,12 @@ export class OpencodeV1Adapter implements Harness {
           directories.add(entry.directory);
         }
       });}
+    // Native hints prioritize cold discovery; they are not authority to omit a
+    // directory whose work was already observed on the preceding connection.
+    for (const id of this.#liveWork.keys()) {
+      const directory = this.#index.getMetadata(id)?.directory;
+      if (directory) directories.add(directory);
+    }
     await each(entries.values(), (entry) => {
       const previous = this.#index.getMetadata(entry.id);
       entry.activityAuthority = hints
