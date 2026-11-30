@@ -23,7 +23,7 @@ export interface ScaleFrame {
   };
 }
 /** Passive capture keeps large population streams on their native transport. */
-export function scaleWire(page: Page) {
+export function scaleWire(page: Page, observe?: (frame: ScaleFrame) => void) {
   const frames: ScaleFrame[] = [];
   let next = 0;
   page.on("websocket", (socket) => {
@@ -32,12 +32,14 @@ export function scaleWire(page: Page) {
       direction: ScaleFrame["direction"],
       payload: string | Buffer,
     ) => {
-      frames.push({
+      const event = {
         socket: id,
         direction,
         at: performance.now(),
         frame: JSON.parse(payload.toString()),
-      });
+      };
+      frames.push(event);
+      observe?.(event);
     };
     socket.on("framesent", ({ payload }) => record("sent", payload));
     socket.on("framereceived", ({ payload }) => record("received", payload));
