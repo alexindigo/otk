@@ -181,6 +181,17 @@ function scan(
     "failureNote",
     "failureText",
   ]);
+  const providerState = (node: t.Node) =>
+    [...s.flow(node)].some((part) =>
+      ownsType(
+        s,
+        part,
+        /^(?:ProviderListState|ProviderList|ProviderSignIn|ProviderAccount)$/,
+      ) ||
+      call(part) && member(part.callee) &&
+        /^(?:list|signIn|account)$/.test(s.key(part.callee) ?? "") &&
+        ownsType(s, part.callee.object, /^ProviderControls$/)
+    );
   const rawError = (node: t.Node) => {
     if (node.type === "NewExpression" || call(node)) {
       return /^(?:Error|TypeError|RangeError|AggregateError|DOMException)$/
@@ -216,7 +227,10 @@ function scan(
           )
       ) return true;
       const ref = s.ref(node);
-      if (member(node)) return carriesFailure(node.object);
+      if (member(node)) {
+        return /^(?:cause|error)$/.test(s.key(node) ?? "") &&
+            providerState(node.object) || carriesFailure(node.object);
+      }
       if (call(node)) {
         const origin = s.importOrigin(node.callee);
         if (
@@ -343,6 +357,39 @@ function scan(
     }
     if (n.type === "JSXOpeningElement") {
       const source = s.importOrigin(n.name);
+      if (
+        source?.module === "packages/ui/components/ActionButton.tsx" &&
+        [...s.flow(s.jsxValue(n, "action"))].some((part) => {
+          if (!call(part)) return false;
+          const origin = s.importOrigin(part.callee);
+          return origin?.module === "packages/ui/keyboard/context.tsx" &&
+            origin.name === "ownedAction" &&
+            s.string(part.arguments[0]) === "providers.refresh";
+        })
+      ) {
+        for (const attr of n.attributes) {
+          if (
+            attr.type === "JSXAttribute" && jsxKey(attr) === "onFeedback" ||
+            attr.type === "JSXSpreadAttribute" &&
+              [...s.flow(attr.argument)].some((part) =>
+                (part.type === "ObjectProperty" ||
+                  part.type === "ObjectMethod") &&
+                (part.computed ? s.staticKey(part.key) : s.string(part.key) ??
+                    (part.key.type === "Identifier"
+                      ? part.key.name
+                      : undefined)) === "onFeedback"
+              )
+          ) {
+            emit(
+              "S8",
+              attr,
+              "Provider Retry must keep the default operation feedback path.",
+              "onFeedback",
+              "operation publication port",
+            );
+          }
+        }
+      }
       if (
         source?.module.endsWith("/surface/Toast.tsx") &&
         !inOwner(n, "packages/ui/components/Toasts.tsx", "Toasts")
