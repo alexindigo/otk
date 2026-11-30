@@ -94,3 +94,28 @@ Deno.test("composer picker and toolbar cover catalog, transport and roster owner
     }
   }
 });
+
+Deno.test("S18 create owners select the session and transport witnesses", () => {
+  for (
+    const owner of [
+      "core/features/inbox.ts",
+      "core/features/task-create.ts",
+      "packages/client/task-actions.ts",
+      "packages/client/task-navigation.ts",
+    ]
+  ) {
+    const specs = new Set(
+      browserOwnership([owner]).flatMap(({ specs }) => specs),
+    );
+    for (
+      const spec of [
+        "behavior/sessions/task-create.spec.ts",
+        "behavior/sessions/task-members.spec.ts",
+        "behavior/transport/operation-error-toasts.spec.ts",
+        "behavior/transport/ownership.spec.ts",
+        "behavior/transport/readiness.spec.ts",
+        "contracts/transport/feedback.spec.ts",
+      ]
+    ) assert(specs.has(`tests/browser/${spec}`), `${owner}: missing ${spec}`);
+  }
+});
