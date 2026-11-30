@@ -403,9 +403,31 @@ S13 (`no-unbound-visual`) blocks in both modes. Reachability rails, connection
 lamps, the Work extent, composer links and boundary detail affordances need
 their publication on every rendered branch. A literal paint state, cast or
 `idle` fallback is not a fact. Keep paired fixtures for a guarded fact and its
-missing-input mutant; the staged check also exercises import aliases. The two
-named pending exceptions are only the unchanged PaneHero field and takeover
-sweep in 2.189's open questions (#7 and #9).
+missing-input mutant; the staged check also exercises import aliases.
+
+Pending exceptions for **user review 2.189** (no file or component ignore):
+
+- #2 `updateHeaderRing`: `ServerCheck.tsx` / `ServerCheck`, update header
+  `ConnectionLight`; ordinary update ring paint in `ConnectionLight.css`.
+- #4 `serverReadoutFrame`: `ServerCheck.tsx`, update fallback
+  `otk-server-check-screen` with `otk-server-check-count`, and the check count
+  slot in `ReachabilityReadout`. Neither permits a rail on updates.
+- #7 `paneHeroRestFieldQuestion7`: `PaneHero.tsx` / `PaneHero`,
+  `<DotSignal moving={props.signal === "loading"} field />`.
+- #8 `paneHeroContextQuestion8`: `PaneHero.tsx` / `PaneHero`,
+  `p.otk-pane-hero-context` rendering `props.context` even when blank.
+- #9 `takeoverSweepQuestion9`: `TakeoverHeader.tsx` / `TakeoverHeader`,
+  `<DotRail class="otk-takeover-signal" state="running" sweep />`.
+- #10 `workTimeBarQuestion10`: `WorkRunList.tsx` / `WorkRow`,
+  `<WorkTimeBar extent={timing()?.extent} />`.
+- #12 `commandMenuRulesQuestion12`: `CommandMenu.tsx` / `CommandMenu`, the two
+  `hr[role=separator]` mounts under `index > 0` and `row().separator`.
+- #14 `terminalCreateQuestion14`: `features/terminal/Terminal.tsx` / `Terminal`,
+  `ActionButton action={create}` in the header and `otk-terminal-empty-action`
+  in the empty body.
+
+Only #7, #9 and #10 need source-lint allowances; the others document retained
+rendering rather than switch off a check.
 
 See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
 for the repo-local installer and report command.
