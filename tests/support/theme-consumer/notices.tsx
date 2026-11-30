@@ -11,6 +11,7 @@ import {
 } from "@otk/client";
 import type { Message, Preferences } from "@otk/protocol";
 import {
+  bindSessionPresentation,
   CommandProvider,
   type SessionPorts,
   SessionProvider,
@@ -136,6 +137,15 @@ export default function Notices(props: { prefs: Preferences }) {
       : undefined;
     for (const listener of listeners) listener();
   };
+  const presentation = bindSessionPresentation({
+    rollback,
+    feedback: ports.feedback,
+    retry: () => Promise.resolve(),
+    failures: () => ({
+      target: { sidecarId: "local", sessionID: "tstv1-theme-notice" },
+      transcript: { messageIDs: [] },
+    }),
+  });
   return (
     <CommandProvider
       commands={notices.commands}
@@ -193,7 +203,7 @@ export default function Notices(props: { prefs: Preferences }) {
             activity={() => ({ running: false, unstarted: 0 })}
             onStop={() => Promise.resolve()}
             onOlder={() => Promise.resolve()}
-            onRetry={() => Promise.resolve()}
+            presentation={presentation}
             rollback={rollback}
           />
         </SessionProvider>
