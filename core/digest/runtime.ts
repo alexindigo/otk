@@ -119,12 +119,14 @@ export function bindInstanceDigests(
   signal = new AbortController().signal,
 ) {
   const bridges = new Map<string, DigestBridge>();
-  for (const instance of instances.values()) {
+  const add = (instance: InstanceRuntime) => {
     const digest = instance.digest;
-    if (!digest) continue;
+    if (!digest) return;
     digest.bindIndex(index.scoped(ownership.scope(instance.publication())));
     bridges.set(instance.descriptor.id, digest.bridge);
-  }
+  };
+  for (const instance of instances.values()) add(instance);
+  const close = instances.onAdd(add);
   // Legacy cold links and retained references may predate durable ownership.
   // In a singleton the sole native inventory can prove them; multi-instance
   // reads must never probe a guessed owner. No lookup itself claims the ID.
@@ -149,6 +151,7 @@ export function bindInstanceDigests(
   }
   return {
     bridges,
+    close,
     owner,
     attention: (id: string) => digestFor(id)?.attention(id),
     async hydrate(ids: readonly string[], signal?: AbortSignal) {
@@ -156,7 +159,7 @@ export function bindInstanceDigests(
       for (const id of ids) {
         const key = owner(id);
         const instance = key === undefined ? undefined : instances.get(key);
-        if (!instance?.harness.core.hydrate) continue;
+        if (!instance?.serving || !instance.harness.core.hydrate) continue;
         const group = groups.get(instance);
         if (group) group.push(id);
         else groups.set(instance, [id]);

@@ -17,11 +17,14 @@ import {
   createDockerProfile,
   dockerConfigForProfile,
   dockerPaths,
+  loadDockerProfile,
+  recordedDockerProfiles,
   SHIPPED_TEMPLATE,
 } from "@otk/harness-opencode-docker";
 import type { HarnessSink } from "@otk/harness";
 import { TerminalSocket } from "@otk/client";
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import { dirname, join } from "@std/path";
 import { stringify } from "@std/toml";
 import { FakeLlm } from "../support/fake-llm.ts";
@@ -35,9 +38,293 @@ import { resources, tempDir, withResources } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 import type { TerminalInfo } from "@otk/protocol";
 import { verifyProviderRelay } from "./provider-relay.ts";
+import { SidecarTest } from "../support/sidecar.ts";
+import { OpencodeV2Test } from "../support/opencode-v2.ts";
+
+Deno.test("One OTK serves host and two container programs on one checkout", () =>
+  withResources("multi-harness docker lifetime", async () => {
+    assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+    const links = await new Deno.Command("ip", {
+      args: ["-o", "-4", "addr", "show", "scope", "global"],
+    }).output();
+    const lan = new TextDecoder().decode(links.stdout).match(
+      /\binet (10\.\d+\.\d+\.\d+)\//,
+    )?.[1];
+    assert(lan);
+    const hostModel = new FakeLlm(), model = new FakeLlm(lan);
+    const native = await OpencodeV2Test.start(hostModel);
+    const project = native.directory;
+    // Native discovery has already captured its private state and DB. Both
+    // Podman callers must use the guest's actual rootless store; this fixture
+    // owns only its installation-labeled containers and profile directories.
+    const environment = Deno.env.toObject();
+    const home = environment.HOME!;
+    native.discoveryEnv.HOME = home;
+    native.discoveryEnv.XDG_DATA_HOME = environment.XDG_DATA_HOME ||
+      join(home, ".local/share");
+    const config = join(
+      environment.XDG_CONFIG_HOME || join(home, ".config"),
+      "otk/templates",
+    );
+    const shared = join(native.root, "container-config");
+    await Deno.mkdir(config, { recursive: true });
+    await Deno.mkdir(shared);
+    const overlay = join(shared, "overlay.json");
+    await Deno.writeTextFile(
+      overlay,
+      JSON.stringify({
+        model: "fake/scripted",
+        providers: {
+          fake: {
+            package: "aisdk:@ai-sdk/openai-compatible",
+            settings: {
+              baseURL: `http://${lan}:${model.port}/v1`,
+              apiKey: "fixture",
+            },
+            models: { scripted: { name: "scripted" } },
+          },
+        },
+      }),
+    );
+    const { claude: _claude, ...template } = SHIPPED_TEMPLATE;
+    const templateName = `many-${crypto.randomUUID()}`;
+    const templateFile = join(config, `${templateName}.toml`);
+    await Deno.writeTextFile(
+      templateFile,
+      stringify({
+        ...template,
+        name: templateName,
+        mounts: [project, shared],
+        shared: [],
+        opencode_config: overlay,
+      }),
+      { createNew: true },
+    );
+    resources().defer(
+      "remove the test's unique template",
+      () => Deno.remove(templateFile),
+    );
+    const app = await SidecarTest.start(native, {}, { container: true });
+    const install = createHash("sha256").update(app.statePath).digest("hex");
+    const podman = dockerPodman;
+    const containerIDs = async () =>
+      (await podman(
+        "ps",
+        "-aq",
+        "--no-trunc",
+        "--filter",
+        `label=otk.install=${install}`,
+      )).split("\n").filter(Boolean);
+    assertEquals(await containerIDs(), []);
+    resources().defer("remove test-owned containers", async () => {
+      await app.stop();
+      const profiles = await recordedDockerProfiles(
+        app.statePath,
+        environment,
+        () => {},
+      );
+      for (const id of await containerIDs()) {
+        const labels = JSON.parse(
+          await podman("inspect", "--format", "{{json .Config.Labels}}", id),
+        );
+        const profile = await loadDockerProfile(
+          labels["otk.instance"],
+          app.statePath,
+          environment,
+        );
+        assertEquals(labels["otk.install"], profile.install);
+        assertEquals(labels["otk.data"], profile.dataDir);
+        await podman("rm", "-f", id);
+      }
+      assertEquals(await containerIDs(), []);
+      for (const profile of profiles) {
+        await Deno.remove(profile.dataDir, { recursive: true });
+      }
+    }, 30_000);
+    const connect = async () => {
+      const ws = new WsClient(app.url);
+      await ws.connect(project);
+      return ws;
+    };
+    let ws = await connect();
+    const create = async (title: string) => {
+      const result = await ws.rpc<ContentSession>("session.create", {
+        directory: project,
+        title,
+      });
+      const page = await ws.rpc<MessagePage>("session.messages", {
+        sessionID: result.id,
+      });
+      assertEquals(page.session.id, result.id);
+      return page.session;
+    };
+    const host = await create("Host root");
+    assertEquals(host.owner, "host");
+    const frame = await ws.wait((f) =>
+      f.t === "projects.order" &&
+      f.projects.some((item) => item.directories.includes(project))
+    );
+    assert(frame.t === "projects.order");
+    const projectID = frame.projects.find((item) =>
+      item.directories.includes(project)
+    )!.id;
+    const makeProgram = async (name: string) => {
+      const { id } = await ws.rpc<{ id: string }>("programs.create", { name });
+      await ws.rpc("execution.set", {
+        scope: { kind: "program", id },
+        mode: "container",
+        template: templateName,
+      });
+      return id;
+    };
+    const left = await makeProgram("Left"), right = await makeProgram("Right");
+    const assign = (program: string) =>
+      ws.rpc("programs.assign", { project: projectID, program });
+    await assign(left);
+    assertEquals(await containerIDs(), []);
+    const [one, parallel] = await Promise.all([
+      create("Left root"),
+      create("Left parallel root"),
+    ]);
+    assert(one.owner && one.owner !== "host");
+    assertEquals(parallel.owner, one.owner);
+    assertEquals((await containerIDs()).length, 1);
+    const prompt = (sessionID: string, token: string) =>
+      ws.rpc("session.prompt", {
+        sessionID,
+        mode: "normal",
+        parts: [{ kind: "text", text: token }],
+        model: { provider: "fake", model: "scripted" },
+      });
+    const transcript = (sessionID: string, token: string) =>
+      waitFor(
+        () => ws.rpc<MessagePage>("session.messages", { sessionID }),
+        ({ items }) => JSON.stringify(items).includes(token),
+        60_000,
+      );
+    model.queue({
+      forPrompt: "moving project",
+      chunks: ["left-finished"],
+      delay: 4000,
+    });
+    await prompt(one.id, "moving project");
+    await waitFor(() => model.active, (n) => n > 0, 30_000);
+    await assign(right);
+    const two = await create("Right root");
+    assert(two.owner && two.owner !== "host" && two.owner !== one.owner);
+    await transcript(one.id, "left-finished");
+    model.queue({ forPrompt: "right prompt", chunks: ["right-finished"] });
+    hostModel.queue({ forPrompt: "host prompt", chunks: ["host-finished"] });
+    await prompt(two.id, "right prompt");
+    await prompt(host.id, "host prompt");
+    await transcript(two.id, "right-finished");
+    await transcript(host.id, "host-finished");
+    const oneTerminal = await verifyTerminal(
+      app.url,
+      ws,
+      one.id,
+      project,
+      `otk-oc-${one.owner}`,
+    );
+    const twoTerminal = await verifyTerminal(
+      app.url,
+      ws,
+      two.id,
+      project,
+      `otk-oc-${two.owner}`,
+    );
+    assertEquals(oneTerminal.instance, one.owner);
+    assertEquals(twoTerminal.instance, two.owner);
+    assert(
+      !(await ws.rpc<TerminalInfo[]>("terminal.list", { sessionID: one.id }))
+        .some(({ id }) => id === twoTerminal.id),
+    );
+    const started = (id: string) =>
+      podman("inspect", "--format", "{{.Id}} {{.State.StartedAt}}", id);
+    const leftBefore = await started(`otk-oc-${one.owner}`);
+    const rightBefore = await started(`otk-oc-${two.owner}`);
+    await podman("kill", `otk-oc-${one.owner}`);
+    await transcript(two.id, "right-finished");
+    await transcript(host.id, "host-finished");
+    await waitFor(() => started(`otk-oc-${one.owner}`), (value) =>
+      value !== leftBefore, 30_000);
+    await transcript(one.id, "left-finished");
+    assertEquals(await started(`otk-oc-${two.owner}`), rightBefore);
+    const before = await Promise.all((await containerIDs()).map(started));
+    await ws.close();
+    await app.restart(async () => {
+      assertEquals(app.process.exitCode, 0, app.log);
+      for (const id of [one.owner!, two.owner!]) {
+        const profile = await loadDockerProfile(id, app.statePath, environment);
+        const { activeServiceFile } = dockerPaths(
+          dockerConfigForProfile(profile, environment),
+        );
+        await assertRejects(() =>
+          Deno.stat(activeServiceFile), Deno.errors.NotFound);
+      }
+      assertEquals(
+        (await Promise.all((await containerIDs()).map(started))).sort(),
+        [...before].sort(),
+      );
+    });
+    ws = await connect();
+    assertEquals(
+      (await Promise.all((await containerIDs()).map(started))).sort(),
+      before.sort(),
+    );
+    await transcript(one.id, "left-finished");
+    await transcript(two.id, "right-finished");
+    await transcript(host.id, "host-finished");
+    await ws.close();
+  }));
 
 Deno.test("Providers sign in over real callbacks in isolated Podman and host mode", () =>
   withResources("provider relay browser", verifyProviderRelay));
+
+Deno.test("Saved Other container policy and passive views do not run Podman containers", () =>
+  withResources("passive startup with saved Other policy", async () => {
+    const project = await tempDir("passive-container-policy-");
+    const before = new Date().toISOString();
+    // One enabled Other row, with no launch/profile history, as in the
+    // settings replay. No create, resume, or Start intent is sent here.
+    const { app, list } = await dockerSidecar(
+      new FakeLlm(),
+      project,
+      true,
+      false,
+    );
+    const ws = new WsClient(app.url);
+    await ws.connect(project);
+    assertEquals(
+      (await fetch(app.url + "/api/health").then((r) => r.json())).ok,
+      true,
+    );
+    const settings = await ws.rpc<{ desired: { mode: string } }>(
+      "execution.get",
+      { scope: { kind: "other", id: "other" } },
+    );
+    assertEquals(settings.desired.mode, "container");
+    await ws.close();
+    const events = await dockerPodman(
+      "events",
+      "--stream=false",
+      "--since",
+      before,
+      "--filter",
+      "type=container",
+      "--filter",
+      "label=otk.instance",
+      "--filter",
+      "event=create",
+      "--format",
+      "{{.ID}}",
+    );
+    assertEquals(events, "", "Passive startup must not execute podman run");
+    assertEquals(await list(), "");
+    console.log(
+      "Saved Other container policy, welcome and passive reads: 0 Podman container creations",
+    );
+  }));
 
 Deno.test("Two profiles from one template launch together on distinct published ports", () =>
   withResources("parallel Docker profiles", async () => {
@@ -171,7 +458,7 @@ async function assertOwner(path: string, uid: number) {
   }
 }
 
-Deno.test("Other starts the container on restart with live shared config and private retained history", () =>
+Deno.test("Other starts on explicit use with live shared config and private retained history", () =>
   withResources("rootless Docker sidecar", async () => {
     assertEquals(
       await dockerPodman("info", "--format", "{{.Host.Security.Rootless}}"),
@@ -238,9 +525,11 @@ Deno.test("Other starts the container on restart with live shared config and pri
       enabled: boolean,
       template = templateName,
     ) =>
-      a.app.restart(() => {
+      a.app.restart(async () => {
         storeContainer(a.app.statePath, enabled, template);
-        return Promise.resolve();
+        if (enabled && template === templateName) {
+          assert((await a.bind()).success);
+        }
       });
     assertEquals((await health()).harness.kind, "opencode-v1");
     assertEquals(await a.list(), "");
@@ -252,12 +541,23 @@ Deno.test("Other starts the container on restart with live shared config and pri
       () => Deno.remove(service),
     );
     await set(true);
+    {
+      const starter = new WsClient(a.app.url);
+      await starter.connect(project);
+      await starter.rpc("programs.container.start", { program: "other" });
+      await starter.close();
+    }
     await verifyWrapper(a.name, service, sentinel);
     async function connect(url: string) {
       const client = new WsClient(url);
       await client.connect(project);
       await client.wait((value) =>
-        value.t === "harness" && value.state === "connected"
+        value.t === "welcome" &&
+          value.roster?.instances.some(({ id, status }) =>
+            id === "other" && status === "connected"
+          ) ||
+        value.t === "harness" && value.target?.id === "other" &&
+          value.target.status === "connected"
       );
       return client;
     }
@@ -300,10 +600,7 @@ Deno.test("Other starts the container on restart with live shared config and pri
         60_000,
       );
     }
-    assertEquals((await health()).harness, {
-      kind: "opencode-in-docker",
-      version: "2.2.6",
-    });
+    assertEquals((await health()).harness.kind, "opencode-v1");
     const original = await (async () => {
       using db = new DatabaseSync(a.db, { readOnly: true });
       assertEquals(
@@ -441,10 +738,12 @@ Deno.test("Other starts the container on restart with live shared config and pri
       () => left.frames.slice(leftOffset),
       (frames) =>
         frames.some((frame) =>
-          frame.t === "harness" && frame.state === "reconnecting"
+          frame.t === "harness" && frame.target?.id === "other" &&
+          frame.target.status === "reconnecting"
         ) &&
         frames.some((frame) =>
-          frame.t === "harness" && frame.state === "connected"
+          frame.t === "harness" && frame.target?.id === "other" &&
+          frame.target.status === "connected"
         ),
       60_000,
     );
@@ -471,6 +770,58 @@ Deno.test("Other starts the container on restart with live shared config and pri
     const registration = join(control, "service.json");
     let registrationBefore = "";
     const currentStartedAt = await inspect(aID, "{{.State.StartedAt}}");
+    const rivalRoot = await tempDir("legacy-other-rival-");
+    await Deno.mkdir(join(rivalRoot, "tmp"));
+    const asRival = () =>
+      SidecarTest.start(
+        {
+          root: rivalRoot,
+          directory: project,
+          db: "",
+          url: "http://127.0.0.1:1",
+        },
+        {},
+        { container: true },
+      );
+    const registrationPath = join(control, "active-service.json");
+    const controlWitness = async () => {
+      const stat = await Deno.stat(registrationPath);
+      return { ino: stat.ino, mtime: stat.mtime };
+    };
+    const witness = await controlWitness();
+    const rival = await asRival();
+    const rivalWS = new WsClient(rival.url);
+    await rivalWS.connect(project);
+    const rivalWelcome = await rivalWS.wait((frame) => frame.t === "welcome");
+    assert(rivalWelcome.t === "welcome");
+    assertEquals(rivalWelcome.roster?.instances.map(({ id }) => id), ["host"]);
+    assert(!(await a.bind(rival.statePath)).success);
+    await rivalWS.close();
+    await rival.stop();
+    assertEquals(await controlWitness(), witness);
+    assertEquals(await inspect(aID, "{{.State.StartedAt}}"), currentStartedAt);
+    const custodyPath = join(control, "custody.json");
+    await Deno.rename(custodyPath, `${custodyPath}.saved`);
+    try {
+      const unbound = await asRival();
+      const unboundWS = new WsClient(unbound.url);
+      await unboundWS.connect(project);
+      const welcome = await unboundWS.wait((frame) => frame.t === "welcome");
+      assert(welcome.t === "welcome");
+      const fact = welcome.roster?.instances.find(({ id }) => id === "other")
+        ?.container;
+      assertEquals(fact?.status, "needs-recovery");
+      assert(fact?.failure?.diagnosticID);
+      await unboundWS.close();
+      await unbound.stop();
+      assertEquals(await controlWitness(), witness);
+      assertEquals(
+        await inspect(aID, "{{.State.StartedAt}}"),
+        currentStartedAt,
+      );
+    } finally {
+      await Deno.rename(`${custodyPath}.saved`, custodyPath);
+    }
     await left.close();
     await a.app.restart(async () => {
       registrationBefore = await Deno.readTextFile(registration);
@@ -571,10 +922,14 @@ Deno.test("Other starts the container on restart with live shared config and pri
     assertEquals(await a.list(), aID);
     await set(true, "missing-template");
     assertEquals((await health()).harness.kind, "opencode-v1");
+    const missing = new WsClient(a.app.url);
+    await missing.connect(project);
+    await assertRejects(() => create(missing, "Must not fall back to host"));
     assertStringIncludes(
       a.app.log,
-      'Container template "missing-template" not found',
+      "Container template missing-template not found",
     );
+    await missing.close();
     assertEquals(await Deno.readTextFile(service), sentinel);
     await a.app.stop();
     await assertOwner(a.privateHome, a.uid);

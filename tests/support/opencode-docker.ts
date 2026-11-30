@@ -5,7 +5,8 @@ import { OtkDb, programsMigrations, ProgramStore } from "@otk/store";
 import { isAbsolute, join } from "@std/path";
 import type { FakeLlm } from "./fake-llm.ts";
 import { resources, tempDir } from "./resources.ts";
-import { SidecarTest } from "./sidecar.ts";
+import { SidecarTest, sourceSidecarArgs } from "./sidecar.ts";
+import { WsClient } from "./ws-client.ts";
 
 export async function dockerPodman(...args: string[]): Promise<string> {
   const value = await runPodman(args);
@@ -67,6 +68,7 @@ export async function dockerSidecar(
   provider: FakeLlm,
   directory: string,
   enabled = true,
+  startLegacy = true,
 ) {
   if (Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE") !== "1") {
     throw new Error(
@@ -180,5 +182,39 @@ export async function dockerSidecar(
         storeContainer(path, enabled, SHIPPED_TEMPLATE.name),
     },
   );
-  return { app, db, cache, name, list, directory, config, privateHome, uid };
+  const bind = async (state = app.statePath) => {
+    await Deno.mkdir(join(data, "otk"), { recursive: true, mode: 0o700 });
+    const bin = Deno.env.get("OTK_TEST_BINARY");
+    return await new Deno.Command(bin ?? Deno.execPath(), {
+      args: [
+        ...(bin ? [] : sourceSidecarArgs(true)),
+        "bind-legacy-other",
+        state,
+      ],
+    }).output();
+  };
+  if (startLegacy && enabled) {
+    await app.restart(async () => {
+      const result = await bind();
+      if (!result.success) {
+        throw new Error(new TextDecoder().decode(result.stderr));
+      }
+    });
+    const ws = new WsClient(app.url);
+    await ws.connect(directory);
+    await ws.rpc("programs.container.start", { program: "other" });
+    await ws.close();
+  }
+  return {
+    app,
+    db,
+    cache,
+    name,
+    list,
+    directory,
+    config,
+    privateHome,
+    uid,
+    bind,
+  };
 }
