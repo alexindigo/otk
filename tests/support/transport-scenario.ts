@@ -63,6 +63,7 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
   let holding = false, entered = false, reads = 0, effects = 0;
   let shellReceipt: unknown;
   let clockAborts = 0, stripped = 0, permissionAcceptedAt: number | undefined;
+  let returnedAssistantPoints = 0;
   // transport-stall: open native event streams, and those currently stalled.
   // A stall keeps the socket open and forwards no bytes; later streams flow.
   const streams = new Set<() => void>();
@@ -235,6 +236,9 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
               if (holding) clockAborts++;
             }, { once: true });
             if (holding) await held.promise;
+            if (oc.kind !== "opencode-v1" && !request.signal.aborted) {
+              returnedAssistantPoints++;
+            }
           }
           if (url.pathname === "/global/event" && response.body) {
             let pending = "";
@@ -315,6 +319,8 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       shellReceipt,
       clockAborts,
       stripped,
+      assistantMessages: [...assistantMessages],
+      returnedAssistantPoints,
       permissionAcceptedAt,
       opened,
       stalls,

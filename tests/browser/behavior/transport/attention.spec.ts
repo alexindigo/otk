@@ -148,8 +148,8 @@ test.describe("independent enrichment", () => {
     );
     await promptBox(page).press("Enter");
     if (v2) {
-      // V2 carries the persisted output clock on step.streamed: no optional
-      // point-message enrichment should be acquired at all.
+      // V2 carries the persisted output clock on step.streamed, independently
+      // of any point read.
       await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
         "A terminal source stays complete.",
       );
@@ -180,12 +180,14 @@ test.describe("independent enrichment", () => {
       "data-status",
       "busy",
     );
+    // Native can publish either a generic summary or structured shell detail.
+    // Both must show the exact command in B's pending-permission surface.
+    const command = second.getByRole("region", { name: "Pending permission" })
+      .getByText("echo independent-b", { exact: true });
     await expect(second.locator(".otk-messages")).toContainText(
       "B source is visible while A waits.",
     );
-    await expect(second.locator(".otk-permission-command")).toHaveText(
-      "echo independent-b",
-    );
+    await expect(command).toBeVisible();
     await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
       "A terminal source stays complete.",
     );
@@ -204,9 +206,7 @@ test.describe("independent enrichment", () => {
     await throughDuration(
       Math.max(0, 40_000 - (performance.now() - heldAt)),
       async () => {
-        await expect(second.locator(".otk-permission-command")).toHaveText(
-          "echo independent-b",
-        );
+        await expect(command).toBeVisible();
         expect(
           (await state.observe<{ transport: { holding: boolean } }>()).transport
             .holding,
@@ -221,26 +221,33 @@ test.describe("independent enrichment", () => {
           reads: number;
           clockAborts: number;
           stripped: number;
+          assistantMessages: string[];
+          returnedAssistantPoints: number;
           permissionAcceptedAt?: number;
         };
       }
     >();
     if (v2) {
-      expect(transport.entered).toBe(false);
       expect(transport.stripped).toBe(0);
-      expect(transport.clockAborts).toBe(0);
-      expect(transport.reads).toBe(0);
+      // V2 history reconcile may read an acquired assistant point when head
+      // changes (Transcript.check). Keep withholding those bodies. Neither
+      // the live clock nor B's permission may depend on their return.
+      expect(transport.holding).toBe(true);
+      expect(transport.returnedAssistantPoints).toBe(0);
       const native = await state.native<
-        { info: { role: string; time: { streamed?: number } } }[]
+        { info: { id: string; role: string; time: { streamed?: number } } }[]
       >(`/session/${a.id}/message`);
-      const clock = native.find((row) =>
-        row.info.role === "assistant"
-      )!.info.time.streamed;
+      const assistant = native.find((row) => row.info.role === "assistant")!
+        .info;
+      expect(transport.assistantMessages).toContain(assistant.id);
+      const clock = assistant.time.streamed;
       expect(clock).toBeGreaterThan(0);
-      expect(frames.received.some((frame) =>
-        frame.t === "content" && frame.sessionID === a.id &&
-        JSON.stringify(frame.event).includes(`"lastOutput":${clock}`)
-      )).toBe(true);
+      expect(
+        frames.received.some((frame) =>
+          frame.t === "content" && frame.sessionID === a.id &&
+          JSON.stringify(frame.event).includes(`"lastOutput":${clock}`)
+        ),
+      ).toBe(true);
     } else {
       expect(transport.entered).toBe(true);
       expect(transport.stripped).toBeGreaterThan(0);
