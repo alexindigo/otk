@@ -672,9 +672,10 @@ export async function collections456(input: Inputs) {
             "rgb(18, 171, 239)",
           );
         const reviewerSettings = await composerSettings(page);
+        // 2.194 publishes the source of explicit agent and model choices.
         const labels = [
-          "Agent: Reviewer",
-          "Model: Second fixture provider Scripted with variants",
+          "Agent: Reviewer (Draft choice)",
+          "Model: Second fixture provider Scripted with variants (Draft choice)",
           "Variant: High",
         ];
         for (const [i, picker] of reviewerSettings.pickers.entries()) {
@@ -1034,7 +1035,7 @@ export async function collections456(input: Inputs) {
         );
         await expect(reloaded.pickers[2]).not.toHaveClass(/is-applied/);
         await expect(reloaded.pickers[0])
-          .toHaveAttribute("aria-label", "Agent: Reviewer");
+          .toHaveAttribute("aria-label", "Agent: Reviewer (Draft choice)");
         await reloaded.close();
         for (
           const [agent, label, choice] of [["plan", "Plan", "Low"], [
