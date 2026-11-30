@@ -144,7 +144,7 @@ export function applicationNotifications(input: {
   const receiptsByOccurrence = new Map<string, Note>();
   const recovery = new Map<string, NonNullable<OperationReport["recover"]>>();
   const localReceipts = new WeakSet<object>();
-  const report: OperationReportPort = (value) => {
+  const report: OperationReportPort = (value: OperationReport) => {
     const { cause } = value;
     const object = cause !== null && typeof cause === "object"
       ? cause
@@ -166,8 +166,8 @@ export function applicationNotifications(input: {
       session: target.sessionID ?? "",
     }, target);
     const failure = notificationFailure(note);
-    if (failure?.details && !previous) {
-      reportOperationDiagnostic(failure.value, failure.details);
+    if (failure && !previous) {
+      reportOperationDiagnostic(failure.value, value);
     }
     const record = failure?.value.facts?.record;
     const reveal = record && target?.sessionID && input.revealRecord

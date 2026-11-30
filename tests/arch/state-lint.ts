@@ -326,6 +326,27 @@ function scan(
     if (fn) handlers.add(fn);
   };
   for (const n of s.all) {
+    if (call(n)) {
+      const origin = s.importOrigin(n.callee);
+      if (
+        origin?.module === "@otk/client" && !origin.keys.length &&
+        origin.name === "reportOperationDiagnostic" &&
+        (!inOwner(
+          n,
+          "packages/ui/shell/notifications.ts",
+          "applicationNotifications",
+        ) ||
+          !n.arguments[1] || !ownsType(s, n.arguments[1], /^OperationReport$/))
+      ) {
+        emit(
+          "S8",
+          n,
+          "Publish the captured operation report, not rendered failure details.",
+          "reportOperationDiagnostic",
+          "operation publication port",
+        );
+      }
+    }
     if (
       n.type === "NewExpression" && s.global(n.callee) === "Notification" &&
       !inOwner(n, "packages/ui/features/notify/os.ts", "registerOsChannel")
