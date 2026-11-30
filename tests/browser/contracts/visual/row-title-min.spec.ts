@@ -62,7 +62,7 @@ const registry = [
     id: "R7",
     row: ".otk-composer-activity-line",
     title: ".otk-composer-task, .otk-composer-destination",
-    meta: ".otk-composer-live-slot > :not([hidden])",
+    meta: ".otk-composer-live-controls > button:not([hidden])",
   },
   {
     id: "R8",

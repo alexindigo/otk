@@ -80,7 +80,7 @@ export default function ComposerTakeovers(
               tabindex={-1}
               ref={(region) => activity = region}
             >
-              <div class={`otk-composer-activity-line ${POPOVER_BOUNDS}`}>
+              <div class={["otk-composer-activity-line", POPOVER_BOUNDS]}>
                 <div class="otk-composer-route">
                   <span
                     class="otk-composer-target"
@@ -105,30 +105,34 @@ export default function ComposerTakeovers(
                       {target().session}
                     </ChromeMeta>
                   </span>
-                  <LiveLink state={link()} />
                 </div>
-                <span class="otk-composer-live-slot">
-                  <Subagents
-                    task={trail()?.task}
-                    helpers={helpers()}
-                    current={session.sessionID()}
-                    entities={entities()}
-                    owner={session.liveWork}
-                    focusHome={focusHome}
-                    title={title}
-                    agent={(id) => session.entry(id)?.agent}
-                    openAction={(id) =>
-                      sessionSelectionControl(commands, {
-                        sidecarId: session.failureTarget?.().sidecarId ?? "",
-                        sessionID: id,
-                      }, title(id))}
-                  />
-                  <LiveWork
-                    shells={shells()}
-                    sessionID={session.sessionID()}
-                    focusHome={focusHome}
-                  />
-                </span>
+                <div class="otk-composer-live-slot">
+                  <div class="otk-composer-activity-rail">
+                    <LiveLink state={link()} />
+                  </div>
+                  <div class="otk-composer-live-controls">
+                    <Subagents
+                      task={trail()?.task}
+                      helpers={helpers()}
+                      current={session.sessionID()}
+                      entities={entities()}
+                      owner={session.liveWork}
+                      focusHome={focusHome}
+                      title={title}
+                      agent={(id) => session.entry(id)?.agent}
+                      openAction={(id) =>
+                        sessionSelectionControl(commands, {
+                          sidecarId: session.failureTarget?.().sidecarId ?? "",
+                          sessionID: id,
+                        }, title(id))}
+                    />
+                    <LiveWork
+                      shells={shells()}
+                      sessionID={session.sessionID()}
+                      focusHome={focusHome}
+                    />
+                  </div>
+                </div>
               </div>
             </div>
           </div>

@@ -60,18 +60,22 @@
   flex: none;
 }
 .otk-composer-activity-line {
-  display: flex;
+  --composer-route-limit: 60%;
+  display: grid;
+  grid-template-columns: [route] fit-content(var(--composer-route-limit))
+    [live] minmax(0, 1fr);
+  grid-template-rows: auto;
   align-items: center;
   gap: var(--space-3);
   inline-size: 100%;
   min-block-size: calc(var(--control-size) + var(--space-2));
 }
 .otk-composer-route {
+  grid-column: route;
+  grid-row: 1;
   display: flex;
   align-items: center;
-  flex: 1 1 auto;
   min-inline-size: 0;
-  gap: var(--space-3);
 }
 .otk-composer-target {
   flex: 0 1 auto;
@@ -86,15 +90,30 @@
     max-content);
 }
 .otk-composer-live-slot {
-  flex: none;
+  grid-column: live;
+  grid-row: 1;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
-  margin-inline-start: auto;
+  min-block-size: var(--control-size);
+  min-inline-size: 0;
+}
+.otk-composer-activity-rail {
+  display: flex;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  overflow: clip;
+}
+.otk-composer-live-controls {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  min-inline-size: 0;
   gap: var(--space-4);
 }
-.otk-composer-live-slot:empty {
-  display: none;
+.otk-composer-live-controls:not(:empty) {
+  margin-inline-start: var(--space-3);
 }
 .otk-composer-task,
 .otk-composer-destination {
@@ -111,21 +130,20 @@
   container: composer-activity / inline-size;
   flex: none;
 }
-/* Only the pills wrap. The destination and its activity always share a line. */
+/* Give supervision more of the same row as the lane narrows. */
 @container composer-activity (inline-size < 33em) {
   .otk-composer-activity-line {
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
-  }
-  .otk-composer-route {
-    flex-basis: 100%;
+    --composer-route-limit: 45%;
   }
 }
+/* The caption and live controls stay; the decorative connector yields first. */
 @container composer-activity (inline-size < 16em) {
-  .otk-composer-live-slot {
-    max-inline-size: 100%;
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
+  .otk-composer-activity-rail {
+    display: none;
+  }
+  .otk-composer-live-controls {
+    gap: var(--space-2);
+    margin-inline-start: 0;
   }
 }
 .otk-composer-slot {

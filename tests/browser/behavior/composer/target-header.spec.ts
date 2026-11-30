@@ -29,7 +29,7 @@ test("composer.task-target-header-shares-row-with-subagents-in-all-themes", {
   );
   const title = await target.getAttribute("title");
   expect(title).toContain(taskName);
-  const geometry = async (wrap = false) => {
+  const geometry = async () => {
     const box = await target.evaluate((label) => {
       const row = label.closest(".otk-composer-activity-line")!;
       const work = row.querySelector(".otk-subagents-trigger")!;
@@ -53,7 +53,6 @@ test("composer.task-target-header-shares-row-with-subagents-in-all-themes", {
         left: l.left,
         right: l.right,
         workLeft: w.left,
-        lineGap: w.top - l.bottom,
         centerDrift: Math.abs((l.top + l.bottom - w.top - w.bottom) / 2),
         labels,
         title: label.getAttribute("title"),
@@ -61,12 +60,9 @@ test("composer.task-target-header-shares-row-with-subagents-in-all-themes", {
         truncated: labels[0].truncated,
       };
     });
-    expect(box.display).toBe("flex");
-    if (wrap) expect(box.lineGap).toBeGreaterThanOrEqual(0);
-    else {
-      expect(box.right).toBeLessThanOrEqual(box.workLeft);
-      expect(box.centerDrift).toBeLessThanOrEqual(0.5);
-    }
+    expect(box.display).toBe("grid");
+    expect(box.right).toBeLessThanOrEqual(box.workLeft);
+    expect(box.centerDrift).toBeLessThanOrEqual(0.5);
     expect(box.labels).toHaveLength(2);
     for (const label of box.labels) {
       expect(label.whiteSpace).toBe("nowrap");
@@ -100,7 +96,7 @@ test("composer.task-target-header-shares-row-with-subagents-in-all-themes", {
   await page.setViewportSize({ width: 800, height: 800 });
   await expect(page.locator(".otk-project-inbox")).toHaveCSS("width", "360px");
   await expect(page.locator(".otk-right-rail")).toBeVisible();
-  expect((await geometry(true)).truncated).toBe(true);
+  expect((await geometry()).truncated).toBe(true);
   await activity(state, "tstv1-urgent-child", "release");
   // Ending execution is not delivery. The finished helper remains until its
   // parent receives its result, at which point the header loses the control.

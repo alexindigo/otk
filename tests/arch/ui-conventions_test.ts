@@ -509,7 +509,7 @@ const headerFixture = () =>
   new Map([
     [
       "ComposerTakeovers.css",
-      ".otk-composer-live-slot{display:flex;gap:var(--space-4)}",
+      ".otk-composer-live-controls{display:flex;gap:var(--space-4)}",
     ],
     ["LiveCount.css", ".otk-live-count{gap:var(--space-2)}"],
     ["LiveWork.css", ".otk-live-work-trigger{display:flex}"],
@@ -1157,7 +1157,7 @@ Deno.test("UI convention: one composer destination row uses muted nonwrapping me
     css.find((rule) =>
       rule.selector === ".otk-composer-activity-line" && !rule.condition
     )!.declarations;
-  assertEquals(row.get("display"), "flex");
+  assertEquals(row.get("display"), "grid");
   assertEquals(row.get("align-items"), "center");
   const route =
     css.find((rule) =>
@@ -1184,7 +1184,7 @@ Deno.test("UI convention: one composer destination row uses muted nonwrapping me
     css.some((rule) =>
       rule.condition.includes("@container composer-activity") &&
       rule.selector === ".otk-composer-activity-line" &&
-      rule.declarations.get("flex-wrap") === "wrap"
+      rule.declarations.has("--composer-route-limit")
     ),
   );
 });
