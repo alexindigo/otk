@@ -20,6 +20,7 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  Requests,
   requestsMigrations,
   SavedBranches,
   savedBranchesMigrations,
@@ -226,6 +227,7 @@ export async function startApplication(
       digests.discoveryProject,
       undefined,
       options.programContainers,
+      new Requests(store),
     );
     const containers = options.programContainers;
     const desiredFor = (scope: import("./core/placement.ts").PlacementScope) =>

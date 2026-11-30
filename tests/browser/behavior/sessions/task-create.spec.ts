@@ -25,7 +25,7 @@ test("sessions.task-create-receipt-before-publication", {
     await page.locator('dialog button[type="submit"]').click();
     await expect.poll(() => {
       const key = transport.sent.find(({ frame }) =>
-        frame.method === "tasks.create"
+        frame.method === "tasks.createSession"
       )?.frame.ref?.key;
       return !!key &&
         transport.received.some((frame) =>

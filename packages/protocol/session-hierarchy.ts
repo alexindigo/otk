@@ -71,6 +71,7 @@ export interface HierarchySession {
   directory: string;
   parentID?: string;
   projectID?: string;
+  taskCreateMarker?: string;
   hierarchy?: SessionHierarchyNode;
 }
 
@@ -97,6 +98,7 @@ export function projectSessionHierarchy(
     project?(directory: string, repoID: string | undefined, id: string): string;
     followParent?: boolean;
     mandatory?(id: string): boolean;
+    pendingRoot?(root: HierarchySession): boolean;
   } = {},
 ): ReadonlyMap<string, SessionHierarchyNode> {
   const byID = new Map(entries.map((entry) => [entry.id, entry]));
@@ -196,7 +198,10 @@ export function projectSessionHierarchy(
     const owner = family.rootID ? explicit.get(family.rootID) : undefined;
     return [entry.id, {
       ...family,
-      membership: membership(family.rootID, owner),
+      membership: !owner && family.rootID &&
+          options.pendingRoot?.(byID.get(family.rootID)!)
+        ? { kind: "pending" as const }
+        : membership(family.rootID, owner),
       ...(family.rootID
         ? { rootDirectory: byID.get(family.rootID)?.directory }
         : {}),

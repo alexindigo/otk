@@ -190,18 +190,6 @@ export default function ProjectSessions(
       )
       : [];
   });
-  const groupCounts = createMemo(() => {
-    const counts = new Map<string, number>();
-    for (const row of allRows()) {
-      if (
-        row.kind === "session" &&
-        (row.group !== "discovered" || row.depth === 0)
-      ) {
-        counts.set(row.group, (counts.get(row.group) ?? 0) + 1);
-      }
-    }
-    return counts;
-  });
   const tree = createMemo(() => {
     const bindings = new Map<string, DisclosureState>();
     const rows = props.project
@@ -615,7 +603,10 @@ export default function ProjectSessions(
                         path={item().path}
                         hasChildren={item().hasChildren}
                         label={item().row.title}
-                        count={groupCounts().get(group) ?? 0}
+                        count={(() => {
+                          const row = item().row;
+                          return row.kind === "heading" ? row.count ?? 0 : 0;
+                        })()}
                         kind={found
                           ? "discovered"
                           : group

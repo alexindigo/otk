@@ -411,6 +411,15 @@ export interface CoreRequestReceipts {
   "form-replied": { completed: true };
   "form-cancelled": { completed: true };
   "session-created": CreatedSessionReceipt;
+  "task-create-pending": import("./inbox.ts").TaskCreateCorrelation & {
+    directory: string;
+    name?: string;
+    confirmed?: CreatedSessionReceipt;
+  };
+  "task-session-created": {
+    task: import("./inbox.ts").TaskRecord;
+    session: CreatedSessionReceipt;
+  };
   "session-rename-intent": { sessionID: string; title: string };
   "session-boundary-intent": {
     sessionID: string;

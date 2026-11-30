@@ -7,7 +7,12 @@ import type {
   HelperDisposition,
 } from "./entity-state.ts";
 import type { PublicFailure } from "./requests.ts";
+import type { ContentSession } from "./content.ts";
+export type TaskCreateCorrelation =
+  | { kind: "identity"; key: string }
+  | { kind: "marker"; key: string };
 export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
+  "tasks.createSession": { kind: "mutation", pending: "Creating session" },
   "inbox.get": { kind: "read", pending: "Loading projects" },
   "projects.list": { kind: "read", pending: "Loading projects" },
   "projects.add": { kind: "mutation", pending: "Creating project session" },
@@ -375,6 +380,10 @@ export interface InboxRpcMethods {
   "tasks.create": {
     params: { directory: string; name: string; sessions?: string[] };
     result: TaskRecord;
+  };
+  "tasks.createSession": {
+    params: { taskID: string } | { directory: string; name?: string };
+    result: { task: TaskRecord; session: ContentSession };
   };
   "tasks.promote": {
     params: { sessionID: string; name?: string };

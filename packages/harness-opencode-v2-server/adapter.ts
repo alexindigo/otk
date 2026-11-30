@@ -457,6 +457,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     this.capabilities = Object.freeze(capabilities);
     const version = () => this.#version;
     this.core = {
+      reserveSessionID: () => ids.reserve(),
       kind: "opencode-v2-server",
       get version() {
         return version();
@@ -690,6 +691,9 @@ export class OpencodeV2ServerAdapter implements Harness {
         const raw = await client.effect(
           (api) =>
             api.session.create({
+              ...(input.correlation?.kind === "identity"
+                ? { id: ids.decode(input.correlation.key) }
+                : {}),
               ...(parentID === undefined
                 ? { location: { directory: input.directory } }
                 : { parentID }),
