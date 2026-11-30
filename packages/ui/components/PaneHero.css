@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-pane-hero {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template:
+    "context" minmax(var(--line-prose), auto)
+    "title" auto
+    "signal" auto
+    "readout" auto / minmax(0, 1fr);
   padding-inline: var(--composer-content-inset, var(--space-4));
 }
 .otk-pane-hero > * {
@@ -15,10 +19,18 @@
   font-variant-numeric: tabular-nums;
 }
 .otk-pane-hero-title {
+  grid-area: title;
   margin-block-start: var(--space-1);
   font: 600 var(--text-hero)/var(--line-hero) var(--font-ui);
   letter-spacing: -0.015em;
 }
 .otk-pane-hero-signal {
+  grid-area: signal;
   margin-block: var(--space-6) var(--space-4);
+}
+.otk-pane-hero-context {
+  grid-area: context;
+}
+.otk-pane-hero-readout {
+  grid-area: readout;
 }

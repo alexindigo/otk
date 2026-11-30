@@ -36,6 +36,10 @@ test.describe("project catalog", () => {
     const start = rest.getByRole("status");
     const group = page.getByRole("heading", { name: "Discovered" });
 
+    await page.goto(state.url);
+    await expect(hero.getByRole("heading", { name: "Open Terminal Kit" }))
+      .toBeVisible();
+    await expect(hero.locator(".otk-pane-hero-context")).toHaveCount(0);
     await openSession(state, page, session);
     // The catalog can keep indexing after the first list is already reusable.
     await expect(page.locator(".otk-session-loading-row")).toHaveCount(0);
@@ -48,6 +52,7 @@ test.describe("project catalog", () => {
     await expect(hero.getByRole("heading", { name: "empty", exact: true }))
       .toBeVisible();
     await expect(loading.getByRole("status")).toHaveText("Loading sessions...");
+    await expect(hero.locator(".otk-pane-hero-context")).toHaveText(empty);
     await expect(hero.getByRole("button")).toHaveCount(0);
     await expect(group).toHaveCount(0);
     const light = hero.locator(".otk-live-link-light");
@@ -129,6 +134,7 @@ test.describe("project catalog", () => {
     await expect(start).toHaveText(
       "No sessions yet. Start a new session.",
     );
+    await expect(hero.locator(".otk-pane-hero-context")).toHaveText(empty);
     await expect.poll(plays).toEqual([]);
     await expect(field).not.toHaveCSS("background-color", tint);
     for (const [i, { theme, name, width, size }] of settings.entries()) {
