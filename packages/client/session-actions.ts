@@ -15,7 +15,8 @@ import {
   isSessionID,
 } from "@otk/protocol";
 import { sessionEvidence, sessionRunning } from "./entity-state.ts";
-import type { SessionActivity } from "./primary-action.ts";
+import type { ComposerMode, SessionActivity } from "./primary-action.ts";
+import type { CommandAvailability } from "./commands.ts";
 import type { CurrentClient } from "./current.ts";
 import { liveSessionInfo, sessionKey } from "./index.ts";
 import type { PromptChoices } from "./prompt-selection.ts";
@@ -47,6 +48,21 @@ import {
 import { refusedSend, type SendOutcome } from "./send-outcome.ts";
 import { RequestFailure } from "./failures.ts";
 
+export interface DeliveryComposerInput {
+  readonly editable: boolean;
+  readonly normal: boolean;
+  readonly primary: { mode: ComposerMode; available: boolean; reason?: string };
+}
+export interface DeliveryVerdict {
+  readonly target: Pick<Selection, "sidecarId" | "sessionID">;
+  readonly queueHint?: string;
+  readonly steer: CommandAvailability & {
+    readonly visible: boolean;
+    readonly label: string;
+    readonly tooltip: string;
+  };
+}
+
 export interface SessionActions {
   delivery(target: Selection): SessionDelivery;
   dispose(): void;
@@ -77,10 +93,12 @@ export interface SessionActions {
     selection: PromptChoices,
     capture?: DraftSendCapture,
     mode?: PromptDelivery,
-  ): Promise<SendOutcome>;
-  deliveryHint(
     target?: Selection,
-  ): { text: string; steer: boolean } | undefined;
+  ): Promise<SendOutcome>;
+  deliveryVerdict(
+    target: Selection,
+    input: DeliveryComposerInput,
+  ): DeliveryVerdict;
   snapshotSends(): readonly {
     target: Selection;
     sends: readonly SavedSend[];
@@ -332,6 +350,29 @@ export function createSessionActions(o: {
       state.method === "session.compact" &&
       !["succeeded", "failed", "released"].includes(state.phase)
     );
+  const deliveryFacts = (target: Selection) => {
+    const evidence = sessionEvidence(
+      resources.inbox(target.sidecarId).entities,
+      entityKey("session", target.sessionID),
+    );
+    return {
+      run: compacting(target)
+        ? "compacting"
+        : evidence?.nativeRun
+        ? "running"
+        : evidence?.continuation || evidence?.retry
+        ? "continuing"
+        : evidence
+        ? "idle"
+        : "unknown",
+      supportsSteer: () =>
+        resources.advertised(
+          target.sidecarId,
+          "promptDelivery",
+          target.sessionID,
+        ),
+    } as const;
+  };
   const queuePolicy = (
     target: Selection,
     prompt: PromptInput,
@@ -341,9 +382,10 @@ export function createSessionActions(o: {
       if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
         return "unavailable";
       }
+      const { run, supportsSteer } = deliveryFacts(target);
       if (
         !resources.linked(target.sidecarId, target.sessionID) ||
-        compacting(target)
+        run === "compacting"
       ) {
         return "wait";
       }
@@ -352,21 +394,12 @@ export function createSessionActions(o: {
           1 &&
         !resources.declares(target.sidecarId, "prompt", target.sessionID)
       ) return "unavailable";
-      const evidence = sessionEvidence(
-        resources.inbox(target.sidecarId).entities,
-        entityKey("session", target.sessionID),
-      );
-      if (evidence?.nativeRun || evidence?.continuation || evidence?.retry) {
-        return prompt.delivery === "steer" &&
-            resources.advertised(
-              target.sidecarId,
-              "promptDelivery",
-              target.sessionID,
-            )
+      if (run === "running" || run === "continuing") {
+        return prompt.delivery === "steer" && supportsSteer()
           ? "steer"
           : "wait";
       }
-      return evidence ? "runnable" : "unknown";
+      return run === "idle" ? "runnable" : "unknown";
     },
     async missingOnRestore() {
       if (!isSessionID(target.sessionID)) return true;
@@ -447,20 +480,35 @@ export function createSessionActions(o: {
   const publishStop = () => stopChanges.update((state) => state.revision++);
   const actions: SessionActions = {
     delivery,
-    deliveryHint(target = session.state.selection) {
-      if (
-        !target ||
-        !working(target) && !compacting(target) &&
-          !delivery(target).state.unstarted.length
-      ) return;
+    deliveryVerdict(target, { editable, normal, primary }) {
+      const { run, supportsSteer } = deliveryFacts(target);
+      // An offer needs a visible active turn; dispatch may also join its
+      // continuation. Both borrow the same native run and capability facts.
+      const reason = primary.reason ??
+        (!editable || !normal || primary.mode !== "send" || !primary.available
+          ? "Steering requires an editable message"
+          : run !== "running"
+          ? "No active turn to steer"
+          : !supportsSteer()
+          ? "Steering is not supported here"
+          : undefined);
       return {
-        text: "Queues after current work",
-        steer: !compacting(target) && working(target) &&
-          resources.advertised(
-            target.sidecarId,
-            "promptDelivery",
-            target.sessionID,
-          ),
+        target: { sidecarId: target.sidecarId, sessionID: target.sessionID },
+        queueHint: primary.mode === "send" && normal &&
+            (run === "running" || run === "compacting" ||
+              delivery(target).state.unstarted.length)
+          ? "Queues after current work"
+          : undefined,
+        steer: {
+          visible: reason === undefined,
+          ...(reason === undefined ? { available: true } : {
+            available: false,
+            hidden: true,
+            reason,
+          }),
+          label: "Steer",
+          tooltip: "Steers at the next model step",
+        },
       };
     },
     snapshotSends: () =>
@@ -714,9 +762,10 @@ export function createSessionActions(o: {
           },
         ));
     },
-    async prompt(parts, selection, capture, deliveryMode = "queue") {
+    async prompt(parts, selection, capture, deliveryMode = "queue", selected) {
       try {
-        const { selection: target, rpc } = current.context();
+        const target = selected ?? current.context().selection;
+        const { rpc } = resources.sidecars.connection(target.sidecarId);
         const group = new IntentGroup(rpc.intent());
         const intent = group.options("send", target.sessionID).intent!;
         const messageID = pendingMessageID(intent);

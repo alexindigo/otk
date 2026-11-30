@@ -18,6 +18,7 @@ import {
   SessionProvider,
 } from "../../registries/session.tsx";
 import { solidState } from "../../state/binding.ts";
+import { bindSessionPresentation } from "../../state/session-presentation.ts";
 import { useUiRegistries } from "../../registries/context.tsx";
 import { useCommandPorts } from "../../keyboard/context.tsx";
 import "./notice-lifetime.css" with { type: "text" };
@@ -195,6 +196,15 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
     attachments: (parts) => Promise.resolve(parts),
     feedback,
   };
+  const presentation = bindSessionPresentation({
+    rollback,
+    feedback,
+    retry: () => Promise.resolve(),
+    failures: () => ({
+      target: { sidecarId: "local", sessionID: "tstv1-notice" },
+      transcript: { messageIDs: [] },
+    }),
+  });
   return (
     <div class="notice-lifetime-scene" data-restores={restores()}>
       <SessionProvider ports={ports}>
@@ -222,9 +232,9 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
           revert={null}
           busy={false}
           rollback={rollback}
+          presentation={presentation}
           strip={strip()}
           onOlder={() => Promise.resolve()}
-          onRetry={() => Promise.resolve()}
           onDraft={write}
           onPrompt={() => Promise.resolve()}
           activity={() => ({ running: false, unstarted: 0 })}

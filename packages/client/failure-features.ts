@@ -26,6 +26,7 @@ import type {
   FailureTarget,
   PublicFailure,
   RequestMetadataRegistry,
+  SessionErrorState,
 } from "@otk/protocol";
 import {
   createRequestMetadata,
@@ -33,7 +34,9 @@ import {
   MAX_UPLOAD_BYTES,
   publicFailureReason,
 } from "@otk/protocol";
-import { hashFor } from "./session.ts";
+import { hashFor, type Selection } from "./session.ts";
+import type { SessionDelivery } from "./session-delivery.ts";
+import type { TranscriptState } from "./transcript.ts";
 import { sessionTitle } from "./session-title.ts";
 import { projectHash } from "./project-navigation.ts";
 import { folderName } from "./project-names.ts";
@@ -629,6 +632,102 @@ export function placeFailure(
   occupant?: Feedback,
 ): Feedback | undefined {
   return shipped.place(failure, placement, occupant);
+}
+
+export interface SessionFailurePlacement {
+  readonly target: Pick<Selection, "sidecarId" | "sessionID">;
+  readonly composerProgress?: string;
+  readonly composerRecord?: Feedback;
+  readonly takeoverFeedback?: Feedback;
+  readonly sessionRecord?: {
+    feedback: Feedback;
+    revision: number;
+  };
+  /** Neutral availability readouts. The operation's error belongs to Toast. */
+  readonly emptyPage?: Feedback;
+  readonly earlierPage?: Feedback;
+}
+
+/** Place retained native facts once; operations keep their frame reporter. */
+export function sessionFailurePlacement(input: {
+  target: SessionFailurePlacement["target"] & FailureTarget;
+  diagnostics?: SessionErrorState;
+  local?: Feedback;
+  transcript: Pick<TranscriptState, "messageIDs"> & {
+    gaps?: readonly { failure?: FailureValue }[];
+  };
+  pageFailure?: string | FailureValue;
+  delivery?: Pick<SessionDelivery, "ownsFailure"> & {
+    state: Pick<SessionDelivery["state"], "receipts">;
+  };
+  retry?(): void;
+}): SessionFailurePlacement {
+  const { target, diagnostics, local, transcript, pageFailure, delivery } =
+    input;
+  const observations = (diagnostics?.observations ?? []).filter((item) => {
+    if (item.cleared || item.source !== "event" || !item.failure) return false;
+    const { facts, diagnosticID } = item.failure;
+    return (!facts?.target?.sessionID ||
+      facts.target.sessionID === target.sessionID) &&
+      (!facts?.target?.sidecarId ||
+        facts.target.sidecarId === target.sidecarId) &&
+      !delivery?.ownsFailure(diagnosticID);
+  });
+  const hasRecord = (id: string) => transcript.messageIDs.includes(id);
+  const composer = sessionComposerFeedback(
+    diagnostics && {
+      ...diagnostics,
+      observations: observations.filter(({ failure }) =>
+        failure?.code === "native.execution" || !!failure?.facts?.record
+      ),
+    },
+    target,
+    local?.failure || local?.kind === "error" ? undefined : local,
+    hasRecord,
+  );
+  const progress = composer?.kind === "pending" ||
+    composer?.kind === "connection";
+  const observation = observations.find(({ failure }) =>
+    failure?.code === "native.execution" ||
+    failure?.facts?.origin !== "composer" && !!failure?.facts?.record
+  );
+  const failure = observation &&
+      (!composer?.diagnosticID ||
+        composer.diagnosticID !== observation.failure?.diagnosticID)
+    ? sessionFailure(observation, undefined, {
+      actionLabel: "Running session",
+      target,
+    })
+    : undefined;
+  const feedback = failure && placeFailure(failure, {
+    surface: "session",
+    view: target,
+    hasRecord,
+  }, composer);
+  const hasRows = transcript.messageIDs.length > 0;
+  const pageReadout = (description: string): Feedback => ({
+    kind: "info",
+    text: "Messages unavailable",
+    action: input.retry &&
+      { label: "Retry messages", description, run: input.retry },
+  });
+  return {
+    target,
+    composerProgress: progress ? composer.text : undefined,
+    composerRecord: progress ? undefined : composer,
+    takeoverFeedback: composer,
+    sessionRecord: feedback && diagnostics &&
+      { feedback, revision: diagnostics.revision },
+    emptyPage: pageFailure && !hasRows && !delivery?.state.receipts.length
+      ? pageReadout("Missing messages - retry loading the conversation.")
+      : undefined,
+    earlierPage: pageFailure && hasRows &&
+        !transcript.gaps?.some((gap) => gap.failure === pageFailure)
+      ? pageReadout(
+        "Earlier messages - retry loading the previous page of this conversation.",
+      )
+      : undefined,
+  };
 }
 
 /** D74: a run has a short inline witness; the panel owns its full record. */

@@ -8,6 +8,7 @@ import { editorPlaceholders } from "./state-lint-placeholder.ts";
 import { visuals } from "./state-lint-visuals.ts";
 import { catalogAdmission } from "./state-lint-catalog.ts";
 import { taskNavigationContract } from "./state-lint-task-navigation.ts";
+import { sessionOwnerVerdicts } from "./state-lint-owner-verdict.ts";
 import { statusCopy } from "./state-lint-status-copy.ts";
 import {
   helpAdmission,
@@ -45,6 +46,7 @@ const rules = {
   S16: "resource-admission-needs-value",
   S17: "task-navigation-binds-membership",
   S18: "one-captured-task-intent",
+  S19: "bind-owner-verdict",
   S20: "status-copy-has-subject",
 } as const;
 type Rule = keyof typeof rules;
@@ -838,6 +840,14 @@ function scan(
         "presentation copy owner",
       ),
   );
+  sessionOwnerVerdicts(s, (node, operation) =>
+    emit(
+      "S19",
+      node,
+      "Bind the published verdict for the same session identity.",
+      operation,
+      "session delivery / failure placement",
+    ));
   return [...found.values()];
 }
 
@@ -952,6 +962,7 @@ export function report(
     S16: 0,
     S17: 0,
     S18: 0,
+    S19: 0,
     S20: 0,
   });
   const byRule = counts();
@@ -1005,7 +1016,7 @@ export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
   diagnostics.some(({ rule }) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
       rule === "S13" || rule === "S14" || rule === "S15" || rule === "S16" ||
-      rule === "S17" || rule === "S18" || rule === "S20" ||
+      rule === "S17" || rule === "S18" || rule === "S19" || rule === "S20" ||
       rule !== "S10" && current === "fail"
     )
     ? 1
