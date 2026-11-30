@@ -314,6 +314,7 @@ test("composer.v1-cold-model-picker-demands-before-warm-idle", {
     }
     await expect(model).toHaveText("scripted");
     frames.release();
+    await expect(picker.getByRole("combobox")).toBeFocused();
     await expect(picker.locator("[role=option]").first()).toBeVisible();
     await expect(provider).toHaveText("Second fixture provider");
     await expect(model).toHaveText("Scripted with variants");
