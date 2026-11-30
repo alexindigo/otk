@@ -4,6 +4,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { selectionMarks } from "../../pages/selection-marks.ts";
 import { send } from "../../pages/primary-action.ts";
+import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
 
 test.use({ profile: "contract-messages-public-ui" });
 test(
@@ -48,7 +49,11 @@ test("composer.public-ui-sync-async-paste-drop-refusals-retain-input", {
         );
       }, kind);
       await expect(alert).toHaveCount(1);
-      await expect(alert).toContainText("OTK has no further details");
+      await expectBrowserOperationDiagnostic(
+        page,
+        "Using the composer failed",
+        `${mode === "sync" ? "Synchronous" : "Asynchronous"} ${kind} refusal`,
+      );
       await expect(prompt.getByRole("alert")).toHaveCount(0);
       await expectPrompt(page, "Retain this unsent input");
     }
