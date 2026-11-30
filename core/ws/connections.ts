@@ -268,7 +268,12 @@ export class Connections {
       label: descriptor.label ?? descriptor.id,
       kind: descriptor.kind,
       version: harness.core.version,
-      status: instance.connectionState,
+      status: !instance.container || instance.container.status === "running"
+        ? instance.connectionState
+        : instance.container.status === "starting"
+        ? "connecting"
+        : "reconnecting",
+      ...(instance.container ? { container: instance.container } : {}),
       ...(harness.capabilities.providers
         ? { providerGeneration: instance.providerGeneration }
         : {}),
@@ -571,9 +576,12 @@ export class Connections {
               ? {
                 roster: {
                   default: registry.default.descriptor.id,
-                  instances: [...registry.values()].map((instance) =>
-                    this.#describe(instance)
-                  ),
+                  instances: [
+                    ...[...registry.values()].map((instance) =>
+                      this.#describe(instance)
+                    ),
+                    ...registry.unavailable.values(),
+                  ],
                 },
               }
               : {}),

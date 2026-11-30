@@ -68,8 +68,10 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       }
       return input;
     },
-    handler: (ctx, input) => {
-      const target = ctx.sessionTarget(input.sessionID);
+    handler: async (ctx, input) => {
+      const target = ctx.prepareSessionTarget
+        ? await ctx.prepareSessionTarget(input.sessionID, ctx.execution)
+        : ctx.sessionTarget(input.sessionID);
       const port = capability(target, "prompt");
       return sessionEffect(ctx, target, input.sessionID, async (operation) => {
         return await port.prompt(input, operation) ?? null;

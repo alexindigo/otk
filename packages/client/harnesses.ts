@@ -66,7 +66,11 @@ export function updateHarnesses(
     status: frame.state,
     containerTerminal: frame.containerTerminal,
   };
-  if (!instance(roster, target.id)) return roster;
+  if (!instance(roster, target.id)) {
+    return target.id && frame.target
+      ? { ...roster, instances: [...roster.instances, target] }
+      : roster;
+  }
   return {
     ...roster,
     instances: roster.instances.map((value) =>

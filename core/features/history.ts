@@ -111,7 +111,8 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       }
       const readers = targets.flatMap((target) => {
         const history = target.harness.capabilities.history;
-        return history && target.sessionAdmission!.active()
+        return history && target.available !== false &&
+            target.sessionAdmission!.active()
           ? [
             async () =>
               (await history.listHistory(signal, directory)).map((entry) =>

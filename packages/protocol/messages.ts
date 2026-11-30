@@ -37,6 +37,11 @@ export interface HarnessInstance {
   version: string;
   label: string;
   status: HarnessState;
+  container?: {
+    status: import("./programs.ts").ProgramContainerStatus;
+    failure?: import("./requests.ts").PublicFailure;
+    existingSessionsOnly?: boolean;
+  };
   capabilities: readonly CapabilityName[];
   containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
   /** Changes when the instance is replaced or reconnects to its native service. */

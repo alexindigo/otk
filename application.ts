@@ -176,12 +176,11 @@ export async function startApplication(
       options.signal,
     );
     if (digests.bridges.size) sources.push(digestProgressSource(digests));
+    sources.push({ listen: () => () => {}, close: digests.close });
     const backend = instance.harness;
     const requestHandles = new RequestHandles(instances);
-    if (requestHandles.qualified) {
-      index.requestID = (session, kind, id) =>
-        requestHandles.observedID(index.sessionInstance(session), kind, id);
-    }
+    index.requestID = (session, kind, id) =>
+      requestHandles.observedID(index.sessionInstance(session), kind, id);
     options.signal?.throwIfAborted();
     for (const upgrade of options.upgrades ?? []) {
       const owner = instances.get(upgrade.owner);
@@ -192,9 +191,12 @@ export async function startApplication(
       await upgrade.run(store, owner);
       options.signal?.throwIfAborted();
     }
-    backend.storage?.(
-      new PluginStore(store).scopeInstance(instance.descriptor),
-    );
+    const pluginStorage = new PluginStore(store);
+    const installStorage = (owner: typeof instance) =>
+      owner.harness.storage?.(pluginStorage.scopeInstance(owner.descriptor));
+    for (const owner of instances.values()) installStorage(owner);
+    const stopStorage = instances.onAdd(installStorage);
+    sources.push({ listen: () => () => {}, close: stopStorage });
     options.signal?.throwIfAborted();
     const prefs = new Prefs(store, prefsOptions);
     const rpc = new RpcRegistry(
@@ -225,18 +227,46 @@ export async function startApplication(
       undefined,
       options.programContainers,
     );
+    const containers = options.programContainers;
+    const desiredFor = (scope: import("./core/placement.ts").PlacementScope) =>
+      inbox.programs?.desiredExecution(principal(), scope);
     rpc.bindSessions(
       instances,
       ownership,
       new PlacementResolver(
         instance.descriptor.id,
         (scope) => {
-          const desired = inbox.programs?.desiredExecution(principal(), scope);
+          const desired = desiredFor(scope);
           if (desired?.mode === "host") return "host";
-          if (desired) return options.programContainers?.instanceFor(desired);
+          if (desired) {
+            return containers?.instanceFor(desired) ??
+              (containers?.configured() ? "unavailable-placement" : undefined);
+          }
         },
-        (id) => !!instances.get(id),
+        (id) => containers?.configured() || !!instances.get(id),
       ),
+      containers?.configured()
+        ? {
+          place: async (scope, execution) => {
+            const pinned = execution?.instanceID;
+            if (
+              pinned && pinned !== instance.descriptor.id
+            ) return await containers.start(pinned);
+            const desired = pinned ? undefined : desiredFor(scope);
+            if (desired?.mode === "container") {
+              return await containers.start(
+                desired,
+                (id) => execution?.pinInstance?.(id),
+              );
+            }
+            if (!pinned) execution?.pinInstance?.(instance.descriptor.id);
+            return instance.descriptor.id;
+          },
+          resume: async (id) => {
+            if (id !== instance.descriptor.id) await containers.start(id);
+          },
+        }
+        : undefined,
     );
     sources.push(inbox);
     if (inbox.programs) sources.push(inbox.programs.executionNotices);
@@ -301,7 +331,7 @@ export async function startApplication(
     if (catalogs) sources.push(catalogs);
     registerResources(rpc);
     const runtimes = [...instances.values()];
-    const approvals = runtimes.some((owner) =>
+    const approvals = instances.expandable || runtimes.some((owner) =>
         owner.harness.capabilities.permissions
       )
       ? new PermissionFeature(
@@ -334,7 +364,10 @@ export async function startApplication(
     );
     registerQuestions(rpc, backend, requestHandles);
     registerForms(rpc, backend, requestHandles);
-    if (runtimes.some((owner) => owner.harness.capabilities.forms)) {
+    if (
+      instances.expandable ||
+      runtimes.some((owner) => owner.harness.capabilities.forms)
+    ) {
       const forms = new FormsFeature(
         backend.capabilities.forms,
         options.diagnostic ?? console.error,
@@ -383,8 +416,11 @@ export async function startApplication(
       terminals,
       (id, signal) => terminalScope(rpc.context, id, signal),
       (cause) =>
-        terminalTransportFailure(cause, (id, error) =>
-          operationDiagnostic(diagnostic, "terminal.attach", id, error)),
+        terminalTransportFailure(
+          cause,
+          (id, error) =>
+            operationDiagnostic(diagnostic, "terminal.attach", id, error),
+        ),
     );
     const starting = startCore({
       cfg,
@@ -405,14 +441,18 @@ export async function startApplication(
       requested: digests.requested,
       terminals: terminalSockets,
       inlineImages,
+      bindInstanceLifecycle: containers?.configured()
+        ? (lifecycle) => containers.bind(lifecycle)
+        : undefined,
+      stopInstanceAdmission: containers?.configured()
+        ? () => containers.closeAdmission()
+        : undefined,
     });
     rollbackPrepared = undefined;
     const serving = core = await starting;
     inbox.operationAttention(
-      (target) =>
-        serving.requests.operation(principal(), target),
-      () =>
-        serving.requests.operationTargets(principal()),
+      (target) => serving.requests.operation(principal(), target),
+      () => serving.requests.operationTargets(principal()),
       (changed) =>
         serving.requests.listenOperations((owner, target) => {
           if (owner === principal()) changed(target);

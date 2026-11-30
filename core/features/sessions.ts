@@ -464,9 +464,14 @@ export function register(
       parentID: sessionID(p, "parentID", true),
     }),
     async handler(ctx, p) {
+      const scope = { directory: p.directory };
       const target = p.parentID
-        ? pinTarget(ctx, () => ctx.sessionTarget(p.parentID!))
-        : ctx.placedTarget({ directory: p.directory }, ctx.execution);
+        ? ctx.prepareSessionTarget
+          ? await ctx.prepareSessionTarget(p.parentID, ctx.execution)
+          : pinTarget(ctx, () => ctx.sessionTarget(p.parentID!))
+        : ctx.preparePlacedTarget
+        ? await ctx.preparePlacedTarget(scope, ctx.execution)
+        : ctx.placedTarget(scope, ctx.execution);
       requireSessionSource(target, p.parentID);
       const session = await nativeEffect(
         ctx,
