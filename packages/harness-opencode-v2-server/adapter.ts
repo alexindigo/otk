@@ -457,7 +457,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     this.capabilities = Object.freeze(capabilities);
     const version = () => this.#version;
     this.core = {
-      reserveSessionID: () => ids.encode(`ses_otk_${crypto.randomUUID()}`),
+      reserveSessionID: () => ids.reserve(),
       kind: "opencode-v2-server",
       get version() {
         return version();

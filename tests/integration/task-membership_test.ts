@@ -14,6 +14,8 @@ import { WsClient } from "../support/ws-client.ts";
 import { nativeBehavior, nativeDiscovery } from "../support/native-testing.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { serve } from "../support/http.ts";
+import { DatabaseSync } from "node:sqlite";
+import { join } from "@std/path";
 
 test("create-in-task exact pending root survives held native HTTP and restart", async () => {
   const { oc } = await nativeBehavior();
@@ -26,6 +28,9 @@ test("create-in-task exact pending root survives held native HTTP and restart", 
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     async (request) => {
       const url = new URL(request.url);
+      const isCreate = request.method === "POST" &&
+        url.pathname === (v2 ? "/api/session" : "/session");
+      const payload = isCreate ? await request.clone().json() : undefined;
       const response = await fetch(
         new Request(oc.url + url.pathname + url.search, request),
       );
@@ -38,6 +43,7 @@ test("create-in-task exact pending root survives held native HTTP and restart", 
       assert(response.ok, new TextDecoder().decode(bytes));
       const result = JSON.parse(new TextDecoder().decode(bytes));
       const id = v2 ? result.data.id : result.id;
+      if (v2) assertEquals(payload.id, id);
       assertEquals(
         typeof (v2 ? result.data : result).metadata?.["otk.task-create"],
         v2 ? "undefined" : "string",
@@ -122,6 +128,64 @@ test("create-in-task exact pending root survives held native HTTP and restart", 
     assertEquals(placed.task.sessions, [first.id, placedID]);
     assertEquals(creates, 1);
     assert(!c.frames.some((frame) => roots(frame).includes(placedID)));
+
+    // Reconstruct the durable boundary immediately before dispatch. Reuse an
+    // actual admission fingerprint for the same method, principal and input.
+    // No native call was made for this new intent key before process startup.
+    const beforeDispatch = { ...ref, key: crypto.randomUUID() };
+    release.resolve();
+    await c.close();
+    await app.restart(() => {
+      using db = new DatabaseSync(join(app.statePath, "otk.db"));
+      const columns = db.prepare("PRAGMA table_info(request_receipts)").all()
+        .map(({ name }) => String(name));
+      const changes: Record<string, string> = {
+        intent_key: "?",
+        state: "'queued'",
+        dispatched_at: "NULL",
+        owner_run: "NULL",
+        seq: "1",
+        receipt_kind: "'task-create-pending'",
+        receipt_json: "?",
+      };
+      db.prepare(
+        `INSERT INTO request_receipts (${columns.join(",")}) SELECT ${
+          columns.map((column) => changes[column] ?? column).join(",")
+        } FROM request_receipts WHERE intent_key=?`,
+      ).run(
+        beforeDispatch.key,
+        JSON.stringify({
+          directory: oc.directory,
+          kind: v2 ? "identity" : "marker",
+          key: v2 ? placedID : crypto.randomUUID(),
+        }),
+        ref.key,
+      );
+      return Promise.resolve();
+    });
+    c = await open();
+    assertEquals(
+      creates,
+      1,
+      "startup cannot dispatch without reattached input",
+    );
+    c.send({
+      t: "request",
+      ref: { ...beforeDispatch, id: crypto.randomUUID() },
+      method: "tasks.createSession",
+      params,
+    });
+    const replay = await c.wait((frame) =>
+      frame.t === "request.result" && frame.ref.key === beforeDispatch.key
+    );
+    assert(
+      replay.t === "request.result" && replay.outcome.ok,
+      JSON.stringify(replay),
+    );
+    const twice = replay.outcome.result as RpcResult<"tasks.createSession">;
+    assertEquals(twice.task.sessions, [first.id, placedID, twice.session.id]);
+    assertEquals(creates, 2);
+    assert(!c.frames.some((frame) => roots(frame).includes(twice.session.id)));
   } finally {
     release.resolve();
     await c.close();
