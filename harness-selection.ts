@@ -12,6 +12,7 @@ import { HarnessError } from "@otk/harness";
 import {
   type DockerConfig,
   dockerConfig,
+  dockerConfigForProfile,
   dockerDigestPath,
   dockerPaths,
   type DockerProfile,
@@ -50,15 +51,15 @@ export type InstanceDescriptor = Readonly<
     pluginNamespace: "opencode-v2-server";
   })
   | {
-    id: "other";
+    id: string;
     kind: "opencode-in-docker";
     docker: DockerConfig;
     profile: DockerProfile;
     native: RegisteredNative;
     digestStatePath: string;
-    pluginNamespace: "opencode-in-docker";
+    pluginNamespace?: "opencode-in-docker";
     upgradeOwner: null;
-    placementRole: "other";
+    placementRole: DockerProfile["owner"]["kind"];
   }
 >;
 
@@ -70,21 +71,12 @@ export function describeInstance(
 ): InstanceDescriptor {
   const kind = selected.kind;
   if (kind === "opencode-in-docker") {
-    const docker = selected.config;
-    const profile = legacyDockerProfile(docker);
-    const { activeServiceFile, db } = dockerPaths(docker);
-    // The runtime publishes its endpoint only after it starts or reattaches.
-    return {
-      id: OTHER_CONTAINER_PROGRAM,
-      kind,
-      docker,
-      profile,
-      native: { serviceFile: activeServiceFile, db },
-      digestStatePath: dockerDigestPath(cfg.state.path, profile.key),
-      pluginNamespace: kind,
-      upgradeOwner: null,
-      placementRole: "other",
-    };
+    return describeContainer(
+      cfg.state.path,
+      legacyDockerProfile(selected.config),
+      env,
+      selected.config,
+    );
   }
 
   const host: HostInstance = {
@@ -112,6 +104,28 @@ export function describeInstance(
     kind,
     native: { ...harness, db },
     pluginNamespace: kind,
+  };
+}
+
+export function describeContainer(
+  statePath: string,
+  profile: DockerProfile,
+  env: Record<string, string>,
+  docker = dockerConfigForProfile(profile, env),
+): Extract<InstanceDescriptor, { kind: "opencode-in-docker" }> {
+  const { activeServiceFile, db } = dockerPaths(docker);
+  return {
+    id: profile.key,
+    kind: "opencode-in-docker",
+    docker,
+    profile,
+    native: { serviceFile: activeServiceFile, db },
+    digestStatePath: dockerDigestPath(statePath, profile.key),
+    ...(profile.key === OTHER_CONTAINER_PROGRAM
+      ? { pluginNamespace: "opencode-in-docker" as const }
+      : {}),
+    upgradeOwner: null,
+    placementRole: profile.owner.kind,
   };
 }
 

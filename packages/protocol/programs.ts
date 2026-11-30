@@ -7,9 +7,10 @@ export const OTHER_PROGRAM_ID = "none";
 /** Server-scoped startup setting; not an inbox/membership identity. */
 export const OTHER_CONTAINER_PROGRAM = "other";
 
-export interface ProgramContainerAction {
-  program: typeof OTHER_CONTAINER_PROGRAM;
-}
+export type ProgramContainerAction =
+  | { program: typeof OTHER_CONTAINER_PROGRAM }
+  | { scope: ExecutionScope }
+  | { instance: string };
 
 export interface ProgramContainer {
   program: typeof OTHER_CONTAINER_PROGRAM;
@@ -57,6 +58,7 @@ export type ProgramTemplate = {
 } | { name: string; error: string };
 
 export type ProgramContainerStatus =
+  | "not-started"
   | "starting"
   | "running"
   | "restarting"
@@ -69,6 +71,7 @@ export interface ProgramContainerSettings {
   setting: ProgramContainer;
   templates: readonly ProgramTemplate[];
   restartRequired: boolean;
+  livePlacement?: boolean;
   status?: ProgramContainerStatus;
   controls?: boolean;
   error?: string;

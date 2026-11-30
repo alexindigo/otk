@@ -23,10 +23,16 @@ import {
   resolveSessionInstance,
 } from "../instances.ts";
 
+interface PlacementActivation {
+  place(scope: PlacementScope, execution?: RequestExecution): Promise<string>;
+  resume(id: string, execution?: RequestExecution): Promise<void>;
+}
+
 export interface SessionTarget {
   readonly harness: Harness;
   readonly sessionAdmission?: SessionAdmission;
   readonly providerGeneration?: string;
+  readonly available?: boolean;
 }
 
 /** Shared resources; features own their validation and operation handlers. */
@@ -41,6 +47,14 @@ export interface RpcContext {
     scope: PlacementScope,
     execution?: RequestExecution,
   ): SessionTarget;
+  preparePlacedTarget?(
+    scope: PlacementScope,
+    execution?: RequestExecution,
+  ): Promise<SessionTarget>;
+  prepareSessionTarget?(
+    sessionID: string,
+    execution?: RequestExecution,
+  ): Promise<SessionTarget>;
   instanceTarget(instanceID?: string): SessionTarget;
   sessionTarget(sessionID: string): SessionTarget;
   instanceTargets(): SessionTarget[];
@@ -89,6 +103,7 @@ export class RpcRegistry {
     instances: InstanceRegistry;
     ownership: OwnershipMap;
     placement: Pick<PlacementResolver, "resolve">;
+    activation?: PlacementActivation;
   };
   #policies = new Map<string, RpcExecutionPolicy<never, unknown>>();
   #legacyCapabilities = new Map<string, CapabilityName>();
@@ -124,6 +139,23 @@ export class RpcRegistry {
         if (id && !execution?.instanceID) execution?.pinInstance?.(id);
         return this.#namedTarget(id);
       },
+      preparePlacedTarget: async (scope, execution) => {
+        const activation = this.#sessions?.activation;
+        if (!activation) return this.context.placedTarget(scope, execution);
+        const preparing = activation.place(scope, execution);
+        const id = await (execution?.wait?.(preparing) ?? preparing);
+        return this.#namedTarget(id);
+      },
+      prepareSessionTarget: async (id, execution) => {
+        const sessions = this.#sessions;
+        const owner = execution?.instanceID ?? sessions?.ownership.get(id);
+        if (owner && sessions?.activation) {
+          if (!execution?.instanceID) execution?.pinInstance?.(owner);
+          const preparing = sessions.activation.resume(owner, execution);
+          await (execution?.wait?.(preparing) ?? preparing);
+        }
+        return this.#target(id);
+      },
       instanceTarget: (id) => this.#namedTarget(id),
       instanceTargets: () =>
         this.#sessions
@@ -143,6 +175,7 @@ export class RpcRegistry {
     instances: InstanceRegistry,
     ownership: OwnershipMap,
     placement?: Pick<PlacementResolver, "resolve">,
+    activation?: PlacementActivation,
   ): void {
     if (
       this.#sessions?.instances === instances &&
@@ -153,6 +186,7 @@ export class RpcRegistry {
       ownership,
       placement: placement ??
         new PlacementResolver(instances.default.descriptor.id),
+      activation,
     };
     this.sessionAdmission = ownership.scope(instances.default.publication());
     this.#sessionReads = new SessionReads(
@@ -173,7 +207,7 @@ export class RpcRegistry {
       };
     }
     const instance = id === undefined ? instances?.default : instances?.get(id);
-    if (!instance?.publication().active()) {
+    if (!instance?.serving) {
       throw new OperationFailure(
         "unavailable",
         "instance.unavailable",
@@ -205,9 +239,14 @@ export class RpcRegistry {
     return this.#instanceTarget(instance);
   }
   #instanceTarget(instance: InstanceRuntime): SessionTarget {
+    const expandable = this.#sessions!.instances.expandable;
     return {
       harness: instance.harness,
       sessionAdmission: this.#sessions!.ownership.scope(instance.publication()),
+      get available() {
+        return instance.serving &&
+          (!expandable || instance.connectionState === "connected");
+      },
       get providerGeneration() {
         return instance.providerGeneration;
       },
@@ -243,7 +282,10 @@ export class RpcRegistry {
     definition: RpcDefinition<P, RpcResult<M>>,
   ): void {
     // An absent optional method on a singleton must not reserve its name.
-    if (!this.#supports(definition.legacyCapability)) return;
+    if (
+      !this.#sessions?.instances.expandable &&
+      !this.#supports(definition.legacyCapability)
+    ) return;
     if (this.#handlers.has(method)) {
       throw new HarnessError("method", `Method already registered: ${method}`);
     }

@@ -3,7 +3,13 @@ import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import { resolve } from "@std/path";
 import type { InstanceDigest } from "./digest/runtime.ts";
 import type { InstancePublication, OwnershipMap } from "./index/ownership.ts";
-import { type HarnessState, randomID } from "@otk/protocol";
+import {
+  type HarnessInstance,
+  type HarnessState,
+  type ProgramContainerStatus,
+  type PublicFailure,
+  randomID,
+} from "@otk/protocol";
 
 /** A durable owner wins even if it is unavailable. Only the singleton can
  * serve a key ahead of index admission; the ID's codec is never a selector. */
@@ -52,6 +58,20 @@ type ResourceStatus = "attempted" | "started";
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
+  container?: {
+    status: ProgramContainerStatus;
+    failure?: PublicFailure;
+    existingSessionsOnly?: boolean;
+  };
+
+  /** Connection readiness and admission lifetime are separate. Dormant
+   * profiles may still serve cached reads but never acquire active inventory. */
+  get serving(): boolean {
+    return this.publication().active() &&
+      (!this.container ||
+        this.container.status === "running" &&
+          this.connectionState === "connected");
+  }
   #connectionState: HarnessState = "connecting";
   #providerGeneration = randomID();
   get connectionState(): HarnessState {
@@ -176,12 +196,19 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
 }
 
-/** Boot still starts only the default instance. */
+/** The default is required; secondary runtimes have independent lifetimes. */
 export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
   readonly #records = new Map<string, InstanceRuntime<D>>();
+  readonly #added = new Set<(instance: InstanceRuntime) => void>();
   readonly default: InstanceRuntime<D>;
+  readonly unavailable = new Map<string, HarnessInstance>();
 
-  constructor(descriptor: D, harness: Harness, digest?: InstanceDigest) {
+  constructor(
+    descriptor: D,
+    harness: Harness,
+    digest?: InstanceDigest,
+    readonly expandable = false,
+  ) {
     this.default = this.add(descriptor, harness, digest);
   }
 
@@ -213,6 +240,7 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
     }
     const instance = new InstanceRuntime(descriptor, harness, digest);
     this.#records.set(descriptor.id, instance);
+    for (const added of this.#added) added(instance);
     return instance;
   }
 
@@ -222,6 +250,11 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
 
   values(): IterableIterator<InstanceRuntime<D>> {
     return this.#records.values();
+  }
+
+  onAdd(added: (instance: InstanceRuntime) => void): () => void {
+    this.#added.add(added);
+    return () => this.#added.delete(added);
   }
 
   get(id: string): InstanceRuntime<D> | undefined {

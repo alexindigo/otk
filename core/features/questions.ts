@@ -16,7 +16,10 @@ export function register(
   harness: Harness,
   handles?: RequestHandles,
 ): void {
-  if (!harness.capabilities.questions && !handles?.qualified) return;
+  if (
+    !harness.capabilities.questions && !handles?.qualified &&
+    !handles?.instances.expandable
+  ) return;
   const answered = completionReceipt("question-replied"),
     rejected = completionReceipt("question-rejected");
   rpc.register("question.list", {

@@ -1836,7 +1836,9 @@ export class InboxFeature implements FrameSource {
       },
       params: (p) => projectPath(text(p, "directory")!),
       handler: async (ctx, directory) => {
-        const target = ctx.placedTarget({ directory }, ctx.execution);
+        const target = ctx.preparePlacedTarget
+          ? await ctx.preparePlacedTarget({ directory }, ctx.execution)
+          : ctx.placedTarget({ directory }, ctx.execution);
         if (!(await Deno.stat(directory)).isDirectory) {
           throw new HarnessError("params", "Expected a project directory");
         }

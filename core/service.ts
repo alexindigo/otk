@@ -16,7 +16,7 @@ import type { RpcRegistry } from "./ws/registry.ts";
 import { bind } from "./http/server.ts";
 import { servedBuild } from "./http/served-build.ts";
 import { diagnosticsLog } from "./diagnostics-log.ts";
-import { operationDiagnostic } from "./requests/failures.ts";
+import { operationDiagnostic, publicFailure } from "./requests/failures.ts";
 import type { SectionObserver } from "./diagnostics.ts";
 import { RequestCoordinator } from "./requests/coordinator.ts";
 import { BootstrapRequests } from "./http/bootstrap.ts";
@@ -47,6 +47,11 @@ export interface CoreOptions {
   requested?: () => void;
   terminals?: TerminalSockets;
   inlineImages?: InlineImages;
+  bindInstanceLifecycle?(lifecycle: {
+    attach(instance: InstanceRuntime): Promise<void>;
+    publish(instance: InstanceRuntime): void;
+  }): void;
+  stopInstanceAdmission?(): Promise<void>;
 }
 export interface CoreServer {
   server: Deno.HttpServer<Deno.NetAddr>;
@@ -170,6 +175,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           await attempt(() => source.close?.());
         }
       }
+      // Cancel and join in-flight profile materialization before taking the
+      // final registry snapshot. Registered native lifetimes detach below.
+      await attempt(() => options.stopInstanceAdmission?.());
       await attempt(() => requests?.stop());
       if (bootstrap) await attempt(() => bootstrap!.stop());
       for (const owner of instances.values()) await attempt(() => owner.stop());
@@ -260,6 +268,62 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       instances.size === 1,
       options.requestHandles,
     );
+    check();
+    const starts = new Map<InstanceRuntime, Promise<void>>();
+    const attach = (owner: InstanceRuntime): Promise<void> => {
+      const existing = starts.get(owner);
+      if (existing) return existing;
+      if (stopping) {
+        return Promise.reject(new StoppedError("Instance admission stopped"));
+      }
+      const id = owner.descriptor.id;
+      const starting = Promise.resolve().then(() => {
+        if (stopping) throw new StoppedError("Instance admission stopped");
+        transport.instanceConnection(id, "connecting");
+        return startInstance(
+          owner,
+          index,
+          ownership,
+          transport,
+          sources,
+          false,
+          options.requestHandles,
+        );
+      }).catch(async (cause) => {
+        if (stopping) return;
+        const failure = publicFailure(
+          cause,
+          (key, error) =>
+            operationDiagnostic(diagnostic, "instance.attach", key, error),
+          { actionLabel: "Attaching execution instance" },
+        );
+        owner.container = { status: "error", failure };
+        transport.instanceConnection(id, "reconnecting");
+        await owner.stop().catch((error) =>
+          operationDiagnostic(
+            diagnostic,
+            "instance.detach",
+            crypto.randomUUID(),
+            error,
+          )
+        );
+      });
+      starts.set(owner, starting);
+      return starting;
+    };
+    options.bindInstanceLifecycle?.({
+      attach,
+      publish: (owner) => transport.publishHarness(owner.descriptor.id),
+    });
+    // These attach-only probes cannot start a stopped container. Their errors
+    // stay on the affected roster entry and never abort the default service.
+    if (options.bindInstanceLifecycle) {
+      await Promise.all(
+        [...instances.values()].filter((owner) => owner !== instance).map(
+          attach,
+        ),
+      );
+    }
     check();
     await coordinator.start();
     check();

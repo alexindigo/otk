@@ -38,13 +38,16 @@ export class FormsFeature implements FrameSource {
     readonly diagnostic: (error: unknown) => void,
     readonly handles?: RequestHandles,
   ) {
-    if (handles?.qualified) {
-      for (const runtime of handles.instances.values()) {
+    if (handles?.qualified || handles?.instances.expandable) {
+      const add = (runtime: InstanceRuntime) => {
         const port = runtime.harness.capabilities.forms;
         if (port) this.#add(port, runtime);
-      }
+      };
+      for (const runtime of handles.instances.values()) add(runtime);
+      this.#stopAdding = handles.instances.onAdd(add);
     } else if (capability) this.#add(capability);
   }
+  #stopAdding?: () => void;
   #add(capability: FormsCapability, runtime?: InstanceRuntime): void {
     const partition: Partition = {
       runtime,
@@ -135,6 +138,7 @@ export class FormsFeature implements FrameSource {
     };
   }
   close(): void {
+    this.#stopAdding?.();
     this.#controller.abort();
     for (const owner of this.#owners.values()) owner.stop();
     this.#listeners.clear();
@@ -145,7 +149,10 @@ export function register(
   harness: Harness,
   handles?: RequestHandles,
 ): void {
-  if (!harness.capabilities.forms && !handles?.qualified) return;
+  if (
+    !harness.capabilities.forms && !handles?.qualified &&
+    !handles?.instances.expandable
+  ) return;
   const replied = completionReceipt("form-replied"),
     cancelled = completionReceipt("form-cancelled");
   rpc.register("form.list", {
@@ -172,7 +179,10 @@ export function register(
       const lists = await Promise.all(targets.map(async (target) => {
         const owner = target.sessionAdmission!;
         const port = target.harness.capabilities.forms;
-        if (!port && !input.sessionID || !owner.active()) return [];
+        if (
+          !port && !input.sessionID || !owner.active() ||
+          target.available === false
+        ) return [];
         const rows = await (port ?? requirePort(target, "forms")).list(
           input,
           ctx.execution?.signal,

@@ -217,9 +217,7 @@ export class SessionReads {
     const sources = owner
       ? [owner]
       : this.instances
-      ? [...this.instances.values()].filter((instance) =>
-        instance.publication().active()
-      )
+      ? [...this.instances.values()].filter((instance) => instance.serving)
         .map((instance) => this.#source(instance))
       : [this.standalone()];
     sources.sort((a, b) =>

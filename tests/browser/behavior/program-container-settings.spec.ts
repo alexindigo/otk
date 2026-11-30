@@ -52,8 +52,13 @@ test(
       template: "opencode-debian",
     });
     await expect(toggle).toBeChecked();
-    await expect(programs.getByText("Takes effect after restart"))
+    await expect(programs.getByText("Applies to new sessions"))
       .toBeVisible();
+    await expect(programs.getByRole("status")).toHaveText(
+      "Container: Not started",
+    );
+    await expect(programs.getByRole("button", { name: "Start", exact: true }))
+      .toBeEnabled();
     const picker = programs.getByRole("button", {
       name: /^Container template:/,
     });
