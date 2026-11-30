@@ -205,11 +205,18 @@ export function createShellNavigation(o: {
     }
     return at;
   };
-  const taskNavigation = createTaskNavigation((p, taskID) => {
-    const inbox = resources.inbox(p.sidecarId);
-    return inbox.state.inbox.tasks.find(({ id }) => id === taskID) ??
-      inbox.projectTasks(p.directory)?.find(({ id }) => id === taskID);
-  }, o.factory);
+  const taskNavigation = createTaskNavigation(
+    (p, taskID) => {
+      const inbox = resources.inbox(p.sidecarId);
+      return inbox.state.inbox.tasks.find(({ id }) => id === taskID) ??
+        inbox.projectTasks(p.directory)?.find(({ id }) => id === taskID);
+    },
+    o.factory,
+    {
+      entry: (p, id) => resources.entry(p.sidecarId, id),
+      entities: (p) => resources.entities(p.sidecarId),
+    },
+  );
   resources.bindTaskNavigation?.(taskNavigation);
   const pendingProject = (): ProjectSelection | undefined => {
     const entry = navigation.current();
@@ -401,7 +408,7 @@ export function createShellNavigation(o: {
     } else {
       if (
         same && current.kind === "discovered" ||
-        taskNavigation.current().members.includes(member.rootID)
+        taskNavigation.current().task?.sessions.includes(member.rootID)
       ) return;
       taskNavigation.accept({ ...next, kind: "discovered", member: selected });
     }

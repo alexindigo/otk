@@ -28,7 +28,7 @@
   min-inline-size: 0;
   block-size: var(--control-size);
   padding-block: var(--space-1);
-  padding-inline: var(--space-2);
+  padding-inline: var(--trail-crumb-inset, var(--space-2));
   border-radius: var(--radius-control);
   color: var(--otk-fg-3);
   text-decoration: none;
@@ -43,6 +43,7 @@
   align-items: center;
   flex: none;
   color: var(--otk-fg-3);
+  padding-inline: var(--trail-separator-inset, 0);
 }
 .otk-trail-separator > svg {
   inline-size: var(--icon-compact);

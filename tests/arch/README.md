@@ -444,10 +444,12 @@ TooltipHost mounts manual action help; previews remain ordinary Popover
 consumers. Native surface ownership is also checked by S9. Browser contracts
 verify actual layer order and the restoration of help on fresh intent.
 
-S19 (`bind-owner-verdict`, D85) blocks in both modes. The Steer slot binds
-visibility, availability and copy from one session delivery verdict. Session
-diagnostics and neutral retry readouts bind their owner-assigned placements;
-views do not classify event provenance or deduplicate operation failures.
+S19 (`bind-owner-verdict`, D85) blocks in both modes. Task chrome binds each
+crumb title, lamp and dependency menu to the owner's verdict for that row. The
+Steer slot binds visibility, availability and copy from one session delivery
+verdict. Session diagnostics and neutral retry readouts bind their
+owner-assigned placements; views do not classify event provenance or deduplicate
+operation failures.
 
 S20 (`status-copy-has-subject`, D85) blocks in both modes. Readiness publishes
 its own subject and copy. Do not case-convert or strip tokens from action labels

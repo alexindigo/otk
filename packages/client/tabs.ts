@@ -32,7 +32,11 @@ import {
   discoveredMembership,
   discoveredScopes,
 } from "./discovered-membership.ts";
-import { createTaskNavigation, type TaskLocation } from "./task-navigation.ts";
+import {
+  createTaskNavigation,
+  type TaskLocation,
+  type TaskNavigationView,
+} from "./task-navigation.ts";
 export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
   kind: "discovered";
   sessionID?: string;
@@ -92,6 +96,7 @@ export interface TabSources {
   session(sessionID: string): Promise<TabSession>;
   /** Production tabs only borrow the accepted location. */
   navigation?(): TaskLocation | undefined;
+  taskNavigation?(): TaskNavigationView | undefined;
 }
 export interface TabState {
   selected?: TabSelection;
@@ -100,6 +105,8 @@ export interface TabState {
 }
 export interface ClientTabs {
   trail(): TrailModel;
+  taskNavigation(): TaskNavigationView;
+  sessionTitle(id: string): string;
   state: TabState;
   entities(): EntityStateStore;
   tabEntityKey(tab: Pick<InboxTab, "id" | "kind">): string | undefined;
@@ -154,7 +161,18 @@ export function createTabs(
   const store = factory({ revision: 0 });
   const standaloneRoute = sources?.navigation
     ? undefined
-    : createTaskNavigation(() => undefined, factory);
+    : createTaskNavigation(
+      (_project, id) => {
+        void store.state.revision;
+        prepare();
+        return taskByID.get(id);
+      },
+      factory,
+      { entry: (_, id) => lookup(id), entities: () => entities() },
+    );
+  const taskNavigation = (): TaskNavigationView =>
+    sources?.taskNavigation?.() ?? standaloneRoute?.current() ??
+      { members: [] };
   const route = sources?.navigation ?? standaloneRoute!.follow;
   const local = (selection?: TabSelection, member?: string) =>
     standaloneRoute?.accept(
@@ -474,6 +492,11 @@ export function createTabs(
   const model: ClientTabs = {
     state,
     entities,
+    taskNavigation,
+    sessionTitle(id) {
+      void store.state.revision;
+      return sessionTitle(id, lookup(id)?.title);
+    },
     tabEntityKey: (tab) =>
       tab.kind === "task" ? groupKey(tab.id, "task") : undefined,
     discovered,

@@ -23,6 +23,8 @@ export default function OverflowRow<T extends { key: string }>(props: {
   splitAt?: string;
   /** Item that absorbs spare width without changing its intrinsic measurement. */
   grow?: string;
+  /** Use the sizing face for an item whose live content owns its own fit. */
+  fitItem?: string;
   /** Size to the items' intrinsic extent, bounded by the available space. */
   intrinsic?: boolean;
   /** Compact navigation trails fold optional items; they never grow more rows. */
@@ -169,6 +171,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
       overflow: fit.overflow,
       mode: fit.mode,
       widths: fit.widths,
+      naturalWidths: measurements().widths,
     };
   };
   const fitted = createMemo(fitSnapshot);
@@ -187,19 +190,24 @@ export default function OverflowRow<T extends { key: string }>(props: {
         });
         const visible = () =>
           snapshot().visible.some((value) => value.key === key);
+        const fittedWidth = () =>
+          props.fitItem === key && snapshot().mode === "full"
+            ? snapshot().naturalWidths.get(key)
+            : snapshot().widths?.get(key);
         return (
           <div
             class="otk-overflow-item"
             data-overflow-key={key}
             data-grow={props.grow === key ? "true" : undefined}
+            data-fit-item={props.fitItem === key ? "true" : undefined}
             data-pinned={props.required.includes(key) ? "true" : undefined}
             style={{
               "min-inline-size": props.compactMeasure
                 ? undefined
                 : props.minimumItemSize?.(item()),
-              "--overflow-item-width": snapshot().widths?.get(key) === undefined
+              "--overflow-item-width": fittedWidth() === undefined
                 ? undefined
-                : `${snapshot().widths!.get(key)}px`,
+                : `${fittedWidth()}px`,
             }}
             hidden={!visible()}
             inert={!visible()}
