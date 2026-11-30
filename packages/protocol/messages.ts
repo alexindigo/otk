@@ -53,7 +53,7 @@ type ServerMessage =
   | import("./programs.ts").ProgramsFrame
   | import("./session-list.ts").LoadChunk
   | { t: "sessions.changed"; directory: string }
-  | { t: "providers.changed" }
+  | { t: "providers.changed"; instance?: string }
   | {
     t: "welcome";
     protocol: number;

@@ -5,6 +5,7 @@ import {
   OperationFailure,
   type ProviderAccountAction,
   type ProviderAttemptHandle,
+  type ProviderInstanceSelector,
   type ProviderLocation,
   type ProviderStart,
   randomID,
@@ -14,6 +15,21 @@ import type { RpcExecutionPolicy } from "../requests/types.ts";
 import { text } from "../ws/params.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { projectPath } from "./project-scan.ts";
+import { capability } from "./session-capability.ts";
+import { pinTarget } from "./placed-target.ts";
+
+function instanceSelector(
+  p: Record<string, unknown>,
+): ProviderInstanceSelector {
+  return { instance: text(p, "instance", true) };
+}
+
+function providerTarget(ctx: RpcContext, instance?: string) {
+  if (instance === undefined && ctx.instanceTargets().length !== 1) {
+    throw new HarnessError("params", "Select a harness instance for providers");
+  }
+  return ctx.instanceTarget(instance);
+}
 
 const location = (p: Record<string, unknown>): ProviderLocation => {
   const directory = text(p, "directory", true);
@@ -40,6 +56,7 @@ function effect<P, R>(lifetime?: "request"): RpcExecutionPolicy<P, R> {
 interface Attempt {
   handle: ProviderAttemptHandle;
   owner: string | undefined;
+  target: import("../ws/registry.ts").SessionTarget;
   retire(): void;
 }
 
@@ -49,25 +66,30 @@ function unavailable(): never {
   });
 }
 
-export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
-  const port = harness.capabilities.providers;
-  if (!port) return;
+export function registerProviders(rpc: RpcRegistry, _harness?: Harness): void {
   const attempts = new Map<string, Attempt>();
   function owned(ctx: RpcContext, id: string): Attempt {
     const entry = attempts.get(id);
     if (
       !entry || entry.owner !== ctx.execution?.principal ||
-      entry.handle.signal.aborted
+      entry.handle.signal.aborted ||
+      entry.target.sessionAdmission?.active() === false
     ) unavailable();
     return entry;
   }
   rpc.register("providers.list", {
-    params: location,
+    legacyCapability: "providers",
+    params: (p) => ({ ...location(p), ...instanceSelector(p) }),
     execution: read(),
-    handler: (ctx, p) => port.list(p, ctx.execution?.signal),
+    handler: (ctx, { instance, ...p }) =>
+      capability(providerTarget(ctx, instance), "providers").list(
+        p,
+        ctx.execution?.signal,
+      ),
   });
   rpc.register("providers.watch", {
-    params: () => ({}),
+    legacyCapability: "providers",
+    params: instanceSelector,
     execution: {
       kind: "lease",
       lifetime: "request",
@@ -75,20 +97,34 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
       receipt: () => undefined,
       recover: () => Promise.resolve({ state: "reload" }),
     },
-    handler(ctx) {
+    handler(ctx, { instance }) {
       const request = ctx.request;
       if (!request || request.signal.aborted) return null;
+      const target = providerTarget(ctx, instance);
+      const port = capability(target, "providers");
       request.defer(
-        port.observe(() => request.publish?.({ t: "providers.changed" })),
+        port.observe(() => {
+          if (
+            !request.signal.aborted &&
+            target.sessionAdmission?.active() !== false
+          ) {
+            request.publish?.({
+              t: "providers.changed",
+              ...(instance === undefined ? {} : { instance }),
+            });
+          }
+        }),
       );
       return null;
     },
   });
   rpc.register("providers.start", {
+    legacyCapability: "providers",
     execution: effect("request"),
-    params(p): ProviderStart {
+    params(p): ProviderStart & ProviderInstanceSelector {
       const common = {
         ...location(p),
+        ...instanceSelector(p),
         integrationID: text(p, "integrationID")!,
       };
       const answer = p.answer === undefined ? undefined : formAnswer(p.answer);
@@ -109,10 +145,12 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
           throw new HarnessError("params", "Unknown connection method");
       }
     },
-    async handler(ctx, input) {
+    async handler(ctx, { instance, ...input }) {
       if (ctx.execution && (!ctx.request || ctx.request.signal.aborted)) {
         unavailable();
       }
+      const target = pinTarget(ctx, () => providerTarget(ctx, instance));
+      const port = capability(target, "providers");
       await ctx.execution?.beforeEffect();
       const pending = port.start(input, ctx.execution);
       const handle =
@@ -122,6 +160,7 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
       const remaining = handle.info.expires - Date.now();
       if (
         request?.signal.aborted || handle.signal.aborted ||
+        target.sessionAdmission?.active() === false ||
         !Number.isFinite(remaining) || remaining <= 0
       ) {
         await handle.cancel().catch(() => {});
@@ -141,11 +180,17 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
         if (typeof release === "function") release();
       }
       handle.signal.addEventListener("abort", retire, { once: true });
-      attempts.set(id, { handle, owner: ctx.execution?.principal, retire });
+      attempts.set(id, {
+        handle,
+        target,
+        owner: ctx.execution?.principal,
+        retire,
+      });
       return { id, info: handle.info };
     },
   });
   rpc.register("providers.status", {
+    legacyCapability: "providers",
     params: id,
     execution: read(),
     async handler(ctx, p) {
@@ -156,10 +201,11 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
     },
   });
   rpc.register("providers.complete", {
+    legacyCapability: "providers",
     params: (p) => ({ ...id(p), code: text(p, "code")! }),
     execution: effect(),
     async handler(ctx, p) {
-      const { handle } = owned(ctx, p.id);
+      const { handle, target } = owned(ctx, p.id);
       if (
         handle.info.kind !== "oauth" ||
         (handle.info.mode !== "code" && !handle.info.paste)
@@ -168,6 +214,9 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
           reason: "This sign-in method does not accept a code.",
         });
       }
+      if (target.sessionAdmission) {
+        ctx.execution?.pinInstance?.(target.sessionAdmission.instanceID);
+      }
       await ctx.execution?.beforeEffect();
       const complete = handle.complete(p.code, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(complete) : complete);
@@ -175,11 +224,15 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
     },
   });
   rpc.register("providers.cancel", {
+    legacyCapability: "providers",
     params: id,
     execution: effect(),
     async handler(ctx, p) {
       const entry = attempts.get(p.id);
       if (!entry || entry.owner !== ctx.execution?.principal) return null;
+      if (entry.target.sessionAdmission) {
+        ctx.execution?.pinInstance?.(entry.target.sessionAdmission.instanceID);
+      }
       entry.retire();
       await ctx.execution?.beforeEffect();
       const cancel = entry.handle.cancel(ctx.execution);
@@ -188,10 +241,12 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
     },
   });
   rpc.register("providers.account", {
+    legacyCapability: "providers",
     execution: effect(),
-    params(p): ProviderAccountAction {
+    params(p): ProviderAccountAction & ProviderInstanceSelector {
       const target = {
         ...location(p),
+        ...instanceSelector(p),
         integrationID: text(p, "integrationID")!,
         connectionID: text(p, "connectionID")!,
       };
@@ -203,7 +258,11 @@ export function registerProviders(rpc: RpcRegistry, harness: Harness): void {
       }
       throw new HarnessError("params", "Unknown account action");
     },
-    async handler(ctx, p) {
+    async handler(ctx, { instance, ...p }) {
+      const port = capability(
+        pinTarget(ctx, () => providerTarget(ctx, instance)),
+        "providers",
+      );
       await ctx.execution?.beforeEffect();
       const account = port.account(p, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(account) : account);

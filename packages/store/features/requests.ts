@@ -14,6 +14,9 @@ export const requestsMigrations: FeatureMigrations = {
   }, {
     version: 3,
     sql: new URL("./migrations/requests/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/requests/004.sql", import.meta.url),
   }],
 };
 export interface ReceiptKey {
@@ -43,6 +46,7 @@ export interface RequestRecord extends ReceiptKey {
   scope_session: string | null;
   scope_directory: string | null;
   scope_resource: string | null;
+  scope_instance?: string | null;
   progress_code: string | null;
   progress_completed: number | null;
   progress_total: number | null;
@@ -75,6 +79,7 @@ const mutable = [
   "scope_session",
   "scope_directory",
   "scope_resource",
+  "scope_instance",
   "progress_code",
   "progress_completed",
   "progress_total",
@@ -133,6 +138,7 @@ function validate(record: RequestRecord): void {
   for (const name of nullableText) {
     if (record[name] !== null) key(record[name]);
   }
+  if (record.scope_instance != null) key(record.scope_instance);
   if (record.receipt_json !== null && typeof record.receipt_json !== "string") {
     throw new TypeError("Invalid receipt JSON");
   }
@@ -187,11 +193,13 @@ export class Requests {
   /** Durable admission order, including equal millisecond clocks. Features name conflict resources. */
   superseded(record: RequestRecord): boolean {
     return !!this.db.connection.prepare(
-      `SELECT 1 FROM request_receipts WHERE principal=? AND scope_session IS ? AND scope_resource IS ? AND state NOT IN ('failed','released') AND rowid>(SELECT rowid FROM request_receipts WHERE ${predicate}) LIMIT 1`,
+      `SELECT 1 FROM request_receipts WHERE principal=? AND scope_session IS ? AND scope_resource IS ? AND (? IS NULL OR scope_instance IS ?) AND state NOT IN ('failed','released') AND rowid>(SELECT rowid FROM request_receipts WHERE ${predicate}) LIMIT 1`,
     ).get(
       record.principal,
       record.scope_session,
       record.scope_resource,
+      record.scope_instance ?? null,
+      record.scope_instance ?? null,
       ...keys(record),
     );
   }
@@ -223,6 +231,7 @@ export class Requests {
         ...input,
         error_facts: input.error_facts ?? null,
         origin: input.origin ?? null,
+        scope_instance: input.scope_instance ?? null,
       };
       validate(input);
       if (
@@ -309,6 +318,8 @@ export class Requests {
       validate(next);
       if (
         next.updated_at < previous.updated_at ||
+        (previous.scope_instance != null &&
+          next.scope_instance !== previous.scope_instance) ||
         (previous.dispatched_at !== null &&
           next.dispatched_at !== previous.dispatched_at)
       ) throw new Error("Request transition regressed");

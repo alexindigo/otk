@@ -9,6 +9,9 @@ import type { RpcContext } from "../ws/registry.ts";
 
 export interface RequestExecution extends OperationContext {
   readonly principal?: string;
+  readonly instanceID?: string;
+  /** Persist the selected owner before native preparation or dispatch. */
+  pinInstance?(instanceID: string): void;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;
 }
 export type RequestRecovery<R> =

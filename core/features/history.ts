@@ -12,9 +12,11 @@ import { readExecution } from "../requests/policies.ts";
 import { capability, unsupported } from "./session-capability.ts";
 
 const prefix = "otk-owner:";
-// The old attachment request has no session ID. Keep singleton refs intact;
-// on multi-instance compositions the opaque part reference carries the owner.
+// The opaque reference keeps its origin even if another instance is added
+// between recall and send. Raw legacy refs are accepted only by a singleton.
 function qualify(target: SessionTarget, entry: HistoryEntry): HistoryEntry {
+  const instance = target.sessionAdmission?.instanceID;
+  if (!instance) return entry;
   return {
     ...entry,
     parts: entry.parts.map((part) =>
@@ -22,7 +24,7 @@ function qualify(target: SessionTarget, entry: HistoryEntry): HistoryEntry {
         ? {
           ...part,
           partID: prefix +
-            JSON.stringify([target.sessionAdmission!.instanceID, part.partID]),
+            JSON.stringify([instance, part.partID]),
         }
         : part
     ),
@@ -76,13 +78,12 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
     }),
     handler: async (ctx, p) => {
       const target = ctx.sessionTarget(p.sessionID);
-      const multi = ctx.instanceTargets().length > 1;
       const entry = await capability(target, "history").entry(
         p.sessionID,
         p.messageID,
         ctx.execution?.signal,
       );
-      return entry ? multi ? qualify(target, entry) : entry : null;
+      return entry ? qualify(target, entry) : null;
     },
   });
   rpc.register("history.list", {
@@ -101,7 +102,12 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
       const targets = ctx.instanceTargets();
       const signal = ctx.execution?.signal;
       if (targets.length === 1) {
-        return capability(targets[0], "history").listHistory(signal, directory);
+        const target = targets[0];
+        return (await capability(target, "history").listHistory(
+          signal,
+          directory,
+        ))
+          .map((entry) => qualify(target, entry));
       }
       const readers = targets.flatMap((target) => {
         const history = target.harness.capabilities.history;
