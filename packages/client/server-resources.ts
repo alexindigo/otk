@@ -979,16 +979,17 @@ export function createServerResources(o: {
     const key = `${p.sidecarId}/${p.directory}`;
     let model = tabModels.get(key);
     if (!model) {
+      const route = () => {
+        const live = taskNavigation?.follow();
+        return live?.sidecarId === p.sidecarId && live.directory === p.directory
+          ? live
+          : undefined;
+      };
       model = createTabs(inbox(p.sidecarId).promote, factory, {
         input: () => tabInput(p),
         ...(taskNavigation && {
-          navigation: () => {
-            const live = taskNavigation?.follow();
-            return live?.sidecarId === p.sidecarId &&
-                live.directory === p.directory
-              ? live
-              : undefined;
-          },
+          navigation: route,
+          taskNavigation: () => route() && taskNavigation?.current(),
         }),
         session: (sessionID) =>
           sidecars.connection(p.sidecarId).rpc.call("session.get", {

@@ -30,6 +30,7 @@ import ActionButton from "./ActionButton.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
 import { breadcrumbRows } from "./list-presentation.ts";
 import { selectionFocus } from "../keyboard/context.tsx";
+import CompactCrumbTitle from "./CompactCrumbTitle.tsx";
 import "./TaskTrail.css" with { type: "text" };
 
 /** D67: data-only ancestry navigation. No sub-session inventory lives here. */
@@ -73,29 +74,14 @@ export default function TaskTrail(props: {
       { sidecarId: props.sidecarId, sessionID: id },
       "chip",
     );
-  const compactTitle = (title: string, measure = false) => {
-    const at = title.search(/\s/),
-      first = at < 0 ? title : title.slice(0, at),
-      tail = at < 0 ? "" : title.slice(at).trim();
-    const omission = " ... ";
-    return (
-      <span class="otk-trail-compact-title">
-        <span class="otk-trail-first">{first}</span>
-        <Show when={tail}>
-          <span class="otk-trail-ellipsis">{omission}</span>
-          <span class="otk-trail-tail">
-            <span>{measure ? tail.slice(-1) : tail}</span>
-          </span>
-        </Show>
-      </span>
-    );
-  };
   // StatusLight reserves its full box for every state. Only the live control
   // reads paint; the measure frames and fit/reveal inputs borrow stable rows.
   const rows = createMemo(
     () =>
       breadcrumbRows(
-        props.model.crumbs.map(({ status: _, ...crumb }) => crumb),
+        props.model.crumbs.map(({ status: _, dependencies: __, ...crumb }) =>
+          crumb
+        ),
       ),
     {
       equals: (a, b) =>
@@ -137,6 +123,7 @@ export default function TaskTrail(props: {
               <StatusLight
                 small
                 state={crumb().status}
+                dependencies={crumb().dependencies}
                 label={retryLabel(row().id)}
               />
             )}
@@ -163,7 +150,12 @@ export default function TaskTrail(props: {
           <Show when={compact()} fallback={props.title(row().id)}>
             <Show
               when={row().id === props.selected}
-              fallback={compactTitle(props.title(row().id), measure)}
+              fallback={
+                <CompactCrumbTitle
+                  title={props.title(row().id)}
+                  measure={measure}
+                />
+              }
             >
               <Show when={measure} fallback={props.title(row().id)}>
                 <span class="otk-trail-title-floor">

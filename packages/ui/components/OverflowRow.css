@@ -120,7 +120,8 @@
   align-items: center;
   flex: none;
 }
-.otk-overflow-row.is-compact .otk-overflow-items > .otk-overflow-item {
+.otk-overflow-row.is-compact .otk-overflow-items > .otk-overflow-item,
+.otk-overflow-item[data-fit-item=true] {
   inline-size: var(--overflow-item-width);
 }
 .otk-overflow-row.is-progressive.is-compact .otk-overflow-items > .otk-overflow-item {
