@@ -147,6 +147,8 @@ function absent(
 /** Owns coverage, not bodies. A cursor is the first unacquired boundary. */
 export function createAcquiredRange() {
   let ranges: Range[] = [];
+  const paging = new Map<Range, number>();
+  let anchor = new Set<string>();
 
   const prune = (
     deleted: readonly string[],
@@ -191,11 +193,20 @@ export function createAcquiredRange() {
     older: MessageCursor | null,
     messages: readonly Message[],
   ) {
-    const index = ranges.findIndex((range) => range.key === key);
-    const range = ranges[index];
+    const range = ranges.find((range) => range.key === key);
     if (!range || before !== range.next) {
       throw new Error("Unacquired message boundary");
     }
+    return installOlder(range, before, older, messages);
+  }
+
+  function installOlder(
+    range: Range,
+    before: MessageCursor,
+    older: MessageCursor | null,
+    messages: readonly Message[],
+  ) {
+    const index = ranges.indexOf(range);
     const proof = [...acquired(range)];
     if (
       older !== null &&
@@ -234,6 +245,8 @@ export function createAcquiredRange() {
     },
     clear() {
       ranges = [];
+      paging.clear();
+      anchor.clear();
     },
     head(
       page: Pick<MessagePage, "items" | "older">,
@@ -263,6 +276,46 @@ export function createAcquiredRange() {
       return { joined: count > 0, deleted };
     },
     extend,
+    /** Read against the exact acquired range, not a key a replacement can reuse. */
+    leasePage() {
+      const range = ranges.find(({ ids }) => ids.size);
+      const before = range?.next;
+      if (!range || before == null) return;
+      paging.set(range, (paging.get(range) ?? 0) + 1);
+      let released = false;
+      const current = () =>
+        !released && ranges.includes(range) &&
+        range.next === before;
+      return {
+        before,
+        current,
+        extend(page: Pick<MessagePage, "older" | "items">) {
+          if (current()) {
+            return installOlder(range, before, page.older, page.items);
+          }
+        },
+        release() {
+          if (released) return;
+          released = true;
+          const count = paging.get(range) ?? 0;
+          if (count > 1) paging.set(range, count - 1);
+          else paging.delete(range);
+        },
+      };
+    },
+    /** The viewport leases a bounded reading slice, not the path to the tail. */
+    leaseAnchor(ids: Iterable<string>) {
+      anchor = new Set(ids);
+    },
+    /** Use the same eviction decision for proof and for its rendered bodies. */
+    retainLeases(retained: Set<string>) {
+      for (const id of anchor) retained.add(id);
+      for (const range of ranges) {
+        if (paging.has(range)) {
+          for (const id of range.ids.keys()) retained.add(id);
+        }
+      }
+    },
     ranges: bounds,
     gaps(): readonly CoverageGap[] {
       const rows = bounds();
@@ -307,12 +360,16 @@ export function createAcquiredRange() {
     trim(ordered: readonly string[], removed: ReadonlySet<string>) {
       const next: Range[] = [];
       for (const range of ranges) {
+        if (paging.has(range)) {
+          next.push(range);
+          continue;
+        }
         const split: Map<string, Position>[] = [];
         let run: Map<string, Position> | undefined;
         for (const id of ordered) {
           const row = range.ids.get(id);
           if (!row) continue;
-          if (removed.has(id)) {
+          if (removed.has(id) && !anchor.has(id)) {
             run = undefined;
             continue;
           }
@@ -320,7 +377,11 @@ export function createAcquiredRange() {
           run.set(id, row);
         }
         if (!split.length) continue;
-        if (![...range.ids.keys()].some((id) => removed.has(id))) {
+        if (
+          ![...range.ids.keys()].some((id) =>
+            removed.has(id) && !anchor.has(id)
+          )
+        ) {
           next.push(range);
           continue;
         }
@@ -363,15 +424,21 @@ export function createAcquiredRange() {
         ranges.slice(1).flatMap((range) => [...range.ids.keys()]),
       );
       for (const [i, range] of ranges.entries()) {
+        if (paging.has(range)) continue;
         const belongs = i === 0
           ? (id: string) => !olderIDs.has(id)
           : (id: string) => range.ids.has(id);
         const ids = ordered.filter(belongs);
-        const last = ids.findLastIndex((id) => removed.has(id));
+        const dropping = (id: string) => removed.has(id) && !anchor.has(id);
+        const last = ids.findLastIndex(dropping);
         park.push(
-          ...ids.slice(0, Math.max(last, 0)).filter((id) => !removed.has(id)),
+          ...ids.slice(0, Math.max(last, 0)).filter((id) =>
+            !dropping(id) && !anchor.has(id)
+          ),
         );
-        const evicted = [...removed].filter(belongs);
+        const evicted = [...removed].filter((id) =>
+          belongs(id) && dropping(id)
+        );
         if (!evicted.length) continue;
         for (const id of evicted) range.observed.delete(id);
         const covered = new Set(
@@ -383,7 +450,7 @@ export function createAcquiredRange() {
           continue;
         }
         for (const [before, link] of acquired(range)) {
-          if (has(link, (id) => removed.has(id))) {
+          if (has(link, (id) => belongs(id) && dropping(id))) {
             range.next = before;
             break;
           }

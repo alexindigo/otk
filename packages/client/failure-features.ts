@@ -17,6 +17,7 @@ import {
   type FeedbackOwner,
   GENERIC_FAILURE_REASON,
   inheritFailureOccurrence,
+  localFailureCause,
   sameView,
   unconfirmedHeading,
 } from "./failures.ts";
@@ -331,8 +332,29 @@ export function operationFailureNote(
   const grouped = report.kind === "failure" && report.group &&
     !report.recover && !report.discard &&
     !report.occurrence;
-  const note = failureNote(report.cause, report.facts, !grouped);
-  if (!note) return;
+  const failureValue = noticeFailure(report.cause, report.facts);
+  if (!failureValue) return;
+  const { reason, details: authoredDetails } = failureValue.facts ?? {};
+  const hasCause = localFailureCause(failureValue) != null ||
+    report.cause instanceof RequestFailure && report.cause.cause != null;
+  const usable = (text: string | undefined) =>
+    text?.trim() && text.trim() !== GENERIC_FAILURE_REASON ? text : undefined;
+  const publicReason = usable(reason);
+  // Diagnostics can be available without permission to display exception prose.
+  const note = presentFailureNote(
+    hasCause
+      ? inheritFailureOccurrence(failureValue, {
+        ...failureValue,
+        facts: {
+          ...failureValue.facts,
+          reason: publicReason,
+          details: usable(authoredDetails) ??
+            (publicReason ? undefined : "A diagnostic ID is available."),
+        },
+      })
+      : failureValue,
+    !grouped,
+  );
   const failure = notificationFailure(note)!;
   // Explicit notices describe what happened. Only failures borrow the failure
   // heading; an indeterminate receipt borrows the pending heading.
@@ -368,12 +390,10 @@ export function operationFailureNote(
     lifetime,
   };
 }
-/** Notification surfaces borrow the same owner and rule as inline feedback. */
-export function failureNote(
+function noticeFailure(
   cause: unknown,
   context?: FailureFacts,
-  isolate = false,
-): Note | undefined {
+): PublicFailure | undefined {
   if (cause instanceof RequestReleased || isCancellation(cause)) return;
   if (cause instanceof FeedbackFailure) cause = cause.feedback;
   if (isFeedback(cause)) {
@@ -387,13 +407,25 @@ export function failureNote(
       }));
     } else return;
   }
-  const failure: PublicFailure = cause instanceof RequestFailure
+  return cause instanceof RequestFailure
     ? contextualFailure(cause.failure, context)
     : localFailure(
       cause,
       (id, error) => console.error("Action diagnostic", id, error),
       context,
     );
+}
+
+/** Notification surfaces borrow the same owner and rule as inline feedback. */
+export function failureNote(
+  cause: unknown,
+  context?: FailureFacts,
+): Note | undefined {
+  const failure = noticeFailure(cause, context);
+  return failure && presentFailureNote(failure);
+}
+
+function presentFailureNote(failure: PublicFailure, isolate = false): Note {
   const placement = { surface: "notification" } as const;
   const feedback = isolate
     ? shipped.describe(failure, placement)

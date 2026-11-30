@@ -6,6 +6,91 @@ import type { EntityState, InboxOp } from "@otk/protocol";
 
 test.use({ profile: "messages-temperature" });
 
+test("messages.warm-trim-keeps-an-in-flight-older-page", {
+  tag: ["@messages", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  test.setTimeout(120_000);
+  const a = await state.native<{ id: string }>("/session", "POST", {
+    title: "Paging source",
+    messages: Array.from({ length: 105 }, (_, i) => ({
+      parts: [{ type: "text", text: `Paging message ${i}` }],
+    })),
+  });
+  const b = await state.native<{ id: string }>("/session", "POST", {
+    title: "Paging destination",
+  });
+  for (
+    const [name, session] of [["Paging source", a], [
+      "Paging destination",
+      b,
+    ]] as const
+  ) {
+    await state.product("tasks.create", {
+      directory: state.directory,
+      name,
+      sessions: [session.id],
+    });
+  }
+  const socket = await wire(page);
+  await openSession(state, page, a.id);
+  const job = await state.queue(["Held paging reply"], "held");
+  try {
+    await state.native(`/session/${a.id}/prompt_async`, "POST", {
+      agent: "build",
+      model: { providerID: "fake", modelID: "scripted" },
+      parts: [{ type: "text", text: "Keep this transcript warm" }],
+    });
+    await expect(page.getByText("Held paging reply", { exact: true }))
+      .toBeVisible();
+    const flow = page.locator(".otk-message-flow");
+    const count = () => flow.getAttribute("data-message-count").then(Number);
+    // Request earlier pages from Timeline without moving the transcript's
+    // anchor away from the tail. Warm trim would normally retire that prefix.
+    await page.locator("[data-panel-view=timeline]").click();
+    const earlierPrompts = page.getByRole("button", {
+      name: "Load earlier prompts",
+      exact: true,
+    });
+    while (await count() < 75) {
+      const initial = await count();
+      await earlierPrompts.click();
+      await expect.poll(count).toBeGreaterThan(initial);
+    }
+    const at = socket.sent.length;
+    const earlier = () =>
+      socket.sent.slice(at).find(({ frame }) =>
+        frame.method === "session.messages" &&
+        frame.params?.sessionID === a.id && !!frame.params.before
+      )?.frame.ref?.key;
+    socket.hold((frame) => {
+      const key = earlier();
+      if (!key) return false;
+      return (frame.t === "load.chunk" &&
+        (frame.request as { key: string }).key === key) ||
+        (frame.t === "request.result" && frame.ref?.key === key);
+    });
+    const before = await count();
+    await earlierPrompts.click();
+    await expect.poll(() =>
+      socket.held.some(({ frame }) => frame.t === "request.result")
+    ).toBe(true);
+    const switchTo = async (name: string, id: string) => {
+      await page.getByRole("tab", { name, exact: true }).click();
+      await expect(page).toHaveURL(new RegExp(`${id}$`));
+    };
+    await switchTo("Paging destination", b.id);
+    await switchTo("Paging source", a.id);
+    socket.release();
+    await expect.poll(count).toBeGreaterThan(before);
+    await expect(
+      page.getByText("Loading earlier messages failed", { exact: true }),
+    ).toHaveCount(0);
+  } finally {
+    socket.release();
+    await state.release(job.gate);
+  }
+});
+
 test("messages.retained-session-first-frame", {
   tag: ["@messages", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {
