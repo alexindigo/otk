@@ -516,10 +516,13 @@ test(
       "data-context-command",
       "list.delete",
     );
-    await expect(page.locator(":popover-open [role=group] [role=separator]"))
-      .toHaveCount(1);
+    // 2.189 #12: separators divide groups, never lead or trail a menu.
+    await expect(page.locator(":popover-open [role=separator]"))
+      .toHaveCount(0);
     await page.evaluate("styleTest.menuItems(['one','two','delete'])");
     await expect(page.locator(":popover-open [role=menuitem]")).toHaveCount(3);
+    await expect(page.locator(":popover-open [role=separator]"))
+      .toHaveCount(1);
   },
 );
 test(
