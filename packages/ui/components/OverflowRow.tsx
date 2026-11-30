@@ -18,9 +18,9 @@ export default function OverflowRow<T extends { key: string }>(props: {
   required: readonly string[];
   preferred?: readonly string[];
   class?: string;
-  /** Borrow the parent's two column tracks. This keyed value gets its own
-   * track; the other controls and More share the leading track. */
-  splitAt?: string;
+  /** Borrow the parent's two tracks, splitting the ordered items after this
+   * key. More belongs in the trailing track. */
+  splitAfter?: string;
   /** Item that absorbs spare width without changing its intrinsic measurement. */
   grow?: string;
   /** Use the sizing face for an item whose live content owns its own fit. */
@@ -176,9 +176,11 @@ export default function OverflowRow<T extends { key: string }>(props: {
   };
   const fitted = createMemo(fitSnapshot);
   const snapshot = () => gesture() ?? fitted();
-  const items = (inTrack: (item: T) => boolean) => (
+  const splitPoint = () =>
+    props.items.findIndex((item) => item.key === props.splitAfter) + 1;
+  const items = (inTrack: () => readonly T[]) => (
     <For
-      each={props.items.filter(inTrack)}
+      each={inTrack()}
       keyed={(item) => item.key}
     >
       {(item) => {
@@ -245,7 +247,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
         "has-overflow": snapshot().overflow.length > 0,
         "is-intrinsic": props.intrinsic === true,
         "is-single-line": props.singleLine === true,
-        "is-split": props.splitAt !== undefined,
+        "is-split": props.splitAfter !== undefined,
         "is-compact": snapshot().mode === "compact" ||
           snapshot().mode === "collapsed",
         "is-progressive": !!props.compactMeasure,
@@ -310,7 +312,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
         </div>
       </Show>
       <Show
-        when={props.splitAt !== undefined}
+        when={props.splitAfter !== undefined}
         fallback={
           <>
             <ScrollRegion
@@ -320,18 +322,18 @@ export default function OverflowRow<T extends { key: string }>(props: {
               borrowed={!props.compactMeasure ||
                 !(props.scrollRequired ?? props.singleLine)}
             >
-              {items(() => true)}
+              {items(() => props.items)}
             </ScrollRegion>
             {more()}
           </>
         }
       >
         <div class="otk-overflow-items otk-overflow-leading-slot">
-          {items((item) => item.key !== props.splitAt)}
-          {more()}
+          {items(() => props.items.slice(0, splitPoint()))}
         </div>
-        <div class="otk-overflow-items otk-overflow-value-slot">
-          {items((item) => item.key === props.splitAt)}
+        <div class="otk-overflow-items otk-overflow-trailing-slot">
+          {items(() => props.items.slice(splitPoint()))}
+          {more()}
         </div>
       </Show>
     </div>

@@ -13,7 +13,7 @@ const shape = `import "./Prompt.css";
 import Fit from "./OverflowRow.tsx";
 export default function Prompt() {
   return <div class="otk-prompt-actions">
-    <Fit class="otk-prompt-fitted-slots" splitAt="settings" singleLine scrollRequired={false} />
+    <Fit class="otk-prompt-fitted-slots" splitAfter="settings" singleLine scrollRequired={false} />
     <div class="otk-prompt-steer-slot"><Show when={steer}><button>Steer</button></Show></div>
     <div class={["otk-prompt-send-slot", { "is-join": joined }]}><Primary /></div>
   </div>;
@@ -21,10 +21,10 @@ export default function Prompt() {
 const tracks = `
 .otk-prompt-actions {
   display: grid;
-  grid-template-columns: [tools] auto [chips] minmax(0, 1fr) [steer] auto [send] auto;
+  grid-template-columns: [chips] minmax(0, 1fr) [tools] auto [steer] auto [send] auto;
   grid-template-rows: auto;
 }
-.otk-prompt-fitted-slots { grid-column: tools / steer; grid-row: 1; }
+.otk-prompt-fitted-slots { grid-column: chips / steer; grid-row: 1; }
 .otk-prompt-steer-slot { grid-column: steer; grid-row: 1; }
 .otk-prompt-send-slot { grid-column: send; grid-row: 1; }
 `;
@@ -47,6 +47,7 @@ Deno.test("S14 requires persistent named composer slots in the same explicit row
         'class="otk-prompt-steer-slot" hidden={!steer}',
       ),
       shape.replace("singleLine scrollRequired", "{...options} scrollRequired"),
+      shape.replace('splitAfter="settings"', 'splitAfter="attach"'),
       shape.replace("<Fit class=", "<ForeignFit class="),
       shape.replace(
         '<div class={["otk-prompt-send-slot", { "is-join": joined }]}><Primary /></div>',
@@ -62,6 +63,10 @@ Deno.test("S14 requires persistent named composer slots in the same explicit row
   for (
     const broken of [
       tracks.replace("grid-row: 1;", ""),
+      tracks.replace(
+        "[chips] minmax(0, 1fr) [tools] auto",
+        "[tools] auto [chips] minmax(0, 1fr)",
+      ),
       `${tracks}@media (width < 800px) { .shell :is(.otk-prompt-actions) { grid-template-rows: auto auto; } }`,
       `${tracks}.otk-prompt-steer-slot:empty { display: none; }`,
       `${tracks}.otk-prompt-actions.is-busy { grid-auto-flow: row dense; }`,

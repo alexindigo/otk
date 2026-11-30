@@ -561,10 +561,9 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
           return (
             <OverflowRow
               class="otk-prompt-fitted-slots"
-              splitAt={SETTINGS_KEY}
+              splitAfter={SETTINGS_KEY}
               items={toolbarItems()}
               required={[SETTINGS_KEY]}
-              grow={SETTINGS_KEY}
               singleLine
               scrollRequired={false}
               measure={(item) =>

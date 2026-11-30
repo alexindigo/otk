@@ -227,8 +227,8 @@ async function footer(settings: ComposerSettings) {
   const controls = toolbar.locator(`${liveButtons}:not([popover] *)`);
   const names = (els: Element[]) =>
     els.map((el) => el.getAttribute("aria-label")?.split(":")[0]);
-  // 2.194 / S14: the named tracks own footer order, not the order of
-  // Prompt's input list. Compare that contract with live DOM and geometry.
+  // 2.201: plans/composer-corner/plan.md section 1 puts settings first,
+  // then the trailing tools and Send. S14 keeps them in named tracks.
   const slots = await toolbar.evaluate((el) => {
     const fitted = el.querySelector(":scope > .otk-prompt-fitted-slots")!;
     const names = (grid: Element) =>
@@ -247,7 +247,7 @@ async function footer(settings: ComposerSettings) {
       split: names(fitted),
       keys: Array.from(
         fitted.querySelectorAll(
-          ":scope > .otk-overflow-leading-slot > [data-overflow-key]",
+          ":scope > .otk-overflow-trailing-slot > [data-overflow-key]",
         ),
         (item) => item.getAttribute("data-overflow-key")!,
       ),
@@ -256,31 +256,21 @@ async function footer(settings: ComposerSettings) {
           .gridColumnStart,
     };
   });
-  expect([...slots.tracks].sort()).toEqual(["chips", "send", "steer", "tools"]);
-  expect([...slots.fittedTracks].sort()).toEqual(["chips", "tools"]);
-  expect([...slots.split].sort()).toEqual(["leading", "value"]);
-  expect([...slots.keys].sort()).toEqual(Object.keys(toolLabels).sort());
+  expect(slots.tracks).toEqual(["chips", "tools", "steer", "send"]);
+  expect(slots.fittedTracks).toEqual(["chips", "tools"]);
+  expect(slots.split).toEqual(["leading", "trailing"]);
+  expect(slots.keys).toEqual(Object.keys(toolLabels));
   expect(slots.send).toBe("send");
-  const split = {
-    leading: mode === "collapsed"
-      ? ["More actions"]
-      : slots.keys.map((key) => toolLabels[key as keyof typeof toolLabels]),
-    value: folded ? ["Next message settings"] : settingOrder,
-  };
-  const fitted = Object.fromEntries(slots.fittedTracks.map((track, index) => [
-    track,
-    split[slots.split[index] as keyof typeof split],
-  ]));
-  expect(await controls.evaluateAll(names)).toEqual(
-    slots.tracks.flatMap((track) =>
-      track === slots.send ? ["Send"] : fitted[track] ?? []
-    ),
-  );
+  expect(await controls.evaluateAll(names)).toEqual([
+    ...(folded ? ["Next message settings"] : settingOrder),
+    ...(mode === "collapsed" ? ["More actions"] : Object.values(toolLabels)),
+    "Send",
+  ]);
   if (mode !== "collapsed") {
     for (const [key, name] of Object.entries(toolLabels)) {
       await expect(
         toolbar.locator(
-          `.otk-overflow-leading-slot [data-overflow-key="${key}"]`,
+          `.otk-overflow-trailing-slot [data-overflow-key="${key}"]`,
         ).getByRole(
           "button",
           { name, exact: true },
