@@ -201,11 +201,13 @@ still owns it; automatic permissions do not acquire the user-attention lease.
 volatile `forms.pending` attention state. Answer values remain typed; completion
 receipts contain no answer or attachment bodies. Location-owned forms contribute
 scalar `ProjectSummary.locationForms` attention without inventing sessions or
-changing session counts. The shared `SurfaceRegistry` also supplies global
-surfaces for requests that have no selected session. Session forms use the
-existing takeover owner; both render the same retained form state, validation
-and exact review payload. Hidden/conditional drafts remain private when
-inactive, and opening an external link never substitutes for explicit
+changing session counts. Each instance owns its own form inventory and refresh
+generation; the wire publishes one aggregate snapshot. A reconnect marks only
+that instance's retained forms stale. The shared `SurfaceRegistry` also supplies
+global surfaces for requests that have no selected session. Session forms use
+the existing takeover owner; both render the same retained form state,
+validation and exact review payload. Hidden/conditional drafts remain private
+when inactive, and opening an external link never substitutes for explicit
 acknowledgement.
 
 ## Beta.2 startup and upgrade
@@ -681,15 +683,19 @@ UI preference state still follows authoritative broadcasts without optimistic
 copies. Invalid patches cannot partially persist. Explicit `prefs.set`
 replacement remains available for complete preference values.
 
-`PermissionFeature` is selected by application composition only for a backend
-with permissions. Its independent store holds explicit session auto-approve
+`PermissionFeature` is selected by application composition when an instance
+offers permissions. Its independent store holds explicit session auto-approve
 policies and a durable reply journal. It observes the same authoritative index
 as the backend and lists pending families on attention and enabling, including
 bootstrap/reconnect; browser subscriptions are irrelevant. Cycle-safe ancestry
 and current policy are checked immediately before each automatic Allow once.
 Manual and automatic replies share request serialization and journal intent,
 confirmation and failure; shutdown leaves unacknowledged intent unconfirmed. The
-existing permissions registration accepts this injected reply owner.
+existing permissions registration accepts this injected reply owner. Native
+policy still runs first; for pending asks the session choice wins over the
+asking session's `(instance, native project)` rule. A native reconnect fences
+only the affected instance's scan lifetimes. The journal continues using
+globally unique session IDs and stores native request IDs unchanged.
 
 The reply owner reports its own pre-dispatch refusals (missing, already answered
 or stopping) as definite rejection to the request coordinator, even after the

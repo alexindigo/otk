@@ -17,6 +17,11 @@ type ProjectMetadataListener = (
   instance: string,
 ) => boolean;
 export class IndexStore extends SessionIndex {
+  requestID?: (
+    session: string,
+    kind: "permission" | "question",
+    native: string,
+  ) => string;
   #owners?: OwnershipMap;
   #defaultInstance = "";
   get defaultInstance(): string {
@@ -27,7 +32,10 @@ export class IndexStore extends SessionIndex {
     this.#defaultInstance = defaultInstance;
   }
   projectInstance(id: string): string {
-    return this.#owners?.get(id) ?? this.#defaultInstance;
+    return this.sessionInstance(id) ?? this.#defaultInstance;
+  }
+  sessionInstance(id: string): string | undefined {
+    return this.#owners?.get(id);
   }
   readonly hierarchy = new SessionHierarchy((id) => this.projectInstance(id));
 

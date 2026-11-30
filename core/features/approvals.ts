@@ -21,6 +21,7 @@ import type { PermissionStore } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
+import type { InstanceRegistry } from "../instances.ts";
 import { sessionID, text } from "../ws/params.ts";
 import {
   localWrite,
@@ -68,7 +69,11 @@ function rejectedReply(message: string, operation?: OperationContext): Error {
 export class PermissionFeature implements FrameSource {
   // Standalone feature consumers supply an already-usable capability. Application
   // composition supplies the initial connecting state before starting the native.
-  #nativeReady = true;
+  #owners = new Map<
+    string,
+    { capability: PermissionsCapability; ready: boolean; epoch: number }
+  >();
+  #default: string;
   #unavailable = new Map<string, {
     attempts: number;
     retryAt: number;
@@ -76,16 +81,19 @@ export class PermissionFeature implements FrameSource {
     timer?: ReturnType<typeof setTimeout>;
   }>();
   connection(state: HarnessState): void {
-    const ready = state === "connected";
-    if (this.#closed || ready === this.#nativeReady) return;
-    this.#nativeReady = ready;
-    this.#generation++;
+    if (!this.instances) this.instanceConnection(this.#default, state);
+  }
+  instanceConnection(instance: string, state: HarnessState): void {
+    const owner = this.#owners.get(instance), ready = state === "connected";
+    if (this.#closed || !owner || ready === owner.ready) return;
+    owner.ready = ready;
+    owner.epoch++;
     this.#publishPolicy();
     if (!ready) return;
     // Only proven-not-dispatched replies are eligible again. Native refusals and
     // uncertain delivery keep their existing suppression/journal authority.
-    this.#resumeRetries();
-    this.#scanPolicies();
+    this.#resumeRetries(instance);
+    this.#scanPolicies(instance);
   }
   #inView(id: string, view: ViewLease): boolean {
     if (
@@ -165,8 +173,24 @@ export class PermissionFeature implements FrameSource {
   constructor(
     readonly store: PermissionStore,
     readonly index: IndexStore,
-    readonly capability: PermissionsCapability,
+    capability: PermissionsCapability | undefined,
+    readonly instances?: InstanceRegistry,
   ) {
+    this.#default = instances?.default.descriptor.id ?? "host";
+    if (instances) {
+      for (const runtime of instances.values()) {
+        const capability = runtime.harness.capabilities.permissions;
+        if (capability) {
+          this.#owners.set(runtime.descriptor.id, {
+            capability,
+            ready: false,
+            epoch: 0,
+          });
+        }
+      }
+    } else if (capability) {
+      this.#owners.set(this.#default, { capability, ready: true, epoch: 0 });
+    }
     this.#policies = store.policies();
     const observe = (
       entry: {
@@ -231,14 +255,23 @@ export class PermissionFeature implements FrameSource {
       store.listen((change) => {
         if (change.kind === "policy") {
           this.#revision++;
-          const choices = this.#policies[change.scope];
-          if (change.enabled === null) choices.delete(change.id);
-          else choices.set(change.id, change.enabled);
-          if (change.scope === "project") this.#projectRevision++;
-          this.#scanPolicies();
+          if (change.scope === "project") {
+            let choices = this.#policies.project.get(change.instance);
+            if (!choices) {
+              this.#policies.project.set(change.instance, choices = new Map());
+            }
+            choices.set(change.id, change.enabled);
+            this.#projectRevision++;
+            this.#scanPolicies(change.instance);
+          } else {
+            if (change.enabled === null) {
+              this.#policies.session.delete(change.id);
+            } else this.#policies.session.set(change.id, change.enabled);
+            this.#scanPolicies(this.#instance(change.id));
+          }
         } else {
           for (const request of change.requests) {
-            const key = JSON.stringify([request.session, request.requestID]);
+            const key = this.#key(request.session, request.requestID);
             if (!this.#journal.has(key)) continue;
             this.#journal.set(
               key,
@@ -295,9 +328,12 @@ export class PermissionFeature implements FrameSource {
   /** Native allow/block never enter the request inventory. Resolve only asks.
    * Missing/cyclic ancestry cannot authorize a project fallback. */
   decision(id: string): ApprovalDecision {
+    const instance = this.#instance(id);
+    if (instance === undefined) return defaultDecision;
     const projectID = this.index.getMetadata(id)?.projectID;
     const seen = new Set<string>();
     for (let current: string | undefined = id; current && !seen.has(current);) {
+      if (this.#instance(current) !== instance) break;
       seen.add(current);
       const identity = this.index.hierarchy.identity(current);
       if (this.index.getMetadata(current)?.deleted) break;
@@ -308,7 +344,7 @@ export class PermissionFeature implements FrameSource {
       if (!identity) break;
       if (!identity.parentID) {
         const enabled = projectKey(projectID)
-          ? this.#policies.project.get(projectID!)
+          ? this.#policies.project.get(instance)?.get(projectID!)
           : undefined;
         return enabled === undefined
           ? defaultDecision
@@ -323,12 +359,34 @@ export class PermissionFeature implements FrameSource {
     return rule.enabled ? rule.id : undefined;
   }
   automatic(id: string): boolean {
-    return this.#nativeReady && this.decision(id).enabled;
+    return !!this.#native(id)?.ready && this.decision(id).enabled;
   }
-  #scanPolicies(): void {
-    for (const id of this.#asking) this.#queueSession(id);
+  #instance(id: string): string | undefined {
+    if (!this.instances) return this.#default;
+    return this.index.sessionInstance(id) ??
+      (this.instances.size === 1 ? this.#default : undefined);
+  }
+  #key(session: string, requestID: string): string {
+    return JSON.stringify([this.#instance(session), "permission", requestID]);
+  }
+  #native(id: string) {
+    const instance = this.#instance(id);
+    if (
+      !instance ||
+      this.instances && !this.instances.get(instance)?.publication().active()
+    ) return;
+    return this.#owners.get(instance);
+  }
+  #scanPolicies(instance?: string): void {
+    for (const id of this.#asking) {
+      if (instance === undefined || this.#instance(id) === instance) {
+        this.#queueSession(id);
+      }
+    }
     for (const [id, enabled] of this.#policies.session) {
-      if (enabled) this.#enqueue(id);
+      if (
+        enabled && (instance === undefined || this.#instance(id) === instance)
+      ) this.#enqueue(id);
     }
   }
   #queueSession(id: string): void {
@@ -340,19 +398,25 @@ export class PermissionFeature implements FrameSource {
   #enqueue(owner?: string): void {
     if (!owner) return;
     this.#dirty.add(owner);
-    if (this.#closed || !this.#nativeReady || this.#scheduled) return;
+    if (this.#closed || !this.#native(owner)?.ready || this.#scheduled) return;
     this.#scheduled = true;
     queueMicrotask(() => {
       this.#scheduled = false;
-      if (this.#closed || !this.#nativeReady) return;
-      const owners = [...this.#dirty];
-      this.#dirty.clear();
-      for (const owner of owners) this.#scan(owner);
+      if (this.#closed) return;
+      for (const owner of this.#dirty) {
+        if (!this.#native(owner)?.ready) continue;
+        this.#dirty.delete(owner);
+        this.#scan(owner);
+      }
     });
   }
-  #resumeRetries(): void {
-    if (this.#closed || !this.#nativeReady) return;
+  #resumeRetries(instance?: string): void {
+    if (this.#closed) return;
     for (const [key, retry] of this.#unavailable) {
+      if (
+        !this.#native(retry.sessionID)?.ready ||
+        instance !== undefined && this.#instance(retry.sessionID) !== instance
+      ) continue;
       if (retry.attempts >= 3 || retry.retryAt > Date.now()) continue;
       retry.retryAt = Infinity;
       clearTimeout(retry.timer);
@@ -385,24 +449,31 @@ export class PermissionFeature implements FrameSource {
       return;
     }
     const state = { again: true };
+    const native = this.#native(root);
+    if (!native) return;
     this.#scans.set(root, state);
     void (async () => {
       try {
-        while (state.again && !this.#closed && this.#nativeReady) {
+        while (state.again && !this.#closed && native.ready) {
           state.again = false;
           const generation = this.#generation;
-          const requests = await this.capability.listPermissions(
+          const epoch = native.epoch;
+          const rows = await native.capability.listPermissions(
             root,
             this.#controller.signal,
           );
-          if (this.#closed || generation !== this.#generation) {
+          if (
+            this.#closed || generation !== this.#generation ||
+            epoch !== native.epoch
+          ) {
             state.again = !this.#closed;
             continue;
           }
+          const requests = rows.filter((request) =>
+            this.#native(request.sessionID) === native
+          );
           const keys = new Set(
-            requests.map((request) =>
-              JSON.stringify([request.sessionID, request.id])
-            ),
+            requests.map((request) => this.#key(request.sessionID, request.id)),
           );
           const previous = this.#pending.get(root);
           this.#pending.set(root, keys);
@@ -414,27 +485,29 @@ export class PermissionFeature implements FrameSource {
             this.#journal.delete(key);
           }
           const unknown = requests.filter((request) =>
-            !this.#journal.has(JSON.stringify([request.sessionID, request.id]))
+            !this.#journal.has(this.#key(request.sessionID, request.id))
           ).map((request) => ({
             session: request.sessionID,
             requestID: request.id,
           }));
           const states = this.store.states(unknown);
           for (const request of unknown) {
-            const key = JSON.stringify([request.session, request.requestID]);
-            this.#journal.set(key, states[key]);
+            this.#journal.set(
+              this.#key(request.session, request.requestID),
+              states[JSON.stringify([request.session, request.requestID])],
+            );
           }
           for (const request of requests) {
             if (this.#closed) return;
             const rule = this.decision(request.sessionID);
             if (
               !rule.enabled ||
-              this.#journal.get(JSON.stringify([request.sessionID, request.id]))
+              this.#journal.get(this.#key(request.sessionID, request.id))
             ) {
               continue;
             }
-            const key = JSON.stringify([request.sessionID, request.id]);
-            if (generation !== this.#generation) {
+            const key = this.#key(request.sessionID, request.id);
+            if (generation !== this.#generation || epoch !== native.epoch) {
               state.again = true;
               break;
             }
@@ -464,7 +537,7 @@ export class PermissionFeature implements FrameSource {
         if (!this.#closed) console.error("permission auto list:", error);
       } finally {
         this.#scans.delete(root);
-        if (state.again && !this.#closed && this.#nativeReady) {
+        if (state.again && !this.#closed && native.ready) {
           this.#enqueue(root);
         }
       }
@@ -474,7 +547,9 @@ export class PermissionFeature implements FrameSource {
     input: PermissionReply,
     operation?: OperationContext,
   ): Promise<void> {
-    const requests = await this.capability.listPermissions(input.sessionID);
+    const native = this.#checkNative(input.sessionID);
+    const epoch = native.epoch;
+    const requests = await native.capability.listPermissions(input.sessionID);
     const request = requests.find((request) =>
       request.id === input.requestID && request.sessionID === input.sessionID
     );
@@ -484,6 +559,7 @@ export class PermissionFeature implements FrameSource {
         operation,
       );
     }
+    this.#checkNative(input.sessionID, epoch);
     await this.#answer(request, input, undefined, operation);
   }
   async #answer(
@@ -492,11 +568,12 @@ export class PermissionFeature implements FrameSource {
     rule?: ApprovalDecision,
     operation?: OperationContext,
   ): Promise<void> {
-    const key = JSON.stringify([request.sessionID, request.id]);
+    const key = this.#key(request.sessionID, request.id);
     if (this.#closed) {
       throw rejectedReply("Server is stopping", operation);
     }
-    this.#checkNative();
+    const native = this.#checkNative(request.sessionID);
+    const epoch = native.epoch;
     if (
       this.#flights.has(key) ||
       this.store.confirmed(request.sessionID, request.id)
@@ -531,7 +608,7 @@ export class PermissionFeature implements FrameSource {
         signal: this.#controller.signal,
         progress() {},
         beforeEffect: () => {
-          this.#checkNative();
+          this.#checkNative(request.sessionID, epoch);
           if (this.#closed || !stillAllowed()) {
             this.#attempted.delete(key);
             this.#queueSession(request.sessionID);
@@ -563,7 +640,8 @@ export class PermissionFeature implements FrameSource {
         message: input.message,
       }, this.index.hierarchy.ancestors(request.sessionID));
       await context?.beforeEffect();
-      await this.capability.replyPermission(input, context);
+      this.#checkNative(request.sessionID, epoch);
+      await native.capability.replyPermission(input, context);
       if (!this.#closed) this.store.finish(journal, { outcome: "confirmed" });
     } catch (error) {
       if (
@@ -624,8 +702,9 @@ export class PermissionFeature implements FrameSource {
       this.#flights.delete(key);
     }
   }
-  #checkNative(): void {
-    if (!this.#nativeReady) {
+  #checkNative(sessionID: string, epoch?: number) {
+    const native = this.#native(sessionID);
+    if (!native?.ready || epoch !== undefined && epoch !== native.epoch) {
       throw new OperationFailure(
         "unavailable",
         "native.unavailable",
@@ -635,6 +714,7 @@ export class PermissionFeature implements FrameSource {
         },
       );
     }
+    return native;
   }
   register(rpc: RpcRegistry): void {
     rpc.register("permission.auto", {
@@ -671,10 +751,11 @@ export class PermissionFeature implements FrameSource {
           (input.enabled === false && !identity && !deleted() &&
             !this.#policies.session.has(input.sessionID))
         ) {
-          const ready = ctx.harness.core.identities(
-            [input.sessionID],
-            ctx.execution?.signal,
-          );
+          const ready = ctx.sessionTarget(input.sessionID).harness.core
+            .identities(
+              [input.sessionID],
+              ctx.execution?.signal,
+            );
           identity = (await (ctx.execution?.wait?.(ready) ?? ready)).find(
             (row) => row.id === input.sessionID,
           );
@@ -729,9 +810,12 @@ export class PermissionFeature implements FrameSource {
         return result;
       },
     });
-    const target = (p: Record<string, unknown>): ProjectEditTarget => ({
+    const target = (
+      p: Record<string, unknown>,
+    ): ProjectEditTarget & { instance: string } => ({
       directory: projectPath(text(p, "directory")!),
       projectID: text(p, "projectID")!,
+      instance: text(p, "instance", true) ?? this.#default,
     });
     rpc.register("permission.project.get", {
       execution: readExecution((p: ProjectEditTarget) => ({
@@ -739,15 +823,19 @@ export class PermissionFeature implements FrameSource {
       })),
       params: target,
       handler: (_ctx, input) => ({
-        enabled: this.#policies.project.get(input.projectID) === true,
+        enabled:
+          this.#policies.project.get(input.instance)?.get(input.projectID) ===
+            true,
       }),
     });
     rpc.register("permission.project.set", {
       execution: {
         ...preparedLocalExecution(
-          (p: ProjectEditTarget) => ({
+          (p: ProjectEditTarget & { instance: string }) => ({
             directory: p.directory,
-            resource: p.projectID,
+            resource: (this.instances?.size ?? 1) > 1
+              ? JSON.stringify([p.instance, p.projectID])
+              : p.projectID,
           }),
           projectReceipt,
         ),
@@ -760,14 +848,19 @@ export class PermissionFeature implements FrameSource {
         return { ...target(p), enabled: p.enabled, expected: p.expected };
       },
       handler: async (ctx, input) => {
-        const read = ctx.harness.capabilities.projectEdit;
-        if (!read || !projectKey(input.projectID)) {
+        const runtime = this.instances?.get(input.instance);
+        const witness = runtime?.publication();
+        const read = (this.instances
+          ? witness?.active() && runtime?.harness
+          : input.instance === this.#default && ctx.harness) || undefined;
+        const port = read?.capabilities.projectEdit;
+        if (!port || !projectKey(input.projectID)) {
           throw new HarnessError(
             "project.target",
             "This checkout has no independent native project policy",
           );
         }
-        const pending = read.read(input.directory, ctx.execution?.signal);
+        const pending = port.read(input.directory, ctx.execution?.signal);
         const current = await (ctx.execution?.wait?.(pending) ?? pending);
         if (
           current.directory !== input.directory ||
@@ -779,11 +872,13 @@ export class PermissionFeature implements FrameSource {
           );
         }
         return localWrite(ctx, (tx) => {
-          if (this.#closed) {
+          if (this.#closed || witness && !witness.active()) {
             throw new HarnessError("permission", "Server is stopping");
           }
           if (
-            (this.#policies.project.get(input.projectID) === true) !==
+            (this.#policies.project.get(input.instance)?.get(
+              input.projectID,
+            ) === true) !==
               input.expected
           ) {
             throw new HarnessError(
@@ -791,7 +886,12 @@ export class PermissionFeature implements FrameSource {
               "The project approval setting changed elsewhere",
             );
           }
-          this.store.setProject(input.projectID, input.enabled, tx);
+          this.store.setProject(
+            input.instance,
+            input.projectID,
+            input.enabled,
+            tx,
+          );
           return { enabled: input.enabled };
         }, projectReceipt);
       },
