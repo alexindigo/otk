@@ -46,9 +46,12 @@ export function sessions(
       return raw.map(mapSession).sort((a, b) => a.id.localeCompare(b.id));
     },
     async createSession(input, operation): Promise<ContentSession> {
-      const { directory, parentID, ...rest } = input;
+      const { directory, parentID, correlation, ...rest } = input;
       const body = {
         ...rest,
+        ...(correlation?.kind === "marker"
+          ? { metadata: { "otk.task-create": correlation.key } }
+          : {}),
         ...(parentID === undefined ? {} : { parentID: ids.decode(parentID) }),
       };
       return mapSession(

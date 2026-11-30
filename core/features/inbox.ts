@@ -71,6 +71,7 @@ import {
   visitReceipt,
 } from "./inbox-receipts.ts";
 import { receiptTarget } from "./placed-target.ts";
+import { taskCreate } from "./task-create.ts";
 import {
   admitCreated,
   createdReceipt,
@@ -120,6 +121,7 @@ interface InboxPublication {
 }
 /** Application-owned metadata only; the index remains the sole session owner. */
 export class InboxFeature implements FrameSource {
+  #createTaskSession: ReturnType<typeof taskCreate>;
   #taskScopes = new Map<string, () => ViewLease>();
   #taskProjects = new Map<string, readonly TaskRecord[]>();
   *#listedTasks(view: ViewLease): Iterable<string> {
@@ -825,6 +827,7 @@ export class InboxFeature implements FrameSource {
     entityClock?: EntityStates["clock"],
     programContainers?: ProgramContainerRuntime,
   ) {
+    this.#createTaskSession = taskCreate(stores.tasks, index);
     this.supervision = new SessionSupervision((id) =>
       index.projectInstance(id)
     );
@@ -907,6 +910,7 @@ export class InboxFeature implements FrameSource {
       () => [...this.#tasks.values()],
       (id) =>
         entityRequiresVisibility(this.states.get(entityKey("session", id))),
+      this.#createTaskSession.pending,
     );
     for (const project of this.#projects.values()) {
       this.summaries.ensure(project.directory);
@@ -1723,6 +1727,10 @@ export class InboxFeature implements FrameSource {
   }
 
   register(rpc: RpcRegistry): void {
+    this.#createTaskSession.register(
+      rpc,
+      (directory, tx) => this.activate(directory, tx),
+    );
     const s = this.stores, user = () => this.user;
     const added = (ctx: RpcContext, session: ContentSession) => {
       const run = (tx: StoreWrite) => {

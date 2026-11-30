@@ -20,6 +20,7 @@ export class SessionHierarchy {
   #tasks: () => readonly TaskRecord[] = () => [];
   #taskIndex?: ReadonlyMap<string, TaskRecord>;
   #mandatory: (id: string) => boolean = () => false;
+  #pendingRoot?: (root: HierarchySession) => boolean;
   #identity = new ProjectIdentity();
   #identityRevision = -1;
   #admissions = new Set<Set<string>>();
@@ -27,10 +28,12 @@ export class SessionHierarchy {
     identity: ProjectIdentity,
     tasks: () => readonly TaskRecord[],
     mandatory: (id: string) => boolean,
+    pendingRoot?: (root: HierarchySession) => boolean,
   ): void {
     this.#identity = identity;
     this.#tasks = tasks;
     this.#mandatory = mandatory;
+    this.#pendingRoot = pendingRoot;
     this.invalidate();
   }
   /** Task record changes and full resets retire both derived views. */
@@ -55,13 +58,16 @@ export class SessionHierarchy {
       (before?.directory === entry.directory ? before.projectID : undefined);
     if (
       before && before.parentID === entry.parentID &&
-      before.directory === entry.directory && before.projectID === projectID
+      before.directory === entry.directory && before.projectID === projectID &&
+      (!entry.taskCreateMarker ||
+        before.taskCreateMarker === entry.taskCreateMarker)
     ) return;
     this.#entries.set(entry.id, {
       id: entry.id,
       directory: entry.directory,
       parentID: entry.parentID,
       projectID,
+      taskCreateMarker: entry.taskCreateMarker ?? before?.taskCreateMarker,
     });
     this.#bulkProjection = undefined;
   }
@@ -88,6 +94,7 @@ export class SessionHierarchy {
       this.#taskIndex ??= indexHierarchyTasks(this.#tasks()),
       {
         project: (directory, repoID, id) => this.project(directory, repoID, id),
+        pendingRoot: this.#pendingRoot,
       },
     );
   }

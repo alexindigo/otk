@@ -102,7 +102,10 @@ export class IndexView {
   #entry(id: string): IndexEntry | undefined {
     const entry = this.index.snapshotEntry(id);
     if (!entry) return;
-    const value = this.project(entry, this.view());
+    const { taskCreateMarker: _marker, ...value } = this.project(
+      entry,
+      this.view(),
+    );
     this.#hierarchies.set(id, JSON.stringify(value.hierarchy));
     if (id === this.view().selected) return value;
     return { ...value, digest: { ...value.digest, turns: {} } };
