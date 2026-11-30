@@ -17,6 +17,7 @@ export function createDockerHarness(
   options: InstancePorts & {
     config: DockerConfig;
     statePath: string;
+    attachOnly?: boolean;
     makeInner(
       paths: { serviceFile: string; db: string; statePath: string },
     ): Harness;
@@ -31,9 +32,9 @@ export function createDockerHarness(
   );
   const instance = new DockerInstance(config, {
     ...options,
-    status: (status) => {
+    status: (status, cause) => {
       if (status !== "running") callbacks.stop();
-      options.status?.(status);
+      options.status?.(status, cause);
       capabilitySink?.capabilitiesChanged?.();
     },
   });
@@ -62,7 +63,13 @@ export function createDockerHarness(
     if (!instance.running) return;
     if (!innerAttempted) {
       innerAttempted = true;
-      await inner.core.start(sink);
+      try {
+        await inner.core.start(sink);
+      } catch (error) {
+        innerAttempted = false;
+        await inner.core.stop();
+        throw error;
+      }
     }
     signal.throwIfAborted();
     instance.watch(signal);
@@ -76,9 +83,19 @@ export function createDockerHarness(
     const signal = boot.signal;
     startup = (async () => {
       try {
-        await instance.start(signal);
+        await instance.start(signal, false, options.attachOnly);
         await connect(sink, signal);
       } catch (error) {
+        if (options.attachOnly && !signal.aborted) {
+          // The outer lifecycle must still accept an explicit retry. It owns
+          // the watcher and the inner adapter even if initial admission fails.
+          await instance.stop();
+          options.status?.(
+            error instanceof NeedsRecovery ? "needs-recovery" : "error",
+            error,
+          );
+          return;
+        }
         if (error instanceof NeedsRecovery) {
           options.log?.(
             "warn",
@@ -123,13 +140,18 @@ export function createDockerHarness(
       signal.throwIfAborted();
       if (action === "stop") {
         await instance.halt(signal);
-      } else if (!instance.running) {
-        await instance.stop(); // join a retired watcher before installing a new one
-        await instance.start(signal, true);
+      } else if (!instance.running || !innerAttempted) {
+        if (!instance.running) {
+          await instance.stop(); // join a retired watcher before installing a new one
+          await instance.start(signal, true);
+        }
         await connect(sink, signal);
       }
     })().catch((error) => {
-      if (!(error instanceof NeedsRecovery)) throw error;
+      if (!(error instanceof NeedsRecovery)) {
+        if (!signal.aborted) options.status?.("error", error);
+        throw error;
+      }
       options.log?.(
         "warn",
         `${config.instance} needs recovery: ${error.message}`,

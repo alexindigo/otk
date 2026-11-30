@@ -78,3 +78,20 @@ forwards the provider's callback into the selected container's loopback. If
 another sign-in holds that port, finish or cancel it first. `host` mode needs no
 relay. A browser on another machine cannot deliver this loopback callback; use a
 provider's device code or paste option when offered.
+
+## Bind the legacy Other profile to its OTK installation
+
+Existing `instances/other` data is not adopted on startup. Confirm which OTK
+installation owns it, then run this once as the same OS user and with the same
+`HOME` and `XDG_DATA_HOME` as that installation:
+
+```sh
+otk bind-legacy-other /absolute/path/to/the/owning/otk/state
+```
+
+The argument is the existing OTK state directory, not the container data
+directory. Repeating the same binding is safe; a different binding is refused.
+The command does not start OTK, run Podman, or change the live container. Until
+it is bound, the profile reports **Needs recovery** and is not attached or
+modified. Restart the owning OTK to discover the binding; a running container is
+reattached, and a stopped one waits for explicit use.

@@ -24,7 +24,7 @@ export class RequestHandles {
     return this.instances.size > 1;
   }
   id(owner: Witness, kind: Kind, native: string): string {
-    if (!this.qualified) return native;
+    if (!this.qualified || this.#legacy(owner.instanceID)) return native;
     const key = JSON.stringify([
       owner.instanceID,
       owner.generation,
@@ -35,6 +35,12 @@ export class RequestHandles {
       createHmac("sha256", this.#key).update(key).digest("base64url") + ":" +
       key;
   }
+  #legacy(id: string): boolean {
+    // An expandable server has already issued raw handles for the host. Keep
+    // that namespace anchored there as secondary instances are admitted.
+    return this.instances.expandable &&
+      id === this.instances.default.descriptor.id;
+  }
   observedID(owner: string | undefined, kind: Kind, native: string): string {
     const witness = owner
       ? this.instances.get(owner)?.publication()
@@ -42,7 +48,7 @@ export class RequestHandles {
     return witness ? this.id(witness, kind, native) : native;
   }
   form(owner: Witness, request: FormRequest): FormRequest {
-    if (!this.qualified) return request;
+    if (!this.qualified || this.#legacy(owner.instanceID)) return request;
     return {
       ...request,
       instance: owner.instanceID,
@@ -92,6 +98,13 @@ export class RequestHandles {
   }
   route(ctx: RpcContext, kind: Kind, handle: string) {
     if (!this.qualified) return { harness: ctx.harness, id: handle };
+    if (this.instances.expandable && !handle.startsWith(prefix)) {
+      return {
+        harness: ctx.harness,
+        id: handle,
+        instance: this.instances.default.descriptor.id,
+      };
+    }
     let tuple: unknown;
     if (handle.startsWith(prefix)) {
       try {
