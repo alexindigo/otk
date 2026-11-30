@@ -1355,11 +1355,12 @@ export default function Shell(
                                         selection,
                                         capture,
                                         mode,
+                                        target,
                                       ).then(() => {})}
-                                    activity={() => actions.activity()}
-                                    deliveryHint={() =>
-                                      actions.deliveryHint(target)}
-                                    onStop={() => actions.stop()}
+                                    activity={() => actions.activity(target)}
+                                    deliveryVerdict={(input) =>
+                                      actions.deliveryVerdict(target, input)}
+                                    onStop={() => actions.stop(target)}
                                   />
                                 </SessionProvider>
                               </Show>

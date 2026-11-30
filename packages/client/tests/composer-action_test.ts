@@ -39,6 +39,13 @@ function timingFixture(clock: ManualClock) {
   return { owner: primary.createComposerAction(options), sent, prepared };
 }
 
+Deno.test("an editable draft alone cannot invoke Steer", async () => {
+  const { owner, sent, prepared } = timingFixture(new ManualClock());
+  await owner.activate("steer");
+  assertEquals(prepared, []);
+  assertEquals(sent, []);
+});
+
 Deno.test("bare Enter prepares and sends only after 250 ms", async () => {
   const clock = new ManualClock();
   const { owner, sent, prepared } = timingFixture(clock);
