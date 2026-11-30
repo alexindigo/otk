@@ -115,6 +115,22 @@ test.describe("delayed stock native catalogs", () => {
     const search = model.getByRole("combobox");
     const status = model.getByRole("status");
     const frames = await wire(page);
+    const nativePath = nativeVersion.startsWith("2.")
+      ? "/api/model"
+      : "/config/providers";
+    const settledComposer = async () => {
+      await expect(prompt(page)).toBeVisible();
+      await expect(
+        page.getByRole("region", { name: "Transcript", exact: true }),
+      )
+        .toHaveAttribute("aria-busy", "false");
+    };
+    const modelComplete = (since = 0, refreshing = false) =>
+      frames.received.slice(since).some((frame) =>
+        frame.t === "catalog.chunk" && frame.kind === "models" &&
+        frame.directory === state.directory && frame.last === true &&
+        (frame.state === "refreshing") === refreshing
+      );
     const observed = (path: string) =>
       expect.poll(async () => {
         const facts = await state.observe<{ transport?: { held: string[] } }>({
@@ -125,18 +141,23 @@ test.describe("delayed stock native catalogs", () => {
     try {
       await control("release", true);
       await page.goto(url);
+      // The model response is held independently of session admission. Open
+      // the real composer, not its still-hydrating face on the initial route.
+      await settledComposer();
+      await observed(nativePath);
+      expect(modelComplete()).toBe(false);
       await modelTrigger.click();
+      await expect(modelTrigger).toHaveAttribute("aria-expanded", "true");
       await expect(status).toHaveText("Loading models...");
       await expect(search).toHaveCount(0);
       await expect(model.getByRole("listbox")).toHaveCount(0);
-      await observed(
-        nativeVersion.startsWith("2.") ? "/api/model" : "/config/providers",
-      );
       await info.attach("cold-loading", {
         body: await page.screenshot(),
         contentType: "image/png",
       });
       await control("release");
+      await expect.poll(() => modelComplete()).toBe(true);
+      await expect(search).toBeFocused();
       await search.fill("Plain model");
       const plain = model.getByRole("listbox").getByRole("button", {
         name: /^Plain model\b/i,
@@ -160,12 +181,9 @@ test.describe("delayed stock native catalogs", () => {
         target: "sidecar",
       });
       await page.goto(url);
-      await expect.poll(() =>
-        frames.received.slice(restartAt).some((frame) =>
-          frame.t === "catalog.chunk" && frame.kind === "models" &&
-          frame.last && frame.state === "refreshing"
-        )
-      ).toBe(true);
+      await settledComposer();
+      await expect.poll(() => modelComplete(restartAt, true)).toBe(true);
+      expect(modelComplete(restartAt)).toBe(false);
       await modelTrigger.click();
       await expect(status).toHaveText("Updating...");
       await search.fill("Plain model");
@@ -189,12 +207,14 @@ test.describe("delayed stock native catalogs", () => {
       ).toBeVisible();
       await control("succeed");
       const retryAt = frames.sent.length;
+      const retryPublication = frames.received.length;
       await retry.click();
       await expect.poll(() =>
         frames.sent.slice(retryAt).some(({ frame }) =>
           frame.method === "catalogs.refresh"
         )
       ).toBe(true);
+      await expect.poll(() => modelComplete(retryPublication)).toBe(true);
       await expect(search).toBeVisible();
       await search.fill("Plain model");
       await expect(plain).toBeVisible();
