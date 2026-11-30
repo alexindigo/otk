@@ -206,6 +206,83 @@
       ]
     },
     {
+      "area": "composer",
+      "owners": [
+        "core/features/catalogs.ts",
+        "packages/client/directory-catalogs.ts",
+        "packages/harness-opencode-v1/catalog-files.ts",
+        "packages/harness-opencode-v2-server/catalog-readers.ts",
+        "packages/harness/catalog-file-watch.ts",
+        "packages/harness/catalog-files.ts",
+        "packages/harness/directory-catalogs.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/composer/catalog.spec.ts",
+        "tests/browser/behavior/composer/mentions.spec.ts"
+      ]
+    },
+    {
+      "area": "composer",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/composer/public-ui.spec.ts"]
+    },
+    {
+      "area": "harness",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/harness/public-ui.spec.ts"]
+    },
+    {
+      "area": "menus",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": [
+        "tests/browser/contracts/menus/command-failure-labels.spec.ts",
+        "tests/browser/contracts/menus/context-binding.spec.ts",
+        "tests/browser/contracts/menus/dialog-feedback.spec.ts"
+      ]
+    },
+    {
+      "area": "menus",
+      "owners": [
+        "packages/client/task-navigation.ts",
+        "packages/ui/components/OverflowRow.tsx",
+        "packages/ui/components/TaskTrail.css",
+        "packages/ui/components/TaskTrail.tsx"
+      ],
+      "specs": ["tests/browser/contracts/menus/overflow-intrinsic.spec.ts"]
+    },
+    {
+      "area": "visual",
+      "owners": [
+        "packages/client/failure-features.ts",
+        "packages/client/failures.ts",
+        "packages/ui/shell/notifications.ts"
+      ],
+      "specs": ["tests/browser/contracts/visual/shared-controls.spec.ts"]
+    },
+    {
+      "area": "visual",
+      "owners": [
+        "packages/ui/components/ChromeMeta.css",
+        "packages/ui/components/MetaRow.tsx",
+        "packages/ui/components/Subagents.css",
+        "packages/ui/components/Subagents.tsx",
+        "packages/ui/components/TimeValue.tsx"
+      ],
+      "specs": ["tests/browser/contracts/visual/time-units.spec.ts"]
+    },
+    {
       "area": "sessions",
       "owners": [
         "core/features/inbox.ts",

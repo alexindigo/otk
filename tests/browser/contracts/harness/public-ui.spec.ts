@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import {
+  expectBrowserOperationDiagnostic,
+  expectOtkNotice,
+} from "../../pages/otk-notice.ts";
 import { expectPrompt } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -97,12 +100,18 @@ test("harness.public-ui-unknown-failure-owned-feedback", {
       ] as const
     ) {
       await page.locator(control).click();
-      const { close } = await expectOtkNotice(page, {
-        title,
-        reason: "OTK has no further details",
-        kind: "error",
-        lifetime: "sticky",
-      });
+      const { close } = kind === "string"
+        ? await expectBrowserOperationDiagnostic(
+          page,
+          title,
+          "Injected failure",
+        )
+        : await expectOtkNotice(page, {
+          title,
+          reason: "OTK has no further details",
+          kind: "error",
+          lifetime: "sticky",
+        });
       await expect(page.locator(`[${region}] [role=alert]`)).toHaveCount(0);
       await close.click();
     }

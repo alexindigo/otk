@@ -3,7 +3,11 @@ import { promptBox } from "../support/prompt.ts";
 import { send } from "../pages/primary-action.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
-import { scaleGenerations, scaleWire } from "../fixtures/scale-wire.ts";
+import {
+  type ScaleFrame,
+  scaleGenerations,
+  scaleWire,
+} from "../fixtures/scale-wire.ts";
 
 interface Watch {
   directory: string;
@@ -32,8 +36,9 @@ test(
     >();
     expect(initial.counts).toEqual(initial.expectedCounts);
     expect(initial.files).toBe(10000);
+    let observePublication: ((event: ScaleFrame) => void) | undefined;
     const target = initial.manifest.sessions[0],
-      frames = scaleWire(page),
+      frames = scaleWire(page, (event) => observePublication?.(event)),
       samples: unknown[] = [];
     await page.addInitScript(
       `globalThis.remainingDemand=[];globalThis.remainingSockets=[];(()=>{const Native=WebSocket;globalThis.WebSocket=class extends Native{constructor(...args){super(...args);remainingSockets.push(this)}};const send=WebSocket.prototype.send;WebSocket.prototype.send=function(data){const frame=JSON.parse(data);if(typeof frame.method==='string'&&/^(catalogs\\.|frecency\\.)/.test(frame.method))remainingDemand.push({method:frame.method,at:performance.now(),stack:new Error().stack});return send.call(this,data)}})()`,
@@ -282,11 +287,42 @@ test(
     await expect(page.locator("[data-tab=scale-task-0]")).toContainText(
       "Current scale task",
     );
+    const newPath = "catalog/group-99/new-after-watch.txt";
     await state.controller.call("writeProjectFiles", {
       lease: state.lease.lease,
-      files: { "catalog/group-99/new-after-watch.txt": "Watch update" },
+      files: { [newPath]: "Watch update" },
     });
-    await fill("@new-after-watch");
+    const published = new Promise<void>((resolve) => {
+      observePublication = ({ direction, socket, frame }) => {
+        const terminal = frame as CatalogFrame;
+        if (
+          direction !== "received" || terminal.t !== "catalog.chunk" ||
+          terminal.kind !== "files" || !terminal.last ||
+          socket !==
+            frames.filter(({ direction, frame }) =>
+              direction === "received" && frame.t === "welcome"
+            ).at(-1)?.socket
+        ) return;
+        const present = frames.some((event) => {
+          const chunk = event.frame as CatalogFrame;
+          return event.direction === "received" && event.socket === socket &&
+            chunk.t === "catalog.chunk" && chunk.kind === "files" &&
+            chunk.generation === terminal.generation &&
+            chunk.revision === terminal.revision &&
+            chunk.items?.some((item) => item.path === newPath);
+        });
+        if (present) resolve();
+      };
+    });
+    try {
+      await fill("@new-after-watch");
+      // Opening a new mention owns a new acquisition (2.158). The cold V1
+      // listing can still be in flight after chrome and task rename settle.
+      await test.step("new file published in the live catalog", () =>
+        published);
+    } finally {
+      observePublication = undefined;
+    }
     await expect(autocomplete).toContainText("new-after-watch.txt");
     await audit("mention", 2);
     for (const _ of "new-after-watch") await prompt.press("Backspace");
