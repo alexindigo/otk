@@ -4,6 +4,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openLatestWork, workPanel } from "../../pages/transcript.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { transcriptVisibility } from "../disclosure-contract.ts";
 test.use({ profile: "contract-messages-disclosures" });
 test("messages.disclosures-unmount-retain-choice-draft", {
   tag: ["@messages", "@contracts"],
@@ -27,22 +28,10 @@ test("messages.disclosures-unmount-retain-choice-draft", {
   await openLatestWork(page);
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await promptBox(page).fill("Keep the disclosure draft");
-  await page.evaluate(() => {
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => "hidden",
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
+  await transcriptVisibility(page, false);
   await expect(page.locator(".otk-message,.otk-code")).toHaveCount(0);
+  await transcriptVisibility(page, true);
   await expectPrompt(promptBox(page), "Keep the disclosure draft");
-  await page.evaluate(() => {
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => "visible",
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
   await openLatestWork(page);
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   await expectPrompt(promptBox(page), "Keep the disclosure draft");

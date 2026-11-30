@@ -1049,6 +1049,7 @@ export class Transcript {
   }
   subscriptions(id: string, count: number): void {
     ids.decode(id);
+    this.replay.subscribed(id, count > 0);
     this.buffers.subscriptions(id, count);
     if (count > 0) {
       this.#subscriptions.add(id);

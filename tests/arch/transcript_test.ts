@@ -28,6 +28,26 @@ function violations(path: string, text: string): string[] {
       node.type !== "CallExpression" && node.type !== "OptionalCallExpression"
     ) continue;
     const callee = source.name(node.callee) ?? "";
+    if (
+      owner &&
+      ["reacquireNewest", "createNativeSources.invalidate"].includes(callee)
+    ) {
+      for (
+        let child = node as typeof source.all[number],
+          parent = source.parent.get(child);
+        parent;
+        child = parent, parent = source.parent.get(child)
+      ) {
+        if (
+          parent.type === "IfStatement" && child === parent.consequent &&
+          parent.test.type === "BinaryExpression" &&
+          parent.test.operator === "===" &&
+          source.name(parent.test.left) === "frame.t" &&
+          parent.test.right.type === "StringLiteral" &&
+          parent.test.right.value === "welcome"
+        ) result.push("welcome bypasses transcript resume");
+      }
+    }
     if (/^packages\/(client|ui)\//.test(path)) {
       const projected =
         /(?:^projection|^createTranscriptProjection|(?:^|\.)(?:transcript|resource)\.projection)\.(reconcile|merge|apply|park|retain|reset|replace|gaps|boundaries)$/
@@ -247,6 +267,13 @@ Deno.test("body acquisition negatives reject selected-facade and UI page caches"
 });
 
 Deno.test("transcript writes belong to the owner, and recovery cannot reset the lifetime", () => {
+  assertEquals(
+    violations(
+      "packages/client/transcript.ts",
+      `if (frame.t === "welcome") reacquireNewest("welcome");`,
+    ),
+    ["welcome bypasses transcript resume"],
+  );
   assertEquals(
     violations(
       "packages/ui/components/VirtualList.tsx",

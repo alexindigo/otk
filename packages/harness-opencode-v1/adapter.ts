@@ -72,7 +72,7 @@ import type {
   RawQuestion,
   Session,
 } from "./types.ts";
-import { Backoff, Watchdog } from "./watchdog.ts";
+import { Backoff, Watchdog, type WatchdogTimers } from "./watchdog.ts";
 import { TaskProgress } from "./tasks.ts";
 import { prompt } from "./prompt.ts";
 import { submissionID } from "./submission-id.ts";
@@ -183,6 +183,7 @@ export class OpencodeV1Adapter implements Harness {
   #controller?: AbortController;
   #run?: { controller: AbortController; task: Promise<void> };
   #stopping?: Promise<void>;
+  #watchdogTimers?: WatchdogTimers;
   #db: BootstrapDb;
   #history: History;
   #tasks: TaskProgress;
@@ -214,7 +215,9 @@ export class OpencodeV1Adapter implements Harness {
     fetcher = fetch,
     readonly digest?: DigestPort,
     readonly diagnostic: DiagnosticSink = () => {},
+    watchdogTimers?: WatchdogTimers,
   ) {
+    this.#watchdogTimers = watchdogTimers;
     this.#records = new RecordProjection(cfg.messages);
     this.#replay = new ContentReplay({
       ...cfg.messages,
@@ -557,7 +560,9 @@ export class OpencodeV1Adapter implements Harness {
         },
         start: (sink) => this.#start(sink),
         stop: () => this.#stop(),
-        subscriptions: (id, count) => this.#subscriptions(id, count),
+        subscriptions: (id, count, resumed) =>
+          this.#subscriptions(id, count, resumed),
+        resumeTranscript: (id, from) => this.#replay.since(id, from),
       },
       this.#transcript,
       async (input, signal) => {
@@ -1335,10 +1340,11 @@ export class OpencodeV1Adapter implements Harness {
       );
     }
   }
-  #subscriptions(id: string, count: number): void {
+  #subscriptions(id: string, count: number, resumed = false): void {
+    this.#replay.subscribed(id, count > 0);
     this.buffers.subscriptions(id, count);
     if (count) this.buffers.epoch(id, this.#replay.clock(id).epoch);
-    if (count && !this.#stopped) {
+    if (count && !resumed && !this.#stopped) {
       this.buffers.replay(
         id,
         (sessionID, op) => {
@@ -1696,6 +1702,7 @@ export class OpencodeV1Adapter implements Harness {
       const watchdog = new Watchdog(
         this.cfg.harness.heartbeattimeout * 1000,
         () => controller.abort(),
+        this.#watchdogTimers,
       );
       let chain = Promise.resolve(), bootstrapping = false, ready = false;
       let review: Promise<void> | undefined;
