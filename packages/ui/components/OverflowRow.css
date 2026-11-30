@@ -144,7 +144,7 @@
   max-inline-size: none;
 }
 .otk-overflow-row.is-split {
-  grid-template-columns: subgrid [leading] [value] [];
+  grid-template-columns: subgrid [leading] [trailing] [];
   grid-template-rows: auto;
   column-gap: inherit;
 }
@@ -152,10 +152,10 @@
   grid-column: leading;
   grid-row: 1;
 }
-.otk-overflow-value-slot {
-  grid-column: value;
+.otk-overflow-trailing-slot {
+  grid-column: trailing;
   grid-row: 1;
 }
-.otk-overflow-leading-slot > .otk-overflow-more {
+.otk-overflow-trailing-slot > .otk-overflow-more {
   align-self: center;
 }
