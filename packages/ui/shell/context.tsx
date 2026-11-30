@@ -70,9 +70,6 @@ export interface ShellPorts {
   openProjectEditor: import("@otk/client").ServerResources["openProjectEditor"];
   metadataEntry: import("@otk/client").ServerResources["metadataEntry"];
   sessionCollection: import("@otk/client").ServerResources["sessionCollection"];
-  discovered?(
-    project: import("@otk/client").ProjectSelection,
-  ): ReturnType<import("@otk/client").ClientTabs["discovered"]>;
   holdTaskOrder?: import("@otk/client").ServerResources["holdTaskOrder"];
   visibleRows: import("@otk/client").ServerResources["visibleRows"];
   projectProgress: import("@otk/client").ServerResources["projectProgress"];

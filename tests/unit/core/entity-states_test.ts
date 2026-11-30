@@ -139,7 +139,17 @@ test("Discovered carries proven roots and their cross-checkout helpers once", ()
     activity: { work: keys("unresolved-run") },
   });
   assertEquals(discovered()?.counts.working, 1);
-  assertEquals(discovered()?.discovered, { roots: 1, members: 2 });
+  assertEquals(discovered()?.discovered, {
+    roots: 1,
+    members: 2,
+    roster: [{
+      id: base.id,
+      directory: base.directory,
+      title: base.title,
+      timeCreated: base.timeCreated,
+      timeUpdated: base.timeUpdated,
+    }],
+  });
   assertEquals(discovered()?.state, "working");
   assertEquals(o.states.get(entityKey("task", "discovered//q")), undefined);
   o.roots(new Map([[base.id, "task/owner"]]));
@@ -150,6 +160,8 @@ test("Discovered carries proven roots and their cross-checkout helpers once", ()
   );
   o.roots(new Map());
   assertEquals(discovered()?.counts.working, 1);
+  o.put({ ...base, title: "Renamed", timeUpdated: 2 });
+  assertEquals(discovered()?.discovered?.roster?.[0]?.title, "Renamed");
   o.put({
     ...base,
     id: "helper",

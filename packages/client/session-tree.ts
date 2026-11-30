@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type DiscoveredRoot,
   discoveredRootID,
   type IndexMetadata,
   sessionAncestors,
@@ -145,15 +146,16 @@ export function sessionTree<T extends SessionStructure>(
   query = "",
   directories: readonly string[] = [directory],
   taskOrder?: readonly string[],
+  roster?: ReadonlyMap<string, DiscoveredRoot>,
 ): SessionTreeGroup<T>[] {
   const scopes = new Set(directories);
   const all = new Map(entries.map((entry) => [entry.id, entry]));
   const discovered = (entry: T) => {
+    if (roster?.has(entry.id)) return true;
     const id = discoveredRootID(entry.hierarchy);
-    return !!id &&
-      scopes.has(
-        entry.hierarchy?.rootDirectory ?? all.get(id)?.directory ?? "",
-      );
+    return !!id && (roster ? roster.has(id) : scopes.has(
+      entry.hierarchy?.rootDirectory ?? all.get(id)?.directory ?? "",
+    ));
   };
   const sessions = entries.filter((entry) => {
     const member = entry.hierarchy?.membership;
@@ -170,11 +172,21 @@ export function sessionTree<T extends SessionStructure>(
         ? taskOrder.indexOf(a.id) - taskOrder.indexOf(b.id)
         : a.order - b.order
     );
-  const parents = new Map(sessions.map((e) => [e.id, e.parentID]));
+  const parents = new Map(sessions.map((entry) => {
+    const root = discoveredRootID(entry.hierarchy);
+    // A page may contain a helper before its intermediate parent. A proven
+    // family still belongs under its published root, never as another root.
+    const parent = root && root !== entry.id && roster?.has(root) &&
+        !byID.has(entry.parentID ?? "")
+      ? root
+      : entry.parentID;
+    return [entry.id, parent];
+  }));
   const taskByID = new Map(ordered.map((t) => [t.id, t]));
   const partition = publishedTaskGroups(entries, ordered);
   const pending = "membership-pending";
   const groupFor = (entry: T): string => {
+    if (roster?.has(entry.id)) return "discovered";
     const owner = partition.owners.get(entry.id);
     const id = owner?.kind === "task" ? owner.id : undefined;
     // Hierarchy and inbox metadata publish independently. Until the named task
@@ -267,6 +279,7 @@ export function createSessionTree(): {
     query?: string,
     directories?: readonly string[],
     taskOrder?: readonly string[],
+    roster?: ReadonlyMap<string, DiscoveredRoot>,
   ): SessionListRow[];
 } {
   let previousEntries: readonly SessionStructure[] | undefined;
@@ -276,6 +289,7 @@ export function createSessionTree(): {
   let previousDirectory = "", previousQuery = "", result: SessionListRow[] = [];
   let previousScopes = "";
   let previousOrder = "";
+  let previousRoster: string | undefined;
   return {
     rows(
       entries,
@@ -284,10 +298,12 @@ export function createSessionTree(): {
       query = "",
       directories = [directory],
       taskOrder,
+      roster,
     ) {
       const scopes = JSON.stringify(directories);
       const needle = query.trim().toLocaleLowerCase();
       const order = JSON.stringify(taskOrder);
+      const roots = roster && JSON.stringify([...roster.keys()]);
       const sameEntries = entries === previousEntries ||
         (!!previousEntries && entries.length === previousEntries.length &&
           entries.every((entry, i) => {
@@ -322,7 +338,7 @@ export function createSessionTree(): {
         sameEntries && taskKey === previousTasks &&
         directory === previousDirectory &&
         needle === previousQuery && scopes === previousScopes &&
-        order === previousOrder
+        order === previousOrder && roots === previousRoster
       ) return result;
       previousEntries = entries;
       previousTasks = taskKey;
@@ -330,6 +346,7 @@ export function createSessionTree(): {
       previousQuery = needle;
       previousScopes = scopes;
       previousOrder = order;
+      previousRoster = roots;
       const groups = sessionTree(
         entries,
         tasks,
@@ -337,6 +354,7 @@ export function createSessionTree(): {
         query,
         directories,
         taskOrder,
+        roster,
       );
       const size = groups.reduce((sum, group) => sum + group.rows.length, 0);
       let position = 0;

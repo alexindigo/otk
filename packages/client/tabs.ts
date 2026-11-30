@@ -28,6 +28,10 @@ import {
   type TrailModel,
 } from "./task-breadcrumbs.ts";
 import { publishedTaskGroups, type TabGroups } from "./tab-groups.ts";
+import {
+  discoveredMembership,
+  discoveredScopes,
+} from "./discovered-membership.ts";
 export type TabSelection = { kind: "task"; id: TaskRecord["id"] } | {
   kind: "discovered";
   sessionID?: string;
@@ -303,14 +307,10 @@ export function createTabs(
   function discovered(): DiscoveredTab | undefined {
     void store.state.revision;
     const replica = entities();
-    const keys = [...new Set([input.directory, ...(input.directories ?? [])])]
-      .map((
-        dir,
-      ) => entityKey("task", taskEntityID("discovered", dir)));
-    const count = keys.reduce(
-      (total, key) => total + (replica.get(key)?.discovered?.roots ?? 0),
-      0,
-    );
+    const keys = discoveredScopes(input.directory, input.directories);
+    const roots = discoveredMembership(replica, keys);
+    const sessions = [...roots.keys()];
+    const count = sessions.length;
     if (!count) return aggregate = undefined;
     const publication = combinedLamp(replica, keys);
     const dependencies = replica.isStale ? undefined : keys.reduce(
@@ -319,14 +319,15 @@ export function createTabs(
     ) || undefined;
     if (
       aggregate?.count === count && aggregate.status === publication.state &&
-      aggregate.dependencies === dependencies
+      aggregate.dependencies === dependencies &&
+      aggregate.sessions.every((id) => roots.has(id))
     ) return aggregate;
     return aggregate = {
       kind: "discovered",
       id: DISCOVERED_TAB,
       title: "Discovered",
       count,
-      sessions: [],
+      sessions,
       status: publication.state,
       lamp: publication,
       dependencies,
