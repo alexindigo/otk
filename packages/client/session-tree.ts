@@ -365,6 +365,13 @@ export function createSessionTree(): {
             kind: "heading" as const,
             group: group.id,
             title: group.title,
+            count: group.id === "discovered"
+              ? group.rows.filter(({ session }) =>
+                roster
+                  ? roster.has(session.id)
+                  : discoveredRootID(session.hierarchy) === session.id
+              ).length
+              : group.rows.length,
           },
           ...group.rows.map((row) => ({
             key: row.session.id,

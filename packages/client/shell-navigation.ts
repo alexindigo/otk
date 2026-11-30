@@ -44,6 +44,11 @@ import {
 } from "./session.ts";
 import { createState, type StateFactory } from "./state.ts";
 import { LOCAL_SIDECAR } from "./sidecars.ts";
+import {
+  type CreateSessionIntent,
+  createTaskNavigation,
+  type TaskNavigation,
+} from "./task-navigation.ts";
 
 export interface ShellNavigationState {
   project?: ProjectSelection;
@@ -121,6 +126,7 @@ export interface ShellView {
 }
 export interface ShellNavigation {
   state: ShellNavigationState;
+  taskNavigation: TaskNavigation;
   projectLanding():
     | import("./collection-state.ts").CollectionState
     | "unavailable";
@@ -144,11 +150,8 @@ export interface ShellNavigation {
   fork(target: Selection & { title?: string }, through?: string): Promise<void>;
   available(input?: ProjectSelection): boolean;
   create(input?: ProjectSelection): Promise<void>;
-  createIn(
-    sidecarId: string,
-    directory: string,
-    task?: TaskRecord,
-  ): Promise<void>;
+  dispatchCreate(intent: CreateSessionIntent): Promise<void>;
+  createOffer(): { intent: CreateSessionIntent; label: string } | undefined;
   showSettings(): void;
   closeSettings(): void;
   fail(error: unknown): void;
@@ -202,7 +205,12 @@ export function createShellNavigation(o: {
     }
     return at;
   };
-  let activeTask: (ProjectSelection & { id: string }) | undefined;
+  const taskNavigation = createTaskNavigation((p, taskID) => {
+    const inbox = resources.inbox(p.sidecarId);
+    return inbox.state.inbox.tasks.find(({ id }) => id === taskID) ??
+      inbox.projectTasks(p.directory)?.find(({ id }) => id === taskID);
+  }, o.factory);
+  resources.bindTaskNavigation?.(taskNavigation);
   const pendingProject = (): ProjectSelection | undefined => {
     const entry = navigation.current();
     return entry && !entry.page && !isDiscoveredPage(entry.hash)
@@ -321,22 +329,12 @@ export function createShellNavigation(o: {
       if (frame.t === "prefs" || frame.t === "welcome") resolveProject();
       if (
         frame.t === "inbox.patch" || frame.t === "inbox.snapshot" ||
-        frame.t === "index.patch"
+        frame.t === "index.patch" || frame.t === "index.snapshot"
       ) {
         const shown = session.state.selection;
         const member = shown?.sidecarId === id &&
           resources.entry(id, shown.sessionID)?.hierarchy?.membership;
-        if (
-          !pendingRoute && member && member.kind === "assigned" && !activeTask
-        ) {
-          activeTask = {
-            sidecarId: id,
-            directory: member.taskDirectory,
-            id: member.taskID,
-          };
-          project(activeTask);
-          remember(activeTask, shown?.sessionID);
-        }
+        const current = taskNavigation.follow();
         const closedTasks = new Set(
           resources.inbox(id).state.inbox.tasks.filter((task) => task.closed)
             .map((task) => task.id),
@@ -351,11 +349,48 @@ export function createShellNavigation(o: {
         for (const { location } of acceptedLocations.values()) {
           closedLocation(location);
         }
-        if (activeTask?.sidecarId === id && closedTasks.has(activeTask.id)) {
-          const target = activeTask;
+        if (
+          current?.kind === "task" && current.sidecarId === id &&
+          closedTasks.has(current.taskID)
+        ) {
+          const target = current;
           guard.release({ draft: "kept" });
           remember(target);
           projectPage(target, "replace");
+        } else if (
+          !pendingRoute && shown?.sidecarId === id && member &&
+          (!current || current.member === shown.sessionID)
+        ) {
+          if (
+            member.kind === "assigned" &&
+            (current?.kind !== "task" || current.taskID !== member.taskID)
+          ) {
+            const next = { sidecarId: id, directory: member.taskDirectory };
+            taskNavigation.accept({
+              ...presentation(next),
+              kind: "task",
+              taskID: member.taskID,
+              member: shown.sessionID,
+            });
+            project(next);
+            remember(next, shown.sessionID);
+          } else if (
+            member.kind === "unassigned" && current?.kind !== "discovered" &&
+            !taskNavigation.current().members.includes(member.rootID)
+          ) {
+            const directory =
+              resources.entry(id, shown.sessionID)?.hierarchy?.rootDirectory ??
+                current?.directory;
+            if (directory) {
+              const next = { sidecarId: id, directory };
+              taskNavigation.accept({
+                ...presentation(next),
+                kind: "discovered",
+                member: shown.sessionID,
+              });
+              project(next);
+            }
+          }
         }
       }
     },
@@ -421,6 +456,7 @@ export function createShellNavigation(o: {
           { actionLabel: "Opening session link" },
         ));
         session.open();
+        taskNavigation.accept();
         project();
       } else if (server && !resources.server(server)) {
         fail(errorFeedback(
@@ -428,6 +464,7 @@ export function createShellNavigation(o: {
           { actionLabel: "Opening session link" },
         ));
         session.open();
+        taskNavigation.accept();
         project();
       } else {
         clearError();
@@ -447,12 +484,15 @@ export function createShellNavigation(o: {
           resolveSessionRoute(attempt);
         } else {
           pendingRoute = undefined;
-          activeTask = undefined;
+          taskNavigation.accept(
+            projectTarget &&
+              {
+                ...presentation(projectTarget),
+                kind: discovered ? "discovered" : "project",
+              },
+          );
           session.open();
           project(projectTarget);
-          if (discovered && projectTarget) {
-            resources.tabs(projectTarget).select({ kind: "discovered" });
-          }
         }
         if (projectTarget) {
           observeProject(
@@ -524,7 +564,15 @@ export function createShellNavigation(o: {
         attempt.completion.resolve(false);
         return;
       }
-      const task = destination?.task;
+      const indexed = resources.entry(id, target.sessionID);
+      const hierarchy = destination?.hierarchy ?? indexed?.hierarchy;
+      const member = hierarchy?.membership;
+      const task = destination?.task ??
+        (member?.kind === "assigned"
+          ? resources.inbox(id).state.inbox.tasks.find(({ id }) =>
+            id === member.taskID
+          )
+          : undefined);
       if (task?.closed && cause === "default") {
         projectPage({ sidecarId: id, directory: task.directory }, "replace");
         return;
@@ -538,15 +586,30 @@ export function createShellNavigation(o: {
         }, { owner: task.id });
         if (!current()) return;
       }
-      const root = discoveredRootID(destination?.hierarchy);
+      const root = discoveredRootID(hierarchy);
       const directory = task?.directory ??
         (root
-          ? destination?.hierarchy.rootDirectory ??
+          ? hierarchy?.rootDirectory ??
             resources.entry(id, root)?.directory
           : undefined) ??
-        destination?.directory;
+        destination?.directory ?? indexed?.directory;
       const location = directory && presentation({ sidecarId: id, directory });
-      activeTask = task && location ? { ...location, id: task.id } : undefined;
+      taskNavigation.accept(
+        location
+          ? task
+            ? {
+              ...location,
+              kind: "task",
+              taskID: task.id,
+              member: target.sessionID,
+            }
+            : {
+              ...location,
+              kind: root ? "discovered" : "project",
+              member: target.sessionID,
+            }
+          : undefined,
+      );
       project(location || undefined);
       session.open({
         ...target,
@@ -731,49 +794,34 @@ export function createShellNavigation(o: {
     target: ProjectSelection,
     mode?: "push" | "replace",
   ): boolean => navigation.open(projectHash(target), mode, { page: true });
-  const createIn = async (
-    sidecarId: string,
-    directory: string,
-    task?: TaskRecord,
-  ): Promise<void> => {
-    directory = task?.directory ?? directory;
+  const dispatchCreate = async (target: CreateSessionIntent): Promise<void> => {
+    const { sidecarId, directory } = target;
+    if (!resources.connected(sidecarId)) return;
     const rpc = resources.sidecars.connection(sidecarId).rpc;
-    return await rpc.intents.run(
-      JSON.stringify(["create-session", directory, task?.id]),
-      async (group) => {
-        const create = group.options("create", directory);
-        const add = group.options("add", directory);
-        const intent = advanceIntent();
-        const taskActions = resources.taskActions({ sidecarId, directory });
-        try {
-          const created = await rpc.call(
-            "session.create",
-            { directory },
-            create,
-          );
-          if (task) await taskActions.add(task, created.id, add);
-          else {await rpc.call("tasks.create", {
-              directory,
-              name: created.title || "New task",
-              sessions: [created.id],
-            }, add);}
-          if (intent === revision) {
-            session.created(sidecarId, created);
-            navigate({ sidecarId, sessionID: created.id }, undefined, true);
-          }
-        } catch (error) {
-          if (o.reportOperation) {
-            o.reportOperation(operationFailure(error, {
-              facts: {
-                actionLabel: "Creating session",
-                target: { sidecarId, directory },
-              },
-              taskID: task?.id,
-            }));
-          } else if (intent === revision) fail(error);
-        }
-      },
-    );
+    const taskID = target.kind === "task" ? target.taskID : undefined;
+    const intent = advanceIntent();
+    try {
+      const result = await rpc.call(
+        "tasks.createSession",
+        taskID ? { taskID } : { directory },
+        { owner: taskID ?? directory },
+      );
+      if (intent === revision && !result.task.closed) {
+        const { session: created } = result;
+        session.created(sidecarId, created);
+        navigate({ sidecarId, sessionID: created.id }, undefined, true);
+      }
+    } catch (error) {
+      if (o.reportOperation) {
+        o.reportOperation(operationFailure(error, {
+          facts: {
+            actionLabel: "Creating session",
+            target: { sidecarId, directory },
+          },
+          taskID,
+        }));
+      } else if (intent === revision) fail(error);
+    }
   };
   const creationTarget = (
     input?: ProjectSelection,
@@ -850,12 +898,14 @@ export function createShellNavigation(o: {
       const next = returnTo ?? entry.parentID ?? remaining;
       if (next) {
         navigate({ sidecarId: target.sidecarId, sessionID: next }, "replace");
+        if (pendingRoute) await pendingRoute.completion.promise;
       } else projectPage(p, "replace");
     }
     for (const id of ids) model.close(id);
     return true;
   };
   return {
+    taskNavigation,
     projectLanding() {
       const { project, projectSelection } = store.state;
       return projectSelection === "unavailable"
@@ -917,7 +967,11 @@ export function createShellNavigation(o: {
       ) return;
       if (!value.sessionID || !value.destination) {
         if (projectPage(project)) {
-          model.select({ kind: "task", id }, "task-home");
+          taskNavigation.accept({
+            ...presentation(project),
+            kind: "task",
+            taskID: id,
+          });
         }
         return;
       }
@@ -931,7 +985,18 @@ export function createShellNavigation(o: {
     back: () => navigation.go(-1),
     forward: () => navigation.go(1),
     traverse: (direction) => navigation.traverse(direction === "back" ? -1 : 1),
-    createIn,
+    dispatchCreate,
+    createOffer() {
+      if (pendingRoute) return;
+      const intent = taskNavigation.creation();
+      if (!intent || !resources.connected(intent.sidecarId)) return;
+      return {
+        intent,
+        label: intent.kind === "task"
+          ? "New session in this task"
+          : "New session in this project",
+      };
+    },
     fail,
     clearError,
     closeSettings,
@@ -1009,22 +1074,24 @@ export function createShellNavigation(o: {
       }
     },
     available(input) {
-      const target = creationTarget(input);
+      if (!input && pendingRoute) return false;
+      const target = taskNavigation.creation(input) ?? creationTarget(input);
       return !!target && resources.connected(target.sidecarId);
     },
     async create(input) {
+      if (!input && pendingRoute) return;
+      const captured = taskNavigation.creation(input);
+      if (captured) return await dispatchCreate(captured);
+      if (taskNavigation.follow()?.kind === "task") return;
       const target = creationTarget(input);
       if (!target) return;
       const sidecarId = target.sidecarId, intent = revision;
       const directory = "directory" in target
         ? target.directory
         : await actions.directory(target);
-      const task = !input && activeTask?.sidecarId === sidecarId
-        ? resources.inbox(sidecarId).state.inbox.tasks.find((task) =>
-          task.id === activeTask?.id && !task.closed
-        )
-        : undefined;
-      if (intent === revision) await createIn(sidecarId, directory, task);
+      if (intent === revision) {
+        await dispatchCreate({ kind: "project", sidecarId, directory });
+      }
     },
     showSettings() {
       advanceIntent();
@@ -1085,11 +1152,13 @@ export function createShellNavigation(o: {
       const directory = indexed?.directory ??
         (!value.loading ? value.directory : undefined);
       if (directory && !value.settings && value.connected) {
-        const location = activeTask ??
-          { sidecarId: value.selected.sidecarId, directory };
+        const follow = taskNavigation.follow();
+        const location = follow?.kind === "task"
+          ? follow
+          : { sidecarId: value.selected.sidecarId, directory };
         const presented = presentation(
           location,
-          activeTask ? undefined : indexed?.projectID,
+          follow?.kind === "task" ? undefined : indexed?.projectID,
         );
         project(presented);
         remember(location, value.selected.sessionID);

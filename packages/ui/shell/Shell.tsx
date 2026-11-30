@@ -1089,12 +1089,8 @@ export default function Shell(
                                   onAdded={(task) =>
                                     notifications.info(`Added to ${task.name}`)}
                                   taskEdit={actions.taskEdit}
-                                  onCreateSession={(task) =>
-                                    navigation.createIn(
-                                      owner.sidecarId,
-                                      owner.directory,
-                                      task,
-                                    )}
+                                  createOffer={navigation.createOffer}
+                                  onCreateSession={navigation.dispatchCreate}
                                   actions={resources.taskActions(owner)}
                                 />
                                 <ProgressStatus

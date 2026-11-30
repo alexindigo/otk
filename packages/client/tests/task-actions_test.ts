@@ -6,16 +6,16 @@ Deno.test("task action editors retain the owning RPC connection and directory", 
   const actions = createTaskActions({
     call(method, params) {
       calls.push([method, params]);
-      if (method === "session.create") {
-        return Promise.resolve({ id: "first" }) as never;
-      }
-      return Promise.resolve({
+      const task = {
         id: "t",
         directory: "/owner",
         name: "Plan",
         order: 0,
         sessions: ["first"],
-      }) as never;
+      };
+      return Promise.resolve(
+        method === "tasks.createSession" ? { task } : task,
+      ) as never;
     },
   }, "/owner");
   const task = await actions.create("Plan");
@@ -25,11 +25,9 @@ Deno.test("task action editors retain the owning RPC connection and directory", 
   await actions.remove(task, "s");
   await actions.close(task.id);
   assertEquals(calls, [
-    ["session.create", { directory: "/owner" }],
-    ["tasks.create", {
+    ["tasks.createSession", {
       directory: "/owner",
       name: "Plan",
-      sessions: ["first"],
     }],
     ["tasks.rename", { id: "t", name: "Build" }],
     ["tasks.reorder", { directory: "/owner", ids: ["t"] }],
