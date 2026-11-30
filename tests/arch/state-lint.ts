@@ -8,6 +8,11 @@ import { editorPlaceholders } from "./state-lint-placeholder.ts";
 import { visuals } from "./state-lint-visuals.ts";
 import { catalogAdmission } from "./state-lint-catalog.ts";
 import { taskNavigationContract } from "./state-lint-task-navigation.ts";
+import { statusCopy } from "./state-lint-status-copy.ts";
+import {
+  helpAdmission,
+  interactionRow,
+} from "./state-lint-composer-controls.ts";
 import {
   layoutEffect,
   listener,
@@ -35,9 +40,12 @@ const rules = {
   S11: "no-editable-placeholder-content",
   S12: "no-split-collection-summary",
   S13: "no-unbound-visual",
+  S14: "stable-interaction-row-slots",
+  S15: "owned-help-admission",
   S16: "resource-admission-needs-value",
   S17: "task-navigation-binds-membership",
   S18: "one-captured-task-intent",
+  S20: "status-copy-has-subject",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -775,6 +783,40 @@ function scan(
         "status or content publication",
       ),
   );
+  interactionRow(
+    s,
+    styles,
+    (node, operation) =>
+      emit(
+        "S14",
+        node,
+        "Keep composer controls in reserved tracks on one explicit row.",
+        operation,
+        "Prompt / OverflowRow",
+      ),
+  );
+  helpAdmission(
+    s,
+    (node, operation) =>
+      emit(
+        "S15",
+        node,
+        "Passive help borrows admission from the Popover layer owner.",
+        operation,
+        "Popover / TooltipHost",
+      ),
+  );
+  statusCopy(
+    s,
+    (node, operation) =>
+      emit(
+        "S20",
+        node,
+        "Supply explicit status or help copy instead of rewriting an action name.",
+        operation,
+        "presentation copy owner",
+      ),
+  );
   return [...found.values()];
 }
 
@@ -884,9 +926,12 @@ export function report(
     S11: 0,
     S12: 0,
     S13: 0,
+    S14: 0,
+    S15: 0,
     S16: 0,
     S17: 0,
     S18: 0,
+    S20: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -938,7 +983,8 @@ export function render(
 export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
   diagnostics.some(({ rule }) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
-      rule === "S13" || rule === "S16" || rule === "S17" || rule === "S18" ||
+      rule === "S13" || rule === "S14" || rule === "S15" || rule === "S16" ||
+      rule === "S17" || rule === "S18" || rule === "S20" ||
       rule !== "S10" && current === "fail"
     )
     ? 1

@@ -10,10 +10,20 @@
 }
 .otk-prompt-actions {
   display: grid;
-  grid-template-columns: [lead] minmax(0, 1fr) [send] auto;
+  grid-template-columns: [tools] auto [chips] minmax(0, 1fr) [steer] auto [send]
+    auto;
+  grid-template-rows: auto;
   align-items: center;
   gap: var(--space-1);
   padding-top: var(--space-1);
+}
+.otk-prompt-fitted-slots {
+  grid-column: tools / steer;
+  grid-row: 1;
+}
+.otk-prompt-steer-slot {
+  grid-column: steer;
+  grid-row: 1;
 }
 .otk-prompt-announcement {
   display: block;
@@ -51,9 +61,10 @@
   align-items: stretch;
 }
 .otk-prompt-send-slot {
+  grid-column: send;
+  grid-row: 1;
   display: grid;
   place-items: center;
-  flex: none;
   inline-size: var(--send-button-size);
   min-block-size: var(--send-button-size);
 }

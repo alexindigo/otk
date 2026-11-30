@@ -26,6 +26,11 @@ import {
   selectionLabel,
 } from "../../components/prompt/labels.tsx";
 
+const pickerBusyCopy = {
+  "first-loading": { agents: "Loading agents...", models: "Loading models..." },
+  refreshing: "Updating...",
+} as const;
+
 /** One presentation rule for every projected field, including plain labels. */
 function applied(field: SelectionField<unknown>): string | undefined {
   if (field.userChosen || field.value === undefined) return undefined;
@@ -140,14 +145,14 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
       const Status = (props: {
         catalog: ComposerCatalog<unknown>;
         retry: () => Promise<void>;
-        pending: string;
+        kind: keyof typeof pickerBusyCopy["first-loading"];
         selectable: boolean;
       }) => {
         const progress = () =>
           props.catalog.tag === "first-loading"
-            ? props.pending
+            ? pickerBusyCopy[props.catalog.tag][props.kind]
             : props.catalog.tag === "refreshing" && props.selectable
-            ? "Updating..."
+            ? pickerBusyCopy[props.catalog.tag]
             : undefined;
         return (
           <PickerStatus role={progress() ? "status" : undefined}>
@@ -277,7 +282,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                     <Status
                       catalog={owner.state.agents}
                       retry={owner.refreshAgents}
-                      pending="Loading agents..."
+                      kind="agents"
                       selectable={false}
                     />
                   }
@@ -285,7 +290,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                     <Status
                       catalog={owner.state.agents}
                       retry={owner.refreshAgents}
-                      pending="Loading agents..."
+                      kind="agents"
                       selectable
                     />
                   }
@@ -362,7 +367,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                     <Status
                       catalog={owner.state.models}
                       retry={owner.refreshModels}
-                      pending="Loading models..."
+                      kind="models"
                       selectable={false}
                     />
                   }
@@ -370,7 +375,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                     <Status
                       catalog={owner.state.models}
                       retry={owner.refreshModels}
-                      pending="Loading models..."
+                      kind="models"
                       selectable
                     />
                   }

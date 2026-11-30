@@ -355,8 +355,8 @@ staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
 including plain feature helpers and their direct re-exports. Tests, declaration
 files and generated/vendor artifacts are not view consumers. The checked-in
 `mode` is `report` for rollout: findings are not exemptions or a saved baseline.
-Parse and inventory failures and S8/S9/S11/S12/S13/S16 findings are errors in
-both modes.
+Parse and inventory failures and S8/S9/S11/S12/S13/S14/S15/S16/S17/S18/S20
+findings are errors in both modes.
 
 The seven checks cover copied domain state, raw evidence, event-driven mutation,
 duplicated semantic derivation, unmanaged layout, unmanaged browser lifetimes,
@@ -427,6 +427,24 @@ Pending exceptions (no file or component ignore):
   `<DotRail class="otk-takeover-signal" state="running" sweep />`.
 - 2.198 `workTimeBar2198`: `WorkRunList.tsx` / `WorkRow`,
   `<WorkTimeBar extent={timing()?.extent} />`.
+
+S14 (`stable-interaction-row-slots`, D85) blocks in both modes. The composer
+mounts its fitted leading/value subgrid and trailing Steer and Send wrappers
+unconditionally. The scanner checks the JSX and actual styles, including
+conditional selectors, against their explicit one-row placement. The shared
+OverflowRow must fit the first two tracks as a single line. Conditional content
+inside a reservation is allowed; replacing or hiding the slot is not.
+
+S15 (`owned-help-admission`, D85) blocks in both modes. The sole native Popover
+opening edge synchronously calls the layer owner before it can paint. Only
+TooltipHost mounts manual action help; previews remain ordinary Popover
+consumers. Native surface ownership is also checked by S9. Browser contracts
+verify actual layer order and the restoration of help on fresh intent.
+
+S20 (`status-copy-has-subject`, D85) blocks in both modes. Readiness publishes
+its own subject and copy. Do not case-convert or strip tokens from action labels
+in status or help sinks. Explicit text, the choice value, and the live shortcut
+binding have separate roles.
 
 See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
 for the repo-local installer and report command.

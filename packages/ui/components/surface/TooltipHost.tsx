@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, type Element, onSettled } from "solid-js";
 import { hoverIntent } from "../hover-intent.ts";
-import Popover, { type PopoverControl } from "./Popover.tsx";
+import Popover, {
+  cancelHelpOnOpen,
+  canShowHelp,
+  type PopoverControl,
+} from "./Popover.tsx";
 
 /** One passive Popover for action help; fact previews carry their own help. */
 export default function TooltipHost(): Element {
@@ -38,7 +42,7 @@ export default function TooltipHost(): Element {
       intent = next && hoverIntent(next, {
         open: (reason) => {
           if (
-            !next.isConnected || visible ||
+            !canShowHelp(next) || visible ||
             (reason === "keyboard" && !next.matches(":focus-visible"))
           ) return;
           const description = next.getAttribute("aria-description");
@@ -62,8 +66,13 @@ export default function TooltipHost(): Element {
       const control = el instanceof globalThis.Element
         ? el.closest<HTMLElement>("[data-otk-tooltip]")
         : null;
-      switchTo(control?.dataset.otkTooltip === "action" ? control : undefined);
+      switchTo(
+        control?.dataset.otkTooltip === "action" && canShowHelp(control)
+          ? control
+          : undefined,
+      );
     };
+    const releaseAdmission = cancelHelpOnOpen(document, () => switchTo());
     document.addEventListener("pointerover", target, options);
     // Capture focus before focusin reaches the per-anchor hover/focus owner.
     document.addEventListener("focus", target, options);
@@ -78,6 +87,7 @@ export default function TooltipHost(): Element {
     globalThis.addEventListener("blur", hide, options);
     return () => {
       listeners.abort();
+      releaseAdmission();
       updates.disconnect();
       intent?.dispose();
     };
