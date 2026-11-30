@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, onSettled } from "solid-js";
-import { createSessionRename, createTabs, type MergedEntry } from "@otk/client";
+import {
+  type CreateSessionIntent,
+  createSessionRename,
+  createTabs,
+  type MergedEntry,
+  sessionCreationOffer,
+} from "@otk/client";
 import {
   type ContentSession,
   entityKey,
@@ -61,7 +67,7 @@ export default function Scene() {
       childQuestions: 0,
     },
   });
-  let createdSessions = 0;
+  const createdSessions: CreateSessionIntent[] = [];
   styleTest.createdSessions = () => createdSessions;
   styleTest.lists = (ids, selected = ids[0], editing, publication) => {
     const snapshot = publication?.inbox ?? localTask(ids);
@@ -161,16 +167,19 @@ export default function Scene() {
         onEmpty={() => true}
         onSelectTask={(id) =>
           Promise.resolve(tabs.select({ kind: "task", id }))}
-        createOffer={() => ({
-          intent: {
-            kind: "project",
+        createOffer={() => {
+          // Supply this scene's assigned task to the same T1 offer projection
+          // as the shell; D94's control remains a consumer of that offer.
+          const task = inbox().tasks[0];
+          return sessionCreationOffer({
+            kind: "task",
             sidecarId: "local",
-            directory: directory(),
-          },
-          label: "New session in this project",
-        })}
-        onCreateSession={() => {
-          createdSessions++;
+            directory: task.directory,
+            taskID: task.id,
+          });
+        }}
+        onCreateSession={(intent) => {
+          createdSessions.push(intent);
           return Promise.resolve();
         }}
         actions={{
