@@ -5,6 +5,7 @@ import { disclosures } from "./state-lint-disclosure.ts";
 import { inFlowNotices } from "./state-lint-notices.ts";
 import { collectionSummaries } from "./state-lint-collection.ts";
 import { editorPlaceholders } from "./state-lint-placeholder.ts";
+import { visuals } from "./state-lint-visuals.ts";
 import {
   layoutEffect,
   listener,
@@ -31,6 +32,7 @@ const rules = {
   S10: "no-unreserved-flow-notice",
   S11: "no-editable-placeholder-content",
   S12: "no-split-collection-summary",
+  S13: "no-unbound-visual",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -710,6 +712,17 @@ function scan(
       operation,
       "EditorPlaceholder / native field",
     ));
+  visuals(
+    s,
+    (node, operation) =>
+      emit(
+        "S13",
+        node,
+        "A painted status or detail affordance needs its owning fact on every render path.",
+        operation,
+        "status or content publication",
+      ),
+  );
   return [...found.values()];
 }
 
@@ -793,6 +806,7 @@ export function report(
     S10: 0,
     S11: 0,
     S12: 0,
+    S13: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -844,7 +858,7 @@ export function render(
 export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
   diagnostics.some(({ rule }) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
-      rule !== "S10" && current === "fail"
+      rule === "S13" || rule !== "S10" && current === "fail"
     )
     ? 1
     : 0;

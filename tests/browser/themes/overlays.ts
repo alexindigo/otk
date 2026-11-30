@@ -1165,7 +1165,11 @@ export async function lights(
           els.map((el) => {
             const state = el.getAttribute("data-connection-state")!,
               s = getComputedStyle(el),
-              slot = state === "reconnecting" ? "connecting" : state;
+              slot = state === "reachable"
+                ? "connected"
+                : state === "reconnecting" || state === "updated"
+                ? "connecting"
+                : state;
             return {
               state,
               color: s.getPropertyValue("--connection-color").trim(),
@@ -1193,7 +1197,8 @@ export async function lights(
           "connected",
           "connecting",
           "reconnecting",
-          "disconnected",
+          "reachable",
+          "updated",
           "error",
         ]);
         expect(connections.map((c) => c.text)).toEqual(
@@ -1201,16 +1206,22 @@ export async function lights(
         );
         expect(
           connections.map((c) => c.figure.map((part) => part.slice(0, 4))),
-        ).toEqual([["path"], ["circ"], ["path"], ["circ"], ["path"]]);
-        expect(new Set(connections.map((c) => c.figure.join("|"))).size)
-          .toBe(5);
+        ).toEqual([["path"], ["circ"], ["path"], ["circ", "path"], ["path"], [
+          "path",
+        ]]);
+        const connectionFigures = Object.fromEntries(
+          connections.map((c) => [c.state, c.figure.join("|")]),
+        );
+        expect(connectionFigures.updated).toBe(connectionFigures.reconnecting);
+        expect(new Set(Object.values(connectionFigures)).size).toBe(5);
         for (const connection of connections) {
           expect(connection.color).toBe(connection.token);
           expect(connection.token).toMatch(/^#[\da-f]{6}$/i);
           expect(connection.size).toBe(10);
           expect(connection.label).toBeTruthy();
-          expect(connection.dot).toBe(reduced ? "none" : "block");
-          expect(connection.shape).toBe(reduced ? "block" : "none");
+          const shaped = reduced || connection.state === "reachable";
+          expect(connection.dot).toBe(shaped ? "none" : "block");
+          expect(connection.shape).toBe(shaped ? "block" : "none");
         }
         await shot(`lights-${reduced}-${theme.id}`);
         if (reduced) {

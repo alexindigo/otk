@@ -419,4 +419,53 @@ export class ViewSource extends Source {
       parent?.type === "VariableDeclarator" && parent.id.type === "Identifier"
     ) return parent.id.name;
   }
+
+  /** Follow a property declaration without losing the optional marker. */
+  typedField(type: t.TSType | undefined, key: string) {
+    const field = type?.type === "TSTypeLiteral" &&
+      type.members.find((member) =>
+        (member.type === "TSPropertySignature" ||
+          member.type === "TSMethodSignature") &&
+        (member.computed
+            ? this.staticKey(member.key)
+            : property(member.key)) === key
+      );
+    return field &&
+        (field.type === "TSPropertySignature" ||
+          field.type === "TSMethodSignature")
+      ? {
+        type: field.typeAnnotation?.typeAnnotation,
+        optional: !!field.optional,
+        method: field.type === "TSMethodSignature",
+      }
+      : undefined;
+  }
+
+  jsxValue(element: t.JSXOpeningElement, name: string): t.Node | undefined {
+    const value = this.attr(element, name);
+    return value?.type === "JSXExpressionContainer" ? value.expression : value;
+  }
+
+  /** The publication used by an immediate Solid child accessor, not fallback JSX. */
+  jsxPublication(parameter: t.Node) {
+    const fn = this.parent.get(parameter);
+    if (fn?.type !== "ArrowFunctionExpression" || fn.params[0] !== parameter) {
+      return;
+    }
+    const container = this.parent.get(fn);
+    const element = container && this.parent.get(container);
+    if (
+      container?.type !== "JSXExpressionContainer" ||
+      element?.type !== "JSXElement"
+    ) return;
+    const { openingElement: opening } = element;
+    const owner = this.importOrigin(opening.name);
+    if (owner?.module !== "solid-js" || owner.keys.length) return;
+    if (owner.name === "Show" || owner.name === "Match") {
+      return { source: this.jsxValue(opening, "when"), each: false };
+    }
+    if (owner.name === "For") {
+      return { source: this.jsxValue(opening, "each"), each: true };
+    }
+  }
 }

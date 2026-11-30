@@ -33,9 +33,12 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     );
     const status = page.locator(".otk-server-connections");
     await expect(status).toBeVisible();
-    await expect(page.locator('.otk-toast[data-kind="server"]')).toContainText(
-      "OTK was updated",
-    );
+    const card = page.locator('.otk-toast[data-kind="server"]');
+    await expect(card).toContainText("OTK was updated");
+    await expect(card).toContainText("This page can't reconnect yet");
+    await expect(card.locator(".otk-dot-rail")).toHaveCount(0);
+    await expect(card.getByRole("button", { name: "Reload", exact: true }))
+      .toHaveCount(1);
     await expect(page.locator("body")).not.toContainText("Connecting failed");
     await expect(page.locator("body")).not.toContainText(
       "Reconnecting. Your pending action is kept.",

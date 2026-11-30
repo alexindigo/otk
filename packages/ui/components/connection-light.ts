@@ -15,6 +15,7 @@ export {
 export const CONNECTION_STATES = {
   updated: { label: "OTK was updated", shape: "retry" },
   connected: { label: "Connected", shape: "check" },
+  reachable: { label: "Server reachable", shape: "half-disc" },
   connecting: { label: "Connecting", shape: "loading" },
   reconnecting: { label: "Reconnecting", shape: "retry" },
   disconnected: { label: "Disconnected", shape: "circle" },

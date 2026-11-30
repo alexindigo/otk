@@ -14,7 +14,7 @@
 .otk-connection-light[data-small] {
   --connection-size: calc(8 * var(--otk-unit));
 }
-.otk-connection-color[data-connection-state=connected] {
+.otk-connection-color:is([data-connection-state=connected], [data-connection-state=reachable]) {
   --connection-color: var(--connection-light-connected);
 }
 .otk-connection-color:is([data-connection-state=connecting], [data-connection-state=reconnecting], [data-connection-state=updated]) {
@@ -35,10 +35,17 @@
 .otk-connection-shape {
   display: none;
 }
+.otk-connection-light[data-connection-state=reachable] .otk-connection-dot {
+  display: none;
+}
+.otk-connection-light[data-connection-state=reachable] .otk-connection-shape {
+  display: block;
+  color: var(--connection-color);
+}
 :root[data-otk-reduced-colors] .otk-connection-dot {
   display: none;
 }
-:root[data-otk-reduced-colors] .otk-connection-shape {
+:root[data-otk-reduced-colors] .otk-connection-light .otk-connection-shape {
   display: block;
   color: var(--otk-fg);
 }
