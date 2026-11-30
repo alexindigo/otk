@@ -109,8 +109,20 @@ test.describe("measured Sessions", () => {
       lease: state.lease.lease,
       action: "succeed",
     });
+    const task = await state.product("tasks.create", {
+      directory: state.directory,
+      name: "Edited session task",
+      sessions: ["tstv1-otk"],
+    });
+    const other = await state.product("tasks.create", {
+      directory: state.directory,
+      name: "Other sessions task",
+      sessions: ["tstv1-w-0", "tstv1-w-1", "tstv1-w-2"],
+    });
+    const firstGroup = page.locator(`${viewport} [data-session-group]`).first();
     const frames = await wire(page);
     await openSession(state, page, "tstv1-otk");
+    await expect(firstGroup).toHaveAttribute("data-session-group", task.id);
     await sessionContext(page, "[data-session=tstv1-otk]", "session.rename");
     const editor = page.getByRole("textbox", {
       name: "Rename session",
@@ -119,16 +131,27 @@ test.describe("measured Sessions", () => {
     await expect(editor).toBeFocused();
     await editor.fill("Retained reconciliation draft");
     const before = frames.sent.length;
-    // Native removal/reinsertion is the focus boundary used by keyed DOM moves.
-    // Keep the same node and position, as the window's retention owner does.
+    const original = await editor.elementHandle();
     await editor.evaluate((input) => {
-      const row = input.closest("[data-virtual-key]")!;
-      const parent = row.parentNode!, next = row.nextSibling;
-      row.remove();
-      parent.insertBefore(row, next);
+      // Witness the native blur, not just a position change in adjacent rows.
+      input.addEventListener("blur", () => {
+        input.setAttribute("data-reconciliation-blur", "true");
+      }, { once: true });
     });
+    // A real task-order update moves the keyed Sessions rows. An external
+    // DOM splice bypasses the renderer's focus custody (a5a8351e).
+    await state.product("tasks.reorder", {
+      directory: state.directory,
+      ids: [other.id, task.id],
+    });
+    await expect(firstGroup).toHaveAttribute("data-session-group", other.id);
     await expect(editor).toBeFocused();
     await expect(editor).toHaveValue("Retained reconciliation draft");
+    expect(
+      await editor.evaluate((input, previous) => input === previous, original),
+    )
+      .toBe(true);
+    await expect(editor).toHaveAttribute("data-reconciliation-blur", "true");
     expect(
       frames.sent.slice(before).filter(({ frame }) =>
         frame.method === "session.rename"
