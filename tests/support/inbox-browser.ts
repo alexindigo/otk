@@ -8,13 +8,14 @@ import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
+import { copyTree } from "./snapshots.ts";
 
 /** Deterministic external backend through the real shipped core and inbox stores. */
 export async function inboxBrowserFixture(
   root: string,
   origins: string[] = [],
   messages: Record<string, Message[]> = {},
-  assets = fromFileUrl(new URL("../../web/dist/", import.meta.url)),
+  assets?: string,
   initialize?: (store: OtkDb, entries: IndexEntry[]) => void,
 ) {
   const scope = resources();
@@ -208,6 +209,16 @@ export async function inboxBrowserFixture(
   settings.server.port = 0;
   settings.server.origins = origins;
   settings.state.path = join(root, "state");
+  let staticRoot = fromFileUrl(new URL("../../web/dist/", import.meta.url));
+  if (assets !== undefined) {
+    // Prepared consumer builds can be retired independently of a live
+    // fixture. Keep its document and lazy assets together until it stops.
+    staticRoot = await scope.tempDir("inbox-assets-");
+    await copyTree(assets, staticRoot);
+    if (!(await Deno.stat(join(staticRoot, "index.html"))).isFile) {
+      throw new Error(`Expected a built consumer index in ${assets}`);
+    }
+  }
   const id = "standalone", kind = backend.core.kind;
   const app = await startApplication(
     settings,
@@ -215,7 +226,7 @@ export async function inboxBrowserFixture(
       { id, kind, pluginNamespace: kind, upgradeOwner: id },
       backend,
     ),
-    assets,
+    staticRoot,
     {
       upgrades: [{
         owner: id,

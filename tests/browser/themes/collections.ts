@@ -2,9 +2,8 @@
 import { caretGeometry, expectPrompt, promptBox } from "../support/prompt.ts";
 import type { CDPSession, Locator, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
-import type { Preferences } from "@otk/protocol";
 import type { TestState } from "../fixtures/test-state.ts";
-import type { wire } from "../fixtures/wire.ts";
+import type { themePublications } from "./publications.ts";
 import { controlledRegion } from "../contracts/disclosure-contract.ts";
 import { composerSettings, liveButtons } from "../pages/prompt-footer.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
@@ -32,7 +31,7 @@ interface Inputs {
   native: { url: string; emptyID: string };
   content: { sessionID: string };
   scenes: string;
-  traffic: Awaited<ReturnType<typeof wire>>;
+  traffic: ReturnType<typeof themePublications>;
   paint(theme: Theme): Promise<void>;
   shot(name: string): Promise<void>;
 }
@@ -220,7 +219,7 @@ async function nativeInput(page: Page) {
 }
 type ComposerSettings = Awaited<ReturnType<typeof composerSettings>>;
 const settingOrder = ["Auto-approve", "Agent", "Model", "Variant"];
-const actionOrder = ["Attach files", "Open terminal"];
+const toolLabels = { attach: "Attach files", terminal: "Open terminal" };
 
 async function footer(settings: ComposerSettings) {
   const { frame, toolbar, group, mode } = settings;
@@ -228,20 +227,61 @@ async function footer(settings: ComposerSettings) {
   const controls = toolbar.locator(`${liveButtons}:not([popover] *)`);
   const names = (els: Element[]) =>
     els.map((el) => el.getAttribute("aria-label")?.split(":")[0]);
-  expect(await controls.evaluateAll(names)).toEqual([
-    ...(folded ? ["Next message settings"] : settingOrder),
-    ...(mode === "collapsed" ? ["More actions"] : actionOrder),
-    "Send",
-  ]);
+  // 2.194 / S14: the named tracks own footer order, not the order of
+  // Prompt's input list. Compare that contract with live DOM and geometry.
+  const slots = await toolbar.evaluate((el) => {
+    const fitted = el.querySelector(":scope > .otk-prompt-fitted-slots")!;
+    const names = (grid: Element) =>
+      Array.from(
+        getComputedStyle(grid).gridTemplateColumns.matchAll(
+          /\[([^\]]+)\]/g,
+        ),
+        ([, group]) => group.split(/\s+/),
+      ).flat();
+    const tracks = names(el);
+    const start = getComputedStyle(fitted).gridColumnStart;
+    const end = getComputedStyle(fitted).gridColumnEnd;
+    return {
+      tracks,
+      fittedTracks: tracks.slice(tracks.indexOf(start), tracks.indexOf(end)),
+      split: names(fitted),
+      keys: Array.from(
+        fitted.querySelectorAll(
+          ":scope > .otk-overflow-leading-slot > [data-overflow-key]",
+        ),
+        (item) => item.getAttribute("data-overflow-key")!,
+      ),
+      send:
+        getComputedStyle(el.querySelector(":scope > .otk-prompt-send-slot")!)
+          .gridColumnStart,
+    };
+  });
+  expect([...slots.tracks].sort()).toEqual(["chips", "send", "steer", "tools"]);
+  expect([...slots.fittedTracks].sort()).toEqual(["chips", "tools"]);
+  expect([...slots.split].sort()).toEqual(["leading", "value"]);
+  expect([...slots.keys].sort()).toEqual(Object.keys(toolLabels).sort());
+  expect(slots.send).toBe("send");
+  const split = {
+    leading: mode === "collapsed"
+      ? ["More actions"]
+      : slots.keys.map((key) => toolLabels[key as keyof typeof toolLabels]),
+    value: folded ? ["Next message settings"] : settingOrder,
+  };
+  const fitted = Object.fromEntries(slots.fittedTracks.map((track, index) => [
+    track,
+    split[slots.split[index] as keyof typeof split],
+  ]));
+  expect(await controls.evaluateAll(names)).toEqual(
+    slots.tracks.flatMap((track) =>
+      track === slots.send ? ["Send"] : fitted[track] ?? []
+    ),
+  );
   if (mode !== "collapsed") {
-    for (
-      const [key, name] of [["attach", "Attach files"], [
-        "terminal",
-        "Open terminal",
-      ]]
-    ) {
+    for (const [key, name] of Object.entries(toolLabels)) {
       await expect(
-        toolbar.locator(`[data-overflow-key="${key}"]`).getByRole(
+        toolbar.locator(
+          `.otk-overflow-leading-slot [data-overflow-key="${key}"]`,
+        ).getByRole(
           "button",
           { name, exact: true },
         ),
@@ -372,22 +412,20 @@ export async function collections456(input: Inputs) {
     // controls precede their completion; their feedback adds a notice row.
     for (const method of ["layout.location", "sessions.seen"]) {
       await expect.poll(() =>
-        input.traffic.sent.slice(since).some(({ frame }) =>
-          frame.t === "request" && frame.method === method &&
-          frame.params?.sessionID === id &&
+        input.traffic.sent.slice(since).some((frame) =>
+          frame.method === method &&
+          (frame.params as { sessionID?: string }).sessionID === id &&
           input.traffic.received.slice(receivedSince).some((result) =>
             result.t === "request.result" &&
-            result.ref?.key === frame.ref?.key &&
-            (result.outcome as { ok?: boolean })?.ok
+            result.ref.key === frame.ref.key && result.outcome.ok
           )
         ) ||
         method === "layout.location" &&
           input.traffic.received.slice(receivedSince).some((frame) =>
             // A restored location is deliberately not written again. The boot
             // preferences are its authoritative receipt on a same-session reload.
-            frame.t === "prefs" && (frame.prefs as {
-              shellLayout?: { projectLocations?: { sessionID?: string }[] };
-            }).shellLayout?.projectLocations?.some((location) =>
+            frame.t === "prefs" &&
+            frame.prefs.shellLayout.projectLocations?.some((location) =>
               location.sessionID === id
             )
           )
@@ -631,9 +669,10 @@ export async function collections456(input: Inputs) {
             "rgb(18, 171, 239)",
           );
         const reviewerSettings = await composerSettings(page);
+        // 2.194 publishes the source of explicit agent and model choices.
         const labels = [
-          "Agent: Reviewer",
-          "Model: Second fixture provider Scripted with variants",
+          "Agent: Reviewer (Draft choice)",
+          "Model: Second fixture provider Scripted with variants (Draft choice)",
           "Variant: High",
         ];
         for (const [i, picker] of reviewerSettings.pickers.entries()) {
@@ -741,7 +780,7 @@ export async function collections456(input: Inputs) {
               expect.poll(() =>
                 input.traffic.received.slice(since).some((frame) =>
                   frame.t === "prefs" &&
-                  (frame.prefs as Preferences)["models.favourite"].some(
+                  frame.prefs["models.favourite"].some(
                       (model) =>
                         model.provider === "fake2" &&
                         model.model === "scripted",
@@ -993,7 +1032,7 @@ export async function collections456(input: Inputs) {
         );
         await expect(reloaded.pickers[2]).not.toHaveClass(/is-applied/);
         await expect(reloaded.pickers[0])
-          .toHaveAttribute("aria-label", "Agent: Reviewer");
+          .toHaveAttribute("aria-label", "Agent: Reviewer (Draft choice)");
         await reloaded.close();
         for (
           const [agent, label, choice] of [["plan", "Plan", "Low"], [

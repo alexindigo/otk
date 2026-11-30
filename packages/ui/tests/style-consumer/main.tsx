@@ -4,6 +4,7 @@ import { createSignal, onCleanup, Show } from "solid-js";
 import {
   CommandHub,
   createDisclosures,
+  type CreateSessionIntent,
   type OperationReportPort,
   SidecarConnection,
 } from "@otk/client";
@@ -55,7 +56,7 @@ const driver = {
     _editing?: string,
     _publication?: { entries: IndexEntry[]; inbox: InboxSnapshot },
   ) => {},
-  createdSessions: () => 0,
+  createdSessions: (): readonly CreateSessionIntent[] => [],
   menuItems: (_keys: string[]) => {},
   taskMembers: (_count: 1 | 2 | 5) => {},
   feedback: (_state: "clear" | "pending" | "error") => {},

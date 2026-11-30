@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import { cssLength } from "./css-length.ts";
 import { sessionStatus } from "./transcript.ts";
@@ -24,15 +24,26 @@ export async function expectCurrentSessionStatus(
   await sessionStatus(page, id, status);
 }
 
-export const newSessionAction = (page: Page, scope: "task" | "project") =>
-  page.getByRole("button", {
-    name: `New session in this ${scope}`,
+// D94 places the icon-only action in this row. Its exact accessible name
+// identifies the task intent published by T1 (S18).
+export const newSessionInTask = (page: Page) =>
+  crumbRow(page).getByRole("button", {
+    name: "New session in this task",
     exact: true,
   });
 
-export const newSessionInTask = (page: Page) => newSessionAction(page, "task");
-
 export const crumbRow = (page: Page) => page.locator(".otk-breadcrumb-row");
+
+const taskSessions = (page: Page) =>
+  crumbRow(page).getByRole("navigation", {
+    name: "Task sessions",
+    exact: true,
+  });
+/** D67 measures ancestry inside the selected member, not the T2 outer lane. */
+export const taskAncestry = (page: Page, current: Locator) =>
+  taskSessions(page).getByRole("listitem").filter({ has: current }).locator(
+    ".otk-trail",
+  );
 
 export const crumbContextMeter = (page: Page) =>
   crumbRow(page).locator("output.otk-context-meter");
@@ -41,32 +52,40 @@ export const crumbContextMeter = (page: Page) =>
 export async function assertCrumbGeometry(page: Page, current: string) {
   const row = crumbRow(page);
   const action = await newSessionInTask(page).elementHandle();
-  const g = await row.evaluate((row, { action, current }) => {
+  const ancestry = await taskAncestry(page, taskCrumb(page, current))
+    .elementHandle();
+  const nav = await taskSessions(page).elementHandle();
+  const g = await row.evaluate((row, { action, current, ancestry, nav }) => {
     const r = row.getBoundingClientRect(),
-      chips = Array.from(row.querySelectorAll<HTMLElement>("[data-crumb]"))
+      trail = ancestry,
+      chips = Array.from(trail.querySelectorAll<HTMLElement>("[data-crumb]"))
         .filter((el) =>
           el.getBoundingClientRect().width &&
           getComputedStyle(el).visibility !== "hidden"
         ),
       meter = row.querySelector("output.otk-context-meter")
         ?.getBoundingClientRect(),
-      lane = row.querySelector(".otk-overflow-items")!,
-      items = lane.getBoundingClientRect();
+      lanes = Array.from(nav.querySelectorAll(".otk-overflow-row")),
+      items = trail.querySelector(".otk-overflow-items")!
+        .getBoundingClientRect(),
+      bounds = nav.getBoundingClientRect();
     return {
       row: { x: r.x, y: r.y, width: r.width, height: r.height },
       controlsHeight: items.height,
-      paged: lane.closest(".otk-overflow-row")!.classList.contains("is-paged"),
-      trackBelowControls: r.bottom - items.bottom,
+      trackCount: lanes.filter((lane) => lane.classList.contains("is-paged"))
+        .length,
+      trackBelowControls: trail.getBoundingClientRect().bottom - items.bottom,
+      trailPaged: !!trail.querySelector(".otk-overflow-row.is-paged"),
       centres: chips.map((el) => {
         const box = el.getBoundingClientRect();
         return box.y + box.height / 2;
       }),
       selected: chips.some((el) => el.dataset.crumb === current),
-      menus: row.querySelectorAll(".otk-folded-crumbs").length,
+      menus: trail.querySelectorAll(".otk-overflow-more").length,
       // The optional meter also yields at narrow widths. Check overlap
       // against the occupied boundary in both cases.
-      trailingGap: (meter?.width ? meter.left : r.right) - items.right,
-      leadingGap: items.left - action.getBoundingClientRect().right,
+      trailingGap: (meter?.width ? meter.left : r.right) - bounds.right,
+      leadingGap: bounds.left - action.getBoundingClientRect().right,
       chipsFit: chips.every((el) => {
         const b = el.getBoundingClientRect(),
           label = el.querySelector(".otk-crumb-title")!,
@@ -81,19 +100,16 @@ export async function assertCrumbGeometry(page: Page, current: string) {
             parseFloat(getComputedStyle(label).lineHeight) + 1;
       }),
     };
-  }, { action, current });
-  // D67's paged trail reserves a separate, in-flow horizontal scroll track.
+  }, { action, current, ancestry, nav });
+  // T2/S19 nests the D67 ancestry under the selected member; each paged
+  // owner reserves its own in-flow track without growing the controls.
   expect(g.controlsHeight).toBeLessThanOrEqual(32);
-  if (g.paged) {
-    const [track, gap] = await Promise.all([
-      cssLength(row, "--space-2"),
-      cssLength(row, "--space-1"),
-    ]);
-    expect(g.trackBelowControls).toBe(track + gap);
-    expect(g.row.height).toBeLessThanOrEqual(32 + track + gap);
-  } else {
-    expect(g.row.height).toBeLessThanOrEqual(32);
-  }
+  const [track, gap] = await Promise.all([
+    cssLength(row, "--space-2"),
+    cssLength(row, "--space-1"),
+  ]);
+  if (g.trailPaged) expect(g.trackBelowControls).toBe(track + gap);
+  expect(g.row.height).toBeLessThanOrEqual(32 + g.trackCount * (track + gap));
   expect(g.selected).toBe(true);
   expect(g.leadingGap).toBeGreaterThanOrEqual(-1);
   expect(g.trailingGap).toBeGreaterThanOrEqual(-1);
