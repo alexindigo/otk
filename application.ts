@@ -91,6 +91,7 @@ import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
 import { OwnershipMap } from "./core/index/ownership.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
+import { PlacementResolver } from "./core/placement.ts";
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -197,7 +198,7 @@ export async function startApplication(
       digests.interactive,
       (id) => index.getMetadata(id),
     );
-    rpc.bindSessions(instances, ownership);
+    const principal = () => cfg.auth.username.toLowerCase() || "local";
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
@@ -209,7 +210,7 @@ export async function startApplication(
         checkouts: new Checkouts(store),
       },
       index,
-      () => cfg.auth.username.toLowerCase() || "local",
+      principal,
       undefined,
       digests.attention,
       cfg.digest.publishrows,
@@ -219,7 +220,21 @@ export async function startApplication(
       undefined,
       options.programContainers,
     );
+    rpc.bindSessions(
+      instances,
+      ownership,
+      new PlacementResolver(
+        instance.descriptor.id,
+        (scope) => {
+          const desired = inbox.programs?.desiredExecution(principal(), scope);
+          if (desired?.mode === "host") return "host";
+          if (desired) return options.programContainers?.instanceFor(desired);
+        },
+        (id) => !!instances.get(id),
+      ),
+    );
     sources.push(inbox);
+    if (inbox.programs) sources.push(inbox.programs.executionNotices);
     inbox.register(rpc);
     registerPrefs(rpc, backend, prefs);
     registerLayout(
@@ -384,7 +399,6 @@ export async function startApplication(
     });
     rollbackPrepared = undefined;
     const serving = core = await starting;
-    const principal = () => cfg.auth.username.toLowerCase() || "local";
     inbox.operationAttention(
       (target) => serving.requests.operation(principal(), target),
       () => serving.requests.operationTargets(principal()),

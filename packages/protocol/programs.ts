@@ -17,6 +17,36 @@ export interface ProgramContainer {
   template: string;
 }
 
+export type ExecutionScope =
+  | { kind: "program" | "project"; id: string }
+  | { kind: "other"; id: typeof OTHER_CONTAINER_PROGRAM };
+
+export type ExecutionSetting =
+  | { mode: "inherit" }
+  | { mode: "host"; template?: string }
+  | { mode: "container"; template: string };
+
+/** Scope + template identify the desired profile, not a running instance. */
+export type DesiredExecution =
+  | { mode: "host"; scope?: ExecutionScope }
+  | { mode: "container"; scope: ExecutionScope; template: string };
+
+export type ExecutionSet = { scope: ExecutionScope } & ExecutionSetting;
+export interface ExecutionState {
+  scope: ExecutionScope;
+  setting: ExecutionSetting;
+  desired: DesiredExecution;
+}
+
+export interface ExecutionConflict {
+  t: "execution.conflict";
+  survivor: string;
+  retired: string;
+  directory: string;
+  kept: ExecutionSetting;
+  discarded: ExecutionSetting;
+}
+
 export type ProgramTemplate = {
   name: string;
   label: string;
@@ -62,6 +92,7 @@ export interface ProgramsFrame {
   programs: Program[];
   members: Record<string, ProgramMembership>;
   containerSettings?: ProgramContainerSettings;
+  execution?: readonly ExecutionState[];
 }
 export interface ProgramCreate {
   name: string;
