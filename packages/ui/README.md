@@ -14,8 +14,10 @@ requests browser unload protection.
 The server notice borrows one checked, kind-specific publication from the
 continuity owner. Only reachability mounts the shared single-row DotRail:
 waiting fills toward the published deadline, checking moves a segment, and a
-returned check lights every dot green. Update has no rail. Both reuse the same
-toast frame, dismissal and current action. A check's pending status borrows the
+returned check lights every dot green. Update has no readout panel, rail or
+check count. A required reload explains why the page can't reconnect; an
+advisory needs only the title, drafts note and Reload. Both reuse the same toast
+frame, dismissal and current action. A check's pending status borrows the
 persistent action's slot and restores its focus without a second probe.
 
 Local sends use ordinary Message, not a receipt bubble. The send lifecycle
