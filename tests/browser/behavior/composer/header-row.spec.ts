@@ -408,7 +408,7 @@ test(
       width: number,
       scale: number,
       theme: string,
-      stage = "full",
+      narrow = false,
     ) => {
       const measured = await page.locator(".otk-composer-dock").evaluate(
         (dock, iconSelector) => {
@@ -426,7 +426,8 @@ test(
           const count = (pill: string) => `${pill} .otk-live-count`;
           const icon = (pill: string) => `${pill} ${iconSelector}`;
           const lastPill = box(pills[1]);
-          const wrapped = lastPill.top >= title.bottom;
+          const compact = getComputedStyle(at(".otk-composer-activity-rail"))
+            .display === "none";
           const probe = document.createElement("span");
           probe.style.cssText =
             "position:absolute;inline-size:var(--row-title-min)";
@@ -443,20 +444,14 @@ test(
           );
           return {
             leading: title.left - box(".otk-prompt-input").left,
-            trailing: lastPill.right -
-              (wrapped
-                ? row.getBoundingClientRect().right -
-                  parseFloat(getComputedStyle(row).paddingInlineEnd) -
-                  parseFloat(getComputedStyle(row).borderInlineEndWidth)
-                : box(".otk-send-button").right),
+            trailing: lastPill.right - box(".otk-send-button").right,
             titleToLink: connector.left - title.right,
             linkToPill: box(pills[0]).left - connector.right,
             betweenPills: box(pills[1]).left - box(pills[0]).right,
             pillText: pills.map((pill) => at(pill).innerText),
             titleWidth: box(".otk-composer-task").width,
             titleMinimum,
-            wrap: wrapped,
-            linkOnTitleLine: Math.abs(center(connector) - center(title)) <= .5,
+            compact,
             overflow: row.scrollWidth - row.clientWidth,
             lampGaps: pills.map((pill) =>
               box(`${count(pill)} .otk-chrome-meta`).left -
@@ -474,15 +469,7 @@ test(
                 `${count(pill)} .otk-status-light`,
                 `${count(pill)} .otk-chrome-meta`,
               ]),
-            ].map((selector) =>
-              center(box(selector)) -
-              (wrapped
-                ? selector === ".otk-composer-task" ||
-                    selector === ".otk-live-link"
-                  ? center(title)
-                  : center(lastPill)
-                : rowCenter)
-            ),
+            ].map((selector) => center(box(selector)) - rowCenter),
             linkWidth: connector.width,
             truncated: [
               ...pills.map((pill) => `${count(pill)} .otk-chrome-meta`),
@@ -500,9 +487,9 @@ test(
         const [axis, delta, limit] of [
           ["leading inset", measured.leading, 1],
           ["trailing inset", measured.trailing, 1],
-          ["title to link", measured.titleToLink - 12 * u, .5],
-          ...(!measured.wrap
+          ...(!measured.compact
             ? [
+              ["title to link", measured.titleToLink - 12 * u, .5],
               [
                 "link to pill",
                 measured.linkToPill - 12 * u,
@@ -510,7 +497,11 @@ test(
               ],
             ] as const
             : []),
-          ["between pills", measured.betweenPills - 16 * u, .5],
+          [
+            "between pills",
+            measured.betweenPills - (measured.compact ? 8 : 16) * u,
+            .5,
+          ],
           [
             "lamp gap equality",
             measured.lampGaps[0] - measured.lampGaps[1],
@@ -530,19 +521,18 @@ test(
         expect.soft(Math.abs(delta), `${context}: ${axis}`)
           .toBeLessThanOrEqual(limit);
       }
-      expect.soft(measured.linkWidth, context).toBeGreaterThanOrEqual(
-        24 * u - .5,
-      );
+      if (measured.compact) expect.soft(measured.linkWidth, context).toBe(0);
+      else {expect.soft(measured.linkWidth, context).toBeGreaterThanOrEqual(
+          24 * u - .5,
+        );}
       expect.soft(measured.pillText, context).toEqual(["1", "2"]);
-      expect.soft(measured.wrap, context).toBe(stage !== "full");
-      expect.soft(measured.linkOnTitleLine, context).toBe(true);
       expect.soft(measured.overflow, context).toBeLessThanOrEqual(1);
       expect.soft(measured.truncated, context).toEqual([
         false,
         false,
-        width < 1000 && stage !== "full",
+        narrow,
       ]);
-      if (stage !== "full") {
+      if (narrow) {
         expect.soft(measured.titleMinimum, context).toBeGreaterThan(0);
         expect.soft(measured.titleWidth, context).toBeGreaterThanOrEqual(
           measured.titleMinimum - .5,
@@ -636,11 +626,11 @@ test(
         "data-otk-theme",
         theme,
       );
-      await check(800, 125, label, "wrap-with-link");
+      await check(800, 125, label, true);
       await shot(`header-row-narrow-${label}.png`);
     }
     await page.setViewportSize({ width: 775, height: 900 });
-    await check(775, 125, "stone", "wrap");
+    await check(775, 125, "stone", true);
     await state.product("layout.patch", {
       leftCollapsed: true,
       rightWidth: 300,
@@ -650,11 +640,109 @@ test(
       "true",
     );
     await page.setViewportSize({ width: 600, height: 900 });
-    await check(600, 125, "stone", "wrap");
+    await check(600, 125, "stone", true);
     await info.attach("header-geometry", {
       body: JSON.stringify(facts, null, 2),
       contentType: "application/json",
     });
+  },
+);
+
+test(
+  "composer.header-neighbours-stay-put-when-live-work-arrives-and-leaves",
+  tags,
+  async ({ isolatedState: state, page }, info) => {
+    await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+    await state.product("prefs.set", { key: "animationsOff", value: true });
+    await state.product("tasks.create", {
+      directory: state.directory,
+      name: longName,
+      sessions: [root],
+    });
+    await openSession(state, page, root, {
+      leftCollapsed: true,
+      rightCollapsed: true,
+    });
+    const measure = () =>
+      page.locator(".otk-session-view").evaluate((pane) => {
+        const box = (selector: string) => {
+          const { x, y, width, height } = pane.querySelector(selector)!
+            .getBoundingClientRect();
+          return [x, y, width, height];
+        };
+        return {
+          header: box(".otk-composer-activity-line"),
+          route: box(".otk-composer-target"),
+          live: box(".otk-composer-live-slot"),
+          input: box(".otk-prompt-input"),
+          send: box(".otk-send-button"),
+          transcript: box(".otk-transcript-viewport"),
+        };
+      });
+    const widths = [1280, 800, 420];
+    const empty = new Map<number, Awaited<ReturnType<typeof measure>>>();
+    const record = async (stage: string) => {
+      for (const width of widths) {
+        await page.setViewportSize({ width, height: 800 });
+        const sample = await measure();
+        if (stage === "empty") empty.set(width, sample);
+        else {
+          for (const [key, values] of Object.entries(empty.get(width)!)) {
+            const actual = sample[key as keyof typeof sample];
+            expect.soft(
+              Math.max(
+                ...values.map((value, i) => Math.abs(value - actual[i])),
+              ),
+              `${width} ${stage} ${key}: ${values} -> ${actual}`,
+            ).toBeLessThanOrEqual(.5);
+          }
+        }
+        if (stage === "full") {
+          const center = sample.header[1] + sample.header[3] / 2;
+          for (const pill of [helpers(page), shells(page)]) {
+            await expect(pill).toBeInViewport({ ratio: 1 });
+            const box = (await pill.boundingBox())!;
+            expect.soft(
+              Math.abs(box.y + box.height / 2 - center),
+              `${width}: a live control left the destination row`,
+            )
+              .toBeLessThanOrEqual(.5);
+          }
+        }
+        if (stage !== "retired") {
+          await page.screenshot({
+            path: info.outputPath(`takeover-prompt-${width}-${stage}-dark.png`),
+          });
+        }
+      }
+    };
+    await expect(helpers(page)).toHaveCount(0);
+    await expect(shells(page)).toHaveCount(0);
+    await record("empty");
+
+    const shellState = (action: "hold" | "release") =>
+      state.controller.call("scenario", {
+        lease: state.lease.lease,
+        action,
+        target: "header-shells",
+      });
+    await activity(state, child, "hold");
+    await shellState("hold");
+    await expect(helpers(page)).toHaveAccessibleName("Subagents: 1 running");
+    await expect(shells(page)).toHaveAccessibleName("Running work: 2 shells");
+    await record("full");
+
+    await activity(state, child, "release");
+    await state.controller.call("scenario", {
+      lease: state.lease.lease,
+      action: "release",
+      sessionID: child,
+      target: "trail-delivery",
+    });
+    await shellState("release");
+    await expect(helpers(page)).toHaveCount(0);
+    await expect(shells(page)).toHaveCount(0);
+    await record("retired");
   },
 );
 
