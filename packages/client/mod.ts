@@ -165,7 +165,7 @@ export * from "./notification-presentation.ts";
 export * from "./notification-policy.ts";
 export * from "./notification-triggers.ts";
 export * from "./inbox.ts";
-export { observeTime } from "./clock.ts";
+export { createLiveClock, observeLiveSeconds, observeTime } from "./clock.ts";
 export { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 export * from "./tabs.ts";
 export {

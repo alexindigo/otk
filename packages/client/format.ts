@@ -173,3 +173,18 @@ export function requestIdle(time: number | undefined, now: number):
       : {}),
   };
 }
+
+/** Spoken retry facts for the selected breadcrumb. */
+export function retryTimingLabel(
+  retry: { attempt: number; message?: string; next?: number },
+  now: number,
+): string {
+  const next = retry.next === undefined
+    ? undefined
+    : remaining(retry.next - now, "second").spoken;
+  return [
+    `Retrying: attempt ${retry.attempt}`,
+    retry.message,
+    next && `Next attempt in ${next}`,
+  ].filter(Boolean).join(". ");
+}

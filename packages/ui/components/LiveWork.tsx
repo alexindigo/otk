@@ -4,7 +4,7 @@ import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   ActivityPresence,
   countLabel,
-  observeTime,
+  observeLiveSeconds,
   segmentTime,
   sessionShellsState,
   unknownTime,
@@ -77,8 +77,7 @@ export default function LiveWork(
         onOpen={() => {
           presence.opened();
           stop();
-          setNow(Date.now());
-          releaseClock = observeTime(1000, setNow);
+          releaseClock = observeLiveSeconds(setNow);
         }}
         onClose={() => {
           stop();

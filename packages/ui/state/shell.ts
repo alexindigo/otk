@@ -11,6 +11,7 @@ import {
   createDrafts,
   createInputGuard,
   createListScopes,
+  createLiveClock,
   createProjectRename,
   createReload,
   createServerResources,
@@ -19,7 +20,6 @@ import {
   createSessionRevert,
   createShellNavigation,
   createTranscriptScopes,
-  createWorkClock,
   type CurrentClient,
   type Disclosures,
   type DraftRecovery,
@@ -226,7 +226,7 @@ export function createShellState(
     o.reportOperation,
   );
   const [workNow, setWorkNow] = createSignal<number>();
-  const workClock = createWorkClock(setWorkNow);
+  const workClock = createLiveClock(setWorkNow);
   const liveClock = {
     now: () => workNow() ?? Date.now(),
     retain: workClock.retain,
