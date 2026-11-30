@@ -291,8 +291,8 @@ test.describe("native picker choices", () => {
         ),
     ).toEqual([
       "Auto-approve",
-      "Agent: Reviewer",
-      "Model: Second fixture provider Scripted with variants",
+      "Agent: Reviewer (Draft choice)",
+      "Model: Second fixture provider Scripted with variants (Draft choice)",
     ]);
     await prompt(page).pressSequentially("echo PICKER-SHELL");
     await prompt(page).press("Enter");
@@ -371,9 +371,12 @@ test.describe("applied choices", () => {
     );
     await expectPrimaryBlocked(composerSend(page), "Write a message");
     for (
-      const [kind, label] of [["agent", "Reviewer, agent default"], [
+      const [kind, label] of [[
+        "agent",
+        "Reviewer (Native default), agent default",
+      ], [
         "model",
-        "Second fixture provider Scripted with variants, agent default",
+        "Second fixture provider Scripted with variants (Native default), agent default",
       ], ["variant", "High, agent default"]]
     ) {
       await expect(page.locator(`.otk-${kind}-picker > button`)).toHaveClass(

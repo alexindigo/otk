@@ -1062,9 +1062,7 @@ export default function Shell(
                                   entry={actions.selectedEntry()}
                                   eligible={(target) =>
                                     actions.eligibility(target).live}
-                                  catalog={session.models?.state.available
-                                    ? session.models.state.value
-                                    : undefined}
+                                  catalog={session.models?.state.value}
                                   showCost={toggles.state.prefs.showCost}
                                   session={info()}
                                   rename={rename}
@@ -1323,9 +1321,7 @@ export default function Shell(
                                         ...target,
                                         turnID,
                                       })}
-                                    catalog={session.models?.state.available
-                                      ? session.models.state.value
-                                      : undefined}
+                                    catalog={session.models?.state.value}
                                     loading={session.state.loading}
                                     paging={session.state.paging}
                                     exhausted={session.state.exhausted}

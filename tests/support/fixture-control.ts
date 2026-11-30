@@ -76,6 +76,7 @@ export const profiles = {
   "contract-sessions-tabs": "neutral",
   "contract-sessions-tab-groups": "neutral",
   "composer-pickers": "v1",
+  "delayed-native-read": "v1",
   "composer-applied": "v1",
   "composer-selection": "v1",
   "composer-plan": "v1",
@@ -237,6 +238,8 @@ export interface Commands {
       | "tabs-pin"
       | "permission-read"
       | "model-catalog"
+      | "delayed-native-read"
+      | "delayed-native-agents"
       | "delivery-helpers"
       | "foreign-helper-project"
       | "header-shells"
@@ -481,6 +484,8 @@ export function request(value: unknown): ControlRequest {
           "trail-overflow",
           "permission-read",
           "model-catalog",
+          "delayed-native-read",
+          "delayed-native-agents",
         ]
           .includes(
             String(p.target),

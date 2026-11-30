@@ -85,6 +85,7 @@ const scenes = {
   siblings: () => import("./siblings.tsx"),
   chrome: () => import("./chrome.tsx"),
   lists: () => import("./lists.tsx"),
+  "virtual-list-focus": () => import("./virtual-list-focus.tsx"),
   "record-lifetime": () => import("./record-lifetime.tsx"),
   requests: () => import("./requests.tsx"),
   forms: () => import("./forms.tsx"),

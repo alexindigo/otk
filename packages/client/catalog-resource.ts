@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import { preserveFailure, randomID } from "@otk/protocol";
+import { actionFeedback, presentFailure } from "./failure-features.ts";
+import type { Feedback } from "./failures.ts";
 import { createState, type StateFactory } from "./state.ts";
 
-export interface CatalogState<T> {
-  value?: T;
-  available: boolean;
-  loading: boolean;
-  error: FailureValue;
+export type CatalogState<T> =
+  | { tag: "unsupported" | "first-loading"; value?: never }
+  | { tag: "ready" | "refreshing"; value: T }
+  | { tag: "failed"; cause: Feedback; value?: T };
+
+export function catalogPending(state: CatalogState<unknown>): boolean {
+  return state.tag === "first-loading" || state.tag === "refreshing";
+}
+
+export function catalogChoices<T>(state: CatalogState<T>): T | undefined {
+  return state.tag === "ready" || state.tag === "refreshing"
+    ? state.value
+    : undefined;
 }
 export interface CatalogConnection {
   key: unknown;
@@ -18,7 +28,8 @@ export interface CatalogOwner<T> {
   readonly state: CatalogState<T>;
   subscribe(listener: (state: CatalogState<T>) => void): () => void;
   connect(connection?: CatalogConnection): void;
-  ready(): Promise<void>;
+  /** Join acquisition; settlement is not proof of a usable value. */
+  settle(): Promise<CatalogState<T>>;
   refresh(): Promise<void>;
   dispose(): void;
 }
@@ -31,11 +42,7 @@ export function createCatalogBinding<T>(
   factory: StateFactory = createState,
 ): CatalogBinding<T> {
   const store = factory({ revision: 0 });
-  const empty: CatalogState<T> = {
-    available: false,
-    loading: false,
-    error: "",
-  };
+  const empty: CatalogState<T> = { tag: "unsupported" };
   let current: CatalogOwner<T> | undefined, stop: (() => void) | undefined;
   let alive = true, version = 0;
   let changed = Promise.withResolvers<void>();
@@ -65,18 +72,19 @@ export function createCatalogBinding<T>(
       previous?.dispose();
       notify();
     },
-    async ready() {
+    async settle() {
       while (alive && current) {
         const at = version;
-        await Promise.race([current.ready(), changed.promise]);
-        if (at === version) return;
+        await Promise.race([current.settle(), changed.promise]);
+        if (at === version) break;
       }
+      return binding.state;
     },
     async refresh() {
       if (!alive || !current) return;
       const at = version;
       await Promise.race([current.refresh(), changed.promise]);
-      if (at !== version) await binding.ready();
+      if (at !== version) await binding.settle();
     },
     dispose() {
       if (!alive) return;
@@ -97,16 +105,11 @@ export function createCatalogResource<T>(options: {
   load(signal: AbortSignal): Promise<T>;
   factory?: StateFactory;
 }): CatalogOwner<T> {
-  let current: CatalogState<T> = {
-    available: false,
-    loading: false,
-    error: "",
-  };
+  let current: CatalogState<T> = { tag: "unsupported" };
   // Keep reads invocation-current even with a deferred framework notification.
   const store = (options.factory ?? createState)({ revision: 0 });
-  const update = (change: (state: CatalogState<T>) => void) => {
-    current = { ...current };
-    change(current);
+  const update = (state: CatalogState<T>) => {
+    current = state;
     store.update((state) => {
       state.revision++;
     });
@@ -123,7 +126,7 @@ export function createCatalogResource<T>(options: {
     changed = resolve;
   });
   const refresh = (): Promise<void> => {
-    if (!alive || !connection?.connected || !current.available) {
+    if (!alive || !connection?.connected || !connection.available) {
       return Promise.resolve();
     }
     if (pending?.generation === generation) return pending.work;
@@ -135,31 +138,34 @@ export function createCatalogResource<T>(options: {
     }).then((value) => {
       connect();
       if (alive && at === generation) {
-        update((state) => {
-          state.value = value;
-        });
+        update({ tag: "ready", value });
       }
     }).catch((error: unknown) => {
       connect();
       if (alive && at === generation) {
-        update((state) => {
-          state.error = failureValue(error);
+        update({
+          tag: "failed",
+          cause: actionFeedback(error) ??
+            presentFailure(preserveFailure(error, {
+              code: "native.unavailable",
+              retry: "same-intent",
+              diagnosticID: randomID(),
+            })),
+          value: current.value,
         });
       }
     }).finally(() => {
       if (alive && at === generation) {
         pending = undefined;
-        update((state) => {
-          state.loading = false;
-        });
       }
     });
     pending = { generation: at, work, abort };
     // Reserve the shared work before notifying synchronous consumers.
-    update((state) => {
-      state.loading = true;
-      state.error = "";
-    });
+    update(
+      current.value === undefined
+        ? { tag: "first-loading" }
+        : { tag: "refreshing", value: current.value },
+    );
     return work;
   };
   const connect = (next = options.connection()) => {
@@ -169,6 +175,7 @@ export function createCatalogResource<T>(options: {
       next.connected === connection.connected &&
       next.available === connection.available
     ) return;
+    const identityChanged = !connection || !Object.is(connection.key, next.key);
     connection = { ...next };
     generation++;
     pending?.abort.abort();
@@ -178,11 +185,13 @@ export function createCatalogResource<T>(options: {
     invalidated = new Promise<void>((resolve) => {
       changed = resolve;
     });
-    update((state) => {
-      state.available = next.available;
-      state.loading = false;
-      state.error = "";
-    });
+    const value = identityChanged ? undefined : current.value;
+    current = !next.available
+      ? { tag: "unsupported" }
+      : value === undefined
+      ? { tag: "first-loading" }
+      : { tag: "refreshing", value };
+    if (!next.connected || !next.available) update(current);
     void refresh();
   };
   return {
@@ -192,10 +201,10 @@ export function createCatalogResource<T>(options: {
     },
     subscribe: (listener) => store.subscribe(() => listener(current)),
     connect,
-    async ready() {
+    async settle() {
       while (alive) {
         connect();
-        if (!connection?.connected || !current.available) return;
+        if (!connection?.connected || !connection.available) break;
         const at = generation;
         await Promise.race([
           pending?.generation === at
@@ -206,8 +215,9 @@ export function createCatalogResource<T>(options: {
           invalidated,
         ]);
         connect();
-        if (at === generation && !current.loading) return;
+        if (at === generation && !catalogPending(current)) break;
       }
+      return current;
     },
     refresh() {
       connect();

@@ -6,6 +6,143 @@ import { wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/composer.ts";
 
 test.use({ profile: "composer-pickers" });
+
+test.describe("delayed stock native catalogs", () => {
+  test.use({ profile: "delayed-native-read" });
+
+  test("composer.cold-native-choice-state-and-restart", {
+    tag: ["@composer", "@isolated"],
+  }, async ({ isolatedState: state, page }, info) => {
+    const nativeVersion = state.controller.info!.version;
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Delayed native catalog",
+    });
+    const url = `${state.url}/#/local/${session.id}`;
+    const control = (
+      action: "hold" | "release" | "fail" | "succeed",
+      agents = false,
+    ) =>
+      state.controller.call("scenario", {
+        lease: state.lease.lease,
+        target: agents ? "delayed-native-agents" : "delayed-native-read",
+        action,
+      });
+    const model = page.locator(".otk-model-picker:not([inert] *)");
+    const agent = page.locator(".otk-agent-picker:not([inert] *)");
+    const modelTrigger = model.getByRole("button", { name: /^Model:/ });
+    const agentTrigger = agent.getByRole("button", { name: /^Agent:/ });
+    const search = model.getByRole("combobox");
+    const status = model.getByRole("status");
+    const frames = await wire(page);
+    const observed = (path: string) =>
+      expect.poll(async () => {
+        const facts = await state.observe<{ transport?: { held: string[] } }>({
+          fields: ["transport"],
+        });
+        return facts.transport?.held;
+      }).toContain(path);
+    try {
+      await control("release", true);
+      await page.goto(url);
+      await modelTrigger.click();
+      await expect(status).toHaveText("Loading models...");
+      await expect(search).toHaveCount(0);
+      await expect(model.getByRole("listbox")).toHaveCount(0);
+      await observed(
+        nativeVersion.startsWith("2.") ? "/api/model" : "/config/providers",
+      );
+      await info.attach("cold-loading", {
+        body: await page.screenshot(),
+        contentType: "image/png",
+      });
+      await control("release");
+      await search.fill("Plain model");
+      const plain = model.getByRole("listbox").getByRole("button", {
+        name: /^Plain model\b/i,
+      });
+      await plain.click();
+      await expect(modelTrigger).toHaveAccessibleName(
+        /Plain model.*Draft choice/i,
+      );
+      await agentTrigger.click();
+      await agent.getByRole("listbox").getByRole("button", { name: /^Plan\b/i })
+        .click();
+      await expect(agentTrigger).toHaveAccessibleName(/plan.*Draft choice/i);
+      await prompt(page).focus();
+      await page.keyboard.press("Tab");
+      await expect(agentTrigger).toHaveAccessibleName(/build.*Draft choice/i);
+
+      await control("hold");
+      const restartAt = frames.received.length;
+      await state.controller.call("restart", {
+        lease: state.lease.lease,
+        target: "sidecar",
+      });
+      await page.goto(url);
+      await expect.poll(() =>
+        frames.received.slice(restartAt).some((frame) =>
+          frame.t === "catalog.chunk" && frame.kind === "models" &&
+          frame.last && frame.state === "refreshing"
+        )
+      ).toBe(true);
+      await modelTrigger.click();
+      await expect(status).toHaveText("Updating...");
+      await search.fill("Plain model");
+      await expect(plain).toBeVisible();
+      await info.attach("last-good", {
+        body: await page.screenshot(),
+        contentType: "image/png",
+      });
+
+      await control("fail");
+      await control("release");
+      const retry = model.getByRole("button", { name: "Retry" });
+      await expect(retry).toBeVisible();
+      await expect(search).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await modelTrigger.click();
+      await expect(
+        page.locator(".otk-toast").filter({
+          hasText: /Loading models|Reading.*catalog/i,
+        }),
+      ).toBeVisible();
+      await control("succeed");
+      const retryAt = frames.sent.length;
+      await retry.click();
+      await expect.poll(() =>
+        frames.sent.slice(retryAt).some(({ frame }) =>
+          frame.method === "catalogs.refresh"
+        )
+      ).toBe(true);
+      await expect(search).toBeVisible();
+      await search.fill("Plain model");
+      await expect(plain).toBeVisible();
+    } finally {
+      await info.attach("catalog-publication-order", {
+        body: JSON.stringify(frames.received.flatMap<object>((frame) => {
+          if (frame.t === "catalog.chunk") {
+            return [{
+              kind: frame.kind,
+              state: frame.state,
+              last: frame.last,
+              generation: frame.generation,
+              revision: frame.revision,
+            }];
+          }
+          if (frame.t === "catalog.snapshot") {
+            return [{ catalog: frame.catalog }];
+          }
+          return [];
+        })),
+        contentType: "application/json",
+      });
+      await control("succeed");
+      await control("release");
+      await control("release", true);
+    }
+  });
+});
+
 test("composer.picker-first-frame-with-held-catalog-refresh", {
   tag: ["@composer", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {
@@ -148,7 +285,11 @@ test("composer.v1-cold-model-picker-demands-before-warm-idle", {
     );
     clickAt = clickEpoch - performance.timeOrigin;
     await expect.poll(() => !!consumer()).toBe(true);
-    await expect(picker.locator("[role=status]")).toHaveText("Loading...");
+    await expect(picker.getByRole("combobox")).toHaveCount(0);
+    await expect(picker.getByRole("option")).toHaveCount(0);
+    await expect(picker.locator("[role=status]")).toHaveText(
+      "Loading models...",
+    );
     expect(consumer()!.frame.params).toMatchObject({
       intent: "consumer",
       kinds: ["models"],
@@ -173,6 +314,7 @@ test("composer.v1-cold-model-picker-demands-before-warm-idle", {
     }
     await expect(model).toHaveText("scripted");
     frames.release();
+    await expect(picker.getByRole("combobox")).toBeFocused();
     await expect(picker.locator("[role=option]").first()).toBeVisible();
     await expect(provider).toHaveText("Second fixture provider");
     await expect(model).toHaveText("Scripted with variants");

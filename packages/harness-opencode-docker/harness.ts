@@ -222,6 +222,7 @@ export function createDockerHarness(
     startContainer: () => change("start"),
     stopContainer: () => change("stop"),
     storage: inner.storage?.bind(inner),
+    catalogSnapshots: inner.catalogSnapshots?.bind(inner),
     capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),
     core: {
       ...inner.core,

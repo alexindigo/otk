@@ -16,6 +16,7 @@ import { nativeMessageScenario } from "./native-message-scenario.ts";
 import { pricedMessageProvider } from "./priced-message-provider.ts";
 import { composerProfile } from "./composer-profile.ts";
 import { nativeComposerScenario } from "./native-composer-scenario.ts";
+import { delayedNativeRead } from "./delayed-native-read.ts";
 import { contractScenario } from "./contract-scenario.ts";
 import { transcriptConsumer } from "../reuse/transcript-consumer.ts";
 import {
@@ -157,6 +158,9 @@ try {
       | ReturnType<typeof submitFailureScenario>
       | undefined;
     let submitFailure: ReturnType<typeof submitFailureScenario> | undefined;
+    let delayedCatalog:
+      | Awaited<ReturnType<typeof delayedNativeRead>>
+      | undefined;
     let contract: Awaited<ReturnType<typeof contractScenario>> | undefined;
     let bootstrap: {
       busy: { id: string };
@@ -326,7 +330,9 @@ try {
             throw new Error("Project/native version mismatch");
           }
           profile = frame.params.profile;
-          if (profile.startsWith("composer-")) {
+          if (
+            profile.startsWith("composer-") || profile === "delayed-native-read"
+          ) {
             composer = composerProfile(profile);
           }
           let contextOptions: Parameters<typeof nativeFixture>[1];
@@ -638,6 +644,9 @@ try {
           if (profile === "composer-native-default") {
             transport = await nativeComposerScenario(fixture.oc);
           }
+          if (profile === "delayed-native-read") {
+            delayedCatalog = await delayedNativeRead(fixture.oc);
+          }
           if (profile === "composer-request-failure") {
             transport = submitFailure = submitFailureScenario(fixture.oc);
           }
@@ -656,7 +665,14 @@ try {
           }
           const server = await bind(() =>
             fixture!.sidecar(
-              transport
+              delayedCatalog
+                ? {
+                  harness: {
+                    url: delayedCatalog.url,
+                    ...delayedCatalog.harness,
+                  },
+                }
+                : transport
                 ? {
                   ...(profile === "transport-cooling"
                     ? { messages: { coolms: 2500, preloadms: 1500 } }
@@ -910,7 +926,8 @@ try {
               : null,
             selectedRequests: composer?.selected?.requests ?? [],
             mcpRequests: composer?.mcp?.requests ?? [],
-            transport: transport?.observe() ?? null,
+            transport: delayedCatalog?.observe() ?? transport?.observe() ??
+              null,
             bootstrap: bootstrap ?? null,
             operation: operation ?? null,
             cooling: cooling ?? null,
@@ -1128,6 +1145,24 @@ try {
           }
           return null;
         case "scenario":
+          if (
+            frame.params.target === "delayed-native-read" ||
+            frame.params.target === "delayed-native-agents"
+          ) {
+            const { action } = frame.params;
+            if (
+              !delayedCatalog ||
+              (action !== "hold" && action !== "release" && action !== "fail" &&
+                action !== "succeed")
+            ) throw new Error("Expected delayed native catalog fixture");
+            delayedCatalog.control(
+              action,
+              frame.params.target === "delayed-native-read"
+                ? "models"
+                : "agents",
+            );
+            return null;
+          }
           if (frame.params.target === "model-catalog") {
             const native = fixture?.oc;
             const { action } = frame.params;
