@@ -331,9 +331,6 @@ export function createShellNavigation(o: {
         frame.t === "inbox.patch" || frame.t === "inbox.snapshot" ||
         frame.t === "index.patch" || frame.t === "index.snapshot"
       ) {
-        const shown = session.state.selection;
-        const member = shown?.sidecarId === id &&
-          resources.entry(id, shown.sessionID)?.hierarchy?.membership;
         const current = taskNavigation.follow();
         const closedTasks = new Set(
           resources.inbox(id).state.inbox.tasks.filter((task) => task.closed)
@@ -357,41 +354,7 @@ export function createShellNavigation(o: {
           guard.release({ draft: "kept" });
           remember(target);
           projectPage(target, "replace");
-        } else if (
-          !pendingRoute && shown?.sidecarId === id && member &&
-          (!current || current.member === shown.sessionID)
-        ) {
-          if (
-            member.kind === "assigned" &&
-            (current?.kind !== "task" || current.taskID !== member.taskID)
-          ) {
-            const next = { sidecarId: id, directory: member.taskDirectory };
-            taskNavigation.accept({
-              ...presentation(next),
-              kind: "task",
-              taskID: member.taskID,
-              member: shown.sessionID,
-            });
-            project(next);
-            remember(next, shown.sessionID);
-          } else if (
-            member.kind === "unassigned" && current?.kind !== "discovered" &&
-            !taskNavigation.current().members.includes(member.rootID)
-          ) {
-            const directory =
-              resources.entry(id, shown.sessionID)?.hierarchy?.rootDirectory ??
-                current?.directory;
-            if (directory) {
-              const next = { sidecarId: id, directory };
-              taskNavigation.accept({
-                ...presentation(next),
-                kind: "discovered",
-                member: shown.sessionID,
-              });
-              project(next);
-            }
-          }
-        }
+        } else if (!pendingRoute) reconcileMembership(id);
       }
     },
   });
@@ -411,6 +374,40 @@ export function createShellNavigation(o: {
       draft.project = value;
     });
   };
+  /** Accepted member identity comes from the owner, never the URL or transcript. */
+  function reconcileMembership(sidecarId: string): void {
+    const current = taskNavigation.follow();
+    if (current?.sidecarId !== sidecarId || !current.member) return;
+    const selected = current.member;
+    const hierarchy = resources.entry(sidecarId, selected)?.hierarchy;
+    const member = hierarchy?.membership;
+    if (!member || member.kind === "pending") return;
+    const directory = member.kind === "assigned"
+      ? member.taskDirectory
+      : hierarchy?.rootDirectory;
+    if (!directory) return;
+    const next = presentation({ sidecarId, directory });
+    const same = current.directory === next.directory;
+    if (member.kind === "assigned") {
+      if (same && current.kind === "task" && current.taskID === member.taskID) {
+        return;
+      }
+      taskNavigation.accept({
+        ...next,
+        kind: "task",
+        taskID: member.taskID,
+        member: selected,
+      });
+    } else {
+      if (
+        same && current.kind === "discovered" ||
+        taskNavigation.current().members.includes(member.rootID)
+      ) return;
+      taskNavigation.accept({ ...next, kind: "discovered", member: selected });
+    }
+    project(next);
+    remember(next, selected);
+  }
   const closeSettings = (): void =>
     store.update((draft) => {
       draft.settings = false;
@@ -565,9 +562,18 @@ export function createShellNavigation(o: {
         return;
       }
       const indexed = resources.entry(id, target.sessionID);
-      const hierarchy = destination?.hierarchy ?? indexed?.hierarchy;
+      // A request begun before the baseline may describe the leaf in isolation.
+      // If it does not establish the hinted family, borrow proof already published
+      // for the exact member. The hash itself supplies no membership or selection.
+      const answer = destination?.hierarchy;
+      const published = indexed?.hierarchy;
+      const usePublished = !!published && published.ancestry === "complete" &&
+        (!answer || answer.ancestry !== "complete" ||
+          target.rootID === published.rootID &&
+            target.rootID !== answer.rootID);
+      const hierarchy = usePublished ? published : answer ?? published;
       const member = hierarchy?.membership;
-      const task = destination?.task ??
+      const task = (!usePublished ? destination?.task : undefined) ??
         (member?.kind === "assigned"
           ? resources.inbox(id).state.inbox.tasks.find(({ id }) =>
             id === member.taskID
