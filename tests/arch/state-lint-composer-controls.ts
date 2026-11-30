@@ -9,12 +9,16 @@ const tooltipHost = `${ui}surface/TooltipHost.tsx`;
 const prompt = `${ui}Prompt.tsx`;
 const promptStyle = `${ui}Prompt.css`;
 const overflowStyle = `${ui}OverflowRow.css`;
+const takeovers = `${ui}ComposerTakeovers.tsx`;
+const takeoverStyle = `${ui}ComposerTakeovers.css`;
 const row = "otk-prompt-actions";
 const slots = [
   "otk-prompt-fitted-slots",
   "otk-prompt-steer-slot",
   "otk-prompt-send-slot",
 ] as const;
+const takeoverRow = "otk-composer-activity-line";
+const takeoverSlots = ["otk-composer-route", "otk-composer-live-slot"] as const;
 type Emit = (node: t.Node, operation: string) => void;
 
 function attr(s: ViewSource, node: t.JSXOpeningElement, key: string) {
@@ -66,6 +70,30 @@ const promptShape: Shape = {
   },
   [slots[1]]: { declarations: { "grid-column": "steer", "grid-row": "1" } },
   [slots[2]]: { declarations: { "grid-column": "send", "grid-row": "1" } },
+};
+const takeoverShape: Shape = {
+  [takeoverRow]: {
+    declarations: {
+      display: "grid",
+      "grid-template-columns":
+        "[route] fit-content(var(--composer-route-limit)) [live] minmax(0, 1fr)",
+      "grid-template-rows": "auto",
+    },
+  },
+  [takeoverSlots[0]]: {
+    declarations: { "grid-column": "route", "grid-row": "1" },
+  },
+  [takeoverSlots[1]]: {
+    declarations: {
+      "grid-column": "live",
+      "grid-row": "1",
+      display: "flex",
+      "flex-wrap": "nowrap",
+    },
+  },
+  "otk-composer-live-controls": {
+    declarations: { display: "flex", "flex-wrap": "nowrap" },
+  },
 };
 const overflowShape: Shape = {
   "otk-overflow-row": {
@@ -123,6 +151,25 @@ function cssShape(
             if (declaration.type !== "Declaration") continue;
             const key = declaration.property.toLowerCase();
             const val = compact(css.generate(declaration.value));
+            if (key === "--composer-route-limit" && name === takeoverRow) {
+              const condition = this.atrule;
+              if (
+                file !== path || fullSelector !== `.${name}` ||
+                declaration.important ||
+                condition && (condition.name !== "container" ||
+                    !condition.prelude ||
+                    !/^composer-activity\s*\(inline-size\s*<\s*[\d.]+em\)$/
+                      .test(
+                        css.generate(condition.prelude),
+                      )) ||
+                !/^[1-9]\d?%$/.test(val)
+              ) {
+                reject(
+                  `${file}: ${fullSelector} must size the route by width alone`,
+                );
+              }
+              continue;
+            }
             if (
               Object.hasOwn(declarations, key) &&
               val === compact(declarations[key]) && !declaration.important
@@ -140,7 +187,7 @@ function cssShape(
                 .test(key) ||
               key === "all" ||
               key === "display" && ["none", "contents"].includes(val) ||
-              key === "display" && name === row ||
+              key === "display" && Object.hasOwn(declarations, key) ||
               key === "visibility" && val !== "visible" ||
               key === "position" && /^(?:absolute|fixed)$/.test(val) ||
               qualified && /^(?:container(?:-type)?|contain)$/.test(key) ||
@@ -167,13 +214,17 @@ export function interactionRow(
   styles: ReadonlyMap<string, string>,
   emit: Emit,
 ) {
-  if (s.path !== prompt) return;
+  const header = s.path === takeovers;
+  if (s.path !== prompt && !header) return;
+  const rowClass = header ? takeoverRow : row;
+  const slotClasses = header ? takeoverSlots : slots;
+  const stylesheet = header ? takeoverStyle : promptStyle;
   const roots = s.all.filter((n): n is t.JSXElement =>
-    n.type === "JSXElement" && baseClass(s, n.openingElement) === row
+    n.type === "JSXElement" && baseClass(s, n.openingElement) === rowClass
   );
   if (roots.length !== 1) {
-    if (styles.has(promptStyle)) {
-      emit(s.all[0], "declare one persistent action row");
+    if (styles.has(stylesheet)) {
+      emit(s.all[0], `declare one persistent ${rowClass} row`);
     }
     return;
   }
@@ -184,16 +235,30 @@ export function interactionRow(
     !(child.type === "JSXExpressionContainer" &&
       child.expression.type === "JSXEmptyExpression")
   ).map((child) => childRoot(s, child));
+  const mayCollapse = (node: t.JSXOpeningElement) =>
+    node.attributes.some((a) =>
+      a.type === "JSXSpreadAttribute" ||
+      ["hidden", "style", "classList"].includes(jsxKey(a))
+    );
   if (
-    children.length !== slots.length ||
+    mayCollapse(owner.openingElement) ||
+    children.length !== slotClasses.length ||
     children.some((node, i) =>
-      !node || baseClass(s, node) !== slots[i] ||
-      node.attributes.some((a) =>
-        a.type === "JSXSpreadAttribute" ||
-        ["hidden", "style", "classList"].includes(jsxKey(a))
-      )
+      !node || baseClass(s, node) !== slotClasses[i] || mayCollapse(node)
     )
-  ) reject("mount the fitted, Steer and Send wrappers outside state branches");
+  ) {
+    reject(
+      `mount the ${slotClasses.join(", ")} wrappers outside state branches`,
+    );
+  }
+
+  if (header) {
+    if (children.some((slot) => slot && property(slot.name) !== "div")) {
+      reject("reserve the destination and live tracks with native wrappers");
+    }
+    cssShape(styles, takeoverStyle, takeoverShape, reject);
+    return;
+  }
 
   const fit = children[0];
   if (fit) {
