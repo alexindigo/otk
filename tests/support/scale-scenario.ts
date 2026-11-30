@@ -75,7 +75,7 @@ export async function scaleScenario(profile: Profile) {
       prepare = registry.prepare.bind(registry);
     registry.prepare = (method, params) => {
       const prepared = prepare(method, params);
-      return method === "tasks.create"
+      return method === "tasks.createSession"
         ? {
           ...prepared,
           run: async (...args) => {
