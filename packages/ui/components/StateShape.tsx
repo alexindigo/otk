@@ -10,6 +10,7 @@ export type StateShapeKind =
   | "circle"
   | "diamond"
   | "loading"
+  | "reload"
   | "retry";
 export default function StateShape(
   props: { kind: StateShapeKind; class?: string },
@@ -42,6 +43,9 @@ export default function StateShape(
         </Match>
         <Match when={props.kind === "retry"}>
           <path d="M8 4a3.5 3.5 0 1 0 .2 2M8 1v3H5" />
+        </Match>
+        <Match when={props.kind === "reload"}>
+          <path d="M1.5 4A3.6 3.6 0 0 1 8 3.5L8.5 1M8 3.5H5.5M8.5 6A3.6 3.6 0 0 1 2 6.5L1.5 9M2 6.5h2.5" />
         </Match>
       </Switch>
     </svg>

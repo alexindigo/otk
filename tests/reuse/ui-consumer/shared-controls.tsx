@@ -752,7 +752,9 @@ export function Indicators(props: { onTheme(id: string): void }): Element {
           </button>
         </div>
         <section data-independent-connection>
-          <ConnectionLight connection={server()} />
+          <Show when={server()}>
+            {(connection) => <ConnectionLight connection={connection()} />}
+          </Show>
         </section>
         <section data-independent-activity>
           <ActivityIndicator small />

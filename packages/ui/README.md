@@ -1740,16 +1740,17 @@ Notifications borrow the same owner's request eligibility and subscription; no
 surface installs grace timers. `presentedOnScreen` keeps reserving the request
 for its one presentation throughout grace.
 
-Connection health uses `ConnectionLight` and its own connected, connecting,
-reconnecting, updated, disconnected and error states. Its pure `connectionState`
-projection requires both the serving transport and agent link to be connected
-for green; authentication/setup failures and reported errors are red. Version
-skew uses the neutral updated state and the owner-supplied Reload action. Four
-`connection-*` theme slots paint quiet discs/rings, independently of session
-attention lamps. The flat, steady health disc/ring stays distinct from the
-glossy working marble and its breathing halo, even though both use green.
-Sidebar column/rail, legacy server listing and Settings use this same component;
-reduced colours exposes connection-owned glyphs and descriptions.
+Connection health uses `ConnectionLight` and its own connected, reachable,
+connecting, reconnecting, updated, disconnected and error states. Its pure
+`connectionState` projection requires both the serving transport and agent link
+to be connected for Connected; HTTP-only recovery has its own reachable label
+and half-disc. Authentication/setup failures and reported errors are red.
+Version skew uses the neutral retry artwork and the owner-supplied Reload
+action. Four `connection-*` theme slots paint quiet discs/rings, independently
+of session attention lamps. The flat, steady health disc/ring stays distinct
+from the glossy working marble and its breathing halo, even though both use
+green. Sidebar column/rail, legacy server listing and Settings use this same
+component; reduced colours exposes connection-owned glyphs and descriptions.
 `ActivityIndicator` owns the neutral tool/thinking spinner, without a session
 state input. It retains reduced-colour and reduced-motion support.
 
