@@ -19,6 +19,21 @@ test("messages.highlight-2000-lines-passive-latency", {
   tag: ["@messages", "@scale"],
 }, async ({ isolatedState: state, page, context }, info) => {
   test.setTimeout(180_000);
+  // Release at the source publication boundary, independent of DOM, workers,
+  // scroll and paint. Native/provider batching must not collapse the samples.
+  let publication: { marker: RegExp; seen(): void } | undefined;
+  page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith("/api/ws")) return;
+    socket.on("framereceived", ({ payload }) => {
+      if (
+        typeof payload === "string" && publication?.marker.test(payload) &&
+        /"(?:part\.blocks|part\.upsert|message-page)"/.test(payload)
+      ) {
+        publication.seen();
+        publication = undefined;
+      }
+    });
+  });
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Highlight budget",
   });
@@ -117,8 +132,9 @@ test("messages.highlight-2000-lines-passive-latency", {
       JSON.stringify(measured + " .otk-code code")
     },'passive')`,
   );
-  await state.controller.call("queueScript", {
+  const passive = await state.controller.call<{ gate: string }>("queueScript", {
     lease: state.lease.lease,
+    gate: "stepped",
     chunks: [
       "```ts\nconst freeRunning: number = 0;\n",
       ...Array.from(
@@ -127,9 +143,18 @@ test("messages.highlight-2000-lines-passive-latency", {
       ),
       "```\n",
     ],
-    delay: 100,
+    delay: 0,
   });
   await prompt(page, "Stream without waiting for paint");
+  await state.release(passive.gate);
+  for (let index = 0; index < freeUpdates; index++) {
+    const published = new Promise<void>((seen) => {
+      publication = { marker: new RegExp(`\\bpassive${index}\\b`), seen };
+    });
+    await state.release(passive.gate);
+    await published;
+  }
+  await state.release(passive.gate);
   // Before the new reply mounts, the last virtual row is still the previous
   // two-code-block turn. Join this stream's source identity, not that old row.
   await expect(
