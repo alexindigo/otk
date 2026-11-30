@@ -4,7 +4,77 @@ import { inspect, verdict } from "./state-lint.ts";
 
 const checks = (path: string, code: string) =>
   inspect(new Map([[path, code]]))
-    .filter(({ rule }) => rule === "S17" || rule === "S18");
+    .filter(({ rule }) => ["S17", "S18", "S19"].includes(rule));
+
+Deno.test("S17 requires an outlet fed by a single task-navigation publication", () => {
+  const plus = `<ActionButton action={commands.control("task.session.new")} />`;
+  const chrome = (content: string) =>
+    checks(
+      "packages/ui/components/ProjectTabs.tsx",
+      `
+    const navigation = () => props.model.taskNavigation();
+    const split = () => anotherModel.taskNavigation();
+    return <nav>${plus}${content}</nav>;
+  `,
+    ).filter(({ rule }) => rule === "S17");
+  assertEquals(chrome(`<TaskTrail model={trail()} />`).length, 1);
+  assertEquals(
+    chrome(`<TaskMembers members={trail().crumbs} selected={entry().id} />`)
+      .length,
+    1,
+  );
+  assertEquals(
+    chrome(
+      `<TaskMembers members={navigation().members} selected={split().selected} />`,
+    ).length,
+    1,
+  );
+  assertEquals(
+    chrome(
+      `<TaskMembers members={navigation().members} selected={navigation().selected} />`,
+    ),
+    [],
+  );
+  assertEquals(
+    checks(
+      "packages/ui/components/ProjectTabs.tsx",
+      `
+    const Page = () => <nav><TaskTrail model={trail()} title={props.model.sessionTitle} /></nav>;
+  `,
+    ),
+    [],
+  );
+});
+
+Deno.test("S19 rejects 2.195 chrome that reconstructs a crumb's subject verdict", () => {
+  const chrome = (body: string) =>
+    checks("packages/ui/components/ProjectTabs.tsx", body)
+      .filter(({ rule }) => ["S19"].includes(rule));
+  assertEquals(
+    chrome(`
+    const title = (id) => props.session?.id === id ? props.session.title : model.entry(id)?.title ?? "Session";
+    return <TaskTrail model={trail()} title={title} />;
+  `).length,
+    1,
+  );
+  assertEquals(
+    chrome(`
+    return <TaskTrail model={trail()} title={props.model.sessionTitle} />;
+  `),
+    [],
+  );
+  const crossed = chrome(`
+    return <StatusLight state={lamp(selectedSession().lamp)} dependencies={tab().dependencies} />;
+  `);
+  assertEquals(crossed.length, 1);
+  assertEquals(verdict(crossed, "report"), 1);
+  assertEquals(
+    chrome(`
+    return <StatusLight state={lamp(tab().lamp)} dependencies={tab().dependencies} />;
+  `),
+    [],
+  );
+});
 
 Deno.test("S17 rejects the independent selection and the page-only Discovered tree", () => {
   const copied = checks(
@@ -62,10 +132,11 @@ Deno.test("S18 rejects 2.195 task reconstruction and the create-then-attach clie
     checks(
       "packages/ui/components/ProjectTabs.tsx",
       `
-    const view = <Show when={props.createOffer()}>{offer => <ActionButton action={() => {
+    const nav = () => props.model.taskNavigation();
+    const view = <><Show when={props.createOffer()}>{offer => <ActionButton action={() => {
       const captured = offer().intent;
       return props.onCreateSession(captured);
-    }} />}</Show>;
+    }} />}</Show><TaskMembers members={nav().members} selected={nav().selected} /></>;
   `,
     ),
     [],
