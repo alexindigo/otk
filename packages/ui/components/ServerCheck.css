@@ -7,9 +7,12 @@
 }
 .otk-server-check-head {
   display: grid;
-  grid-template-columns: var(--control-size) minmax(0, 1fr) var(--control-size);
+  grid-template-columns: minmax(0, 1fr) var(--control-size);
   align-items: center;
   gap: var(--space-2);
+}
+.otk-server-check-head.has-leading {
+  grid-template-columns: var(--control-size) minmax(0, 1fr) var(--control-size);
 }
 .otk-server-check-head h3 {
   margin: 0;
@@ -18,6 +21,8 @@
 .otk-server-check-screen {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  /* Keep one readout track so waiting, checking and return share a frame. */
+  grid-template-rows: auto var(--line-ui);
   gap: var(--space-3);
   margin-inline: var(--space-1);
   padding: var(--space-3);
@@ -38,7 +43,7 @@
   font-size: var(--text-ui);
   font-weight: 500;
 }
-.otk-server-check-readout > :last-child,
+.otk-server-check-count,
 .otk-server-check-foot > span {
   font-size: var(--text-meta);
   font-weight: 400;

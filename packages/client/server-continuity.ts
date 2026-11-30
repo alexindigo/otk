@@ -25,10 +25,6 @@ type Updated = {
   protocol?: number;
   refused?: string;
 };
-export type ServerCardCheck = ServerCheck | {
-  readonly kind: "updated";
-  readonly reason: UpdateReason;
-};
 export type ServerContinuity =
   & (
     | { kind: "away" | "unreachable"; since: number; refused?: string }
@@ -130,7 +126,7 @@ export function serverProblem(
   body: string;
   refusal?: string;
   key: string;
-  check?: ServerCardCheck;
+  reload?: "advisory" | "required";
   outage?: NonNullable<ServerContinuity["outage"]>;
 } | undefined {
   if (state?.kind === "updated") {
@@ -141,7 +137,7 @@ export function serverProblem(
       key: `updated:${state.reason}:${
         state.build ?? `protocol-${state.protocol}`
       }`,
-      check: { kind: "updated", reason: state.reason },
+      reload: state.reason === "assets" ? "advisory" : "required",
     };
   }
   if (state?.outage) {
@@ -157,7 +153,6 @@ export function serverProblem(
         : "Checking connection",
       refusal: state.refused,
       key: `unreachable:${since}`,
-      check,
       outage: state.outage,
     };
   }
