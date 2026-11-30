@@ -2,6 +2,8 @@
 import type { Element } from "solid-js";
 import type {
   CommandHub,
+  DeliveryComposerInput,
+  DeliveryVerdict,
   DraftSendCapture,
   PromptChoices,
   PromptSelection,
@@ -19,7 +21,7 @@ export interface PromptProps {
   value: Draft;
   connected: boolean;
   activity(): import("@otk/client").SessionActivity;
-  deliveryHint?: () => { text: string; steer: boolean } | undefined;
+  deliveryVerdict?(input: DeliveryComposerInput): DeliveryVerdict;
   suspended?: boolean;
   /** Start with settings only; the user can join this conversation. */
   joinRequired?: boolean;

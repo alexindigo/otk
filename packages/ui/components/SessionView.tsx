@@ -160,7 +160,7 @@ export default function SessionView(props: {
   draftRecoveries?: readonly import("@otk/client").DraftRecovery[];
   onPrompt: PromptProps["onSubmit"];
   activity: PromptProps["activity"];
-  deliveryHint?: PromptProps["deliveryHint"];
+  deliveryVerdict?: PromptProps["deliveryVerdict"];
   onStop: PromptProps["onStop"];
 }): Element {
   const writeDraft = props.onDraft;
@@ -1241,7 +1241,7 @@ export default function SessionView(props: {
                       suspended={suspended()}
                       context={props.latestPrompt}
                       activity={props.activity}
-                      deliveryHint={props.deliveryHint}
+                      deliveryVerdict={props.deliveryVerdict}
                       value={props.draft}
                       connected={props.connected}
                       onChange={writeDraft}
