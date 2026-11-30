@@ -18,7 +18,7 @@ import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { focusControl } from "../keyboard/focus.ts";
 import Menu from "./surface/Menu.tsx";
 import type { PopoverControl } from "./surface/Popover.tsx";
-import { commandRows } from "./list-presentation.ts";
+import { commandRowGroups } from "./list-presentation.ts";
 import ActionSlot from "./ActionSlot.tsx";
 import "./CommandMenu.css" with { type: "text" };
 
@@ -40,7 +40,7 @@ export default function CommandMenu(props: {
   const [captured, setCaptured] = createSignal<readonly ContextTarget[]>();
   const [revision, setRevision] = createSignal(0);
   const [groups, setGroups] = createSignal<ContextAction[][]>([]);
-  const rows = createMemo(() => groups().map(commandRows));
+  const rows = createMemo(() => commandRowGroups(groups()));
   const [armed, setArmed] = createSignal<{
     key: string;
     title: string;
@@ -172,78 +172,77 @@ export default function CommandMenu(props: {
       onItemChange={() => setArmed(undefined)}
     >
       <For each={rows()} keyed={false}>
-        {(group, index) => (
-          <>
-            <Show when={index > 0}>
-              <hr role="separator" />
-            </Show>
-            <div role="group">
-              <For each={group()} keyed={(row) => row.action.key}>
-                {(row) => {
-                  const action = () => row().action;
-                  let focusStatus: (() => void) | undefined,
-                    button!: HTMLButtonElement;
-                  const focusAction = () => {
-                    focusControl(button, {
-                      focusVisible:
-                        ports.keyboard?.focusOwner.modality() === "pointer"
-                          ? false
-                          : undefined,
-                    });
-                  };
-                  return (
-                    <>
-                      <Show
-                        when={row().separator}
+        {(group) => (
+          <div role="group">
+            <For each={group()} keyed={(row) => row.action.key}>
+              {(row) => {
+                const action = () => row().action;
+                let focusStatus: (() => void) | undefined,
+                  button!: HTMLButtonElement;
+                const focusAction = () => {
+                  focusControl(button, {
+                    focusVisible:
+                      ports.keyboard?.focusOwner.modality() === "pointer"
+                        ? false
+                        : undefined,
+                  });
+                };
+                return (
+                  <>
+                    <Show
+                      when={row().separator}
+                    >
+                      <hr role="separator" />
+                    </Show>
+                    <ActionSlot
+                      class="otk-command-menu-row"
+                      pending={!!pending()}
+                      pendingLabel="Working..."
+                      showStatus={pending() === action().key}
+                      control={({ focus }) => focusStatus = focus}
+                      focusAction={focusAction}
+                    >
+                      <button
+                        ref={(element) => button = element}
+                        type="button"
+                        role="menuitem"
+                        {...tooltip(hints.tooltip(action().id))}
+                        aria-disabled={action().unavailable
+                          ? "true"
+                          : undefined}
+                        data-context-command={action().id}
+                        data-context-command-name={commands.metadata(
+                          action().id,
+                        )
+                          ?.name}
+                        aria-busy={pending() === action().key
+                          ? "true"
+                          : undefined}
+                        class={[
+                          "otk-command-menu-button",
+                          action().destructive ? "is-destructive" : "",
+                          armed()?.key === action().key ? "is-armed" : "",
+                        ].filter(Boolean).join(" ")}
+                        onClick={() =>
+                          !action().unavailable &&
+                          void run(
+                            action(),
+                            () => focusStatus?.(),
+                            focusAction,
+                          )}
                       >
-                        <hr role="separator" />
-                      </Show>
-                      <ActionSlot
-                        class="otk-command-menu-row"
-                        pending={!!pending()}
-                        pendingLabel="Working..."
-                        showStatus={pending() === action().key}
-                        control={({ focus }) => focusStatus = focus}
-                        focusAction={focusAction}
-                      >
-                        <button
-                          ref={(element) => button = element}
-                          type="button"
-                          role="menuitem"
-                          {...tooltip(hints.tooltip(action().id))}
-                          aria-disabled={action().unavailable
-                            ? "true"
-                            : undefined}
-                          data-context-command={action().id}
-                          data-context-command-name={commands.metadata(
-                            action().id,
-                          )
-                            ?.name}
-                          aria-busy={pending() === action().key
-                            ? "true"
-                            : undefined}
-                          class={[
-                            "otk-command-menu-button",
-                            action().destructive ? "is-destructive" : "",
-                            armed()?.key === action().key ? "is-armed" : "",
-                          ].filter(Boolean).join(" ")}
-                          onClick={() =>
-                            !action().unavailable && void run(action(), () =>
-                              focusStatus?.(), focusAction)}
-                        >
-                          <span class="otk-control-label">
-                            {armed()?.key === action().key
-                              ? action().confirm
-                              : action().title}
-                          </span>
-                        </button>
-                      </ActionSlot>
-                    </>
-                  );
-                }}
-              </For>
-            </div>
-          </>
+                        <span class="otk-control-label">
+                          {armed()?.key === action().key
+                            ? action().confirm
+                            : action().title}
+                        </span>
+                      </button>
+                    </ActionSlot>
+                  </>
+                );
+              }}
+            </For>
+          </div>
         )}
       </For>
     </Menu>

@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import type { ContextAction } from "@otk/client";
 import {
   breadcrumbRows,
+  commandRowGroups,
   commandRows,
 } from "../components/list-presentation.ts";
 Deno.test("breadcrumb projections keep coherent identities across reorder, shrink and empty snapshots", () => {
@@ -37,6 +38,28 @@ Deno.test("breadcrumb projections keep coherent identities across reorder, shrin
     crumbs.slice().reverse().map((crumb) => crumb.id),
   );
 });
+
+Deno.test("one separator names the boundary between adjacent nonempty command groups", () => {
+  const one = {
+    id: "one",
+    key: "one",
+    title: "One",
+    args: {},
+    destructive: false,
+  };
+  const remove = {
+    id: "remove",
+    key: "remove",
+    title: "Remove",
+    args: {},
+    destructive: true,
+  };
+  const groups = commandRowGroups([[], [one], [], [remove], []]);
+  assertEquals(groups.map((group) => group.map((row) => row.boundary)), [[
+    undefined,
+  ], ["target"]]);
+  assertEquals(groups.flat().filter((row) => row.separator).length, 1);
+});
 Deno.test("menu separator projections preserve exact command references through removal and reordering", () => {
   const actions = [
     { id: "one", key: "one", title: "One", args: {}, destructive: false },
@@ -53,7 +76,11 @@ Deno.test("menu separator projections preserve exact command references through 
   assertEquals(original.map((row) => row.separator), [false, false, true]);
   assertEquals(
     commandRows([actions[2], actions[0]]).map((row) => row.separator),
-    [true, false],
+    [false, false],
+  );
+  assertEquals(
+    commandRows([actions[2]]).map((row) => row.separator),
+    [false],
   );
   assertEquals(commandRows([]), []);
   assertEquals(deleted.separator, true);
