@@ -9,7 +9,9 @@ import type { ApprovalSnapshot } from "./approvals.ts";
 import type {
   ContentClock,
   MessagePolicy,
+  TranscriptDelta,
   TranscriptInvalidation,
+  TranscriptPosition,
 } from "./transcript.ts";
 import { type CapabilityName, legacyCapabilities } from "./capabilities.ts";
 import type {
@@ -60,12 +62,19 @@ export interface StorageState {
 }
 export type ClientFrame =
   | RequestControl
-  | { t: "hello"; protocol: number; view?: import("./view.ts").ViewLease }
+  | {
+    t: "hello";
+    protocol: number;
+    view?: import("./view.ts").ViewLease;
+    transcriptResume?: true;
+    socketHeartbeat?: true;
+  }
   | ({ t: "view" } & import("./view.ts").ViewLease)
   | { t: "view.settled"; epoch: number; sessionID: string }
   | { t: "index.applied"; epoch: number; rev: number }
   | { t: "pong" }
-  | { t: "subscribe" | "unsubscribe"; sessionID: string }
+  | { t: "subscribe"; sessionID: string; from?: TranscriptPosition }
+  | { t: "unsubscribe"; sessionID: string }
   | { t: "resnapshot" };
 export type ServerFrame = ServerMessage & { epoch?: number };
 type ServerMessage =
@@ -81,6 +90,7 @@ type ServerMessage =
     protocol: number;
     /** This peer acknowledges each installed view after publishing its baselines. */
     viewAcknowledgements?: true;
+    transcriptResume?: true;
     messages: MessagePolicy;
     attachments?: AttachmentPolicy & { uploadbytes: number };
     roster?: HarnessRoster;
@@ -112,6 +122,8 @@ type ServerMessage =
   | { t: "storage"; state: StorageState }
   | { t: "digest.progress"; values: import("./progress.ts").ProgressFacts[] }
   | { t: "ping" }
+  /** No delta means the producer cannot prove continuity at the supplied position. */
+  | { t: "transcript.resume"; sessionID: string; delta?: TranscriptDelta }
   | { t: "prefs"; prefs: Preferences }
   | ({ t: "inbox.snapshot" } & InboxBaseline)
   /** Live, body-free entity verdicts independent of the socket's row lease. */

@@ -68,6 +68,34 @@ export interface ClockedContent {
   clock: ContentClock;
   event: ContentOp;
 }
+/** Last browser-accepted position in a single session's producer lifetime. */
+export interface TranscriptPosition {
+  clock: ContentClock;
+  version: TranscriptVersion;
+}
+export interface TranscriptDelta {
+  from: TranscriptPosition;
+  clock: ContentClock;
+  events: ClockedContent[];
+}
+export function transcriptPosition(
+  value: unknown,
+): TranscriptPosition | undefined {
+  if (!value || typeof value !== "object") return;
+  const { clock, version } = value as Partial<TranscriptPosition>;
+  if (
+    !clock || typeof clock.epoch !== "string" || !clock.epoch ||
+    clock.epoch.length > 128 || !Number.isSafeInteger(clock.seq) ||
+    clock.seq < 0 ||
+    !version || !Number.isSafeInteger(version.generation) ||
+    version.generation < 0 ||
+    !Number.isSafeInteger(version.revision) || version.revision < 0
+  ) return;
+  return {
+    clock: { epoch: clock.epoch, seq: clock.seq },
+    version: { generation: version.generation, revision: version.revision },
+  };
+}
 export interface MessagePage {
   sessionID: string;
   /** Body revision witnesses for exact-ID archive reads, within clock.epoch. */

@@ -698,7 +698,9 @@ export function createShellState(
     project: navigation.state.project,
     selected: session.state.selection,
     pendingSelection: navigation.state.pendingSelection,
-    screen: visible() && !navigation.state.settings,
+    // Tab visibility gates seen acknowledgements, not ownership of the
+    // committed reading window. Settings deliberately replace that surface.
+    screen: !navigation.state.settings,
   }), (value) => transcriptScopes.update(value));
   createEffect(() => {
     focused();
