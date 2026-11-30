@@ -58,6 +58,7 @@ import { permissionMigrations, PermissionStore } from "@otk/store";
 import { cfg, fixture } from "./support.ts";
 import { registerTerminals } from "../../../core/features/terminals.ts";
 import { TerminalHost } from "../../../core/terminals/host.ts";
+import { registerTaskImages } from "../../../core/features/task-images.ts";
 
 const programMethods = [
   "programs.create",
@@ -409,6 +410,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
         (await rpc.context.sessionDirectories([id], signal))[id],
     }),
   );
+  registerTaskImages(rpc);
   const rows = [
     "tasks.create",
     "tasks.createSession",
@@ -467,6 +469,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "history.prompt",
     "history.messages",
     "history.attachments",
+    "images.list",
     "savedBranches.list",
     "savedBranches.summary",
     "savedBranches.read",
@@ -554,7 +557,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 45,
+      read: 46,
       native: 31,
       local: 28,
       "prepared-local": 13,
