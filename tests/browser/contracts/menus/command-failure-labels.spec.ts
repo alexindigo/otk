@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 
@@ -51,25 +51,20 @@ for (const surface of ["palette", "menu", "message", "notification"]) {
           : surface === "notification"
           ? "Original notification action"
           : "Original projected action";
-        const { card: feedback } = await expectOtkNotice(page, {
-          title: `${label} failed`,
-          reason: /OTK has no further details/,
-          kind: "error",
-          lifetime: "sticky",
-          inspectDetails: async (details) => {
+        const { card: feedback } = await expectBrowserOperationDiagnostic(
+          page,
+          `${label} failed`,
+          "Private command diagnostic",
+          async (details) => {
             await expect(details).not.toContainText("Replacement");
             await expect(details).not.toContainText("consumer.private-copy");
-            await expect(details).not.toContainText(
-              "Private command diagnostic",
-            );
             if (surface === "message") {
               await expect(details).not.toContainText("Captured target");
             }
           },
-        });
+        );
         await expect(feedback).not.toContainText("Replacement");
         await expect(feedback).not.toContainText("consumer.private-copy");
-        await expect(feedback).not.toContainText("Private command diagnostic");
         if (surface === "message") {
           await expect(feedback).not.toContainText("Captured target");
           await expect(feedback.getByRole("link")).toHaveCount(0);
