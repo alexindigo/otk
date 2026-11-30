@@ -401,17 +401,17 @@ Discovered tab's independent directory count and empty session membership.
 
 S13 (`no-unbound-visual`) blocks in both modes. Reachability rails, connection
 lamps, the Work extent, composer links and boundary detail affordances need
-their publication on every rendered branch. A literal paint state, cast or
-`idle` fallback is not a fact. Keep paired fixtures for a guarded fact and its
-missing-input mutant; the staged check also exercises import aliases.
+their publication on every rendered branch. The reachability inset must directly
+contain its fact-bound rail: an optional child cannot justify a painted wrapper.
+Mount the inset with the reachability fact, not with optional slots for every
+kind. A literal paint state, cast or `idle` fallback is not a fact. Keep paired
+fixtures for a guarded fact and its missing-input mutant; the staged check also
+exercises import aliases.
 
 Pending exceptions for **user review 2.189** (no file or component ignore):
 
 - #2 `updateHeaderRing`: `ServerCheck.tsx` / `ServerCheck`, update header
   `ConnectionLight`; ordinary update ring paint in `ConnectionLight.css`.
-- #4 `serverReadoutFrame`: `ServerCheck.tsx`, update fallback
-  `otk-server-check-screen` with `otk-server-check-count`, and the check count
-  slot in `ReachabilityReadout`. Neither permits a rail on updates.
 - #7 `paneHeroRestFieldQuestion7`: `PaneHero.tsx` / `PaneHero`,
   `<DotSignal moving={props.signal === "loading"} field />`.
 - #8 `paneHeroContextQuestion8`: `PaneHero.tsx` / `PaneHero`,

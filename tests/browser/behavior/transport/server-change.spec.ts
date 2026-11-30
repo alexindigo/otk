@@ -173,6 +173,10 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
   await Promise.all([restart, expect(card).toBeVisible({ timeout: 15_000 })]);
   await expect(card.locator(".otk-dot-rail")).toHaveCount(0);
   await expect(card).toContainText("This page can't reconnect yet");
+  await expect(
+    card.locator(".otk-server-check-screen, .otk-server-check-count"),
+  ).toHaveCount(0);
+  await expect(card.locator(":scope > *")).toHaveCount(3);
   await expectPrompt(prompt, "Keep this draft when the socket stalls");
   expect(welcomes).toHaveLength(1);
   expect(state.documents).toBe(documents);
@@ -215,7 +219,7 @@ async function shot(page: Page, info: TestInfo, state: string, theme: string) {
   await info.attach(name, { path, contentType: "image/png" });
 }
 
-async function auditToastSpacing(page: Page) {
+async function auditToastSpacing(page: Page, info: TestInfo, theme: string) {
   const toast = page.locator(serverToast);
   const reload = toast.getByRole("button", { name: "Reload", exact: true });
   const verify = () =>
@@ -236,6 +240,13 @@ async function auditToastSpacing(page: Page) {
       const button = surface.querySelector(".otk-server-check-action")!;
       const action = button.getBoundingClientRect();
       const icon = button.querySelector("svg")!.getBoundingClientRect();
+      const layout = surface.querySelector(".otk-server-check")!;
+      const header = layout.querySelector(".otk-server-check-head")!
+        .getBoundingClientRect();
+      const drafts = layout.querySelector(".otk-server-check-foot > span")!
+        .getBoundingClientRect();
+      const close = layout.querySelector(".otk-toast-close")!
+        .getBoundingClientRect();
       const start = icon.left - action.left, end = action.right - text.right;
       return {
         outer: Math.min(
@@ -251,6 +262,10 @@ async function auditToastSpacing(page: Page) {
         actionInset: Math.min(start, end),
         asymmetry: Math.abs(start - end),
         token: parseFloat(getComputedStyle(button).paddingInlineStart),
+        rowGap: parseFloat(getComputedStyle(layout).rowGap),
+        headToAction: action.top - header.bottom,
+        draftsAlignment: Math.abs(drafts.left - boxes[0].left),
+        actionAlignment: Math.abs(action.right - close.right),
       };
     });
   const check = async () => {
@@ -258,15 +273,20 @@ async function auditToastSpacing(page: Page) {
     expect(gaps.outer).toBeGreaterThanOrEqual(11);
     expect(gaps.actionInset).toBeGreaterThanOrEqual(gaps.token - 1);
     expect(gaps.asymmetry).toBeLessThanOrEqual(1);
+    expect(Math.abs(gaps.headToAction - gaps.rowGap)).toBeLessThanOrEqual(1);
+    expect(gaps.draftsAlignment).toBeLessThanOrEqual(1);
+    expect(gaps.actionAlignment).toBeLessThanOrEqual(1);
   };
   await check();
   await reload.hover();
   await check();
+  await shot(page, info, "updated-hover", theme);
   await page.mouse.move(0, 0);
   await toast.getByRole("button", { name: "Dismiss notification" }).focus();
   await page.keyboard.press("Tab");
   await expect(reload).toBeFocused();
   await check();
+  await shot(page, info, "updated-focus", theme);
 }
 
 for (const [theme, preference] of Object.entries(themes)) {
@@ -324,12 +344,15 @@ for (const [theme, preference] of Object.entries(themes)) {
       await shot(page, info, "updated", theme);
       await expect(toast.locator(".otk-dot-rail")).toHaveCount(0);
       await expect(toast.locator(".otk-connection-dot")).toBeVisible();
-      const panel = toast.locator(".otk-server-check-screen");
-      await expect(panel).toBeVisible();
-      await expect(panel.locator(".otk-server-check-count")).toBeEmpty();
+      await expect(
+        toast.locator(".otk-server-check-screen, .otk-server-check-count"),
+      ).toHaveCount(0);
+      await expect(toast.locator("[data-check=updated] > *")).toHaveCount(2);
+      await expect(toast.getByText("This page can't reconnect yet"))
+        .toHaveCount(0);
       await expect(toast.getByRole("button", { name: "Reload", exact: true }))
         .toHaveCount(1);
-      await auditToastSpacing(page);
+      await auditToastSpacing(page, info, theme);
       const reload = toast.getByRole("button", { name: "Reload", exact: true });
       await expect(reload).toHaveClass(/\botk-primary\b/);
       const documents = state.documents;
@@ -487,7 +510,9 @@ for (const [theme, preference] of Object.entries(themes)) {
         const geometry = () => toast.boundingBox();
         const initial = await geometry();
         const charge = toast.locator(".otk-dot-rail-charge");
-        const rail = toast.locator('.otk-dot-rail[data-variant="check"]');
+        const panel = toast.locator(".otk-server-check-screen");
+        const rail = panel.locator('.otk-dot-rail[data-variant="check"]');
+        await expect(panel).toBeVisible();
         expect(
           await rail.evaluate((el) => {
             const style = getComputedStyle(el);
@@ -525,6 +550,8 @@ for (const [theme, preference] of Object.entries(themes)) {
           )
         ).toBe(true);
         await shot(page, info, `${viewport}-checking`, theme);
+        await expect(panel).toBeVisible();
+        await expect(panel.locator(".otk-server-check-readout")).toHaveCount(0);
         if (theme === "stone" && viewport === "narrow") {
           await page.emulateMedia({ reducedMotion: "reduce" });
           expect(
@@ -562,6 +589,7 @@ for (const [theme, preference] of Object.entries(themes)) {
           /Reachable again|Connection restored/,
         );
         await expect(toast).toContainText(/Answered check \d+/);
+        await expect(panel).toBeVisible();
         await expect(rail).toHaveAttribute("data-state", "found");
         expect(
           await rail.evaluate((el) => {
@@ -620,6 +648,7 @@ for (const [theme, preference] of Object.entries(themes)) {
         const changed = (await geometry())!;
         expect(changed.x + changed.width).toBe(initial!.x + initial!.width);
         expect(changed.y + changed.height).toBe(initial!.y + initial!.height);
+        await expect(panel).toHaveCount(0);
       },
     );
   }

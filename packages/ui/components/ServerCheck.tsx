@@ -37,23 +37,30 @@ function Countdown(props: { at: number }): Element {
 function ReachabilityReadout(props: { check: Check }): Element {
   const waiting = () =>
     props.check.kind === "waiting" ? props.check : undefined;
+  const count = () => {
+    const check = props.check;
+    if (check.kind === "waiting") {
+      return check.attempts === 1
+        ? "Checked once"
+        : `Checked ${check.attempts} times`;
+    }
+    if (check.kind === "back" && check.attempts > 0) {
+      return `Answered check ${check.attempts}`;
+    }
+  };
   return (
-    <div class="otk-server-check-screen">
+    <div class="otk-server-check-screen" aria-live="polite">
       <DotRail variant="check" check={props.check} />
-      <p class="otk-server-check-readout" aria-live="polite">
-        <Show when={waiting()}>
-          {(value) => <Countdown at={value().nextCheckAt} />}
-        </Show>
-        <span class="otk-server-check-count">
-          {props.check.kind === "waiting"
-            ? props.check.attempts === 1
-              ? "Checked once"
-              : `Checked ${props.check.attempts} times`
-            : props.check.kind === "back" && props.check.attempts > 0
-            ? `Answered check ${props.check.attempts}`
-            : undefined}
-        </span>
-      </p>
+      <Show when={waiting() || count()}>
+        <p class="otk-server-check-readout">
+          <Show when={waiting()}>
+            {(value) => <Countdown at={value().nextCheckAt} />}
+          </Show>
+          <Show when={count()}>
+            {(text) => <span class="otk-server-check-count">{text()}</span>}
+          </Show>
+        </p>
+      </Show>
     </div>
   );
 }
@@ -86,8 +93,11 @@ export default function ServerCheck(props: {
     }
   });
   return (
-    <div class="otk-server-check" data-check={check()?.kind ?? "updated"}>
-      <div class={["otk-server-check-head", { "has-leading": !!leading() }]}>
+    <div
+      class={["otk-server-check", { "has-leading": !!leading() }]}
+      data-check={check()?.kind ?? "updated"}
+    >
+      <div class="otk-server-check-head">
         <Show when={leading()}>
           {(connection) => (
             <ControlIcon>
@@ -98,22 +108,20 @@ export default function ServerCheck(props: {
         <h3 class="otk-control-label" id={props.titleId}>{props.title}</h3>
         {props.close()}
       </div>
-      <Show
-        when={check()}
-        fallback={
-          <div class="otk-server-check-screen">
-            <p class="otk-server-check-readout">
-              <Show when={required()}>
-                <span>This page can't reconnect yet.</span>
-              </Show>
-              <span class="otk-server-check-count" />
-            </p>
-          </div>
-        }
-      >
+      <Show when={check()}>
         {(fact) => <ReachabilityReadout check={fact()} />}
       </Show>
-      <div class="otk-server-check-foot">
+      <Show when={required()}>
+        <p class="otk-server-check-meaning otk-control-label">
+          This page can't reconnect yet.
+        </p>
+      </Show>
+      <div
+        class={[
+          "otk-server-check-foot",
+          { "otk-server-check-update-foot": props.notice.kind === "update" },
+        ]}
+      >
         <Show when={props.notice.protection.text}>
           {(text) => (
             <span class="otk-control-label" title={text()}>{text()}</span>

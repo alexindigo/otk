@@ -391,6 +391,19 @@ export function visuals(
       return ref?.node.type === "BooleanLiteral" && ref.node.value;
     });
   };
+  function hasCheckRail(panel: t.JSXOpeningElement) {
+    const element = s.parent.get(panel);
+    // A rail hidden behind an inner condition does not justify the inset.
+    // Mount the whole panel where the reachability fact is available instead.
+    return element?.type === "JSXElement" && element.children.some((node) => {
+      if (node.type !== "JSXElement") return false;
+      const rail = node.openingElement;
+      const variant = s.jsxValue(rail, "variant");
+      return origin(rail.name) === `${ui}DotRail.tsx:default` &&
+        !!variant && s.staticKey(variant) === "check" &&
+        fact(s.jsxValue(rail, "check"), check, guardsAt(rail));
+    });
+  }
 
   for (const n of s.all) {
     if (n.type !== "JSXOpeningElement" || !s.live(n)) continue;
@@ -407,7 +420,10 @@ export function visuals(
     const guards = () => guardsAt(n);
     const input = (key: string, type: string) =>
       fact(attr(key), type, guards());
-    if (id === `${ui}DotRail.tsx:default`) {
+    if (literal("class")?.split(/\s+/).includes("otk-server-check-screen")) {
+      signal = "Reachability readout panel";
+      supported = hasCheckRail(n);
+    } else if (id === `${ui}DotRail.tsx:default`) {
       signal = "DotRail";
       if (literal("variant") === "check") {
         supported = input("check", check) && !attr("state") && !attr("charge");
