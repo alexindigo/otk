@@ -970,13 +970,15 @@ export function createServerResources(o: {
     if (!model) {
       model = createTabs(inbox(p.sidecarId).promote, factory, {
         input: () => tabInput(p),
-        navigation: () => {
-          const live = taskNavigation?.follow();
-          return live?.sidecarId === p.sidecarId &&
-              live.directory === p.directory
-            ? live
-            : undefined;
-        },
+        ...(taskNavigation && {
+          navigation: () => {
+            const live = taskNavigation?.follow();
+            return live?.sidecarId === p.sidecarId &&
+                live.directory === p.directory
+              ? live
+              : undefined;
+          },
+        }),
         session: (sessionID) =>
           sidecars.connection(p.sidecarId).rpc.call("session.get", {
             sessionID,
@@ -1012,12 +1014,9 @@ export function createServerResources(o: {
     }
     const directories = projectOwner(p.sidecarId).scopes(input.directory);
     const membership = discoveredMembership(entities, scopes);
-    const structure = new Map<string, SessionStructure>(membership);
-    for (const entry of entries.values()) {
-      if (!membership.has(entry.id)) structure.set(entry.id, entry);
-    }
+    // The roster owns grouping, not acquisition, order or viewport size.
     const rows = model.orderRows(tree.rows(
-      [...structure.values()],
+      [...entries.values()],
       input.inbox.tasks,
       p.directory,
       query,

@@ -16,10 +16,21 @@ export type CreateSessionIntent =
     | { kind: "task"; taskID: string }
     | { kind: "project" }
   );
+export interface TaskNavigation {
+  current(): {
+    task?: TaskRecord;
+    members: readonly string[];
+    selected?: string;
+    follow?: TaskLocation;
+  };
+  follow(): TaskLocation | undefined;
+  accept(location?: TaskLocation): void;
+  creation(project?: ProjectSelection): CreateSessionIntent | undefined;
+}
 export function createTaskNavigation(
   tasks: (project: ProjectSelection, id: string) => TaskRecord | undefined,
   factory: StateFactory = createState,
-) {
+): TaskNavigation {
   const route = factory<{ location?: TaskLocation }>({});
   const follow = () => route.state.location;
   const current = () => {
@@ -63,4 +74,3 @@ export function createTaskNavigation(
     },
   };
 }
-export type TaskNavigation = ReturnType<typeof createTaskNavigation>;

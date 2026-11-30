@@ -190,6 +190,7 @@ export function createTabs(
           ? { kind: "discovered", sessionID: location.member }
           : { kind: "discovered" };
       }
+      return undefined;
     },
   };
   const promotions = new Map<string, Promise<TaskRecord>>();
