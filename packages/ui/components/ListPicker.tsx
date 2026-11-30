@@ -168,8 +168,13 @@ export default function ListPicker<T = string>(props: {
     },
   );
   let waitingFocus: Node | null | undefined;
+  // A new group projection can still leave the picker in the same phase.
+  // Only a phase transition may hand focus to the input or listbox.
+  const phase = createMemo(() =>
+    !opened() ? "closed" : props.replaceList ? "status" : "list"
+  );
   createEffect(
-    () => !opened() ? "closed" : props.replaceList ? "status" : "list",
+    phase,
     (phase) => {
       if (phase === "status") {
         waitingFocus = document.activeElement;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { afterFocusChange, focusControl } from "../keyboard/focus.ts";
+import { afterFocusLayout, focusControl } from "../keyboard/focus.ts";
 import "./VirtualList.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import ContentSlot from "./ContentSlot.tsx";
@@ -20,6 +20,7 @@ import {
   type Element,
   flush,
   For,
+  mapArray,
   onCleanup,
   onSettled,
   Show,
@@ -217,8 +218,6 @@ export default function VirtualList(props: {
     elements = new Map<string, HTMLElement>();
   const samples = new Map<string, HTMLElement>();
   let container!: HTMLDivElement, observer: ResizeObserver | undefined;
-  let focusMoves: MutationObserver | undefined;
-  let focusedControl: HTMLElement | undefined;
   let currentKeys: readonly string[] | undefined, disposed = false;
   // In-flight browser paint waits are strictly local to this measured window.
   const frameWaits = new Map<number, () => void>();
@@ -731,24 +730,31 @@ export default function VirtualList(props: {
       element = element.parentElement;
     }
   };
-  const acceptFocus = (target: EventTarget | null) => {
-    const key = keyFor(target);
-    focusedControl = key && target instanceof HTMLElement ? target : undefined;
-    setFocus(key);
-  };
-  const retainMovedFocus = (records: readonly MutationRecord[]) => {
-    const control = focusedControl;
-    if (
-      !container.isConnected || !control?.isConnected ||
-      document.activeElement !== document.body
-    ) return;
-    // Keyed reconciliation can move a retained row and natively blur its control.
-    // A connected move keeps the focus lease; deletion and explicit focus do not.
-    if (
-      records.some((record) =>
-        Array.from(record.removedNodes).some((node) => node.contains(control))
-      )
-    ) focusControl(control, { preventScroll: true });
+  let movingFocus: { key: string; control: HTMLElement } | undefined;
+  let focusQueued = false, restoringFocus = false;
+  const settleFocus = () => {
+    if (focusQueued) return;
+    focusQueued = true;
+    afterFocusLayout(() => {
+      focusQueued = false;
+      const moved = movingFocus;
+      movingFocus = undefined;
+      if (disposed || !container.isConnected) return;
+      if (
+        moved && document.activeElement === document.body &&
+        container.contains(moved.control) && keyFor(moved.control) === moved.key
+      ) {
+        restoringFocus = true;
+        try {
+          focusControl(moved.control, { preventScroll: true });
+        } finally {
+          restoringFocus = false;
+        }
+      }
+      // Focus restoration dispatches focusin synchronously. Publish the final
+      // native focus once, not the body observed before that restoration.
+      setFocus(keyFor(document.activeElement));
+    });
   };
   async function navigateKey(
     key: string,
@@ -960,18 +966,12 @@ export default function VirtualList(props: {
     container.addEventListener("otk-viewport-reveal", revealElement);
     container.addEventListener("keydown", selectAll);
     document.addEventListener("selectionchange", selection);
-    const focusObserver = new MutationObserver(retainMovedFocus);
-    focusObserver.observe(container, { childList: true });
-    focusMoves = focusObserver;
     sync();
     remember();
     setReady(true);
     queueMeasurement();
     return () => {
       observer?.disconnect();
-      focusObserver.disconnect();
-      focusMoves = undefined;
-      focusedControl = undefined;
       unregister();
       releasePosition();
       cancelMeasurement?.();
@@ -1036,8 +1036,40 @@ export default function VirtualList(props: {
       </div>
     );
   }
+  function Rows() {
+    const rows = mapArray(items, (item) => (
+      <>
+        <div
+          class="otk-virtual-space"
+          aria-hidden="true"
+          style={{ height: `${item().before}px` }}
+        />
+        <Item key={item().key} />
+      </>
+    ), { keyed: (item) => item.key });
+    let rendered: ReturnType<typeof rows> | undefined;
+    const reconcile = () => {
+      const next = rows();
+      // mapArray preserves its output for unchanged key order. Capture the
+      // live control only as a new keyed sequence is handed to the renderer.
+      if (rendered !== next && container?.isConnected) {
+        const control = document.activeElement;
+        if (control instanceof HTMLElement && container.contains(control)) {
+          const key = keyFor(control);
+          if (key !== undefined) {
+            movingFocus = { key, control };
+            settleFocus();
+          }
+        }
+      }
+      rendered = next;
+      return next;
+    };
+    return <>{reconcile()}</>;
+  }
   onCleanup(() => {
     disposed = true;
+    movingFocus = undefined;
     for (const [id, resolve] of frameWaits) {
       cancelAnimationFrame(id);
       resolve();
@@ -1079,13 +1111,18 @@ export default function VirtualList(props: {
         aria-activedescendant={props.activeDescendant}
         aria-label={props.label}
         data-acquired-count={props.keys.length}
-        onFocusIn={(event) => acceptFocus(event.target)}
-        onFocusOut={() =>
-          afterFocusChange(document, (active) => {
-            if (disposed || !container.isConnected) return;
-            retainMovedFocus(focusMoves?.takeRecords() ?? []);
-            acceptFocus(active);
-          })}
+        onFocusIn={(event) => {
+          if (!restoringFocus) {
+            movingFocus = undefined;
+            setFocus(keyFor(event.target));
+          }
+        }}
+        onFocusOut={(event) => {
+          // The browser reports a destination for an intentional transfer, but
+          // none when DOM reconciliation temporarily detaches the control.
+          if (event.relatedTarget) movingFocus = undefined;
+          settleFocus();
+        }}
       >
         <div class="otk-virtual-measure" aria-hidden="true">
           <For each={props.samples ?? []} keyed={(s) => s.role}>
@@ -1102,18 +1139,7 @@ export default function VirtualList(props: {
           aria-hidden="true"
           style={{ "inline-size": `${(version(), model.inlineSize())}px` }}
         />
-        <For each={items()} keyed={(item) => item.key}>
-          {(item) => (
-            <>
-              <div
-                class="otk-virtual-space"
-                aria-hidden="true"
-                style={{ height: `${item().before}px` }}
-              />
-              <Item key={item().key} />
-            </>
-          )}
-        </For>
+        <Rows />
         <div
           class="otk-virtual-space"
           aria-hidden="true"
