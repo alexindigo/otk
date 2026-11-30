@@ -2,9 +2,8 @@
 import { caretGeometry, expectPrompt, promptBox } from "../support/prompt.ts";
 import type { CDPSession, Locator, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
-import type { Preferences } from "@otk/protocol";
 import type { TestState } from "../fixtures/test-state.ts";
-import type { wire } from "../fixtures/wire.ts";
+import type { themePublications } from "./publications.ts";
 import { controlledRegion } from "../contracts/disclosure-contract.ts";
 import { composerSettings, liveButtons } from "../pages/prompt-footer.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
@@ -32,7 +31,7 @@ interface Inputs {
   native: { url: string; emptyID: string };
   content: { sessionID: string };
   scenes: string;
-  traffic: Awaited<ReturnType<typeof wire>>;
+  traffic: ReturnType<typeof themePublications>;
   paint(theme: Theme): Promise<void>;
   shot(name: string): Promise<void>;
 }
@@ -413,22 +412,20 @@ export async function collections456(input: Inputs) {
     // controls precede their completion; their feedback adds a notice row.
     for (const method of ["layout.location", "sessions.seen"]) {
       await expect.poll(() =>
-        input.traffic.sent.slice(since).some(({ frame }) =>
-          frame.t === "request" && frame.method === method &&
-          frame.params?.sessionID === id &&
+        input.traffic.sent.slice(since).some((frame) =>
+          frame.method === method &&
+          (frame.params as { sessionID?: string }).sessionID === id &&
           input.traffic.received.slice(receivedSince).some((result) =>
             result.t === "request.result" &&
-            result.ref?.key === frame.ref?.key &&
-            (result.outcome as { ok?: boolean })?.ok
+            result.ref.key === frame.ref.key && result.outcome.ok
           )
         ) ||
         method === "layout.location" &&
           input.traffic.received.slice(receivedSince).some((frame) =>
             // A restored location is deliberately not written again. The boot
             // preferences are its authoritative receipt on a same-session reload.
-            frame.t === "prefs" && (frame.prefs as {
-              shellLayout?: { projectLocations?: { sessionID?: string }[] };
-            }).shellLayout?.projectLocations?.some((location) =>
+            frame.t === "prefs" &&
+            frame.prefs.shellLayout.projectLocations?.some((location) =>
               location.sessionID === id
             )
           )
@@ -783,7 +780,7 @@ export async function collections456(input: Inputs) {
               expect.poll(() =>
                 input.traffic.received.slice(since).some((frame) =>
                   frame.t === "prefs" &&
-                  (frame.prefs as Preferences)["models.favourite"].some(
+                  frame.prefs["models.favourite"].some(
                       (model) =>
                         model.provider === "fake2" &&
                         model.model === "scripted",
