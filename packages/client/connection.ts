@@ -209,6 +209,10 @@ export class SidecarConnection {
   #welcomed = false;
   #subscriptions = new Set<string>();
   #harnesses?: HarnessRoster;
+  #principal?: string;
+  get principal(): string | undefined {
+    return this.#principal;
+  }
   #terminalStatusListeners = new Set<
     (
       status: import("@otk/protocol").ContainerTerminalStatus | undefined,
@@ -586,6 +590,7 @@ export class SidecarConnection {
           attachment.confirmsViews = frame.viewAcknowledgements;
           if (!current()) return;
           this.#welcomed = true;
+          this.#principal = frame.requests.principal;
           this.#publishHarnesses(harnesses);
           this.http.policy(this.#policy);
           this.#reconcileView();

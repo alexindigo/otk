@@ -269,6 +269,9 @@ export class Connections {
       kind: descriptor.kind,
       version: harness.core.version,
       status: instance.connectionState,
+      ...(harness.capabilities.providers
+        ? { providerGeneration: instance.providerGeneration }
+        : {}),
       capabilities: [
         ...new Set([
           ...capabilityNames(harness.capabilities),

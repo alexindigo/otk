@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
 import {
-  type ContainerTerminalCapability,
   OperationFailure,
   type TerminalInfo,
   type TerminalTarget,
@@ -13,7 +12,7 @@ import {
 } from "../terminals/host.ts";
 import type { ProcessInfo } from "../terminals/frames.ts";
 import { terminalOwner } from "../terminals/ownership.ts";
-import type { RpcRegistry } from "../ws/registry.ts";
+import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import {
   mappedReceipt,
@@ -23,6 +22,7 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { completionReceipt } from "./session-receipts.ts";
+import { publicFailure } from "../requests/failures.ts";
 
 export function terminalInfo(process: ProcessInfo): TerminalInfo {
   if (!process.pty) throw new Error("Expected PTY metadata");
@@ -35,6 +35,7 @@ export function terminalInfo(process: ProcessInfo): TerminalInfo {
       }
       : {}),
     ...(owner?.target ? { target: owner.target } : {}),
+    ...(owner?.instance ? { instance: owner.instance } : {}),
     id: String(process.id),
     title: process.pty.title,
     foreground: process.pty.foreground_process,
@@ -90,19 +91,47 @@ function terminalTarget(value: unknown): TerminalTarget {
   );
 }
 
+export async function terminalScope(
+  ctx: RpcContext,
+  sessionID: string,
+  signal?: AbortSignal,
+) {
+  const directory = signal
+    ? (await ctx.sessionDirectories([sessionID], signal))[sessionID]
+    : await ctx.sessionDirectory(sessionID);
+  const target = ctx.sessionTarget(sessionID);
+  return { directory, instance: target.sessionAdmission?.instanceID, target };
+}
+
+export function terminalTransportFailure(
+  cause: unknown,
+  diagnostic: (id: string, cause: unknown) => void,
+) {
+  return publicFailure(cause, diagnostic, {
+    actionLabel: "Attaching terminal",
+  });
+}
+
 export function registerTerminals(
   rpc: RpcRegistry,
   host?: TerminalHost,
-  container?: ContainerTerminalCapability,
 ): void {
   if (!host) return;
-  const metadata = metadataReceipt("terminal-created", (value) => ({
-    id: id(object(value).id),
-  }));
+  const parse = (value: unknown) => {
+    const p = object(value);
+    const checkout = text(p, "checkout", true);
+    const instance = text(p, "instance", true);
+    return {
+      id: id(p.id),
+      ...(checkout ? { checkout } : {}),
+      ...(instance ? { instance } : {}),
+    };
+  };
+  const metadata = metadataReceipt("terminal-created", parse);
   const created = mappedReceipt<"terminal-created", TerminalInfo>(
     "terminal-created",
-    (value) => ({ id: id(object(value).id) }),
-    (value) => ({ id: value.id }),
+    parse,
+    ({ id, checkout, instance }) => ({ id, checkout, instance }),
     () => {
       throw new Error("Terminal results must be reacquired from the daemon");
     },
@@ -113,7 +142,7 @@ export function registerTerminals(
     execution: readExecution((p: { sessionID: string }) => p),
     handler: (ctx, p) =>
       available(async () =>
-        (await host.list(await ctx.sessionDirectory(p.sessionID))).map(
+        (await host.list(await terminalScope(ctx, p.sessionID))).map(
           terminalInfo,
         )
       ),
@@ -130,12 +159,24 @@ export function registerTerminals(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
         created,
       ),
-      recover: async (_ctx, record) => {
-        if (record.receipt_kind === metadata.kind) {
-          const { id } = metadata.restore(record);
-          const process = await host.owned(record.scope_session!, Number(id));
-          if (process) {
-            return { state: "complete", result: terminalInfo(process) };
+      recover: async (ctx, record) => {
+        if (record.receipt_kind === metadata.kind && record.scope_session) {
+          const { id, checkout, instance } = metadata.restore(record);
+          const scope = await terminalScope(ctx, record.scope_session);
+          if (
+            (!checkout || checkout === scope.directory) &&
+            (!record.scope_instance || record.scope_instance === scope.instance)
+          ) {
+            const process = await host.owned(
+              scope,
+              record.scope_session,
+              Number(id),
+            );
+            if (
+              process && terminalOwner(process.group_id)?.instance === instance
+            ) {
+              return { state: "complete", result: terminalInfo(process) };
+            }
           }
         }
         return {
@@ -145,27 +186,53 @@ export function registerTerminals(
       },
     },
     async handler(ctx, p) {
-      const cwd = await ctx.sessionDirectory(p.sessionID);
+      const scope = await terminalScope(ctx, p.sessionID);
+      const cwd = scope.directory;
       const launch = p.target === "container"
-        ? container?.launch(cwd, "xterm-256color") ?? {
+        ? scope.target.harness.capabilities.containerTerminal?.launch(
+          cwd,
+          "xterm-256color",
+        ) ?? {
           reason: "This session does not support container terminals.",
         }
         : undefined;
-      if (launch && "reason" in launch) {
+      if (launch && ("reason" in launch || !scope.instance)) {
+        const reason = "reason" in launch
+          ? launch.reason
+          : "The session has no harness instance.";
         throw new OperationFailure(
           "rejected",
           "container-terminal-unavailable",
-          undefined,
-          { reason: launch.reason },
+          new Error(reason),
+          { reason },
         );
       }
+      if (launch && scope.instance) {
+        ctx.execution?.pinInstance?.(scope.instance);
+      }
       const ready = available(() =>
-        host.prepareCreate(p.sessionID, cwd, p.cols, p.rows, launch?.argv)
+        host.prepareCreate(
+          p.sessionID,
+          cwd,
+          p.cols,
+          p.rows,
+          launch && scope.instance
+            ? { argv: launch.argv, instance: scope.instance }
+            : undefined,
+        )
       );
       const create = await (ctx.execution?.wait?.(ready) ?? ready);
       return nativeEffect(
         ctx,
-        () => available(async () => terminalInfo(await create())),
+        () =>
+          available(async () => {
+            if (launch && scope.target.sessionAdmission?.active() === false) {
+              throw new TerminalUnavailable(
+                new Error("Container terminal owner has retired"),
+              );
+            }
+            return terminalInfo(await create());
+          }),
         created,
       );
     },
@@ -180,8 +247,8 @@ export function registerTerminals(
       closed,
     ),
     async handler(ctx, p) {
-      const directory = await ctx.sessionDirectory(p.sessionID);
-      const ready = available(() => host.list(directory));
+      const scope = await terminalScope(ctx, p.sessionID);
+      const ready = available(() => host.list(scope));
       const processes = await (ctx.execution?.wait?.(ready) ?? ready);
       if (!processes.some((process) => String(process.id) === p.terminalID)) {
         throw new OperationFailure(
@@ -191,7 +258,7 @@ export function registerTerminals(
         );
       }
       return nativeEffect(ctx, async () => {
-        await available(() => host.close(directory, Number(p.terminalID)));
+        await available(() => host.close(scope, Number(p.terminalID)));
         return null;
       }, closed);
     },
