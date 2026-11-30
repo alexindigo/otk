@@ -10,6 +10,87 @@ test.use({ profile: "composer-pickers" });
 test.describe("delayed stock native catalogs", () => {
   test.use({ profile: "delayed-native-read" });
 
+  test("composer.v1-cold-model-picker-demands-before-warm-idle", {
+    tag: ["@composer", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Cold picker model labels",
+      messages: [{
+        model: { providerID: "fake2", modelID: "scripted" },
+        parts: [{ type: "text", text: "Remember the native model choice" }],
+      }],
+    });
+    const picker = page.locator(".otk-model-picker:not([inert] *)");
+    const trigger = picker.getByRole("button", { name: /^Model:/ });
+    const provider = picker.locator(".otk-composer-provider");
+    const model = picker.locator(".otk-composer-model-name");
+    const search = picker.getByRole("combobox");
+    const status = picker.getByRole("status");
+    const frames = await wire(page);
+    const release = (target: "delayed-native-read" | "delayed-native-agents") =>
+      state.controller.call("scenario", {
+        lease: state.lease.lease,
+        target,
+        action: "release",
+      });
+    const modelDemands = () =>
+      frames.sent.map(({ frame }) => frame).filter((frame) =>
+        frame.method === "catalogs.demand" &&
+        frame.params?.directory === state.directory &&
+        Array.isArray(frame.params.kinds) &&
+        frame.params.kinds.includes("models")
+      );
+    const complete = () =>
+      frames.received.some((frame) =>
+        frame.t === "catalog.chunk" && frame.kind === "models" &&
+        frame.directory === state.directory && frame.last === true
+      );
+    const nativePath = state.controller.info!.version.startsWith("1.")
+      ? "/config/providers"
+      : "/api/model";
+    try {
+      await release("delayed-native-agents");
+      await page.goto(`${state.url}/#/local/${session.id}`);
+      await expect(provider).toHaveText("fake2");
+      await expect(model).toHaveText("scripted");
+      await expect.poll(() =>
+        modelDemands().map((frame) => frame.params?.intent)
+      )
+        .toEqual(["warm"]);
+      await trigger.click();
+      // Keep the native response held until we've seen the click demand. The
+      // worker's idle/admission contract is covered by digest-model-warm_test.ts;
+      // the browser must not wait for the warm result to ask for models.
+      await expect.poll(() =>
+        modelDemands().map((frame) => frame.params?.intent)
+      )
+        .toEqual(["warm", "consumer"]);
+      expect(modelDemands()[1].params).toMatchObject({ kinds: ["models"] });
+      await expect(status).toHaveText("Loading models...");
+      await expect(search).toHaveCount(0);
+      await expect(picker.getByRole("option")).toHaveCount(0);
+      await expect(trigger).not.toHaveAccessibleDescription(/loading/i);
+      await expect.poll(async () => {
+        const facts = await state.observe<{ transport?: { held: string[] } }>({
+          fields: ["transport"],
+        });
+        return facts.transport?.held;
+      }).toContain(nativePath);
+      expect(complete()).toBe(false);
+      await expect(model).toHaveText("scripted");
+
+      await release("delayed-native-read");
+      await expect.poll(complete).toBe(true);
+      await expect(status).toBeHidden();
+      await expect(search).toBeFocused();
+      await expect(picker.getByRole("option").first()).toBeVisible();
+      await expect(provider).toHaveText("Second fixture provider");
+      await expect(model).toHaveText("Scripted with variants");
+    } finally {
+      await release("delayed-native-read");
+    }
+  });
+
   test("composer.cold-native-choice-state-and-restart", {
     tag: ["@composer", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
@@ -34,6 +115,22 @@ test.describe("delayed stock native catalogs", () => {
     const search = model.getByRole("combobox");
     const status = model.getByRole("status");
     const frames = await wire(page);
+    const nativePath = nativeVersion.startsWith("2.")
+      ? "/api/model"
+      : "/config/providers";
+    const settledComposer = async () => {
+      await expect(prompt(page)).toBeVisible();
+      await expect(
+        page.getByRole("region", { name: "Transcript", exact: true }),
+      )
+        .toHaveAttribute("aria-busy", "false");
+    };
+    const modelComplete = (since = 0, refreshing = false) =>
+      frames.received.slice(since).some((frame) =>
+        frame.t === "catalog.chunk" && frame.kind === "models" &&
+        frame.directory === state.directory && frame.last === true &&
+        (frame.state === "refreshing") === refreshing
+      );
     const observed = (path: string) =>
       expect.poll(async () => {
         const facts = await state.observe<{ transport?: { held: string[] } }>({
@@ -44,18 +141,23 @@ test.describe("delayed stock native catalogs", () => {
     try {
       await control("release", true);
       await page.goto(url);
+      // The model response is held independently of session admission. Open
+      // the real composer, not its still-hydrating face on the initial route.
+      await settledComposer();
+      await observed(nativePath);
+      expect(modelComplete()).toBe(false);
       await modelTrigger.click();
+      await expect(modelTrigger).toHaveAttribute("aria-expanded", "true");
       await expect(status).toHaveText("Loading models...");
       await expect(search).toHaveCount(0);
       await expect(model.getByRole("listbox")).toHaveCount(0);
-      await observed(
-        nativeVersion.startsWith("2.") ? "/api/model" : "/config/providers",
-      );
       await info.attach("cold-loading", {
         body: await page.screenshot(),
         contentType: "image/png",
       });
       await control("release");
+      await expect.poll(() => modelComplete()).toBe(true);
+      await expect(search).toBeFocused();
       await search.fill("Plain model");
       const plain = model.getByRole("listbox").getByRole("button", {
         name: /^Plain model\b/i,
@@ -79,12 +181,9 @@ test.describe("delayed stock native catalogs", () => {
         target: "sidecar",
       });
       await page.goto(url);
-      await expect.poll(() =>
-        frames.received.slice(restartAt).some((frame) =>
-          frame.t === "catalog.chunk" && frame.kind === "models" &&
-          frame.last && frame.state === "refreshing"
-        )
-      ).toBe(true);
+      await settledComposer();
+      await expect.poll(() => modelComplete(restartAt, true)).toBe(true);
+      expect(modelComplete(restartAt)).toBe(false);
       await modelTrigger.click();
       await expect(status).toHaveText("Updating...");
       await search.fill("Plain model");
@@ -108,12 +207,14 @@ test.describe("delayed stock native catalogs", () => {
       ).toBeVisible();
       await control("succeed");
       const retryAt = frames.sent.length;
+      const retryPublication = frames.received.length;
       await retry.click();
       await expect.poll(() =>
         frames.sent.slice(retryAt).some(({ frame }) =>
           frame.method === "catalogs.refresh"
         )
       ).toBe(true);
+      await expect.poll(() => modelComplete(retryPublication)).toBe(true);
       await expect(search).toBeVisible();
       await search.fill("Plain model");
       await expect(plain).toBeVisible();
@@ -232,112 +333,6 @@ test("composer.picker-first-frame-with-held-catalog-refresh", {
   ).toBe(true);
 });
 
-test("composer.v1-cold-model-picker-demands-before-warm-idle", {
-  tag: ["@composer", "@isolated"],
-}, async ({ isolatedState: state, page }, info) => {
-  const v1 = state.controller.info!.version.startsWith("1.");
-  const session = await state.native<{ id: string }>("/session", "POST", {
-    title: "Cold picker model labels",
-    messages: [{
-      model: { providerID: "fake2", modelID: "scripted" },
-      parts: [{ type: "text", text: "Remember the native model choice" }],
-    }],
-  });
-  const trigger = ".otk-model-picker:not([inert] *) > button",
-    picker = page.locator(".otk-model-picker:not([inert] *)"),
-    frames = await wire(page);
-  await page.addInitScript((selector) => {
-    document.addEventListener("click", (event) => {
-      if (
-        event.isTrusted && event.target instanceof Element &&
-        event.target.closest(selector)
-      ) performance.mark("otk-model-picker-click");
-    }, true);
-  }, trigger);
-  let catalogAt: number | undefined, clickAt: number | undefined;
-  // Delay delivery only, not backend work. That keeps the composer unresolved
-  // until we can observe both the explicit demand and the subsequent labels.
-  frames.hold((frame) => {
-    const models = frame.t === "catalog.chunk" && frame.kind === "models" &&
-      frame.directory === state.directory;
-    if (models && frame.last) catalogAt ??= performance.now();
-    return models;
-  });
-  const modelDemands = () =>
-    frames.sent.filter(({ frame }) =>
-      frame.method === "catalogs.demand" &&
-      frame.params?.directory === state.directory &&
-      Array.isArray(frame.params.kinds) && frame.params.kinds.includes("models")
-    );
-  const consumer = () =>
-    modelDemands().find(({ frame }) => frame.params?.intent === "consumer");
-  try {
-    await page.goto(`${state.url}/#/local/${session.id}`);
-    const provider = picker.locator(".otk-composer-provider"),
-      model = picker.locator(".otk-composer-model-name");
-    await expect(provider).toHaveText("fake2");
-    await expect(model).toHaveText("scripted");
-    expect(consumer()).toBeUndefined();
-    await page.locator(trigger).click();
-    const clickEpoch = await page.evaluate(() =>
-      performance.timeOrigin +
-      performance.getEntriesByName("otk-model-picker-click")[0].startTime
-    );
-    clickAt = clickEpoch - performance.timeOrigin;
-    await expect.poll(() => !!consumer()).toBe(true);
-    await expect(picker.getByRole("combobox")).toHaveCount(0);
-    await expect(picker.getByRole("option")).toHaveCount(0);
-    await expect(picker.locator("[role=status]")).toHaveText(
-      "Loading models...",
-    );
-    await expect(page.locator(trigger)).not.toHaveAccessibleDescription(
-      /loading/i,
-    );
-    expect(consumer()!.frame.params).toMatchObject({
-      intent: "consumer",
-      kinds: ["models"],
-    });
-    await expect.poll(() => catalogAt).not.toBeUndefined();
-    if (v1) {
-      // The stock request-free interval is 2000 ms. A consumer cannot wait
-      // for a fresh idle interval, nor satisfy this check from a warm result
-      // that already arrived before the click. V2 has no such warm gate.
-      const warmIdleMs = 2_000;
-      const warm = modelDemands().find(({ frame }) =>
-        frame.params?.intent === "warm"
-      );
-      expect(warm?.time, "Automatic model demand precedes the picker click")
-        .toBeLessThanOrEqual(clickAt);
-      expect.soft(consumer()!.time - clickAt, "Click to model demand (ms)")
-        .toBeLessThan(warmIdleMs);
-      expect.soft(catalogAt!, "Consumer demand precedes model publication")
-        .toBeGreaterThanOrEqual(consumer()!.time);
-      expect.soft(catalogAt! - clickAt, "Click to model publication (ms)")
-        .toBeLessThan(warmIdleMs);
-    }
-    await expect(model).toHaveText("scripted");
-    frames.release();
-    await expect(picker.getByRole("combobox")).toBeFocused();
-    await expect(picker.locator("[role=option]").first()).toBeVisible();
-    await expect(provider).toHaveText("Second fixture provider");
-    await expect(model).toHaveText("Scripted with variants");
-  } finally {
-    frames.release();
-    const elapsed = (at?: number) =>
-      at === undefined || clickAt === undefined ? null : at - clickAt;
-    await info.attach("model-picker-demand", {
-      body: JSON.stringify({
-        clickToConsumerMs: elapsed(consumer()?.time),
-        clickToCatalogMs: elapsed(catalogAt),
-        demands: modelDemands().map(({ frame, time }) => ({
-          params: frame.params,
-          clickToDemandMs: elapsed(time),
-        })),
-      }),
-      contentType: "application/json",
-    });
-  }
-});
 test("composer.catalog-demand-warms-the-selected-native-working-folder", {
   tag: ["@composer", "@load", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
