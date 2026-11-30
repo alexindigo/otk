@@ -167,9 +167,25 @@ export default function ListPicker<T = string>(props: {
       }
     },
   );
-  createEffect(opened, (open) => {
-    if (open) focusTarget()?.focus();
-  });
+  let waitingFocus: Node | null | undefined;
+  createEffect(
+    () => !opened() ? "closed" : props.replaceList ? "status" : "list",
+    (phase) => {
+      if (phase === "status") {
+        waitingFocus = document.activeElement;
+        return;
+      }
+      // A status can open before the interactive content exists. Hand off
+      // focus when the list mounts, but do not pull it back from another control.
+      const active = document.activeElement;
+      if (
+        phase === "list" &&
+        (waitingFocus === undefined || active === waitingFocus ||
+          active === document.body)
+      ) focusTarget()?.focus();
+      waitingFocus = undefined;
+    },
+  );
   createEffect(
     () => opened() ? { snapshot: snapshot(), focused: focused() } : undefined,
     (current) => {

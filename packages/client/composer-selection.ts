@@ -313,7 +313,7 @@ export function createComposerSelection(
       }
     },
     cycleAgent(delta) {
-      const task = cycles.then(async () => {
+      const task = cycles.then(() => {
         connect();
         if (!alive || !state.connected || agentPicker().tag !== "choices") {
           return;

@@ -108,8 +108,10 @@ for (
             .toHaveText("Build");
           await open();
           await expect(picker.locator("[role=status]")).toHaveText(
-            "Loading...",
+            "Loading models...",
           );
+          await expect(picker.getByRole("combobox")).toHaveCount(0);
+          await expect(picker.getByRole("listbox")).toHaveCount(0);
           await expect(
             page.locator(
               ".otk-variant-picker, .otk-prompt-context > span:not(.otk-popover)",
@@ -153,7 +155,12 @@ for (
         await open();
         if (kind === "missing") {
           await expect(picker.locator("[role=status]")).toHaveText(
-            "Loading...",
+            "Loading models...",
+          );
+          await expect(picker.getByRole("combobox")).toHaveCount(0);
+          await expect(picker.getByRole("listbox")).toHaveCount(0);
+          await expect(picker.locator(":scope > button")).toHaveAccessibleName(
+            "Model: disconnected restored-model (Session choice)",
           );
           await expect(picker.locator(".otk-picker-empty")).toHaveCount(0);
           await expect(picker).not.toContainText("unavailable");
@@ -185,6 +192,8 @@ for (
           await page.keyboard.press("Escape");
         };
         await expect(picker).toContainText("Choices unavailable");
+        await expect(picker.getByRole("combobox")).toHaveCount(0);
+        await expect(picker.getByRole("listbox")).toHaveCount(0);
         await expect(picker.locator("[role=alert]")).toHaveCount(0);
         await expect(picker).not.toContainText(
           kind === "missing"
@@ -239,8 +248,8 @@ for (
           await expect(failure).toHaveCount(1);
           await expect(picker.locator("[role=alert]")).toHaveCount(0);
           await expect(picker).not.toContainText("Refresh failed");
-          await expect(picker.locator(".otk-picker-name > span").first())
-            .toHaveText("Available model");
+          await expect(picker.getByRole("combobox")).toHaveCount(0);
+          await expect(picker.getByRole("listbox")).toHaveCount(0);
           await page.keyboard.press("Escape");
           await expectCatalogFailure();
           await open();
@@ -248,6 +257,8 @@ for (
             .click();
           await expect(picker.locator("[role=alert], [role=status]"))
             .toHaveCount(0);
+          await expect(picker.locator(".otk-picker-name > span").first())
+            .toHaveText("Available model");
           expect((await observe()).calls).toBe(4);
         }
       },
