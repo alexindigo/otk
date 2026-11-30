@@ -815,6 +815,97 @@ test("composer.explicit-steer-enters-next-step-after-held-tool", tags, async ({
   }
 });
 
+for (const width of [1280, 800]) {
+  test(`composer.steer-keeps-the-primary-slot-at-${width}`, tags, async ({
+    isolatedState: state,
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await readyQueueProvider(state);
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Composer actions retain their slots",
+    });
+    await openSession(state, page, id, {
+      leftCollapsed: true,
+      rightCollapsed: true,
+    });
+    await expect(input(page)).toBeEditable();
+    const answer = "The controlled turn has settled.";
+    const held = await state.queue([answer], "held");
+    const row = page.locator(".otk-prompt-actions");
+    const primary = row.locator("[data-primary-action]");
+    const steer = row.getByRole("button", { name: "Steer", exact: true });
+    const canSteer = state.controller.info!.version === "2.2.6";
+    const draft = "Keep this follow-up in the draft.";
+    const geometry = () =>
+      row.evaluate((row) => {
+        const bounds = row.getBoundingClientRect();
+        const primary = row.querySelector("[data-primary-action]")!;
+        const { x, y, width, height } = primary.getBoundingClientRect();
+        const buttons = Array.from(row.querySelectorAll("button")).filter(
+          (button) =>
+            !button.closest("[inert], [popover]") &&
+            button.checkVisibility({ checkVisibilityCSS: true }),
+        );
+        return {
+          primary: [x, y, width, height],
+          row: [bounds.x, bounds.y, bounds.width, bounds.height],
+          offRow: buttons.filter((button) => {
+            const box = button.getBoundingClientRect();
+            return Math.abs(box.y + box.height / 2 - (y + height / 2)) > 0.5 ||
+              box.left < bounds.left || box.right > bounds.right;
+          }).map((button) => button.getAttribute("aria-label")),
+          hitsPrimary: primary.contains(document.elementFromPoint(
+            x + width / 2,
+            y + height / 2,
+          )),
+        };
+      });
+    let released = false;
+    try {
+      await prompt(page, turn);
+      await expectProviderUserInput(state, turn);
+      await expect(primary).toHaveAccessibleName("Stop");
+      await page.evaluate(() => document.fonts.ready);
+      const before = await geometry();
+      const unchanged = async () => {
+        const actual = await geometry();
+        return Math.max(
+          ...actual.primary.map((value, index) =>
+            Math.abs(value - before.primary[index]!)
+          ),
+          ...actual.row.map((value, index) =>
+            Math.abs(value - before.row[index]!)
+          ),
+        );
+      };
+      await input(page).fill(draft);
+      await expect(primary).toHaveAccessibleName("Send");
+      await expect(steer).toHaveCount(canSteer ? 1 : 0);
+      await expect.poll(async () => (await geometry()).offRow).toEqual([]);
+      expect((await geometry()).hitsPrimary).toBe(true);
+      await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
+
+      await input(page).fill("");
+      await expect(primary).toHaveAccessibleName("Stop");
+      await expect(steer).toHaveCount(0);
+      await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
+
+      await input(page).fill(draft);
+      await expect(primary).toHaveAccessibleName("Send");
+      await expect(steer).toHaveCount(canSteer ? 1 : 0);
+      await state.release(held.gate);
+      released = true;
+      await settledNativeReply(state, id, answer);
+      await expect(steer).toHaveCount(0);
+      await expect(primary).toBeEnabled();
+      await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
+    } finally {
+      if (!released) await state.release(held.gate);
+    }
+  });
+}
+
 for (const late of [false, true]) {
   test(
     late

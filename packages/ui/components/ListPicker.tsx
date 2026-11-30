@@ -250,9 +250,6 @@ export default function ListPicker<T = string>(props: {
       triggerLabel={props.triggerLabel}
       tooltip={props.tooltip ?? `${props.label} - open the list of choices.`}
       busy={props.loading}
-      description={props.loading
-        ? `Loading ${props.label.toLowerCase()}...`
-        : undefined}
       applied={props.applied}
       triggerColor={props.triggerColor}
       trigger={props.trigger === undefined
@@ -389,7 +386,7 @@ export default function ListPicker<T = string>(props: {
                         const help = () =>
                           [
                             item().tooltip ?? props.optionTooltip?.(item()) ??
-                              `${item().label} - select this value for ${props.label.toLowerCase()}.`,
+                              `${props.label} - select ${item().label}.`,
                             item().unavailable,
                           ].filter(Boolean).join(" ");
                         return (
