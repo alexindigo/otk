@@ -121,6 +121,7 @@ export class ProjectPrograms {
     this.#stops = [
       store.listen(({ user }) => this.#publish(user)),
       store.policies.listen(() => {
+        this.#containerPolicy();
         for (const user of this.#frames.keys()) this.#publish(user);
       }),
       order.listen(({ user, removed }) => {
@@ -128,8 +129,18 @@ export class ProjectPrograms {
       }),
     ];
     if (runtime) {
+      this.#containerPolicy();
       this.#stops.push(runtime.listen(() => this.#publishContainer()));
     }
+  }
+  #containerPolicy(): void {
+    this.runtime?.policy((scope) =>
+      resolveExecution(
+        scope,
+        undefined,
+        (scope) => this.store.policies.execution(scope),
+      )
+    );
   }
   #publishContainer(): void {
     for (const [user, before] of this.#frames) {
@@ -164,6 +175,25 @@ export class ProjectPrograms {
       : choice
       ? `Container template "${setting.template}": ${choice.error}`
       : `Container template "${setting.template}" not found`;
+    if (runtime.configured()) {
+      const target = setting.container
+        ? runtime.instanceFor({
+          mode: "container",
+          scope: other,
+          template: setting.template,
+        })
+        : undefined;
+      return {
+        setting,
+        restartRequired: false,
+        livePlacement: true,
+        templates: runtime.templates,
+        controls: setting.container && !error,
+        status: runtime.statusFor(target) ??
+          (setting.container && !error ? "not-started" : undefined),
+        error: target ? undefined : error,
+      };
+    }
     const restartRequired = setting.container
       ? setting.template !== runtime.activeTemplate
       : runtime.activeTemplate !== undefined;
@@ -620,23 +650,69 @@ export class ProjectPrograms {
       },
     });
     const lifecycle = this.runtime.lifecycle;
-    if (lifecycle) {
+    if (lifecycle || this.runtime.configured()) {
+      const runtime = this.runtime;
       for (const action of ["start", "stop"] as const) {
         rpc.register(`programs.container.${action}`, {
           execution: nativeExecution(
-            () => ({ resource: "other-container" }),
+            (p: ProgramContainerAction) => ({
+              resource: `container:${JSON.stringify(p)}`,
+            }),
             changed,
           ),
           params(p): ProgramContainerAction {
+            if (
+              runtime.configured() && p.instance !== undefined &&
+              p.scope === undefined && p.program === undefined
+            ) {
+              return { instance: text(p, "instance")! };
+            }
+            if (
+              runtime.configured() && p.scope !== undefined &&
+              p.instance === undefined && p.program === undefined
+            ) {
+              return { scope: executionScope(p.scope) };
+            }
             if (p.program !== OTHER_CONTAINER_PROGRAM) {
               throw new HarnessError("params", "Expected Other's container");
             }
             return { program: p.program };
           },
-          handler: (ctx) =>
+          handler: (ctx, p) =>
             nativeEffect(ctx, async () => {
-              if (action === "start") await lifecycle.startContainer();
-              else await lifecycle.stopContainer();
+              if (!runtime.configured()) {
+                if (action === "start") await lifecycle!.startContainer();
+                else await lifecycle!.stopContainer();
+                return true as const;
+              }
+              const scope = "scope" in p ? p.scope : other;
+              const desired = this.store.policies.execution(scope);
+              const target = "instance" in p
+                ? p.instance
+                : desired?.mode === "container"
+                ? { ...desired, scope }
+                : undefined;
+              if (!target) {
+                throw new HarnessError(
+                  "params",
+                  "This scope does not select a container",
+                );
+              }
+              if (action === "start") {
+                const result = runtime.start(target);
+                await (ctx.execution?.wait?.(result) ?? result);
+              } else {
+                const id = typeof target === "string"
+                  ? target
+                  : runtime.instanceFor(target);
+                if (!id) {
+                  throw new HarnessError(
+                    "params",
+                    "This container has not started",
+                  );
+                }
+                await runtime.stopInstance(id);
+              }
               return true as const;
             }, changed),
         });

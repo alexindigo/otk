@@ -177,8 +177,9 @@ export class PermissionFeature implements FrameSource {
     readonly instances?: InstanceRegistry,
   ) {
     this.#default = instances?.default.descriptor.id ?? "host";
+    let stopAdding: (() => void) | undefined;
     if (instances) {
-      for (const runtime of instances.values()) {
+      const add = (runtime: import("../instances.ts").InstanceRuntime) => {
         const capability = runtime.harness.capabilities.permissions;
         if (capability) {
           this.#owners.set(runtime.descriptor.id, {
@@ -187,7 +188,9 @@ export class PermissionFeature implements FrameSource {
             epoch: 0,
           });
         }
-      }
+      };
+      for (const runtime of instances.values()) add(runtime);
+      stopAdding = instances.onAdd(add);
     } else if (capability) {
       this.#owners.set(this.#default, { capability, ready: true, epoch: 0 });
     }
@@ -205,6 +208,7 @@ export class PermissionFeature implements FrameSource {
     };
     for (const entry of index.snapshotEntries()) observe(entry);
     this.#stops = [
+      ...(stopAdding ? [stopAdding] : []),
       index.observe((entry, previous, delta) => {
         const topology = !previous || entry.parentID !== previous.parentID ||
           entry.projectID !== previous.projectID ||

@@ -106,7 +106,7 @@ export interface InstancePorts {
   choosePort?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   log?: (level: "info" | "warn", message: string) => void;
-  status?: (status: DockerStatus) => void;
+  status?: (status: DockerStatus, cause?: unknown) => void;
 }
 
 function freePort(): number {
@@ -193,11 +193,15 @@ export class DockerInstance {
     ];
   }
 
-  async start(signal: AbortSignal, explicit = false): Promise<void> {
+  async start(
+    signal: AbortSignal,
+    explicit = false,
+    attachOnly = false,
+  ): Promise<void> {
     this.#ports.status?.("starting");
     try {
       await this.#prepareControl();
-      await this.#activate(signal, explicit);
+      await this.#activate(signal, explicit, attachOnly);
     } catch (error) {
       this.#statusFailure(error, signal);
       throw error;
@@ -331,11 +335,16 @@ export class DockerInstance {
     if (!signal.aborted) {
       this.#ports.status?.(
         error instanceof NeedsRecovery ? "needs-recovery" : "error",
+        error,
       );
     }
   }
 
-  async #activate(signal: AbortSignal, explicit: boolean): Promise<void> {
+  async #activate(
+    signal: AbortSignal,
+    explicit: boolean,
+    attachOnly = false,
+  ): Promise<void> {
     signal.throwIfAborted();
     const snapshot = this.#snapshot = await loadSnapshot(this.#config);
     const cfg = snapshot?.config ?? this.#config;
@@ -354,7 +363,7 @@ export class DockerInstance {
         throw new NeedsRecovery("Container state is not safely stopped");
       }
     }
-    if (snapshot?.stopped && !explicit) {
+    if (attachOnly || snapshot?.stopped && !explicit) {
       this.#ports.status?.("stopped");
       return;
     }

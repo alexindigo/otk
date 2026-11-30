@@ -21,7 +21,10 @@ export function register(
   ) => Promise<void>,
   handles?: RequestHandles,
 ): void {
-  if (!harness.capabilities.permissions && !handles?.qualified) return;
+  if (
+    !harness.capabilities.permissions && !handles?.qualified &&
+    !handles?.instances.expandable
+  ) return;
   const receipt = completionReceipt("permission-replied");
   rpc.register("permission.list", {
     legacyCapability: "permissions",

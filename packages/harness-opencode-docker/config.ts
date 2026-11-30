@@ -185,6 +185,34 @@ export async function loadDockerProfile(
   }
 }
 
+/** Only this installation's private records can contribute runtime descriptors. */
+export async function recordedDockerProfiles(
+  statePath: string,
+  env: DockerEnvironment,
+  invalid: (key: string, cause: unknown) => void,
+): Promise<DockerProfile[]> {
+  const root = dirname(dockerLocations("other", env).data);
+  const profiles: DockerProfile[] = [];
+  try {
+    for await (const entry of Deno.readDir(root)) {
+      if (!entry.isDirectory || !profileKey.test(entry.name)) continue;
+      const file = join(root, entry.name, "otk/profile.json");
+      try {
+        // Ignore directories recorded by a different installation. The strict
+        // loader still verifies the record before it is consumed.
+        const peek = JSON.parse(await Deno.readTextFile(file));
+        if (peek.install !== installation(statePath)) continue;
+        profiles.push(await loadDockerProfile(entry.name, statePath, env));
+      } catch (error) {
+        invalid(entry.name, error);
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  return profiles;
+}
+
 export function dockerConfigForProfile(
   profile: DockerProfile,
   env: DockerEnvironment,
