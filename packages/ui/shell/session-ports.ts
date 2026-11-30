@@ -59,13 +59,15 @@ export function sessionPorts(o: {
       })),
     ],
     stopHelper: () =>
-      resources.linked(target.sidecarId) &&
-        resources.declares(target.sidecarId, "prompt")
+      resources.advertised(target.sidecarId, "prompt", target.sessionID)
         ? (id) => actions.abort({ ...target, sessionID: id })
         : undefined,
     stopShell: () =>
-      resources.linked(target.sidecarId) &&
-        resources.declares(target.sidecarId, "shell.terminate")
+      resources.advertised(
+          target.sidecarId,
+          "shell.terminate",
+          target.sessionID,
+        )
         ? async (shellID) => {
           await rpc("shell.terminate", {
             sessionID: target.sessionID,
@@ -79,10 +81,10 @@ export function sessionPorts(o: {
     supports: (c) =>
       c === "history"
         ? resources.anyAdvertised(c)
-        : resources.declares(target.sidecarId, c),
+        : resources.declares(target.sidecarId, c, target.sessionID),
     rpc,
     connectionKey: () => resources.connectionKey(target.sidecarId),
-    connected: () => resources.linked(target.sidecarId),
+    connected: () => resources.linked(target.sidecarId, target.sessionID),
     onToolCompleted: (listener) => session.onToolCompleted(target, listener),
     modelCatalog: session.models,
     directoryCatalog: session.directoryCatalog,
@@ -161,7 +163,7 @@ export function sessionPorts(o: {
         entities(),
         request.sessionID,
         request.id,
-        !resources.linked(target.sidecarId) &&
+        !resources.linked(target.sidecarId, request.sessionID) &&
           connection.attention.draft("permission", request.id)
           ? "cached-draft"
           : "fresh",

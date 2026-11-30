@@ -89,7 +89,7 @@ export function startInstance(
       if (active()) connections.broadcast({ t: "error", ...value });
     },
     capabilitiesChanged: () => {
-      if (active()) connections.publishHarness();
+      if (active()) connections.publishHarness(instanceID);
     },
     connection: (state) => {
       if (!active()) return;

@@ -3,6 +3,8 @@ import type { SessionErrorState } from "./errors.ts";
 import type { DigestDelta, SessionDigest, Tombstone } from "./digest.ts";
 export interface SessionMetadata {
   id: string;
+  /** Stable, sidecar-local instance ID. Omission is legacy singleton metadata. */
+  owner?: string;
   parentID?: string;
   directory: string;
   projectID: string;

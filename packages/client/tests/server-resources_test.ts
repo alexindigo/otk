@@ -795,6 +795,79 @@ Deno.test("catalog page-ready input gates only current-folder warm-up, including
   }
 });
 
+Deno.test("same checkout catalogs and provider invalidations stay with their instance", async () => {
+  const f = fixture();
+  const { resources } = f;
+  const snapshot = (instance: string) => ({
+    directory: "/p",
+    instance,
+    generation: instance,
+    revision: 1,
+    values: {},
+    paths: { style: "posix" as const, separator: "/" as const },
+  });
+  const targets = ["a", "b"].map((id) => ({
+    id,
+    kind: "test",
+    label: id,
+    version: "1",
+    status: "connected" as const,
+    capabilities: ["catalogs" as const, "providers" as const],
+  }));
+  f.store.update((s) => {
+    s.list[0].roster = { default: "a", instances: targets };
+  });
+  f.connections.get("local")!.rpc.start = (method, params) => {
+    f.calls.push([method, params]);
+    return { result: new Promise(() => {}), release() {} } as never;
+  };
+  try {
+    f.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: targets.map(({ id }) => ({ ...entry(id), owner: id })),
+    });
+    const a = resources.directoryCatalog("local", "/p", "a");
+    const b = resources.directoryCatalog("local", "/p", "b");
+    f.receive("local", { t: "catalog.snapshot", catalog: snapshot("a") });
+    await Promise.resolve();
+    assertEquals(a.state.catalog?.generation, "a");
+    assertEquals(b.state.catalog, undefined);
+    f.receive("local", { t: "catalog.snapshot", catalog: snapshot("b") });
+    assertEquals(a.state.catalog?.generation, "a");
+    assertEquals(b.state.catalog?.generation, "b");
+    const changed: string[] = [];
+    resources.observeProviders("local", () => changed.push("a"), "a");
+    resources.observeProviders("local", () => changed.push("b"), "b");
+    f.receive("local", { t: "providers.changed", instance: "b" });
+    assertEquals(changed, ["b"]);
+    assertEquals(resources.linked("local", "a"), true);
+    f.store.update((s) => {
+      s.list[0].roster = {
+        default: "a",
+        instances: [targets[0], { ...targets[1], status: "reconnecting" }],
+      };
+    });
+    f.receive("local", { t: "harness", state: "connected" });
+    assert(!resources.linked("local", "b"));
+    assert(resources.linked("local", "a"));
+    assertEquals(a.state.catalog?.generation, "a");
+    assertEquals(
+      f.calls.filter((row) =>
+        Array.isArray(row) && row[0] === "catalogs.watch"
+      ),
+      [
+        ["catalogs.watch", { directory: "/p", instance: "a" }],
+        ["catalogs.watch", { directory: "/p", instance: "b" }],
+      ],
+    );
+    a.release();
+    b.release();
+  } finally {
+    resources.stop();
+  }
+});
+
 Deno.test("leaf Sessions demand keeps bounded exact native scopes and projects nested idle rows and tasks without a flat project", async () => {
   const f = fixture(), project = { sidecarId: "local", directory: "/tree" };
   const inbox: InboxSnapshot = {

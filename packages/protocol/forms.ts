@@ -60,6 +60,8 @@ export type FormField =
   };
 export interface FormRequest {
   id: string;
+  /** The adapter instance serving this request, including location-only forms. */
+  instance?: string;
   /** False retains the payload without current user-attention authority.
    * Omission preserves producers with an authoritative pending list. */
   fresh?: boolean;

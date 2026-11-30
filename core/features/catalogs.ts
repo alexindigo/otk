@@ -27,10 +27,13 @@ export function registerCatalogs(
   rows: number,
   index?: IndexStore,
 ): FrameSource | undefined {
-  // No wire selector yet: a selected session supplies directory ownership.
-  // Calls for other directories (e.g. before session creation) retain default
-  // placement. A watch captures its port and signal once, not on publication.
-  const targetFor = (ctx: RpcContext, directory: string, placement?: true) => {
+  // Legacy peers use the selected session or directory placement. A scoped
+  // lease keeps its captured target even if the socket changes selection.
+  const targetFor = (
+    ctx: RpcContext,
+    { directory, placement, instance }: ReturnType<typeof location>,
+  ) => {
+    if (instance !== undefined) return ctx.instanceTarget(instance);
     const view = ctx.request?.view?.();
     const id = view?.selected;
     if (
@@ -40,11 +43,16 @@ export function registerCatalogs(
     return ctx.placedTarget({ directory });
   };
   const location = (p: Record<string, unknown>) => {
-    if (p.placement !== undefined && p.placement !== true) {
-      throw new HarnessError("params", "Expected a placement selector");
+    const instance = text(p, "instance", true);
+    if (
+      p.placement !== undefined &&
+      (p.placement !== true || instance !== undefined)
+    ) {
+      throw new HarnessError("params", "Expected one catalog target selector");
     }
     return {
       directory: projectPath(text(p, "directory")!),
+      instance,
       placement: p.placement as true | undefined,
     };
   };
@@ -74,7 +82,8 @@ export function registerCatalogs(
         ? true as const
         : undefined,
     }),
-    async handler(ctx, { directory, placement, files }) {
+    async handler(ctx, location) {
+      const { directory, files } = location;
       const request = ctx.request;
       if (!request || request.signal.aborted || !request.publish) {
         throw new HarnessError(
@@ -82,7 +91,7 @@ export function registerCatalogs(
           "Catalog watch requires a live connection",
         );
       }
-      const target = targetFor(ctx, directory, placement);
+      const target = targetFor(ctx, location);
       const port = capability(target, "catalogs");
       // Each instance port owns its path-keyed acquisition; publish the same
       // pair on metadata/chunks so equal paths cannot alias on the wire.
@@ -185,7 +194,7 @@ export function registerCatalogs(
       };
     },
     handler: async (ctx, p) => {
-      await capability(targetFor(ctx, p.directory, p.placement), "catalogs")
+      await capability(targetFor(ctx, p), "catalogs")
         .demand(
           p.directory,
           { kinds: p.kinds, intent: p.intent },
@@ -204,7 +213,7 @@ export function registerCatalogs(
       kinds: p.kinds === undefined ? undefined : kinds(p.kinds),
     }),
     handler: async (ctx, p) => {
-      await capability(targetFor(ctx, p.directory, p.placement), "catalogs")
+      await capability(targetFor(ctx, p), "catalogs")
         .refresh(
           p.directory,
           ctx.execution?.signal,

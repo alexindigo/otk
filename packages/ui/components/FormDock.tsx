@@ -84,8 +84,7 @@ export function registerGlobalForms(
                   {(request) => (
                     <FormDock
                       entities={shell.inbox(server().id).entities}
-                      connected={server().status === "connected" &&
-                        server().harness === "connected"}
+                      connected={shell.formReady?.(server().id, request())}
                       request={request()}
                       retention={shell.connection(server().id).attention}
                       onDismiss={() =>

@@ -216,14 +216,22 @@ export function createShellState(
     entry,
     (target) => ({
       key: resources.connectionKey(target.sidecarId),
-      connected: resources.connected(target.sidecarId),
-      available: resources.declares(target.sidecarId, "models"),
+      connected: resources.linked(target.sidecarId, target.sessionID),
+      available: resources.declares(
+        target.sidecarId,
+        "models",
+        target.sessionID,
+      ),
     }),
     (id) => resources.indexChanges(id),
     (target, directory) =>
-      resources.declares(target.sidecarId, "catalogs")
+      resources.declares(target.sidecarId, "catalogs", target.sessionID)
         ? {
-          directory: resources.directoryCatalog(target.sidecarId, directory),
+          directory: resources.directoryCatalog(
+            target.sidecarId,
+            directory,
+            target.sessionID,
+          ),
           frecency: resources.frecencyCatalog(target.sidecarId, directory),
         }
         : undefined,
