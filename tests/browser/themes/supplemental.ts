@@ -5,7 +5,7 @@ import { expect, test } from "@playwright/test";
 import { accessoryGeometry } from "../../support/control-geometry.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
 import type { TestState } from "../fixtures/test-state.ts";
-import { expectOtkNotice } from "../pages/otk-notice.ts";
+import { expectBrowserOperationDiagnostic } from "../pages/otk-notice.ts";
 import { restoreViewport } from "./capture.ts";
 
 export async function supplemental(
@@ -155,13 +155,11 @@ export async function supplemental(
       await paint(theme);
       // D87: the modal's Notifications owner presents the failure without
       // changing the form's control axes or placing a second alert in it.
-      const failure = await expectOtkNotice(page, {
-        title: "Save task failed",
-        kind: "error",
-        lifetime: "sticky",
-        reason: "OTK has no further details",
-        inspectDetails: async (details) => {
-          await expect(details).not.toContainText("Private failure");
+      const failure = await expectBrowserOperationDiagnostic(
+        page,
+        "Save task failed",
+        "Private failure",
+        async (details) => {
           expect(
             await details.evaluate((el) => {
               const box = el.getBoundingClientRect();
@@ -174,7 +172,7 @@ export async function supplemental(
             }),
           ).toBe(true);
         },
-      });
+      );
       await expect(dialog.locator("form").getByRole("alert")).toHaveCount(0);
       (await boxes()).forEach((v, i) =>
         expect(Math.abs(v - idle[i])).toBeLessThanOrEqual(1)
@@ -280,12 +278,11 @@ export async function supplemental(
       await expect(feedback).toHaveCount(1);
       await expect(feedback).toHaveText("");
       await expect(feedback).toHaveCSS("display", "none");
-      const notice = await expectOtkNotice(page, {
-        title: "Renaming session failed",
-        reason: "OTK has no further details",
-        kind: "error",
-        lifetime: "sticky",
-      });
+      const notice = await expectBrowserOperationDiagnostic(
+        page,
+        "Renaming session failed",
+        "Refused rename",
+      );
       // The notice text deliberately passes pointer events through. Its
       // dismissal action must remain hit-testable without actually closing it.
       await notice.close.click({ trial: true });
