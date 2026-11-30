@@ -24,21 +24,21 @@ Deno.test("shared model catalog coalesces consumers, follows connection identity
   const catalog = { providers: [], defaultState: "unknown" as const };
   let joined = false;
   const release = owner.subscribe((state) => {
-    if (state.loading && !joined) {
+    if (state.tag === "first-loading" && !joined) {
       joined = true;
       void owner.refresh();
     }
   });
   try {
     owner.connect();
-    const meter = owner.ready(),
-      composer = owner.ready(),
+    const meter = owner.settle(),
+      composer = owner.settle(),
       opening = owner.refresh();
     await Promise.resolve();
     assertEquals(requests.length, 1);
     connection = { ...connection, key: "second" };
     owner.connect();
-    const next = owner.ready();
+    const next = owner.settle();
     await Promise.resolve();
     assertEquals(requests.length, 2);
     assertEquals(requests[0].signal.aborted, true);
@@ -57,21 +57,25 @@ Deno.test("shared model catalog coalesces consumers, follows connection identity
     requests[2].result.reject(new Error("catalog offline"));
     await failed;
     assertEquals(
-      owner.state.error && owner.state.error.failure?.reason,
+      owner.state.tag === "failed" && owner.state.cause.failure?.reason,
       "OTK has no further details",
     );
     assertStrictEquals(owner.state.value, catalog);
-    await owner.ready();
+    assertEquals((await owner.settle()).tag, "failed");
     assertEquals(
       requests.length,
       3,
       "Reading readiness cannot retry a known failure",
     );
+    connection = { ...connection, key: "third" };
+    owner.connect();
+    assertEquals<string>(owner.state.tag, "first-loading");
+    assertEquals(owner.state.value, undefined);
     connection = { ...connection, available: false };
     owner.connect();
     await owner.refresh();
     assertEquals(requests.length, 3);
-    assertEquals(owner.state.available, false);
+    assertEquals(owner.state.tag, "unsupported");
   } finally {
     release();
     owner.dispose();
@@ -109,7 +113,7 @@ Deno.test("disposing one composer does not dispose its borrowed session catalog"
   assertStrictEquals(composer.state.models, catalog.state);
   composer.dispose();
   pending.resolve({ providers: [], defaultState: "unknown" });
-  await catalog.ready();
+  await catalog.settle();
   assertEquals(catalog.state.value, { providers: [], defaultState: "unknown" });
   catalog.dispose();
 });

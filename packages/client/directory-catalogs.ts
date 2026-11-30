@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { randomID } from "@otk/protocol";
 import type {
   CatalogChunk,
   CatalogChunkKinds,
@@ -90,6 +91,7 @@ export function createDirectoryCatalogs(o: {
     signal?: AbortSignal,
   ): Promise<void>;
   codecs: CatalogCodecs;
+  supportsChoice?(kind: "agents" | "models"): boolean;
   factory?: StateFactory;
   diagnostic?(cause: unknown): void;
 }): ClientDirectoryCatalogs {
@@ -471,24 +473,42 @@ export function createDirectoryCatalogs(o: {
         ): CatalogOwner<DirectoryCatalogKinds[K]> {
           const state = (): CatalogState<DirectoryCatalogKinds[K]> => {
             const current = lease.state.catalog?.values[kind];
-            return {
-              available: !!current,
-              loading: current?.state === "digesting",
-              error: current?.failure
-                ? presentFailure({
-                  ...current.failure,
+            if (!current) {
+              return {
+                tag: !lease.state.catalog &&
+                    (kind === "agents" || kind === "models") &&
+                    o.supportsChoice?.(kind)
+                  ? "first-loading"
+                  : "unsupported",
+              };
+            }
+            const value = current.value === undefined
+              ? undefined
+              : project
+              ? project(current.value)
+              : current.value;
+            if (current.state === "unavailable") {
+              return {
+                tag: "failed",
+                cause: presentFailure({
+                  ...(current.failure ?? {
+                    code: "native.unavailable",
+                    diagnosticID: randomID(),
+                    retry: "same-intent",
+                  }),
                   facts: {
                     actionLabel: `Loading ${kind}`,
                     target: { directory: resource.directory },
-                    ...current.failure.facts,
+                    ...current.failure?.facts,
                   },
-                })
-                : "",
-              value: current?.value === undefined
-                ? undefined
-                : project
-                ? project(current.value)
-                : current.value,
+                }),
+                ...(value === undefined ? {} : { value }),
+              };
+            }
+            if (value === undefined) return { tag: "first-loading" };
+            return {
+              tag: current.state === "ready" ? "ready" : "refreshing",
+              value,
             };
           };
           return {
@@ -497,7 +517,10 @@ export function createDirectoryCatalogs(o: {
             },
             subscribe: (f) => subscribe(() => f(state())),
             connect() {},
-            ready: () => ready(kind),
+            settle: async () => {
+              await ready(kind);
+              return state();
+            },
             refresh: async () => {
               if (!alive) return;
               await refresh(resource, [kind]);

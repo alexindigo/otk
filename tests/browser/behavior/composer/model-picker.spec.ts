@@ -148,7 +148,11 @@ test("composer.v1-cold-model-picker-demands-before-warm-idle", {
     );
     clickAt = clickEpoch - performance.timeOrigin;
     await expect.poll(() => !!consumer()).toBe(true);
-    await expect(picker.locator("[role=status]")).toHaveText("Loading...");
+    await expect(picker.getByRole("combobox")).toHaveCount(0);
+    await expect(picker.getByRole("option")).toHaveCount(0);
+    await expect(picker.locator("[role=status]")).toHaveText(
+      "Loading models...",
+    );
     expect(consumer()!.frame.params).toMatchObject({
       intent: "consumer",
       kinds: ["models"],
