@@ -57,6 +57,7 @@ const driver = {
   ) => {},
   createdSessions: () => 0,
   menuItems: (_keys: string[]) => {},
+  taskMembers: (_count: 1 | 2 | 5) => {},
   feedback: (_state: "clear" | "pending" | "error") => {},
   reconnectNotice: () => {},
   holdMenu: (_value: boolean) => {},

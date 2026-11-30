@@ -10,7 +10,6 @@ import type { InboxStatus, OperationAttention } from "./inbox.ts";
 import {
   createEntityStateStore,
   type EntityStateStore,
-  lamp,
 } from "./entity-state.ts";
 import { publishedTaskGroups, type TabGroup } from "./tab-groups.ts";
 export interface TaskCrumb {
@@ -23,6 +22,7 @@ export interface TaskCrumb {
 }
 export interface TrailCrumb extends TaskCrumb {
   status: InboxStatus;
+  dependencies?: number;
   run?: { startedAt: number; endedAt?: number };
 }
 export interface TrailModel {
@@ -94,11 +94,16 @@ export function createTrail() {
       const external = !group || owners.get(id) !== group ||
         link.directory !== directory;
       const helper = !!link.parentID;
-      const status = stale ? "none" : lamp(entities, entityKey("session", id));
+      const verdict = stale
+        ? undefined
+        : entities.get(entityKey("session", id));
+      const status = verdict?.state ?? "none";
+      const dependencies = verdict?.dependencies;
       const previous = before[depth];
       if (
         previous?.id === id && previous.helper === helper &&
-        !!previous.external === external && previous.status === status
+        !!previous.external === external && previous.status === status &&
+        previous.dependencies === dependencies
       ) return previous;
       changed = true;
       return {
@@ -107,6 +112,7 @@ export function createTrail() {
         helper,
         depth,
         status,
+        ...(dependencies === undefined ? {} : { dependencies }),
         ...(external ? { external: true } : {}),
       };
     });
