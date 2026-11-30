@@ -2,7 +2,7 @@
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import { scrollTranscript } from "../../pages/transcript.ts";
@@ -22,12 +22,11 @@ test.describe("independent control", () => {
       name: "Notifications",
       exact: true,
     });
-    const { close } = await expectOtkNotice(page, {
-      title: "Changing session tabs failed",
-      reason: "OTK has no further details",
-      kind: "error",
-      lifetime: "sticky",
-    });
+    const { close } = await expectBrowserOperationDiagnostic(
+      page,
+      "Changing session tabs failed",
+      "Tab control fixture refused",
+    );
     await expect(stack.locator(".otk-toast")).toHaveCount(1);
     await close.click();
     await expect(stack.locator(".otk-toast")).toHaveCount(0);

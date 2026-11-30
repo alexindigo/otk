@@ -53,3 +53,29 @@ export async function expectOtkNotice(page: Page, notice: {
   }
   return { card, close, trigger };
 }
+
+/** 2.199 / 2.188: local causes are retained as diagnostics, not displayed
+ * verbatim or replaced by the old no-details fallback. */
+export async function expectBrowserOperationDiagnostic(
+  page: Page,
+  title: NoticeText,
+  privateCause: string,
+) {
+  const notice = await expectOtkNotice(page, {
+    title,
+    reason: "A diagnostic ID is available.",
+    kind: "error",
+    lifetime: "sticky",
+    inspectDetails: async (details) => {
+      await expect(details.getByText("Diagnostic ID", { exact: true }))
+        .toBeVisible();
+      await expect(details.locator(".otk-failure-diagnostic code")).toHaveText(
+        /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+      );
+      await expect(details).not.toContainText(privateCause);
+      await expect(details).not.toContainText("OTK has no further details");
+    },
+  });
+  await expect(notice.card).not.toContainText(privateCause);
+  return notice;
+}
