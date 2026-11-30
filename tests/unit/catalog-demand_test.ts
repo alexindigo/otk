@@ -228,6 +228,52 @@ Deno.test("catalog demand: final release rejects a pending native kind and canno
   assertEquals(owner.size, 0);
 });
 
+Deno.test("catalog demand: the owner cancels and diagnoses a stuck read, and retry reacquires", async () => {
+  const entered = Promise.withResolvers<AbortSignal>();
+  const held = Promise.withResolvers<never>();
+  let calls = 0;
+  const owner = new DirectoryCatalogs({
+    read<K extends keyof ProviderReadKinds>(
+      _kind: K,
+      _input: ProviderReadKinds[K]["input"],
+      options: ProviderReadOptions,
+    ): Promise<ProviderReadKinds[K]["result"]> {
+      if (++calls === 1) {
+        const signal = options.signal!;
+        entered.resolve(signal);
+        signal.addEventListener("abort", () => held.reject(signal.reason), {
+          once: true,
+        });
+        return held.promise;
+      }
+      return Promise.resolve([] as unknown as ProviderReadKinds[K]["result"]);
+    },
+    release() {},
+  }, { pending: 100, requestms: 20 });
+  const lease = owner.acquire("/p", true);
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const work = lease.get("agents");
+    const nativeSignal = await entered.promise;
+    await Promise.race([
+      assertRejects(() => work, Error, "reading agents"),
+      new Promise<never>((_, reject) => {
+        guard = setTimeout(() => reject(new Error("read never settled")), 500);
+      }),
+    ]);
+    assertEquals(nativeSignal.aborted, true);
+    const failure = lease.snapshot().values.agents;
+    assertEquals(failure?.state, "unavailable");
+    assertEquals(failure?.failure?.retry, "same-intent");
+    await lease.refresh(undefined, ["agents"]);
+    assertEquals(lease.snapshot().values.agents?.state, "ready");
+  } finally {
+    clearTimeout(guard);
+    lease.release();
+    await owner.stop();
+  }
+});
+
 Deno.test("catalog demand: real admission yields warm native I/O to an essential read without idle delay", async () => {
   const started = Promise.withResolvers<void>(), events: string[] = [];
   let count = 0;
