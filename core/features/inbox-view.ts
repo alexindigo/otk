@@ -16,12 +16,7 @@ import type { ProjectSummaries } from "../index/project-summaries.ts";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 
-export interface InboxPublication {
-  value: InboxOp;
-  directory?: string;
-  sessionID?: string;
-  taskID?: string;
-}
+import type { InboxPublication } from "./inbox-publication.ts";
 
 export function openInboxView(
   view: () => ViewLease,

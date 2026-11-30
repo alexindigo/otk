@@ -8,13 +8,11 @@ import {
   type EntityState,
   errorMessage,
   type InboxBaseline,
-  type InboxOp,
   type InboxSnapshot,
   type IndexEntry,
   type IndexMetadata,
   type ProjectMove,
   type ProjectRecord,
-  type ProjectSummary,
   type ServerFrame,
   taskEntityID,
   type TaskRecord,
@@ -64,7 +62,8 @@ import {
   visitReceipt,
 } from "./inbox-receipts.ts";
 import { receiptTarget } from "./placed-target.ts";
-import { type InboxPublication, openInboxView } from "./inbox-view.ts";
+import { openInboxView } from "./inbox-view.ts";
+import { type InboxMaps, InboxPublisher } from "./inbox-publication.ts";
 import { registerInboxTasks } from "./inbox-tasks.ts";
 import { taskCreate } from "./task-create.ts";
 import {
@@ -95,18 +94,6 @@ const orderMoveReceipt = metadataReceipt("project-order-move", (value) => {
 interface OperationTarget {
   kind: "session" | "directory";
   id: string;
-}
-interface InboxMaps {
-  entities: Map<string, EntityState>;
-  summaries: Map<string, ProjectSummary>;
-  projects: Map<string, ProjectRecord>;
-  tasks: Map<string, TaskRecord>;
-  seen: Map<string, number>;
-  finishes: Map<string, number>;
-}
-interface InboxAssembly {
-  dirty: Map<string, { kind: keyof InboxMaps; id: string }>;
-  overflow: boolean;
 }
 /** Application-owned metadata only; the index remains the sole session owner. */
 export class InboxFeature implements FrameSource {
@@ -280,31 +267,33 @@ export class InboxFeature implements FrameSource {
       tasks: this.stores.tasks,
       taskScopes: this.#taskScopes,
       views: this.#views,
-      publications: this.#publications,
-      generation: () => this.#generation,
-      summaryRevision: () => this.#summaryRevision,
+      publications: this.#publication.publications,
+      generation: () => this.#publication.generation,
+      summaryRevision: () => this.#publication.summaryRevision,
       listedTasks: (view) => this.#listedTasks(view),
       directory: (view) => this.#directory(view),
       projectTasks: (directory, entries) =>
         this.#projectTasks(directory, entries),
       seen: (id) => this.#seen.get(this.user)?.get(id),
       finish: (id) => this.#finishes.get(id),
-      flush: () => this.#flush(),
+      flush: () => this.#publication.flush(),
       get: (view, leased) => this.get(view, leased),
       listen: (listener) => this.listen(listener),
       keys: (view) => this.keys(view),
       hydrate: this.hydrate && ((ids, signal) => this.hydrate!(ids, signal)),
     });
   }
-  #listeners = new Set<(frame: ServerFrame) => void>();
-  #publications = new Set<(changes: readonly InboxPublication[]) => void>();
+  #publication = new InboxPublisher({
+    closed: () => this.#closed,
+    identity: () => this.#identity(),
+    maps: () => this.#maps(),
+    templates: () => this.#templates,
+    discovered: () => this.#discovered,
+    discoveryError: () => this.#discoveryError,
+    snapshotRows: () => this.snapshotRows,
+    snapshotPending: () => this.snapshotPending,
+  });
   #stops: (() => void)[] = [];
-  #scheduled = false;
-  #generation = crypto.randomUUID();
-  #revision = 0;
-  #pending = new Map<string, InboxPublication>();
-  #summaryPending = new Map<string, ProjectSummary | null>();
-  #summaryRevision = 0;
   #projects = new Map<string, ProjectRecord>();
   #tasks = new Map<string, TaskRecord>();
   #templates: string[] = [];
@@ -411,21 +400,6 @@ export class InboxFeature implements FrameSource {
       ? "dependencies"
       : "none";
   }
-  #settlements = new Map<string, import("@otk/protocol").SessionSettlement>();
-  #settlementPending = new Map<
-    string,
-    import("@otk/protocol").SessionSettlement | null
-  >();
-  #settlementRevision = 0;
-  #settlement(id: string, value?: import("@otk/protocol").SessionSettlement) {
-    const before = this.#settlements.get(id);
-    if (JSON.stringify(before) === JSON.stringify(value)) return;
-    if (value) this.#settlements.set(id, value);
-    else this.#settlements.delete(id);
-    this.#settlementPending.set(id, value ?? null);
-    this.#schedule();
-  }
-  /** Projection keys for the socket baseline, not a second entity store. */
   #entityPublication = new Set<string>();
   /** Session rows follow the view lease. Its scalar settlement edge also
    * drives connection-wide notification channels without acquiring a row. */
@@ -443,10 +417,10 @@ export class InboxFeature implements FrameSource {
         this.#entityPublication.add(key);
       } else this.#entityPublication.delete(key);
       if (value.kind === "session") {
-        this.#settlement(value.id, value.evidence?.settlement);
+        this.#publication.settlement(value.id, value.evidence?.settlement);
       }
-      this.#capture("entities", key);
-      this.#queue(
+      this.#publication.capture("entities", key);
+      this.#publication.queue(
         `entity:${key}`,
         { op: "entity.upsert", value },
         value.kind === "session" ? { sessionID: value.id } : {},
@@ -455,16 +429,17 @@ export class InboxFeature implements FrameSource {
     const session = entityKey("session", "");
     for (const key of removals) {
       this.#entityPublication.delete(key);
-      if (key.startsWith(session)) this.#settlement(key.slice(session.length));
-      this.#capture("entities", key);
-      this.#queue(
+      if (key.startsWith(session)) {
+        this.#publication.settlement(key.slice(session.length));
+      }
+      this.#publication.capture("entities", key);
+      this.#publication.queue(
         `entity:${key}`,
         { op: "entity.remove", key },
         key.startsWith(session) ? { sessionID: key.slice(session.length) } : {},
       );
     }
   }
-  #assemblies = new Set<InboxAssembly>();
   #user = "";
   readonly states: EntityStates;
   readonly summaries: ProjectSummaries;
@@ -547,14 +522,10 @@ export class InboxFeature implements FrameSource {
       (summary) => {
         this.#taskProjects.delete(summary.directory);
         this.#discoveryProject(summary.directory, summary);
-        this.#capture("summaries", summary.directory);
-        this.#summaryPending.set(summary.directory, summary);
-        this.#schedule();
+        this.#publication.summary(summary.directory, summary);
       },
       (directory) => {
-        this.#capture("summaries", directory);
-        this.#summaryPending.set(directory, null);
-        this.#schedule();
+        this.#publication.summary(directory, null);
       },
       this.supervision,
       identityOwner,
@@ -644,8 +615,8 @@ export class InboxFeature implements FrameSource {
           if (change.user === this.#user) {
             this.#projects.set(project.directory, project);
             this.#discoveryProject(project.directory);
-            this.#capture("projects", project.directory);
-            this.#queue(`project:${project.directory}`, {
+            this.#publication.capture("projects", project.directory);
+            this.#publication.queue(`project:${project.directory}`, {
               op: "project.upsert",
               project,
             });
@@ -658,8 +629,8 @@ export class InboxFeature implements FrameSource {
           if (change.user === this.#user) {
             this.#projects.delete(directory);
             this.#discoveryProject(directory);
-            this.#capture("projects", directory);
-            this.#queue(`project:${directory}`, {
+            this.#publication.capture("projects", directory);
+            this.#publication.queue(`project:${directory}`, {
               op: "project.remove",
               directory,
             });
@@ -676,8 +647,8 @@ export class InboxFeature implements FrameSource {
         }
         this.#finishes.set(session, time);
         this.summaries.mark(session);
-        this.#capture("finishes", session);
-        this.#queue(`finish:${session}`, {
+        this.#publication.capture("finishes", session);
+        this.#publication.queue(`finish:${session}`, {
           op: "finish",
           sessionID: session,
           time,
@@ -693,8 +664,8 @@ export class InboxFeature implements FrameSource {
         if (user === this.user) {
           this.summaries.mark(session);
           if (!runID) {
-            this.#capture("seen", session);
-            this.#queue(`seen:${session}`, {
+            this.#publication.capture("seen", session);
+            this.#publication.queue(`seen:${session}`, {
               op: "seen",
               sessionID: session,
               time,
@@ -715,8 +686,11 @@ export class InboxFeature implements FrameSource {
           }
           this.#invalidateTasks(task.directory);
           this.#tasks.set(task.id, task);
-          this.#capture("tasks", task.id);
-          this.#queue(`task:${task.id}`, { op: "task.upsert", task }, {
+          this.#publication.capture("tasks", task.id);
+          this.#publication.queue(`task:${task.id}`, {
+            op: "task.upsert",
+            task,
+          }, {
             directory: task.directory,
             taskID: task.id,
           });
@@ -726,8 +700,8 @@ export class InboxFeature implements FrameSource {
           for (const root of task?.sessions ?? []) changedRoots.add(root);
           if (task) this.#invalidateTasks(task.directory);
           this.#tasks.delete(id);
-          this.#capture("tasks", id);
-          this.#queue(`task:${id}`, { op: "task.remove", id }, {
+          this.#publication.capture("tasks", id);
+          this.#publication.queue(`task:${id}`, { op: "task.remove", id }, {
             directory: task?.directory ?? "",
             taskID: id,
           });
@@ -736,7 +710,10 @@ export class InboxFeature implements FrameSource {
       }),
       stores.templates.listen(({ templates }) => {
         this.#templates = templates;
-        this.#queue("templates", { op: "templates", values: templates });
+        this.#publication.queue("templates", {
+          op: "templates",
+          values: templates,
+        });
         void this.#scan();
       }),
     );
@@ -828,16 +805,8 @@ export class InboxFeature implements FrameSource {
       ...this.#discovered,
       ...this.summaries?.values.keys() ?? [],
     ]);
-    this.#generation = crypto.randomUUID();
-    this.#revision = 0;
-    this.#pending.clear();
+    this.#publication.reset();
     this.#entityPublication.clear();
-    this.#summaryPending.clear();
-    this.#settlements.clear();
-    this.#settlementPending.clear();
-    this.#settlementRevision = 0;
-    this.#summaryRevision = 0;
-    // A new generation re-baselines every client: no transition spans users.
     this.states.reset();
     if (this.programs) {
       this.programs.identityChanged(user);
@@ -920,97 +889,8 @@ export class InboxFeature implements FrameSource {
       ...(this.#discoveryError ? { discoveryError: this.#discoveryError } : {}),
     };
   }
-  async baseline(signal?: AbortSignal): Promise<InboxBaseline> {
-    // Copy in bounded turns and replay only keys changed during that copy.
-    // Ongoing mark traffic does not require a quiet serving isolate. Only a
-    // generation replacement or bounded-capture overflow restarts assembly.
-    for (;;) {
-      signal?.throwIfAborted();
-      if (this.#closed) throw new DOMException("Inbox closed", "AbortError");
-      this.#identity();
-      this.#flush();
-      const generation = this.#generation;
-      const assembly: InboxAssembly = { dirty: new Map(), overflow: false };
-      this.#assemblies.add(assembly);
-      const maps: InboxMaps = {
-        entities: new Map(),
-
-        summaries: new Map(),
-        projects: new Map(),
-        tasks: new Map(),
-        seen: new Map(),
-        finishes: new Map(),
-      };
-      try {
-        let copied = 0;
-        const copy = async <T>(
-          source: Map<string, T>,
-          target: Map<string, T>,
-        ) => {
-          for (const [id, value] of source) {
-            if (assembly.overflow) return;
-            target.set(id, structuredClone(value));
-            if (this.snapshotRows && ++copied % this.snapshotRows === 0) {
-              await new Promise((resolve) => setTimeout(resolve, 0));
-              signal?.throwIfAborted();
-              if (this.#closed) {
-                throw new DOMException("Inbox closed", "AbortError");
-              }
-            }
-          }
-        };
-        const source = this.#maps();
-        await copy(source.projects, maps.projects);
-        await copy(source.tasks, maps.tasks);
-        await copy(source.seen, maps.seen);
-        await copy(source.finishes, maps.finishes);
-
-        await copy(source.entities, maps.entities);
-        await copy(source.summaries, maps.summaries);
-        this.#flush();
-        if (assembly.overflow || generation !== this.#generation) continue;
-        const current = this.#maps();
-        for (const { kind, id } of assembly.dirty.values()) {
-          const target = maps[kind] as Map<
-            string,
-            | ProjectRecord
-            | TaskRecord
-            | ProjectSummary
-            | EntityState
-            | number
-          >;
-          const value = current[kind].get(id);
-          if (value === undefined) target.delete(id);
-          else target.set(id, structuredClone(value));
-        }
-        const inbox: InboxSnapshot = {
-          projects: [...maps.projects.values()].sort((a, b) =>
-            a.directory.localeCompare(b.directory)
-          ),
-          tasks: [...maps.tasks.values()].sort((a, b) =>
-            a.order - b.order || a.id.localeCompare(b.id)
-          ),
-          seen: Object.fromEntries(maps.seen),
-          finishes: Object.fromEntries(maps.finishes),
-
-          entities: Object.fromEntries(maps.entities),
-          pathTemplates: [...this.#templates],
-          discovered: [...this.#discovered],
-          summaries: Object.fromEntries(maps.summaries),
-          ...(this.#discoveryError
-            ? { discoveryError: this.#discoveryError }
-            : {}),
-        };
-        return {
-          generation,
-          revision: this.#revision,
-          summaryRevision: this.#summaryRevision,
-          inbox,
-        };
-      } finally {
-        this.#assemblies.delete(assembly);
-      }
-    }
+  baseline(signal?: AbortSignal): Promise<InboxBaseline> {
+    return this.#publication.baseline(signal);
   }
   #maps(): InboxMaps {
     return {
@@ -1023,25 +903,13 @@ export class InboxFeature implements FrameSource {
       finishes: this.#finishes,
     };
   }
-  #capture(kind: keyof InboxMaps, id: string): void {
-    const key = JSON.stringify([kind, id]);
-    for (const assembly of this.#assemblies) {
-      if (assembly.overflow || assembly.dirty.has(key)) continue;
-      const limit = this.snapshotPending ?? this.snapshotRows;
-      if (limit !== undefined && assembly.dirty.size >= limit) {
-        assembly.overflow = true;
-        assembly.dirty.clear();
-      } else assembly.dirty.set(key, { kind, id });
-    }
-  }
   async snapshot(
     signal?: AbortSignal,
   ): Promise<Extract<ServerFrame, { t: "inbox.snapshot" }>> {
     return { t: "inbox.snapshot", ...await this.baseline(signal) };
   }
   listen(listener: (frame: ServerFrame) => void): () => void {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+    return this.#publication.listen(listener);
   }
   close(): void {
     this.#closed = true;
@@ -1050,80 +918,7 @@ export class InboxFeature implements FrameSource {
     this.programs?.close();
     this.projectOrder.close();
     for (const stop of this.#stops.splice(0)) stop();
-    this.#listeners.clear();
-    this.#publications.clear();
-  }
-  #queue(
-    key: string,
-    op: InboxOp,
-    scope: Omit<InboxPublication, "value"> = {},
-  ): void {
-    this.#pending.set(key, { value: op, ...scope });
-    this.#schedule();
-  }
-  #schedule(): void {
-    if (this.#scheduled || this.#closed) return;
-    this.#scheduled = true;
-    queueMicrotask(() => {
-      this.#scheduled = false;
-      if (this.#closed) return;
-      this.#flush();
-    });
-  }
-  #flush(): void {
-    if (this.#summaryPending.size && !this.#closed) {
-      const summaries: ProjectSummary[] = [], remove: string[] = [];
-      for (const [directory, summary] of this.#summaryPending) {
-        if (summary) summaries.push(summary);
-        else remove.push(directory);
-      }
-      this.#summaryPending.clear();
-      const from = this.#summaryRevision;
-      this.#summaryRevision += summaries.length + remove.length;
-      const frame: ServerFrame = {
-        t: "inbox.summaries",
-        generation: this.#generation,
-        from,
-        revision: this.#summaryRevision,
-        summaries,
-        ...(remove.length ? { remove } : {}),
-      };
-      for (const listener of this.#listeners) listener(structuredClone(frame));
-    }
-    if (this.#closed) return;
-    if (!this.#pending.size) {
-      this.#flushSettlements();
-      return;
-    }
-    const changes = [...this.#pending.values()],
-      ops = changes.map((change) => change.value);
-    this.#pending.clear();
-    const from = this.#revision;
-    this.#revision += ops.length;
-    const frame: ServerFrame = {
-      t: "inbox.patch",
-      generation: this.#generation,
-      from,
-      revision: this.#revision,
-      ops,
-    };
-    for (const listener of this.#listeners) listener(structuredClone(frame));
-    for (const listener of this.#publications) listener(changes);
-    this.#flushSettlements();
-  }
-  #flushSettlements(): void {
-    if (!this.#settlementPending.size || this.#closed) return;
-    const frame: ServerFrame = {
-      t: "inbox.settlement",
-      generation: this.#generation,
-      revision: ++this.#settlementRevision,
-      values: [...this.#settlementPending].map(([sessionID, value]) => ({
-        sessionID,
-        value,
-      })),
-    };
-    this.#settlementPending.clear();
-    for (const listener of this.#listeners) listener(structuredClone(frame));
+    this.#publication.clearListeners();
   }
   #newFinish(entry: IndexMetadata): number | undefined {
     const terminal = entry.activity?.terminal;
@@ -1272,7 +1067,7 @@ export class InboxFeature implements FrameSource {
       if (this.#closed || version !== this.#scanVersion) return;
       this.#discoveryError = errorMessage(error);
     }
-    this.#queue("discovery", {
+    this.#publication.queue("discovery", {
       op: "discovery",
       directories: [...this.#discovered],
       ...(this.#discoveryError
