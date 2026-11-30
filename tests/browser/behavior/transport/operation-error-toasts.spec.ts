@@ -7,6 +7,7 @@ import { openSession, wire } from "../../fixtures/wire.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import { scrollTranscript } from "../../pages/transcript.ts";
 import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
+import type { RpcMethod } from "@otk/protocol";
 
 test.describe("independent control", () => {
   test.use({ profile: "contract-messages-public-ui" });
@@ -39,11 +40,11 @@ test.describe("real operation owner", () => {
     tag: ["@transport", "@isolated"],
   }, async ({ isolatedState: state, page }) => {
     await seedSessionTask(state, "tstv1-core", "Creation refusal task");
+    const create = "tasks.createSession" satisfies RpcMethod;
     const frames = await wire(page, (frame) => {
-      // Let the actual request owner settle an invalid creation intent. This
-      // exercises the strip without depending on a task-membership race.
-      if (frame.method === "session.create") {
-        return { ...frame, params: { directory: 1 } } as typeof frame;
+      // S18: refuse the strip's captured create-in-task intent at its owner.
+      if (frame.t === "request" && frame.method === create) {
+        return { ...frame, params: { taskID: 1 } } as typeof frame;
       }
       return frame;
     });
@@ -51,13 +52,19 @@ test.describe("real operation owner", () => {
     await newSessionInTask(page).click();
     await expect.poll(() => {
       const request = frames.sent.find(({ frame }) =>
-        frame.method === "session.create"
+        frame.t === "request" && frame.method === create
       )?.frame;
+      if (!request?.ref) return false;
       return frames.received.some((frame) =>
         (frame.t === "request.result" || frame.t === "request.rejected") &&
-        frame.ref?.key === request?.ref?.key
+        frame.ref?.key === request.ref?.key
       );
     }).toBe(true);
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.t === "request" && frame.method === create
+      ),
+    ).toHaveLength(1);
     const cards = page.locator(".otk-toast");
     await expect(cards).toHaveCount(1);
     await expect(page.locator(".otk-project-tabs [role=alert]")).toHaveCount(0);
