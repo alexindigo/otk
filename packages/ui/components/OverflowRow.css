@@ -101,7 +101,7 @@
 .otk-overflow-row.is-single-line .otk-overflow-items {
   flex-wrap: nowrap;
 }
-.otk-overflow-row.is-progressive {
+.otk-overflow-row.is-progressive:not(.is-split) {
   container-type: inline-size;
 }
 .otk-overflow-lane {
@@ -141,4 +141,20 @@
 .otk-overflow-row.is-paged .otk-overflow-items > .otk-overflow-item {
   flex: none;
   max-inline-size: none;
+}
+.otk-overflow-row.is-split {
+  grid-template-columns: subgrid [leading] [value] [];
+  grid-template-rows: auto;
+  column-gap: inherit;
+}
+.otk-overflow-leading-slot {
+  grid-column: leading;
+  grid-row: 1;
+}
+.otk-overflow-value-slot {
+  grid-column: value;
+  grid-row: 1;
+}
+.otk-overflow-leading-slot > .otk-overflow-more {
+  align-self: center;
 }

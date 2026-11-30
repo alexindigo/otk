@@ -17,6 +17,10 @@ export default function OverflowRow<T extends { key: string }>(props: {
   items: readonly T[];
   required: readonly string[];
   preferred?: readonly string[];
+  class?: string;
+  /** Borrow the parent's two column tracks. This keyed value gets its own
+   * track; the other controls and More share the leading track. */
+  splitAt?: string;
   /** Item that absorbs spare width without changing its intrinsic measurement. */
   grow?: string;
   /** Size to the items' intrinsic extent, bounded by the available space. */
@@ -169,12 +173,71 @@ export default function OverflowRow<T extends { key: string }>(props: {
   };
   const fitted = createMemo(fitSnapshot);
   const snapshot = () => gesture() ?? fitted();
+  const items = (inTrack: (item: T) => boolean) => (
+    <For
+      each={props.items.filter(inTrack)}
+      keyed={(item) => item.key}
+    >
+      {(item) => {
+        const key = item().key;
+        let frame: HTMLElement;
+        onCleanup(() => {
+          if (frame) observer?.unobserve(frame);
+          liveFrames.delete(key);
+        });
+        const visible = () =>
+          snapshot().visible.some((value) => value.key === key);
+        return (
+          <div
+            class="otk-overflow-item"
+            data-overflow-key={key}
+            data-grow={props.grow === key ? "true" : undefined}
+            data-pinned={props.required.includes(key) ? "true" : undefined}
+            style={{
+              "min-inline-size": props.compactMeasure
+                ? undefined
+                : props.minimumItemSize?.(item()),
+              "--overflow-item-width": snapshot().widths?.get(key) === undefined
+                ? undefined
+                : `${snapshot().widths!.get(key)}px`,
+            }}
+            hidden={!visible()}
+            inert={!visible()}
+            ref={(element) => {
+              frame = element;
+              liveFrames.set(key, element);
+              observer?.observe(element);
+            }}
+          >
+            <ContentSlot
+              content={() =>
+                props.children(
+                  item,
+                  () =>
+                    snapshot().mode === "compact" ||
+                    snapshot().mode === "collapsed",
+                  () => snapshot().mode === "scroll",
+                )}
+            />
+          </div>
+        );
+      }}
+    </For>
+  );
+  const more = () => (
+    <Show when={!!snapshot().overflow.length}>
+      <div class="otk-overflow-more">
+        <ContentSlot content={() => props.more(() => snapshot().overflow)} />
+      </div>
+    </Show>
+  );
   return (
     <div
-      class={["otk-overflow-row", {
+      class={["otk-overflow-row", props.class, {
         "has-overflow": snapshot().overflow.length > 0,
         "is-intrinsic": props.intrinsic === true,
         "is-single-line": props.singleLine === true,
+        "is-split": props.splitAt !== undefined,
         "is-compact": snapshot().mode === "compact" ||
           snapshot().mode === "collapsed",
         "is-progressive": !!props.compactMeasure,
@@ -238,67 +301,29 @@ export default function OverflowRow<T extends { key: string }>(props: {
           </For>
         </div>
       </Show>
-      <ScrollRegion
-        axis="x"
-        frameClass="otk-overflow-lane"
-        class="otk-overflow-items"
-        borrowed={!props.compactMeasure ||
-          !(props.scrollRequired ?? props.singleLine)}
+      <Show
+        when={props.splitAt !== undefined}
+        fallback={
+          <>
+            <ScrollRegion
+              axis="x"
+              frameClass="otk-overflow-lane"
+              class="otk-overflow-items"
+              borrowed={!props.compactMeasure ||
+                !(props.scrollRequired ?? props.singleLine)}
+            >
+              {items(() => true)}
+            </ScrollRegion>
+            {more()}
+          </>
+        }
       >
-        <For each={props.items} keyed={(item) => item.key}>
-          {(item) => {
-            const key = item().key;
-            let frame: HTMLElement;
-            onCleanup(() => {
-              if (frame) observer?.unobserve(frame);
-              liveFrames.delete(key);
-            });
-            const visible = () =>
-              snapshot().visible.some((value) => value.key === key);
-            return (
-              <>
-                <div
-                  class="otk-overflow-item"
-                  data-overflow-key={key}
-                  data-grow={props.grow === key ? "true" : undefined}
-                  data-pinned={props.required.includes(key)
-                    ? "true"
-                    : undefined}
-                  style={{
-                    "min-inline-size": props.compactMeasure
-                      ? undefined
-                      : props.minimumItemSize?.(item()),
-                    "--overflow-item-width":
-                      snapshot().widths?.get(key) === undefined
-                        ? undefined
-                        : `${snapshot().widths!.get(key)}px`,
-                  }}
-                  hidden={!visible()}
-                  inert={!visible()}
-                  ref={(element) => {
-                    frame = element;
-                    liveFrames.set(key, element);
-                    observer?.observe(element);
-                  }}
-                >
-                  <ContentSlot
-                    content={() =>
-                      props.children(
-                        item,
-                        () => snapshot().mode === "compact" ||
-                          snapshot().mode === "collapsed",
-                        () => snapshot().mode === "scroll",
-                      )}
-                  />
-                </div>
-              </>
-            );
-          }}
-        </For>
-      </ScrollRegion>
-      <Show when={!!snapshot().overflow.length}>
-        <div class="otk-overflow-more">
-          <ContentSlot content={() => props.more(() => snapshot().overflow)} />
+        <div class="otk-overflow-items otk-overflow-leading-slot">
+          {items((item) => item.key !== props.splitAt)}
+          {more()}
+        </div>
+        <div class="otk-overflow-items otk-overflow-value-slot">
+          {items((item) => item.key === props.splitAt)}
         </div>
       </Show>
     </div>
