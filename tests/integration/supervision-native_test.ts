@@ -2,12 +2,158 @@
 import { assert, assertEquals } from "@std/assert";
 import { entityKey, type InboxBaseline } from "@otk/protocol";
 import { FakeLlm } from "../support/fake-llm.ts";
+import { serve } from "../support/http.ts";
 import { nativeKind } from "../support/native.ts";
+import { nativeDiscovery } from "../support/native-testing.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { OpencodeTest, waitFor } from "../support/opencode.ts";
 import { resources, withResources } from "../support/resources.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { WsClient } from "../support/ws-client.ts";
+
+Deno.test("supervision reconciles a missed native finish across OTK restart without hiding another run", () =>
+  withResources("native run reconciliation", async () => {
+    const fake = new FakeLlm();
+    const native = nativeKind === "opencode-v2-server"
+      ? await OpencodeV2Test.start(fake)
+      : await OpencodeTest.start(fake);
+    const target = await native.createSession("Run with lost finish");
+    const control = await native.createSession("Still really running");
+    const v2 = native instanceof OpencodeV2Test;
+    const statusPath = v2 ? "/api/session/active" : "/session/status";
+    const eventPath = v2 ? "/api/event" : "/global/event";
+    const activity = () =>
+      native instanceof OpencodeV2Test
+        ? native.api.session.active()
+        : native.request<Record<string, unknown>>(statusPath);
+    let crossing: (() => Promise<void>) | undefined;
+    let discardFinish = false;
+    const forwarding = new AbortController();
+    const proxy = serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      async (request) => {
+        const incoming = new URL(request.url);
+        const response = await fetch(
+          new URL(incoming.pathname + incoming.search, native.url),
+          {
+            method: request.method,
+            headers: request.headers,
+            body: request.body,
+            signal: AbortSignal.any([request.signal, forwarding.signal]),
+          },
+        );
+        if (incoming.pathname === statusPath && crossing && response.ok) {
+          const text = await response.text();
+          if (text.includes(target.nativeID)) {
+            const finish = crossing;
+            crossing = undefined;
+            await finish();
+          }
+          return new Response(text, {
+            status: response.status,
+            headers: response.headers,
+          });
+        }
+        if (incoming.pathname !== eventPath || !response.body) return response;
+        let buffer = "";
+        const events = response.body.pipeThrough(new TextDecoderStream())
+          .pipeThrough(
+            new TransformStream<string, string>({
+              transform(chunk, stream) {
+                buffer += chunk;
+                let end: number;
+                while ((end = buffer.indexOf("\n\n")) !== -1) {
+                  const frame = buffer.slice(0, end + 2);
+                  buffer = buffer.slice(end + 2);
+                  if (
+                    discardFinish && frame.includes(target.nativeID) &&
+                    /session\.(?:execution\.(?:succeeded|failed|interrupted)|idle)|"type":"idle"/
+                      .test(frame)
+                  ) continue;
+                  stream.enqueue(frame);
+                }
+              },
+            }),
+          ).pipeThrough(new TextEncoderStream());
+        return new Response(events, {
+          status: response.status,
+          headers: response.headers,
+        });
+      },
+    );
+    resources().defer(
+      "retire native proxy forwarding",
+      () => forwarding.abort(),
+    );
+    const url = `http://127.0.0.1:${proxy.addr.port}`;
+    const app = await SidecarTest.start({
+      root: native.root,
+      directory: native.directory,
+      db: native.db,
+      kind: native.kind,
+      url,
+      discoveryEnv: await nativeDiscovery(native, url),
+    });
+    const attach = async () => {
+      const client = new WsClient(app.url);
+      await client.connect(native.directory);
+      client.lease({
+        directory: native.directory,
+        crumbs: [],
+        rows: [target.id, control.id],
+      });
+      return client;
+    };
+    const inbox = async (client: WsClient) =>
+      (await client.rpc<InboxBaseline>("inbox.get", {})).inbox;
+    const state = (inbox: InboxBaseline["inbox"], id: string) =>
+      inbox.entities?.[entityKey("session", id)];
+    const first = await attach();
+    const held = fake.queueHeld({
+      forPrompt: "Finish during the next OTK boot",
+      chunks: ["Persisted run"],
+    });
+    await native.prompt(target.id, "Finish during the next OTK boot");
+    await waitFor(() => fake.active, (count) => count === 1);
+    await waitFor(
+      () => inbox(first),
+      (value) => state(value, target.id)?.state === "working",
+    );
+    const heldControl = fake.queueHeld({
+      forPrompt: "Stay active through reconciliation",
+      chunks: ["Other real work"],
+    });
+    await native.prompt(control.id, "Stay active through reconciliation");
+    await waitFor(() => fake.active, (count) => count === 2);
+    await waitFor(
+      () => inbox(first),
+      (value) => state(value, control.id)?.state === "working",
+    );
+    await first.close();
+    await app.restart(() => {
+      // A captured positive inventory is delivered after native settlement.
+      // The connection remains up, but this run's terminal edge is lost.
+      crossing = async () => {
+        discardFinish = true;
+        held.release();
+        await waitFor(
+          activity,
+          (rows) => !rows[target.nativeID] && !!rows[control.nativeID],
+        );
+      };
+      return Promise.resolve();
+    });
+    const client = await attach();
+    await waitFor(() => crossing, (pending) => pending === undefined);
+    const after = await waitFor(() => inbox(client), (value) => {
+      const targetState = state(value, target.id);
+      return targetState !== undefined && targetState.state !== "working" &&
+        state(value, control.id)?.state === "working";
+    }, 15_000);
+    assertEquals(state(after, target.id)?.evidence?.nativeRun, undefined);
+    assertEquals(state(after, control.id)?.evidence?.nativeRun, true);
+    heldControl.release();
+  }));
 
 Deno.test("supervision imports pre-OTK native finishes without body demand or native-view acknowledgement", () =>
   withResources("supervision cold native history", async () => {

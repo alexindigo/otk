@@ -76,14 +76,15 @@ test("attention.sidebar-timers-use-run-and-visit-clocks", {
     await expect(run).toHaveAttribute("data-tone", "muted");
     const taskRun = page.locator(`[data-session-group="${task.id}"] time`);
     await expect(taskRun).toHaveAttribute("data-tone", "muted");
-    await expect(run).toHaveText("now");
+    await expect(run).toHaveText("Run now");
     await page.clock.fastForward(60_000);
-    await expect(run).toHaveText("1m");
-    await expect(taskRun).toHaveText("1m");
+    await expect(run).toHaveText("Run 1m");
+    await expect(taskRun).toHaveText("Run 1m");
     await page.clock.fastForward(3_540_000);
-    for (const shown of [run, taskRun, timer(yellow)]) {
-      await expect(shown).toHaveText("1h");
+    for (const shown of [run, taskRun]) {
+      await expect(shown).toHaveText("Run 1h");
     }
+    await expect(timer(yellow)).toHaveText("1h");
     await expect(timer(yellow)).toHaveAttribute("datetime", yellowVisit!);
     expect(await green.boundingBox()).toEqual(box);
     for (
@@ -182,6 +183,12 @@ test.describe("native sidebar shell clock", () => {
         await expect(row).toHaveAttribute("data-rollup", "working");
         await expect(clock).toBeVisible();
       }
+      await expect(clock).toHaveText(/^Run /);
+      await expect(clock).toHaveAttribute("aria-label", /^Run: /);
+      await expect(clock.locator("..")).toHaveAttribute(
+        "title",
+        /oldest active run.*not time spent working/,
+      );
     } finally {
       await writeFile(`${state.directory}/${release}`, "done\n");
     }
