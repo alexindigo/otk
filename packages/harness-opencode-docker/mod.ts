@@ -9,6 +9,7 @@ export {
   loadDockerProfile,
 } from "./config.ts";
 export type { DockerConfig, DockerProfile } from "./config.ts";
+export { bindLegacyOther, legacyOtherCustody } from "./custody.ts";
 export type { ContainerTemplate, LoadedContainerTemplate } from "./template.ts";
 export { SHIPPED_TEMPLATE } from "./templates.ts";
 export { createDockerHarness } from "./harness.ts";
