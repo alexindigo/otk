@@ -97,9 +97,13 @@ for (let repetition = 0; repetition < 5; repetition++) {
         mode: "cold" | "preloaded";
       })[] = [];
       try {
-        await expect.poll(() =>
-          page.evaluate("messageMeasurements.paints.length")
-        ).toBe(1);
+        // A repeated evaluate inside Playwright records repeated DOM snapshots
+        // on the renderer main thread while the paint clock is running.
+        await page.waitForFunction(
+          "messageMeasurements.paints.length === 1",
+          undefined,
+          { timeout: 10_000 },
+        );
         await state.controller.call("scenario", {
           lease: state.lease.lease,
           action: "stop",
@@ -140,9 +144,11 @@ for (let repetition = 0; repetition < 5; repetition++) {
           "messageMeasurements.requests.filter(r=>!r.before).length",
         );
         await page.locator(openMain).click();
-        await expect.poll(() =>
-          page.evaluate("messageMeasurements.paints.length")
-        ).toBe(1);
+        await page.waitForFunction(
+          "messageMeasurements.paints.length === 1",
+          undefined,
+          { timeout: 10_000 },
+        );
         const preloaded = await page.evaluate<MessagePaintEvidence>(
           "messageMeasurements",
         );
