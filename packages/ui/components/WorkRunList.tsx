@@ -28,44 +28,7 @@ import { TreeNode } from "./Tree.tsx";
 import VirtualList from "./VirtualList.tsx";
 import WorkFailureGroup from "./WorkFailureGroup.tsx";
 import { type WorkRun, workRunKey, type WorkRuns } from "./work-log.ts";
-
-function WorkTimeBar(props: {
-  extent?: NonNullable<ReturnType<WorkRuns["rowTime"]>>["extent"];
-}): Element {
-  return (
-    <svg
-      class="otk-work-axis"
-      viewBox="0 0 100 6"
-      preserveAspectRatio="none"
-      aria-hidden="true"
-    >
-      <rect class="otk-work-axis-track" width="100" height="6" rx="3" />
-      <Show when={props.extent}>
-        {(extent) => (
-          <>
-            <Show when={extent().thinking}>
-              {(thought) => (
-                <rect
-                  class="otk-work-axis-thought"
-                  x={thought().x}
-                  width={thought().width}
-                  height="6"
-                />
-              )}
-            </Show>
-            <rect
-              class="otk-work-axis-run"
-              x={extent().x}
-              width={extent().width}
-              height="6"
-              rx="3"
-            />
-          </>
-        )}
-      </Show>
-    </svg>
-  );
-}
+import WorkTimeBar from "./WorkTimeBar.tsx";
 
 function RecordedParts(props: { children: Element }): Element {
   const region = useRecordKindsRegion();
@@ -188,7 +151,9 @@ export default function WorkRunList(props: {
             )}
           </Show>
         </div>
-        <WorkTimeBar extent={timing()?.extent} />
+        <Show when={timing()?.extent}>
+          {(extent) => <WorkTimeBar extent={extent()} />}
+        </Show>
       </div>
     );
     const lead = () => (rowFacts().tool?.icon ?? WorkLogIcon)();
