@@ -172,6 +172,7 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
   const card = page.locator(serverToast).locator("[data-check=updated]");
   await Promise.all([restart, expect(card).toBeVisible({ timeout: 15_000 })]);
   await expect(card.locator(".otk-dot-rail")).toHaveCount(0);
+  await expect(card.locator(".otk-connection-dot")).toHaveCount(0);
   await expect(card).toContainText("This page can't reconnect yet");
   await expect(
     card.locator(".otk-server-check-screen, .otk-server-check-count"),
@@ -343,7 +344,7 @@ for (const [theme, preference] of Object.entries(themes)) {
       await auditUiRules(page, info, `server-updated-${theme}`);
       await shot(page, info, "updated", theme);
       await expect(toast.locator(".otk-dot-rail")).toHaveCount(0);
-      await expect(toast.locator(".otk-connection-dot")).toBeVisible();
+      await expect(toast.locator(".otk-connection-dot")).toHaveCount(0);
       await expect(
         toast.locator(".otk-server-check-screen, .otk-server-check-count"),
       ).toHaveCount(0);

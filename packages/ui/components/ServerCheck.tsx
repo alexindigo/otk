@@ -84,7 +84,7 @@ export default function ServerCheck(props: {
   };
   const reload = () =>
     props.notice.kind === "update" || check()?.kind === "back";
-  const leading = () => props.connection;
+  const leading = () => check() && props.connection;
   let button: HTMLButtonElement | undefined;
   let status: { focus(): void } | undefined;
   createEffect(pending, (checking) => {

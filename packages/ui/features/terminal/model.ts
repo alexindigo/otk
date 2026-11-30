@@ -320,7 +320,7 @@ export function createTerminalPanel(
     state: store.state,
     title,
     select,
-    create: () => create(true),
+    create: (focus = true) => create(focus),
     containerTerminal: () =>
       containerStatus ? containerStatus() : store.state.containerTerminal,
     createContainer: () =>

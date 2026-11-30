@@ -13,11 +13,9 @@ const work = `${ui}work-log.ts:WorkRuns`;
 const boundary = `${client}:BoundaryView`;
 const link = "@otk/protocol:ComposerLinkState";
 
-// user review 2.189: only these exact linted mounts are temporarily admitted.
-// Other held display sites are documented in tests/arch/README.md; they do not
-// disable scanning. Remove the individual entry when the user resolves it.
+// Only these exact linted mounts are temporarily admitted (see README.md).
 const pending = {
-  paneHeroRestFieldQuestion7: [
+  paneHeroRestField2197: [
     "PaneHero.tsx",
     "PaneHero",
     '<DotSignal moving={props.signal === "loading"} field />',
@@ -27,7 +25,7 @@ const pending = {
     "TakeoverHeader",
     '<DotRail class="otk-takeover-signal" state="running" sweep />',
   ],
-  workTimeBarQuestion10: [
+  workTimeBar2198: [
     "WorkRunList.tsx",
     "WorkRow",
     "<WorkTimeBar extent={timing()?.extent} />",
