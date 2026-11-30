@@ -115,7 +115,7 @@ export function UnguardedPanel(props: { check?: ServerCheck }) {
   assertEquals(verdict(issues, "report"), 1);
 });
 
-Deno.test("S13 pending exceptions track user review 2.189, not new copies", async () => {
+Deno.test("S13 admits only the three still-pending visual sites", async () => {
   const tree = await viewSources();
   const findings = () => inspect(tree).filter(({ rule }) => rule === "S13");
   assertEquals(findings(), []);

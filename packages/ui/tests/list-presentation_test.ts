@@ -49,11 +49,17 @@ Deno.test("menu separator projections preserve exact command references through 
       destructive: true,
     },
   ] satisfies ContextAction[];
-  const original = commandRows(actions), deleted = original[2];
+  const [original] = commandRows([actions]), deleted = original[2];
   assertEquals(original.map((row) => row.separator), [false, false, true]);
   assertEquals(
-    commandRows([actions[2], actions[0]]).map((row) => row.separator),
-    [true, false],
+    commandRows([[actions[2], actions[0]]])[0].map((row) => row.separator),
+    [false, false],
+  );
+  assertEquals(
+    commandRows([[], actions.slice(0, 2), [], [actions[2]], []]).map((rows) =>
+      rows.map((row) => row.separator)
+    ),
+    [[false, false], [true]],
   );
   assertEquals(commandRows([]), []);
   assertEquals(deleted.separator, true);

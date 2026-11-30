@@ -35,11 +35,14 @@ async function chrome(page: Page, count: number, expanded: boolean) {
   await expect(button(expanded ? "Collapse terminal" : "Expand terminal"))
     .toBeVisible();
   await expect(button("Hide terminal")).toBeVisible();
-  await expect(button("New terminal")).toHaveCount(count ? 1 : 2);
+  await expect(button("New terminal")).toHaveCount(1);
   const header = terminal.locator(".otk-surface-title");
+  await expect(
+    header.getByRole("button", { name: "New terminal", exact: true }),
+  )
+    .toHaveCount(count ? 1 : 0);
   for (
     const name of [
-      "New terminal",
       expanded ? "Collapse terminal" : "Expand terminal",
       "Hide terminal",
     ]
@@ -76,7 +79,7 @@ async function chrome(page: Page, count: number, expanded: boolean) {
         name: "New terminal",
         exact: true,
       }),
-    ).toBeVisible();
+    ).toHaveText("New terminal");
   }
 }
 
@@ -123,11 +126,17 @@ for (const mode of ["docked", "expanded"] as const) {
         await expand.click();
         await chrome(page, 0, true);
       }
-      await terminal.locator(".otk-surface-body").getByRole("button", {
+      const create = terminal.locator(".otk-surface-body").getByRole("button", {
         name: "New terminal",
         exact: true,
-      }).click();
+      });
+      await create.focus();
+      await page.keyboard.press("Enter");
       await chrome(page, 1, expanded);
+      await expect(terminal.getByRole("button", {
+        name: "New terminal",
+        exact: true,
+      })).toBeFocused();
       await expect(viewport(page)).toHaveAttribute("aria-label", /\$\s*$/);
       expect(wire.sockets).toBe(1);
       expect(wire.attaches).toBe(3);
@@ -280,15 +289,20 @@ test("terminal.dock-chrome.zero-error-keeps-chrome", {
     await expect(tabs(page)).toHaveCount(0);
     rejectCreate = true;
     const terminal = frame(page);
-    const create = terminal.locator(".otk-surface-title").getByRole("button", {
+    const create = terminal.locator(".otk-surface-body").getByRole("button", {
       name: "New terminal",
+      exact: true,
     });
     await create.click();
     await expect(create).toHaveAttribute("aria-busy", "true");
-    await expect(terminal.locator(".otk-surface-body").getByRole("status"))
-      .toHaveText("Opening terminal...");
+    await expect(create).toBeFocused();
+    await expect(terminal.getByRole("status")).toHaveText(
+      "Opening terminal...",
+    );
     await expect.poll(() => !!failCreate).toBe(true);
     failCreate!();
+    await expect(create).toHaveAttribute("aria-busy", "false");
+    await expect(create).toBeFocused();
     await expectOtkNotice(page, {
       title: "Creating terminal failed",
       reason: "Terminal host is unavailable",
@@ -296,7 +310,6 @@ test("terminal.dock-chrome.zero-error-keeps-chrome", {
       lifetime: "sticky",
     });
     await expect(terminal.getByRole("alert")).toHaveCount(0);
-    await expect(create).toHaveAttribute("aria-busy", "false");
     await chrome(page, 0, false);
   } finally {
     await cleanup(state, id);

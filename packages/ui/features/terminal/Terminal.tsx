@@ -38,6 +38,7 @@ import ProgressStatus from "../../components/ProgressStatus.tsx";
 import Surface from "../../components/surface/Surface.tsx";
 import { contextTarget } from "../../components/context-target.ts";
 import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
+import { focusControl } from "../../keyboard/focus.ts";
 import { solidState } from "../../state/binding.ts";
 import { sessionTerminalTarget } from "../../terminal/connections.ts";
 import { terminalFrame } from "../../terminal/effects.ts";
@@ -198,11 +199,28 @@ function TerminalContent(
     unshown: "The terminal selection was not added to the prompt.",
     recovery: "Select the text and try again",
   });
+  let emptyCreate: HTMLElement | undefined;
+  let headerCreate: HTMLElement | undefined;
+  const listState = () => model.terminals.listState;
   const create = control(
     "terminal.create",
     "New terminal",
     "New terminal - open another shell in the current session directory.",
-    model.create,
+    async () => {
+      const origin = emptyCreate;
+      const doc = origin?.ownerDocument;
+      const transfer = !!origin && doc?.activeElement === origin;
+      await model.create(!transfer);
+      if (!transfer || !doc) return;
+      onSettled(() => {
+        // Only recover the invoking control's focus, not newer user focus.
+        const active = doc.activeElement;
+        if (active !== origin && active !== doc.body) return;
+        focusControl(listState() === "items" ? headerCreate : emptyCreate, {
+          preventScroll: true,
+        });
+      });
+    },
   );
   const containerLabel = "New terminal in container";
   const createContainer = control(
@@ -343,17 +361,20 @@ function TerminalContent(
                 Add to prompt
               </ActionButton>
             </Show>
-            <ActionButton
-              action={create}
-              class="otk-icon-button"
-              label="New terminal"
-              title="New terminal"
-              busy={model.state.creating}
-              onFeedback={(outcome) =>
-                model.failure(new FeedbackFailure(outcome.feedback))}
-            >
-              <PlusIcon />
-            </ActionButton>
+            <Show when={listState() === "items"}>
+              <ActionButton
+                action={create}
+                class="otk-icon-button"
+                label="New terminal"
+                title="New terminal"
+                ref={(element) => headerCreate = element}
+                busy={model.state.creating}
+                onFeedback={(outcome) =>
+                  model.failure(new FeedbackFailure(outcome.feedback))}
+              >
+                <PlusIcon />
+              </ActionButton>
+            </Show>
             <Show when={model.containerTerminal()}>
               <ActionButton
                 action={createContainer}
@@ -387,7 +408,7 @@ function TerminalContent(
       >
         <div class="otk-terminal-screen">
           <Show
-            when={model.terminals.listState === "items"}
+            when={listState() === "items"}
             fallback={
               <div class="otk-terminal-empty-body">
                 <PaneState>
@@ -401,8 +422,7 @@ function TerminalContent(
                       }
                     >
                       <Show
-                        when={model.terminals.listState === "empty" &&
-                          !model.state.creating}
+                        when={listState() === "empty"}
                         fallback={
                           <Show when={!model.terminals.state.error}>
                             <ProgressStatus
@@ -419,6 +439,7 @@ function TerminalContent(
                         <ActionButton
                           action={create}
                           class="otk-terminal-empty-action"
+                          ref={(element) => emptyCreate = element}
                           pendingLabel="Opening terminal..."
                         >
                           <PlusIcon />
