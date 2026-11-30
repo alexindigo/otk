@@ -7,6 +7,7 @@ import {
   notificationFailure,
   sessionComposerFeedback,
   sessionFailure,
+  sessionFailurePlacement,
 } from "../failure-features.ts";
 import { NotificationTriggers } from "../notification-triggers.ts";
 import type { Note } from "../notifications.ts";
@@ -29,6 +30,83 @@ const value: PublicFailure = {
   },
 };
 const hasRecord = (id: string) => id === "record-one" || id === "record-two";
+Deno.test("session failure placement keeps operation errors and gaps out of duplicate inline slots", () => {
+  const target = { sidecarId: "server", sessionID: "opcv1-ses_one" };
+  const native = {
+    ...value,
+    code: "native.execution",
+    diagnosticID: "native",
+    facts: { ...value.facts, origin: undefined, target },
+  };
+  const observation = (
+    failure: PublicFailure,
+    source: "event" | "http" = "event",
+  ) => ({
+    id: failure.diagnosticID,
+    message: "Native failure",
+    failure,
+    source,
+  });
+  const pageFailure = {
+    kind: "error",
+    text: "Native page read failed",
+  } as const;
+  const pending = { kind: "pending", text: "Reading the session" } as const;
+  const fixture = {
+    target,
+    diagnostics: {
+      revision: 2,
+      observations: [
+        observation({
+          ...native,
+          facts: { ...native.facts, target: { ...target, sidecarId: "other" } },
+        }),
+        observation({ ...native, diagnosticID: "from-send" }),
+        observation(native, "http"),
+        observation(native),
+      ],
+    },
+    local: pending,
+    transcript: {
+      messageIDs: ["record-one"],
+      gaps: [{ failure: pageFailure }],
+    },
+    pageFailure,
+    delivery: {
+      ownsFailure: (id: string) => id === "from-send",
+      state: { receipts: [] },
+    },
+  };
+  const result = sessionFailurePlacement(fixture);
+  assertEquals(result.target, target);
+  assertEquals(result.composerProgress, pending.text);
+  assertEquals(result.takeoverFeedback, pending);
+  assertEquals(result.composerRecord, undefined);
+  assertEquals(
+    result.sessionRecord?.feedback.failure?.value.diagnosticID,
+    "native",
+  );
+  assertEquals(
+    result.sessionRecord?.feedback.failure?.reference?.messageID,
+    "record-one",
+  );
+  assertEquals(result.earlierPage, undefined);
+  assertEquals(result.emptyPage, undefined);
+
+  const elsewhere = sessionFailurePlacement({
+    ...fixture,
+    diagnostics: {
+      ...fixture.diagnostics,
+      observations: fixture.diagnostics.observations.slice(0, -1),
+    },
+    transcript: { ...fixture.transcript, gaps: [] },
+    local: pageFailure,
+  });
+  assertEquals(elsewhere.sessionRecord, undefined);
+  assertEquals(elsewhere.takeoverFeedback, undefined);
+  assertEquals(elsewhere.earlierPage?.kind, "info");
+});
+
 Deno.test("retained composer feedback is a displayed current target projection, never a phantom or replacement for local feedback", () => {
   const view = { sidecarId: "server", sessionID: "opcv1-ses_one" };
   const observation = {

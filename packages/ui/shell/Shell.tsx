@@ -117,6 +117,7 @@ import { SessionProvider } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { ComposerDockHost } from "../registries/shell.ts";
 import { sessionPorts } from "./session-ports.ts";
+import { bindSessionPresentation } from "../state/session-presentation.ts";
 import { ShellProvider } from "./context.tsx";
 import ContextMenu from "../components/ContextMenu.tsx";
 import type { SessionContextTarget } from "../features/session-context.ts";
@@ -1192,179 +1193,197 @@ export default function Shell(
                               </Show>
                             }
                           >
-                            {(target) => (
-                              <Show
-                                when={session.state.view !== "deleted" &&
-                                  session.state.catalogReady !== false}
-                                fallback={
-                                  <Show when={session.state.deleted}>
-                                    {(entry) => (
-                                      <DeletedSession
-                                        title={entry().title}
-                                        ref={contextTarget(() => ({
-                                          kind: "session",
-                                          area: true,
-                                          data: {
-                                            ...target,
-                                            title: entry().title,
-                                            directory: entry().directory,
-                                          },
-                                        }))}
-                                        notice={`${
-                                          entry().deleted?.how === "otk"
-                                            ? "Deleted through OTK"
-                                            : "Deleted from the agent service"
-                                        } on ${
-                                          clockTitle(entry().deleted!.at)
-                                        }`}
-                                        facts={deletedFacts(
-                                          entry(),
-                                          toggles.state.prefs.showCost,
-                                          clockTitle,
-                                        )}
-                                        retained={guard.retained()}
-                                        draft={draft()}
-                                        recoveries={deletedRecoveries(target)}
-                                        draftNotice={draft().input ||
-                                            draft().chips.length ||
-                                            draft().editor
-                                          ? "Your unsent draft is retained. This session can no longer receive messages."
-                                          : undefined}
-                                        copy={() =>
-                                          void commands.run(
-                                            "session.title.copy",
-                                            {
+                            {(target) => {
+                              const ports = sessionPorts({
+                                target,
+                                resources,
+                                actions,
+                                session,
+                                guard,
+                                liveClock,
+                                prefs: () => toggles.state.prefs,
+                                tabs: () => {
+                                  const owner = project();
+                                  return owner ? tabsFor(owner) : undefined;
+                                },
+                              });
+                              const presentation = bindSessionPresentation({
+                                rollback: revert,
+                                history: branchHistory,
+                                feedback: ports.feedback,
+                                retry: () => commands.run("session.retry"),
+                                failures: () => ({
+                                  target: {
+                                    ...target,
+                                    directory: info()?.directory,
+                                    label: info()?.title,
+                                  },
+                                  diagnostics: session.state.content.errorState,
+                                  transcript: session.transcript?.state ??
+                                    { messageIDs: [] },
+                                  pageFailure: session.state.error,
+                                  delivery: ports.delivery,
+                                }),
+                              });
+                              return (
+                                <Show
+                                  when={session.state.view !== "deleted" &&
+                                    session.state.catalogReady !== false}
+                                  fallback={
+                                    <Show when={session.state.deleted}>
+                                      {(entry) => (
+                                        <DeletedSession
+                                          title={entry().title}
+                                          ref={contextTarget(() => ({
+                                            kind: "session",
+                                            area: true,
+                                            data: {
                                               ...target,
                                               title: entry().title,
                                               directory: entry().directory,
                                             },
-                                          ).catch(fail)}
-                                        close={() =>
-                                          void commands.run("session.close")
-                                            .catch(
-                                              fail,
-                                            )}
-                                      />
-                                    )}
-                                  </Show>
-                                }
-                              >
-                                <SessionProvider
-                                  ports={sessionPorts({
-                                    target,
-                                    resources,
-                                    actions,
-                                    session,
-                                    guard,
-                                    liveClock,
-                                    prefs: () => toggles.state.prefs,
-                                    tabs: () => {
-                                      const owner = project();
-                                      return owner ? tabsFor(owner) : undefined;
-                                    },
-                                  })}
-                                >
-                                  <SessionView
-                                    dockHost={dockHost}
-                                    initialLoad={initialLoad()}
-                                    presence={session.state.presence}
-                                    projectLabel={project() &&
-                                      resources.checkoutLabel(
-                                        project()!.sidecarId,
-                                        project()!.directory,
+                                          }))}
+                                          notice={`${
+                                            entry().deleted?.how === "otk"
+                                              ? "Deleted through OTK"
+                                              : "Deleted from the agent service"
+                                          } on ${
+                                            clockTitle(entry().deleted!.at)
+                                          }`}
+                                          facts={deletedFacts(
+                                            entry(),
+                                            toggles.state.prefs.showCost,
+                                            clockTitle,
+                                          )}
+                                          retained={guard.retained()}
+                                          draft={draft()}
+                                          recoveries={deletedRecoveries(target)}
+                                          draftNotice={draft().input ||
+                                              draft().chips.length ||
+                                              draft().editor
+                                            ? "Your unsent draft is retained. This session can no longer receive messages."
+                                            : undefined}
+                                          copy={() =>
+                                            void commands.run(
+                                              "session.title.copy",
+                                              {
+                                                ...target,
+                                                title: entry().title,
+                                                directory: entry().directory,
+                                              },
+                                            ).catch(fail)}
+                                          close={() =>
+                                            void commands.run("session.close")
+                                              .catch(
+                                                fail,
+                                              )}
+                                        />
                                       )}
-                                    work={work}
-                                    sidecarId={target.sidecarId}
-                                    revert={session.state.content.revert}
-                                    rollback={revert}
-                                    branchHistory={branchHistory}
-                                    strip={revert.strip(session.state.content)}
-                                    busy={sessionRunning(
-                                      resources.inbox(target.sidecarId)
-                                        .entities,
-                                      entityKey("session", target.sessionID),
-                                    )}
-                                    child={!!target.rootID ||
-                                      !!info()?.parentID}
-                                    onOpenChild={(id) =>
-                                      void commands.run("session.child", id)
-                                        .catch(
-                                          fail,
+                                    </Show>
+                                  }
+                                >
+                                  <SessionProvider ports={ports}>
+                                    <SessionView
+                                      dockHost={dockHost}
+                                      initialLoad={initialLoad()}
+                                      presence={session.state.presence}
+                                      projectLabel={project() &&
+                                        resources.checkoutLabel(
+                                          project()!.sidecarId,
+                                          project()!.directory,
                                         )}
-                                    permissions={session.state.content
-                                      .permissions}
-                                    prefs={toggles.state.prefs}
-                                    info={info()}
-                                    label={selectedSidecar()?.label || "Server"}
-                                    transcript={session.transcript}
-                                    latestPrompt={session.state.latestPrompt}
-                                    continuity={session.state.continuity}
-                                    usageOwner={session.usage}
-                                    entry={actions.selectedEntry()}
-                                    openUsage={resources.declares(
+                                      work={work}
+                                      sidecarId={target.sidecarId}
+                                      revert={session.state.content.revert}
+                                      rollback={revert}
+                                      presentation={presentation}
+                                      branchHistory={branchHistory}
+                                      strip={revert.strip(
+                                        session.state.content,
+                                      )}
+                                      busy={sessionRunning(
+                                        resources.inbox(target.sidecarId)
+                                          .entities,
+                                        entityKey("session", target.sessionID),
+                                      )}
+                                      child={!!target.rootID ||
+                                        !!info()?.parentID}
+                                      onOpenChild={(id) =>
+                                        void commands.run("session.child", id)
+                                          .catch(
+                                            fail,
+                                          )}
+                                      permissions={session.state.content
+                                        .permissions}
+                                      prefs={toggles.state.prefs}
+                                      info={info()}
+                                      label={selectedSidecar()?.label ||
+                                        "Server"}
+                                      transcript={session.transcript}
+                                      latestPrompt={session.state.latestPrompt}
+                                      continuity={session.state.continuity}
+                                      usageOwner={session.usage}
+                                      entry={actions.selectedEntry()}
+                                      openUsage={resources.declares(
+                                          target.sidecarId,
+                                          "usage",
+                                          target.sessionID,
+                                        ) &&
+                                          actions.eligibility(target).live
+                                        ? (turnID) => {
+                                          const turn = { ...target, turnID };
+                                          const release = session.usage.retain(
+                                            turn,
+                                          );
+                                          void session.usage.load(turn);
+                                          return release;
+                                        }
+                                        : undefined}
+                                      usageError={(turnID) =>
+                                        session.usage.error({
+                                          ...target,
+                                          turnID,
+                                        })}
+                                      catalog={session.models?.state.value}
+                                      loading={session.state.loading}
+                                      paging={session.state.paging}
+                                      exhausted={session.state.exhausted}
+                                      draft={draft()}
+                                      composerSuspended={composerSuspended(
+                                        target,
+                                      )}
+                                      connected={resources.linked(
                                         target.sidecarId,
-                                        "usage",
                                         target.sessionID,
-                                      ) &&
-                                        actions.eligibility(target).live
-                                      ? (turnID) => {
-                                        const turn = { ...target, turnID };
-                                        const release = session.usage.retain(
-                                          turn,
-                                        );
-                                        void session.usage.load(turn);
-                                        return release;
-                                      }
-                                      : undefined}
-                                    usageError={(turnID) =>
-                                      session.usage.error({
-                                        ...target,
-                                        turnID,
-                                      })}
-                                    catalog={session.models?.state.value}
-                                    loading={session.state.loading}
-                                    paging={session.state.paging}
-                                    exhausted={session.state.exhausted}
-                                    error={session.state.error}
-                                    diagnostics={session.state.content
-                                      .errorState}
-                                    draft={draft()}
-                                    composerSuspended={composerSuspended(
-                                      target,
-                                    )}
-                                    connected={resources.linked(
-                                      target.sidecarId,
-                                      target.sessionID,
-                                    )}
-                                    onOlder={() =>
-                                      commands.run("session.older")}
-                                    onRetry={() =>
-                                      commands.run("session.retry")}
-                                    onDraft={drafts.writer(draftKey())}
-                                    captureSend={(draft) =>
-                                      drafts.captureSend(draftKey(), draft)}
-                                    onPrompt={(
-                                      parts,
-                                      _mode,
-                                      selection,
-                                      capture,
-                                      mode,
-                                    ) =>
-                                      actions.prompt(
+                                      )}
+                                      onOlder={() =>
+                                        commands.run("session.older")}
+                                      onDraft={drafts.writer(draftKey())}
+                                      captureSend={(draft) =>
+                                        drafts.captureSend(draftKey(), draft)}
+                                      onPrompt={(
                                         parts,
+                                        _mode,
                                         selection,
                                         capture,
                                         mode,
-                                        target,
-                                      ).then(() => {})}
-                                    activity={() => actions.activity(target)}
-                                    deliveryVerdict={(input) =>
-                                      actions.deliveryVerdict(target, input)}
-                                    onStop={() => actions.stop(target)}
-                                  />
-                                </SessionProvider>
-                              </Show>
-                            )}
+                                      ) =>
+                                        actions.prompt(
+                                          parts,
+                                          selection,
+                                          capture,
+                                          mode,
+                                          target,
+                                        ).then(() => {})}
+                                      activity={() => actions.activity(target)}
+                                      deliveryVerdict={(input) =>
+                                        actions.deliveryVerdict(target, input)}
+                                      onStop={() => actions.stop(target)}
+                                    />
+                                  </SessionProvider>
+                                </Show>
+                              );
+                            }}
                           </Show>
                         </Show>
                       </Show>
@@ -1535,11 +1554,12 @@ export default function Shell(
                     sidecars.state.list.find((entry) => entry.id === id)}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
-                  onMore={() => void saveLayout({
-                    rightCollapsed: false,
-                    rightView: "sessions",
-                  })
-                    .catch(fail)}
+                  onMore={() =>
+                    void saveLayout({
+                      rightCollapsed: false,
+                      rightView: "sessions",
+                    })
+                      .catch(fail)}
                 />
               </Portal>
             </Show>

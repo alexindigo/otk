@@ -27,11 +27,7 @@ import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
-import {
-  draftHasInput,
-  recordKindDisclosure,
-  sessionComposerFeedback,
-} from "@otk/client";
+import { draftHasInput, recordKindDisclosure } from "@otk/client";
 import { activeProgressRecord } from "@otk/client";
 import { PathProvider } from "./PathProvider.tsx";
 import Prompt from "./Prompt.tsx";
@@ -45,14 +41,13 @@ import DraftRecoveryNotice from "./DraftRecoveryNotice.tsx";
 import PaneState from "./PaneState.tsx";
 import PaneHero from "./PaneHero.tsx";
 import { metaList } from "./ChromeMeta.tsx";
-import { bindFeedback } from "../state/feedback.ts";
+import type { SessionPresentation } from "../state/session-presentation.ts";
 import { useSessionPorts } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { ComposerDockHost } from "../registries/shell.ts";
 import { workOpenAction, workOpenTarget } from "../features/work.tsx";
 import type { ShellWork } from "../state/shell.ts";
 import SessionError from "./SessionError.tsx";
-import type { SessionErrorState } from "@otk/protocol";
 import {
   createRevertRecordProjection,
   createTranscriptInteraction,
@@ -62,7 +57,6 @@ import {
   replyKey,
   RequestFailure,
   revertFlowBoundary,
-  revertPresentation,
   revertRecordKey,
   savedBranchMatches,
   sessionResult,
@@ -137,8 +131,7 @@ export default function SessionView(props: {
   continuity?: "loading" | "ready" | "missing";
   paging: boolean;
   exhausted: boolean;
-  error?: string | FailureValue;
-  diagnostics?: SessionErrorState;
+  presentation: SessionPresentation;
   draft: Draft;
   composerSuspended?: boolean;
   connected: boolean;
@@ -154,7 +147,6 @@ export default function SessionView(props: {
   strip?: import("@otk/client").RevertStrip;
   busy: boolean;
   onOlder(): Promise<void>;
-  onRetry(): Promise<void>;
   onDraft(value: DraftChange): Draft;
   captureSend?: PromptProps["captureSend"];
   draftRecoveries?: readonly import("@otk/client").DraftRecovery[];
@@ -174,15 +166,8 @@ export default function SessionView(props: {
     return !!host && docks().some((dock) => dock.visible(sessionPorts, host));
   });
   const blank = () => props.presence === "empty" && !auxiliaryVisible();
-  const feedbackOwner = sessionPorts?.feedback;
-  const requestFeedback = bindFeedback(() => feedbackOwner);
-  const rollbackPresentation = createMemo(() =>
-    revertPresentation(
-      props.rollback?.state ?? {},
-      requestFeedback(),
-      props.branchHistory?.state,
-    )
-  );
+  const rollbackPresentation = () => props.presentation.rollback();
+  const failures = () => props.presentation.failures();
   const failureTarget = () => ({
     sidecarId: props.sidecarId,
     sessionID: props.info?.id,
@@ -214,42 +199,7 @@ export default function SessionView(props: {
   const projection = () => props.transcript?.state ?? fallback();
   const messageIDs = createMemo(() => new Set(projection().messageIDs));
   const hasRecord = (id: string) => messageIDs().has(id);
-  const diagnostics = createMemo(() => {
-    const state = props.diagnostics;
-    const delivery = sessionPorts?.delivery;
-    if (!state || !delivery) return state;
-    const observations = state.observations.filter(({ failure }) =>
-      !failure || !delivery.ownsFailure(failure.diagnosticID)
-    );
-    return observations.length === state.observations.length
-      ? state
-      : { ...state, observations };
-  });
-  const feedback = createMemo(() => {
-    const value = rollbackPresentation().feedback;
-    const state = diagnostics();
-    const native = state?.observations.filter((observation) => {
-      const source = observation.failure?.facts?.record?.messageID;
-      if (observation.source === "http") return false;
-      return observation.failure?.code === "native.execution" ||
-        observation.source === "event" && !!source;
-    });
-    return sessionComposerFeedback(
-      state && { ...state, observations: native! },
-      failureTarget(),
-      value?.failure || value?.kind === "error" ? undefined : value,
-      hasRecord,
-    );
-  });
   const rollbackState = () => rollbackPresentation().recordState;
-  const composerStatus = () => {
-    const current = feedback();
-    return current?.kind === "pending" || current?.kind === "connection"
-      ? current
-      : undefined;
-  };
-  const recordFeedback = () => composerStatus() ? undefined : feedback();
-  const composerProgress = () => composerStatus()?.text;
   const revertRecords = createRevertRecordProjection();
   const displayedRecords = createMemo(() =>
     revertRecords(projection(), rollbackState())
@@ -460,7 +410,7 @@ export default function SessionView(props: {
     props.loading || props.paging ||
     props.continuity === "loading" || props.continuity === "missing";
   const noticed = () =>
-    !!recordFeedback() ||
+    !!failures().composerRecord ||
     !!props.draftRecoveries?.length ||
     rollbackPresentation().noticeRecovery ||
     !!props.branchHistory?.state.choice ||
@@ -480,7 +430,11 @@ export default function SessionView(props: {
           </>
         )}
       </Show>
-      <Show when={takeover ? feedback() : recordFeedback()}>
+      <Show
+        when={takeover
+          ? failures().takeoverFeedback
+          : failures().composerRecord}
+      >
         {(value) => (
           <OperationFeedback
             feedback={value()}
@@ -498,7 +452,7 @@ export default function SessionView(props: {
   const composerNotice = () => notice();
   const takeoverNotice = () => notice(true);
   const older = ownedAction("session.page", () => props.onOlder());
-  const retry = ownedAction("session.refetch", () => props.onRetry());
+  const retry = () => props.presentation.retry();
   let list!: HTMLDivElement, flow!: HTMLDivElement;
   let following: ReturnType<typeof followViewport> | undefined;
   const [geometry, setGeometry] = createSignal<ViewportSnapshot>();
@@ -827,23 +781,8 @@ export default function SessionView(props: {
                       })),
                     ]}
                   >
-                    <Show
-                      when={!count() &&
-                        !sessionPorts?.delivery?.state.receipts.length &&
-                        props.error}
-                    >
-                      <PaneState
-                        feedback={{
-                          kind: "info",
-                          text: "Messages unavailable",
-                          action: {
-                            label: "Retry messages",
-                            description:
-                              "Missing messages - retry loading the conversation.",
-                            run: () => void retry(),
-                          },
-                        }}
-                      />
+                    <Show when={failures().emptyPage}>
+                      {(feedback) => <PaneState feedback={feedback()} />}
                     </Show>
                     <Show when={props.initialLoad}>
                       {(readout) => (
@@ -884,29 +823,11 @@ export default function SessionView(props: {
                           Load older messages
                         </button>
                       </Show>
-                      <Show
-                        when={props.error && !!count() &&
-                          !gaps()?.some((gap) => gap.failure === props.error)}
-                      >
-                        <PaneState
-                          feedback={{
-                            kind: "info",
-                            text: "Messages unavailable",
-                            action: {
-                              label: "Retry messages",
-                              description:
-                                "Earlier messages - retry loading the previous page of this conversation.",
-                              run: () => void retry(),
-                            },
-                          }}
-                        />
+                      <Show when={failures().earlierPage}>
+                        {(feedback) => <PaneState feedback={feedback()} />}
                       </Show>
                       <SessionError
-                        state={diagnostics()}
-                        target={failureTarget()}
-                        diagnosticID={feedback()?.diagnosticID}
-                        composer={feedback()}
-                        hasRecord={hasRecord}
+                        record={failures().sessionRecord}
                         onReveal={(messageID) =>
                           void reveal({ messageID }).catch((cause) =>
                             revealFailure(cause)
@@ -1227,7 +1148,7 @@ export default function SessionView(props: {
               focusNotice={() => noticeControl?.focus()}
               suspended={props.composerSuspended}
               notice={noticed() ? composerNotice : undefined}
-              takeoverNotice={noticed() || !!feedback()
+              takeoverNotice={noticed() || !!failures().takeoverFeedback
                 ? takeoverNotice
                 : undefined}
             >
@@ -1248,7 +1169,7 @@ export default function SessionView(props: {
                       captureSend={props.captureSend}
                       onSubmit={props.onPrompt}
                       onStop={props.onStop}
-                      progress={composerProgress}
+                      progress={() => failures().composerProgress}
                     />
                   </div>
                 </div>
