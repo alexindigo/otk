@@ -6,6 +6,7 @@ import { inFlowNotices } from "./state-lint-notices.ts";
 import { collectionSummaries } from "./state-lint-collection.ts";
 import { editorPlaceholders } from "./state-lint-placeholder.ts";
 import { visuals } from "./state-lint-visuals.ts";
+import { catalogAdmission } from "./state-lint-catalog.ts";
 import { taskNavigationContract } from "./state-lint-task-navigation.ts";
 import {
   layoutEffect,
@@ -34,6 +35,7 @@ const rules = {
   S11: "no-editable-placeholder-content",
   S12: "no-split-collection-summary",
   S13: "no-unbound-visual",
+  S16: "resource-admission-needs-value",
   S17: "task-navigation-binds-membership",
   S18: "one-captured-task-intent",
 } as const;
@@ -789,6 +791,19 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
   );
   return [...files.values()].flatMap((file) => {
     const findings = isViewSource(file.path) ? scan(file, styles) : [];
+    catalogAdmission(file, (node, operation) => {
+      const { line, column } = node.loc!.start;
+      findings.push({
+        path: file.path,
+        line,
+        column: column + 1,
+        rule: "S16",
+        message:
+          "Admit choices only from a tagged owner publication carrying usable values.",
+        operation,
+        owner: "catalog owner",
+      });
+    });
     collectionSummaries(file, (node, operation) =>
       findings.push({
         path: file.path,
@@ -869,6 +884,7 @@ export function report(
     S11: 0,
     S12: 0,
     S13: 0,
+    S16: 0,
     S17: 0,
     S18: 0,
   });
@@ -922,7 +938,7 @@ export function render(
 export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
   diagnostics.some(({ rule }) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
-      rule === "S13" || rule === "S17" || rule === "S18" ||
+      rule === "S13" || rule === "S16" || rule === "S17" || rule === "S18" ||
       rule !== "S10" && current === "fail"
     )
     ? 1

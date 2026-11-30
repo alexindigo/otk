@@ -355,8 +355,8 @@ staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
 including plain feature helpers and their direct re-exports. Tests, declaration
 files and generated/vendor artifacts are not view consumers. The checked-in
 `mode` is `report` for rollout: findings are not exemptions or a saved baseline.
-Parse and inventory failures and S8/S9/S11/S12/S13 findings are errors in both
-modes.
+Parse and inventory failures and S8/S9/S11/S12/S13/S16 findings are errors in
+both modes.
 
 The seven checks cover copied domain state, raw evidence, event-driven mutation,
 duplicated semantic derivation, unmanaged layout, unmanaged browser lifetimes,
@@ -402,6 +402,13 @@ published snapshot. A full count can accompany its paged rows in that snapshot;
 another selector, query or scope is not the same snapshot. This lexical check
 follows immutable aliases and local accessors. The fixtures include the old
 Discovered tab's independent directory count and empty session membership.
+
+S16 (`resource-admission-needs-value`) blocks in both modes. Directory and
+standalone catalog producers must use tagged state, not independent availability
+flags. Composer picker and command sinks consume admitted choices, not a header,
+capability flag or raw cached rows. The reject fixtures cover both producer
+paths and an aliased picker bypass. Runtime tests cover scoped replacement and
+actual first paint.
 
 S13 (`no-unbound-visual`) blocks in both modes. Reachability rails, connection
 lamps, the Work extent, composer links and boundary detail affordances need
