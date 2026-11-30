@@ -81,6 +81,12 @@ the merge gate adds only the listed specs. Changing those edges checks the
 affected specs, not the whole area. The architecture suite checks live paths and
 requires composer coverage for the catalog readers, connection and roster.
 
+The architecture suite also checks statically named RPCs in test calls, request
+frames, and wire intercepts against server registrations. It catches removed
+names even when a fixture uses an untyped frame. A method still registered for
+other callers is not a registry error: owner-to-spec edges select the browser
+witnesses that verify which intent the UI actually sends.
+
 ### Install the state ownership hook
 
 On Ark or a Linux laptop, from a checkout that contains the hook, run

@@ -204,6 +204,34 @@
         "tests/browser/behavior/composer/prompt-toolbar.spec.ts",
         "tests/browser/behavior/composer/send-queue.spec.ts"
       ]
+    },
+    {
+      "area": "sessions",
+      "owners": [
+        "core/features/inbox.ts",
+        "core/features/task-create.ts",
+        "packages/client/task-actions.ts",
+        "packages/client/task-navigation.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/sessions/task-create.spec.ts",
+        "tests/browser/behavior/sessions/task-members.spec.ts"
+      ]
+    },
+    {
+      "area": "transport",
+      "owners": [
+        "core/features/inbox.ts",
+        "core/features/task-create.ts",
+        "packages/client/task-actions.ts",
+        "packages/client/task-navigation.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/transport/operation-error-toasts.spec.ts",
+        "tests/browser/behavior/transport/ownership.spec.ts",
+        "tests/browser/behavior/transport/readiness.spec.ts",
+        "tests/browser/contracts/transport/feedback.spec.ts"
+      ]
     }
   ],
   "rules": [

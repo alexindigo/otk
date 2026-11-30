@@ -159,7 +159,7 @@ test.describe("long task", () => {
     expect((await state.observe<{ calls: number }>()).calls).toBe(1);
     expect(
       frames.sent.filter(({ frame }) =>
-        frame.t === "request" && frame.method === "tasks.create"
+        frame.t === "request" && frame.method === "tasks.createSession"
       ),
     ).toHaveLength(1);
     await info.attach("elapsed-task-contract", {
