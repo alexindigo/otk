@@ -834,7 +834,7 @@ for (const width of [1280, 800]) {
     const held = await state.queue([answer], "held");
     const row = page.locator(".otk-prompt-actions");
     const primary = row.locator("[data-primary-action]");
-    const steer = row.getByRole("button", { name: "Steer", exact: true });
+    const steer = page.getByRole("button", { name: "Steer", exact: true });
     const canSteer = state.controller.info!.version === "2.2.6";
     const draft = "Keep this follow-up in the draft.";
     const geometry = () =>
@@ -882,10 +882,10 @@ for (const width of [1280, 800]) {
       await input(page).fill(draft);
       await expect(primary).toHaveAccessibleName("Send");
       await expect(steer).toHaveCount(canSteer ? 1 : 0);
+      if (canSteer) await expect(steer).toBeEnabled();
       await expect.poll(async () => (await geometry()).offRow).toEqual([]);
       expect((await geometry()).hitsPrimary).toBe(true);
       await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
-
       await input(page).fill("");
       await expect(primary).toHaveAccessibleName("Stop");
       await expect(steer).toHaveCount(0);
@@ -894,11 +894,22 @@ for (const width of [1280, 800]) {
       await input(page).fill(draft);
       await expect(primary).toHaveAccessibleName("Send");
       await expect(steer).toHaveCount(canSteer ? 1 : 0);
+      // Keep the same populated pane and draft across the run edge. An empty
+      // session has its own centered composer layout, unrelated to Steer.
+      const activeSend = (await geometry()).primary;
       await state.release(held.gate);
       released = true;
       await settledNativeReply(state, id, answer);
       await expect(steer).toHaveCount(0);
       await expect(primary).toBeEnabled();
+      await expect(primary).toHaveAccessibleName("Send");
+      await expect.poll(async () =>
+        Math.max(
+          ...(await geometry()).primary.map((value, index) =>
+            Math.abs(value - activeSend[index]!)
+          ),
+        )
+      ).toBeLessThanOrEqual(0.5);
       await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
     } finally {
       if (!released) await state.release(held.gate);

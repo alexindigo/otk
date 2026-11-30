@@ -18,6 +18,7 @@ import {
 } from "@otk/protocol";
 import {
   ActionButton,
+  bindSessionPresentation,
   browserThemeEnvironment,
   Code,
   CommandProvider,
@@ -319,6 +320,13 @@ function ChildNavigation(): Element {
       <SessionProvider ports={ports}>
         <SessionView
           label="Consumer session"
+          presentation={bindSessionPresentation({
+            retry: () => Promise.resolve(),
+            failures: () => ({
+              target: { sidecarId: "local", sessionID: "root" },
+              transcript: { messageIDs: ["record-1", "record-2"] },
+            }),
+          })}
           prefs={{ ...DEFAULT_PREFS, expandRecords: true }}
           messages={[1, 2].map((n) => ({
             id: `record-${n}`,
@@ -346,7 +354,6 @@ function ChildNavigation(): Element {
           onPrompt={() => Promise.resolve()}
           onStop={() => Promise.resolve()}
           onOlder={() => Promise.resolve()}
-          onRetry={() => Promise.resolve()}
           connected
           exhausted
           loading={false}
