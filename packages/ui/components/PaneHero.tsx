@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Element, Show } from "solid-js";
+import type { Element } from "solid-js";
 import { DotSignal } from "./LiveLink.tsx";
 import "./PaneHero.css" with { type: "text" };
 
@@ -12,13 +12,9 @@ export default function PaneHero(props: {
 }): Element {
   return (
     <div class="otk-pane-hero" data-signal={props.signal}>
-      <Show when={props.context}>
-        {(context) => (
-          <p class="otk-pane-hero-context otk-control-label" title={context()}>
-            {context()}
-          </p>
-        )}
-      </Show>
+      <p class="otk-pane-hero-context otk-control-label" title={props.context}>
+        {props.context}
+      </p>
       <h1 class="otk-pane-hero-title otk-control-label" title={props.title}>
         {props.title}
       </h1>
