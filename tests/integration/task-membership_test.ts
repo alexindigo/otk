@@ -1,11 +1,160 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { test } from "../support/resources.ts";
-import { assertEquals, assertRejects } from "@std/assert";
+import { resources, test } from "../support/resources.ts";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { createTaskActions, RequestFailure } from "@otk/client";
-import type { TaskRecord } from "@otk/protocol";
+import type {
+  RequestRef,
+  RpcResult,
+  ServerFrame,
+  TaskRecord,
+} from "@otk/protocol";
 import { fixture } from "../support/config.ts";
 import { inboxBrowserFixture } from "../support/inbox-browser.ts";
 import { WsClient } from "../support/ws-client.ts";
+import { nativeBehavior, nativeDiscovery } from "../support/native-testing.ts";
+import { SidecarTest } from "../support/sidecar.ts";
+import { serve } from "../support/http.ts";
+
+test("create-in-task exact pending root survives held native HTTP and restart", async () => {
+  const { oc } = await nativeBehavior();
+  const first = await oc.createSession("Original member");
+  const nativeCreated = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  let creates = 0;
+  const v2 = oc.kind === "opencode-v2-server";
+  const proxy = serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (request) => {
+      const url = new URL(request.url);
+      const response = await fetch(
+        new Request(oc.url + url.pathname + url.search, request),
+      );
+      if (
+        request.method !== "POST" ||
+        url.pathname !== (v2 ? "/api/session" : "/session")
+      ) return response;
+      creates++;
+      const bytes = await response.arrayBuffer();
+      assert(response.ok, new TextDecoder().decode(bytes));
+      const result = JSON.parse(new TextDecoder().decode(bytes));
+      const id = v2 ? result.data.id : result.id;
+      assertEquals(
+        typeof (v2 ? result.data : result).metadata?.["otk.task-create"],
+        v2 ? "undefined" : "string",
+      );
+      nativeCreated.resolve(`${v2 ? "opcv2" : "opcv1"}-${id}`);
+      await release.promise;
+      return new Response(bytes, {
+        status: response.status,
+        headers: response.headers,
+      });
+    },
+  );
+  resources().defer("native create response proxy", () => proxy.shutdown());
+  const url = `http://127.0.0.1:${proxy.addr.port}`;
+  const app = await SidecarTest.start({
+    root: oc.root,
+    directory: oc.directory,
+    db: oc.db,
+    url,
+    kind: oc.kind,
+    discoveryEnv: await nativeDiscovery(oc, url),
+  });
+  const open = async () => {
+    const c = new WsClient(app.url);
+    c.lease({ directory: oc.directory, crumbs: [], rows: [] });
+    await c.connect();
+    return c;
+  };
+  let c = await open();
+  const roots = (frame: ServerFrame): string[] => {
+    const entities = frame.t === "inbox.snapshot"
+      ? Object.values(frame.inbox.entities ?? {})
+      : frame.t === "inbox.patch"
+      ? frame.ops.flatMap((op) => op.op === "entity.upsert" ? [op.value] : [])
+      : [];
+    return entities.flatMap((entity) =>
+      entity.discovered?.roster?.map(({ id }) => id) ?? []
+    );
+  };
+  try {
+    const task = await c.rpc<TaskRecord>("tasks.create", {
+      directory: oc.directory,
+      name: "Editor",
+      sessions: [first.id],
+    });
+    const welcome = c.frames.find((frame) => frame.t === "welcome");
+    assert(welcome?.t === "welcome");
+    const ref: RequestRef = {
+      id: crypto.randomUUID(),
+      key: crypto.randomUUID(),
+      clientID: crypto.randomUUID(),
+      window: welcome.requests.window.id,
+    };
+    const params = { taskID: task.id };
+    c.send({ t: "request", ref, method: "tasks.createSession", params });
+    const placedID = await nativeCreated.promise;
+    const outside = await oc.createSession("Outside while held");
+    await c.wait((frame) => roots(frame).includes(outside.id));
+    const pending = await c.rpc<RpcResult<"tasks.destination">>(
+      "tasks.destination",
+      { sessionID: placedID },
+    );
+    assertEquals(pending?.hierarchy.membership?.kind, "pending");
+    assert(!c.frames.some((frame) => roots(frame).includes(placedID)));
+    await c.close();
+    await app.restart();
+    c = await open();
+    c.send({
+      t: "request",
+      ref: { ...ref, id: crypto.randomUUID() },
+      method: "tasks.createSession",
+      params,
+    });
+    const result = await c.wait((frame) =>
+      frame.t === "request.result" && frame.ref.key === ref.key
+    );
+    assert(
+      result.t === "request.result" && result.outcome.ok,
+      JSON.stringify(result),
+    );
+    const placed = result.outcome.result as RpcResult<"tasks.createSession">;
+    assertEquals(placed.task.sessions, [first.id, placedID]);
+    assertEquals(creates, 1);
+    assert(!c.frames.some((frame) => roots(frame).includes(placedID)));
+  } finally {
+    release.resolve();
+    await c.close();
+    await app.stop();
+  }
+});
+
+test("create-in-task places and returns both roots in one operation", async () => {
+  const f = await inboxBrowserFixture(await fixture());
+  const c = new WsClient(f.url), first = f.entries[0];
+  c.lease({ directory: first.directory, crumbs: [], rows: [] });
+  try {
+    await c.connect();
+    const task = await c.rpc<TaskRecord>("tasks.create", {
+      directory: first.directory,
+      name: "Editor",
+      sessions: [first.id],
+    });
+    const result = await c.rpc<{ task: TaskRecord; session: { id: string } }>(
+      "tasks.createSession",
+      { taskID: task.id },
+    );
+    assertEquals(result.task.sessions, [first.id, result.session.id]);
+    assertEquals(result.task.id, task.id);
+    const placed = await c.rpc<TaskRecord[]>("tasks.list", {
+      directory: first.directory,
+    });
+    assertEquals(placed.find(({ id }) => id === task.id), result.task);
+  } finally {
+    await c.close();
+    await f.app.stop();
+  }
+});
 
 for (const change of ["add", "remove"]) {
   test(`captured task actions preserve concurrent ${change} from another connection`, async () => {

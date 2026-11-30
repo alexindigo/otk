@@ -33,8 +33,10 @@ export function mapSession(session: Session): ContentSession {
   };
 }
 export function mapIndex(session: Session): SessionMetadata {
+  const marker = session.metadata?.["otk.task-create"];
   return {
     id: ids.encode(session.id),
+    ...(typeof marker === "string" && { taskCreateMarker: marker }),
     parentID: session.parentID == null
       ? undefined
       : ids.encode(session.parentID),

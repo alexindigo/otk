@@ -2,7 +2,13 @@
 import type { ProjectRecord, TaskRecord } from "@otk/protocol";
 import { isSessionID } from "@otk/protocol";
 import { object, sessionID, text } from "../ws/params.ts";
-import { metadataReceipt } from "../requests/policies.ts";
+import { mappedReceipt, metadataReceipt } from "../requests/policies.ts";
+import type { RpcResult } from "@otk/protocol";
+import {
+  decodeCreatedSession,
+  encodeCreatedSession,
+  parseCreatedSession,
+} from "./session-receipts.ts";
 
 function number(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
@@ -54,6 +60,46 @@ function project(value: unknown): ProjectRecord {
   };
 }
 export const taskReceipt = metadataReceipt("task", task);
+export const pendingTaskCreate = metadataReceipt(
+  "task-create-pending",
+  (value) => {
+    const row = object(value), key = text(row, "key")!;
+    if (
+      row.kind === "identity"
+        ? !isSessionID(key)
+        : row.kind !== "marker" || !/^[0-9a-f-]{36}$/.test(key)
+    ) {
+      throw new TypeError("Invalid task create correlation");
+    }
+    return {
+      kind: row.kind as "identity" | "marker",
+      key,
+      directory: text(row, "directory")!,
+      ...(row.name === undefined ? {} : { name: text(row, "name")! }),
+      ...(row.confirmed
+        ? { confirmed: parseCreatedSession(row.confirmed) }
+        : {}),
+    };
+  },
+);
+export const placedTaskCreate = mappedReceipt<
+  "task-session-created",
+  RpcResult<"tasks.createSession">
+>(
+  "task-session-created",
+  (value) => {
+    const row = object(value);
+    return { task: task(row.task), session: parseCreatedSession(row.session) };
+  },
+  (value) => ({
+    task: value.task,
+    session: encodeCreatedSession(value.session),
+  }),
+  (value) => ({
+    task: value.task,
+    session: decodeCreatedSession(value.session),
+  }),
+);
 export const movedTaskReceipt = metadataReceipt(
   "task-move",
   (value) => value === null ? null : task(value),
