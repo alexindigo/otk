@@ -229,6 +229,11 @@ test(
           "sidebar",
         ], async () => {
           await open(parent);
+          const shield = prompt(page).getByRole("button", {
+            name: "Auto-approve",
+            exact: true,
+          });
+          if (width === 1280) await expect(shield).toBeVisible();
           const folded = prompt(page).getByRole("button", {
             name: "Next message settings",
             exact: true,
@@ -278,6 +283,7 @@ test(
             if (width === 600) {
               await state.product("layout.patch", {
                 leftCollapsed: false,
+                leftWidth: 200,
               });
             }
             await open(child);
@@ -306,6 +312,7 @@ test(
           async () => {
             await state.product("layout.patch", {
               leftCollapsed: width === 600,
+              leftWidth: 248,
               rightCollapsed: false,
               rightView: "sessions",
             });
@@ -317,6 +324,20 @@ test(
                 exact: true,
               }).first(),
             ).toBeAttached();
+            if (width === 600) {
+              // Narrow-panel admission focuses Back automatically. The
+              // canonical resting view must not catch its help mid-delay.
+              const back = page.getByRole("button", {
+                name: "Back to conversation",
+              });
+              await expect(back).toBeFocused();
+              await back.blur();
+              await expect(
+                page.getByRole("tooltip").filter({
+                  hasText: "Back to conversation",
+                }),
+              ).toBeHidden();
+            }
           },
         );
         await state.product("layout.patch", { rightCollapsed: true });
