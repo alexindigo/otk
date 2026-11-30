@@ -21,7 +21,7 @@ export function composerHeaderErrors(
       }
     }
   };
-  check("ComposerTakeovers", ".otk-composer-live-slot", {
+  check("ComposerTakeovers", ".otk-composer-live-controls", {
     display: "flex",
     gap: "var(--space-4)",
   });
