@@ -826,8 +826,9 @@ export class InboxFeature implements FrameSource {
     readonly discoveryProject?: (directory: string, active: boolean) => void,
     entityClock?: EntityStates["clock"],
     programContainers?: ProgramContainerRuntime,
+    requests?: import("@otk/store").Requests,
   ) {
-    this.#createTaskSession = taskCreate(stores.tasks, index);
+    this.#createTaskSession = taskCreate(stores.tasks, index, requests);
     this.supervision = new SessionSupervision((id) =>
       index.projectInstance(id)
     );
