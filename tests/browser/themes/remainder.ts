@@ -12,7 +12,10 @@ import { labels } from "./labels.ts";
 import { fixedContent, workReply } from "./content.ts";
 import { controlledRegion } from "../contracts/disclosure-contract.ts";
 import { readyMenuBox } from "../pages/menus.ts";
-import { expectOtkNotice } from "../pages/otk-notice.ts";
+import {
+  expectBrowserOperationDiagnostic,
+  expectOtkNotice,
+} from "../pages/otk-notice.ts";
 import { composerSettings } from "../pages/prompt-footer.ts";
 import { openWork, revealAcquired } from "../pages/transcript.ts";
 interface Inputs {
@@ -109,14 +112,11 @@ export async function remainder(
       await page.evaluate("styleTest.feedback('error')");
       // D87: operation failures belong to Notifications; local constraint
       // failures still belong to their field in the form.
-      const rejectedForm = () =>
-        expectOtkNotice(page, {
-          title: "Save task failed",
-          reason: "OTK has no further details",
-          kind: "error",
-          lifetime: "sticky",
-        });
-      const notice = await rejectedForm();
+      const notice = await expectBrowserOperationDiagnostic(
+        page,
+        "Save task failed",
+        "/secret/path",
+      );
       await expect(page.locator(".otk-form [role=alert]")).toHaveCount(0);
       expect(await bounds(page, ".otk-form")).toEqual(before);
       await expect(page.locator(".otk-form input").first()).toHaveJSProperty(
@@ -149,7 +149,12 @@ export async function remainder(
           "Alpha",
         );
         await page.evaluate(`styleTest.fieldFailure('${name}')`);
-        const rejection = await rejectedForm();
+        const rejection = await expectOtkNotice(page, {
+          title: "Save task failed",
+          reason: "OTK has no further details",
+          kind: "error",
+          lifetime: "sticky",
+        });
         // Form marks the named rejected field for accessibility; D87 keeps
         // the operation reason in the toast, not in its field feedback.
         const field = page.locator(`[name=${name}]:not([type=hidden])`);
@@ -189,14 +194,13 @@ export async function remainder(
           .toHaveCount(0);
         await shot(`public-${name}-pending-${theme.id}`);
         await page.evaluate("styleTest.settlePreference()");
-        const rejection = await expectOtkNotice(page, {
-          title: name === "theme"
+        const rejection = await expectBrowserOperationDiagnostic(
+          page,
+          name === "theme"
             ? "Saving theme failed"
             : "Saving keyboard shortcuts failed",
-          reason: "OTK has no further details",
-          kind: "error",
-          lifetime: "sticky",
-        });
+          "/secret/path",
+        );
         await expect(surface.getByRole("alert")).toHaveCount(0);
         expect(await bounds(page, selector)).toEqual(rect);
         await shot(`public-${name}-error-${theme.id}`);
@@ -244,15 +248,11 @@ export async function remainder(
       await expect(menu.getByRole("alert")).toHaveCount(0);
       await expect(menu.getByRole("menuitem")).toHaveCount(3);
       expect(await menu.boundingBox()).toEqual(box);
-      const rejection = await expectOtkNotice(page, {
-        title: "one failed",
-        reason: "OTK has no further details",
-        kind: "error",
-        lifetime: "sticky",
-        inspectDetails: async (details) => {
-          await expect(details).not.toContainText(/private SQL|\/secret\/path/);
-        },
-      });
+      const rejection = await expectBrowserOperationDiagnostic(
+        page,
+        "one failed",
+        /private SQL|\/secret\/path/,
+      );
       // Inspecting the notification Details is an outside action. Reopen the
       // menu for the paired frame after proving its original rejection state.
       await expect(menu).toHaveCount(0);
@@ -338,12 +338,11 @@ export async function remainder(
       // D87 moved the operation failure out of the row's feedback track.
       // Its owning alert must leave both the project frame and menu intact.
       await expect(menu.getByRole("alert")).toHaveCount(0);
-      const notice = await expectOtkNotice(page, {
-        title: "Mark inactive failed",
-        reason: "OTK has no further details",
-        kind: "error",
-        lifetime: "sticky",
-      });
+      const notice = await expectBrowserOperationDiagnostic(
+        page,
+        "Mark inactive failed",
+        "Project update failed",
+      );
       await expect(project.getByRole("alert")).toHaveCount(0);
       await expect(feedback).toBeEmpty();
       expect(await project.boundingBox()).toEqual(before);

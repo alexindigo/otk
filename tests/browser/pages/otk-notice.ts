@@ -59,7 +59,8 @@ export async function expectOtkNotice(page: Page, notice: {
 export async function expectBrowserOperationDiagnostic(
   page: Page,
   title: NoticeText,
-  privateCause: string,
+  privateCause: NoticeText,
+  inspectDetails?: (details: Locator) => Promise<void>,
 ) {
   const notice = await expectOtkNotice(page, {
     title,
@@ -74,6 +75,7 @@ export async function expectBrowserOperationDiagnostic(
       );
       await expect(details).not.toContainText(privateCause);
       await expect(details).not.toContainText("OTK has no further details");
+      await inspectDetails?.(details);
     },
   });
   await expect(notice.card).not.toContainText(privateCause);
