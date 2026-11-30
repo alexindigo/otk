@@ -24,13 +24,13 @@ export async function expectCurrentSessionStatus(
   await sessionStatus(page, id, status);
 }
 
-export const newSessionAction = (page: Page, scope: "task" | "project") =>
-  page.getByRole("button", {
-    name: `New session in this ${scope}`,
+// D94 places the icon-only action in this row. Its exact accessible name
+// identifies the task intent published by T1 (S18).
+export const newSessionInTask = (page: Page) =>
+  crumbRow(page).getByRole("button", {
+    name: "New session in this task",
     exact: true,
   });
-
-export const newSessionInTask = (page: Page) => newSessionAction(page, "task");
 
 export const crumbRow = (page: Page) => page.locator(".otk-breadcrumb-row");
 

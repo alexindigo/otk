@@ -22,7 +22,7 @@ import {
   assertCrumbCoverage,
   assertCrumbGeometry,
   crumbContextMeter,
-  newSessionAction,
+  newSessionInTask,
   taskCrumb,
 } from "../pages/crumbs.ts";
 import { cssLength } from "../pages/css-length.ts";
@@ -1393,17 +1393,24 @@ test(
             ).toBe(true);
             await shot(`editing-${theme.id}-600`);
             // D67 moved Subagents out of the trail. Keep the editor-blur
-            // press proof on its same-row Session action, then test the menu.
-            const sessionAction = newSessionAction(page, "project"),
+            // press proof on D94's same-row action and verify the T1 intent.
+            const sessionAction = newSessionInTask(page),
               actionBefore = await sessionAction.boundingBox(),
-              createdBefore = await page.evaluate(
-                "styleTest.createdSessions()",
+              createdBefore = await page.evaluate<number>(
+                "styleTest.createdSessions().length",
               );
             await sessionAction.click();
+            const task = facts.lists.inbox.tasks[0];
             await expect.poll(() =>
-              page.evaluate("styleTest.createdSessions()")
-            )
-              .toBe(Number(createdBefore) + 1);
+              page.evaluate(
+                `styleTest.createdSessions().slice(${createdBefore})`,
+              )
+            ).toEqual([{
+              kind: "task",
+              sidecarId: "local",
+              directory: task.directory,
+              taskID: task.id,
+            }]);
             const actionAfter = await sessionAction.boundingBox();
             for (const key of ["x", "y", "width", "height"] as const) {
               expect(Math.abs(actionAfter![key] - actionBefore![key]))
