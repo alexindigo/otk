@@ -3,7 +3,8 @@ import { promptBox } from "../../support/prompt.ts";
 import { openLatestWork } from "../../pages/transcript.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import {
   copySelection,
   wheelTranscript,
@@ -13,6 +14,77 @@ import { acquireOlderHistory } from "../../pages/history.ts";
 
 test.describe("acquired transcript", () => {
   test.use({ profile: "contract-messages-window" });
+  test("messages.earlier-page-operation-logs-the-browser-cause", {
+    tag: ["@messages", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    const socket = await wire(page);
+    const id = "tstv1-otk";
+    const older = () =>
+      socket.sent.find(({ frame }) =>
+        frame.method === "session.messages" && frame.params?.sessionID === id &&
+        !!frame.params.before
+      )?.frame.ref?.key;
+    socket.hold((frame) => {
+      const key = older();
+      return !!key && (frame.t === "load.chunk" &&
+          (frame.request as { key: string }).key === key ||
+        frame.t === "request.result" && frame.ref?.key === key);
+    });
+    // This read keeps the transcript busy, so do not wait for the usual
+    // openSession() readiness condition before returning the held result.
+    await page.goto(`${state.url}/#/local/${id}`);
+    await expect(promptBox(page)).toBeAttached();
+    await expect.poll(() =>
+      socket.held.some(({ frame }) => frame.t === "request.result")
+    ).toBe(true);
+    const result = socket.held.find(({ frame }) =>
+      frame.t === "request.result"
+    )!
+      .frame;
+    const outcome = result.outcome as {
+      ok: boolean;
+      result: { load: Record<string, unknown> };
+    };
+    expect(outcome.ok).toBe(true);
+    const diagnostic = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/api/operation-diagnostic" &&
+      response.request().headers()["x-otk-operation"] ===
+        "Loading-earlier-messages"
+    );
+    // Exercise a real local reducer refusal after successful server resolution.
+    // Do not deliver the unmodified streamed body before the refused result.
+    socket.held.splice(0);
+    socket.release();
+    socket.fault({
+      ...result,
+      outcome: {
+        ...outcome,
+        result: {
+          ...outcome.result,
+          load: { ...outcome.result.load, id: "wrong-coverage-owner" },
+        },
+      },
+    });
+    const response = await diagnostic;
+    expect(response.status()).toBe(204);
+    const headers = response.request().headers();
+    expect(decodeURIComponent(headers["x-otk-diagnostic-cause"])).toBe(
+      "Invalid message coverage",
+    );
+    const { card } = await expectOtkNotice(page, {
+      title: "Loading earlier messages failed",
+      kind: "error",
+      lifetime: "sticky",
+      inspectDetails: async (details) => {
+        await expect(details.locator("code")).toHaveText(
+          headers["x-otk-diagnostic-id"],
+        );
+        await expect(details).not.toContainText("Invalid message coverage");
+      },
+    });
+    await expect(card).not.toContainText("OTK has no further details");
+  });
+
   test("messages.timeline-window-native-selection", {
     tag: ["@messages", "@contracts"],
   }, async ({ isolatedState: state, page }) => {

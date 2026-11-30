@@ -425,6 +425,27 @@ Deno.test("S8 does not trust a counterfeit OS adapter name", () => {
   );
   assertEquals(findings.filter((d) => d.rule === "S8").length, 1);
 });
+
+Deno.test("S8 rejects sending rendered details as the operation diagnostic cause", () => {
+  const path = "packages/ui/shell/notifications.ts";
+  const source = `
+    import { reportOperationDiagnostic as send } from "@otk/client";
+    import type { OperationReport } from "@otk/client";
+    export function applicationNotifications() {
+      const report = (value: OperationReport) => {
+        const shown = { value: {} as never, details: 'Fallback copy' };
+        const publish = send;
+        publish(shown.value, shown.details);
+      };
+      return report;
+    }
+  `;
+  assertEquals(
+    inspect(new Map([[path, source]])).filter((d) => d.rule === "S8")
+      .map((d) => d.line),
+    [8],
+  );
+});
 function rejects(
   rule: string,
   text: string,

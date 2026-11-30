@@ -207,7 +207,7 @@ test("messages.public-ui-action-controls-never-end-silently", {
   await button("Open failing").click();
   await expectOtkNotice(page, {
     title: "Open failing failed",
-    reason: "OTK has no further details",
+    reason: "A diagnostic ID is available.",
     recovery: "Choose the fixture again",
     lifetime: "sticky",
     kind: "error",

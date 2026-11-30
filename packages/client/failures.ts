@@ -28,6 +28,11 @@ interface FailureContent {
 
 let failureSequence = 0;
 const occurrences = new WeakMap<object, string>();
+// Browser causes are diagnostic evidence, not wire DTO or presentation facts.
+const localCauses = new WeakMap<object, unknown>();
+export function localFailureCause(failure: PublicFailure): unknown {
+  return localCauses.get(failure);
+}
 export function failureOccurrence(source: object): string {
   let id = occurrences.get(source);
   if (!id) {
@@ -42,6 +47,9 @@ export function inheritFailureOccurrence<T extends object>(
   value: T,
 ): T {
   occurrences.set(value, failureOccurrence(source));
+  if (localCauses.has(source)) {
+    localCauses.set(value, localCauses.get(source));
+  }
   return value;
 }
 
@@ -343,12 +351,14 @@ export function localFailure(
   try {
     diagnostic(diagnosticID, cause);
   } catch { /* Diagnostics do not replace failure facts. */ }
-  return {
+  const failure: PublicFailure = {
     code: "action.local",
     retry: "new-intent",
     diagnosticID,
     facts: cause instanceof FailureCause ? { ...facts, ...cause.facts } : facts,
   };
+  localCauses.set(failure, cause);
+  return failure;
 }
 
 /** Captured failure facts win; later surface context only fills missing facts. */

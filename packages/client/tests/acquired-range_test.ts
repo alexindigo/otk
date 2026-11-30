@@ -18,6 +18,54 @@ const page = (
 const same = { same: true };
 const changed = { same: false };
 
+Deno.test("an earlier-page lease retains its range through both eviction paths, then releases it", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b7", 8, 9), [], changed);
+  coverage.extend("range:m9", "b7", "b5", messages(6, 7));
+  const read = coverage.leasePage()!;
+  const ordered = messages(6, 7, 8, 9).map(({ id }) => id);
+  const removed = new Set(["m6", "m7"]);
+  coverage.trim(ordered, removed);
+  coverage.evict(ordered, removed);
+  assertEquals(read.current(), true);
+  assertEquals(coverage.ranges()[0].next, "b5");
+  assertEquals(read.extend(page("b3", 4, 5)), { joined: false, deleted: [] });
+  read.release();
+  coverage.trim(["m4", "m5", ...ordered], new Set(["m4", "m5", ...removed]));
+  assertEquals(coverage.ranges()[0].next, "b7");
+  assertEquals(coverage.known("m7"), false);
+});
+
+Deno.test("a viewport lease protects its bounded slice, not the intervening history", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b7", 8, 9), [], changed);
+  coverage.extend("range:m9", "b7", "b5", messages(6, 7));
+  coverage.extend("range:m9", "b5", null, messages(4, 5));
+  coverage.leaseAnchor(["m4", "m5"]);
+  const ordered = messages(4, 5, 6, 7, 8, 9).map(({ id }) => id);
+  coverage.trim(ordered, new Set(ordered.slice(0, 4)));
+  assertEquals(coverage.gaps(), [{ key: "gap:m5", older: "m5", newer: "m8" }]);
+  assertEquals(coverage.current("m4"), true);
+  assertEquals(coverage.known("m6"), false);
+  coverage.leaseAnchor([]);
+  coverage.trim(ordered, new Set(ordered.slice(0, 4)));
+  assertEquals(coverage.known("m4"), false);
+});
+
+Deno.test("a replaced range cannot accept its old page even when its key and cursor repeat", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b7", 8, 9), [], changed);
+  const old = coverage.leasePage()!;
+  coverage.head(page("b7", 8, 9), messages(8, 9), changed);
+  assertEquals(old.current(), false);
+  assertEquals(old.extend(page(null, 1, 2)), undefined);
+  old.release();
+  const next = coverage.leasePage()!;
+  assertEquals(next.before, "b7");
+  assertEquals(next.extend(page(null, 6, 7)), { joined: false, deleted: [] });
+  next.release();
+});
+
 Deno.test("warm retention keeps a disjoint reading slice current and resumes at the trimmed frontier", () => {
   const coverage = createAcquiredRange();
   coverage.head(page("b7", 8, 9), [], changed);

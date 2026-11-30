@@ -141,6 +141,28 @@ Deno.test("a failed bounded bridge keeps both ranges and retries the same fronti
   }
 });
 
+Deno.test("parking retained history while an earlier page is in flight is not a read failure", async () => {
+  const f = fixture();
+  try {
+    const a = f.transcript;
+    await f.reply(90);
+    await f.reply(90);
+    while (a.state.messageIDs.length <= 50) {
+      const read = a.older();
+      await f.reply(90);
+      await read;
+    }
+    const read = a.older();
+    await flush();
+    a.temperature("warm", true);
+    await f.reply(90);
+    await read;
+    assertEquals(a.state.pageError, undefined);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("catchup removes a retained row and deduplicates an upsert in the page", async () => {
   const f = fixture();
   try {
