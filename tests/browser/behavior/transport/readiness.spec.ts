@@ -71,9 +71,9 @@ test("transport.created-before-index", {
   // New session in this task joins that exact task before sending, without
   // making another task or promoting the route as a side effect of Send.
   const requests = frames.sent.slice(start).map(({ frame }) => frame);
-  expect(requests.filter((frame) => frame.method === "session.create"))
+  expect(requests.filter((frame) => frame.method === "tasks.createSession"))
     .toEqual([expect.objectContaining({
-      params: { directory: state.directory },
+      params: { taskID: task.id },
     })]);
   expect(requests.filter((frame) => frame.method === "session.prompt"))
     .toEqual([expect.objectContaining({
@@ -105,10 +105,10 @@ test("transport.new-session-held-loads", {
   const seed = await state.native<{ id: string }>("/session", "POST", {
     title: "New-session readiness",
   });
-  await seedSessionTask(state, seed.id, "Readiness task");
+  const task = await seedSessionTask(state, seed.id, "Readiness task");
   const frames = await wire(page);
   await openSession(state, page, seed.id);
-  let directory = false;
+  let holdPlacement = false;
   const hold = () =>
     frames.hold((frame, request) =>
       frame.t === "index.patch" || frame.t === "index.snapshot" ||
@@ -120,11 +120,11 @@ test("transport.new-session-held-loads", {
       frame.t === "request.result" &&
         (request?.method === "question.list" ||
           request?.method === "session.messages" ||
-          directory && request?.method === "session.get")
+          holdPlacement && request?.method === "tasks.createSession")
     );
   for (const mode of ["slash", "palette pointer", "palette keyboard"]) {
     const before = frames.sent.filter(({ frame }) =>
-      frame.method === "session.create"
+      frame.method === "tasks.createSession"
     ).length;
     const previous = page.url();
     hold();
@@ -154,17 +154,17 @@ test("transport.new-session-held-loads", {
     }
     await expect(page).not.toHaveURL(pending);
     const creates = frames.sent.filter(({ frame }) =>
-      frame.method === "session.create"
+      frame.method === "tasks.createSession"
     );
     expect(creates).toHaveLength(before + 2);
     expect(creates.at(-1)!.frame.params).toEqual({
-      directory: state.directory,
+      taskID: task.id,
     });
     expect(
       frames.sent.filter(({ frame }) =>
         frame.method === "session.get" && frame.params?.sessionID === pendingID
       ),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
     expect(frames.held.length).toBeGreaterThanOrEqual(2);
     await expect(page.locator(".otk-prompt [role=alert]")).toHaveCount(0);
     frames.release();
@@ -173,7 +173,7 @@ test("transport.new-session-held-loads", {
   }
   expect(await state.native<unknown[]>("/session")).toHaveLength(7);
   const before = frames.sent.filter(({ frame }) =>
-    frame.method === "session.create"
+    frame.method === "tasks.createSession"
   ).length;
   const previous = page.url();
   hold();
@@ -182,24 +182,26 @@ test("transport.new-session-held-loads", {
   await expect.poll(() => frames.held.length).toBeGreaterThanOrEqual(2);
   await promptBox(page).fill("/new");
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
-  directory = true;
-  const gets =
-    frames.sent.filter(({ frame }) => frame.method === "session.get").length;
+  holdPlacement = true;
   await promptBox(page).press("Enter");
   await expect.poll(() =>
-    frames.sent.filter(({ frame }) => frame.method === "session.get").length
-  ).toBeGreaterThan(gets);
+    frames.held.filter(({ request }) =>
+      request?.method === "tasks.createSession"
+    ).length
+  ).toBe(1);
   // The later route belongs to a fresh document; replaying the old socket cannot steal it.
   await page.goto(`${state.url}/#/local/${seed.id}`);
   await expect(promptBox(page)).toBeAttached();
   await promptBox(page).fill(
     "Keep the newer session draft",
   );
-  directory = false;
+  holdPlacement = false;
   frames.release();
   await expect(page).toHaveURL(new RegExp(`${seed.id}$`));
   await expectPrompt(promptBox(page), "Keep the newer session draft");
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.create"))
-    .toHaveLength(before + 1);
-  expect(await state.native<unknown[]>("/session")).toHaveLength(8);
+  expect(
+    frames.sent.filter(({ frame }) => frame.method === "tasks.createSession"),
+  )
+    .toHaveLength(before + 2);
+  expect(await state.native<unknown[]>("/session")).toHaveLength(9);
 });

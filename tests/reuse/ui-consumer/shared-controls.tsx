@@ -343,6 +343,7 @@ export function LayoutTabs(props: { onTheme(id: string): void }): Element {
         Reject rename
       </button>
       <ProjectTabs
+        createOffer={() => undefined}
         project={{ sidecarId: "independent", directory: "/independent" }}
         model={model}
         entries={entries}

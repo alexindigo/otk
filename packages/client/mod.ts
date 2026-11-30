@@ -182,6 +182,7 @@ export * from "./project-rename.ts";
 export * from "./session-title.ts";
 export * from "./input-guard.ts";
 export * from "./shell-navigation.ts";
+export * from "./task-navigation.ts";
 export {
   belongsToSession,
   isAttentionOp,

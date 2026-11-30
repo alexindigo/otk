@@ -229,7 +229,13 @@ test("metadata feature registrations declare local atomic recovery and volatile 
       assertEquals(policy?.receipt({}), undefined, method);
     }
     assertEquals(
-      new Set([...local, ...prepared, ...reads, "projects.add"]),
+      new Set([
+        ...local,
+        ...prepared,
+        ...reads,
+        "projects.add",
+        "tasks.createSession",
+      ]),
       new Set(f.registry.methods()),
     );
   } finally {
@@ -405,6 +411,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   );
   const rows = [
     "tasks.create",
+    "tasks.createSession",
     "tasks.promote",
     "tasks.open",
     "tasks.destination",
@@ -548,7 +555,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }
     assertEquals(counts, {
       read: 45,
-      native: 30,
+      native: 31,
       local: 28,
       "prepared-local": 13,
       lease: 3,

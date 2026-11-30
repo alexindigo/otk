@@ -49,26 +49,8 @@ export function createTaskActions(
   directory: string,
 ): TaskActions {
   return {
-    create: (name) =>
-      rpc.intents
-        ? rpc.intents.run(
-          JSON.stringify(["create-task", directory, name]),
-          async (group) => {
-            const first = await rpc.call(
-              "session.create",
-              { directory },
-              group.options("session", directory),
-            );
-            return await rpc.call(
-              "tasks.create",
-              { directory, name, sessions: [first.id] },
-              group.options("create", directory),
-            );
-          },
-        )
-        : rpc.call("session.create", { directory }).then((first) =>
-          rpc.call("tasks.create", { directory, name, sessions: [first.id] })
-        ),
+    create: async (name) =>
+      (await rpc.call("tasks.createSession", { directory, name })).task,
     async rename(id, name) {
       await rpc.call("tasks.rename", { id, name }, { owner: id });
     },

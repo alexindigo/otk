@@ -75,7 +75,13 @@ export type SessionStructure = Pick<
   "id" | "directory" | "parentID" | "title" | "hierarchy" | "timeCreated"
 >;
 export type SessionListRow =
-  | { key: string; kind: "heading"; group: string; title: string }
+  | {
+    key: string;
+    kind: "heading";
+    group: string;
+    title: string;
+    count?: number;
+  }
   | {
     key: string;
     kind: "session";
