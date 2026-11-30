@@ -2,7 +2,77 @@
 import { assertEquals } from "@std/assert";
 import { createDirectoryCatalogs } from "../directory-catalogs.ts";
 import { createCatalogCodecs } from "@otk/protocol";
+import { catalogPending } from "../catalog-resource.ts";
 import type { CatalogChunk, DirectoryCatalog } from "@otk/protocol";
+
+Deno.test("choice state distinguishes capability, header, complete value and failure", async () => {
+  const header: DirectoryCatalog = {
+    directory: "/p",
+    generation: "g",
+    revision: 0,
+    paths: { style: "posix", separator: "/" },
+    values: { agents: { state: "digesting", revision: 0 } },
+  };
+  const owner = createDirectoryCatalogs({
+    watch: () => ({ result: Promise.resolve(header), release() {} }),
+    refresh: () => Promise.resolve(),
+    demand: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+  });
+  const lease = owner.acquire("/p");
+  const agents = lease.view("agents");
+  await lease.ready();
+  assertEquals(agents.state, { tag: "first-loading" });
+  assertEquals(lease.view("models").state, { tag: "unsupported" });
+  const value = [{ name: "Build", primary: true, mention: true }];
+  owner.receive({
+    t: "catalog.chunk",
+    directory: "/p",
+    generation: "g",
+    revision: 1,
+    transfer: "agents",
+    part: 0,
+    last: true,
+    kind: "agents",
+    items: value,
+  });
+  assertEquals(agents.state, { tag: "ready", value });
+  owner.receive({
+    t: "catalog.snapshot",
+    catalog: {
+      ...header,
+      revision: 2,
+      values: { agents: { state: "digesting", revision: 2 } },
+    },
+  });
+  assertEquals(agents.state, { tag: "refreshing", value });
+  owner.receive({
+    t: "catalog.snapshot",
+    catalog: {
+      ...header,
+      revision: 3,
+      values: {
+        agents: {
+          state: "unavailable",
+          revision: 3,
+          failure: {
+            code: "native.unavailable",
+            diagnosticID: "offline",
+            retry: "same-intent",
+            facts: { reason: "Offline" },
+          },
+        },
+      },
+    },
+  });
+  const failed = agents.state;
+  assertEquals(failed.tag, "failed");
+  if (failed.tag === "failed") {
+    assertEquals(failed.cause.failure?.reason, "Offline");
+  }
+  lease.release();
+});
+
 Deno.test("directory demand shares watch and publishes only complete contiguous chunks", async () => {
   let watches = 0, releases = 0;
   const initial: DirectoryCatalog = {
@@ -87,7 +157,7 @@ for (const kind of ["commands", "agents", "files", "models"] as const) {
     try {
       await lease.ready();
       await lease.ready("skills"); // Unrelated complete choices never wait.
-      assertEquals(lease.view(kind).state.loading, true);
+      assertEquals(catalogPending(lease.view(kind).state), true);
       let ready = false;
       const pending = lease.ready(kind).then(() => ready = true);
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -122,9 +192,9 @@ for (const kind of ["commands", "agents", "files", "models"] as const) {
       } as CatalogChunk);
       await pending;
       assertEquals(ready, true);
-      assertEquals(lease.view(kind).state.loading, false);
+      assertEquals(catalogPending(lease.view(kind).state), false);
       owner.receive({ t: "catalog.snapshot", catalog: initial });
-      assertEquals(lease.view(kind).state.loading, false);
+      assertEquals(catalogPending(lease.view(kind).state), false);
     } finally {
       lease.release();
       owner.stop();
@@ -160,7 +230,7 @@ Deno.test("replacement catalog headers retain last-good choices without certifyi
         },
       });
       assertEquals(lease.view("files").state.value, []);
-      assertEquals(lease.view("files").state.loading, true);
+      assertEquals(lease.view("files").state.tag, "refreshing");
     }
     let settled = false;
     const pending = lease.ready("files").then(() => settled = true);

@@ -3,11 +3,12 @@ import { commandHints } from "../../keyboard/context.tsx";
 import { tooltip } from "../../components/tooltip.ts";
 import "./pickers.css" with { type: "text" };
 import { agentColor } from "../../theme/agent-color.ts";
-import { onSettled, Show } from "solid-js";
+import { Match, onSettled, Show, Switch } from "solid-js";
 import {
   agentIdentity,
   type ComposerCatalog,
   type SelectionField,
+  selectionProvenance,
 } from "@otk/client";
 import type { ModelRef } from "@otk/protocol";
 import type { PromptRegistry } from "../../registries/prompt.ts";
@@ -18,7 +19,6 @@ import ListPicker, {
   PickerStatus,
 } from "../../components/ListPicker.tsx";
 import { StarIcon } from "../../components/ChromeIcons.tsx";
-import ActionButton from "../../components/ActionButton.tsx";
 import { bindComposerSelection } from "./catalog.ts";
 import {
   ModelLabel,
@@ -30,6 +30,11 @@ import {
 function applied(field: SelectionField<unknown>): string | undefined {
   if (field.userChosen || field.value === undefined) return undefined;
   return field.source === "configured" ? "agent default" : "catalog default";
+}
+
+function provenance(field: SelectionField<unknown>): string {
+  const source = selectionProvenance(field.source);
+  return source ? ` (${source})` : "";
 }
 
 /** Render the client owner and bind its intents to the command/key/session ports. */
@@ -57,7 +62,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
           id,
           title,
           category: "Prompt",
-          enabled: () => enabled() && owner.state.agents.available,
+          enabled: () => enabled() && owner.agentPicker().tag === "choices",
           run: () => owner.cycleAgent(delta),
         });
       }
@@ -67,7 +72,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
         description: "Agent - choose which agent will answer this prompt.",
         category: "Prompt",
         context: { kind: "composer", order: 0 },
-        enabled: () => enabled() && owner.state.agents.available,
+        enabled: () => enabled() && owner.state.agents.tag !== "unsupported",
         run: () => agentPicker.open(),
       });
       ownedCommand(ctx, {
@@ -76,7 +81,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
         description: "Model - choose which model the agent uses.",
         category: "Prompt",
         context: { kind: "composer", order: 10 },
-        enabled: () => enabled() && owner.state.models.available,
+        enabled: () => enabled() && owner.state.models.tag !== "unsupported",
         run: () => modelPicker.open(),
       });
       ownedCommand(ctx, {
@@ -85,14 +90,16 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
         description: "Model variant - choose how the selected model runs.",
         category: "Prompt",
         enabled: () =>
-          enabled() && selection().variantSelectable && !!variantPicker,
+          enabled() && owner.catalogKnown() && selection().variantSelectable &&
+          !!variantPicker,
         run: () => variantPicker!.open(),
       });
       ownedCommand(ctx, {
         id: "variant.cycle",
         title: "Next variant",
         category: "Prompt",
-        enabled: () => enabled() && selection().variantSelectable,
+        enabled: () =>
+          enabled() && owner.catalogKnown() && selection().variantSelectable,
         run: owner.cycleVariant,
       });
       onSettled(() => {
@@ -130,48 +137,73 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
           for (const release of releases) release();
         };
       });
-      const status = (
-        catalog: ComposerCatalog<unknown>,
-        retry: () => Promise<void>,
-        pending = "Loading...",
-      ) => (
-        <>
-          <Show when={catalog.loading}>
-            <PickerStatus role="status">{pending}</PickerStatus>
-          </Show>
-          <Show when={catalog.error}>
-            <PickerStatus>
-              <span>Choices unavailable</span>
-              <ActionButton
-                tooltip="Agent/model list - fetch a fresh copy of the catalog."
-                action={{
-                  availability: () => ({ available: true }),
-                  subscribe: () => () => {},
-                  run: async () => {
-                    await retry();
-                    return { kind: "shown" };
-                  },
-                }}
-              >
-                Retry
-              </ActionButton>
-            </PickerStatus>
-          </Show>
-          <Show when={!catalog.loading && !catalog.error}>
-            <PickerStatus>
-              <button
-                {...tooltip(
-                  "Agent and model list - fetch a fresh copy of the catalog.",
-                )}
-                type="button"
-                onClick={() => void retry()}
-              >
-                Refresh
-              </button>
-            </PickerStatus>
-          </Show>
-        </>
-      );
+      const Status = (props: {
+        catalog: ComposerCatalog<unknown>;
+        retry: () => Promise<void>;
+        pending: string;
+        selectable: boolean;
+      }) => {
+        const progress = () =>
+          props.catalog.tag === "first-loading"
+            ? props.pending
+            : props.catalog.tag === "refreshing" && props.selectable
+            ? "Updating..."
+            : undefined;
+        return (
+          <PickerStatus role={progress() ? "status" : undefined}>
+            <Switch>
+              <Match when={progress()}>{progress()}</Match>
+              <Match when={props.catalog.tag !== "unsupported"}>
+                <Show when={!props.selectable}>
+                  <span>
+                    {props.catalog.tag === "failed"
+                      ? "Choices unavailable"
+                      : "No choices reported"}
+                  </span>
+                </Show>
+                <button
+                  {...tooltip(
+                    "Agent and model list - fetch a fresh copy of the catalog.",
+                  )}
+                  type="button"
+                  onClick={() => void props.retry().catch(ctx.fail)}
+                >
+                  {props.selectable ? "Refresh" : "Retry"}
+                </button>
+              </Match>
+            </Switch>
+          </PickerStatus>
+        );
+      };
+      const observeFailure = (kind: "agents" | "models", open: () => void) => {
+        let occurrence: string | undefined;
+        let stop: (() => void) | undefined;
+        const close = () => {
+          stop?.();
+          stop = undefined;
+          occurrence = undefined;
+        };
+        ctx.own(close);
+        return {
+          onOpen() {
+            close();
+            const publish = () => {
+              const state = owner.state[kind];
+              if (state.tag !== "failed") return;
+              const id = state.cause.diagnosticID ?? state.cause.text;
+              if (id === occurrence) return;
+              occurrence = id;
+              ctx.fail(state.cause);
+            };
+            stop = owner.subscribe(publish);
+            publish();
+            open();
+          },
+          onClose: close,
+        };
+      };
+      const agentObservation = observeFailure("agents", owner.openAgents);
+      const modelObservation = observeFailure("models", owner.openModels);
       const agentLabel = () =>
         selectionLabel(
           selection().agent.name ?? selection().agent.value,
@@ -207,7 +239,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
       const settings = (inert: boolean) => (
         <>
           <Show
-            when={!ctx.collapsed() && owner.state.agents.available}
+            when={!ctx.collapsed() && owner.state.agents.tag !== "unsupported"}
             fallback={
               <PromptSetting applied={!!applied(selection().agent)}>
                 {agentLabel()}
@@ -222,14 +254,16 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                   tooltip={hints.tooltip("agent.choose")}
                   optionTooltip={(item) =>
                     `Agent ${item.label} - use this agent for the next prompt.`}
-                  triggerLabel={`Agent: ${agentLabel()}`}
+                  triggerLabel={`Agent: ${agentLabel()}${
+                    provenance(selection().agent)
+                  }`}
                   {...agentFace}
                   applied={applied(selection().agent)}
                   triggerColor={agentColor(selection().agent.color)}
                   trigger={agentTrigger()}
                   groups={[{
                     key: "agents",
-                    items: (owner.state.agents.value ?? []).map((agent) => ({
+                    items: (owner.agentPicker().rows ?? []).map((agent) => ({
                       key: agentIdentity(agent),
                       value: agentIdentity(agent),
                       label: selectionLabel(agent.name),
@@ -238,20 +272,34 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                     })),
                   }]}
                   selected={selection().agent.value}
-                  status={status(owner.state.agents, owner.refreshAgents)}
-                  loading={owner.state.agents.loading}
-                  error={owner.state.agents.error}
+                  replaceList={owner.agentPicker().tag === "status"}
+                  replacement={
+                    <Status
+                      catalog={owner.state.agents}
+                      retry={owner.refreshAgents}
+                      pending="Loading agents..."
+                      selectable={false}
+                    />
+                  }
+                  status={
+                    <Status
+                      catalog={owner.state.agents}
+                      retry={owner.refreshAgents}
+                      pending="Loading agents..."
+                      selectable
+                    />
+                  }
                   control={(control) => {
                     agentPicker = control;
                   }}
-                  onOpen={() => void owner.ready()}
+                  {...agentObservation}
                   onPick={owner.chooseAgent}
                   focusAfterPick={ctx.focus}
                 />
               )}
           </Show>
           <Show
-            when={!ctx.collapsed() && owner.state.models.available}
+            when={!ctx.collapsed() && owner.state.models.tag !== "unsupported"}
             fallback={
               <PromptSetting applied={!!applied(selection().model)}>
                 <ModelLabel
@@ -273,11 +321,13 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                     selection().model.providerName
                       ? `${selection().model.providerName} `
                       : ""
-                  }${selection().model.name ?? "Default model"}`}
+                  }${selection().model.name ?? "Default model"}${
+                    provenance(selection().model)
+                  }`}
                   {...modelFace}
                   applied={applied(selection().model)}
                   trigger={modelTrigger()}
-                  groups={owner.groups().map((group) => ({
+                  groups={(owner.modelPicker().rows ?? []).map((group) => ({
                     ...group,
                     items: group.items.map((item) => ({
                       key: item.key,
@@ -307,13 +357,23 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                   }))}
                   selected={owner.selectedModelKey()}
                   search="Search models..."
-                  status={status(
-                    owner.state.models,
-                    owner.refreshModels,
-                    owner.catalogKnown() ? "Updating..." : "Loading...",
-                  )}
-                  loading={owner.state.models.loading && !owner.catalogKnown()}
-                  error={owner.state.models.error}
+                  replaceList={owner.modelPicker().tag === "status"}
+                  replacement={
+                    <Status
+                      catalog={owner.state.models}
+                      retry={owner.refreshModels}
+                      pending="Loading models..."
+                      selectable={false}
+                    />
+                  }
+                  status={
+                    <Status
+                      catalog={owner.state.models}
+                      retry={owner.refreshModels}
+                      pending="Loading models..."
+                      selectable
+                    />
+                  }
                   header={
                     <Show when={selection().model.unavailable}>
                       <PickerStatus>
@@ -325,8 +385,8 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
                   control={(control) => {
                     modelPicker = control;
                   }}
-                  onOpen={owner.openModels}
-                  onPick={owner.chooseModel}
+                  {...modelObservation}
+                  onPick={owner.pickModel}
                   focusAfterPick={ctx.focus}
                 />
               )}

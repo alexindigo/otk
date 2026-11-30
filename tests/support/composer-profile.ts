@@ -16,6 +16,7 @@ export function composerProfile(profile: Profile) {
   if (
     [
       "composer-pickers",
+      "delayed-native-read",
       "composer-applied",
       "composer-selection",
       "composer-plan",
@@ -48,15 +49,17 @@ export function composerProfile(profile: Profile) {
           },
       },
     };
-    options.config = {
-      agent: {
-        reviewer: {
-          mode: "primary",
-          description: "Review changes",
-          color: "#12abEF",
+    if (profile !== "delayed-native-read") {
+      options.config = {
+        agent: {
+          reviewer: {
+            mode: "primary",
+            description: "Review changes",
+            color: "#12abEF",
+          },
         },
-      },
-    };
+      };
+    }
     if (profile === "composer-applied") {
       options.config = {
         default_agent: "reviewer",

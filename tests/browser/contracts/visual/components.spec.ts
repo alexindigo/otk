@@ -523,6 +523,44 @@ test(
   },
 );
 test(
+  "visual.virtual-list-focus-retains-the-same-keyed-action",
+  tags,
+  async ({ isolatedState: state, page }) => {
+    await scene(page, state.url, "virtual-list-focus");
+    const action = page.getByRole("button", {
+      name: "Move Gamma",
+      exact: true,
+    });
+    await action.focus();
+    await expect(action).toBeFocused();
+    const original = await action.elementHandle();
+    await page.keyboard.press("Enter");
+    const first = page.getByRole("list", { name: "Focus retention" })
+      .getByRole("listitem").first();
+    await expect(first.getByRole("button", { name: "Move Gamma", exact: true }))
+      .toBeFocused();
+    expect(await action.evaluate((el, old) => el === old, original)).toBe(true);
+  },
+);
+test(
+  "visual.virtual-list-focus-respects-explicit-blur-before-reorder",
+  tags,
+  async ({ isolatedState: state, page }) => {
+    await scene(page, state.url, "virtual-list-focus");
+    const action = page.getByRole("button", { name: "Blur and move Gamma" });
+    await action.focus();
+    await expect(action).toBeFocused();
+    await page.keyboard.press("Enter");
+    const first = page.getByRole("list", { name: "Focus retention" })
+      .getByRole("listitem").first();
+    await expect(first.getByRole("button", { name: "Blur and move Gamma" }))
+      .toBeVisible();
+    expect(await page.evaluate(() => document.activeElement?.tagName)).toBe(
+      "BODY",
+    );
+  },
+);
+test(
   "visual.trail-first-words-retain-measured-width-inside-the-shared-scroll-lane",
   tags,
   async ({ isolatedState: state, page }) => {

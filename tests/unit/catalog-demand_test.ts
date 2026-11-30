@@ -487,8 +487,9 @@ Deno.test("catalog demand: published kind failure remains the readiness authorit
     pending.reject(new Error("Already published through the kind owner"));
     await work;
     assertEquals(failure, undefined);
+    const state = lease.view("agents").state;
     assertEquals(
-      (lease.view("agents").state.error || undefined)?.failure?.reason,
+      state.tag === "failed" && state.cause.failure?.reason,
       "OTK has no further details",
     );
     assertEquals(lease.view("agents").state.value?.[0].name, "kept");
