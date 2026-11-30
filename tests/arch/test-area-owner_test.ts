@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { areas, validateCollection } from "../../scripts/tests/selection.ts";
+import {
+  areas,
+  browserOwnership,
+  validateCollection,
+} from "../../scripts/tests/selection.ts";
+import map from "../browser/areas.json" with { type: "json" };
 import {
   qualificationAreas,
   qualificationTags,
 } from "../../scripts/tests/qualification-areas.ts";
+import { sourceInventory } from "./analysis.ts";
 
 Deno.test("collection recognizes every registered area", () => {
   assert(areas.length > 0);
@@ -35,4 +41,56 @@ Deno.test("collection and migration share the registered area owner", async () =
     migration,
     'import { qualificationAreas as areas } from "./qualification-areas.ts";',
   );
+});
+
+Deno.test("browser owner rows name real production owners and standard specs in their registered area", async () => {
+  for (const { area, owners, specs } of map.browserOwners) {
+    assert(areas.includes(area), area);
+    assert(owners.length && specs.length, `${area}: empty owner/spec set`);
+    assertEquals(new Set(owners).size, owners.length);
+    assertEquals(new Set(specs).size, specs.length);
+    for (const path of owners) {
+      assert(
+        /^(?:core|packages)\/(?!.*\btests\/)[\w/-]+\.tsx?$/.test(path),
+        path,
+      );
+      assert((await Deno.lstat(path)).isFile, path);
+    }
+    for (const path of specs) {
+      assert(
+        /^tests\/browser\/(?:behavior|contracts)\/[^/]+\/[^/]+\.spec\.ts$/
+          .test(path) && path.split("/")[3] === area,
+        path,
+      );
+      assert((await Deno.lstat(path)).isFile, path);
+      assertStringIncludes(await Deno.readTextFile(path), `"@${area}"`, path);
+    }
+  }
+});
+
+Deno.test("composer picker and toolbar cover catalog, transport and roster owners", async () => {
+  const readers = await sourceInventory({
+    directories: ["packages/"],
+    include: (path) =>
+      /^packages\/harness(?:-[^/]+)?\/(?:[^/]+\/)*(?:directory-)?catalog(?:s|-[^/]+)?\.ts$/
+        .test(path),
+  });
+  for (
+    const path of [
+      "core/features/catalogs.ts",
+      "packages/client/connection.ts",
+      "packages/client/directory-catalogs.ts",
+      "packages/client/harnesses.ts",
+      "packages/client/server-resources.ts",
+      ...readers.keys(),
+    ]
+  ) {
+    const specs = browserOwnership([path]).flatMap(({ specs }) => specs);
+    for (const name of ["model-picker", "prompt-toolbar", "send-queue"]) {
+      assert(
+        specs.includes(`tests/browser/behavior/composer/${name}.spec.ts`),
+        `${path}: missing ${name} consumer`,
+      );
+    }
+  }
 });
