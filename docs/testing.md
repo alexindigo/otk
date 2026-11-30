@@ -73,6 +73,14 @@ and `--keep-going` to run every tier and fail at the end. PRs to `master` run
 the full house: every `test:full` tier on both versions, through
 `.github/workflows/pr-checks.yml`.
 
+The `ride` merge gate runs changed and directly covered specs, not whole area
+cohorts. Declare cross-layer browser dependencies in `browserOwners` in
+`tests/browser/areas.json`: each row connects production owner paths to exact
+consumer specs in one registered area. The per-commit selector adds that area;
+the merge gate adds only the listed specs. Changing those edges checks the
+affected specs, not the whole area. The architecture suite checks live paths and
+requires composer coverage for the catalog readers, connection and roster.
+
 ### Install the state ownership hook
 
 On Ark or a Linux laptop, from a checkout that contains the hook, run

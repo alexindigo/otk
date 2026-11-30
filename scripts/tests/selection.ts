@@ -2,12 +2,20 @@
 import map from "../../tests/browser/areas.json" with { type: "json" };
 
 export const areas = map.areas;
+export function browserOwnership(paths: readonly string[]) {
+  const changed = new Set(paths);
+  return map.browserOwners.filter(({ owners }) =>
+    owners.some((owner) => changed.has(owner))
+  );
+}
+
 export type Fallback = "all" | "contracts" | null;
 export interface Selection {
   schema: number;
   base: string;
   paths: string[];
   areas: string[];
+  browserSpecs: string[];
   smoke: boolean;
   integration: string[];
   broad: boolean;
@@ -41,6 +49,14 @@ export function select(
   const chosen = new Set(explicit);
   const integration = new Set<string>();
   const reasons: string[] = [];
+  const browserSpecs = new Set<string>();
+  for (const { area, owners, specs } of browserOwnership(paths)) {
+    chosen.add(area);
+    specs.forEach((spec) => browserSpecs.add(spec));
+    for (const owner of owners) {
+      if (paths.includes(owner)) reasons.push(`${owner}: owns ${area} specs`);
+    }
+  }
   let broad = base === "missing",
     fallback: Fallback = base === "missing" ? "all" : null,
     themes = false,
@@ -102,6 +118,7 @@ export function select(
     base,
     paths,
     areas: [...chosen].sort(),
+    browserSpecs: [...browserSpecs].sort(),
     smoke: true,
     integration: broad ? ["*"] : [...integration].sort(),
     broad,
