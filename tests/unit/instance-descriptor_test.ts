@@ -106,6 +106,13 @@ Deno.test("Docker Other instance descriptor snapshot", () => {
       id: "other",
       kind: "opencode-in-docker",
       docker,
+      profile: {
+        key: "other",
+        owner: { kind: "other" },
+        templateSnapshot: SHIPPED_TEMPLATE,
+        dataDir: "/operator/data/otk/instances/other",
+        generation: 1,
+      },
       native: {
         serviceFile:
           "/operator/data/otk/instances/other/otk/active-service.json",

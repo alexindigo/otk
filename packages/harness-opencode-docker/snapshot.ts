@@ -3,8 +3,9 @@ import { dirname, join } from "@std/path";
 import {
   type DockerConfig,
   type DockerEnvironment,
-  dockerProfile,
+  dockerLocations,
   resolveDockerConfig,
+  templateOf,
 } from "./config.ts";
 import { writePrivate } from "./registration.ts";
 import { validateContainerTemplate } from "./template.ts";
@@ -18,6 +19,7 @@ export interface LaunchSnapshot {
   readonly config: DockerConfig;
   readonly id?: string;
   readonly port: number;
+  readonly containerPort?: number;
   readonly password: string;
   readonly stopped: boolean;
 }
@@ -25,7 +27,10 @@ export interface LaunchSnapshot {
 export const snapshotFile = (data: string) => join(data, "otk/launch.json");
 
 export async function loadSnapshot(
-  profile: Pick<DockerConfig, "data" | "home" | "instance" | "releases">,
+  profile: Pick<
+    DockerConfig,
+    "data" | "home" | "instance" | "releases" | "install"
+  >,
 ): Promise<LaunchSnapshot | undefined> {
   const path = snapshotFile(profile.data);
   try {
@@ -33,13 +38,24 @@ export async function loadSnapshot(
     if (!control.isDirectory) throw new Error();
     const stat = await Deno.lstat(path);
     if (!stat.isFile || (stat.mode! & 0o077) !== 0) throw new Error();
-    const { schema, template, home, id, port, password, stopped } = JSON.parse(
-      await Deno.readTextFile(path),
-    );
+    const {
+      schema,
+      template,
+      home,
+      id,
+      port,
+      containerPort,
+      password,
+      stopped,
+    } = JSON.parse(await Deno.readTextFile(path));
     if (
       schema !== 1 || typeof home !== "string" ||
       (id !== undefined && !validContainerID(id)) ||
-      !Number.isInteger(port) || port <= 0 || port > 65535 ||
+      !Number.isInteger(port) || port < 0 || port > 65535 ||
+      (port === 0 && containerPort === undefined) ||
+      (containerPort !== undefined && (template?.network !== "pasta" ||
+        !Number.isInteger(containerPort) || containerPort <= 0 ||
+        containerPort > 65535)) ||
       typeof password !== "string" || !/^[0-9a-f]{64}$/.test(password) ||
       typeof stopped !== "boolean"
     ) throw new Error();
@@ -48,11 +64,12 @@ export async function loadSnapshot(
       profile.instance,
       { HOME: home },
     );
-    const { data, releases } = profile;
+    const { data, releases, install } = profile;
     return {
-      config: { ...config, data, releases },
+      config: { ...config, data, releases, ...(install ? { install } : {}) },
       id,
       port,
+      containerPort,
       password,
       stopped,
     };
@@ -78,16 +95,9 @@ export function saveSnapshot(snapshot: LaunchSnapshot): Promise<void> {
   );
 }
 
-function templateOf(
-  { instance: _, home: _home, data: _data, releases: _cache, ...template }:
-    DockerConfig,
-) {
-  return template;
-}
-
 /** An immutable Podman label binds the container to the recipe that launched it. */
 export async function launchFingerprint(
-  { config, port, password }: LaunchSnapshot,
+  { config, port, containerPort, password }: LaunchSnapshot,
 ) {
   return new Uint8Array(
     await crypto.subtle.digest(
@@ -96,7 +106,7 @@ export async function launchFingerprint(
         config.instance,
         config.data,
         config.home,
-        port,
+        containerPort ?? port,
         password,
         validateContainerTemplate(templateOf(config), config.name),
       ])),
@@ -109,5 +119,5 @@ export async function recordedDockerConfig(
   instance: string,
   env: DockerEnvironment,
 ): Promise<DockerConfig | undefined> {
-  return (await loadSnapshot(dockerProfile(instance, env)))?.config;
+  return (await loadSnapshot(dockerLocations(instance, env)))?.config;
 }
