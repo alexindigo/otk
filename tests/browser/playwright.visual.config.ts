@@ -20,6 +20,14 @@ export default defineConfig({
     actionTimeout: 3500,
     video: "off",
     screenshot: "off",
-    launchOptions: { args: ["--disable-gpu", "--force-color-profile=srgb"] },
+    launchOptions: {
+      args: [
+        "--disable-gpu",
+        // Clipped tile repaints can round SVG edges differently from a full
+        // raster, even after the same app state and fonts have settled.
+        "--disable-partial-raster",
+        "--force-color-profile=srgb",
+      ],
+    },
   },
 });
