@@ -394,7 +394,7 @@ export function createInbox(
   currentEpoch?: () => number,
   /** The connection's reactive state, for stale entity presentation (D6). */
   connected?: () => boolean,
-  currentProject?: () => string | undefined,
+  currentScope?: () => string | undefined,
 ): InboxModel {
   // Accepted metadata is invocation-current, like ClientIndex. Framework state
   // publishes a dependency clock; deferred binding cannot govern reduced facts.
@@ -409,12 +409,26 @@ export function createInbox(
     },
   };
   const clock = factory({ revision: 0 });
+  const taskAnswers = new Map<string, TaskRecord[]>();
   const projectTasks = new Map<string, TaskRecord[]>();
-  let taskProject: string | undefined;
+  let taskScope: string | undefined;
+  const resolveTasks = () => {
+    projectTasks.clear();
+    const summaries = current.inbox.summaries ?? {};
+    for (const [scope, tasks] of taskAnswers) {
+      projectTasks.set(projectDirectory(scope, summaries), tasks);
+    }
+  };
+  const answerTasks = (scope: string) => {
+    taskAnswers.delete(scope);
+    taskAnswers.set(scope, current.inbox.tasks);
+    resolveTasks();
+  };
   const advance = () => clock.update((draft) => draft.revision++);
   const invalidateProjectTasks = () => {
-    taskProject = undefined;
+    taskScope = undefined;
     if (!projectTasks.size) return;
+    taskAnswers.clear();
     projectTasks.clear();
     advance();
   };
@@ -463,6 +477,9 @@ export function createInbox(
       tasks: [...value.inbox.tasks],
       seen: { ...value.inbox.seen },
       finishes: { ...value.inbox.finishes },
+      ...(value.inbox.summaries
+        ? { summaries: { ...value.inbox.summaries } }
+        : {}),
       ...(value.inbox.supervision
         ? { supervision: { ...value.inbox.supervision } }
         : {}),
@@ -471,9 +488,10 @@ export function createInbox(
         : {}),
     };
     if (value.epoch !== undefined && value.epoch === currentEpoch?.()) {
-      taskProject = currentProject?.();
-      if (taskProject) projectTasks.set(taskProject, current.inbox.tasks);
-    }
+      taskScope = currentScope?.();
+      if (taskScope) answerTasks(taskScope);
+      else resolveTasks();
+    } else resolveTasks();
     current.ready = true;
     advance();
     entityStates.observe("all", "historical");
@@ -678,6 +696,7 @@ export function createInbox(
         for (const directory of frame.remove ?? []) {
           delete current.inbox.summaries?.[directory];
         }
+        resolveTasks();
         clock.update((draft) => {
           draft.revision++;
         });
@@ -706,12 +725,12 @@ export function createInbox(
         revision = frame.revision;
         for (const op of frame.ops) apply(current.inbox, op);
         if (
-          taskProject && taskProject === currentProject?.() &&
+          taskScope && taskScope === currentScope?.() &&
           frame.ops.some((op) =>
             op.op === "task.upsert" || op.op === "task.remove"
           )
         ) {
-          projectTasks.set(taskProject, current.inbox.tasks);
+          answerTasks(taskScope);
         }
         advance();
         const projects = new Set<string>(),
