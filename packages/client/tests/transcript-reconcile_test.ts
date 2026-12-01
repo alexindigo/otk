@@ -82,6 +82,15 @@ function fixture() {
     next,
     reply,
     connection,
+    receive(seq: number, event: ClockedContent["event"]) {
+      const clock = { epoch: "fixture", seq };
+      owner.receive(
+        "server",
+        { t: "content", sessionID: "a", clock, event },
+        true,
+      );
+      return { clock, event };
+    },
     stop() {
       owner.stop();
       connection.rpc.close();
@@ -320,6 +329,23 @@ Deno.test("older-page header catchup preserves a retained completed Work tool at
       "canonical source",
     );
     assertEquals(reply().message.parts, [work, text], "grouped reply");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("an older snapshot cannot restore a row deleted after its content clock", async () => {
+  const f = fixture();
+  try {
+    await f.reply(40);
+    await f.reply(40);
+    const a = f.transcript;
+    const older = a.older();
+    f.receive(1, { op: "message.remove", messageID: "15" });
+    await f.reply(40);
+    await older;
+    assert(a.state.messagesByID["14"], "the older page still paints");
+    assertEquals(a.state.messagesByID["15"], undefined);
   } finally {
     f.stop();
   }
