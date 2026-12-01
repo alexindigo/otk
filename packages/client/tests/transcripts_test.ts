@@ -1555,6 +1555,23 @@ Deno.test("transcript state publication never returns replacement state to a fra
   }
 });
 
+Deno.test("selection alone opens a standalone transcript without supervision or scope", async () => {
+  const f = fixture(policy);
+  try {
+    const selected = target("standalone");
+    f.owner.setDemand({ sessions: [], selected });
+    assertEquals([...f.subscriptions], [selected.sessionID]);
+    await f.reply(0, 1);
+    const t = f.owner.get(selected)!;
+    assertEquals(t.state.temperature, "screen");
+    assertEquals(t.state.messageIDs, ["standalone-000"]);
+    f.owner.setDemand({ sessions: [] });
+    assertEquals(t.state.temperature, "cold");
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("transcripts wait for policy, admit selected first and share a four-read server ceiling across 251 sessions", async () => {
   const f = fixture();
   try {
