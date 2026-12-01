@@ -467,13 +467,30 @@ export class Connections {
     };
     const snapshots = async () => {
       const epoch = c.view.epoch;
-      for (const source of c.sources) {
-        if (!source.snapshot) continue;
-        const frame = await source.snapshot(controller.signal);
-        if (controller.signal.aborted || c.view.epoch !== epoch) return;
-        this.#send(c, { ...frame, epoch });
+      const current = () =>
+        !controller.signal.aborted && c.view.epoch === epoch;
+      try {
+        for (const source of c.sources) {
+          if (!source.snapshot) continue;
+          const frame = await source.snapshot(controller.signal);
+          if (!current()) return;
+          this.#send(c, { ...frame, epoch });
+        }
+        this.#send(c, { t: "view.ready", epoch });
+      } catch (cause) {
+        if (!current()) return;
+        publicFailure(
+          cause,
+          (id, error) => this.requests.diagnostic?.("view.snapshot", id, error),
+        );
+        // The baseline is incomplete. Retire its leases and let the client
+        // reconnect through its ordinary recovery path, never acknowledge it.
+        try {
+          ws.close(4001, "View snapshot unavailable");
+        } finally {
+          dispose();
+        }
       }
-      this.#send(c, { t: "view.ready", epoch });
     };
     let selectionGeneration = 0;
     const changed = () => {
