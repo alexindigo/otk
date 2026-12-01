@@ -13,3 +13,38 @@
   max-height: calc(160 * var(--otk-unit));
   object-fit: contain;
 }
+.otk-image-dialog-context {
+  display: grid;
+  gap: var(--space-1);
+  margin-block-start: var(--space-2);
+  font-size: var(--text-meta);
+}
+.otk-image-dialog-context strong {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.otk-image-dialog-facts {
+  font-size: var(--text-meta);
+  color: var(--otk-fg-2);
+}
+.otk-image-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  inline-size: 100%;
+}
+.otk-image-dialog-show {
+  margin-inline-start: auto;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-row);
+}
+.otk-image-dialog-step svg {
+  display: block;
+  inline-size: 1em;
+  block-size: 1em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+}

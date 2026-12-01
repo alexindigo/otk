@@ -75,6 +75,7 @@ export interface RawPart {
     input: Record<string, unknown>;
     title?: string;
     output?: string;
+    attachments?: { filename?: string; mime: string; url: string }[];
     error?: string;
     time?: { start: number; end?: number };
     metadata?: Record<string, unknown>;

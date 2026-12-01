@@ -190,6 +190,11 @@ export interface ServerResources {
     id: string,
     listener: (changes: EntryChanges) => void,
   ): () => void;
+  /** Accepted keyed index changes, including digest-only completion, after reduction. */
+  observeIndex(
+    id: string,
+    listener: (changes: IndexChanges) => void,
+  ): () => void;
   entries(): MergedEntry[];
   metadataEntries(): MergedMetadata[];
   /** Unprojected metadata borrowed from the shared keyed-index owner. */
@@ -1201,6 +1206,23 @@ export function createServerResources(o: {
       ).filter(Boolean);
     },
     observeEntries: (id, listener) => projection(id).subscribe(listener),
+    observeIndex: (id, listener) => {
+      let previous = o.index.changes(id);
+      const observer: FrameObserver = {
+        frame(server, _frame, accepted) {
+          if (server !== id || !accepted) return;
+          const changes = o.index.changes(id);
+          if (changes && changes !== previous) {
+            previous = changes;
+            listener(changes);
+          }
+        },
+      };
+      observers.add(observer);
+      return () => {
+        observers.delete(observer);
+      };
+    },
     ...providerPorts,
     entries,
     metadataEntries: () =>

@@ -22,6 +22,7 @@ import {
   registerGlobalForms,
   registerHistoryPrompt,
   registerImageDialog,
+  registerImagesPanel,
   registerMentionsPrompt,
   registerMetadataParts,
   registerOtkThemes,
@@ -109,6 +110,7 @@ export function applicationUi(): UiRegistries {
   registerTimelinePanel(ui.panels);
   registerActivityPanel(ui.panels);
   registerWorkPanel(ui.panels);
+  registerImagesPanel(ui.panels);
   registerTerminalDock(ui.composerDocks);
   registerTerminalDialog(ui.dialogs);
   return ui;

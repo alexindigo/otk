@@ -615,6 +615,16 @@ async function start(
         },
         {
           wait,
+          requestTranscript: (id) => {
+            const row = store!.summary([id])[0];
+            if (row?.deleted_at) return;
+            scheduler!.enqueue({
+              provider: selected.key,
+              sessionID: id,
+              updated: row?.time_updated ?? 0,
+            }, "background");
+            kick();
+          },
           listed: (entries, signal) =>
             admitCatalog(entries, signal, {
               invalidate: false,

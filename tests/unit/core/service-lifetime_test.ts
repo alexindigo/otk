@@ -379,6 +379,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       "frecency.bump",
       "frecency.list",
       "history.messages",
+      "images.list",
       "inbox.get",
       "layout.location",
       "layout.patch",

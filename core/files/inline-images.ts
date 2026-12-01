@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError, ReadAdmission } from "@otk/harness";
-import type { InlineImageReason } from "@otk/protocol";
+import {
+  HarnessError,
+  type ImageAttachmentInput,
+  ReadAdmission,
+} from "@otk/harness";
+import {
+  ATTACHMENT_IMAGE,
+  type Capabilities,
+  type InlineImageReason,
+  isImagePartID,
+  OperationFailure,
+} from "@otk/protocol";
+import { decodeBase64 } from "@std/encoding/base64";
 import { allowedOrigin } from "../auth/middleware.ts";
 import type { ServiceConfig } from "../config/schema.ts";
 import { sessionID } from "../ws/params.ts";
 import {
+  attachmentImageBytes,
   type ImageLimits,
   type LocalFiles,
   validateLocalPath,
@@ -40,6 +52,7 @@ export class InlineImages {
       limits: ImageLimits;
       concurrency: number;
       directory(sessionID: string, signal: AbortSignal): Promise<string>;
+      attachment?: NonNullable<Capabilities["images"]>["attachment"];
     },
   ) {
     // All image GETs use the same lane/priority: the existing admission queue
@@ -75,20 +88,33 @@ export class InlineImages {
     }
     const query = new URL(request.url).searchParams;
     let id: string;
-    const path = query.get("path");
+    const path = query.get("path"),
+      messageID = query.get(ATTACHMENT_IMAGE.message),
+      partID = query.get(ATTACHMENT_IMAGE.part);
+    let attachment: ImageAttachmentInput | undefined;
     try {
       if (
-        query.size !== 2 || query.getAll("session").length !== 1 ||
-        path === null
+        query.getAll("session").length !== 1
       ) return rejection(400, "params");
       id = sessionID({ session: query.get("session") }, "session")!;
-      validateLocalPath(path);
+      if (query.size === 2 && path !== null) validateLocalPath(path);
+      else if (
+        query.size === 3 && path === null && messageID &&
+        messageID.length <= 256 && partID && isImagePartID(partID)
+      ) {
+        attachment = {
+          sessionID: id,
+          messageID,
+          partID,
+          maxBytes: this.options.limits.maxbytes,
+        };
+      } else return rejection(400, "params");
     } catch {
       return rejection(400, "params");
     }
-    let directory: string;
+    let directory: string | undefined;
     try {
-      directory = await this.options.directory(id, signal);
+      if (path !== null) directory = await this.options.directory(id, signal);
     } catch (error) {
       signal.throwIfAborted();
       return error instanceof HarnessError && error.code === "session"
@@ -97,12 +123,23 @@ export class InlineImages {
     }
     const release = await this.#reads.acquire(signal, true);
     try {
-      const image = await this.options.files.imageBytes(
-        directory,
-        path,
-        this.options.limits,
-        signal,
-      );
+      const part = attachment
+        ? await this.options.attachment?.(attachment, signal)
+        : undefined;
+      const image = attachment
+        ? part &&
+          await attachmentImageBytes(
+            decodeBase64(part.dataBase64),
+            part.name,
+            this.options.limits,
+          )
+        : await this.options.files.imageBytes(
+          directory!,
+          path!,
+          this.options.limits,
+          signal,
+        );
+      if (!image) return rejection(404, "image-missing");
       if (!("bytes" in image)) {
         return rejection(
           IMAGE_STATUS[image.fact.reason],
@@ -129,8 +166,14 @@ export class InlineImages {
       return new Response(bytes, {
         headers: { ...headers, "Content-Length": String(bytes.byteLength) },
       });
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof HarnessError && error.code === "session") {
+        return rejection(404, "session");
+      }
+      if (
+        error instanceof OperationFailure && error.code === "image-too-large"
+      ) return rejection(413, "image-too-large");
       return rejection(503, "image-unavailable");
     } finally {
       release();

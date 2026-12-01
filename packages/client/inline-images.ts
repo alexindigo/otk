@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  ATTACHMENT_IMAGE,
   INLINE_IMAGE_ROUTE,
   type InlineImageFact,
   type PathSemantics,
@@ -48,6 +49,19 @@ export function inlineImageUrl(
   return url.href;
 }
 
+export function attachmentImageUrl(
+  api: URL,
+  sessionID: string,
+  messageID: string,
+  partID: string,
+): string {
+  const url = new URL(INLINE_IMAGE_ROUTE, api);
+  url.searchParams.set(ATTACHMENT_IMAGE.session, sessionID);
+  url.searchParams.set(ATTACHMENT_IMAGE.message, messageID);
+  url.searchParams.set(ATTACHMENT_IMAGE.part, partID);
+  return url.href;
+}
+
 export function imageReason(fact: Unavailable): string {
   switch (fact.reason) {
     case "outside":
@@ -71,8 +85,10 @@ export function imageReason(fact: Unavailable): string {
   }
 }
 
-export function imageFactsLine(
-  fact: Extract<InlineImageFact, { status: "image" }>,
+export function imageFactsLine<
+  T extends { mime: string; width?: number; height?: number; size?: number },
+>(
+  fact: T,
 ): string {
   const kind = {
     "image/png": "PNG",
@@ -82,8 +98,8 @@ export function imageFactsLine(
     "image/svg+xml": "SVG",
   }[fact.mime];
   return metaList([
-    `${kind} image`,
-    `${fact.width} x ${fact.height}`,
-    formatBytes(fact.size),
+    kind ? `${kind} image` : fact.mime,
+    fact.width && fact.height ? `${fact.width} x ${fact.height}` : undefined,
+    fact.size === undefined ? undefined : formatBytes(fact.size),
   ]);
 }

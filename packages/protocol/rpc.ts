@@ -101,6 +101,7 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     presentation: "feature-owned",
   },
   "history.attachments": { kind: "read", pending: "Preparing attachments" },
+  "images.list": { kind: "read", pending: "Finding images" },
   "find.files": { kind: "read", pending: "Finding files" },
   "agents.list": { kind: "read", pending: "Loading agents" },
   "resources.list": { kind: "read", pending: "Loading resources" },
@@ -344,6 +345,15 @@ export interface RpcMethods
   "history.attachments": {
     params: { refs: HistoryAttachmentRef[] };
     result: { items: HistoryAttachment[] };
+  };
+  "images.list": {
+    params: {
+      sessions: Pick<
+        import("./task-images.ts").TaskImagePageInput,
+        "id" | "before"
+      >[];
+    } & Omit<import("./task-images.ts").TaskImagePageInput, "id" | "before">;
+    result: import("./task-images.ts").TaskImagePage[];
   };
   "find.files": {
     params: { sessionID: string; query?: string };
