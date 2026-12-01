@@ -23,6 +23,7 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  readRetiredPreference,
   Requests,
   requestsMigrations,
   SavedBranches,
@@ -471,6 +472,7 @@ export async function startApplication(
             operationDiagnostic(diagnostic, "terminal.attach", id, error),
         ),
     );
+    const legacyTextSize = readRetiredPreference(store.connection, "textSize");
     const starting = startCore({
       cfg,
       instances,
@@ -478,6 +480,11 @@ export async function startApplication(
       prefs,
       rpc,
       staticRoot,
+      // Retired preference: only a page bootstrap seed, never a registered key.
+      pageSeed:
+        typeof legacyTextSize === "string" && /^\d{2,3}$/.test(legacyTextSize)
+          ? { legacyTextSize }
+          : undefined,
       index,
       ownership,
       sources,

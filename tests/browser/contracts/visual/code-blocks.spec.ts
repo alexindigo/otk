@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -118,7 +119,7 @@ test("visual.code-block-controls-never-cover-code", {
     page.locator(".otk-code-content").filter({ hasText: "long_line" }),
   ).toBeVisible();
   for (const scale of [100, 125]) {
-    await state.product("prefs.set", { key: "textSize", value: String(scale) });
+    await setTextSize(state, page, String(scale));
     await expect.poll(() =>
       page.locator("html").evaluate((root) =>
         getComputedStyle(root).getPropertyValue("--otk-scale").trim()

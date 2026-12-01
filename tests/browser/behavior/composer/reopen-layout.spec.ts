@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -11,7 +12,7 @@ test("composer.reopen-text-clears-toolbar", {
   tag: ["@composer", "@visual", "@isolated"],
 }, async ({ page, isolatedState: state }, info) => {
   await state.product("prefs.set", { key: "animationsOff", value: true });
-  await state.product("prefs.set", { key: "textSize", value: "125" });
+  await setTextSize(state, page, "125");
   await state.product("prefs.set", { key: "theme", value: "otk-dark" });
   await state.product("layout.patch", { leftWidth: 200, rightWidth: 300 });
   const parent = await seed(state, "Execution and dependency review");

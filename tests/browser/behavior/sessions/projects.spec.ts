@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { mkdir } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -81,7 +82,7 @@ test.describe("project catalog", () => {
     const set = async (theme: string, size: string, width: number) => {
       await page.setViewportSize({ width, height: 800 });
       await state.product("prefs.set", { key: "theme", value: theme });
-      await state.product("prefs.set", { key: "textSize", value: size });
+      await setTextSize(state, page, size);
       await expect(page.locator("html")).toHaveAttribute(
         "data-otk-theme",
         theme,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -86,7 +87,7 @@ test("revert.record-row-one-line-through-copy-and-disclosure-states", {
   async function matrix() {
     for (const [width, scale] of [[1280, "100"], [900, "125"]] as const) {
       await page.setViewportSize({ width, height: 800 });
-      await state.product("prefs.set", { key: "textSize", value: scale });
+      await setTextSize(state, page, scale);
       await expect.poll(() =>
         page.locator("html").evaluate((html) =>
           Number(getComputedStyle(html).getPropertyValue("--otk-scale"))
@@ -104,7 +105,7 @@ test("revert.record-row-one-line-through-copy-and-disclosure-states", {
       }
     }
     await page.setViewportSize({ width: 1280, height: 800 });
-    await state.product("prefs.set", { key: "textSize", value: "100" });
+    await setTextSize(state, page, "100");
   }
   await matrix();
   archive.recover();

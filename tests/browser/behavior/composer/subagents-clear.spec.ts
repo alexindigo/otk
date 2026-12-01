@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "../../fixtures/evidence.ts";
@@ -167,7 +168,7 @@ test("composer.subagents-clear-removes-only-finished", {
   const theme = process.env.OTK_CLEAR_THEME;
   if (theme) {
     await state.product("prefs.set", { key: "theme", value: theme });
-    await state.product("prefs.set", { key: "textSize", value: "125" });
+    await setTextSize(state, page, "125");
     await state.product("prefs.set", { key: "animationsOff", value: true });
   }
   const main = "tstv1-otk";

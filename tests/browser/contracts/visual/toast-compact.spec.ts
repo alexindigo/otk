@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -151,7 +152,7 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
     for (const textSize of ["100", "125"]) {
       const scale = Number(textSize) / 100;
-      await state.product("prefs.set", { key: "textSize", value: textSize });
+      await setTextSize(state, page, textSize);
       await expect.poll(() =>
         page.locator("html").evaluate((root) =>
           Number(getComputedStyle(root).getPropertyValue("--otk-scale"))
@@ -244,7 +245,7 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
       await auditUiRules(page, info, key);
     }
   }
-  await state.product("prefs.set", { key: "textSize", value: "100" });
+  await setTextSize(state, page, "100");
   await expect.poll(() =>
     page.locator("html").evaluate((root) =>
       Number(getComputedStyle(root).getPropertyValue("--otk-scale"))

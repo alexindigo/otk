@@ -3,6 +3,21 @@ import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { Changes } from "../changes.ts";
 
+/** Read one retired value for an upgrade, without registering or rewriting it. */
+export function readRetiredPreference(
+  connection: OtkDb["connection"],
+  key: string,
+): unknown {
+  const row = connection.prepare("SELECT value FROM prefs WHERE key = ?")
+    .get(key);
+  if (typeof row?.value !== "string") return;
+  try {
+    return JSON.parse(row.value);
+  } catch {
+    return undefined;
+  }
+}
+
 /** The prefs feature contributes its original schema version, independently. */
 export const prefsMigrations: FeatureMigrations = {
   feature: "prefs",
@@ -32,6 +47,8 @@ export class Prefs<P extends object> extends Changes<P> {
       const row of this.db.connection.prepare("SELECT key, value FROM prefs")
         .all()
     ) {
+      // Retired keys do not participate in snapshots, even if malformed.
+      if (!Object.hasOwn(this.options.defaults, String(row.key))) continue;
       const value: unknown = JSON.parse(String(row.value));
       if (this.options.validate(row.key, value)) {
         Object.assign(prefs, { [row.key]: value });

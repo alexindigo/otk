@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { promptBox } from "../../support/prompt.ts";
 import { type Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
@@ -161,7 +162,7 @@ test(
     await expect(prompt).toBeFocused();
 
     // The minimum is a computed theme length, not a fixed CSS-pixel threshold.
-    await state.product("prefs.set", { key: "textSize", value: "125" });
+    await setTextSize(state, page, "125");
     await expect(stage(page)).toHaveClass(/\bis-sheet\b/);
     await page.setViewportSize(wide);
     await expect(stage(page)).not.toHaveClass(/\bis-sheet\b/);

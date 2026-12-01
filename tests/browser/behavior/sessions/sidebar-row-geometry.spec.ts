@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
@@ -6,7 +7,7 @@ import { prompt } from "../../pages/transcript.ts";
 test("sessions.sidebar-title-priority-and-flat-timeline", {
   tag: "@sessions",
 }, async ({ state, page }) => {
-  await state.product("prefs.set", { key: "textSize", value: "125" });
+  await setTextSize(state, page, "125");
   await state.product("layout.patch", {
     rightCollapsed: false,
     rightWidth: 280,

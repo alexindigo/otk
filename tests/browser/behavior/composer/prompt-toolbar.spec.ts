@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
@@ -37,7 +38,7 @@ test("composer.prompt-toolbar-keeps-controls-in-separate-tracks", {
     .toBeVisible();
   for (const [width, scale] of [[900, "125"], [1280, "100"]] as const) {
     await page.setViewportSize({ width, height: 800 });
-    await state.product("prefs.set", { key: "textSize", value: scale });
+    await setTextSize(state, page, scale);
     await expect.poll(() =>
       page.locator("html").evaluate((html) =>
         Number(getComputedStyle(html).getPropertyValue("--otk-scale"))

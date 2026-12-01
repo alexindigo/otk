@@ -6,6 +6,47 @@ import { FakeLlm } from "../support/fake-llm.ts";
 import { selectedNative } from "../support/native-testing.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { WsClient } from "../support/ws-client.ts";
+import { OtkDb, prefsMigrations } from "@otk/store";
+
+test("old server text size seeds the page but is no longer a preference", async () => {
+  const fake = new FakeLlm(), oc = await selectedNative(fake);
+  const server = await SidecarTest.start(oc, {}, {
+    beforeStart(statePath) {
+      const db = new OtkDb(statePath, [prefsMigrations], { busyms: 5000 });
+      try {
+        db.connection.prepare(
+          "INSERT INTO prefs(key, value, updated) VALUES (?, ?, ?)",
+        ).run("textSize", '"125"', 1);
+      } finally {
+        db.close();
+      }
+    },
+  });
+  const client = new WsClient(server.url);
+  try {
+    const html = await (await fetch(server.url)).text();
+    const bootstrap = /id="otk-bootstrap">([^<]+)/.exec(html);
+    assertEquals(JSON.parse(bootstrap![1]).legacyTextSize, "125");
+    await client.connect();
+    assertEquals(
+      Object.hasOwn(await client.rpc<Preferences>("prefs.get", {}), "textSize"),
+      false,
+    );
+    await assertRejects(() =>
+      client.rpc("prefs.set", { key: "textSize", value: "150" })
+    );
+    await client.rpc("prefs.set", { key: "thinking", value: "show" });
+    assertEquals(
+      Object.hasOwn(await client.rpc<Preferences>("prefs.get", {}), "textSize"),
+      false,
+    );
+  } finally {
+    await client.close();
+    await server.stop();
+    await oc.stop();
+    await fake.stop();
+  }
+});
 
 test("layout.tree merges collapse intents and deletes expanded keys", async () => {
   const fake = new FakeLlm(), oc = await selectedNative(fake);
@@ -59,13 +100,6 @@ test("prefs RPC persists across sidecar restart and broadcasts to other connecti
     await a.connect();
     await b.connect();
     assertEquals(await a.rpc("prefs.get", {}), DEFAULT_PREFS);
-    await assertRejects(() =>
-      a.rpc("prefs.set", { key: "textSize", value: "200" })
-    );
-    await a.rpc("prefs.set", { key: "textSize", value: "150" });
-    await b.wait((frame) =>
-      frame.t === "prefs" && frame.prefs.textSize === "150"
-    );
     await assertRejects(() =>
       a.rpc("prefs.set", { key: "thinking", value: "minimal" })
     );
@@ -190,7 +224,6 @@ test("prefs RPC persists across sidecar restart and broadcasts to other connecti
     clients.push(c);
     await c.connect();
     assertEquals((await c.rpc<Preferences>("prefs.get", {})).thinking, "show");
-    assertEquals((await c.rpc<Preferences>("prefs.get", {})).textSize, "150");
     assertEquals((await c.rpc<Preferences>("prefs.get", {})).keymap, keymap);
     assertEquals(
       (await c.rpc<Preferences>("prefs.get", {})).shellLayout,
