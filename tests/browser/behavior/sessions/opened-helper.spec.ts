@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -9,6 +10,7 @@ import {
   subagentLamp,
   subagentRows,
   subagents,
+  taskCrumb,
 } from "../../pages/crumbs.ts";
 import { activity, sessionContext } from "../../pages/sessions.ts";
 
@@ -73,6 +75,143 @@ const prompt = (state: TestState, sessionID: string, text: string) =>
     mode: "normal",
     parts: [{ kind: "text", text }],
   });
+
+function visibility(page: Page, hidden: boolean) {
+  return page.evaluate((hidden) => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: hidden,
+    });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: hidden ? "hidden" : "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+}
+
+test("sessions.explicit-open-of-restored-helper-survives-finish", tags, async ({
+  isolatedState: state,
+  page,
+}) => {
+  await state.product("prefs.set", { key: "notify.toast", value: false });
+  const parent = await seed(state, "Parent checklist");
+  const helper = await seed(state, "Helper findings", parent.nativeID);
+  await state.product("tasks.create", {
+    name: "Checklist",
+    directory: state.directory,
+    sessions: [parent.id],
+  });
+  const pill = subagents(page);
+  const held = await state.queue(["The helper finished its checks."], "held");
+  try {
+    await prompt(state, helper.id, "Check the list.");
+    // A restored URL selects the helper without explicitly opening it.
+    await page.goto(`${state.url}/#/local/${parent.id}/${helper.id}`);
+    await expect(taskCrumb(page, helper.id)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(pill).toHaveAccessibleName("Subagents: 1 running");
+    await taskCrumb(page, helper.id).click();
+  } finally {
+    await state.release(held.gate);
+  }
+  await expect(page.getByRole("region", { name: "Transcript", exact: true }))
+    .toContainText("The helper finished its checks.");
+  await expect(pill).toHaveAccessibleName("Subagents: 1 opened");
+});
+
+test(
+  "sessions.opened-helper-survives-navigation-and-parent-turn",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    await state.product("prefs.set", { key: "notify.toast", value: false });
+    const parent = await seed(state, "Parent checklist");
+    const helper = await seed(state, "Helper findings", parent.nativeID);
+    const other = await seed(state, "Other conversation");
+    for (
+      const [name, id] of [["Checklist", parent.id], ["Other work", other.id]]
+    ) {
+      await state.product("tasks.create", {
+        name,
+        directory: state.directory,
+        sessions: [id],
+      });
+    }
+    await openSession(state, page, parent.id);
+    const pill = subagents(page);
+    const child = taskCrumb(page, helper.id);
+    const transcript = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    const held = await state.queue(["The helper finished its checks."], "held");
+    try {
+      await prompt(state, helper.id, "Check the list.");
+      await expect(pill).toHaveAccessibleName("Subagents: 1 running");
+      await pill.click();
+      await subagent(page, helper.id).locator(".otk-subagent-name").click();
+      await expect(child).toHaveAttribute("aria-current", "page");
+    } finally {
+      await state.release(held.gate);
+    }
+    await expect(transcript).toContainText("The helper finished its checks.");
+    await expect(pill).toHaveAccessibleName("Subagents: 1 opened");
+    await expect(child).toHaveAttribute("aria-current", "page");
+
+    await visibility(page, true);
+    await visibility(page, false);
+    await expect(child).toHaveAttribute("aria-current", "page");
+    await page.reload();
+    await expect(child).toHaveAttribute("aria-current", "page");
+    await expect(pill).toHaveAccessibleName("Subagents: 1 opened");
+
+    await page.getByRole("tab", { name: "Other work", exact: true }).click();
+    await expect(taskCrumb(page, other.id)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await page.getByRole("tab", { name: "Checklist", exact: true }).click();
+    await expect(
+      child,
+      "return to the explicitly opened helper when selecting its task",
+    )
+      .toHaveAttribute("aria-current", "page");
+
+    await taskCrumb(page, parent.id).click();
+    await expect(taskCrumb(page, parent.id)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await state.queue(["The parent started a new checklist."]);
+    await prompt(state, parent.id, "Start another checklist.");
+    await expect(transcript).toContainText(
+      "The parent started a new checklist.",
+    );
+    await expect(pill).toHaveAccessibleName("Subagents: 1 opened");
+    await pill.click();
+    await expect(subagentLamp(page, helper.id)).toHaveAttribute(
+      "data-state",
+      "none",
+    );
+    await subagent(page, helper.id).locator(".otk-subagent-name").click();
+    await expect(child).toHaveAttribute("aria-current", "page");
+    await sessionContext(
+      page,
+      `[data-session="${helper.id}"]`,
+      "session.close",
+    );
+    await expect(taskCrumb(page, parent.id)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(pill).toHaveCount(0);
+  },
+);
 
 test(
   "sessions.native-opened-helper-survives-clear-until-close",
