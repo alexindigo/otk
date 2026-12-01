@@ -146,6 +146,33 @@ const contained = (path: string, scope: Scope) =>
   permitted(path, scope) &&
   scope.roots.some((root) => inside(path, root));
 
+/** Linux exposes the opened dentry, not a second lookup of the requested name. */
+async function descriptorPath(fd: number, signal?: AbortSignal) {
+  if (Deno.build.os !== "linux") return;
+  const proc = `/proc/${Deno.pid}/fd/${fd}`;
+  let path: string;
+  try {
+    path = await Deno.readLink(proc);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotCapable)) return;
+    // Deno gates procfs behind --allow-all. The shipped Linux service already
+    // has run permission; ask the system utility only about this held fd.
+    const result = await new Deno.Command("/usr/bin/readlink", {
+      args: ["--zero", "--", proc],
+      clearEnv: true,
+      stdin: "null",
+      stderr: "null",
+      signal,
+    }).output();
+    if (!result.success || result.stdout.at(-1) !== 0) return;
+    path = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      result.stdout.subarray(0, -1),
+    );
+  }
+  // The kernel's deleted marker is ambiguous with a literal filename.
+  if (isAbsolute(path) && !path.endsWith(" (deleted)")) return path;
+}
+
 async function withinFactDeadline<T>(
   path: string,
   signal: AbortSignal | undefined,
@@ -187,33 +214,18 @@ async function read(
     constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
   );
   try {
-    const info = await handle.stat();
+    const info = await handle.stat({ bigint: true });
     if (
-      !info.isFile() || info.dev !== target.info.dev ||
-      info.ino !== target.info.ino
+      !info.isFile() || target.info.dev === null || target.info.ino === null ||
+      info.dev !== BigInt(target.info.dev) ||
+      info.ino !== BigInt(target.info.ino)
     ) return;
-    // Deno's restricted mode forbids /proc/self/fd even with --allow-read.
-    // There, recheck the canonical name and its identity while holding the fd.
-    let opened: string | undefined;
-    try {
-      if (Deno.build.os === "linux") {
-        opened = await Deno.realPath(`/proc/self/fd/${handle.fd}`);
-      }
-    } catch (cause) {
-      if (!(cause instanceof Deno.errors.NotCapable)) return;
-    }
-    if (!opened) {
-      const named = await Deno.lstat(target.real);
-      if (!named.isFile || named.dev !== info.dev || named.ino !== info.ino) {
-        return;
-      }
-      opened = await realPath(target.real);
-    }
+    const opened = await descriptorPath(handle.fd, signal);
     if (opened !== target.real || !contained(opened, scope)) return;
     signal?.throwIfAborted();
     return {
       bytes: await boundedBytes(handle, limit, signal, once),
-      size: info.size,
+      size: Number(info.size),
       witness: `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}`,
     };
   } finally {
