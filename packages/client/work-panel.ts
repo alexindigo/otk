@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createState, type StateFactory, type StateStore } from "./state.ts";
-import { observeTime } from "./clock.ts";
+export { createLiveClock as createWorkClock } from "./clock.ts";
 
 /** An unset turn follows the latest reply with work. */
 export interface WorkChoice {
@@ -19,39 +19,6 @@ export interface WorkShown {
 type SelectionState = {
   choices: Record<string, (WorkChoice & { runTurn?: string }) | undefined>;
 };
-
-/** One tab-lifetime clock shared by live Work surfaces, idle with no readers. */
-export function createWorkClock(publish: (now: number) => void): {
-  retain(): () => void;
-  stop(): void;
-} {
-  let releaseClock: (() => void) | undefined;
-  let readers = 0;
-  let stopped = false;
-  const clear = () => {
-    releaseClock?.();
-    releaseClock = undefined;
-  };
-  return {
-    retain() {
-      if (stopped) return () => {};
-      if (++readers === 1) {
-        publish(Date.now());
-        releaseClock = observeTime(1000, publish);
-      }
-      let retained = true;
-      return () => {
-        if (!retained) return;
-        retained = false;
-        if (--readers === 0) clear();
-      };
-    },
-    stop() {
-      stopped = true;
-      clear();
-    },
-  };
-}
 
 /** Tab-lifetime selection, independent of the layout and transcript owners. */
 export class WorkPanel {
