@@ -1,0 +1,113 @@
+{
+  "schema": 1,
+  "height": 800,
+  "widths": [1280, 600],
+  "renderer": {
+    "chromium": "156.0.8078.4",
+    "platform": "linux",
+    "arch": "x64",
+    "os": "debian:13",
+    "fonts-liberation": "1:2.1.5-3",
+    "fonts-noto-color-emoji": "2.051-0+deb13u1",
+    "libfreetype6": "2.13.3+dfsg-1+deb13u2"
+  },
+  "scenes": [
+    "composer-idle",
+    "composer-steer",
+    "model-picker",
+    "task-crumbs",
+    "sidebar",
+    "toast-update",
+    "question-dock",
+    "settings-rows"
+  ],
+  "frames": {
+    "composer-idle@1280": {
+      "composer-toolbar": [[380, 735, 720, 45]],
+      "composer-input": [[380, 679, 720, 56]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "sidebar": [[0, 0, 248, 800]]
+    },
+    "composer-steer@1280": {
+      "composer-toolbar": [[380, 735, 720, 45]],
+      "composer-input": [[380, 679, 720, 56]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "sidebar": [[0, 0, 248, 800]]
+    },
+    "model-picker@1280": {
+      "model-menu": [[509, 489, 388, 264]],
+      "composer-toolbar": [
+        [380, 735, 129, 45],
+        [897, 735, 203, 45],
+        [509, 753, 388, 27]
+      ],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "sidebar": [[0, 0, 248, 800]]
+    },
+    "task-crumbs@1280": {
+      "task-crumbs": [[248, 52, 984, 35]],
+      "task-strip": [[248, 0, 984, 52]],
+      "sidebar": [[0, 0, 248, 800]]
+    },
+    "sidebar@1280": {
+      "sidebar": [[0, 0, 248, 800]],
+      "sessions-panel": [[960, 0, 320, 800]],
+      "task-strip": [[248, 0, 712, 52]]
+    },
+    "toast-update@1280": {
+      "update-toast": [[888, 676, 392, 124]],
+      "composer-toolbar": [[380, 735, 508, 45]],
+      "sidebar": [[0, 0, 248, 800]]
+    },
+    "question-dock@1280": {
+      "question-dock": [[360, 508, 760, 284]],
+      "task-crumbs": [[248, 52, 984, 35]]
+    },
+    "settings-rows@1280": {
+      "settings-header": [[248, 0, 984, 65]],
+      "settings-rows": [[260, 73, 960, 185]],
+      "sidebar": [[0, 0, 248, 800]]
+    },
+    "composer-idle@600": {
+      "composer-toolbar": [[80, 735, 440, 45]],
+      "composer-input": [[80, 679, 440, 56]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "sidebar": [[0, 0, 48, 800]]
+    },
+    "composer-steer@600": {
+      "composer-toolbar": [[80, 735, 440, 45]],
+      "composer-input": [[80, 679, 440, 56]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "sidebar": [[0, 0, 48, 800]]
+    },
+    "model-picker@600": {
+      "model-menu": [[209, 489, 388, 264]],
+      "composer-toolbar": [[80, 735, 129, 45], [209, 753, 311, 27]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "sidebar": [[0, 0, 48, 800]]
+    },
+    "task-crumbs@600": {
+      "task-crumbs": [[248, 52, 304, 45]],
+      "task-strip": [[248, 0, 304, 52]],
+      "sidebar": [[0, 0, 248, 800]]
+    },
+    "sidebar@600": {
+      "sidebar": [[0, 0, 48, 800]],
+      "sessions-panel": [[48, 0, 552, 800]]
+    },
+    "toast-update@600": {
+      "update-toast": [[208, 676, 392, 124]],
+      "composer-toolbar": [[80, 735, 128, 45]],
+      "sidebar": [[0, 0, 48, 800]]
+    },
+    "question-dock@600": {
+      "question-dock": [[60, 508, 480, 284]],
+      "task-crumbs": [[48, 52, 504, 35]]
+    },
+    "settings-rows@600": {
+      "settings-header": [[48, 0, 504, 65]],
+      "settings-rows": [[60, 73, 480, 205]],
+      "sidebar": [[0, 0, 48, 800]]
+    }
+  }
+}

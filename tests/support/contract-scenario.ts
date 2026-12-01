@@ -13,6 +13,7 @@ import { menusScenario } from "./menus-scenario.ts";
 import { sessionActionsScenario } from "./session-actions-scenario.ts";
 import { publicUiScenario } from "./public-ui-scenario.ts";
 import { visualScenario } from "./visual-scenario.ts";
+import { visualCanonScenario } from "./visual-canon-scenario.ts";
 import { themeScenario } from "./theme-scenario.ts";
 import { loadPriorityScenario } from "./load-priority-scenario.ts";
 import { loadPopulationScenario } from "./load-population-scenario.ts";
@@ -55,6 +56,7 @@ export async function contractScenario(profile: Profile) {
     return await scaleScenario(profile);
   }
   if (profile === "contract-visual-inbox") return await visualScenario();
+  if (profile === "contract-visual-canon") return await visualCanonScenario();
   if (profile === "contract-visual-styles") {
     return await publicUiScenario("styles");
   }
