@@ -225,6 +225,43 @@ const testPng = (width = 320, height = 200, size = 33) => {
   return png;
 };
 
+Deno.test({
+  name: "regular paths do not substitute for an unavailable descriptor proof",
+  permissions: { read: "inherit", write: "inherit", run: false },
+  fn: () =>
+    tree(async ({ files, work }) => {
+      await Deno.writeTextFile(join(work, "ordinary.txt"), "fixture");
+      await Deno.writeFile(join(work, "ordinary.png"), testPng());
+      const realPath = Deno.realPath;
+      const readLink = Deno.readLink;
+      const denied = () => Promise.reject(new Deno.errors.NotCapable());
+      Deno.realPath = (path) =>
+        String(path).startsWith("/proc/") ? denied() : realPath(path);
+      Deno.readLink = (path) =>
+        String(path).startsWith("/proc/") ? denied() : readLink(path);
+      try {
+        await assertRejects(
+          () => files.preview(work, "ordinary.txt"),
+          OperationFailure,
+        );
+        const path = "ordinary.png";
+        const fact = {
+          path,
+          status: "unavailable",
+          reason: "missing",
+        } as const;
+        assertEquals(await files.imageFacts(work, [path], imageLimits), [fact]);
+        assertEquals(await files.imageBytes(work, path, imageLimits), { fact });
+        assertEquals(await files.stat(work, ["ordinary.txt"]), [
+          { path: "ordinary.txt", status: "absent" },
+        ]);
+      } finally {
+        Deno.realPath = realPath;
+        Deno.readLink = readLink;
+      }
+    }),
+});
+
 Deno.test("preview and inline images share the allowed-folder boundary", () =>
   tree(async ({ files, home, work }) => {
     const project = join(home, "TemporaryFiles/work");
