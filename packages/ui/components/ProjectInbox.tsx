@@ -250,7 +250,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     description: "Project name - open the inline name editor.",
     context: { kind: "project", title: () => "Rename", order: -20 },
     enabled: (_ctx, input) =>
-      !!input && props.projectRename?.state.pendingTitle === undefined &&
+      !!input && !!props.projectRename?.canSubmit() &&
       !!renameRow(input),
   });
   const resetRow = (input: ProjectSelection) => {
@@ -264,7 +264,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     arguments: renameArgs,
     description: "Project name - restore the detected name.",
     context: { kind: "project", title: () => "Reset name", order: -10 },
-    enabled: (_ctx, input) => !!input && !!resetRow(input),
+    enabled: (_ctx, input) =>
+      !!input && !!props.projectRename?.canSubmit() && !!resetRow(input),
   });
   ownedAction(
     "project.inactive",

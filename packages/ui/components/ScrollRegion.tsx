@@ -56,6 +56,8 @@ export default function ScrollRegion<
     frameClass?: string;
     /** Borrowed windows are flow content, not a second scroll boundary. */
     borrowed?: boolean;
+    /** Keep the content mounted while a consumer toggles its scroll boundary. */
+    inactive?: boolean;
     axis?: ScrollAxis;
     scrollbar?: ScrollbarPaint;
     /** For horizontal-only lanes: reveal the track in its own row on overflow. */
@@ -77,6 +79,7 @@ export default function ScrollRegion<
       "as",
       "frameClass",
       "borrowed",
+      "inactive",
       "horizontalTrack",
       "paging",
       "onGeometry",
@@ -252,7 +255,8 @@ export default function ScrollRegion<
         aria-valuemin={0}
         aria-valuemax={geometry().maximum}
         aria-valuenow={values().position}
-        hidden={props.scrollbar === "hidden" || !geometry().maximum ||
+        hidden={props.inactive || props.scrollbar === "hidden" ||
+          !geometry().maximum ||
           (props.axis === "x" && !horizontal) ||
           (props.axis === "y" && horizontal)}
         onPointerDown={(event: PointerEvent) => {
@@ -339,7 +343,8 @@ export default function ScrollRegion<
         (element: HTMLElement) => viewport = element,
       ]}
       class={[
-        !props.borrowed && scrollRegion(props.axis, props.scrollbar),
+        !props.borrowed && !props.inactive &&
+        scrollRegion(props.axis, props.scrollbar),
         props.class,
       ]}
     >

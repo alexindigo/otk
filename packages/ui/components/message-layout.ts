@@ -31,13 +31,13 @@ export function messageLayoutRole(
 export function partFrames(
   parts: Part[],
   presentation: (part: Part) => PartPresentation,
-  reply = false,
+  workProjectedSeparately = false,
 ): PartFrame[] {
   const frames: PartFrame[] = [];
   for (const part of parts) {
     const value = presentation(part);
     if (value.hidden) continue;
-    if (reply && value.work) continue;
+    if (workProjectedSeparately && value.work) continue;
     const transcript = value.frame === "transcript",
       previous = frames.at(-1);
     if (!transcript && previous && !previous.transcript) {
@@ -99,6 +99,7 @@ export function createMessageLayout() {
     copyable: false,
   };
   let preference: string | undefined, previousRole = "", copyable = 0;
+  let previousInlineWork = false;
   let order: string[] = [];
   const segments = new Map<
     string,
@@ -121,9 +122,12 @@ export function createMessageLayout() {
       input: readonly TranscriptReply["segments"][number][],
       version: string,
       present: (part: Part) => PartPresentation,
+      inlineWork = false,
     ): MessageLayout {
       const changedPreferences = preference !== version;
-      let structural = role !== previousRole || order.length !== input.length ||
+      let structural = role !== previousRole ||
+        inlineWork !== previousInlineWork ||
+        order.length !== input.length ||
         input.some((segment, i) => segment.messageID !== order[i]);
       const replacements: { before: Descriptor; after: Descriptor }[] = [];
       for (const segment of input) {
@@ -162,6 +166,7 @@ export function createMessageLayout() {
       }
       preference = version;
       previousRole = role;
+      previousInlineWork = inlineWork;
       if (structural) {
         const rows = input.flatMap((segment) =>
           segments.get(segment.messageID)!.rows
@@ -178,7 +183,7 @@ export function createMessageLayout() {
         const frames = partFrames(
           rows.map((row) => row.part),
           (part) => parts.get(part.id)!.value,
-          role === "assistant",
+          role === "assistant" && !inlineWork,
         );
         if (!frames.length && role === "assistant") {
           frames.push({ id, parts: [], transcript: false });

@@ -1746,6 +1746,39 @@ Deno.test("creating preserves the previous draft; removing its server asks first
   assertEquals(f.calls.at(-1), ["remove", "local"]);
   f.stop();
 });
+
+Deno.test("removing a background server protects and disposes all its draft custody", async () => {
+  const f = fixture();
+  try {
+    await settled();
+    const parked = client.sessionKey("remote", "tstv1-parked");
+    const editing = client.sessionKey("remote", "tstv1-background");
+    const neighbor = client.sessionKey("remote-extra", "tstv1-background");
+    f.drafts.writer(parked)({
+      ...client.emptyDraft(),
+      input: "Parked remotely",
+    });
+    f.drafts.parkDeleted(parked);
+    f.drafts.writer(editing)({
+      ...client.emptyDraft(),
+      input: "Draft remotely",
+    });
+    f.drafts.writer(neighbor)({ ...client.emptyDraft(), input: "Keep this" });
+    f.consent(false);
+    assertEquals(await f.navigation.removeServer("remote"), false);
+    assertEquals(f.calls.some((call) => call[0] === "remove"), false);
+    assertEquals(f.drafts.recoveries(parked).length, 1);
+    assertEquals(f.drafts.current(editing).input, "Draft remotely");
+    f.consent(true);
+    assertEquals(await f.navigation.removeServer("remote"), true);
+    assertEquals(f.drafts.recoveries(parked), []);
+    assertEquals(f.drafts.current(editing).input, "");
+    assertEquals(f.drafts.current(neighbor).input, "Keep this");
+    assertEquals(f.messages.length, 2);
+  } finally {
+    f.stop();
+  }
+});
 for (const rejected of [false, true]) {
   Deno.test(`shell navigation later intent supersedes pending creation ${rejected ? "failure" : "success"}`, async () => {
     const f = fixture(), held = Promise.withResolvers<unknown>();

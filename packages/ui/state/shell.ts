@@ -510,8 +510,6 @@ export function createShellState(
   const projectRename = createProjectRename({
     update: (target, name) => resources.updateProject(target, { name }),
     reportOperation: o.reportOperation,
-    label: (target) =>
-      resources.checkoutLabel(target.sidecarId, target.directory),
     factory: solidState,
   });
   reload.register("project-rename", projectRename);
@@ -546,11 +544,6 @@ export function createShellState(
     const entry = target && resources.entry(target.sidecarId, target.sessionID);
     return [entry?.title, entry?.deleted];
   }, () => rename.observe());
-  createEffect(() => {
-    const target = projectRename.state.editing;
-    return target &&
-      resources.checkoutLabel(target.sidecarId, target.directory);
-  }, () => projectRename.observe());
   const guard = createInputGuard({
     drafts,
     key: actions.key,
@@ -732,9 +725,7 @@ export function createShellState(
     session,
     drafts,
     deletedRecoveries: (target) =>
-      drafts.recoveries(sessionKey(target.sidecarId, target.sessionID)).filter(
-        (recovery) => recovery.cause === "deleted-close",
-      ),
+      drafts.recoveries(sessionKey(target.sidecarId, target.sessionID)),
     branchHistory,
     current,
     actions,
