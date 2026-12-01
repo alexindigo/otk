@@ -560,9 +560,9 @@ export async function runNativeTool(
   }, { timeout: 60_000, message: `Browser ownership of ${name} reply` })
     .toBeTruthy();
   const key = JSON.stringify(`reply:${turnID!}`);
-  const reply = page.locator(
-    `.otk-messages [data-virtual-key=${key}] [data-role="assistant"]`,
-  );
+  const replySelector =
+    `.otk-messages [data-virtual-key=${key}] [data-role="assistant"]`;
+  const reply = page.locator(replySelector);
   await expect(reply.getByText(answer, { exact: true })).toBeVisible({
     timeout: 60_000,
   });
@@ -583,7 +583,8 @@ export async function runNativeTool(
     });
   }, { message: `Browser publication of completed ${name} tool` }).toBe(true);
   await openWork(reply);
-  return result!;
+  // D74: the Work panel belongs to the grouped reply, not its tool's source.
+  return { ...result!, replySelector };
 }
 
 /** Join publication, disclose identity-owned ancestry, then measured scrolling. */

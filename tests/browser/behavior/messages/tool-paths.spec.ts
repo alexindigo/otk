@@ -36,6 +36,7 @@ test("messages.project-and-outside-tool-paths-reload", {
   const checks: {
     selector: string;
     messageID: string;
+    replySelector: string;
     expected: string;
     result?: string;
     text?: string;
@@ -72,7 +73,7 @@ test("messages.project-and-outside-tool-paths-reload", {
       await expandTool(
         page,
         selector,
-        page.locator(`[data-message="${part.messageID}"]`),
+        page.locator(part.replySelector),
       );
       await expect(page.locator(selector + " .otk-tool-summary")).toHaveCount(
         0,
@@ -122,6 +123,7 @@ test("messages.project-and-outside-tool-paths-reload", {
       checks.push({
         selector,
         messageID: part.messageID,
+        replySelector: part.replySelector,
         expected,
         result,
         text: sourceText,
@@ -136,7 +138,7 @@ test("messages.project-and-outside-tool-paths-reload", {
   await expandTool(
     page,
     "[data-tool=bash]",
-    page.locator(`[data-message="${bash.messageID}"]`),
+    page.locator(bash.replySelector),
   );
   await expect(page.locator("[data-tool=bash] .otk-muted .otk-path"))
     .toHaveText("src");
@@ -146,7 +148,7 @@ test("messages.project-and-outside-tool-paths-reload", {
   await openSession(state, page, session.id);
   await acquireOlderHistory(page, nativeCount);
   for (const check of checks) {
-    const article = `[data-message="${check.messageID}"]`;
+    const article = check.replySelector;
     await revealAcquired(page, `${article} .otk-work-strip`);
     const message = page.locator(article);
     await openWork(message);
