@@ -32,7 +32,7 @@ export default function OwnerIndicator(
       role="img"
       aria-label={hint()}
       tabindex={0}
-      {...tooltip(hint(), true)}
+      {...tooltip(hint())}
     >
       <Show when={props.owner.kind !== "host-custom"} fallback={<ServerIcon />}>
         <ContainerIcon />
