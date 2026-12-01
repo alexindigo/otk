@@ -517,7 +517,7 @@ test("current diagnostics retain their row marker without inventing a failed run
 
 test("auto-approved permissions do not block and carry no request identities", () => {
   const o = owner();
-  o.supervision.permissions(() => 0);
+  o.supervision.permissions(() => []);
   o.put({
     ...base,
     activity: { work: keys("run"), permissions: keys("per_1") },

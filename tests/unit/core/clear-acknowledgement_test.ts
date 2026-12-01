@@ -116,7 +116,7 @@ function open(
     active: () => true,
   });
   feature.approvalAttention(
-    (id) => index.getMetadata(id)?.activity?.permissions?.keys.length ?? 0,
+    (_id, keys) => keys,
     () => () => {},
   );
   index.projectAuthority("current");

@@ -409,10 +409,6 @@ export class ProjectSummaries {
     const leaf = this.leaf(directory);
     if (this.#projects.has(leaf)) this.#update(leaf);
   }
-  permissions(lookup: (id: string) => number): void {
-    this.supervision.permissions(lookup);
-    this.refresh();
-  }
   refresh(): void {
     for (const row of this.#sessions.values()) {
       this.#contribute(row.entry, -1, row.leaf, row.instance);

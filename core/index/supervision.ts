@@ -22,7 +22,7 @@ export interface SessionInputs {
   work: boolean;
   continuation?: boolean;
   /** Own pending permissions left after the approval policy. */
-  permissions: number;
+  permissions: readonly string[];
   /** Own pending questions and forms. */
   questions: number;
 }
@@ -46,22 +46,26 @@ export class SessionSupervision {
       return false;
     }
     const before = previous.activity, after = entry.activity;
-    const newKey = (kind: "work" | "inputs" | "permissions") =>
+    const newKey = (kind: "work" | "inputs") =>
       !!after?.[kind]?.fresh &&
       after[kind].keys.some((id) => !before?.[kind]?.keys.includes(id));
     return verdict.state === "working" && newKey("work") ||
       verdict.state === "needsYou" && newKey("inputs") ||
-      newKey("permissions") && this.inputs(entry).permissions > 0 ||
+      this.inputs(entry).permissions.some((id) =>
+        !before?.permissions?.keys.includes(id)
+      ) ||
       !!verdict.settlement?.live && verdict.settlement.unseen &&
         verdict.settlement.id > (before?.terminal ?? 0);
   }
   #stale = new Set<string>();
-  #permissions?: (id: string) => number;
+  #permissions?: (id: string, keys: readonly string[]) => readonly string[];
   freshness(fresh: boolean, instance = ""): void {
     if (fresh) this.#stale.delete(instance);
     else this.#stale.add(instance);
   }
-  permissions(lookup: (id: string) => number): void {
+  permissions(
+    lookup: (id: string, keys: readonly string[]) => readonly string[],
+  ): void {
     this.#permissions = lookup;
   }
   session(
@@ -96,6 +100,7 @@ export class SessionSupervision {
     return {
       ...sessionTransition({
         ...inputs,
+        permissions: inputs.permissions.length,
         deleted: !!entry.deleted,
         archived: entry.archived,
         fresh: this.#fresh(entry),
@@ -110,7 +115,7 @@ export class SessionSupervision {
       // Durable checkout policy tracks native activity, not received OTK
       // operations that temporarily color the same entity.
       nativeActive: !entry.deleted &&
-        (inputs.work || inputs.permissions > 0 || inputs.questions > 0),
+        (inputs.work || inputs.permissions.length > 0 || inputs.questions > 0),
       terminal,
       ...detail,
       ...(outcome ? { outcome } : {}),
@@ -119,14 +124,13 @@ export class SessionSupervision {
   inputs(entry: IndexMetadata): SessionInputs {
     const evidence = entry.activity;
     if (!this.#fresh(entry)) {
-      return { work: false, permissions: 0, questions: 0 };
+      return { work: false, permissions: [], questions: 0 };
     }
-    const permissions = evidence?.permissions?.fresh &&
-        evidence.permissions.keys.length
-      ? this.#permissions
-        ? Math.max(0, this.#permissions(entry.id))
-        : evidence.permissions.keys.length
-      : 0;
+    const keys = evidence?.permissions?.fresh ? evidence.permissions.keys : [];
+    const selected = keys.length && this.#permissions
+      ? new Set(this.#permissions(entry.id, keys))
+      : undefined;
+    const permissions = selected ? keys.filter((id) => selected.has(id)) : keys;
     const continuation = !!evidence?.completion?.continuation?.length;
     return {
       work: continuation ||
