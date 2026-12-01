@@ -60,6 +60,7 @@ export interface FrameSource {
   /** Native lifecycle of one instance, for owner-scoped source leases. */
   instanceConnection?(instance: string, state: HarnessState): void;
   retained?(): readonly string[];
+  retainedTerminals?(): readonly string[];
   /** Refresh connection-owned demand before admitting work for a changed view. */
   viewChanged?(): void;
   /** Lease membership changed: `rows` names the admitted or retired
@@ -187,12 +188,34 @@ export class Connections {
     }
   }
   #flushProjectFrames(connection: Connection): void {
-    if (!connection.welcomed) return;
-    const order = this.requests.projectOrder;
-    if (order && connection.orderRevision !== order.revision) {
-      this.#send(connection, order.frame(connection.principal));
+    if (!connection.welcomed || connection.ws.readyState !== WebSocket.OPEN) {
+      return;
     }
-    const programs = this.requests.programs?.frame(connection.principal);
+    const prepare = <T extends ProjectOrderFrame | ProgramsFrame>(
+      operation: T["t"],
+      read: () => T | undefined,
+    ): T | undefined => {
+      try {
+        return read();
+      } catch (cause) {
+        publicFailure(
+          cause,
+          (id, error) => this.requests.diagnostic?.(operation, id, error),
+        );
+        // No send means no revision advance; the next flush can repair it.
+      }
+    };
+    const order = prepare("projects.order", () => {
+      const owner = this.requests.projectOrder;
+      return owner && connection.orderRevision !== owner.revision
+        ? owner.frame(connection.principal)
+        : undefined;
+    });
+    if (order) this.#send(connection, order);
+    const programs = prepare(
+      "programs",
+      () => this.requests.programs?.frame(connection.principal),
+    );
     if (programs && programs.revision !== connection.programsRevision) {
       this.#send(connection, programs);
     }
@@ -467,13 +490,30 @@ export class Connections {
     };
     const snapshots = async () => {
       const epoch = c.view.epoch;
-      for (const source of c.sources) {
-        if (!source.snapshot) continue;
-        const frame = await source.snapshot(controller.signal);
-        if (controller.signal.aborted || c.view.epoch !== epoch) return;
-        this.#send(c, { ...frame, epoch });
+      const current = () =>
+        !controller.signal.aborted && c.view.epoch === epoch;
+      try {
+        for (const source of c.sources) {
+          if (!source.snapshot) continue;
+          const frame = await source.snapshot(controller.signal);
+          if (!current()) return;
+          this.#send(c, { ...frame, epoch });
+        }
+        this.#send(c, { t: "view.ready", epoch });
+      } catch (cause) {
+        if (!current()) return;
+        publicFailure(
+          cause,
+          (id, error) => this.requests.diagnostic?.("view.snapshot", id, error),
+        );
+        // The baseline is incomplete. Retire its leases and let the client
+        // reconnect through its ordinary recovery path, never acknowledge it.
+        try {
+          ws.close(4001, "View snapshot unavailable");
+        } finally {
+          dispose();
+        }
       }
-      this.#send(c, { t: "view.ready", epoch });
     };
     let selectionGeneration = 0;
     const changed = () => {

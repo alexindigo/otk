@@ -2297,10 +2297,11 @@ export class OpencodeV1Adapter implements Harness {
           this.diagnostic("warn", "delivery evidence unavailable", error),
       );
       const retainedParents = new Set(
-        (this.#target.retainedSessions ?? []).flatMap((id) => {
-          const parent = this.#index.getMetadata(id)?.parentID;
-          return parent ? [parent] : [];
-        }),
+        (this.#target.retainedTerminalSessions ??
+          this.#target.retainedSessions ?? []).flatMap((id) => {
+            const parent = this.#index.getMetadata(id)?.parentID;
+            return parent ? [parent] : [];
+          }),
       );
       for (const parent of new Set([...retainedParents, ...terminalParents])) {
         this.#deliveries.request(parent);

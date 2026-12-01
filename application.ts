@@ -365,14 +365,13 @@ export async function startApplication(
       new RequestAttention(index, (id) => !!approvals?.automatic(id)),
     );
     if (approvals) {
-      inbox.approvalAttention((id) => {
-        const entry = index.getMetadata(id);
-        if (!entry || approvals.automatic(id)) return 0;
-        return entry.attention.permissions;
-      }, (changed) =>
-        approvals.listen((frame) => {
-          if (frame.t === "approvals") changed();
-        }));
+      inbox.approvalAttention(
+        (id, keys) => approvals.automatic(id) ? [] : keys,
+        (changed) =>
+          approvals.listen((frame) => {
+            if (frame.t === "approvals") changed();
+          }),
+      );
     }
     approvals?.register(rpc);
     registerPermissions(
