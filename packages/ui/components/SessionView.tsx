@@ -133,6 +133,8 @@ export default function SessionView(props: {
   exhausted: boolean;
   presentation: SessionPresentation;
   draft: Draft;
+  composerCollapsed?: boolean;
+  onJoinComposer?(): void;
   composerSuspended?: boolean;
   connected: boolean;
   dockHost?: ComposerDockHost;
@@ -140,7 +142,6 @@ export default function SessionView(props: {
   prefs: Preferences;
   permissions: PermissionRequest[];
   onOpenChild(id: string): void;
-  child: boolean;
   revert: RevertInfo | null;
   rollback?: import("@otk/client").SessionRevert;
   branchHistory?: import("@otk/client").BranchHistory;
@@ -1158,7 +1159,8 @@ export default function SessionView(props: {
                     class={["otk-composer-input", {}]}
                   >
                     <Prompt
-                      joinRequired={props.child}
+                      collapsed={props.composerCollapsed}
+                      onJoin={props.onJoinComposer}
                       suspended={suspended()}
                       context={props.latestPrompt}
                       activity={props.activity}

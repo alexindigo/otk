@@ -600,6 +600,7 @@ export function createShellState(
     confirm: o.confirm,
     reportOperation: o.reportOperation,
   });
+  reload.register("helper-composer", navigation.composerReload);
   reload.register("send-lifecycle", {
     snapshot: actions.snapshotSends,
     restore(value) {

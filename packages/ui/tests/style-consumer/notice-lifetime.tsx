@@ -228,7 +228,6 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
           prefs={DEFAULT_PREFS}
           permissions={[]}
           onOpenChild={() => {}}
-          child={false}
           revert={null}
           busy={false}
           rollback={rollback}
