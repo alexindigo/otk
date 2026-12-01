@@ -340,7 +340,6 @@ function Consumer() {
                   connected
                   prefs={DEFAULT_PREFS}
                   permissions={[]}
-                  child={false}
                   revert={null}
                   busy={false}
                   onOpenChild={() => {}}
