@@ -134,7 +134,7 @@ test(
         colorScheme: "dark",
         reducedMotion: "reduce",
       });
-      const page = await context.newPage();
+      let page = await context.newPage();
       await page.clock.setFixedTime(fixedTime);
       const update = await buildTransition(page);
       const regions = {
@@ -386,18 +386,39 @@ test(
             ),
           ).toHaveCount(0);
         });
-        const dismiss = toast(page).getByRole("button", {
-          name: "Dismiss notification",
-        });
-        if (await dismiss.isVisible()) await dismiss.click();
         await shot("settings-rows", [
           "settings-header",
           "settings-rows",
           "sidebar",
           "right-rail",
         ], async () => {
-          await page.locator(".otk-settings-entry").click();
+          // Start without the reconnect, focus or history of the toast tab.
+          // Seed the approved pose: child behind the parent, no forward entry.
+          await page.close();
+          page = await context.newPage();
+          await page.clock.setFixedTime(fixedTime);
+          await open(child);
+          await open(parent);
+          const history = page.getByRole("navigation", {
+            name: "Session history",
+          });
+          await expect(history.getByRole("button", {
+            name: /^Back to Confirm the composer layout in /,
+          })).toBeEnabled();
+          await expect(history.getByRole("button", {
+            name: "No later session in this tab",
+          })).toBeDisabled();
+          await expect(page.locator(".otk-app")).toHaveAttribute(
+            "data-left-collapsed",
+            String(width === 600),
+          );
+          const entry = page.getByRole("button", {
+            name: "Settings",
+            exact: true,
+          });
+          await entry.click();
           await expect(settings(page)).toBeVisible();
+          await entry.blur();
           await settings(page).locator(
             ":scope > .otk-scroll-frame > .otk-scroll",
           ).evaluate((node) => {
