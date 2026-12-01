@@ -138,6 +138,56 @@ export function deliveryContract(
   });
 
   const prefix = `opcv${version}`, parentID = `${prefix}-parent`;
+  for (const mode of ["record", "scan"] as const) {
+    Deno.test(`V${version} delivery ${mode} invalidates the child displaced by a proven receipt`, () => {
+      using db = new DatabaseSync(":memory:");
+      for (const { sql } of migrations.migrations) {
+        db.exec(Deno.readTextFileSync(sql));
+      }
+      const index = new DeliveryIndex(
+        db,
+        `${prefix}_delivery`,
+        (run) => run(),
+        10,
+      );
+      const previous = `${prefix}-old`, replacement = `${prefix}-new`;
+      const page = (id: string, proven = true): DeliveryScan => ({
+        cursor: "done",
+        complete: true,
+        updates: [{
+          id,
+          delivered: {
+            parentID,
+            receipt: "receipt",
+            terminal: 20,
+            runID: `run-${id}`,
+          },
+        }],
+        ...(proven ? { revalidated: ["receipt"] } : {}),
+      });
+      const write = (id: string, proven = true) =>
+        mode === "record"
+          ? index.record(parentID, "source", 1, page(id, proven))
+          : index.step(
+            { parentID, refresh: true },
+            "source",
+            1,
+            () => page(id, proven),
+          );
+      write(previous);
+      assertEquals(write(replacement, false).invalidated ?? [], []);
+      assertEquals(index.facts([previous, replacement]).map(({ id }) => id), [
+        previous,
+      ]);
+      const result = write(replacement);
+      assertEquals(result.invalidated, [previous]);
+      assertEquals(result.updates, page(replacement).updates);
+      assertEquals(index.facts([previous, replacement]).map(({ id }) => id), [
+        replacement,
+      ]);
+      assertEquals(write(replacement).invalidated ?? [], []);
+    });
+  }
   const fixture = () => {
     const native = new DatabaseSync(":memory:"),
       derived = new DatabaseSync(":memory:");

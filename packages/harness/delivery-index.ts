@@ -116,11 +116,19 @@ export class DeliveryIndex {
   #write(parentID: string, page: DeliveryScan): string[] {
     const table = this.table;
     const revalidated = new Set(page.revalidated);
+    const invalidated = new Set<string>();
+    const displaced = this.sql.prepare(
+      `SELECT child_id FROM ${table} WHERE parent_id=? AND receipt=? AND child_id<>? AND run_id IS NOT NULL`,
+    );
+    const write = this.sql.prepare(
+      `INSERT INTO ${table}(parent_id,receipt,child_id,terminal,run_id) VALUES(?,?,?,?,?) ON CONFLICT(parent_id,receipt) DO UPDATE SET child_id=excluded.child_id,terminal=excluded.terminal,run_id=excluded.run_id WHERE ${table}.run_id IS NULL OR (? AND (${table}.child_id<>excluded.child_id OR ${table}.terminal<>excluded.terminal OR ${table}.run_id<>excluded.run_id))`,
+    );
     for (const { id, delivered } of page.updates) {
       const proven = revalidated.delete(delivered.receipt);
-      this.sql.prepare(
-        `INSERT INTO ${table}(parent_id,receipt,child_id,terminal,run_id) VALUES(?,?,?,?,?) ON CONFLICT(parent_id,receipt) DO UPDATE SET child_id=excluded.child_id,terminal=excluded.terminal,run_id=excluded.run_id WHERE ${table}.run_id IS NULL OR (? AND (${table}.child_id<>excluded.child_id OR ${table}.terminal<>excluded.terminal OR ${table}.run_id<>excluded.run_id))`,
-      ).run(
+      const previous = proven
+        ? displaced.get(parentID, delivered.receipt, id)
+        : undefined;
+      const result = write.run(
         parentID,
         delivered.receipt,
         id,
@@ -128,9 +136,11 @@ export class DeliveryIndex {
         delivered.runID ?? null,
         Number(proven),
       );
+      if (result.changes && typeof previous?.child_id === "string") {
+        invalidated.add(previous.child_id);
+      }
     }
     // Stronger evidence can rule out an older join without proving a new one.
-    const invalidated = new Set<string>();
     for (const receipt of revalidated) {
       const row = this.sql.prepare(
         `UPDATE ${table} SET run_id=NULL WHERE parent_id=? AND receipt=? AND run_id IS NOT NULL RETURNING child_id`,
