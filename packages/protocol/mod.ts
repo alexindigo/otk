@@ -62,6 +62,10 @@ export type {
 export {
   type DesiredExecution,
   type ExecutionConflict,
+  type ExecutionOwner,
+  type ExecutionOwnerKind,
+  type ExecutionProfile,
+  type ExecutionProfileStatus,
   type ExecutionScope,
   type ExecutionSet,
   type ExecutionSetting,

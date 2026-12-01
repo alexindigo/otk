@@ -506,7 +506,24 @@ export class InboxFeature implements FrameSource {
         order,
         identityOwner,
         programContainers,
+        (owner) => {
+          let sessions = 0;
+          const projectSessions: Record<string, number> = Object.create(null);
+          for (const entry of index.snapshotEntries()) {
+            if (entry.owner !== owner || entry.parentID || entry.deleted) continue;
+            sessions++;
+            const id = order.alias(this.#user, entry.directory);
+            if (id) projectSessions[id] = (projectSessions[id] ?? 0) + 1;
+          }
+          return { sessions, projectSessions };
+        },
+        (_user, directory) => this.summaries.values.get(directory)?.presentation?.name,
       );
+      this.#stops.push(index.listen((frame) => {
+        if (frame.t === "index.snapshot" || frame.t === "index.patch" && frame.ops.some((op) => op.op !== "digest")) {
+          programs.profilesChanged();
+        }
+      }));
       this.#stops.push(programs.listen((user) => {
         if (user === this.#user) this.states.programs(programs.groups(user));
       }));
