@@ -2,6 +2,7 @@
 import type { ContentOp } from "./content.ts";
 import type { IndexEntry, IndexOp } from "./index.ts";
 import type { Preferences } from "./prefs.ts";
+import type { ShellLayoutCommits } from "./preferences/layout.ts";
 import type { InboxBaseline, InboxOp } from "./inbox.ts";
 import type { CatalogChunk, DirectoryCatalog } from "./catalogs.ts";
 import type { AttachmentPolicy } from "./policies/attachments.ts";
@@ -124,7 +125,7 @@ type ServerMessage =
   | { t: "ping" }
   /** No delta means the producer cannot prove continuity at the supplied position. */
   | { t: "transcript.resume"; sessionID: string; delta?: TranscriptDelta }
-  | { t: "prefs"; prefs: Preferences }
+  | { t: "prefs"; prefs: Preferences; layoutCommits?: ShellLayoutCommits }
   | ({ t: "inbox.snapshot" } & InboxBaseline)
   /** Live, body-free entity verdicts independent of the socket's row lease. */
   | {

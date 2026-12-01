@@ -123,6 +123,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
   servers: SidecarState[];
   selected?: ProjectSelection;
   prefs: Preferences;
+  layout?: ShellLayout;
   ready: boolean;
   projectsReady?: boolean;
   history?: import("solid-js").Element;
@@ -175,7 +176,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     run: () => inactiveDisclosure.set(!inactiveOpen()),
   });
   const hints = commandHints(ports);
-  const layout = () => props.prefs.shellLayout;
+  const layout = () => props.layout ?? props.prefs.shellLayout;
   const collapsed = () => layout().leftCollapsed;
   const bounds = SHELL_WIDTHS.left;
   const resize = createResize({
