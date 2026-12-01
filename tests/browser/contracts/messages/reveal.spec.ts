@@ -62,7 +62,7 @@ test("messages.reveal-joins-delayed-browser-publication", {
     capture.release();
   }
   await reveal;
-  await openWork(page.locator(`[data-message="${part.messageID}"]`));
+  await openWork(page.locator(part.replySelector));
   await expect(
     workPanel(page).locator("[data-tool=bash]"),
   ).toBeVisible();
@@ -116,11 +116,20 @@ test("messages.work-reveal-survives-virtual-segment-replacement", {
     title: "Reveal a work record",
   });
   await openSession(state, page, session.id);
+  // The targeted tool is not the turn's first native step (D74).
+  await state.controller.call("queueScript", {
+    lease: state.lease.lease,
+    chunks: [],
+    tool: {
+      name: "read",
+      input: { filePath: `${state.directory}/src/probe.txt` },
+    },
+  });
   const work = await runNativeTool(state, page, session.id, "bash", {
     command: "pwd",
     description: "Locate project directory",
   });
-  const reply = page.locator(`[data-message="${work.messageID}"]`);
+  const reply = page.locator(work.replySelector);
   const strip = reply.locator(".otk-work-strip");
   await page.getByRole("tab", { name: "Sessions", exact: true }).click();
   await expect(workPanel(page)).toHaveCount(0);
