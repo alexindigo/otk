@@ -703,6 +703,14 @@ export class ProjectIdentity {
       inventory: r.inventory,
     }));
   }
+  /** Unknown, stale and missing membership never prove retirement. */
+  retired(directory: string): boolean {
+    const rows = this.#leaves.get(directory);
+    return !!rows?.length &&
+      rows.every((r) =>
+        r.inventory === "current" && r.availability === "removed"
+      );
+  }
   archived(directory: string): boolean {
     const rows = this.#leaves.get(directory);
     return !!rows?.length &&
