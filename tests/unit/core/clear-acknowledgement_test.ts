@@ -148,6 +148,24 @@ const deliveredFailure = row(failure, {
   },
 });
 
+test("restart retains an idle explicitly opened helper for keyed hydration", async () => {
+  const path = await fixture();
+  const first = open(path, [row(root), row(success, { parentID: root })]);
+  try {
+    first.seen.setOpened("alice", success, true);
+    first.seen.setOpened("bob", failure, true);
+  } finally {
+    first.close();
+  }
+  const restarted = open(path, []);
+  try {
+    assertEquals(restarted.feature.retained(), [success]);
+    assertEquals(restarted.feature.retainedTerminals(), []);
+  } finally {
+    restarted.close();
+  }
+});
+
 test("Clear learns ownership of a legacy indexed helper from native identity", async () => {
   const f = open(await fixture(), [
     row(root),
