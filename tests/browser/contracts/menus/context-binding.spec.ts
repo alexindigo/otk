@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import {
@@ -260,12 +260,11 @@ test("menus.project-dots-shared-projection-owned-failure-and-readiness", {
     /OTK has no further details/,
   );
   await expect(dots.getByRole("alert")).toHaveCount(0);
-  await expectOtkNotice(page, {
-    title: "Mark inactive failed",
-    reason: "OTK has no further details",
-    kind: "error",
-    lifetime: "sticky",
-  });
+  await expectBrowserOperationDiagnostic(
+    page,
+    "Mark inactive failed",
+    "Project update failed",
+  );
   await expect(project.getByRole("alert")).toHaveCount(0);
   // D87: publishing operation feedback does not move the sidebar frame.
   expect(await project.boundingBox()).toEqual(before);

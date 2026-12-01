@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 test.use({ profile: "contract-messages-public-ui" });
@@ -122,12 +122,11 @@ test(
     await page.locator("[data-ready]").click();
     const calls = await page.locator("[data-calls]").textContent();
     await field.click();
-    await expectOtkNotice(page, {
-      title: /Saving .*failed/,
-      reason: "OTK has no further details",
-      kind: "error",
-      lifetime: "sticky",
-    });
+    await expectBrowserOperationDiagnostic(
+      page,
+      /Saving .*failed/,
+      "Preferences are not ready yet",
+    );
     await expect(page.locator(".otk-visual-settings [role=alert]")).toHaveCount(
       0,
     );
@@ -234,12 +233,11 @@ test(
     await page.locator("[data-reject-chip]").evaluate((el) =>
       (el as HTMLElement).click()
     );
-    const notice = await expectOtkNotice(page, {
-      title: "Renaming session failed",
-      reason: "OTK has no further details",
-      kind: "error",
-      lifetime: "sticky",
-    });
+    const notice = await expectBrowserOperationDiagnostic(
+      page,
+      "Renaming session failed",
+      "Refused rename",
+    );
     await expect(crumb.locator(".otk-rename-pending")).toHaveCount(0);
     // The rejected edit retains its target but not an editor or inline error.
     await expect(input).toHaveCount(0);
