@@ -283,6 +283,20 @@
       "specs": ["tests/browser/contracts/visual/time-units.spec.ts"]
     },
     {
+      "area": "visual",
+      "owners": [
+        "packages/ui/components/ActionButton.tsx",
+        "packages/ui/components/Blocks.css",
+        "packages/ui/components/Blocks.tsx",
+        "packages/ui/components/Message.css",
+        "packages/ui/components/PathLink.css",
+        "packages/ui/components/PathLink.tsx",
+        "packages/ui/shell/Shell.css",
+        "packages/ui/theme.css"
+      ],
+      "specs": ["tests/browser/contracts/visual/file-paths.spec.ts"]
+    },
+    {
       "area": "sessions",
       "owners": [
         "packages/client/commands.ts",
