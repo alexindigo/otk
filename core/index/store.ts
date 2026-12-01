@@ -244,6 +244,11 @@ export class IndexStore extends SessionIndex {
     return () => this.#observers.delete(listener);
   }
   #listeners = new Set<(frame: ServerFrame) => void>();
+  #inventory = new Set<() => void>();
+  observeInventory(listener: () => void): () => void {
+    this.#inventory.add(listener);
+    return () => this.#inventory.delete(listener);
+  }
   #pending: IndexOp[] = [];
   #scheduled = false;
   rev = 0;
@@ -320,6 +325,9 @@ export class IndexStore extends SessionIndex {
     this.#queue({ op: "remove", id });
   }
   #emit(frame: ServerFrame): void {
+    if (frame.t === "index.snapshot" || frame.t === "index.patch" && frame.ops.some((op) => op.op !== "digest")) {
+      for (const listener of this.#inventory) listener();
+    }
     for (const listener of this.#listeners) listener(frame);
   }
   #flush(): void {

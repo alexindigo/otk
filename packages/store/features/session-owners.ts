@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
-import type { ExecutionOwner } from "@otk/protocol";
+type StoredPlacement = {
+  kind: "host-default" | "host-custom" | "container-default" | "container-custom";
+  source: string;
+};
 
 export const sessionOwnersMigrations: FeatureMigrations = {
   feature: "session-owners",
@@ -24,14 +27,14 @@ export class SessionOwners {
     ).get(id)?.instance_id as string | undefined;
   }
 
-  placement(id: string): ExecutionOwner | undefined {
+  placement(id: string): StoredPlacement | undefined {
     const row = this.db.connection.prepare(
       "SELECT owner_kind, owner_source FROM session_owners WHERE session_id=?",
     ).get(id);
-    return row?.owner_kind ? { kind: row.owner_kind as ExecutionOwner["kind"], source: String(row.owner_source) } : undefined;
+    return row?.owner_kind ? { kind: row.owner_kind as StoredPlacement["kind"], source: String(row.owner_source) } : undefined;
   }
 
-  recordPlacement(id: string, instance: string, owner: ExecutionOwner): void {
+  recordPlacement(id: string, instance: string, owner: StoredPlacement): void {
     this.db.write(() => this.db.connection.prepare(
       "UPDATE session_owners SET owner_kind=?, owner_source=? WHERE session_id=? AND instance_id=? AND owner_kind IS NULL",
     ).run(owner.kind, owner.source, id, instance));

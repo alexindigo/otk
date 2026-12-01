@@ -519,11 +519,7 @@ export class InboxFeature implements FrameSource {
         },
         (_user, directory) => this.summaries.values.get(directory)?.presentation?.name,
       );
-      this.#stops.push(index.listen((frame) => {
-        if (frame.t === "index.snapshot" || frame.t === "index.patch" && frame.ops.some((op) => op.op !== "digest")) {
-          programs.profilesChanged();
-        }
-      }));
+      this.#stops.push(index.observeInventory(() => programs.profilesChanged()));
       this.#stops.push(programs.listen((user) => {
         if (user === this.#user) this.states.programs(programs.groups(user));
       }));
