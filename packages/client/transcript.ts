@@ -777,7 +777,6 @@ export function createTranscript(
     retry = setTimeout(() => {
       retry = undefined;
       if (selected && id === generation) {
-        recoveryAttempted = true;
         void reacquireNewest("recovery");
       }
     }, settings.retryms);
@@ -1077,6 +1076,8 @@ export function createTranscript(
     } catch (error) {
       if (!current(id, request)) return;
       reportReadFailure(error, "Loading messages");
+      // A replaced read never reaches this lifetime's failure path.
+      if (cause === "recovery") recoveryAttempted = true;
       buffer = [];
       bufferBytes = 0;
       fetching = false;
