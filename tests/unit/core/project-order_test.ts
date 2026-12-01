@@ -12,6 +12,61 @@ import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import { ProjectOrder } from "../../../core/features/project-order.ts";
 import { tempDir, test } from "../../support/resources.ts";
 
+const oldRemote = "github.com/org/old";
+const newRemote = "github.com/org/new";
+const checkout = (
+  directory: string,
+  two: Partial<{ remote: string; present: boolean }> = {},
+): ProjectSeed => ({
+  directory,
+  authority: "current",
+  sessionCount: 1,
+  lastActivity: 1,
+  identities: [{
+    source: "native",
+    repoID: directory,
+    canonicalRoot: "/z",
+    recordedRoot: directory,
+    repository: {
+      checkout: directory,
+      root: two.present === false ? null : directory,
+      present: two.present !== false,
+      evidence: two.present === false ? "none" : "git",
+      remote: { key: two.remote ?? oldRemote },
+    },
+  }],
+});
+
+test("only the current original remote anchor can inherit a departing slot", async () => {
+  const db = new OtkDb(await tempDir("order-successor-"), [
+    projectsMigrations,
+    checkoutsMigrations,
+  ], { busyms: 0 });
+  const identity = new ProjectIdentity(new Checkouts(db));
+  const store = new ProjectOrderStore(db);
+  const order = new ProjectOrder(store, identity);
+  const learn = (...seeds: ProjectSeed[]) =>
+    order.admit(
+      "u",
+      seeds.map((s) => s.directory),
+      identity.learn(seeds).directories,
+    );
+  try {
+    learn(checkout("/a"), checkout("/z"));
+    const original = store.alias("u", "/z")!;
+    assertEquals(store.root("u", original), "/z");
+    learn(checkout("/z", { present: false }));
+    assertEquals(store.root("u", original), "/a");
+    learn(checkout("/z"));
+    learn(checkout("/a", { remote: newRemote }));
+    assertEquals(store.root("u", original), "/z");
+    assertNotEquals(store.alias("u", "/a"), original);
+  } finally {
+    order.close();
+    db.close();
+  }
+});
+
 test("D84 upgrade preserves rank and alias order, then reroots and splits directly after the old slot", async () => {
   const db = new OtkDb(await tempDir("grouped-order-"), [
     projectsMigrations,
