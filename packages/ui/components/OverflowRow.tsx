@@ -21,6 +21,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
   /** Borrow the parent's two tracks, splitting the ordered items after this
    * key. More belongs in the trailing track. */
   splitAfter?: string;
+  afterLeading?: () => Element;
   /** Item that absorbs spare width without changing its intrinsic measurement. */
   grow?: string;
   /** Use the sizing face for an item whose live content owns its own fit. */
@@ -330,6 +331,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
       >
         <div class="otk-overflow-items otk-overflow-leading-slot">
           {items(() => props.items.slice(0, splitPoint()))}
+          {props.afterLeading?.()}
         </div>
         <div class="otk-overflow-items otk-overflow-trailing-slot">
           {items(() => props.items.slice(splitPoint()))}

@@ -59,10 +59,18 @@ import { createProjectOrder, orderProjectRows } from "./project-order.ts";
 import { createPrograms, type ProjectProgram } from "./programs.ts";
 import { createFileFacts, type FileFacts } from "./file-facts.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
-import type { NoteSession, NotificationLocation } from "./notifications.ts";
+import type { NotificationLocation } from "./notifications.ts";
 import { sessionTitle } from "./session-title.ts";
 import { createProjectEditor, type ProjectEditor } from "./project-editor.ts";
 import { createProjectSettings } from "./project-settings.ts";
+import {
+  createExecutionEditor,
+  type ExecutionEditor,
+} from "./execution-editor.ts";
+import {
+  type ExecutionIndicator,
+  executionIndicator,
+} from "./execution-owner.ts";
 import {
   operationFailure,
   type OperationReportPort,
@@ -147,6 +155,20 @@ export interface ServerResources {
     target: ProjectSelection & { projectID?: string },
     options: { signal?: AbortSignal; reportOperation?: OperationReportPort },
   ): Promise<ProjectEditor>;
+  projectExecution(
+    target: ProjectSelection & { label: string; projectID?: string },
+  ): ExecutionEditor | undefined;
+  executionOwner(
+    sidecarId: string,
+    entry?: Pick<
+      import("@otk/protocol").SessionMetadata,
+      "directory" | "owner" | "ownerKind" | "ownerSource"
+    >,
+    directory?: string,
+  ): ExecutionIndicator | undefined;
+  projectExecutionTarget(
+    project: ProjectSelection,
+  ): import("@otk/protocol").ExecutionState | undefined;
   fileFacts(id: string): FileFacts;
   frecencyCatalog(id: string, directory: string): FrecencyCatalogLease;
   approvals(id: string): ApprovalModel;
@@ -161,7 +183,16 @@ export interface ServerResources {
   ): Readonly<
     Pick<
       ReturnType<typeof createPrograms>,
-      "ready" | "auto" | "programs" | "settled" | "containerSettings"
+      | "ready"
+      | "auto"
+      | "programs"
+      | "settled"
+      | "containerSettings"
+      | "execution"
+      | "effective"
+      | "profiles"
+      | "profile"
+      | "overrides"
     >
   >;
   taskActions(project: ProjectSelection): TaskActions;
@@ -230,7 +261,7 @@ export interface ServerResources {
   checkoutLabel(sidecarId: string, directory: string): string;
   projectLabel(sidecarId: string, directory: string): string;
   notificationLocation(
-    target: NoteSession,
+    target: { sidecar: string; session?: string },
     operation?: import("./notifications.ts").Note["operation"],
   ): NotificationLocation | undefined;
   updateProject(
@@ -262,6 +293,15 @@ export interface ServerResources {
     setting: import("@otk/protocol").ProgramContainer,
   ): Promise<void>;
   changeProgramContainer(action: "start" | "stop"): Promise<void>;
+  setExecution(
+    sidecarId: string,
+    setting: import("@otk/protocol").ExecutionSet,
+  ): Promise<void>;
+  controlExecution(
+    sidecarId: string,
+    action: "start" | "stop",
+    target: import("@otk/protocol").ProgramContainerAction,
+  ): Promise<void>;
   setPreference(key: keyof Preferences, value: unknown): Promise<void>;
   stop(): void;
 }
@@ -276,6 +316,9 @@ export function createServerResources(o: {
   error?: (error: unknown) => void;
   diagnostic?: (error: unknown) => void;
   reportOperation?: OperationReportPort;
+  openExecutionSettings?(
+    target: ProjectSelection & { projectID: string },
+  ): void | Promise<void>;
   retirePermissionActivityDisclosures?(sidecarId: string): void;
   /** One release input for catalog warm-up. Until decision 30, acquisition is page-ready. */
   pageReady?: (
@@ -297,7 +340,14 @@ export function createServerResources(o: {
     if (!replica) {
       programReplicas.set(
         id,
-        replica = createPrograms(factory, o.reportOperation, id),
+        replica = createPrograms(
+          factory,
+          o.reportOperation,
+          id,
+          o.openExecutionSettings &&
+            ((target) =>
+              o.openExecutionSettings!({ sidecarId: id, ...target })),
+        ),
       );
     }
     return replica;
@@ -913,6 +963,46 @@ export function createServerResources(o: {
     for (const id of projections.keys()) projection(id);
   });
   const api: ServerResources = {
+    projectExecutionTarget({ sidecarId, directory }) {
+      const id = projectOrder(sidecarId).slot(directory)?.id;
+      const replica = programs(sidecarId);
+      return id
+        ? replica.effective(id)
+        : replica.execution({ kind: "other", id: "other" });
+    },
+    executionOwner(sidecarId, entry, directory) {
+      const checkout = entry?.directory || directory;
+      return executionIndicator(
+        server(sidecarId),
+        programs(sidecarId),
+        entry,
+        checkout ? projectOrder(sidecarId).slot(checkout)?.id : undefined,
+      );
+    },
+    projectExecution({ sidecarId, directory, label, projectID: expected }) {
+      const replica = programs(sidecarId);
+      const order = projectOrder(sidecarId);
+      const liveID = () => order.slot(directory)?.id;
+      const projectID = liveID();
+      if (
+        !projectID || expected && projectID !== expected ||
+        !replica.containerSettings?.livePlacement ||
+        !replica.effective(projectID)
+      ) return;
+      return createExecutionEditor({
+        factory,
+        projectID,
+        name: label,
+        programs: replica,
+        liveID,
+        connected: () =>
+          attached(sidecarId) &&
+          replica.containerSettings?.livePlacement === true,
+        showStatus: () =>
+          (server(sidecarId)?.roster?.instances.length ?? 0) > 1,
+        save: (value) => api.setExecution(sidecarId, value),
+      });
+    },
     async openProjectEditor({ sidecarId, directory, projectID }, options) {
       const connection = sidecars.connection(sidecarId);
       const lease = declares(sidecarId, "catalogs")
@@ -1285,7 +1375,7 @@ export function createServerResources(o: {
     checkoutLabel: (id, directory) => projectOwner(id).label(directory),
     projectLabel: (id, directory) => projectOwner(id).projectLabel(directory),
     notificationLocation({ sidecar, session }, operation) {
-      const entry = o.index.getMetadata(sidecar, session);
+      const entry = session ? o.index.getMetadata(sidecar, session) : undefined;
       const projects = projectOwner(sidecar);
       const source = operation?.directory ?? entry?.directory;
       if (!source) return undefined;
@@ -1293,7 +1383,9 @@ export function createServerResources(o: {
       const project = { sidecarId: sidecar, directory };
       const model = tabs(project);
       model.update(tabInput(project));
-      const title = session
+      const title = operation?.pendingID
+        ? "New session"
+        : session
         ? sessionTitle(session, entry?.title ?? operation?.label)
         : undefined;
       const task = operation?.taskID
@@ -1481,6 +1573,20 @@ export function createServerResources(o: {
       await sidecars.connection(LOCAL_SIDECAR).rpc.call(
         `programs.container.${action}`,
         { program: "other" },
+      );
+    },
+    async setExecution(sidecarId, setting) {
+      const replica = programs(sidecarId);
+      const result = await sidecars.connection(sidecarId).rpc.call(
+        "execution.set",
+        setting,
+      );
+      await replica.settled(result.revision);
+    },
+    async controlExecution(sidecarId, action, target) {
+      await sidecars.connection(sidecarId).rpc.call(
+        `programs.container.${action}`,
+        target,
       );
     },
     async setPreference(key, value) {

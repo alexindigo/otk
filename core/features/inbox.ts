@@ -506,6 +506,38 @@ export class InboxFeature implements FrameSource {
         order,
         identityOwner,
         programContainers,
+        (owner) => {
+          let sessions = 0;
+          const projectSessions: Record<string, number> = Object.create(null);
+          for (const entry of index.snapshotEntries()) {
+            if (entry.owner !== owner || entry.parentID || entry.deleted) {
+              continue;
+            }
+            sessions++;
+            const id = order.alias(this.#user, entry.directory);
+            if (id) projectSessions[id] = (projectSessions[id] ?? 0) + 1;
+          }
+          return { sessions, projectSessions };
+        },
+        (_user, directory) =>
+          this.summaries?.values.get(directory)?.presentation?.name,
+        (projectFor) => {
+          const roots = new Map<string, number>();
+          for (const entry of index.snapshotEntries()) {
+            if (
+              entry.ownerKind !== "host-custom" || entry.parentID ||
+              entry.deleted
+            ) {
+              continue;
+            }
+            const id = projectFor(entry.directory);
+            if (id) roots.set(id, (roots.get(id) ?? 0) + 1);
+          }
+          return roots;
+        },
+      );
+      this.#stops.push(
+        index.observeInventory(() => programs.inventoryChanged()),
       );
       this.#stops.push(programs.listen((user) => {
         if (user === this.#user) this.states.programs(programs.groups(user));

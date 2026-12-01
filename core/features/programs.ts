@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
+import { basename } from "@std/path";
 import {
   type DesiredExecution,
   type ExecutionConflict,
+  type ExecutionOwner,
+  type ExecutionProfile,
   type ExecutionScope,
   type ExecutionSetting,
   type ExecutionState,
@@ -117,6 +120,18 @@ export class ProjectPrograms {
       & Pick<ProjectIdentity, "owner">
       & Partial<Pick<ProjectIdentity, "topology">>,
     readonly runtime?: ProgramContainerRuntime,
+    readonly counts: (
+      id: string,
+    ) => Pick<ExecutionProfile, "sessions" | "projectSessions"> = () => ({
+      sessions: 0,
+    }),
+    readonly projectName: (
+      user: string,
+      directory: string,
+    ) => string | undefined = () => undefined,
+    readonly explicitHostSessions?: (
+      projectFor: (directory: string) => string | undefined,
+    ) => ReadonlyMap<string, number>,
   ) {
     this.#stops = [
       store.listen(({ user }) => this.#publish(user)),
@@ -130,7 +145,7 @@ export class ProjectPrograms {
     ];
     if (runtime) {
       this.#containerPolicy();
-      this.#stops.push(runtime.listen(() => this.#publishContainer()));
+      this.#stops.push(runtime.listen(() => this.#publishAll()));
     }
   }
   #containerPolicy(): void {
@@ -142,19 +157,13 @@ export class ProjectPrograms {
       )
     );
   }
-  #publishContainer(): void {
-    for (const [user, before] of this.#frames) {
-      const containerSettings = this.#containerSettings();
-      if (
-        JSON.stringify(containerSettings) ===
-          JSON.stringify(before.containerSettings)
-      ) continue;
-      this.#frames.set(user, {
-        ...before,
-        revision: before.revision + 1,
-        containerSettings,
-      });
-      for (const listener of this.#listeners) listener(user);
+  #publishAll(): void {
+    for (const user of this.#frames.keys()) this.#publish(user);
+  }
+
+  inventoryChanged(): void {
+    if (this.explicitHostSessions || this.runtime?.configured()) {
+      this.#publishAll();
     }
   }
   #containerSettings(): ProgramContainerSettings | undefined {
@@ -229,19 +238,42 @@ export class ProjectPrograms {
   identityChanged(user: string): void {
     this.#reconcile(user);
   }
-  desiredExecution(user: string, input: PlacementScope): DesiredExecution {
+  #placementScope(user: string, input: PlacementScope): ExecutionScope {
     const root = this.identity.topology?.(input.directory)?.canonicalRoot;
     const id = this.order.alias(user, input.directory) ??
       (root && this.order.alias(user, root)) ??
       (input.projectID && this.order.root(user, input.projectID)
         ? input.projectID
         : undefined);
-    const scope: ExecutionScope = id ? { kind: "project", id } : other;
+    return id ? { kind: "project", id } : other;
+  }
+  desiredExecution(user: string, input: PlacementScope): DesiredExecution {
+    const scope = this.#placementScope(user, input);
     return resolveExecution(
       scope,
-      id ? this.frame(user).members[id]?.program : null,
+      scope.kind === "project"
+        ? this.frame(user).members[scope.id]?.program
+        : null,
       (key) => this.store.policies.execution(key),
     );
+  }
+  placementOwner(
+    user: string,
+    input: PlacementScope,
+  ): ExecutionOwner | undefined {
+    const scope = this.#placementScope(user, input);
+    const entry = this.frame(user).execution?.find((row) =>
+      executionKey(row.scope) === executionKey(scope)
+    );
+    // An undiscovered checkout follows Other, it does not explicitly set it.
+    return scope.kind === "project" ? entry?.targetOwner : {
+      kind: entry?.desired.mode === "container"
+        ? "container-default"
+        : "host-default",
+      source: entry?.desired.scope
+        ? "From Other (default)"
+        : "Built-in default",
+    };
   }
   mergeExecution(
     user: string,
@@ -265,6 +297,12 @@ export class ProjectPrograms {
       survivor,
       retired,
       directory: this.order.root(user, survivor)!,
+      survivorName: this.frame(user).execution?.find(({ scope: s }) =>
+        s.kind === "project" && s.id === survivor
+      )?.label,
+      retiredName: this.frame(user).execution?.find(({ scope: s }) =>
+        s.kind === "project" && s.id === retired
+      )?.label,
       kept,
       discarded,
     };
@@ -335,25 +373,107 @@ export class ProjectPrograms {
         { scope, setting },
       ) => [executionKey(scope), setting]),
     );
+    const names = new Map(
+      rows.map((row) => [row.id, (row.name ?? row.owner)!]),
+    );
+    const roots = new Map(projects.map(({ id, root }) => [id, root]));
+    const aliases = new Map(
+      projects.flatMap(({ id, directories }) =>
+        directories.map((directory) => [directory, id] as const)
+      ),
+    );
+    const hosts = this.explicitHostSessions?.((directory) =>
+      aliases.get(directory)
+    );
+    const label = (scope: ExecutionScope): string => {
+      if (scope.kind === "other") return "Other";
+      if (scope.kind === "program") {
+        return names.get(scope.id) ?? "Former program";
+      }
+      const directory = roots.get(scope.id);
+      return directory
+        ? this.projectName(user, directory) || basename(directory) || directory
+        : "Former project";
+    };
+    const read = (scope: ExecutionScope) => settings.get(executionKey(scope));
     const execution = [
       other,
       ...rows.map(({ id }): ExecutionScope => ({ kind: "program", id })),
       ...projects.map(({ id }): ExecutionScope => ({ kind: "project", id })),
-    ].map((scope): ExecutionState => ({
-      scope,
-      setting: settings.get(executionKey(scope)) ?? inherit,
-      desired: resolveExecution(
+    ].map((scope): ExecutionState => {
+      const program = scope.kind === "project"
+        ? members[scope.id]?.program
+        : undefined;
+      const parentScope: ExecutionScope | undefined = scope.kind === "project"
+        ? program ? { kind: "program", id: program } : other
+        : undefined;
+      const setting = read(scope) ?? inherit;
+      const desired = resolveExecution(scope, program, read);
+      const custom = setting.mode !== "inherit";
+      const targetKind = `${desired.mode}-${
+        custom ? "custom" : "default"
+      }` as const;
+      const parentLabel = parentScope &&
+        (parentScope.kind === "program"
+          ? `program ${label(parentScope)}`
+          : label(parentScope));
+      const parentTarget = parentScope &&
+        resolveExecution(parentScope, null, read);
+      const source = custom
+        ? parentLabel
+          ? `Set in this project (custom; ${parentLabel} runs ${
+            parentTarget?.mode === "container" ? "in a container" : "on Host"
+          })`
+          : `Set in ${label(scope)} (custom)`
+        : parentLabel
+        ? `From ${parentLabel} (default)`
+        : "Built-in default";
+      return {
         scope,
-        members[scope.id]?.program,
-        (key) => settings.get(executionKey(key)),
+        setting,
+        desired,
+        targetKind,
+        targetOwner: { kind: targetKind, source },
+        explicitHostSessions: scope.kind === "project" && hosts
+          ? hosts.get(scope.id) ?? 0
+          : undefined,
+        parentScope,
+        label: label(scope),
+        directory: roots.get(scope.id),
+      };
+    });
+    const profiles = this.runtime?.configured()
+      ? this.runtime.profiles(
+        execution.flatMap(({ setting, desired }) =>
+          setting.mode === "container" && desired.mode === "container"
+            ? [desired]
+            : []
+        ),
+        label,
+        this.counts,
+      )
+      : undefined;
+    const selectedProfiles = new Map(
+      profiles?.flatMap((profile) =>
+        profile.scopes.map((scope) =>
+          [executionKey(scope), profile.key] as const
+        )
       ),
-    }));
+    );
+    for (const state of execution) {
+      if (state.desired.mode === "container") {
+        state.targetProfile = selectedProfiles.get(
+          executionKey(state.desired.scope),
+        );
+      }
+    }
     const changed = !before || auto !== before.auto ||
       JSON.stringify(containerSettings) !==
         JSON.stringify(before.containerSettings) ||
       JSON.stringify(programs) !== JSON.stringify(before.programs) ||
       JSON.stringify(members) !== JSON.stringify(before.members) ||
-      JSON.stringify(execution) !== JSON.stringify(before.execution);
+      JSON.stringify(execution) !== JSON.stringify(before.execution) ||
+      JSON.stringify(profiles) !== JSON.stringify(before.profiles);
     const frame: ProgramsFrame = changed
       ? {
         t: "programs",
@@ -362,6 +482,7 @@ export class ProjectPrograms {
         programs,
         members,
         execution,
+        ...(profiles ? { profiles } : {}),
         ...(containerSettings ? { containerSettings } : {}),
       }
       : before;
@@ -497,17 +618,9 @@ export class ProjectPrograms {
       handler: (_, target) => {
         const owner = user();
         requireScope(owner, target);
-        const read = (scope: ExecutionScope) =>
-          this.store.policies.execution(scope);
-        return {
-          scope: target,
-          setting: read(target) ?? inherit,
-          desired: resolveExecution(
-            target,
-            this.frame(owner).members[target.id]?.program,
-            read,
-          ),
-        };
+        return this.frame(owner).execution!.find((row) =>
+          executionKey(row.scope) === executionKey(target)
+        )!;
       },
     });
     rpc.register("execution.set", {

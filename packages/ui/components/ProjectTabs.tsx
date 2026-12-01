@@ -114,6 +114,7 @@ export default function ProjectTabs(props: {
 }): import("solid-js").Element {
   const ports = useCommandPorts();
   const { commands } = ports;
+  const report = useOperationReporter();
   const hints = commandHints(ports);
   const discoveredPageLocation = nativeAttributes(() =>
     location({ class: "otk-discovered-crumb", current: true })
@@ -155,7 +156,7 @@ export default function ProjectTabs(props: {
   onCleanup(() => controlLifetime.abort());
   const controls = createTaskControls({
     commands,
-    reportOperation: useOperationReporter(),
+    reportOperation: report,
     get signal() {
       return controlSignal();
     },
@@ -615,6 +616,9 @@ export default function ProjectTabs(props: {
                 label={offer().label}
                 tooltip={hints.title("session.new", offer().label)}
                 action={action(() => props.onCreateSession(offer().intent))}
+                onFeedback={taskNavigation().pending
+                  ? (outcome) => report(outcome.feedback)
+                  : undefined}
               >
                 <PlusIcon />
               </ActionButton>

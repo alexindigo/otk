@@ -10,6 +10,7 @@ import {
   type HistoryEntry,
   type MessagePage,
   type ProgramContainerStatus,
+  type TaskRecord,
 } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "@otk/harness-opencode-v2-server";
 import {
@@ -25,7 +26,7 @@ import type { HarnessSink } from "@otk/harness";
 import { TerminalSocket } from "@otk/client";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { dirname, join } from "@std/path";
+import { dirname, fromFileUrl, join } from "@std/path";
 import { stringify } from "@std/toml";
 import { FakeLlm } from "../support/fake-llm.ts";
 import {
@@ -188,6 +189,8 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
     ]);
     assert(one.owner && one.owner !== "host");
     assertEquals(parallel.owner, one.owner);
+    assertEquals(one.ownerKind, "container-default");
+    assertEquals(parallel.ownerKind, "container-default");
     assertEquals((await containerIDs()).length, 1);
     const prompt = (sessionID: string, token: string) =>
       ws.rpc("session.prompt", {
@@ -212,6 +215,7 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
     await assign(right);
     const two = await create("Right root");
     assert(two.owner && two.owner !== "host" && two.owner !== one.owner);
+    assertEquals(two.ownerKind, "container-default");
     await transcript(one.id, "left-finished");
     model.queue({ forPrompt: "right prompt", chunks: ["right-finished"] });
     hostModel.queue({ forPrompt: "host prompt", chunks: ["host-finished"] });
@@ -275,6 +279,53 @@ Deno.test("One OTK serves host and two container programs on one checkout", () =
     await transcript(one.id, "left-finished");
     await transcript(two.id, "right-finished");
     await transcript(host.id, "host-finished");
+    assertEquals(
+      (await ws.rpc<MessagePage>("session.messages", { sessionID: one.id }))
+        .session.ownerKind,
+      "container-default",
+    );
+    const task = await ws.rpc<TaskRecord>("tasks.create", {
+      directory: project,
+      name: "Container startup",
+      sessions: [host.id],
+    });
+    await ws.rpc("execution.set", {
+      scope: { kind: "project", id: projectID },
+      mode: "container",
+      template: templateName,
+    });
+    assertEquals((await containerIDs()).length, 2);
+    await ws.rpc("layout.patch", {
+      leftCollapsed: false,
+      rightCollapsed: false,
+      rightView: "sessions",
+    });
+    const browser = await new Deno.Command("node", {
+      args: [
+        fromFileUrl(new URL("./execution-browser.mjs", import.meta.url)),
+        app.url,
+        host.id,
+        task.id,
+        templateName,
+        projectID,
+        two.id,
+        template.label,
+      ],
+      stdout: "inherit",
+      stderr: "inherit",
+    }).output();
+    assert(
+      browser.success,
+      "A real browser must open the waiting container session",
+    );
+    const [after] =
+      (await ws.rpc<TaskRecord[]>("tasks.list", { directory: project }))
+        .filter(({ id }) =>
+          id === task.id
+        );
+    assertEquals(after.sessions[0], host.id);
+    assertEquals(after.sessions.length, 2);
+    assertEquals((await containerIDs()).length, 3);
     await ws.close();
   }));
 

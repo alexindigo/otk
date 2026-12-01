@@ -1,0 +1,95 @@
+.otk-execution-list {
+  --execution-name-track: fit-content(28%);
+  display: grid;
+  container: otk-execution-list / inline-size;
+  grid-template-columns: var(--execution-name-track) minmax(0, 1fr) max-content;
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-card);
+}
+
+.otk-execution-list[data-status-column] {
+  grid-template-columns: var(--execution-name-track) minmax(0, 2.3fr)
+    minmax(0, 1.25fr) max-content;
+}
+
+.otk-execution-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4);
+  min-block-size: var(--chrome-header-height);
+  border-block-start: 1px solid var(--otk-border);
+}
+
+.otk-execution-columns {
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
+  min-block-size: calc(var(--control-size) + var(--space-2));
+  white-space: nowrap;
+  border-block-start: none;
+}
+
+.otk-execution-name {
+  font-weight: 600;
+}
+.otk-execution-row:is([data-subordinate], [data-inset]) {
+  min-block-size: calc(var(--control-size) + var(--space-4));
+  padding-block: var(--space-1);
+  background: color-mix(in srgb, var(--otk-bg-side) 60%, transparent);
+}
+.otk-execution-row:is([data-subordinate], [data-inset]):last-child {
+  border-end-start-radius: inherit;
+  border-end-end-radius: inherit;
+}
+.otk-execution-row:is([data-subordinate], [data-inset]) .otk-execution-name {
+  color: var(--otk-fg-2);
+  font-weight: 500;
+}
+.otk-execution-row[data-subordinate] .otk-execution-name {
+  padding-inline-start: var(--space-4);
+}
+.otk-execution-row > * {
+  min-inline-size: 0;
+}
+.otk-execution-picker {
+  --select-trigger-inset: 0px;
+  --select-trigger-border: var(--otk-border);
+  --control-value-inset: var(--space-3);
+}
+.otk-execution-list:not([data-status-column]) .otk-execution-state {
+  display: none;
+}
+.otk-execution-actions {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: var(--space-1);
+}
+
+@container otk-execution-list (width < 700px) {
+  .otk-execution-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--space-1);
+  }
+  .otk-execution-columns {
+    display: none;
+  }
+  .otk-execution-name {
+    grid-area: 1 / 1;
+  }
+  .otk-execution-actions {
+    grid-area: 1 / 2;
+  }
+  .otk-execution-target,
+  .otk-execution-state {
+    grid-column: 1 / -1;
+  }
+  .otk-execution-state:empty {
+    display: none;
+  }
+  .otk-execution-row[data-subordinate] .otk-execution-name {
+    padding-inline-start: 0;
+  }
+}

@@ -8,7 +8,12 @@ export interface SelectProps {
   tooltip?: string;
   name?: string;
   value?: string;
-  options: readonly { value: string; label: string; unavailable?: string }[];
+  options: readonly {
+    value: string;
+    label: string;
+    detail?: string;
+    unavailable?: string;
+  }[];
   onValue(value: string): void;
   readonly?: boolean;
   containerClass?: string;
@@ -19,8 +24,10 @@ export interface SelectProps {
 /** Select's value participates in native forms; its UI belongs to ListPicker. */
 export default function Select(props: SelectProps): Element {
   const value = () => props.value ?? props.options[0]?.value ?? "";
-  const label = () =>
-    props.options.find((item) => item.value === value())?.label ?? value();
+  const selected = () => props.options.find((item) => item.value === value());
+  const label = () => selected()?.label ?? value();
+  const detail = () => selected()?.detail;
+  const fullLabel = () => [label(), detail()].filter(Boolean).join(": ");
   return (
     <span class={["otk-select", props.containerClass]}>
       <input type="hidden" name={props.name} value={value()} />
@@ -30,7 +37,7 @@ export default function Select(props: SelectProps): Element {
           <input
             class="otk-select-value"
             readonly
-            value={label()}
+            value={fullLabel()}
             aria-label={props.label}
             aria-describedby={props["aria-describedby"]}
           />
@@ -41,8 +48,15 @@ export default function Select(props: SelectProps): Element {
           tooltip={props.tooltip ??
             `${props.label} - open the list of choices.`}
           optionTooltip={(item) => `${props.label} - set to ${item.label}.`}
-          triggerLabel={`${props.label}: ${label()}`}
-          trigger={label()}
+          triggerLabel={`${props.label}: ${fullLabel()}`}
+          trigger={
+            <>
+              {label()}
+              <Show when={detail()}>
+                {(text) => <small class="otk-select-detail">{text()}</small>}
+              </Show>
+            </>
+          }
           triggerClass="otk-select-trigger"
           triggerAttributes={{
             "aria-describedby": props["aria-describedby"],
@@ -52,7 +66,11 @@ export default function Select(props: SelectProps): Element {
           selected={value()}
           groups={[{
             key: "options",
-            items: props.options.map((item) => ({ ...item, key: item.value })),
+            items: props.options.map(({ detail, ...item }) => ({
+              ...item,
+              key: item.value,
+              description: detail,
+            })),
           }]}
           onPick={props.onValue}
         />

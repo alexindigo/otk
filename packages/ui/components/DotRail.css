@@ -89,7 +89,7 @@
 :root[data-otk-reduced-colors] .otk-dot-rail {
   --live-link-live: var(--otk-fg);
 }
-:root[data-otk-animations-off] .otk-dot-rail[data-state=running] {
+:root[data-otk-animations-off] .otk-dot-rail[data-state=running]:where(:not([data-variant=execution])) {
   background: color-mix(in srgb, var(--live-link-live,
     var(--status-light-working)) 80%, transparent);
 }
@@ -98,7 +98,7 @@
   animation: none;
 }
 @media (prefers-reduced-motion: reduce) {
-  .otk-dot-rail[data-state=running] {
+  .otk-dot-rail[data-state=running]:where(:not([data-variant=execution])) {
     background: color-mix(in srgb, var(--live-link-live,
       var(--status-light-working)) 80%, transparent);
   }
@@ -151,7 +151,22 @@
   --live-link-live: var(--otk-accent-text);
   --live-link-period: 1.2s;
 }
-.otk-dot-rail[data-variant=check][data-state=found] {
+.otk-dot-rail[data-variant=execution] {
+  --live-link-live: var(--otk-accent-text);
+}
+:root[data-otk-animations-off] .otk-dot-rail[data-variant=execution][data-state=running] .otk-dot-rail-light {
+  justify-self: center;
+  translate: none;
+  visibility: visible;
+}
+@media (prefers-reduced-motion: reduce) {
+  .otk-dot-rail[data-variant=execution][data-state=running] .otk-dot-rail-light {
+    justify-self: center;
+    translate: none;
+    visibility: visible;
+  }
+}
+.otk-dot-rail[data-state=found] {
   background: var(--connection-light-connected);
 }
 .otk-dot-rail[data-variant=check] .otk-dot-rail-charge {

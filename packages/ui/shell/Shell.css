@@ -71,3 +71,11 @@
   min-inline-size: 0;
   gap: var(--space-2);
 }
+.otk-waiting-session {
+  flex: 1 1 0;
+  min-block-size: 0;
+  display: grid;
+  grid-template-columns: minmax(0, var(--lane-width));
+  place-content: center;
+  padding-inline: var(--lane-gutter);
+}

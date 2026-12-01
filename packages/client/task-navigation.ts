@@ -40,6 +40,20 @@ export interface TaskMember {
   lamp: EntityLamp;
   dependencies?: number;
   required: boolean;
+  waiting?: PendingTaskMember["phase"];
+}
+export interface PendingTaskMember {
+  id: string;
+  target: CreateSessionIntent;
+  label: string;
+  profile?: string;
+  phase: "pending" | "failed" | "ready";
+  reason?: string;
+}
+/** A local creation intent, never a session selection or URL. */
+export interface PendingCreationTarget {
+  readonly sidecarId: string;
+  readonly pendingID: PendingTaskMember["id"];
 }
 export interface TaskNavigationView {
   task?: TaskRecord;
@@ -47,11 +61,13 @@ export interface TaskNavigationView {
   /** Root of the viewed member, not the foreground helper's route ID. */
   selected?: string;
   follow?: TaskLocation;
+  pending?: PendingTaskMember;
 }
 export interface TaskNavigation {
   current(): TaskNavigationView;
   follow(): TaskLocation | undefined;
   accept(location?: TaskLocation): void;
+  waiting(value?: PendingTaskMember): void;
   creation(project?: ProjectSelection): CreateSessionIntent | undefined;
 }
 export function createTaskNavigation(
@@ -64,11 +80,38 @@ export function createTaskNavigation(
     entities(project: ProjectSelection): EntityStateStore;
   },
 ): TaskNavigation {
-  const route = factory<{ location?: TaskLocation }>({});
+  const route = factory<
+    { location?: TaskLocation; waiting?: PendingTaskMember }
+  >({});
   const follow = () => route.state.location;
   const current = (): TaskNavigationView => {
     const location = follow();
-    if (location?.kind !== "task") return { members: [], follow: location };
+    const waiting = route.state.waiting;
+    const pending =
+      waiting && waiting.target.sidecarId === location?.sidecarId &&
+        waiting.target.kind === location.kind &&
+        (waiting.target.kind === "task" && location.kind === "task"
+          ? waiting.target.taskID === location.taskID
+          : waiting.target.directory === location.directory)
+        ? waiting
+        : undefined;
+    const pendingRow: TaskMember[] = pending
+      ? [{
+        id: pending.id,
+        title: "New session",
+        lamp: { state: "none" },
+        required: true,
+        waiting: pending.phase,
+      }]
+      : [];
+    if (location?.kind !== "task") {
+      return {
+        members: pendingRow,
+        selected: pending?.id,
+        follow: location,
+        pending,
+      };
+    }
     const task = tasks(location, location.taskID);
     if (!task) return { members: [], follow: location };
     const entry = (id: string) => sources?.entry(location, id);
@@ -81,20 +124,25 @@ export function createTaskNavigation(
         : entry(routeID)?.hierarchy?.rootID);
     return {
       task,
-      members: task.sessions.map((id) => {
-        // Retain last-known attention for fitting across a disconnected gap;
-        // do not paint a live lamp while the replica is stale.
-        const entity = entities?.get(entityKey("session", id));
-        return {
-          id,
-          title: sessionTitle(id, entry(id)?.title),
-          lamp: { state: stale ? "none" : entity?.state ?? "none" },
-          dependencies: stale ? undefined : entity?.dependencies,
-          required: entityRequiresVisibility(entity),
-        };
-      }),
-      selected: root && task.sessions.includes(root) ? root : undefined,
+      members: [
+        ...task.sessions.map((id) => {
+          // Retain last-known attention for fitting across a disconnected gap;
+          // do not paint a live lamp while the replica is stale.
+          const entity = entities?.get(entityKey("session", id));
+          return {
+            id,
+            title: sessionTitle(id, entry(id)?.title),
+            lamp: { state: stale ? "none" as const : entity?.state ?? "none" },
+            dependencies: stale ? undefined : entity?.dependencies,
+            required: entityRequiresVisibility(entity),
+          };
+        }),
+        ...pendingRow,
+      ],
+      selected: pending?.id ??
+        (root && task.sessions.includes(root) ? root : undefined),
       follow: location,
+      pending,
     };
   };
   return {
@@ -103,6 +151,11 @@ export function createTaskNavigation(
     accept(location?: TaskLocation) {
       route.update((draft) => {
         draft.location = location;
+      });
+    },
+    waiting(value) {
+      route.update((draft) => {
+        draft.waiting = value;
       });
     },
     creation(project?: ProjectSelection): CreateSessionIntent | undefined {

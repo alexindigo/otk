@@ -16,6 +16,34 @@ import { sessionSelectionControl } from "./session-open.ts";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { RequestReopen } from "./RequestDismiss.tsx";
 import { POPOVER_BOUNDS } from "./surface/Popover.tsx";
+
+/** The prompt frame can join a notice above its input without adding a dock. */
+export function ComposerFrame(props: {
+  hidden?: boolean;
+  contentHidden?: boolean;
+  inert?: boolean;
+  takeover?: boolean;
+  notice?: Element;
+  children: Element;
+}): Element {
+  return (
+    <div
+      class={["otk-composer-frame", { "is-joined": !!props.notice }]}
+      hidden={props.hidden}
+    >
+      {props.notice}
+      <ScrollRegion
+        class="otk-composer"
+        data-takeover={props.takeover ? "true" : "false"}
+        inert={props.inert}
+        hidden={props.contentHidden}
+      >
+        <div class="otk-composer-body">{props.children}</div>
+      </ScrollRegion>
+    </div>
+  );
+}
+
 export default function ComposerTakeovers(
   props: {
     children?: (suspended: () => boolean) => Element;
@@ -146,18 +174,14 @@ export default function ComposerTakeovers(
             <RequestReopen />
           </div>
           <div class="otk-composer-slot">
-            <div class="otk-composer-frame" hidden={layout() !== "prompt"}>
-              <ScrollRegion
-                class="otk-composer"
-                data-takeover={active() ? "true" : "false"}
-                inert={suspended()}
-                hidden={!hasComposer()}
-              >
-                <div class="otk-composer-body">
-                  {hasComposer() && props.children?.(suspended)}
-                </div>
-              </ScrollRegion>
-            </div>
+            <ComposerFrame
+              hidden={layout() !== "prompt"}
+              contentHidden={!hasComposer()}
+              takeover={active()}
+              inert={suspended()}
+            >
+              {hasComposer() && props.children?.(suspended)}
+            </ComposerFrame>
             <For each={available()} keyed={(item) => item.id}>
               {(item) =>
                 item().component({

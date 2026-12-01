@@ -8,31 +8,48 @@ import {
 import { createMemo, For, Show } from "solid-js";
 
 /** A decorative trail; the caller owns the meaning of its motion. */
-export default function DotRail(
-  props:
-    & {
-      flow?: "start" | "end";
-      fade?: boolean;
-      field?: boolean;
-      class?: string;
-      lightClass?: string;
+type RailInputs =
+  & {
+    flow?: "start" | "end";
+    fade?: boolean;
+    field?: boolean;
+    class?: string;
+    lightClass?: string;
+  }
+  & (
+    | { variant: "check"; check: ServerCheck; state?: never; request?: never }
+    | {
+      variant: "arrival";
+      request: AttentionRequest;
+      state?: never;
+      check?: never;
     }
-    & (
-      | { variant: "check"; check: ServerCheck; state?: never; request?: never }
-      | {
-        variant: "arrival";
-        request: AttentionRequest;
-        state?: never;
-        check?: never;
-      }
-      | {
-        variant?: never;
-        check?: never;
-        request?: never;
-        state: "running" | "idle";
-      }
-    ),
+    | {
+      variant?: "execution";
+      check?: never;
+      request?: never;
+      state: "running" | "idle" | "found";
+    }
+  );
+
+export default function DotRail(props: RailInputs) {
+  return <Rail {...props} />;
+}
+
+/** An execution transition carries evidence and never paints an idle line. */
+export function ExecutionRail(
+  props: { phase: "moving" | "stopping" | "ready" },
 ) {
+  return (
+    <Rail
+      variant="execution"
+      state={props.phase === "ready" ? "found" : "running"}
+      flow={props.phase === "stopping" ? "start" : undefined}
+    />
+  );
+}
+
+function Rail(props: RailInputs) {
   const charge = createMemo(() => {
     const fact = props.check;
     if (fact?.kind !== "waiting") return;

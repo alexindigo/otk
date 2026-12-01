@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { test } from "../support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { basename, join } from "@std/path";
 import {
   createInbox,
   HttpRequests,
@@ -89,20 +89,43 @@ test("existing state upgrades to programs; atomic moves publish before rows and 
         frame.t === "projects.order"
       );
       assert(ranked);
+      const other = { kind: "other", id: "other" } as const;
+      const host = { mode: "host" } as const;
+      const inherit = { mode: "inherit" } as const;
       assertEquals(value(last(client.frames)), {
         t: "programs",
         auto: false,
         programs: [],
         members: {},
         execution: [
-          { kind: "other", id: "other" } as const,
-          ...ranked.projects.map(({ id }) => ({ kind: "project" as const, id }))
-            .toSorted((a, b) => a.id.localeCompare(b.id)),
-        ].map((scope) => ({
-          scope,
-          setting: { mode: "inherit" } as const,
-          desired: { mode: "host" } as const,
-        })),
+          {
+            scope: other,
+            setting: inherit,
+            desired: host,
+            targetKind: "host-default",
+            targetOwner: { kind: "host-default", source: "Built-in default" },
+            label: "Other",
+          },
+          ...ranked.projects.toSorted((a, b) => a.id.localeCompare(b.id)).map<
+            NonNullable<ProgramsFrame["execution"]>[number]
+          >(
+            ({ id, directories: [directory] }) => ({
+              scope: { kind: "project", id },
+              setting: inherit,
+              desired: host,
+              targetKind: "host-default",
+              targetOwner: {
+                kind: "host-default",
+                source: "From Other (default)",
+              },
+              // The discovered Host session was not placed under an override.
+              explicitHostSessions: 0,
+              label: basename(directory),
+              directory,
+              parentScope: other,
+            }),
+          ),
+        ],
       });
     }
     app.app.index.projectSeeds([root, extra].map((directory, i) => ({

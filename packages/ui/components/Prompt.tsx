@@ -55,6 +55,7 @@ import OverflowRow from "./OverflowRow.tsx";
 import Popover, { type PopoverControl } from "./surface/Popover.tsx";
 import Menu from "./surface/Menu.tsx";
 import PromptActionButton from "./PromptActionButton.tsx";
+import OwnerIndicator from "./OwnerIndicator.tsx";
 
 const INTERRUPT_WINDOW_MS = 5000;
 const SETTINGS_KEY = "settings";
@@ -216,7 +217,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   const facts = (draft: PromptProps["value"]) => ({
     active,
     suspended: !editable(),
-    connected: props.connected,
+    connected: props.connected && !props.sendingUnavailable,
     supported:
       features.map((feature) => feature.enabled?.()).find((value) =>
         value !== undefined
@@ -558,6 +559,13 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             <OverflowRow
               class="otk-prompt-fitted-slots"
               splitAfter={SETTINGS_KEY}
+              afterLeading={() => (
+                <span class="otk-prompt-owner-slot">
+                  <Show when={props.owner}>
+                    {(owner) => <OwnerIndicator owner={owner()} />}
+                  </Show>
+                </span>
+              )}
               items={toolbarItems()}
               required={[SETTINGS_KEY]}
               singleLine
