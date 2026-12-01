@@ -243,6 +243,9 @@ export function createAcquiredRange() {
     get next() {
       return ranges.length === 1 ? ranges[0].next : undefined;
     },
+    get frontier() {
+      return ranges[0]?.next;
+    },
     clear() {
       ranges = [];
       paging.clear();
@@ -278,7 +281,7 @@ export function createAcquiredRange() {
     extend,
     /** Read against the exact acquired range, not a key a replacement can reuse. */
     leasePage() {
-      const range = ranges.find(({ ids }) => ids.size);
+      const range = ranges[0];
       const before = range?.next;
       if (!range || before == null) return;
       paging.set(range, (paging.get(range) ?? 0) + 1);
@@ -311,7 +314,7 @@ export function createAcquiredRange() {
     retainLeases(retained: Set<string>) {
       for (const id of anchor) retained.add(id);
       for (const range of ranges) {
-        if (paging.has(range)) {
+        if (paging.has(range) || (!range.ids.size && range.next != null)) {
           for (const id of range.ids.keys()) retained.add(id);
         }
       }
