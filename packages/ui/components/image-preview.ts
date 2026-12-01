@@ -48,6 +48,8 @@ export function createImagePreview(options: {
       return ready();
     },
     source(url: string) {
+      // The dialog may republish metadata without replacing the image.
+      if (url === source) return;
       source = url;
       update({
         width: 0,
