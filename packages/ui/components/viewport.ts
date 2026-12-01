@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { TranscriptInsertion, WindowAnchor } from "@otk/client";
 import { isCancellation } from "@otk/protocol";
+import { editableContent } from "../keyboard/ownership.ts";
 
 /** Acknowledge committed UI only after the browser has had a paint opportunity. */
 export function createAfterPaint() {
@@ -814,8 +815,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     return false;
   };
   const editable = (event: Event) =>
-    event.target instanceof Element &&
-    !!event.target.closest("input,textarea,select,[contenteditable=true]");
+    editableContent(event.target) ||
+    (event.target instanceof Element &&
+      !!event.target.closest("input,textarea,select"));
   const wheel = (event: WheelEvent) => {
     if (
       !scoped(event) || editable(event) || event.ctrlKey || event.metaKey ||
