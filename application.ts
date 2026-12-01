@@ -44,8 +44,8 @@ import {
   IndexStore,
   type InstanceRegistry,
   LocalFiles,
-  operatorConfigDirectory,
   prefsOptions,
+  protectedConfigPaths,
   registerAgents,
   registerCommands,
   registerFiles,
@@ -417,8 +417,7 @@ export async function startApplication(
       }),
       deny: [
         cfg.state.path,
-        operatorConfigDirectory(environment),
-        environment.OTK_CONFIG,
+        ...protectedConfigPaths(cfg, environment),
       ]
         .filter((path): path is string => !!path),
     });
