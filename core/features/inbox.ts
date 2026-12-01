@@ -155,13 +155,18 @@ export class InboxFeature implements FrameSource {
   }
   #views = new Map<string, () => InboxBaseline>();
   retained(): readonly string[] {
+    const user = this.user;
     return [
       ...new Set([
-        ...[...this.#finishes].filter(([id]) => this.#unseen(id, this.user))
-          .map(([id]) => id),
+        ...this.retainedTerminals(),
+        ...this.#opened.get(user) ?? [],
         ...this.#terminalSource?.counts.sessions.keys() ?? [],
       ]),
     ];
+  }
+  retainedTerminals(): readonly string[] {
+    const user = this.user;
+    return [...this.#finishes.keys()].filter((id) => this.#unseen(id, user));
   }
   #unseen(id: string, user: string): boolean {
     const entry = this.index.getMetadata(id);

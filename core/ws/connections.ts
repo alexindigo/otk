@@ -60,6 +60,7 @@ export interface FrameSource {
   /** Native lifecycle of one instance, for owner-scoped source leases. */
   instanceConnection?(instance: string, state: HarnessState): void;
   retained?(): readonly string[];
+  retainedTerminals?(): readonly string[];
   /** Refresh connection-owned demand before admitting work for a changed view. */
   viewChanged?(): void;
   /** Lease membership changed: `rows` names the admitted or retired
