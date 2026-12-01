@@ -736,10 +736,10 @@ export class InboxFeature implements FrameSource {
     return typeof this.identity === "string" ? this.identity : this.identity();
   }
   approvalAttention(
-    permissions: (id: string) => number,
+    permissions: Parameters<SessionSupervision["permissions"]>[0],
     listen: (changed: () => void) => () => void,
   ): void {
-    this.summaries.permissions(permissions);
+    this.supervision.permissions(permissions);
     const changed = () => {
       this.summaries.refresh();
     };
