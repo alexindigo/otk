@@ -18,6 +18,18 @@ const page = (
 const same = { same: true };
 const changed = { same: false };
 
+Deno.test("a rowless acquired head still owns its opaque continuation", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b7", 8), [], changed);
+  coverage.remove("m8");
+  const read = coverage.leasePage();
+  assertEquals(read?.before, "b7");
+  read!.extend(page(null, 7));
+  read!.release();
+  assertEquals(coverage.current("m7"), true);
+  assertEquals(coverage.next, null);
+});
+
 Deno.test("an earlier-page lease retains its range through both eviction paths, then releases it", () => {
   const coverage = createAcquiredRange();
   coverage.head(page("b7", 8, 9), [], changed);
