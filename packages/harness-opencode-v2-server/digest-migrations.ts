@@ -31,5 +31,8 @@ export const opencodeV2DigestMigrations: {
   }, {
     version: 8,
     sql: new URL("./digest-migrations/008.sql", import.meta.url),
+  }, {
+    version: 9,
+    sql: new URL("./digest-migrations/009.sql", import.meta.url),
   }],
 };

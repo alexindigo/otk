@@ -10,6 +10,7 @@ import {
   type HarnessCore,
   HarnessError,
   type HarnessSink,
+  imageReads,
   type ProviderReadPort,
   SessionErrors,
   SessionIndex,
@@ -337,6 +338,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       : {};
     this.providers = new V2Providers(() => this.stream.client);
     const capabilities: Capabilities = {
+      ...(digest ? { images: imageReads(digest) } : {}),
       providers: this.providers,
       revertCommit: this.transcript.revertCommit,
       "shell.terminate": {

@@ -37,6 +37,7 @@ import { sessionErrorMessage, type SessionErrorState } from "@otk/protocol";
 import { BootstrapDb } from "./db.ts";
 import { terminalFacts, terminalToken } from "./db-hints.ts";
 import { History } from "./history.ts";
+import { imageReads } from "@otk/harness";
 import { consumeEvents } from "./events.ts";
 import {
   assistantSettled,
@@ -768,6 +769,7 @@ export class OpencodeV1Adapter implements Harness {
       })(),
     );
     registry.register("history", this.#history);
+    if (digest) registry.register("images", imageReads(digest));
     registry.register("catalogs", {
       watch: (directory, listener, signal, files) => {
         if (files) {
