@@ -313,6 +313,16 @@ export default function Shell(
       }
     },
   );
+  const revealMessage = async (target: Selection, messageID: string) => {
+    if (!sameView(session.state.selection, target)) {
+      await commands.run("session.open", target);
+    }
+    await leaveSheet();
+    // Never use the mounted reveal command for a different conversation.
+    if (sameView(session.state.selection, target)) {
+      await commands.run("transcript.reveal", { messageID });
+    }
+  };
   const notifications = applicationNotifications({
     branches: branchHistory,
     commands,
@@ -326,16 +336,7 @@ export default function Shell(
     entities: resources.entities,
     locate: resources.notificationLocation,
     observeEntries: resources.observeEntries,
-    revealRecord: async (target, messageID) => {
-      if (!sameView(session.state.selection, target)) {
-        await commands.run("session.open", target);
-      }
-      await leaveSheet();
-      // Never use the mounted reveal command for a different conversation.
-      if (sameView(session.state.selection, target)) {
-        await commands.run("transcript.reveal", { messageID });
-      }
-    },
+    revealRecord: revealMessage,
   });
   operationPort.attach(notifications.report);
   sendPort.publish = notifications.send;
@@ -887,6 +888,9 @@ export default function Shell(
             inbox,
             approvals,
             reportFailure: fail,
+            taskNavigation: navigation.taskNavigation.current,
+            revealMessage,
+            observeIndex: resources.observeIndex,
             openProject,
             addToPrompt: (text, label) => {
               const write = drafts.writer(draftKey());

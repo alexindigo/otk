@@ -61,6 +61,7 @@ export { default as RightPanel } from "./components/RightPanel.tsx";
 export { registerSessionsPanel } from "./features/sessions.tsx";
 export { registerTimelinePanel } from "./features/timeline.tsx";
 export { registerWorkPanel } from "./features/work-panel.tsx";
+export { registerImagesPanel } from "./features/images.tsx";
 export { default as Timeline } from "./components/Timeline.tsx";
 export { registerActivityPanel } from "./features/approvals.tsx";
 export {
