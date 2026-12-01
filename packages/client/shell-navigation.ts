@@ -20,6 +20,7 @@ import {
   randomID,
 } from "@otk/protocol";
 import type { InputGuard } from "./input-guard.ts";
+import { RequestFailure } from "./failures.ts";
 import type { Drafts } from "./drafts.ts";
 import type { ReloadOwner } from "./reload.ts";
 import { sessionKey } from "./index.ts";
@@ -947,7 +948,11 @@ export function createShellNavigation(o: {
       ).rpc.call(
         "tasks.createSession",
         { ...(taskID ? { taskID } : { directory }), waitFor: pending.waitFor },
-        { owner: taskID ?? directory, signal: controller.signal },
+        {
+          owner: taskID ?? directory,
+          signal: controller.signal,
+          presentation: "feature-owned",
+        },
       );
       if (creation !== pending || controller.signal.aborted) return;
       pending.row = { ...pending.row, phase: "ready" };
@@ -971,7 +976,11 @@ export function createShellNavigation(o: {
     } catch (cause) {
       if (creation !== pending || controller.signal.aborted) return;
       const failure = failureValue(cause);
-      const reason = failure ? failure.text : "The container is unavailable.";
+      const reason = (cause instanceof RequestFailure
+        ? cause.failure.facts?.reason
+        : failure
+        ? failure.text
+        : undefined) ?? "The container is unavailable.";
       pending.row = { ...pending.row, phase: "failed", reason };
       taskNavigation.waiting(pending.row);
       pending.dismiss = o.reportOperation?.(

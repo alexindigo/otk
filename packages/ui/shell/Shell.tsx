@@ -1123,15 +1123,17 @@ export default function Shell(
                               </>
                             )}
                           </Show>
-                          <Show
-                            when={navigation.taskNavigation.current().pending}
-                          >
-                            {(pending) => {
-                              const key = () =>
-                                sessionKey(
-                                  pending().target.sidecarId,
-                                  pending().id,
-                                );
+                          <Show when={pendingCreation()?.id} keyed>
+                            {(id) => {
+                              // The composer ports can run during teardown.
+                              // Their identity outlives this selection read.
+                              const initial = pendingCreation()!;
+                              const { sidecarId, directory } = initial.target;
+                              const key = sessionKey(sidecarId, id);
+                              const pending = () => {
+                                const current = pendingCreation();
+                                return current?.id === id ? current : initial;
+                              };
                               const unavailable = (): Promise<never> =>
                                 Promise.reject(
                                   new Error(
@@ -1179,11 +1181,9 @@ export default function Shell(
                                         ports={{
                                           supports: () => false,
                                           rpc: unavailable,
-                                          sessionID: () => pending().id,
+                                          sessionID: () => id,
                                           directory: () =>
-                                            Promise.resolve(
-                                              pending().target.directory,
-                                            ),
+                                            Promise.resolve(directory),
                                           entry: () => undefined,
                                           permissions: () => [],
                                           questions: () => [],
@@ -1197,13 +1197,12 @@ export default function Shell(
                                       >
                                         <Prompt
                                           owner={resources.executionOwner(
-                                            pending().target.sidecarId,
+                                            sidecarId,
                                             undefined,
-                                            pending().target.directory,
+                                            directory,
                                           )}
-                                          value={drafts.get(key())}
-                                          onChange={(change) =>
-                                            drafts.writer(key())(change)}
+                                          value={drafts.get(key)}
+                                          onChange={drafts.writer(key)}
                                           connected={false}
                                           sendingUnavailable
                                           activity={() => ({
