@@ -298,14 +298,20 @@ export class LocalFiles {
     private readonly options: {
       home: string;
       deny: readonly string[];
+      protectedPaths?: () => readonly string[];
       roots: Pick<ImageRoots, "roots">;
     },
   ) {}
 
+  #deny() {
+    return [...this.options.deny, ...this.options.protectedPaths?.() ?? []]
+      .filter(Boolean).map((path) => resolve(path));
+  }
+
   // Link discovery is not authority to serve a preview.
   private async factScope(directory: string): Promise<Scope> {
     const roots = [this.options.home, directory].filter(isAbsolute);
-    const deny = this.options.deny.filter(Boolean).map((path) => resolve(path));
+    const deny = this.#deny();
     const [realRoots, realDeny] = await Promise.all([
       Promise.all(roots.map(realPath)),
       Promise.all(deny.map(realPath)),
@@ -421,9 +427,7 @@ export class LocalFiles {
     const lexicalRoot = lexical && longestRoot(lexical, roots);
     // Don't probe an unapproved name, even to see whether it exists.
     if (!lexical || !lexicalRoot) return "outside";
-    const lexicalDeny = this.options.deny.filter(Boolean).map((value) =>
-      resolve(value)
-    );
+    const lexicalDeny = this.#deny();
     if (
       (hideDotfiles && hidden(lexical, lexicalRoot)) ||
       !permitted(lexical, { deny: lexicalDeny, roots })

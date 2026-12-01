@@ -5,6 +5,7 @@ export {
   probeVersion,
   serviceFile,
   serviceHeaders,
+  serviceRegistrationPath,
 } from "./discovery.ts";
 export type {
   DiscoveredService,
