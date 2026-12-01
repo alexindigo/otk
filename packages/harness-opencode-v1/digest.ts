@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { CheckoutRepositories, DigestImages } from "@otk/harness";
 import {
+  v1ApiImageAttachment,
   v1ImageFacts,
   v1SqlImageAttachment,
   v1SqlImageFacts,
@@ -309,10 +310,36 @@ export class OpencodeV1DigestSink implements DigestSink {
         return Promise.resolve(this.#images.page(input, complete));
       },
       "images.attachment": async (input, signal) => {
+        const connection = this.#connection;
+        const check = () => {
+          signal.throwIfAborted();
+          if (this.#closed || connection !== this.#connection) {
+            throw new Error("Image read authority changed");
+          }
+        };
         const native = await this.#metadataSource(signal);
-        signal.throwIfAborted();
-        if (!native) throw new Error("Native image database is unavailable");
-        return v1SqlImageAttachment(native.db, input);
+        check();
+        if (native && native.fileIdentity() === native.identity) {
+          return v1SqlImageAttachment(native.db, input);
+        }
+        try {
+          const message = await this.#messages.get(
+            input.sessionID,
+            input.messageID,
+            signal,
+            undefined,
+            this.cfg.attachments.maxbytes,
+          );
+          check();
+          return v1ApiImageAttachment(message, input);
+        } catch (error) {
+          check();
+          if (
+            error instanceof NativeRequestFailure &&
+            error.code === "resource.missing"
+          ) return [];
+          throw error;
+        }
       },
       "supervision.delivered": ({ ids, targets }, signal) => {
         signal.throwIfAborted();
