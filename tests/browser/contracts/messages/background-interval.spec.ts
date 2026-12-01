@@ -2,6 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { completionDetails, revealAcquired } from "../../pages/transcript.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import type { Commands } from "../../../support/fixture-control.ts";
 
@@ -149,10 +150,7 @@ test("messages.success-only-interval-borrows-footer-and-direct-reveal", {
   await openSession(state, page, session);
   await action(state, "succeed");
   await expect(page.locator("[data-background-interval]")).toHaveCount(0);
-  const details = page.locator("[data-role=assistant] footer").getByRole(
-    "button",
-    { name: "Completion details", exact: true },
-  );
+  const details = completionDetails(page.locator("[data-role=assistant]"));
   const record = page.locator('[data-message="background-1"]');
   await expect(details).toBeVisible();
   await expect(details).toHaveAttribute("aria-expanded", "false");
@@ -163,6 +161,14 @@ test("messages.success-only-interval-borrows-footer-and-direct-reveal", {
   await expect(page.locator("#otk-panel-content").locator(record)).toHaveCount(
     0,
   );
+  await details.click();
+  await expect(record).toHaveCount(0);
+  // WP16 addendum 11: reader acquisition must also get through the
+  // footer-owned fold, independently of the product's Show error command.
+  await revealAcquired(page, '[data-message="background-1"]');
+  await expect(record).toBeInViewport();
+  await expect(record).toContainText("Run succeeded");
+  await expect(details).toHaveAttribute("aria-expanded", "true");
   await details.click();
   await expect(record).toHaveCount(0);
   await action(state, "fail");
