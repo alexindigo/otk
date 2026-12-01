@@ -87,6 +87,28 @@ Deno.test("right panel registration and rendering select the shared rail witness
   }
 });
 
+Deno.test("Compact activation and transcript presentation select the redraw budget", () => {
+  for (
+    const owner of [
+      "packages/client/commands.ts",
+      "packages/client/session-actions.ts",
+      "packages/ui/components/Palette.tsx",
+      "packages/ui/components/ScrollRegion.tsx",
+      "packages/ui/components/viewport.ts",
+      "packages/ui/features/prompt/compact.ts",
+    ]
+  ) {
+    assert(
+      browserOwnership([owner]).some(({ specs }) =>
+        specs.includes(
+          "tests/browser/behavior/sessions/compaction-latency.spec.ts",
+        )
+      ),
+      `${owner}: missing post-Compact redraw budget`,
+    );
+  }
+});
+
 Deno.test("composer picker and toolbar cover catalog, transport and roster owners", async () => {
   const readers = await sourceInventory({
     directories: ["packages/"],
