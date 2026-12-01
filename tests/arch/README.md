@@ -429,7 +429,7 @@ Pending exceptions (no file or component ignore):
   `<WorkTimeBar extent={timing()?.extent} />`.
 
 S14 (`stable-interaction-row-slots`, D85) blocks in both modes. The composer
-mounts its fitted leading/value subgrid and trailing Steer and Send wrappers
+mounts its fitted settings/tools subgrid and trailing Steer and Send wrappers
 unconditionally. The scanner checks the JSX and actual styles, including
 conditional selectors, against their explicit one-row placement. The shared
 OverflowRow must fit the first two tracks as a single line. Conditional content
