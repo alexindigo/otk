@@ -428,6 +428,22 @@ export function createShellNavigation(o: {
       fail,
     );
   };
+  function admitSessionRoute(
+    target: Selection,
+    cause: RouteCause,
+    destination?: TaskDestination,
+  ): Promise<boolean> {
+    const attempt = {
+      target,
+      cause,
+      at: revision,
+      destination,
+      completion: Promise.withResolvers<boolean>(),
+    };
+    pendingRoute = attempt;
+    resolveSessionRoute(attempt);
+    return attempt.completion.promise;
+  }
   const navigation = createNavigation({
     intent: advanceIntent,
     apply(hash, entry, source) {
@@ -474,19 +490,15 @@ export function createShellNavigation(o: {
       } else {
         clearError();
         if (target) {
-          const attempt = {
+          void admitSessionRoute(
             target,
-            cause: source === "start"
+            source === "start"
               ? "restore" as const
               : source === "history"
               ? "history" as const
               : routeCause,
-            at: revision,
-            destination: capturedDestination,
-            completion: Promise.withResolvers<boolean>(),
-          };
-          pendingRoute = attempt;
-          resolveSessionRoute(attempt);
+            capturedDestination,
+          );
         } else {
           pendingRoute = undefined;
           taskNavigation.accept(
@@ -655,11 +667,22 @@ export function createShellNavigation(o: {
     explicit = false,
   ): boolean => {
     const selection = actions.family(input), previous = session.state.selection;
+    const at = revision;
     routeCause = explicit ? "explicit" : "default";
     const accepted = navigation.open(hashFor(selection), mode);
     routeCause = "explicit";
     if (!accepted) return false;
     closeSettings();
+    // The URL can already name this session after a restore or history move.
+    // Suppress the duplicate history entry, not the user's Open intent.
+    // Join a pending explicit open of this same URL instead of restarting it.
+    if (explicit && at === revision && pendingRoute?.cause !== "explicit") {
+      advanceIntent();
+      store.update((draft) => {
+        draft.pendingSelection = selection;
+      });
+      void admitSessionRoute(selection, "explicit", capturedDestination);
+    }
     if (
       previous?.sidecarId === selection.sidecarId &&
       previous.sessionID === selection.sessionID && !session.state.loading
@@ -940,18 +963,11 @@ export function createShellNavigation(o: {
       ) {
         return await openSessionInTask(target);
       }
-      const attempt = {
-        target,
-        cause: "explicit" as const,
-        at: advanceIntent(),
-        completion: Promise.withResolvers<boolean>(),
-      };
-      pendingRoute = attempt;
+      advanceIntent();
       store.update((draft) => {
         draft.pendingSelection = target;
       });
-      resolveSessionRoute(attempt);
-      return await attempt.completion.promise;
+      return await admitSessionRoute(target, "explicit");
     },
     async selectDiscovered(location, page = false) {
       const current = !page &&
