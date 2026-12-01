@@ -13,5 +13,13 @@ export function nativeTextField(node: EventTarget | null): node is HTMLElement {
       ["text", "search", "tel", "url", "email", "password", "number"].includes(
         node.type,
       )) ||
-    (node instanceof HTMLElement && node.isContentEditable);
+    editableContent(node);
+}
+
+/** Ask the browser about effective editing, including plaintext-only, inheritance and noneditable islands. */
+export function editableContent(
+  node?: EventTarget | null,
+): node is HTMLElement {
+  return typeof HTMLElement !== "undefined" && node instanceof HTMLElement &&
+    node.isContentEditable;
 }
