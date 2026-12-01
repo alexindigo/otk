@@ -15,13 +15,22 @@ import type { DisclosureIdentity } from "./disclosure.ts";
 import { formQuestionID } from "./forms.ts";
 
 export type RequestKind = "permission" | "question" | "form";
-type Request = PermissionRequest | QuestionRequest | FormRequest;
+export type AttentionRequest =
+  | PermissionRequest
+  | QuestionRequest
+  | FormRequest;
+
+/** PermissionRequest.kind names the tool, not the request family. */
+export function attentionRequestKind(request: AttentionRequest): RequestKind {
+  if ("owner" in request) return "form";
+  return "questions" in request ? "question" : "permission";
+}
 
 /** The request owner, not the viewing tab (which may be its ancestor). */
 export function requestDisclosureIdentity(
   server: string | undefined,
   kind: RequestKind,
-  request: Request,
+  request: AttentionRequest,
 ): DisclosureIdentity {
   const owner = "sessionID" in request
     ? ["session", request.sessionID]
@@ -97,7 +106,10 @@ export class RequestLifetimes {
     readonly retireDisclosures?: (scope: string) => void,
     readonly server?: string,
   ) {}
-  #retireDisclosure(kind: RequestKind, request: Request | undefined): void {
+  #retireDisclosure(
+    kind: RequestKind,
+    request: AttentionRequest | undefined,
+  ): void {
     if (request) {
       this.retireDisclosures?.(
         requestDisclosureIdentity(this.server, kind, request).scope,

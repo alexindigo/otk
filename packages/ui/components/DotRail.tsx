@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./DotRail.css" with { type: "text" };
-import type { ServerCheck } from "@otk/client";
-import { createMemo, For } from "solid-js";
+import {
+  type AttentionRequest,
+  attentionRequestKind,
+  type ServerCheck,
+} from "@otk/client";
+import { createMemo, For, Show } from "solid-js";
 
 /** A decorative trail; the caller owns the meaning of its motion. */
 export default function DotRail(
@@ -10,13 +14,23 @@ export default function DotRail(
       flow?: "start" | "end";
       fade?: boolean;
       field?: boolean;
-      sweep?: boolean;
       class?: string;
       lightClass?: string;
     }
     & (
-      | { variant: "check"; check: ServerCheck; state?: never }
-      | { variant?: never; check?: never; state: "running" | "idle" }
+      | { variant: "check"; check: ServerCheck; state?: never; request?: never }
+      | {
+        variant: "arrival";
+        request: AttentionRequest;
+        state?: never;
+        check?: never;
+      }
+      | {
+        variant?: never;
+        check?: never;
+        request?: never;
+        state: "running" | "idle";
+      }
     ),
 ) {
   const charge = createMemo(() => {
@@ -30,6 +44,7 @@ export default function DotRail(
       ),
     };
   });
+  const light = () => <span class={["otk-dot-rail-light", props.lightClass]} />;
   return (
     <span
       class={["otk-dot-rail", props.class]}
@@ -42,11 +57,13 @@ export default function DotRail(
         : props.state}
       data-flow={props.flow ?? "end"}
       data-fade={props.fade || undefined}
-      data-variant={props.variant ??
-        (props.field ? "field" : props.sweep ? "sweep" : undefined)}
+      data-variant={props.variant ?? (props.field ? "field" : undefined)}
+      data-request-kind={props.request && attentionRequestKind(props.request)}
       aria-hidden="true"
     >
-      <span class={["otk-dot-rail-light", props.lightClass]} />
+      <Show when={props.request?.id} keyed fallback={light()}>
+        {(_requestID) => light()}
+      </Show>
       <For each={charge() ? [charge()!] : []}>
         {(charge) => (
           <span

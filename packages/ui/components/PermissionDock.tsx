@@ -299,6 +299,7 @@ function RequestDock(
         notice={props.notice}
         title={() => (
           <TakeoverHeader
+            request={props.request}
             entityKey={`session:${props.request.sessionID}`}
             title={props.request.detail.kind === "bash"
               ? "Run this command?"
