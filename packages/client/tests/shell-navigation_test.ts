@@ -123,6 +123,47 @@ Deno.test("accepted project memory retries failed persistence on reconnect witho
   }
 });
 
+Deno.test("observing a Discovered helper keeps its root project and its own execution directory", async () => {
+  const f = fixture("");
+  try {
+    const root = shellEntry("tstv1-root", "/root");
+    const child = shellEntry("tstv1-child", "/helper", root.id);
+    const hierarchy = projectSessionHierarchy([root, child], []);
+    f.entries(
+      "local",
+      [root, child].map((entry) => ({
+        ...entry,
+        hierarchy: hierarchy.get(entry.id),
+      })),
+    );
+    f.navigation.navigate({ sidecarId: "local", sessionID: child.id });
+    await settled();
+    assertEquals(f.navigation.state.project?.directory, "/root");
+    f.navigation.observeView({
+      selected: f.session.state.selection,
+      directory: child.directory,
+      loading: false,
+      settings: false,
+      connected: true,
+      finish: 0,
+    });
+    assertEquals(f.navigation.state.project?.directory, "/root");
+    assertEquals(
+      f.calls.filter((c) => c[1] === "layout.location").map((c) => c[2]),
+      [{
+        sidecarId: "local",
+        directory: "/root",
+        sessionID: child.id,
+      }],
+    );
+    assertEquals(f.calls.filter((c) => c[1] === "projects.visit"), [
+      ["local", "projects.visit", { directory: child.directory }],
+    ]);
+  } finally {
+    f.stop();
+  }
+});
+
 for (
   const change of [
     "attention",

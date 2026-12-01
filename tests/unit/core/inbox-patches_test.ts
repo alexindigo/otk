@@ -27,6 +27,55 @@ import {
 import { entityKey, type EntityState } from "@otk/protocol";
 import type { TerminalChange } from "../../../core/terminals/tracking.ts";
 
+Deno.test("committed project projection survives failed order admission and publishes after retry", async () => {
+  const path = await Deno.makeTempDir();
+  const db = new OtkDb(path, [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 0 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const inbox = new InboxFeature(
+    stores,
+    new IndexStore(),
+    "local",
+    () => Promise.resolve([]),
+  );
+  const frames: string[] = [];
+  const unlisten = inbox.listen((frame) => {
+    if (
+      frame.t === "inbox.patch" &&
+      frame.ops.some((op) => op.op === "project.upsert")
+    ) frames.push("row");
+  });
+  const unordered = inbox.projectOrder.listen(() => frames.push("order"));
+  try {
+    db.connection.exec(
+      "CREATE TRIGGER reject_rank BEFORE INSERT ON project_order BEGIN SELECT RAISE(ABORT, 'test rank failure'); END",
+    );
+    const added = stores.projects.add("local", "/committed");
+    assertEquals(inbox.get().projects, [added]);
+    assertEquals(frames, []);
+    db.connection.exec("DROP TRIGGER reject_rank");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(frames, ["order", "row"]);
+  } finally {
+    unordered();
+    unlisten();
+    inbox.close();
+    db.close();
+    await Deno.remove(path, { recursive: true });
+  }
+});
+
 Deno.test("terminal dependency facts reach the scoped entity owner without changing Inactive policy", async () => {
   const path = await Deno.makeTempDir();
   const db = new OtkDb(path, [

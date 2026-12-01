@@ -67,6 +67,8 @@ export class ProjectIdentity {
   #remotes = new Map<string, CheckoutRemote>();
   #anchors = new Map<string, string>();
   #groups = new Map<string, RemoteGroup>();
+  #activeAnchors = new Map<string, string>();
+  #departures = new Map<string, string>();
   #successors = new Map<string, string>();
   constructor(
     readonly history?: {
@@ -74,11 +76,13 @@ export class ProjectIdentity {
       authority?(): CheckoutAuthority | undefined;
       remotes?(): CheckoutRemote[];
       anchors?(): CheckoutRemoteAnchor[];
+      departures?(): CheckoutRemoteAnchor[];
       save(
         rows: readonly CheckoutRecord[],
         authority?: CheckoutAuthority,
         remotes?: readonly CheckoutRemote[],
         anchors?: readonly CheckoutRemoteAnchor[],
+        departures?: readonly CheckoutRemoteAnchor[],
       ): void;
     },
     /** Only this instance can supply the unqualified, pre-registry history. */
@@ -106,12 +110,18 @@ export class ProjectIdentity {
     this.#anchors = new Map(
       history?.anchors?.().map((a) => [a.remote, a.repository]),
     );
-    this.#groups = this.#remoteGroups(
+    const { groups, anchors } = this.#remoteGroups(
       this.#records,
       this.#sources,
       this.#current,
       this.#remotes,
-    ).groups;
+    );
+    this.#groups = groups;
+    this.#activeAnchors = anchors;
+    this.#departures = new Map(
+      history?.departures?.().map((r) => [r.repository, r.remote]),
+    );
+    this.#successors = this.#resolveSuccessors(this.#departures, anchors);
     this.#index();
   }
   #source(instance: string, source: string): string {
@@ -417,23 +427,34 @@ export class ProjectIdentity {
       remotes,
     );
     const targetChanges = new Set<string>();
-    const successors = new Map(this.#successors);
+    const departures = new Map(this.#departures);
+    for (const [remote, previous] of this.#activeAnchors) {
+      const anchor = anchors.get(remote);
+      if (anchor && anchor !== previous) departures.set(previous, remote);
+    }
+    for (const [repository, remote] of departures) {
+      if (anchors.get(remote) === repository) departures.delete(repository);
+    }
+    const successors = this.#resolveSuccessors(departures, anchors);
+    for (
+      const repository of new Set([
+        ...successors.keys(),
+        ...this.#successors.keys(),
+      ])
+    ) {
+      if (successors.get(repository) !== this.#successors.get(repository)) {
+        targetChanges.add(repository);
+      }
+    }
     for (const [repository, group] of this.#groups) {
       const next = groups.get(repository);
-      if (group.anchor === repository) {
-        const successor = anchors.get(group.key);
-        if (successor && successor !== repository) {
-          successors.set(repository, successor);
-        }
-      }
       if (
         !next || next.key !== group.key || next.anchor !== group.anchor ||
         !sameSet(next.members, group.members)
       ) targetChanges.add(repository);
     }
-    for (const [repository, group] of groups) {
+    for (const repository of groups.keys()) {
       if (!this.#groups.has(repository)) targetChanges.add(repository);
-      if (repository === group.anchor) successors.delete(repository);
     }
     for (const remote of remoteUpdates) {
       const previous = this.#remotes.get(remote.repository);
@@ -471,6 +492,15 @@ export class ProjectIdentity {
         : undefined,
       remoteUpdates,
       anchorUpdates,
+      departures.size !== this.#departures.size ||
+        [...departures].some(([repo, remote]) =>
+          this.#departures.get(repo) !== remote
+        )
+        ? [...departures].map(([repository, remote]) => ({
+          repository,
+          remote,
+        }))
+        : undefined,
     );
     this.#records = records;
     this.#sources = new Set(sources);
@@ -478,6 +508,8 @@ export class ProjectIdentity {
     this.#authoritative = authoritative;
     this.#remotes = remotes;
     this.#groups = groups;
+    this.#activeAnchors = anchors;
+    this.#departures = departures;
     for (const { remote, repository } of anchorUpdates) {
       this.#anchors.set(remote, repository);
     }
@@ -670,6 +702,17 @@ export class ProjectIdentity {
   successor(directory: string): string | undefined {
     return this.#successors.get(directory);
   }
+  #resolveSuccessors(
+    departures: ReadonlyMap<string, string>,
+    anchors: ReadonlyMap<string, string>,
+  ): Map<string, string> {
+    const successors = new Map<string, string>();
+    for (const [repository, remote] of departures) {
+      const anchor = anchors.get(remote);
+      if (anchor && anchor !== repository) successors.set(repository, anchor);
+    }
+    return successors;
+  }
   /** A standalone root needs positive Git evidence to leave an existing alias. */
   separates(directory: string, previousRoot: string): boolean {
     return this.availability(directory) === "present" &&
@@ -702,6 +745,14 @@ export class ProjectIdentity {
       kind: r.kind,
       inventory: r.inventory,
     }));
+  }
+  /** Unknown, stale and missing membership never prove retirement. */
+  retired(directory: string): boolean {
+    const rows = this.#leaves.get(directory);
+    return !!rows?.length &&
+      rows.every((r) =>
+        r.inventory === "current" && r.availability === "removed"
+      );
   }
   archived(directory: string): boolean {
     const rows = this.#leaves.get(directory);

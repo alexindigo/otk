@@ -1229,12 +1229,14 @@ export function createShellNavigation(o: {
         (!value.loading ? value.directory : undefined);
       if (directory && !value.settings && value.connected) {
         const follow = taskNavigation.follow();
-        const location = follow?.kind === "task"
+        const family = follow?.kind === "task" || follow?.kind === "discovered"
           ? follow
-          : { sidecarId: value.selected.sidecarId, directory };
+          : undefined;
+        const location = family ??
+          { sidecarId: value.selected.sidecarId, directory };
         const presented = presentation(
           location,
-          follow?.kind === "task" ? undefined : indexed?.projectID,
+          family ? undefined : indexed?.projectID,
         );
         project(presented);
         remember(location, value.selected.sessionID);

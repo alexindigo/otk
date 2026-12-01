@@ -13,6 +13,9 @@ export const projectsMigrations: FeatureMigrations = {
   }, {
     version: 3,
     sql: new URL("./migrations/projects/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/projects/004.sql", import.meta.url),
   }],
 };
 export interface ProjectRecord {
