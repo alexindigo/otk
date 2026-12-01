@@ -2,6 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { expectCollapsedRightRail } from "../../pages/right-rail.ts";
 import { controlledRegion, disclosureArrows } from "../disclosure-contract.ts";
 
 test.use({ profile: "contract-sessions-panel" });
@@ -69,11 +70,7 @@ test(
     await expect(panel).toBeHidden();
     await expect(page.locator("[data-external-view],.otk-project-sessions"))
       .toHaveCount(0);
-    expect(
-      await page.locator(".otk-right-rail [data-panel-view]").evaluateAll(
-        (es) => es.map((e) => (e as HTMLElement).dataset.panelView),
-      ),
-    ).toEqual(["sessions", "timeline", "work", "images", "external-view"]); // D74 / WL4
+    await expectCollapsedRightRail(page);
     await page.locator('.otk-right-rail [data-panel-view="sessions"]').click();
     await expect(panel).toBeVisible();
     await expect(page.locator(".otk-panel-content")).toHaveAttribute(
