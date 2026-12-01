@@ -248,7 +248,7 @@ export default function Shell(
   const [modalLayer, setModalLayer] = createSignal<HTMLDialogElement>();
   const [root, setRoot] = createSignal<HTMLDivElement>();
   const [leftRail, setLeftRail] = createSignal<HTMLElement>();
-  const layout = () => toggles.state.prefs.shellLayout;
+  const layout = () => resources.shellLayout();
   const presentation = createPanelPresentation({ app: root, leftRail, layout });
   const sheet = () => presentation.mode() === "sheet";
   const panelToggleTitle = () =>
@@ -1048,6 +1048,7 @@ export default function Shell(
               servers={sidecars.state.list}
               selected={project()}
               prefs={toggles.state.prefs}
+              layout={layout()}
               ready={toggles.state.ready}
               projectsReady={resources.projectsReady()}
               onOpen={openProject}

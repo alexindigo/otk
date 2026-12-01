@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { DEFAULT_PREFS, isPreference, type Preferences } from "@otk/protocol";
+import {
+  DEFAULT_PREFS,
+  isPreference,
+  type Preferences,
+  SHELL_CHROME_FIELDS,
+} from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 import type { Prefs, PrefsOptions } from "@otk/store";
 import type { Harness } from "@otk/harness";
@@ -12,6 +17,7 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { object } from "../ws/params.ts";
+import { markLayoutCommit } from "./layout-commits.ts";
 
 export const preferencesReceipt = (
   options: PrefsOptions<Preferences>,
@@ -59,7 +65,17 @@ export function register(
     handler: (ctx, p) =>
       localWrite(
         ctx,
-        (tx) => prefs.set(p.key, p.value, tx),
+        (tx) => {
+          if (p.key === "shellLayout") {
+            markLayoutCommit(
+              prefs,
+              tx,
+              SHELL_CHROME_FIELDS,
+              ctx.execution?.key,
+            );
+          }
+          return prefs.set(p.key, p.value, tx);
+        },
         receipt,
       ),
   });

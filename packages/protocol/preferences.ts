@@ -41,8 +41,12 @@ export {
   registerLayoutPreferences,
   type SessionTreeKind,
   type SessionTreeTarget,
+  SHELL_CHROME_FIELDS,
   SHELL_WIDTHS,
+  type ShellChromeField,
   type ShellLayout,
+  type ShellLayoutCommit,
+  type ShellLayoutCommits,
   treeLayoutKey,
 } from "./preferences/layout.ts";
 export { registerKeymapPreferences } from "./preferences/keymap.ts";

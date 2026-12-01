@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertMatch } from "@std/assert";
 import { productionSources, Source } from "./analysis.ts";
 import { nodes, property, type t } from "./syntax.ts";
 import { shellPolicyErrors } from "./shell-policy.ts";
@@ -285,7 +285,10 @@ Deno.test("layout controls send field intents to the authoritative persistence o
   const shell = await Deno.readTextFile(
     new URL("packages/client/server-resources.ts", root),
   );
-  assert(shell.includes('rpc.call("layout.patch", patch)'));
+  assertMatch(
+    shell,
+    /\brpc\.call\(\s*"layout\.patch",\s*patch,\s*\{\s*intent,/,
+  );
   const owner = await Deno.readTextFile(
     new URL("core/features/layout.ts", root),
   );

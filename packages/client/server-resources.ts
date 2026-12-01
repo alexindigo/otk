@@ -75,6 +75,8 @@ import {
   operationFailure,
   type OperationReportPort,
 } from "./failure-features.ts";
+import { RequestReleased } from "./failures.ts";
+import { createShellLayout } from "./shell-layout.ts";
 
 export interface FrameObserver {
   frame?(id: string, frame: ServerFrame, accepted: boolean): void;
@@ -284,6 +286,7 @@ export interface ServerResources {
   observe(observer: FrameObserver): () => void;
   add(url: string, label: string): Promise<string>;
   remove(id: string): void;
+  shellLayout(): ShellLayout;
   layout(patch: Partial<ShellLayout>): Promise<void>;
   projectCollapse(project: ProjectSelection, collapsed: boolean): Promise<void>;
   treeCollapse(target: SessionTreeTarget, collapsed: boolean): Promise<void>;
@@ -327,6 +330,20 @@ export function createServerResources(o: {
   ) => void | (() => void);
 }): ServerResources {
   const factory = o.factory ?? createState;
+  const shellLayout = createShellLayout({
+    factory,
+    intent: () => sidecars.connection(LOCAL_SIDECAR).rpc.intent(),
+    persist: (patch, intent) => {
+      if (stopped) throw new RequestReleased("Shell layout owner stopped");
+      return sidecars.connection(LOCAL_SIDECAR).rpc.call(
+        "layout.patch",
+        patch,
+        {
+          intent,
+        },
+      );
+    },
+  });
   const orders = new Map<string, ReturnType<typeof createProjectOrder>>();
   const missingOrder = new Map<string, Set<string>>();
   function projectOrder(id: string) {
@@ -875,6 +892,7 @@ export function createServerResources(o: {
   );
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
+    if (id === LOCAL_SIDECAR && frame.t === "prefs") shellLayout.receive(frame);
     receiveProviders(id, frame);
     if (
       frame.t === "programs" || frame.t === "welcome" ||
@@ -1533,9 +1551,8 @@ export function createServerResources(o: {
       }
       sidecars.remove(id);
     },
-    async layout(patch) {
-      await sidecars.connection(LOCAL_SIDECAR).rpc.call("layout.patch", patch);
-    },
+    shellLayout: () => shellLayout.state.layout,
+    layout: shellLayout.patch,
     async projectCollapse(project, collapsed) {
       await sidecars.connection(LOCAL_SIDECAR).rpc.call("layout.project", {
         sidecarId: project.sidecarId,
