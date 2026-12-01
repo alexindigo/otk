@@ -63,3 +63,8 @@
   --trail-separator-inset: var(--space-1);
   padding-inline: var(--space-2);
 }
+/* The measured member control already includes its own inset. The extra
+   wrapper inset belongs to the nested current trail, not a waiting label. */
+.otk-task-member.is-current[data-execution-waiting] {
+  padding-inline: 0;
+}
