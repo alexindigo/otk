@@ -304,21 +304,21 @@ export function createTerminalPanel(
     return creating;
   };
   const pendingRun = () => box?.runs.pending;
-  const runReady = () => {
-    const id = pendingRun()?.terminalID;
-    return !!id && !!box?.runs.ready(id) &&
-      !terminals.state.disconnected.includes(id);
-  };
+  const readyForRun = (id?: string) =>
+    !!id && !!box?.runs.ready(id) &&
+    !terminals.state.disconnected.includes(id);
+  const runReady = () => readyForRun(pendingRun()?.terminalID);
   const focus = () => {
     if (alive) panes.get(terminals.state.selected ?? "")?.renderer?.focus();
   };
   const actOnPending = (act: "confirm" | "cancel") => {
-    const id = pendingRun()?.terminalID;
-    if (!alive || !box || !id || !runReady()) return;
+    const expected = pendingRun();
+    const id = expected?.terminalID;
+    if (!alive || !box || !id || !readyForRun(id)) return;
     if (terminals.state.selected !== id) select(id);
-    if (pendingRun()?.terminalID !== id || !runReady()) return;
+    if (!alive || terminals.state.selected !== id || !readyForRun(id)) return;
     try {
-      if (box.runs[act]()) focus();
+      if (box.runs[act](expected)) focus();
     } catch (cause) {
       fail(
         cause,

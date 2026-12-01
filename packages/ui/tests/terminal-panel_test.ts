@@ -204,6 +204,100 @@ Deno.test("a failed selected pane rejects later programs until replaced", async 
   }
 });
 
+for (const act of ["confirmRun", "cancelRun"] as const) {
+  Deno.test(`${act} does not act on a same-terminal replacement during selection`, async () => {
+    const channels: number[] = [];
+    const socket = {
+      readyState: WebSocket.CONNECTING,
+      close() {},
+      send(frame: string) {
+        const message = JSON.parse(frame);
+        if (message.t === "attach") channels.push(message.ch);
+      },
+    } as unknown as WebSocket & { readyState: number };
+    const connection = {
+      base: new URL("http://fixture/api/"),
+      options: { socket: () => socket },
+      rpc: {
+        call: () =>
+          Promise.resolve(["1", "2"].map((id) => ({ id, status: "running" }))),
+      },
+    } as unknown as SidecarConnection;
+    const theme = {
+      subscribe: () => () => {},
+      snapshot: () => ({}),
+    } as unknown as ThemeEngine;
+    const box = new TerminalBox();
+    const writes: string[] = [];
+    const panel = createTerminalPanel(
+      connection,
+      "tstv1-a",
+      theme,
+      () => {},
+      undefined,
+      box,
+      () =>
+        Promise.resolve({
+          sink: { reset() {}, resize() {}, write() {}, meta() {} },
+          visible() {},
+          theme() {},
+          focus() {},
+          paste: (text) => writes.push(`paste ${text}`),
+          submit: () => writes.push("submit"),
+          erase: () => writes.push("erase"),
+          selection: () => "",
+          bracketedPaste: () => false,
+          dispose() {},
+        }),
+    );
+    try {
+      await panel.start();
+      panel.mount("1", {} as HTMLElement);
+      panel.mount("2", {} as HTMLElement);
+      await Promise.resolve();
+      panel.select("2");
+      Object.defineProperty(socket, "readyState", { value: WebSocket.OPEN });
+      socket.onopen?.call(socket, new Event("open"));
+      await panel.terminals.refresh();
+      assertEquals(channels.length, 2);
+      for (const ch of channels) {
+        socket.onmessage?.call(
+          socket,
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              t: "snapshot",
+              ch,
+              cols: 80,
+              rows: 24,
+              checkpoint: btoa("prompt"),
+            }),
+          }),
+        );
+      }
+      assertEquals(panel.terminals.state.selected, "2");
+      assert(box.runs.ready("1"));
+      panel.select("1");
+      await box.paste("original");
+      panel.select("2");
+      assertEquals(panel.pendingRun()?.terminalID, "1");
+      let replacement: Promise<void> | undefined;
+      const unsubscribe = panel.terminals.subscribe(({ selected }) => {
+        if (selected !== "1") return;
+        unsubscribe();
+        replacement = box.paste("replacement");
+      });
+      panel[act]();
+      assert(replacement);
+      await replacement;
+      assertEquals(writes, ["paste original", "erase", "paste replacement"]);
+      assertEquals(panel.pendingRun()?.text, "replacement");
+    } finally {
+      panel.dispose();
+      terminalSocketFor(connection).stop();
+    }
+  });
+}
+
 for (const restore of [true, false]) {
   const source = restore ? "restoring" : "auto-creating";
   Deno.test(`${source} a shell attaches without focusing it`, async () => {

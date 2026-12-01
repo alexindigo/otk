@@ -238,13 +238,14 @@ export class TerminalRuns {
   }
 
   #act(
+    expected: TerminalRun | undefined,
     phase: "submitted" | "cancelled",
     write: (target: TerminalRunTarget, text: string) => void,
   ): boolean {
     const run = this.#pending;
     const id = run?.state.terminalID;
     const target = id && this.#targets.get(id);
-    if (!run || !id || !target) return false;
+    if (!run || run.state !== expected || !id || !target) return false;
     try {
       write(target, run.state.text);
       this.#end(run, phase);
@@ -258,12 +259,13 @@ export class TerminalRuns {
     }
   }
 
-  confirm(): boolean {
-    return this.#act("submitted", (target) => target.submit());
+  confirm(expected = this.pending): boolean {
+    return this.#act(expected, "submitted", (target) => target.submit());
   }
 
-  cancel(): boolean {
+  cancel(expected = this.pending): boolean {
     return this.#act(
+      expected,
       "cancelled",
       (target, text) => target.erase(eraseCount(text)),
     );
