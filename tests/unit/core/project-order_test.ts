@@ -245,3 +245,59 @@ test("a current but unproven checkout absence does not donate a persisted slot",
     db.close();
   }
 });
+
+test("transferring the root retains an owned root for surviving persisted aliases", async () => {
+  const db = new OtkDb(await tempDir("order-transfer-"), [projectsMigrations], {
+    busyms: 0,
+  });
+  const store = new ProjectOrderStore(db);
+  try {
+    const old = store.create("u", "/old", "old-native");
+    const target = store.create("u", "/target");
+    store.attach("u", "/keep", old);
+    store.attach("u", "/old", target);
+    assertEquals(store.list("u"), [
+      { id: old, root: "/keep", directories: ["/keep"] },
+      { id: target, root: "/target", directories: ["/target", "/old"] },
+    ]);
+    db.write((tx) => store.split("u", "/target", target, tx));
+    assertEquals(store.root("u", target), "/old");
+  } finally {
+    db.close();
+  }
+});
+
+test("project order upgrade repairs a stranded root without moving its saved slot", async () => {
+  const path = await tempDir("order-root-upgrade-");
+  const db = new OtkDb(path, [{
+    ...projectsMigrations,
+    migrations: projectsMigrations.migrations.slice(0, 3),
+  }], { busyms: 0 });
+  const store = new ProjectOrderStore(db);
+  let id: string, target: string;
+  try {
+    id = store.create("u", "/gone", "former");
+    target = store.create("u", "/target", "target");
+    store.attach("u", "/retained", id);
+    // Model the exact invalid row left by a pre-upgrade root transfer.
+    db.connection.prepare(
+      "UPDATE project_order_aliases SET id=?,ordinal=1 WHERE user='u' AND directory='/gone'",
+    ).run(target);
+  } finally {
+    db.close();
+  }
+  const upgraded = new OtkDb(path, [projectsMigrations], { busyms: 0 });
+  try {
+    assertEquals(new ProjectOrderStore(upgraded).list("u"), [
+      { id, root: "/retained", directories: ["/retained"] },
+      {
+        id: target,
+        root: "/target",
+        repo: "target",
+        directories: ["/target", "/gone"],
+      },
+    ]);
+  } finally {
+    upgraded.close();
+  }
+});

@@ -107,11 +107,10 @@ export class ProjectOrderStore extends MetadataChanges<OrderChange> {
       this.db.connection.prepare(
         "INSERT INTO project_order_aliases(user,directory,id,ordinal) SELECT ?,?,?,COALESCE(MAX(ordinal)+1,0) FROM project_order_aliases WHERE user=? AND id=? ON CONFLICT(user,directory) DO UPDATE SET id=excluded.id, ordinal=excluded.ordinal",
       ).run(user, directory, id, user, id);
-      const removed = previous && this.db.connection.prepare(
-          "DELETE FROM project_order WHERE user=? AND id=? AND NOT EXISTS (SELECT 1 FROM project_order_aliases WHERE user=? AND id=?)",
-        ).run(user, previous, user, previous).changes
-        ? previous
-        : undefined;
+      const removed =
+        previous && this.#settleTransfer(user, previous, directory)
+          ? previous
+          : undefined;
       if (removed) this.#ranks(user, this.#ids(user));
       this.changed({ user, ...(removed ? { removed: [removed] } : {}) }, scope);
       if (removed) this.merged?.(user, removed, id, scope);
@@ -137,11 +136,31 @@ export class ProjectOrderStore extends MetadataChanges<OrderChange> {
         "UPDATE project_order_aliases SET id=?, ordinal=0 WHERE user=? AND directory=?",
       )
         .run(id, user, directory);
-      ids.splice(index + 1, 0, id);
+      // Only the departing root changes custody; a split of a non-root does not
+      // affect the donor's root or repository witness.
+      if (this.#settleTransfer(user, afterID, directory)) ids.splice(index, 1);
+      ids.splice(ids.includes(afterID) ? index + 1 : index, 0, id);
       this.#ranks(user, ids);
       this.changed({ user }, scope);
       return id;
     }, tx);
+  }
+  /** The transfer and its donor's surviving root commit together. */
+  #settleTransfer(user: string, donor: string, directory: string): boolean {
+    if (this.root(user, donor) !== directory) return false;
+    const next = this.db.connection.prepare(
+      "SELECT directory FROM project_order_aliases WHERE user=? AND id=? ORDER BY ordinal,directory LIMIT 1",
+    ).get(user, donor);
+    if (!next) {
+      this.db.connection.prepare(
+        "DELETE FROM project_order WHERE user=? AND id=?",
+      ).run(user, donor);
+      return true;
+    }
+    this.db.connection.prepare(
+      "UPDATE project_order SET root=?, repo=NULL WHERE user=? AND id=?",
+    ).run(next.directory, user, donor);
+    return false;
   }
   reroot(
     user: string,
