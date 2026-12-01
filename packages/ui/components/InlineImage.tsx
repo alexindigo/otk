@@ -41,7 +41,7 @@ const unsupported: ClientImageFailure = {
   reason: "unsupported",
 };
 
-function Unavailable(
+export function Unavailable(
   props: { alt: string; source: string; local?: LocalSource; fact: Failed },
 ) {
   const reason = () =>

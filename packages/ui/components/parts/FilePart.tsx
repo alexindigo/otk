@@ -9,36 +9,121 @@ import ImageView from "../ImageView.tsx";
 import { FileDialogActions, FileDialogFacts } from "../FileDialogParts.tsx";
 import type { FileTarget } from "../../features/file-paths.tsx";
 import { useContentIdentity } from "../../features/transcript-context.tsx";
+import type { EntityLamp } from "@otk/protocol";
+import StatusLight from "../StatusLight.tsx";
+import ImageAction from "../ImageAction.tsx";
+import Clock from "../Clock.tsx";
+import { lamp } from "@otk/client";
+
+export interface ImageDialogInput {
+  name: string;
+  url: string;
+  path?: string;
+  facts?: string;
+  metadata?: { mime: string; size?: number };
+  target?: FileTarget;
+  credentialed?: boolean;
+  context?: {
+    title: string;
+    lamp: EntityLamp;
+    who: string;
+    created: number;
+    now: number;
+    text?: string;
+  };
+  position?: { index: number; total: number };
+  step?(delta: -1 | 1): Promise<void>;
+  showMessage?(): Promise<void>;
+}
 export function registerImageDialog(dialogs: DialogRegistry): void {
-  dialogs.register<
-    {
-      name: string;
-      url: string;
-      path?: string;
-      facts?: string;
-      target?: FileTarget;
-    }
-  >({
+  dialogs.register<ImageDialogInput>({
     id: "image",
     title: (input) => input.name,
     component: (props) => (
       <>
-        <Show when={props.input.path}>
+        <Show
+          when={props.input.path}
+          fallback={props.input.facts && (
+            <p class="otk-image-dialog-facts">{props.input.facts}</p>
+          )}
+        >
           {(path) => (
             <FileDialogFacts path={path()} facts={props.input.facts} />
           )}
         </Show>
         <ImageView
+          metadata={props.input.metadata}
           src={props.input.url}
           name={props.input.name}
-          credentialed={!!props.input.target?.image}
+          credentialed={props.input.credentialed ?? !!props.input.target?.image}
         />
+        <Show when={props.input.context}>
+          {(context) => (
+            <div class="otk-image-dialog-context">
+              <strong>
+                <StatusLight state={lamp(context().lamp)} small />
+                {context().title}
+              </strong>
+              <span>
+                {context().who}{" "}
+                <Clock at={context().created} relativeTo={context().now} />
+              </span>
+              <Show when={context().text}>
+                <span>{context().text}</span>
+              </Show>
+            </div>
+          )}
+        </Show>
       </>
     ),
     actions: (props) => (
-      <Show when={props.input.target}>
-        {(target) => (
-          <FileDialogActions target={target()} name={props.input.name} />
+      <Show
+        when={props.input.position}
+        fallback={
+          <Show when={props.input.target}>
+            {(target) => (
+              <FileDialogActions target={target()} name={props.input.name} />
+            )}
+          </Show>
+        }
+      >
+        {(position) => (
+          <div class="otk-image-dialog-actions">
+            <ImageAction
+              class="otk-image-dialog-step otk-icon-button"
+              label="Previous"
+              description="Previous - open the previous image."
+              enabled={position().index > 1}
+              run={() =>
+                props.input.step?.(-1)}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="m10 3-5 5 5 5" />
+              </svg>
+            </ImageAction>
+            <span aria-live="polite">
+              {position().index} of {position().total}
+            </span>
+            <ImageAction
+              class="otk-image-dialog-step otk-icon-button"
+              label="Next"
+              description="Next - open the next image."
+              enabled={position().index < position().total}
+              run={() => props.input.step?.(1)}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="m6 3 5 5-5 5" />
+              </svg>
+            </ImageAction>
+            <ImageAction
+              label="Show message"
+              class="otk-image-dialog-show"
+              description="Show message - jump to this message in the transcript."
+              run={() => props.input.showMessage?.()}
+            >
+              Show message
+            </ImageAction>
+          </div>
         )}
       </Show>
     ),
