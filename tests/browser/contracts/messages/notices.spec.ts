@@ -143,67 +143,70 @@ test.describe("V1 records", () => {
   test("messages.request-source-defaults-and-explicit-choices", {
     tag: ["@messages", "@contracts"],
   }, async ({ isolatedState: state, page }) => {
+    // Exercise the same D18 choices while the reader window can retire rows.
+    await page.setViewportSize({ width: 1280, height: 520 });
     await openSession(state, page, "tstv1-otk");
-    const permission = page.locator('[data-message="permission:retained"]');
-    const question = page.locator('[data-message="question:retained"]');
-    for (
-      const [id, title] of [["permission:retained", /Permission rejected/], [
-        "question:retained",
-        /Question cancelled/,
-      ]] as const
-    ) {
-      const selector = `[data-message="${id}"]`;
+    const titles = {
+      permission: /Permission rejected/,
+      question: /Question cancelled/,
+    };
+    const notice = async (kind: keyof typeof titles) => {
+      const selector = `[data-message="${kind}:retained"]`;
       await revealAcquired(page, selector);
       const row = page.locator(selector);
-      await row.getByRole("button", { name: title }).click();
-      await expect(row.getByRole("button", { name: "Source", exact: true }))
-        .toHaveAttribute("aria-expanded", "false");
-      await expect(row.locator(".otk-native-preview")).toHaveCount(0);
+      await expect(row).toBeInViewport();
+      return {
+        heading: row.getByRole("button", { name: titles[kind] }),
+        source: row.getByRole("button", { name: "Source", exact: true }),
+        preview: row.locator(".otk-native-preview"),
+      };
+    };
+    const kinds = ["permission", "question"] as const;
+    for (const kind of kinds) {
+      await (await notice(kind)).heading.click();
+      const { source, preview } = await notice(kind);
+      await expect(source).toHaveAttribute("aria-expanded", "false");
+      await expect(preview).toHaveCount(0);
     }
-    const permissionSource = permission.getByRole("button", {
-      name: "Source",
-      exact: true,
-    });
-    const questionSource = question.getByRole("button", {
-      name: "Source",
-      exact: true,
-    });
-    await permissionSource.click();
-    await expect(permission.locator(".otk-native-preview")).toContainText(
+    await (await notice("permission")).source.click();
+    await expect((await notice("permission")).preview).toContainText(
       '"permission":"bash"',
     );
-    await expect(question.locator(".otk-native-preview")).toHaveCount(0);
+    await expect((await notice("question")).preview).toHaveCount(0);
     await state.product("prefs.set", { key: "expandSource", value: true });
-    await expect(questionSource).toHaveAttribute("aria-expanded", "true");
-    await permissionSource.click();
+    await expect((await notice("question")).source).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    await (await notice("permission")).source.click();
     await state.product("prefs.set", { key: "expandSource", value: false });
     await state.product("prefs.set", { key: "expandSource", value: true });
-    await expect(permissionSource).toHaveAttribute("aria-expanded", "false");
-    await expect(permission.locator(".otk-native-preview")).toHaveCount(0);
-    await permission.getByRole("button", { name: /Permission rejected/ })
-      .click();
-    await permission.getByRole("button", { name: /Permission rejected/ })
-      .click();
-    await expect(permissionSource).toHaveAttribute("aria-expanded", "false");
-    await expect(questionSource).toHaveAttribute("aria-expanded", "true");
+    const permission = await notice("permission");
+    await expect(permission.source).toHaveAttribute("aria-expanded", "false");
+    await expect(permission.preview).toHaveCount(0);
+    await (await notice("permission")).heading.click();
+    await (await notice("permission")).heading.click();
+    await expect((await notice("permission")).source).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await expect((await notice("question")).source).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
     await page.reload();
-    for (
-      const [id, title] of [["permission:retained", /Permission rejected/], [
-        "question:retained",
-        /Question cancelled/,
-      ]] as const
-    ) {
-      const selector = `[data-message="${id}"]`;
-      await revealAcquired(page, selector);
-      const row = page.locator(selector);
-      await row.getByRole("button", { name: title }).click();
-      await expect(row.getByRole("button", { name: "Source", exact: true }))
-        .toHaveAttribute("aria-expanded", "true");
-      await expect(row.locator(".otk-native-preview")).toHaveCount(1);
+    for (const kind of kinds) {
+      await (await notice(kind)).heading.click();
+      const { source, preview } = await notice(kind);
+      await expect(source).toHaveAttribute("aria-expanded", "true");
+      await expect(preview).toHaveCount(1);
     }
     await state.product("prefs.set", { key: "expandSource", value: false });
-    await expect(permission.locator(".otk-native-preview")).toHaveCount(0);
-    await expect(question.locator(".otk-native-preview")).toHaveCount(0);
+    for (const kind of kinds) {
+      const { source, preview } = await notice(kind);
+      await expect(source).toHaveAttribute("aria-expanded", "false");
+      await expect(preview).toHaveCount(0);
+    }
   });
 });
 test.describe("V2 records", () => {
