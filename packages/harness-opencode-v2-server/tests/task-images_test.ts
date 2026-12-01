@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import {
@@ -10,11 +10,155 @@ import {
 import { DigestImages } from "@otk/harness";
 import { decodeBase64 } from "@std/encoding/base64";
 import {
+  OpencodeV2DigestSink,
   OpencodeV2TranscriptDigestSink,
   type V2DigestStorage,
 } from "../digest.ts";
 import type { V2Client } from "../client.ts";
 import { cfg } from "../../../tests/support/config.ts";
+import { OperationFailure } from "@otk/protocol";
+import { join } from "@std/path";
+import { tempDir, test } from "../../../tests/support/resources.ts";
+
+test("V2 API image reads use a scoped point request without SQL", async () => {
+  using sql = new DatabaseSync(":memory:");
+  for (const migration of opencodeV2DigestMigrations.migrations) {
+    sql.exec(await Deno.readTextFile(migration.sql));
+  }
+  const root = await tempDir("no-image-sql-");
+  const attached = { name: "old.png", mime: "image/png", data: "AAAA" };
+  const tool = {
+    type: "file",
+    mime: "image/png",
+    name: "tool.png",
+    uri: "data:image/png;base64,AAAA",
+  };
+  let media: Uint8Array<ArrayBuffer> = new Uint8Array(3), padding = "";
+  const hash = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", media)),
+    (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
+  const requests: string[] = [];
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/info") {
+        return Response.json({
+          version: "2.2.6",
+          pid: 42,
+        });
+      }
+      if (path === "/api/project") {
+        return Response.json([{
+          id: "p",
+          canonical: "/repo",
+        }]);
+      }
+      requests.push(path);
+      if (path === `/api/experimental/media/${hash}`) {
+        return new Response(
+          media,
+          { headers: { "Content-Type": "image/png" } },
+        );
+      }
+      if (path === "/api/session/ses_one/message/msg_prompt") {
+        return Response.json({
+          data: {
+            id: "msg_prompt",
+            type: "user",
+            files: [attached],
+            text: padding,
+          },
+        });
+      }
+      if (path === "/api/session/ses_one/message/msg_reply") {
+        return Response.json({
+          data: {
+            id: "msg_reply",
+            type: "assistant",
+            content: [{
+              id: "tool_1",
+              type: "tool",
+              state: { content: [tool] },
+            }],
+          },
+        });
+      }
+      return Response.json({
+        _tag: "MessageNotFoundError",
+        message: "No message",
+      }, { status: 404 });
+    },
+  );
+  const serviceFile = join(root, "service.json");
+  const settings = cfg();
+  const sink = new OpencodeV2DigestSink(
+    {
+      serviceFile,
+      db: join(root, "absent.db"),
+      requestms: 1000,
+      attachments: { ...settings.attachments, maxbytes: 1024 },
+    },
+    settings.digest,
+    {
+      sql,
+      read: () => undefined,
+      turn: () => undefined,
+      known: () => [],
+      transaction: (run) => run(),
+      write() {},
+      publish() {},
+      diagnostic() {},
+    },
+  );
+  try {
+    await Deno.writeTextFile(
+      serviceFile,
+      JSON.stringify({
+        url: `http://127.0.0.1:${server.addr.port}`,
+        pid: 42,
+        version: "2.2.6",
+      }),
+    );
+    const signal = new AbortController().signal;
+    const input = {
+      sessionID: "opcv2-ses_one",
+      messageID: "msg_prompt",
+      partID: "file:0",
+      maxBytes: 1000,
+    };
+    const read = (ref: typeof input) =>
+      sink.readers["images.attachment"]!(ref, signal);
+    assertEquals((await read(input))[0]?.part.dataBase64, "AAAA");
+    assertEquals(requests, ["/api/session/ses_one/message/msg_prompt"]);
+    const toolInput = {
+      ...input,
+      messageID: "msg_reply",
+      partID: "tool:tool_1:0",
+    };
+    assertEquals((await read(toolInput))[0]?.part.dataBase64, "AAAA");
+    assertEquals(await read({ ...input, sessionID: "opcv2-ses_other" }), []);
+    assertEquals(await read({ ...input, messageID: "msg_missing" }), []);
+    assertEquals(await read({ ...input, partID: "file:00" }), []);
+    assertEquals(await read({ ...toolInput, partID: "tool:other:0" }), []);
+    await assertRejects(
+      () => read({ ...input, maxBytes: 2 }),
+      OperationFailure,
+    );
+    tool.uri = "https://example.test/tool.png";
+    assertEquals(await read(toolInput), []);
+    tool.uri = `media:${hash}`;
+    assertEquals((await read(toolInput))[0]?.part.dataBase64, "AAAA");
+    media = new Uint8Array([1, 2, 3]);
+    assertEquals(await read(toolInput), []);
+    padding = "x".repeat(2048);
+    await assertRejects(() => read(input), OperationFailure);
+  } finally {
+    await sink.close();
+    await server.shutdown();
+  }
+});
 
 Deno.test("V2 whole-history digest owns API image backfill, message sweep and session deletion", async () => {
   using db = new DatabaseSync(":memory:");

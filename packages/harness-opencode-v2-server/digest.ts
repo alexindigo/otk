@@ -56,7 +56,7 @@ import { upgradeReadCodec } from "./upgrade-read.ts";
 import { scalarSessionReadCodec } from "./index-reads.ts";
 import { catalogReadCodecs, catalogReaders } from "./catalog-readers.ts";
 import { HistoryReader } from "./history.ts";
-import { sqlImageAttachment } from "./task-images.ts";
+import { apiImageAttachment, sqlImageAttachment } from "./task-images.ts";
 import { Messages, type NativeSession, SCAN_ROWS } from "./messages.ts";
 import { millis, record, reported, text, tokens } from "./map.ts";
 import { toolProgress } from "./tool-interpretation.ts";
@@ -207,6 +207,10 @@ export class OpencodeV2DigestSink implements DigestSink {
       config.attachments,
       () => this.#wait(new Promise<void>((resolve) => setTimeout(resolve, 0))),
     );
+    const imageMessages = new Messages(() => {
+      if (!this.#client) throw new Error("V2 worker is not connected");
+      return this.#client;
+    });
     this.readers = {
       "supervision.delivered": ({ ids, targets }, signal) => {
         signal.throwIfAborted();
@@ -220,10 +224,14 @@ export class OpencodeV2DigestSink implements DigestSink {
         ...history.readers(),
         "images.attachment": (input, signal) => {
           signal.throwIfAborted();
-          if (!this.#native) {
-            throw new Error("Native image database is unavailable");
-          }
-          return Promise.resolve(sqlImageAttachment(this.#native.db, input));
+          return this.#native
+            ? Promise.resolve(sqlImageAttachment(this.#native.db, input))
+            : apiImageAttachment(
+              imageMessages,
+              input,
+              config.attachments.maxbytes,
+              signal,
+            );
         },
       }),
       ...this.#transcripts.readers,
