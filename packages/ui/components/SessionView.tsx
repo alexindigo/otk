@@ -36,6 +36,7 @@ import type { Preferences } from "@otk/protocol";
 import RevertGroup, { RevertConfirmation } from "./RevertGroup.tsx";
 import SavedBranches, { SavedBranchNotice } from "./SavedBranches.tsx";
 import ComposerNotice from "./ComposerNotice.tsx";
+import { StoppedExecutionNotice } from "./ExecutionNotice.tsx";
 import OperationFeedback from "./OperationFeedback.tsx";
 import DraftRecoveryNotice from "./DraftRecoveryNotice.tsx";
 import PaneState from "./PaneState.tsx";
@@ -138,6 +139,8 @@ export default function SessionView(props: {
   composerSuspended?: boolean;
   connected: boolean;
   dockHost?: ComposerDockHost;
+  executionOwner?: import("@otk/client").ExecutionIndicator;
+  onStartOwner?(): void;
   displayMenu?: Element;
   prefs: Preferences;
   permissions: PermissionRequest[];
@@ -1155,13 +1158,17 @@ export default function SessionView(props: {
             >
               {(suspended) => (
                 <div class={["otk-composer-stack", {}]}>
+                  <Show when={props.onStartOwner && props.executionOwner}>
+                    {(owner) => <StoppedExecutionNotice owner={owner()} start={() => props.onStartOwner?.()} />}
+                  </Show>
                   <div
                     class={["otk-composer-input", {}]}
                   >
                     <Prompt
+                      owner={props.executionOwner}
                       collapsed={props.composerCollapsed}
                       onJoin={props.onJoinComposer}
-                      suspended={suspended()}
+                      suspended={suspended() || !!props.onStartOwner}
                       context={props.latestPrompt}
                       activity={props.activity}
                       deliveryVerdict={props.deliveryVerdict}

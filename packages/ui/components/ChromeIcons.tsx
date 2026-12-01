@@ -1,4 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export function ContainerIcon() {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+    <path d="M12 3 21 8v8l-9 5-9-5V8l9-5Zm0 10 9-5M12 13 3 8m9 5v8" />
+  </svg>;
+}
+
+export function ServerIcon() {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+    <rect x="4" y="4" width="16" height="7" rx="2" /><rect x="4" y="13" width="16" height="7" rx="2" />
+    <path d="M8 7.5h.1M8 16.5h.1m4 0h4m-4-9h4" />
+  </svg>;
+}
 import type { Element } from "solid-js";
 import { Show } from "solid-js";
 import SvgIcon from "./Icon.tsx";

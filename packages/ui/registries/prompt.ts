@@ -18,6 +18,8 @@ export type { PromptChoices } from "@otk/client";
 export type { PromptCompletion, PromptSource } from "@otk/client";
 /** Consumer-owned prompt data and operations. Features never import a consumer. */
 export interface PromptProps {
+  owner?: import("@otk/client").ExecutionIndicator;
+  sendingUnavailable?: boolean;
   value: Draft;
   connected: boolean;
   activity(): import("@otk/client").SessionActivity;
