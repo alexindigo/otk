@@ -969,17 +969,23 @@ export function createServerResources(o: {
       );
     },
     projectExecution({ sidecarId, directory, label }) {
+      const replica = programs(sidecarId);
       const order = projectOrder(sidecarId);
       const liveID = () => order.slot(directory)?.id;
       const projectID = liveID();
-      if (!projectID) return;
+      if (
+        !projectID || !replica.containerSettings?.livePlacement ||
+        !replica.effective(projectID)
+      ) return;
       return createExecutionEditor({
         factory,
         projectID,
         name: label,
-        programs: programs(sidecarId),
+        programs: replica,
         liveID,
-        connected: () => attached(sidecarId),
+        connected: () =>
+          attached(sidecarId) &&
+          replica.containerSettings?.livePlacement === true,
         showStatus: () =>
           (server(sidecarId)?.roster?.instances.length ?? 0) > 1,
         save: (value) => api.setExecution(sidecarId, value),

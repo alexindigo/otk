@@ -10,7 +10,7 @@ test.use({ profile: "messages-private-home" });
 
 test(
   "settings.execution-program-list",
-  { tag: ["@settings"] },
+  { tag: ["@menus"] },
   async ({ isolatedState: state, page }) => {
     await state.controller.call("writeHomeFiles", {
       lease: state.lease.lease,
