@@ -61,12 +61,12 @@ const promptShape: Shape = {
     declarations: {
       display: "grid",
       "grid-template-columns":
-        "[tools] auto [chips] minmax(0, 1fr) [steer] auto [send] auto",
+        "[chips] minmax(0, 1fr) [tools] auto [steer] auto [send] auto",
       "grid-template-rows": "auto",
     },
   },
   [slots[0]]: {
-    declarations: { "grid-column": "tools / steer", "grid-row": "1" },
+    declarations: { "grid-column": "chips / steer", "grid-row": "1" },
   },
   [slots[1]]: { declarations: { "grid-column": "steer", "grid-row": "1" } },
   [slots[2]]: { declarations: { "grid-column": "send", "grid-row": "1" } },
@@ -99,15 +99,15 @@ const overflowShape: Shape = {
   "otk-overflow-row": {
     selector: ".otk-overflow-row.is-split",
     declarations: {
-      "grid-template-columns": "subgrid [leading] [value] []",
+      "grid-template-columns": "subgrid [leading] [trailing] []",
       "grid-template-rows": "auto",
     },
   },
   "otk-overflow-leading-slot": {
     declarations: { "grid-column": "leading", "grid-row": "1" },
   },
-  "otk-overflow-value-slot": {
-    declarations: { "grid-column": "value", "grid-row": "1" },
+  "otk-overflow-trailing-slot": {
+    declarations: { "grid-column": "trailing", "grid-row": "1" },
   },
 };
 
@@ -263,7 +263,7 @@ export function interactionRow(
   const fit = children[0];
   if (fit) {
     const imported = s.importOrigin(fit.name);
-    const split = attr(s, fit, "splitAt");
+    const split = s.ref(attr(s, fit, "splitAfter"));
     const singleLine = attr(s, fit, "singleLine");
     const scrollRequired = attr(s, fit, "scrollRequired");
     if (
@@ -272,12 +272,11 @@ export function interactionRow(
       !hasAttr(fit, "singleLine") ||
       (singleLine &&
         (singleLine.type !== "BooleanLiteral" || !singleLine.value)) ||
-      !(literal(split) === "settings" ||
-        s.ref(split)?.node.type === "StringLiteral") ||
+      split?.keys.length !== 0 || literal(split.node) !== "settings" ||
       scrollRequired?.type !== "BooleanLiteral" || scrollRequired.value
     ) {
       reject(
-        "only the shared single-line OverflowRow can span tools and chips",
+        "the shared single-line OverflowRow must split settings before tools",
       );
     }
   }
