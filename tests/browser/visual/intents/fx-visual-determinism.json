@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "reason": "Use full tile rasterization for exact SVG edges and open Settings in a fresh tab rather than retaining the update scene's reconnect state.",
+  "changes": [
+    { "scene": "toast-update", "width": 1280, "region": "right-rail" },
+    { "scene": "toast-update", "width": 1280, "region": "sidebar" },
+    { "scene": "settings-rows", "width": 1280, "region": "right-rail" },
+    { "scene": "settings-rows", "width": 1280, "region": "sidebar" },
+    { "scene": "settings-rows", "width": 600, "region": "sidebar" }
+  ]
+}
