@@ -122,3 +122,37 @@ Deno.test("a confirmed project rename releases the editor without an exact label
   owner.start(project);
   assertEquals(owner.editing, true);
 });
+
+Deno.test("project rename and reset exclude one another until the write settles", async () => {
+  let write = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const owner = createProjectRename({
+    update: (_, name) => {
+      calls.push(name);
+      return write.promise;
+    },
+  });
+  owner.start(project);
+  const renamed = owner.commit("Changed");
+  const competingReset = owner.reset(project);
+  assertEquals(calls, ["Changed"]);
+  assertEquals(owner.canSubmit(), false);
+  write.resolve();
+  await Promise.all([renamed, competingReset]);
+
+  write = Promise.withResolvers<void>();
+  owner.start(project);
+  const reset = owner.reset(project);
+  await owner.commit("Not admitted");
+  assertEquals(calls, ["Changed", ""]);
+  assertEquals(owner.canSubmit(), false);
+  const rejected = assertRejects(() => reset, Error, "Reset failed");
+  write.reject(new Error("Reset failed"));
+  await rejected;
+  assertEquals(owner.canSubmit(), true);
+  write = Promise.withResolvers<void>();
+  const retry = owner.commit("Changed");
+  write.resolve();
+  await retry;
+  assertEquals(calls, ["Changed", "", "Changed"]);
+});
