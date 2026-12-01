@@ -82,14 +82,21 @@ export function startInstance(
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
   const { active, allows, claim, instanceID } = admission;
+  const retained = (values: readonly string[]) =>
+    [...new Set(values)].filter(
+      (id) =>
+        admission.owns(id) ||
+        allowUnownedRetained && ownership.get(id) === undefined,
+    );
   let authoritySupplied = false;
   return instance.start({
     index: view,
-    retainedSessions: sources.flatMap((source) => source.retained?.() ?? [])
-      .filter((id) =>
-        admission.owns(id) ||
-        allowUnownedRetained && ownership.get(id) === undefined
-      ),
+    retainedSessions: retained(
+      sources.flatMap((source) => source.retained?.() ?? []),
+    ),
+    retainedTerminalSessions: retained(
+      sources.flatMap((source) => source.retainedTerminals?.() ?? []),
+    ),
     error: (value) => {
       if (active()) connections.broadcast({ t: "error", ...value });
     },

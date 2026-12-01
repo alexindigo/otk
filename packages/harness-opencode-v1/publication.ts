@@ -9,6 +9,7 @@ export function connectionPublication(
   return {
     index: sink.index,
     retainedSessions: sink.retainedSessions,
+    retainedTerminalSessions: sink.retainedTerminalSessions,
     error: (value) => {
       if (!signal.aborted) sink.error?.(value);
     },

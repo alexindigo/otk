@@ -249,7 +249,7 @@ export class EntityStates {
 
   #permissionKeys(
     entry: IndexMetadata,
-    count: number,
+    selected: readonly string[],
     refresh: () => void,
   ): string[] {
     const previous = this.#permissions.get(entry.id);
@@ -280,11 +280,11 @@ export class EntityStates {
     const active: string[] = [];
     const through = previous?.through ?? -Infinity;
     let next = Infinity;
-    if (count > 0) {
-      for (const [id, at] of due) {
-        if (at <= through) active.push(id);
-        else next = Math.min(next, at);
-      }
+    for (const id of new Set(selected)) {
+      const at = due.get(id);
+      if (at === undefined) continue;
+      if (at <= through) active.push(id);
+      else next = Math.min(next, at);
     }
     // Only the deadline callback releases the grace. A summary refresh can
     // arrive after the deadline but before its callback; reading the clock
@@ -311,7 +311,7 @@ export class EntityStates {
         }, Math.max(0, next - now));
       }
     }
-    return active.slice(0, count);
+    return active;
   }
 
   /** A received operation owned by a project directory (e.g. a creation
@@ -479,7 +479,7 @@ export class EntityStates {
       if (this.onPermissionDeadline) this.onPermissionDeadline(entry.id);
       else this.session(entry, acknowledged, retainedTerminal);
     });
-    const inputs = { ...native, permissions: permissions.length };
+    const inputs = { ...native, permissions };
     const operation = this.#operations.get(entry.id);
     const opened = this.openedByUser(entry.id);
     const verdict = this.supervision.session(
@@ -518,7 +518,6 @@ export class EntityStates {
         state,
         counts,
         inputs,
-        permissions,
         operation,
         opened,
       );
@@ -1107,7 +1106,6 @@ export class EntityStates {
     state: ProjectStatus,
     counts: EntityCounts,
     inputs: SessionInputs,
-    permissionIDs: readonly string[],
     operation: "working" | "blocked" | undefined,
     opened: boolean,
   ): EntityState {
@@ -1160,11 +1158,11 @@ export class EntityStates {
           )
         ? { nativeRun: true as const }
         : {}),
-      permissions: inputs.permissions,
+      permissions: inputs.permissions.length,
       questions: inputs.questions,
       descendants: this.#descendants(entry.id),
       requests: {
-        permissions: permissionIDs.map((id) => ({
+        permissions: inputs.permissions.map((id) => ({
           id: this.family.requestID?.(entry.id, "permission", id) ?? id,
         })),
         questions: inputs.questions > 0
