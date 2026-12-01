@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { afterFocusLayout, focusControl } from "../keyboard/focus.ts";
+import { editableContent } from "../keyboard/ownership.ts";
 import "./VirtualList.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import ContentSlot from "./ContentSlot.tsx";
@@ -931,8 +932,9 @@ export default function VirtualList(props: {
       if (
         parent || event.key.toLowerCase() !== "a" ||
         !(event.ctrlKey || event.metaKey) ||
+        event.defaultPrevented || editableContent(event.target) ||
         (event.target instanceof HTMLElement &&
-          event.target.closest("input,textarea,[contenteditable=true]"))
+          event.target.closest("input,textarea"))
       ) return;
       event.preventDefault();
       selectingAll = true;
