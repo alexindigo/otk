@@ -710,6 +710,20 @@ export function createTranscript(
   let range: TranscriptRange | undefined;
   let readingRange: TranscriptRange | undefined;
   const visited = new Set<string>(), pins = new Map<string, number>();
+  const pinMessages = (keys: readonly string[]) => {
+    for (const key of keys) pins.set(key, (pins.get(key) ?? 0) + 1);
+    let live = true;
+    return () => {
+      if (!live) return false;
+      live = false;
+      for (const key of keys) {
+        const count = (pins.get(key) ?? 1) - 1;
+        if (count) pins.set(key, count);
+        else pins.delete(key);
+      }
+      return true;
+    };
+  };
   let inFlight: Promise<void> | undefined;
   let repairingHead: Promise<void> | undefined;
   let reconciling: Promise<void> | undefined;
@@ -1540,37 +1554,49 @@ export function createTranscript(
     },
     async ensure(messageID, signal) {
       const lifetime = generation;
-      while (
-        selected && lifetime === generation && (state.loading || missing ||
-          !projection.materialized(messageID) || !acquired.current(messageID))
-      ) {
-        signal?.throwIfAborted();
-        if (state.loading) {
-          await new Promise<void>((resolve) => {
-            const release = subscribe(() => {
-              if (!state.loading || !selected) {
-                release();
-                resolve();
-              }
-            });
-          });
-        } else if (state.exhausted && !missing) {
-          throw missingMessage();
-        } else if (missing) await owner.latest(signal);
-        else if (!state.gaps.length && acquired.next != null && !inFlight) {
-          await paginate(
-            undefined,
-            undefined,
-            () =>
-              projection.materialized(messageID) && acquired.current(messageID),
-          );
-        } else await owner.older();
-        if (state.pageError) throw feedbackError(state.pageError);
-      }
-      if (!selected || lifetime !== generation) {
-        throw new DOMException("Transcript demand ended", "AbortError");
-      }
       signal?.throwIfAborted();
+      const releasePin = pinMessages([messageID]);
+      const ready = () =>
+        projection.materialized(messageID) && acquired.current(messageID);
+      const ended = () => !selected || lifetime !== generation;
+      const cancelled = Promise.withResolvers<never>();
+      const abort = () => cancelled.reject(signal!.reason);
+      signal?.addEventListener("abort", abort, { once: true });
+      let releaseWait: (() => void) | undefined;
+      let observed = false;
+      try {
+        while (!ended() && (state.loading || missing || !ready())) {
+          let work: Promise<void>;
+          if (state.loading) {
+            work = new Promise((resolve) => {
+              releaseWait = subscribe(() => {
+                if (!state.loading || ended()) resolve();
+              });
+            });
+          } else if (state.exhausted && !missing) {
+            throw missingMessage();
+          } else if (missing) work = owner.latest(signal);
+          else if (!state.gaps.length && acquired.next != null && !inFlight) {
+            work = paginate(undefined, undefined, ready);
+          } else work = owner.older();
+          await Promise.race([work, cancelled.promise]);
+          releaseWait?.();
+          releaseWait = undefined;
+          if (state.pageError) throw feedbackError(state.pageError);
+        }
+        if (ended()) {
+          throw new DOMException("Transcript demand ended", "AbortError");
+        }
+        signal?.throwIfAborted();
+        observed = true;
+      } finally {
+        releaseWait?.();
+        signal?.removeEventListener("abort", abort);
+        releasePin();
+        // The resolving consumer uses the body next. Normal retention can
+        // reclaim it on the next change, not during this handoff.
+        if (!observed && !ended()) trim();
+      }
     },
     latest(signal) {
       if (signal?.aborted) return Promise.reject(signal.reason);
@@ -1635,17 +1661,9 @@ export function createTranscript(
       return reconciling = pending;
     },
     pin(keys) {
-      for (const key of keys) pins.set(key, (pins.get(key) ?? 0) + 1);
-      let live = true;
+      const release = pinMessages(keys);
       return () => {
-        if (!live) return;
-        live = false;
-        for (const key of keys) {
-          const count = (pins.get(key) ?? 1) - 1;
-          if (count) pins.set(key, count);
-          else pins.delete(key);
-        }
-        trim();
+        if (release()) trim();
       };
     },
     refetch: () => reacquireNewest("retry", true),

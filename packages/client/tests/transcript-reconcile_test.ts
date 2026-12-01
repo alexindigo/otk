@@ -163,6 +163,32 @@ Deno.test("parking retained history while an earlier page is in flight is not a 
   }
 });
 
+Deno.test("ensure observes its target before warm retention can trim a delivered page", async () => {
+  const f = fixture();
+  let saving: Promise<void> | undefined;
+  try {
+    const a = f.transcript;
+    await f.reply(60);
+    await f.reply(60);
+    a.temperature("warm", true);
+    // The automatic 50-row reserve stops one page short of the target.
+    for (let i = 0; i < 3; i++) await f.reply(60);
+    assertEquals(a.state.messageIDs.length, 50);
+    let consumed = false;
+    saving = a.ensure("0").then(() => {
+      consumed = !!a.state.messagesByID["0"];
+    });
+    void saving.catch(() => {});
+    await f.reply(60);
+    await flush();
+    assert(consumed, "the awaiting reader can use the body");
+    await saving;
+  } finally {
+    f.stop();
+    await saving?.catch(() => {});
+  }
+});
+
 Deno.test("catchup removes a retained row and deduplicates an upsert in the page", async () => {
   const f = fixture();
   try {
