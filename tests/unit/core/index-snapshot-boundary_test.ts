@@ -13,6 +13,10 @@ import {
 } from "@otk/protocol";
 import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
 import { requestServices } from "../../support/core-request-services.ts";
+import type {
+  ConnectionRequests,
+  FrameSource,
+} from "../../../core/ws/connections.ts";
 import {
   Connections,
   IndexStore,
@@ -39,7 +43,10 @@ const metadata: SessionMetadata = {
   },
 };
 
-async function connectionFixture() {
+async function connectionFixture(
+  sources: readonly FrameSource[] = [],
+  transport: Partial<ConnectionRequests> = {},
+) {
   const db = new OtkDb(await fixture(), [prefsMigrations, requestsMigrations], {
     busyms: 5000,
   });
@@ -70,8 +77,10 @@ async function connectionFixture() {
     new Prefs(db, prefsOptions),
     rpc,
     fixtureMessagePolicy,
-    { ...requests, server: { build: "test", instance: "test" } },
+    { ...requests, ...transport, server: { build: "test", instance: "test" } },
+    sources,
   );
+  const closes: number[] = [];
   const socket = {
     readyState: WebSocket.OPEN,
     send(value: string) {
@@ -95,7 +104,10 @@ async function connectionFixture() {
         );
       }
     },
-    close() {},
+    close(code: number) {
+      closes.push(code);
+      socket.onclose?.call(socket, new CloseEvent("close", { code }));
+    },
     onmessage: null,
   } as unknown as WebSocket;
   connections.accept(socket);
@@ -105,6 +117,7 @@ async function connectionFixture() {
     index,
     connections,
     frames,
+    closes,
     async send(value: unknown) {
       if ((value as { t: string }).t === "hello") {
         value = {
@@ -244,4 +257,50 @@ test("reset snapshots include observer mutations without replaying their covered
     }
   }
   assertEquals(client.get("test", metadata.id)?.title, "Observed");
+});
+
+test("a rejected current view baseline retires its connection, but an overtaken baseline does not", async () => {
+  const overtaken = Promise.withResolvers<ServerFrame>();
+  const error = new Error("baseline unavailable");
+  const diagnostics: unknown[] = [];
+  let calls = 0;
+  const f = await connectionFixture([{
+    listen: () => () => {},
+    snapshot: () => {
+      switch (++calls) {
+        case 2:
+          return overtaken.promise;
+        case 4:
+          return Promise.reject(error);
+        default:
+          return { t: "bootstrap.complete" };
+      }
+    },
+  }], { diagnostic: (_operation, _id, cause) => diagnostics.push(cause) });
+  const view = (epoch: number) => ({
+    t: "view",
+    epoch,
+    directory: "/p",
+    crumbs: [],
+    rows: [],
+  });
+  try {
+    await f.send({ t: "hello", protocol: PROTOCOL_VERSION });
+    const old = f.send(view(2));
+    await f.send(view(3));
+    overtaken.reject(error);
+    await old;
+    assertEquals(f.closes, []);
+    await f.send(view(4));
+    assertEquals(f.closes.length, 1);
+    assertEquals(diagnostics, [error]);
+    assertEquals(
+      f.frames.flatMap((frame) =>
+        frame.t === "view.ready" ? [frame.epoch] : []
+      ),
+      [1, 3],
+    );
+  } finally {
+    await f.close();
+  }
 });
