@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { SessionIdentity } from "./types.ts";
 import type { HistoryReadKinds } from "./history-reads.ts";
+import type { ImageReadKinds } from "./image-reads.ts";
 import type { ClockReadKinds } from "./clock-reads.ts";
 import type { SessionListReadKinds } from "./session-lists.ts";
 import type {
@@ -27,6 +28,7 @@ export interface ProviderReadKinds
     IdentityReadKinds,
     SessionListReadKinds,
     HistoryReadKinds,
+    ImageReadKinds,
     ClockReadKinds,
     AgentReadKinds,
     CommandReadKinds,

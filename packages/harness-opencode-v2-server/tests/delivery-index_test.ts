@@ -37,7 +37,9 @@ Deno.test("a delayed synthetic promotion cannot cover a successor execution", ()
     }];
     assertEquals(scanDeliveries(db, parentID, "", 10).updates, expected);
     const migrations = opencodeV2DigestMigrations.migrations;
-    for (const { sql } of migrations.slice(0, -1)) {
+    for (
+      const { sql } of migrations.filter((migration) => migration.version < 8)
+    ) {
       digest.exec(Deno.readTextFileSync(sql));
     }
     digest.prepare(
@@ -48,7 +50,11 @@ Deno.test("a delayed synthetic promotion cannot cover a successor execution", ()
       "INSERT INTO opcv2_delivery(parent_id,receipt,child_id,terminal,run_id) VALUES(?,?,?,?,?)",
     )
       .run(parentID, "receipt-1", childID, 30, "run-2");
-    digest.exec(Deno.readTextFileSync(migrations.at(-1)!.sql));
+    digest.exec(
+      Deno.readTextFileSync(
+        migrations.find((migration) => migration.version === 8)!.sql,
+      ),
+    );
     const index = new DeliveryIndex(
       digest,
       "opcv2_delivery",

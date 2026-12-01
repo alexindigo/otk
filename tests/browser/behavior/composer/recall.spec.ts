@@ -9,6 +9,10 @@ import { readFile } from "node:fs/promises";
 const image =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
 const pdf = btoa("%PDF-1.4\n%%EOF\n");
+// Images retain a bounded 200-character message context, never a provider body.
+const recallText = "Review the image and [PDF 1] " +
+  "Keep the original ordered attachments and the entire recalled draft. "
+    .repeat(5);
 test(
   "composer.cold-recall-image-pdf-exact-ordered-bytes",
   { tag: "@composer" },
@@ -17,7 +21,7 @@ test(
       title: "Provider recall source",
       messages: [{
         parts: [
-          { type: "text", text: "Review the image and [PDF 1]" },
+          { type: "text", text: recallText },
           {
             type: "file",
             filename: "pixel.png",
@@ -40,7 +44,7 @@ test(
     await openSession(state, page, target.id);
     await prompt(page).press("ArrowUp");
     await expect(chips(page)).toHaveCount(2);
-    await expectPrompt(prompt(page), /Review the image/);
+    await expectPrompt(prompt(page), recallText);
     expect(
       frames.sent.filter(({ frame }) => frame.method === "history.attachments"),
     ).toHaveLength(0);
@@ -68,7 +72,7 @@ test(
     for (const name of ["otk.db", "digest.db", "otk.db-wal", "digest.db-wal"]) {
       try {
         const persisted = await readFile(`${storage}/${name}`, "utf8");
-        for (const content of [image, pdf, "Review the image and [PDF 1]"]) {
+        for (const content of [image, pdf, recallText]) {
           expect(persisted, `${name} retained provider content`).not.toContain(
             content,
           );

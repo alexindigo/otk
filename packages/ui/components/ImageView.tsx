@@ -1,15 +1,140 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./ImageView.css" with { type: "text" };
+import { createEffect, Show } from "solid-js";
+import { solidState } from "../state/binding.ts";
+import { tooltip } from "./tooltip.ts";
+import ImageAction from "./ImageAction.tsx";
+import ScrollRegion from "./ScrollRegion.tsx";
+import { imageFactsLine } from "@otk/client";
+import { createImagePreview } from "./image-preview.ts";
 export default function ImageView(
-  props: { src: string; name: string; credentialed?: boolean },
+  props: {
+    src: string;
+    name: string;
+    credentialed?: boolean;
+    metadata?: { mime: string; size?: number };
+  },
 ) {
+  let viewport!: HTMLDivElement, image!: HTMLImageElement;
+  const zoom = createImagePreview({
+    image: () => image,
+    viewport: () => viewport,
+    name: () => props.name,
+    factory: solidState,
+  });
+  createEffect(() => props.src, zoom.source);
   return (
     <div class="otk-image-view">
-      <img
-        src={props.src}
-        alt={props.name}
-        crossorigin={props.credentialed ? "use-credentials" : undefined}
-      />
+      <Show when={props.metadata}>
+        {(metadata) => (
+          <p class="otk-image-facts">
+            {imageFactsLine({
+              ...metadata(),
+              width: zoom.state.width,
+              height: zoom.state.height,
+            })}
+          </p>
+        )}
+      </Show>
+      <div class="otk-image-controls" role="group" aria-label="Image zoom">
+        <ImageAction
+          class="otk-image-zoom-button"
+          label="Fit"
+          on={zoom.state.scale === null}
+          description="Fit - fit the image in the preview."
+          run={() => zoom.size(null)}
+        >
+          Fit
+        </ImageAction>
+        <ImageAction
+          class="otk-image-zoom-button otk-icon-button"
+          label="Zoom out"
+          description="Zoom out - make the image smaller."
+          enabled={zoom.ready}
+          run={() => zoom.scaleBy(0.8)}
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="6.5" cy="6.5" r="4" />
+            <path d="M5 6.5h3m1.5 3 4 4" />
+          </svg>
+        </ImageAction>
+        <ImageAction
+          class="otk-image-zoom-button otk-icon-button"
+          label="Zoom in"
+          description="Zoom in - make the image larger."
+          enabled={zoom.ready}
+          run={() => zoom.scaleBy(1.25)}
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="6.5" cy="6.5" r="4" />
+            <path d="M5 6.5h3m-1.5-1.5v3m3 1.5 4 4" />
+          </svg>
+        </ImageAction>
+        <ImageAction
+          class="otk-image-zoom-button"
+          label="Actual size"
+          on={zoom.state.scale === 1}
+          description="Actual size - show the image at 100%."
+          enabled={zoom.ready}
+          run={() => zoom.size(1)}
+        >
+          Actual size
+        </ImageAction>
+        <Show
+          when={zoom.state.tabUrl}
+          fallback={
+            <ImageAction
+              label="Open in new tab"
+              class="otk-image-open-tab"
+              description="Open in new tab - show this image in a browser tab."
+              run={zoom.openTab}
+            >
+              Open in new tab
+            </ImageAction>
+          }
+        >
+          {(url) => (
+            <a
+              class="otk-image-open-tab"
+              href={url()}
+              target="_blank"
+              rel="noopener noreferrer"
+              {...tooltip(
+                "Open in new tab - show this image in a browser tab.",
+              )}
+            >
+              Open in new tab
+            </a>
+          )}
+        </Show>
+      </div>
+      <ScrollRegion
+        frameClass="otk-image-scroll"
+        class="otk-image-viewport"
+        data-zoomed={zoom.state.scale !== null || undefined}
+        data-panning={!!zoom.state.drag || undefined}
+        ref={viewport}
+        onGeometry={zoom.geometry}
+        control={zoom.control}
+        onPointerDown={zoom.startPan}
+        onPointerMove={zoom.pan}
+        onLostPointerCapture={zoom.endPan}
+      >
+        <img
+          ref={image}
+          src={props.src}
+          alt={props.name}
+          draggable={false}
+          onLoad={zoom.loaded}
+          width={zoom.state.scale === null
+            ? undefined
+            : Math.round(zoom.state.width * zoom.state.scale)}
+          height={zoom.state.scale === null
+            ? undefined
+            : Math.round(zoom.state.height * zoom.state.scale)}
+          crossorigin={props.credentialed ? "use-credentials" : undefined}
+        />
+      </ScrollRegion>
     </div>
   );
 }

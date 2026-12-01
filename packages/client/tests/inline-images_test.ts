@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import {
+  attachmentImageUrl,
   imageFactsLine,
   imageReason,
   imageSource,
@@ -34,6 +35,15 @@ Deno.test("image source classification reuses POSIX path semantics and keeps rem
     kind: "data",
     href: "data:image/png;base64,AA",
   });
+  assertEquals(
+    attachmentImageUrl(
+      new URL("https://x/otk/api/"),
+      "opcv2-s&",
+      "m?",
+      "tool:p:1",
+    ),
+    "https://x/otk/api/inline-image?session=opcv2-s%26&message=m%3F&part=tool%3Ap%3A1",
+  );
   assertEquals(
     inlineImageUrl(new URL("https://x/otk/api/"), "s&?", "~/a b.png"),
     "https://x/otk/api/inline-image?session=s%26%3F&path=%7E%2Fa+b.png",

@@ -58,6 +58,50 @@ function entry(id = "session", directory = "/p"): IndexEntry {
   };
 }
 
+Deno.test("keyed index observers include digest-only completion without attention changes or foreign/gapped frames", () => {
+  const f = fixture(), changes: string[][] = [];
+  const release = f.resources.observeIndex("local", (event) => {
+    assertStrictEquals(event, f.resources.indexChanges("local"));
+    changes.push([...event.ids]);
+  });
+  try {
+    f.receive("local", { t: "index.snapshot", rev: 0, entries: [entry()] });
+    f.receive("local", {
+      t: "index.patch",
+      rev: 1,
+      ops: [{
+        op: "digest",
+        id: "session",
+        revision: 1,
+        summary: { state: "ready", revision: 1 },
+        turns: { upsert: {}, remove: [] },
+        deleted: null,
+      }],
+    });
+    f.receive("remote", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: [entry("foreign")],
+    });
+    f.receive("local", {
+      t: "index.patch",
+      rev: 3,
+      ops: [{ op: "upsert", entry: entry("gap") }],
+    });
+    assertEquals(changes, [["session"], ["session"]]);
+    release();
+    f.receive("local", {
+      t: "index.patch",
+      rev: 2,
+      ops: [{ op: "evict", id: "session" }],
+    });
+    assertEquals(changes.length, 2);
+  } finally {
+    release();
+    f.resources.stop();
+  }
+});
+
 Deno.test("observers borrow live entity outcomes, not clocks or admission replay", () => {
   const f = fixture();
   const completions: number[] = [];

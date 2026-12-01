@@ -16,6 +16,18 @@ import { scrollbarGeometry, scrollbarPosition } from "./scrollbar.ts";
 
 export type ScrollAxis = "both" | "x" | "y";
 export type ScrollbarPaint = "otk" | "native" | "thin" | "hidden";
+/** Committed geometry borrowed by layout consumers, never measured again by them. */
+export interface ScrollRegionGeometry {
+  top: number;
+  height: number;
+  content: number;
+  left: number;
+  width: number;
+  wide: number;
+}
+export interface ScrollRegionControl {
+  scrollTo(left: number, top: number): void;
+}
 
 interface HorizontalPaging {
   item: string;
@@ -49,6 +61,8 @@ export default function ScrollRegion<
     /** For horizontal-only lanes: reveal the track in its own row on overflow. */
     horizontalTrack?: "in-flow";
     paging?: HorizontalPaging;
+    onGeometry?(geometry: ScrollRegionGeometry): void;
+    control?(control: ScrollRegionControl): void;
   },
 ): Element {
   // The dynamic tag preserves T at the public boundary. Native event/ref types
@@ -65,6 +79,8 @@ export default function ScrollRegion<
       "borrowed",
       "horizontalTrack",
       "paging",
+      "onGeometry",
+      "control",
     ],
   );
   const Tag = dynamic(() => props.as ?? "div");
@@ -121,10 +137,18 @@ export default function ScrollRegion<
     if (props.borrowed) return;
     const lease = acquireViewport(viewport);
     owner = lease.owner;
+    props.control?.({
+      scrollTo(left, top) {
+        viewport.scrollTo({ left });
+        owner?.input(top);
+      },
+    });
     let width: number | undefined;
     const update = (horizontal = false) => {
       if (horizontal) {
-        setMetrics((state) => ({ ...state, left: viewport.scrollLeft }));
+        const next = { ...metrics(), left: viewport.scrollLeft };
+        setMetrics(next);
+        props.onGeometry?.(next);
         return;
       }
       const committed = owner!.snapshot();
@@ -135,14 +159,16 @@ export default function ScrollRegion<
         width = viewport.clientWidth;
         reveal();
       }
-      setMetrics({
+      const next = {
         top: committed.scrollTop,
         height: committed.viewportHeight,
         content: committed.contentHeight,
         left: viewport.scrollLeft,
         width: viewport.clientWidth,
         wide: viewport.scrollWidth,
-      });
+      };
+      setMetrics(next);
+      props.onGeometry?.(next);
     };
     const release = owner.subscribeSnapshot(() => update());
     // Nonvirtual flow has no measurement transaction; the same position owner

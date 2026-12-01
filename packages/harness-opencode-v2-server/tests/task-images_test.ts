@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
+import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
+import {
+  nativeImageFacts,
+  sqlImageAttachment,
+  sqlImageFacts,
+} from "../task-images.ts";
+import { DigestImages } from "@otk/harness";
+import { decodeBase64 } from "@std/encoding/base64";
+import {
+  OpencodeV2TranscriptDigestSink,
+  type V2DigestStorage,
+} from "../digest.ts";
+import type { V2Client } from "../client.ts";
+import { cfg } from "../../../tests/support/config.ts";
+
+Deno.test("V2 whole-history digest owns API image backfill, message sweep and session deletion", async () => {
+  using db = new DatabaseSync(":memory:");
+  for (const migration of opencodeV2DigestMigrations.migrations) {
+    db.exec(await Deno.readTextFile(migration.sql));
+  }
+  let rows: Record<string, unknown>[] = [
+    {
+      id: "prompt",
+      type: "user",
+      time: { created: 1 },
+      text: "Old screenshot",
+      files: [{ name: "old.png", mime: "image/png", data: "AAAA" }],
+    },
+    {
+      id: "reply",
+      type: "assistant",
+      model: { providerID: "fake", id: "scripted" },
+      agent: "build",
+      time: { created: 2, completed: 3 },
+      content: [{
+        id: "tool_1",
+        type: "tool",
+        name: "read",
+        state: {
+          content: [{
+            type: "file",
+            name: "read.png",
+            mime: "image/png",
+            uri: "data:image/png;base64,AAAA",
+          }],
+        },
+      }],
+    },
+  ];
+  const api = {
+    session: {
+      get: () =>
+        Promise.resolve({
+          id: "ses_one",
+          projectID: "p",
+          location: { directory: "/repo" },
+          time: { created: 1, updated: 3 },
+        }),
+    },
+    message: { list: () => Promise.resolve({ data: rows, cursor: {} }) },
+  };
+  const client = {
+    service: { pid: 1 },
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  let saved: ReturnType<V2DigestStorage["read"]>;
+  const requested: string[] = [];
+  const sink = new OpencodeV2TranscriptDigestSink(
+    cfg().digest,
+    {
+      sql: db,
+      read: () => saved,
+      turn: () => undefined,
+      known: () => [],
+      transaction: (run) => run(),
+      write: (metadata, delta) => {
+        saved = { metadata, summary: delta.summary, deleted: delta.deleted };
+      },
+      publish() {},
+      diagnostic(_id, error) {
+        throw error;
+      },
+    },
+    { requestTranscript: (id) => requested.push(id) },
+    {
+      prepare: () => Promise.resolve({ client }),
+      native: () => undefined,
+      check: (signal) => signal.throwIfAborted(),
+    },
+  );
+  const query = { id: "opcv2-ses_one", source: "attached" as const, limit: 12 },
+    signal = new AbortController().signal;
+  const scan = async () => {
+    let cursor: Awaited<ReturnType<typeof sink.step>>;
+    do {
+      cursor = await sink.step(
+        {
+          sessionID: query.id,
+          provider: sink.identity,
+          updated: 3,
+          revision: 0,
+          ...(cursor ? { cursor } : {}),
+        },
+        { rows: 20, until: Infinity },
+        signal,
+      );
+    } while (cursor);
+  };
+  try {
+    assertEquals(
+      (await sink.readers["images.list"]!(query, signal)).complete,
+      false,
+    );
+    assertEquals(requested, [query.id]);
+    await scan();
+    assertEquals(
+      (await sink.readers["images.list"]!(query, signal)).items.map((i) =>
+        i.name
+      ),
+      ["old.png"],
+    );
+    assertEquals(
+      (await sink.readers["images.list"]!({ ...query, source: "tool" }, signal))
+        .items.map((i) => i.partID),
+      ["tool:tool_1:0"],
+    );
+    assertEquals(
+      JSON.stringify(db.prepare("SELECT * FROM opcv2_transcript_header").all())
+        .includes("AAAA"),
+      false,
+    );
+    rows = rows.filter((row) => row.id !== "prompt");
+    sink.invalidate(query.id, 4);
+    await scan();
+    assertEquals((await sink.readers["images.list"]!(query, signal)).count, 0);
+    await sink.deleted(0, query.id, 5);
+    assertEquals(
+      (await sink.readers["images.list"]!({ ...query, source: "tool" }, signal))
+        .count,
+      0,
+    );
+  } finally {
+    await sink.close();
+  }
+});
+
+Deno.test("V2 image projection upgrades and reopens an existing digest", async () => {
+  using db = new DatabaseSync(":memory:");
+  for (const migration of opencodeV2DigestMigrations.migrations) {
+    if (migration.version === 9) {
+      db.exec(
+        `INSERT INTO opcv2_transcript_scan(session_id,complete,exhausted,source)
+        VALUES ('opcv2-ses_one',1,1,'native');
+        INSERT INTO opcv2_transcript_header VALUES ('opcv2-ses_one','prompt',1,'user',NULL,'{}',1);`,
+      );
+    }
+    db.exec(await Deno.readTextFile(migration.sql));
+  }
+  assertEquals(
+    db.prepare(
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name='opcv2_transcript_image'",
+    )
+      .get()?.name,
+    "opcv2_transcript_image",
+  );
+  assertEquals(
+    db.prepare("SELECT count(*) AS n FROM opcv2_transcript_header").get()?.n,
+    1,
+  );
+  const row = db.prepare(
+    "SELECT complete,exhausted,source FROM opcv2_transcript_scan",
+  ).get();
+  assertEquals([row?.complete, row?.exhausted, row?.source], [0, 0, null]);
+});
+
+const png =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+Deno.test("V2 URI scheme boundaries preserve local media-prefixed paths across SQL and API facts", () => {
+  using native = new DatabaseSync(":memory:");
+  native.exec(
+    "CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT); CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);",
+  );
+  const paths = [
+    "media/screenshot.png",
+    "media-preview.png",
+    "MEDIA/screenshot.png",
+    "https://example.test/media/image.png",
+    "data:image/png;base64,AAAA",
+    "media:" + "a".repeat(64),
+  ];
+  const raw = {
+    id: "reply",
+    type: "assistant",
+    agent: "build",
+    content: [{
+      id: "tool_1",
+      type: "tool",
+      name: "read",
+      state: {
+        content: paths.map((uri) => ({
+          type: "file",
+          name: "image.png",
+          mime: "image/png",
+          uri,
+        })),
+      },
+    }],
+  } as Parameters<typeof nativeImageFacts>[0];
+  native.prepare(
+    "INSERT INTO session_message VALUES('reply','ses_one','assistant',1,1,?)",
+  ).run(JSON.stringify(raw));
+  const facts = sqlImageFacts(native, "opcv2-ses_one", ["reply"]).get("reply")!;
+  assertEquals(facts, nativeImageFacts(raw));
+  assertEquals(facts.map((fact) => fact.path), [
+    ...paths.slice(0, 4),
+    undefined,
+    undefined,
+  ]);
+});
+for (const blobs of [false, true]) {
+  Deno.test(`V2 image read facts and exact bytes with media_blob=${blobs}`, async () => {
+    using native = new DatabaseSync(":memory:");
+    using digest = new DatabaseSync(":memory:");
+    native.exec(
+      `CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+      CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);`,
+    );
+    const bytes = decodeBase64(png),
+      hash = Array.from(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+        (x) => x.toString(16).padStart(2, "0"),
+      ).join("");
+    if (blobs) {
+      native.exec(
+        `CREATE TABLE blob(hash TEXT PRIMARY KEY,bytes INTEGER,data BLOB);
+        CREATE TABLE blob_ref(session_id TEXT,message_id TEXT,hash TEXT);`,
+      );
+      native.prepare("INSERT INTO blob VALUES(?,?,?)").run(
+        hash,
+        bytes.length,
+        bytes,
+      );
+      native.prepare(
+        "INSERT INTO blob_ref VALUES('ses_one','read',?),('ses_one','user',?)",
+      ).run(hash, hash);
+    }
+    for (const migration of opencodeV2DigestMigrations.migrations) {
+      digest.exec(await Deno.readTextFile(migration.sql));
+    }
+    const uri = blobs ? `media:${hash}` : `data:image/png;base64,${png}`;
+    const promptText = "Screenshot context. ".repeat(20);
+    const part = {
+      id: "tool_1",
+      type: "tool",
+      name: "read",
+      state: {
+        status: "completed",
+        content: [
+          { type: "text", text: "Image read successfully" },
+          { type: "file", name: "/gone/report.png", uri, mime: "image/png" },
+          { type: "file", name: "/gone/crop.png", uri, mime: "image/png" },
+        ],
+      },
+    };
+    const put = native.prepare(
+      "INSERT INTO session_message VALUES(?,'ses_one',?,?,?,?)",
+    );
+    put.run(
+      "user",
+      "user",
+      1,
+      1,
+      JSON.stringify({
+        text: promptText,
+        files: [
+          {
+            name: "paste.png",
+            mime: "image/png",
+            ...(blobs ? { uri } : { data: png }),
+          },
+          { name: "note.txt", mime: "text/plain", data: "dead" },
+        ],
+      }),
+    );
+    put.run(
+      "read",
+      "assistant",
+      2,
+      2,
+      JSON.stringify({ agent: "build", content: blobs ? [] : [part] }),
+    );
+    if (blobs) {
+      native.prepare(
+        "INSERT INTO session_part VALUES('read','ses_one',0,'tool','call',?)",
+      ).run(JSON.stringify(part));
+    }
+    const id = "opcv2-ses_one",
+      facts = sqlImageFacts(native, id, ["read", "user"]);
+    const images = new DigestImages(digest, "opcv2_transcript_image");
+    images.replace(id, 1, [
+      { id: "read", created: 2, seq: 2, images: facts.get("read") },
+      { id: "user", created: 1, seq: 1, images: facts.get("user") },
+    ]);
+    const query = { id, source: "tool" as const, limit: 1 };
+    const first = images.page(query, false);
+    assertEquals([first.count, first.complete, first.items[0].name], [
+      2,
+      false,
+      "crop.png",
+    ]);
+    assertEquals(
+      images.page({ ...query, before: first.next }, true).items[0].name,
+      "report.png",
+    );
+    assertEquals(images.page({ ...query, filter: "REPORT" }, true).count, 1);
+    assertEquals(
+      images.page({ ...query, source: "attached" }, true).items.map((
+        item,
+      ) => [item.name, item.size]),
+      [["paste.png", bytes.length]],
+    );
+    assertEquals(
+      images.page({ ...query, source: "attached" }, true).items[0].text,
+      promptText.slice(0, 200),
+    );
+    const rows = JSON.stringify(
+      digest.prepare("SELECT * FROM opcv2_transcript_image").all(),
+    );
+    assertEquals([
+      rows.includes("data:"),
+      rows.includes("media:"),
+      rows.includes(png),
+      rows.includes(hash),
+      rows.includes(promptText),
+    ], [false, false, false, false, false]);
+    for (const [messageID, refs] of facts) {
+      for (const { partID } of refs) {
+        const input = { sessionID: id, messageID, partID, maxBytes: 10000 };
+        assertEquals(sqlImageAttachment(native, input)[0].part.dataBase64, png);
+        assertEquals(
+          sqlImageAttachment(native, {
+            ...input,
+            sessionID: "opcv2-ses_other",
+          }),
+          [],
+        );
+      }
+    }
+    if (blobs) {
+      const corrupt = bytes.slice();
+      corrupt[corrupt.length - 1] ^= 1;
+      native.prepare("UPDATE blob SET data=? WHERE hash=?").run(corrupt, hash);
+      assertEquals(
+        sqlImageAttachment(native, {
+          sessionID: id,
+          messageID: "read",
+          partID: "tool:tool_1:1",
+          maxBytes: 10000,
+        }),
+        [],
+      );
+    }
+    images.remove(id, ["read"]);
+    assertEquals(images.page(query, true).count, 0);
+    images.remove(id);
+    assertEquals(images.page({ ...query, source: "attached" }, true).count, 0);
+  });
+}

@@ -27,6 +27,12 @@ import {
 export type { ProjectSelection } from "@otk/client";
 /** Live shell resources passed to features, never a component's internal state. */
 export interface ShellPorts {
+  taskNavigation(): import("@otk/client").TaskNavigationView;
+  revealMessage(
+    target: import("@otk/client").Selection,
+    messageID: string,
+  ): Promise<void>;
+  observeIndex: import("@otk/client").ServerResources["observeIndex"];
   now(): number;
   theme: ThemeEngine;
   toggles: Toggles;
