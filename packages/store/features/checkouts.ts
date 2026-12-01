@@ -16,6 +16,9 @@ export const checkoutsMigrations: FeatureMigrations = {
   }, {
     version: 4,
     sql: new URL("./migrations/checkouts/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/checkouts/005.sql", import.meta.url),
   }],
 };
 /** Durable native affiliation, not rebuildable digest data or user policy. */
@@ -115,12 +118,21 @@ export class Checkouts {
       repository: String(row.repository),
     }));
   }
+  departures(): CheckoutRemoteAnchor[] {
+    return this.db.connection.prepare(
+      "SELECT repository,remote FROM checkout_remote_departures ORDER BY repository",
+    ).all().map((row) => ({
+      remote: String(row.remote),
+      repository: String(row.repository),
+    }));
+  }
   /** Native and Git identity evidence commit with the resulting anchors. */
   save(
     records: readonly CheckoutRecord[],
     authority?: CheckoutAuthority,
     remotes: readonly CheckoutRemote[] = [],
     anchors: readonly CheckoutRemoteAnchor[] = [],
+    departures?: readonly CheckoutRemoteAnchor[],
   ): void {
     this.db.write(() => {
       const statement = this.db.connection.prepare(
@@ -173,6 +185,15 @@ export class Checkouts {
           "INSERT INTO checkout_remote_anchors VALUES(?,?) ON CONFLICT(remote) DO UPDATE SET repository=excluded.repository",
         );
         for (const a of anchors) upsert.run(a.remote, a.repository);
+      }
+      if (departures) {
+        this.db.connection.exec("DELETE FROM checkout_remote_departures");
+        const insert = this.db.connection.prepare(
+          "INSERT INTO checkout_remote_departures(repository,remote) VALUES(?,?)",
+        );
+        for (const departure of departures) {
+          insert.run(departure.repository, departure.remote);
+        }
       }
     });
   }

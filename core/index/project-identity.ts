@@ -76,11 +76,13 @@ export class ProjectIdentity {
       authority?(): CheckoutAuthority | undefined;
       remotes?(): CheckoutRemote[];
       anchors?(): CheckoutRemoteAnchor[];
+      departures?(): CheckoutRemoteAnchor[];
       save(
         rows: readonly CheckoutRecord[],
         authority?: CheckoutAuthority,
         remotes?: readonly CheckoutRemote[],
         anchors?: readonly CheckoutRemoteAnchor[],
+        departures?: readonly CheckoutRemoteAnchor[],
       ): void;
     },
     /** Only this instance can supply the unqualified, pre-registry history. */
@@ -116,6 +118,10 @@ export class ProjectIdentity {
     );
     this.#groups = groups;
     this.#activeAnchors = anchors;
+    this.#departures = new Map(
+      history?.departures?.().map((r) => [r.repository, r.remote]),
+    );
+    this.#successors = this.#resolveSuccessors(this.#departures, anchors);
     this.#index();
   }
   #source(instance: string, source: string): string {
@@ -486,6 +492,15 @@ export class ProjectIdentity {
         : undefined,
       remoteUpdates,
       anchorUpdates,
+      departures.size !== this.#departures.size ||
+        [...departures].some(([repo, remote]) =>
+          this.#departures.get(repo) !== remote
+        )
+        ? [...departures].map(([repository, remote]) => ({
+          repository,
+          remote,
+        }))
+        : undefined,
     );
     this.#records = records;
     this.#sources = new Set(sources);

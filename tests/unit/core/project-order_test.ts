@@ -67,6 +67,86 @@ test("only the current original remote anchor can inherit a departing slot", asy
   }
 });
 
+test("after a restart, a persisted departing anchor yields rank to the surviving remote", async () => {
+  const path = await tempDir("order-departure-");
+  const open = (legacy = false) =>
+    new OtkDb(path, [
+      projectsMigrations,
+      legacy
+        ? {
+          ...checkoutsMigrations,
+          migrations: checkoutsMigrations.migrations.slice(0, 4),
+        }
+        : checkoutsMigrations,
+    ], { busyms: 0 });
+  let original: string;
+  {
+    const db = open(true);
+    const history = new Checkouts(db);
+    const identity = new ProjectIdentity({
+      list: () => history.list(),
+      authority: () => history.authority(),
+      remotes: () => history.remotes(),
+      anchors: () => history.anchors(),
+      save: (records, authority, remotes, anchors) =>
+        history.save(records, authority, remotes, anchors),
+    });
+    const store = new ProjectOrderStore(db);
+    const order = new ProjectOrder(store, identity);
+    try {
+      identity.learn([checkout("/a"), checkout("/b"), checkout("/z")]);
+      order.admit("u", ["/a", "/b", "/z", "/zz-tail"]);
+      original = store.alias("u", "/z")!;
+      assertEquals(store.root("u", original), "/z");
+    } finally {
+      order.close();
+      db.close();
+    }
+  }
+  {
+    const db = open();
+    const store = new ProjectOrderStore(db);
+    try {
+      const identity = new ProjectIdentity(new Checkouts(db));
+      assertEquals(
+        store.root("u", original),
+        "/z",
+        "the upgrade preserves the saved slot",
+      );
+      identity.learn([checkout("/z", { remote: newRemote })]);
+      assertEquals(
+        store.root("u", original),
+        "/z",
+        "order commit has not run yet",
+      );
+    } finally {
+      db.close();
+    }
+  }
+  {
+    const db = open();
+    const store = new ProjectOrderStore(db);
+    const order = new ProjectOrder(
+      store,
+      new ProjectIdentity(new Checkouts(db)),
+    );
+    try {
+      order.admit("u", []);
+      assertEquals(store.root("u", original), "/a");
+      assertEquals(store.list("u").map((r) => r.root), [
+        "/a",
+        "/z",
+        "/zz-tail",
+      ]);
+      assertEquals(store.alias("u", "/b"), original);
+      assertNotEquals(store.alias("u", "/z"), original);
+    } finally {
+      order.close();
+      db.close();
+    }
+  }
+});
+
 test("D84 upgrade preserves rank and alias order, then reroots and splits directly after the old slot", async () => {
   const db = new OtkDb(await tempDir("grouped-order-"), [
     projectsMigrations,

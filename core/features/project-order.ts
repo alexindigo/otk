@@ -80,11 +80,13 @@ export class ProjectOrder {
     const legacy = this.#seeded.has(user) ? [] : this.store.legacy(user);
     const added = [...new Set(directories)].filter((dir) => !admitted.has(dir))
       .sort();
-    // Recover a committed identity upgrade even if the process died before
-    // its order transaction. Normal startup does not reconcile former roots.
+    // Identity can commit independently of order. Replay both current groups
+    // and departing anchors, which may no longer be grouped at all.
     const recovered = this.#seeded.has(user)
       ? []
-      : [...admitted].filter((d) => this.identity.grouped?.(d));
+      : [...admitted].filter((d) =>
+        this.identity.grouped?.(d) || this.identity.successor?.(d)
+      );
     const updates = [...new Set([...recovered, ...revised])].filter((dir) =>
       admitted.has(dir) && this.identity.topology(dir)
     ).sort();
@@ -125,7 +127,10 @@ export class ProjectOrder {
           const previous = this.store.list(user).find((p) => p.id === id)!;
           if (
             previous.root !== directory &&
-            this.identity.separates?.(directory, previous.root)
+            (this.identity.separates?.(directory, previous.root) ||
+              this.identity.successor?.(directory) === previous.root &&
+                this.identity.compatibleRemote?.(directory, previous.root) ===
+                  false)
           ) {
             const newID = this.store.split(
               user,
