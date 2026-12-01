@@ -256,7 +256,9 @@ export function createTranscripts(o: {
       resources.get(id)?.owner.temperature("cold", false);
       return;
     }
-    if ((retained || scopeWarm.has(id)) && policy(target.sidecarId)) {
+    if (
+      (selected || retained || scopeWarm.has(id)) && policy(target.sidecarId)
+    ) {
       resource(target).temperature(selected ? "screen" : "warm", !!retained);
     } else resources.get(id)?.owner.temperature("cold", false);
   };

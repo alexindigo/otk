@@ -82,6 +82,15 @@ function fixture() {
     next,
     reply,
     connection,
+    receive(seq: number, event: ClockedContent["event"]) {
+      const clock = { epoch: "fixture", seq };
+      owner.receive(
+        "server",
+        { t: "content", sessionID: "a", clock, event },
+        true,
+      );
+      return { clock, event };
+    },
     stop() {
       owner.stop();
       connection.rpc.close();
@@ -160,6 +169,32 @@ Deno.test("parking retained history while an earlier page is in flight is not a 
     assertEquals(a.state.pageError, undefined);
   } finally {
     f.stop();
+  }
+});
+
+Deno.test("ensure observes its target before warm retention can trim a delivered page", async () => {
+  const f = fixture();
+  let saving: Promise<void> | undefined;
+  try {
+    const a = f.transcript;
+    await f.reply(60);
+    await f.reply(60);
+    a.temperature("warm", true);
+    // The automatic 50-row reserve stops one page short of the target.
+    for (let i = 0; i < 3; i++) await f.reply(60);
+    assertEquals(a.state.messageIDs.length, 50);
+    let consumed = false;
+    saving = a.ensure("0").then(() => {
+      consumed = !!a.state.messagesByID["0"];
+    });
+    void saving.catch(() => {});
+    await f.reply(60);
+    await flush();
+    assert(consumed, "the awaiting reader can use the body");
+    await saving;
+  } finally {
+    f.stop();
+    await saving?.catch(() => {});
   }
 });
 
@@ -299,6 +334,120 @@ Deno.test("older-page header catchup preserves a retained completed Work tool at
   }
 });
 
+Deno.test("an older snapshot cannot restore a row deleted after its content clock", async () => {
+  const f = fixture();
+  try {
+    await f.reply(40);
+    await f.reply(40);
+    const a = f.transcript;
+    const older = a.older();
+    f.receive(1, { op: "message.remove", messageID: "15" });
+    await f.reply(40);
+    await older;
+    assert(a.state.messagesByID["14"], "the older page still paints");
+    assertEquals(a.state.messagesByID["15"], undefined);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a bridge omission cannot delete a retained row updated after the page clock", async () => {
+  const f = fixture();
+  try {
+    await f.reply(40);
+    await f.reply(40);
+    const a = f.transcript;
+    assert(a.state.messagesByID["35"]);
+    const newest = a.refetch();
+    await f.reply(60);
+    await newest;
+    const bridge = a.bridge();
+    await f.reply(60); // 40-49
+    const fresh = { ...messages(60)[35], time: { created: 35, updated: 61 } };
+    f.receive(1, { op: "message.upsert", message: fresh });
+    await f.reply(60, (page) => {
+      assert(page.items.some(({ id }) => id === "35"));
+      page.items = page.items.filter(({ id }) => id !== "35");
+    });
+    await bridge;
+    assertEquals(a.state.messagesByID["35"]?.time, fresh.time);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a catchup-only row joins the acquired earlier page", async () => {
+  const f = fixture();
+  let ensuring: Promise<void> | undefined;
+  try {
+    await f.reply(40);
+    await f.reply(40);
+    const a = f.transcript;
+    const earlier = a.older();
+    const message = {
+      ...messages(40)[15],
+      id: "catchup",
+      time: { created: 15.5 },
+    };
+    await f.reply(40, (page) => {
+      page.clock = { epoch: "fixture", seq: 1 };
+      page.catchup = [{
+        clock: page.clock,
+        event: { op: "message.upsert", message },
+      }];
+    });
+    await earlier;
+    assertEquals(a.state.messagesByID[message.id], message);
+    let ready = false;
+    ensuring = a.ensure(message.id).then(() => {
+      ready = true;
+    });
+    void ensuring.catch(() => {});
+    await flush();
+    assert(
+      ready,
+      "a consumer can use the acquired catchup body without another page",
+    );
+  } finally {
+    f.stop();
+    await ensuring?.catch(() => {});
+  }
+});
+
+Deno.test("a bridge cannot treat an admitted catchup body as an omission", async () => {
+  const f = fixture();
+  const replace = (page: MessagePage) => {
+    page.version = { generation: 1, revision: 0 };
+  };
+  try {
+    await f.reply(40);
+    await f.reply(40);
+    const a = f.transcript;
+    const newest = a.refetch();
+    await f.reply(60, replace);
+    await newest;
+    const bridge = a.bridge();
+    await f.reply(60, replace);
+    const incoming = {
+      ...messages(60)[35],
+      time: { created: 35, updated: 61 },
+    };
+    await f.reply(60, (page) => {
+      replace(page);
+      page.items = page.items.filter(({ id }) => id !== "35");
+      page.clock = { epoch: "fixture", seq: 1 };
+      page.catchup = [{
+        clock: page.clock,
+        event: { op: "message.upsert", message: incoming },
+      }];
+    });
+    await bridge;
+    assertEquals(a.state.messagesByID["35"]?.time, incoming.time);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("initial invalidation fences old authority and later invalidation retains the acquired history", async () => {
   const f = fixture();
   try {
@@ -338,6 +487,34 @@ Deno.test("initial invalidation fences old authority and later invalidation reta
     assert(a.state.pageError);
     assertStrictEquals(a.state.messagesByID["25"], retained);
     release();
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("continuity recovery replaces an invalidated in-flight recovery", async () => {
+  const f = fixture();
+  const waitForRetry = async () => {
+    await new Promise((resolve) => setTimeout(resolve, policy.retryms));
+    await flush();
+  };
+  const invalidate = () =>
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 1 },
+      event: { op: "stream.reconcile" },
+    }, true);
+  try {
+    await f.reply(10);
+    invalidate();
+    await waitForRetry();
+    const cancelled = f.next();
+    invalidate();
+    await waitForRetry();
+    const replacement = await f.reply(10);
+    assert(cancelled.ref.key !== replacement.ref.key);
+    assertEquals(f.transcript.state.continuity, "ready");
   } finally {
     f.stop();
   }

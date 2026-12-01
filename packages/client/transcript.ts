@@ -263,6 +263,13 @@ export function createTranscript(
     complete?: MessagePage & { load: LoadCoverage };
     deliver?(page: MessagePage & { load: LoadCoverage }): void;
   } | undefined;
+  let boundarySettlement:
+    | {
+      signal: AbortSignal;
+      done: Promise<void>;
+      waitingForCoverage(): boolean;
+    }
+    | undefined;
   const coverage = (load: LoadCoverage): boolean => {
     const pending = boundaryRead;
     if (
@@ -346,49 +353,68 @@ export function createTranscript(
     // Atomic body delivery may paint early, but the admitted native read owns
     // its slot through metadata coverage. Otherwise warm bodies admit an
     // unbounded population of unfinished interactive metadata publications.
-    void acquire(() => {
-      reading();
-      const request: NonNullable<typeof boundaryRead> = pending = {
-        intent,
-        epoch: sidecar.viewEpoch,
-        before,
-        revision: -1,
-        prompt: state.latestPrompt?.id,
-        deliver: early.resolve,
-      };
-      boundaryRead = request;
-      return rpc.call("session.messages", {
-        sessionID: target.sessionID,
-        before,
-        ...(retryRecovery ? { retryRecovery: true } : {}),
-      }, { intent, signal: requestSignal }).then((page) => {
-        if (requestSignal.aborted || boundaryRead !== request) {
-          early.reject(
-            requestSignal.reason ??
-              new DOMException("Message boundary was replaced", "AbortError"),
-          );
-          return;
-        }
-        if (!request.streamed) early.resolve(page);
-        else {
-          request.complete = page;
-          finishCoverage();
-        }
-      });
-    }, requestSignal).catch((error) => {
-      const cause = deadline.aborted && !signal.aborted
-        ? new Error("History is taking longer than expected. Retry messages.")
-        : error;
-      if (!pending?.streamed) early.reject(cause);
-      else if (!signal.aborted && boundaryRead === pending) {
-        reportReadFailure(cause, "Loading messages");
-        if (readFacts) readStage("ready", readFacts.generation);
-        setState((draft) => {
-          draft.load = undefined;
-          draft.pageError = draft.error = failureValue(cause);
+    const admit = () =>
+      acquire(() => {
+        requestSignal.throwIfAborted();
+        reading();
+        const request: NonNullable<typeof boundaryRead> = pending = {
+          intent,
+          epoch: sidecar.viewEpoch,
+          before,
+          revision: -1,
+          prompt: state.latestPrompt?.id,
+          deliver: early.resolve,
+        };
+        boundaryRead = request;
+        return rpc.call("session.messages", {
+          sessionID: target.sessionID,
+          before,
+          ...(retryRecovery ? { retryRecovery: true } : {}),
+        }, { intent, signal: requestSignal }).then((page) => {
+          if (requestSignal.aborted || boundaryRead !== request) {
+            early.reject(
+              requestSignal.reason ??
+                new DOMException("Message boundary was replaced", "AbortError"),
+            );
+            return;
+          }
+          if (!request.streamed) early.resolve(page);
+          else {
+            request.complete = page;
+            finishCoverage();
+          }
         });
-      }
-    });
+      }, requestSignal);
+    // Serialize pages in this lifetime through the final coverage, not just
+    // through first paint. Waiting here does not reserve a shared read slot.
+    const previous = boundarySettlement;
+    const done =
+      (previous?.signal === signal && previous.waitingForCoverage()
+        ? previous.done.then(admit)
+        : admit())
+        .catch((error) => {
+          const cause = deadline.aborted && !signal.aborted
+            ? new Error(
+              "History is taking longer than expected. Retry messages.",
+            )
+            : error;
+          if (!pending?.streamed) early.reject(cause);
+          else if (!signal.aborted && boundaryRead === pending) {
+            reportReadFailure(cause, "Loading messages");
+            if (readFacts) readStage("ready", readFacts.generation);
+            setState((draft) => {
+              draft.load = undefined;
+              draft.pageError = draft.error = failureValue(cause);
+            });
+          }
+        }).finally(() => {
+          if (boundarySettlement?.done === done) boundarySettlement = undefined;
+        });
+    boundarySettlement = {
+      signal,
+      done,
+      waitingForCoverage: () => pending?.streamed === true,
+    };
     return early.promise;
   };
   const scope = sessionKey(target.sidecarId, target.sessionID);
@@ -661,6 +687,57 @@ export function createTranscript(
   let clock: ContentClock | undefined;
   // Keep the last accepted clock even when live admission drops its clock.
   let lastClock: ContentClock | undefined;
+  // Earlier reads can overlap live changes, including removals of bodies yet
+  // to be acquired. Keep only bounded clocked identity evidence, not bodies.
+  const mutations = new Map<
+    string,
+    { seq: number; removed: boolean; bytes: number }
+  >();
+  let mutationEpoch: string | undefined, mutationBytes = 0, mutationFloor = 0;
+  const resetMutations = (epoch?: string) => {
+    mutations.clear();
+    mutationEpoch = epoch;
+    mutationBytes = mutationFloor = 0;
+  };
+  const noteMutation = ({ clock, event }: ClockedContent) => {
+    if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
+    const id = event.op === "message.upsert"
+      ? event.message.id
+      : "messageID" in event
+      ? event.messageID
+      : undefined;
+    if (!id) return;
+    const previous = mutations.get(id);
+    if (previous && clock.seq <= previous.seq) return;
+    if (previous) {
+      mutations.delete(id);
+      mutationBytes -= previous.bytes;
+    }
+    const bytes = new TextEncoder().encode(id).byteLength;
+    mutations.set(id, {
+      seq: clock.seq,
+      removed: event.op === "message.remove" ||
+        (event.op !== "message.upsert" && previous?.removed === true),
+      bytes,
+    });
+    mutationBytes += bytes;
+    const settings = policy()!;
+    while (
+      mutations.size > settings.replayops ||
+      mutationBytes > settings.replaybytes
+    ) {
+      const [id, dropped] = mutations.entries().next().value!;
+      mutations.delete(id);
+      mutationBytes -= dropped.bytes;
+      mutationFloor = Math.max(mutationFloor, dropped.seq);
+    }
+  };
+  const newerMutation = (id: string, clock: ContentClock) => {
+    const mutation = mutations.get(id);
+    return mutationEpoch === clock.epoch && mutation && mutation.seq > clock.seq
+      ? mutation
+      : undefined;
+  };
   let resuming = false;
   let missing = false, retry: ReturnType<typeof setTimeout> | undefined;
   let recoveryAttempted = false;
@@ -684,6 +761,20 @@ export function createTranscript(
   let range: TranscriptRange | undefined;
   let readingRange: TranscriptRange | undefined;
   const visited = new Set<string>(), pins = new Map<string, number>();
+  const pinMessages = (keys: readonly string[]) => {
+    for (const key of keys) pins.set(key, (pins.get(key) ?? 0) + 1);
+    let live = true;
+    return () => {
+      if (!live) return false;
+      live = false;
+      for (const key of keys) {
+        const count = (pins.get(key) ?? 1) - 1;
+        if (count) pins.set(key, count);
+        else pins.delete(key);
+      }
+      return true;
+    };
+  };
   let inFlight: Promise<void> | undefined;
   let repairingHead: Promise<void> | undefined;
   let reconciling: Promise<void> | undefined;
@@ -751,7 +842,6 @@ export function createTranscript(
     retry = setTimeout(() => {
       retry = undefined;
       if (selected && id === generation) {
-        recoveryAttempted = true;
         void reacquireNewest("recovery");
       }
     }, settings.retryms);
@@ -886,6 +976,8 @@ export function createTranscript(
       !pageIDs.has(value.messageID)
     );
     clock = lastClock = replay.at(-1)?.clock ?? page.clock;
+    if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
+    for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
     authority = minimum = page.version;
     baseline(items);
     buffer = [];
@@ -996,12 +1088,12 @@ export function createTranscript(
           readStage("reading", progressGeneration);
         },
       );
+      if (!current(id, request)) return;
       const messages = page.items;
       if (boundaryRead) {
         boundaryRead.deliver = undefined;
         boundaryRead.prompt = page.prompt?.id;
       }
-      if (!current(id, request)) return;
       if (page.load && !coverage(page.load)) {
         throw new Error("Invalid message coverage");
       }
@@ -1051,6 +1143,8 @@ export function createTranscript(
     } catch (error) {
       if (!current(id, request)) return;
       reportReadFailure(error, "Loading messages");
+      // A replaced read never reaches this lifetime's failure path.
+      if (cause === "recovery") recoveryAttempted = true;
       buffer = [];
       bufferBytes = 0;
       fetching = false;
@@ -1135,7 +1229,9 @@ export function createTranscript(
     ) return false;
     if (delta.events.length) {
       setState((draft) => {
-        for (const { event } of delta.events) {
+        for (const frame of delta.events) {
+          noteMutation(frame);
+          const { event } = frame;
           if (event.op === "message.upsert") baseline([event.message]);
           if (event.op === "part.upsert") notePart(event.part, false);
           applyLive(draft, event);
@@ -1188,6 +1284,7 @@ export function createTranscript(
     buffer = [];
     bufferBytes = 0;
     clock = lastClock = undefined;
+    resetMutations();
     resuming = false;
     authority = minimum = undefined;
     retriedVersion = undefined;
@@ -1513,37 +1610,49 @@ export function createTranscript(
     },
     async ensure(messageID, signal) {
       const lifetime = generation;
-      while (
-        selected && lifetime === generation && (state.loading || missing ||
-          !projection.materialized(messageID) || !acquired.current(messageID))
-      ) {
-        signal?.throwIfAborted();
-        if (state.loading) {
-          await new Promise<void>((resolve) => {
-            const release = subscribe(() => {
-              if (!state.loading || !selected) {
-                release();
-                resolve();
-              }
-            });
-          });
-        } else if (state.exhausted && !missing) {
-          throw missingMessage();
-        } else if (missing) await owner.latest(signal);
-        else if (!state.gaps.length && acquired.next != null && !inFlight) {
-          await paginate(
-            undefined,
-            undefined,
-            () =>
-              projection.materialized(messageID) && acquired.current(messageID),
-          );
-        } else await owner.older();
-        if (state.pageError) throw feedbackError(state.pageError);
-      }
-      if (!selected || lifetime !== generation) {
-        throw new DOMException("Transcript demand ended", "AbortError");
-      }
       signal?.throwIfAborted();
+      const releasePin = pinMessages([messageID]);
+      const ready = () =>
+        projection.materialized(messageID) && acquired.current(messageID);
+      const ended = () => !selected || lifetime !== generation;
+      const cancelled = Promise.withResolvers<never>();
+      const abort = () => cancelled.reject(signal!.reason);
+      signal?.addEventListener("abort", abort, { once: true });
+      let releaseWait: (() => void) | undefined;
+      let observed = false;
+      try {
+        while (!ended() && (state.loading || missing || !ready())) {
+          let work: Promise<void>;
+          if (state.loading) {
+            work = new Promise((resolve) => {
+              releaseWait = subscribe(() => {
+                if (!state.loading || ended()) resolve();
+              });
+            });
+          } else if (state.exhausted && !missing) {
+            throw missingMessage();
+          } else if (missing) work = owner.latest(signal);
+          else if (!state.gaps.length && acquired.next != null && !inFlight) {
+            work = paginate(undefined, undefined, ready);
+          } else work = owner.older();
+          await Promise.race([work, cancelled.promise]);
+          releaseWait?.();
+          releaseWait = undefined;
+          if (state.pageError) throw feedbackError(state.pageError);
+        }
+        if (ended()) {
+          throw new DOMException("Transcript demand ended", "AbortError");
+        }
+        signal?.throwIfAborted();
+        observed = true;
+      } finally {
+        releaseWait?.();
+        signal?.removeEventListener("abort", abort);
+        releasePin();
+        // The resolving consumer uses the body next. Normal retention can
+        // reclaim it on the next change, not during this handoff.
+        if (!observed && !ended()) trim();
+      }
     },
     latest(signal) {
       if (signal?.aborted) return Promise.reject(signal.reason);
@@ -1608,17 +1717,9 @@ export function createTranscript(
       return reconciling = pending;
     },
     pin(keys) {
-      for (const key of keys) pins.set(key, (pins.get(key) ?? 0) + 1);
-      let live = true;
+      const release = pinMessages(keys);
       return () => {
-        if (!live) return;
-        live = false;
-        for (const key of keys) {
-          const count = (pins.get(key) ?? 1) - 1;
-          if (count) pins.set(key, count);
-          else pins.delete(key);
-        }
-        trim();
+        if (release()) trim();
       };
     },
     refetch: () => reacquireNewest("retry", true),
@@ -1867,6 +1968,7 @@ export function createTranscript(
             return;
           }
           if (duplicate) return;
+          noteMutation({ clock: frame.clock, event: frame.event });
           const insertion = projection.insertion(
             "live-commit",
             frame.event.op === "message.upsert" ? [frame.event.message.id] : [],
@@ -1915,7 +2017,7 @@ export function createTranscript(
       if (inFlight) return inFlight;
       if (repairingHead) return repairingHead;
       if (!selected || state.loading || state.paging) return Promise.resolve();
-      if (state.gaps.length && !missing && acquired.ranges()[0]?.next != null) {
+      if (state.gaps.length && !missing && acquired.frontier != null) {
         return owner.bridge();
       }
       if (acquired.next !== undefined && !missing) return paginate();
@@ -1998,7 +2100,7 @@ export function createTranscript(
           if (!page || !boundary.current()) {
             boundary.release();
             lease = acquired.leasePage();
-            repair = !lease && acquired.ranges()[0]?.next === undefined;
+            repair = !lease && acquired.frontier === undefined;
             continue;
           }
           if (boundaryRead) boundaryRead.deliver = undefined;
@@ -2015,6 +2117,12 @@ export function createTranscript(
             invalidate();
             return;
           }
+          if (
+            mutationEpoch === page.clock.epoch && page.clock.seq < mutationFloor
+          ) {
+            invalidate();
+            return;
+          }
           const pageIDs = new Set(page.items.map(({ id }) => id));
           let loaded = { ...emptyContent(), messages: page.items };
           const tombstones = new Set<string>();
@@ -2023,8 +2131,13 @@ export function createTranscript(
               (!pageFirst || compareMessages(retained, pageFirst) < 0)
             ? retained
             : pageFirst;
+          const newer = (id: string) => newerMutation(id, page.clock);
           for (const { event } of page.catchup) {
-            if (event.op === "message.remove") tombstones.add(event.messageID);
+            if (event.op === "message.remove" && !newer(event.messageID)) {
+              tombstones.add(event.messageID);
+            } else if (event.op === "message.upsert") {
+              tombstones.delete(event.message.id);
+            }
             if (outsideAcquiredRange(event, first, page.older !== null)) {
               continue;
             }
@@ -2034,11 +2147,18 @@ export function createTranscript(
           // stream owns current off-page rows even when the page clock is ahead.
           // On-page bodies still must not roll back current rows.
           const messages = loaded.messages.filter((message) =>
-            !projection.materialized(message.id) ||
-            !acquired.current(message.id) ||
-            (pageIDs.has(message.id) && page.clock.seq >= clock!.seq)
+            !newer(message.id)?.removed && (
+              !projection.materialized(message.id) ||
+              !acquired.current(message.id) ||
+              (pageIDs.has(message.id) && page.clock.seq >= clock!.seq)
+            )
           );
-          const { deleted } = boundary.extend(page)!;
+          const { deleted } = boundary.extend(page, {
+            // The raw page is a spatial witness, but not evidence against a
+            // newer accepted mutation. Catchup bodies share the page's proof.
+            retain: (id) => newer(id) !== undefined,
+            bodies: messages,
+          })!;
           i++;
           if (retain) {
             for (const message of messages) visited.add(message.id);
@@ -2046,7 +2166,7 @@ export function createTranscript(
           baseline(messages);
           const added = messages.some((m) => !projection.materialized(m.id));
           const gaps = acquired.gaps();
-          const next = acquired.ranges()[0]?.next;
+          const next = acquired.frontier;
           let again = i < limit && next != null &&
             (requested ? gaps.some(({ key }) => key === requested) : !added);
           const insertion = projection.insertion(
@@ -2059,6 +2179,9 @@ export function createTranscript(
               page.catchup.length ? undefined : page,
             );
             let content = draft.content;
+            for (const { id: messageID } of page.items) {
+              if (newer(messageID)?.removed) tombstones.add(messageID);
+            }
             for (const messageID of new Set([...deleted, ...tombstones])) {
               content = apply(content, { op: "message.remove", messageID });
             }
