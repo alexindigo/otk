@@ -83,6 +83,7 @@ type PermissionRead = {
   budget?: { replayops: number; replaybytes: number };
   count: number;
   bytes: number;
+  routingChanged: boolean;
   result: Promise<PermissionRequest[]>;
   users: number;
 };
@@ -198,7 +199,9 @@ export class RequestLifetimes {
         );
         this.replace("permission", rows, scope, entry, live);
         const inventory = this.permissions(scope, entry);
-        if (inventory.length) {
+        // Replayed events carry positive arrivals across a changed route. A
+        // read begun before that route cannot prove inventory completeness.
+        if (inventory.length && !current?.routingChanged) {
           this.#permissionScopes.set(scope, {
             ids: new Set(inventory.map((r) => r.id)),
             entry,
@@ -217,6 +220,7 @@ export class RequestLifetimes {
         budget,
         count: 0,
         bytes: 0,
+        routingChanged: false,
         result,
         users: 0,
       };
@@ -253,6 +257,11 @@ export class RequestLifetimes {
   }
   /** New routing facts invalidate coverage before notification consumers run. */
   observePermissionScopes(change: EntryChanges, entry: SessionLookup): void {
+    const previousEntries = new Map(
+      change.changes.map(({ id, before }) => [id, before]),
+    );
+    const beforeEntry: SessionLookup = (id) =>
+      previousEntries.has(id) ? previousEntries.get(id) : entry(id);
     for (const { id, before, after } of change.changes) {
       const previous = permissionRouting(before);
       const current = permissionRouting(after);
@@ -263,6 +272,12 @@ export class RequestLifetimes {
         previous?.keys.length === current?.keys.length &&
         previous?.keys.every((key, i) => key === current?.keys[i]) !== false
       ) continue;
+      for (const [scope, read] of this.#permissionReads) {
+        if (
+          belongsToSession(id, scope, beforeEntry) ||
+          belongsToSession(id, scope, read.entry)
+        ) read.routingChanged = true;
+      }
       for (const [scope, { ids }] of this.#permissionScopes) {
         if (
           current?.fresh && current.keys.some((key) => !ids.has(key)) &&
@@ -292,12 +307,13 @@ export class RequestLifetimes {
   receive(op: ContentOp): void {
     if (op.op === "permission.upsert" || op.op === "permission.remove") {
       const id = op.op === "permission.upsert" ? op.request.id : op.requestID;
+      // Routing may arrive after the event. Admission belongs at the read's
+      // publication boundary, not at the time the event entered the journal.
+      const bytes = this.#permissionReads.size
+        ? JSON.stringify(op).length * 2
+        : 0;
       for (const [scope, read] of this.#permissionReads) {
-        if (
-          op.op === "permission.upsert" &&
-          !belongsToSession(op.request.sessionID, scope, read.entry)
-        ) continue;
-        read.bytes += JSON.stringify(op).length * 2;
+        read.bytes += bytes;
         if (
           !read.budget || ++read.count > read.budget.replayops ||
           read.bytes > read.budget.replaybytes
