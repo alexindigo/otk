@@ -51,7 +51,8 @@ Deno.test("browser owner rows name real production owners and standard specs in 
     assertEquals(new Set(specs).size, specs.length);
     for (const path of owners) {
       assert(
-        /^(?:core|packages)\/(?!.*\btests\/)[\w/-]+\.(?:tsx?|css)$/.test(path),
+        /^(?:core|packages|web\/src)\/(?!.*\btests\/)[\w/-]+\.(?:tsx?|css)$/
+          .test(path),
         path,
       );
       assert((await Deno.lstat(path)).isFile, path);
@@ -65,6 +66,24 @@ Deno.test("browser owner rows name real production owners and standard specs in 
       assert((await Deno.lstat(path)).isFile, path);
       assertStringIncludes(await Deno.readTextFile(path), `"@${area}"`, path);
     }
+  }
+});
+
+Deno.test("right panel registration and rendering select the shared rail witness", () => {
+  for (
+    const owner of [
+      "web/src/features.ts",
+      "packages/ui/components/RightPanel.tsx",
+      "packages/ui/components/RightPanel.css",
+      "packages/ui/features/images.tsx",
+    ]
+  ) {
+    assert(
+      browserOwnership([owner]).some(({ specs }) =>
+        specs.includes("tests/browser/contracts/sessions/panels.spec.ts")
+      ),
+      `${owner}: missing collapsed right rail consumer`,
+    );
   }
 });
 

@@ -26,6 +26,7 @@ import {
   taskCrumb,
 } from "../pages/crumbs.ts";
 import { cssLength } from "../pages/css-length.ts";
+import { expectCollapsedRightRail } from "../pages/right-rail.ts";
 
 test.use({ profile: "contract-themes" });
 interface Theme {
@@ -649,29 +650,7 @@ test(
                       )
                     ),
                   ).toBe(false);
-                  if (right) {
-                    expect(
-                      await page.locator(".otk-right-rail [data-panel-view]")
-                        .evaluateAll((els) =>
-                          els.map((el) => el.getAttribute("data-panel-view"))
-                        ),
-                    ).toEqual([
-                      "sessions",
-                      "timeline",
-                      "work",
-                      "external-view",
-                    ]);
-                    expect(
-                      await page.locator(".otk-right-rail [data-panel-view]")
-                        .evaluateAll((els) => {
-                          const r = els.map((el) => el.getBoundingClientRect());
-                          return r[0].y >= 52 &&
-                            r.slice(1).every((a, i) =>
-                              a.y >= r[i].bottom && Math.abs(a.x - r[i].x) < .5
-                            );
-                        }),
-                    ).toBe(true);
-                  }
+                  if (right) await expectCollapsedRightRail(page);
                   await shot(
                     `chrome-${left ? "left-rail" : "left-full"}-${
                       right ? "right-rail" : "right-full"

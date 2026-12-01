@@ -285,6 +285,16 @@
     {
       "area": "sessions",
       "owners": [
+        "packages/ui/components/RightPanel.css",
+        "packages/ui/components/RightPanel.tsx",
+        "packages/ui/features/images.tsx",
+        "web/src/features.ts"
+      ],
+      "specs": ["tests/browser/contracts/sessions/panels.spec.ts"]
+    },
+    {
+      "area": "sessions",
+      "owners": [
         "core/features/inbox.ts",
         "core/features/task-create.ts",
         "packages/client/task-actions.ts",
