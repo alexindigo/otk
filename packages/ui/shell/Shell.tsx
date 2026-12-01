@@ -31,6 +31,7 @@ import {
   historyTarget,
   LOCAL_SIDECAR,
   sameView,
+  sessionKey,
   type Selection,
   shellTitle,
 } from "@otk/client";
@@ -94,10 +95,12 @@ import { paintVisualPreferences } from "../features/visual.ts";
 import { ProjectSettings } from "../features/projects.tsx";
 import {
   ContainerTemplates,
-  OtherContainerSettings,
+  ProgramExecutionSettings,
 } from "../features/program-container-settings.tsx";
 import { ProviderSettings } from "../features/provider-settings.tsx";
 import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
+import Prompt from "../components/Prompt.tsx";
+import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
 import Settings from "../components/Settings.tsx";
 import Setup from "../components/Setup.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
@@ -912,6 +915,8 @@ export default function Shell(
             projectLabel: resources.projectLabel,
             projectMetadata: resources.projectMetadata,
             openProjectEditor: resources.openProjectEditor,
+            projectExecution: resources.projectExecution,
+            executionOwner: resources.executionOwner,
             metadataEntry: resources.metadataEntry,
             sessionCollection: resources.sessionCollection,
             holdTaskOrder: resources.holdTaskOrder,
@@ -1118,13 +1123,43 @@ export default function Shell(
                               </>
                             )}
                           </Show>
+                          <Show when={navigation.taskNavigation.current().pending}>
+                            {(pending) => {
+                              const key = () => sessionKey(pending().target.sidecarId, pending().id);
+                              const unavailable = async (): Promise<never> => {
+                                throw new Error("The session has not opened yet");
+                              };
+                              return <section class="otk-waiting-session" aria-label="New session">
+                                <div class="otk-composer-stack">
+                                  <WaitingExecutionNotice member={pending()}
+                                    fact={resources.programs(pending().target.sidecarId).profile(pending().profile)?.fact}
+                                    cancel={navigation.cancelCreation} retry={navigation.retryCreation} />
+                                  <div class="otk-composer-input">
+                                    <SessionProvider ports={{
+                                      supports: () => false, rpc: unavailable, sessionID: () => pending().id,
+                                      directory: async () => pending().target.directory, entry: () => undefined,
+                                      permissions: () => [], questions: () => [], prefs: () => toggles.state.prefs,
+                                      dirty: () => {}, act: (action) => action(), submit: unavailable,
+                                      history: async () => [], attachments: unavailable,
+                                    }}>
+                                      <Prompt owner={resources.executionOwner(pending().target.sidecarId, undefined, pending().target.directory)}
+                                        value={drafts.get(key())} onChange={(change) => drafts.writer(key())(change)}
+                                        connected={false} sendingUnavailable activity={() => ({ running: false, unstarted: 0 })}
+                                        onSubmit={unavailable} onStop={unavailable} />
+                                    </SessionProvider>
+                                  </div>
+                                </div>
+                              </section>;
+                            }}
+                          </Show>
                           <Show
-                            when={session.state.selection}
+                            when={!navigation.taskNavigation.current().pending && session.state.selection}
                             keyed
                             fallback={
                               <Show
-                                when={project()}
+                                when={!navigation.taskNavigation.current().pending && project()}
                                 fallback={
+                                  <Show when={!navigation.taskNavigation.current().pending}>
                                   <div class="otk-welcome">
                                     <PaneState>
                                       <PaneHero
@@ -1134,6 +1169,7 @@ export default function Shell(
                                       />
                                     </PaneState>
                                   </div>
+                                  </Show>
                                 }
                               >
                                 {(owner) => (
@@ -1289,6 +1325,14 @@ export default function Shell(
                                 >
                                   <SessionProvider ports={ports}>
                                     <SessionView
+                                      executionOwner={resources.executionOwner(target.sidecarId, actions.selectedEntry() ?? info(), project()?.directory)}
+                                      onStartOwner={(() => {
+                                        const entry = actions.selectedEntry() ?? info();
+                                        const status = resources.executionOwner(target.sidecarId, entry)?.status;
+                                        return entry?.owner && status === "stopped" ? () => {
+                                          void resources.controlExecution(target.sidecarId, "start", { instance: entry.owner! }).catch(fail);
+                                        } : undefined;
+                                      })()}
                                       dockHost={dockHost}
                                       initialLoad={initialLoad()}
                                       presence={session.state.presence}
@@ -1410,15 +1454,27 @@ export default function Shell(
                           >
                             {(settings) => (
                               <>
-                                <OtherContainerSettings
-                                  settings={settings()}
-                                  ready={resources.connected(LOCAL_SIDECAR)}
+                                <ProgramExecutionSettings
+                                  programs={resources.programs(LOCAL_SIDECAR)}
+                                  templates={settings().templates}
+                                  connected={resources.connected(LOCAL_SIDECAR)}
+                                  showStatus={(sidecars.state.list.find((server) => server.id === LOCAL_SIDECAR)?.roster?.instances.length ?? 0) > 1}
                                   onChange={(setting) => {
-                                    void resources.setProgramContainer(setting)
+                                    void resources.setExecution(LOCAL_SIDECAR, setting)
                                       .catch(fail);
                                   }}
-                                  onAction={(action) =>
-                                    resources.changeProgramContainer(action)}
+                                  onAction={(action, target) =>
+                                    resources.controlExecution(LOCAL_SIDECAR, action, target)}
+                                  onProject={(project) => {
+                                    if (!project.directory) return;
+                                    const target = { sidecarId: LOCAL_SIDECAR, directory: project.directory, label: project.label ?? "Project" };
+                                    const execution = resources.projectExecution(target);
+                                    if (!execution) return;
+                                    void resources.openProjectEditor(target, { reportOperation }).catch(() => undefined)
+                                      .then((editor) => commands.run("dialog.open", {
+                                        id: "project-settings", input: { name: target.label, editor, execution, openPrograms: () => void commands.run("settings.open") },
+                                      })).catch(fail);
+                                  }}
                                 />
                                 <ContainerTemplates
                                   templates={settings().templates}
