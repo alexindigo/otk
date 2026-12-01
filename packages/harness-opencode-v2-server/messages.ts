@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OpenCodeClient, V2Client } from "./client.ts";
-import { HarnessError } from "@otk/harness";
+import {
+  errorTag,
+  type OpenCodeClient,
+  type V2Client,
+  V2MissingSession,
+} from "./client.ts";
+import {
+  boundImageResponse,
+  HarnessError,
+  imageEncodedLimit,
+} from "@otk/harness";
 import { OperationFailure } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
@@ -311,6 +320,44 @@ export class Messages {
           signal,
         }),
       signal,
+    );
+  }
+  async imageMessage(
+    id: string,
+    messageID: string,
+    budget: number,
+    signal: AbortSignal,
+  ): Promise<NativeMessage | undefined> {
+    try {
+      return await this.client().read(
+        (api) =>
+          api.session.message.get({ sessionID: ids.decode(id), messageID }, {
+            signal,
+          }),
+        signal,
+        "bulk",
+        (response) => boundImageResponse(response, imageEncodedLimit(budget)),
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        error instanceof V2MissingSession ||
+        errorTag(error) === "MessageNotFoundError"
+      ) return;
+      throw error;
+    }
+  }
+
+  imageMedia(
+    hash: string,
+    maxBytes: number,
+    signal: AbortSignal,
+  ): Promise<Uint8Array> {
+    return this.client().read(
+      (api) => api.experimental.media.get({ hash }, { signal }),
+      signal,
+      "bulk",
+      (response) => boundImageResponse(response, maxBytes),
     );
   }
   /** Untested servers keep ownership of their opaque continuation format. */

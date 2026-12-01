@@ -47,7 +47,11 @@ export class V2Client {
   }
   readonly #api: OpenCodeClient;
   readonly #reads = new AsyncLocalStorage<
-    { signal: AbortSignal; failure?: V2HttpFailure }
+    {
+      signal: AbortSignal;
+      failure?: V2HttpFailure;
+      bound?: (response: Response) => Response;
+    }
   >();
   readonly #pending = new Set<Promise<unknown>>();
   readonly #tails = new Map<string, Promise<unknown>>();
@@ -120,7 +124,7 @@ export class V2Client {
           effect.operation?.signal.throwIfAborted();
           effect.dispatched = true;
         }
-        const response = await fetcher(input, {
+        const raw = await fetcher(input, {
           ...init,
           signal: AbortSignal.any([
             signal,
@@ -131,6 +135,7 @@ export class V2Client {
               : [AbortSignal.timeout(requestms)]),
           ]),
         });
+        const response = this.#reads.getStore()?.bound?.(raw) ?? raw;
         if (!response.ok && (!effect || !effect.observation)) {
           let body: Record<string, unknown> = {};
           try {
@@ -282,11 +287,17 @@ export class V2Client {
     run: (api: OpenCodeClient) => Promise<T>,
     signal?: AbortSignal,
     lane?: import("@otk/harness").NativeReadLane,
+    bound?: (response: Response) => Response,
   ): Promise<T> {
     this.#checkConnection();
     signal?.throwIfAborted();
-    const context: { signal: AbortSignal; failure?: V2HttpFailure } = {
+    const context: {
+      signal: AbortSignal;
+      failure?: V2HttpFailure;
+      bound?: (response: Response) => Response;
+    } = {
       signal: signal ?? this.signal,
+      bound,
     };
     try {
       const value = await this.#own(this.readiness.run(
