@@ -13,14 +13,11 @@ const project = {
 
 Deno.test("project rename validates, trims, and sends reset as the empty native name", async () => {
   const updates: unknown[] = [];
-  let label = project.title;
   const owner = createProjectRename({
     update(target, name) {
       updates.push({ ...target, name });
-      label = name || project.title;
       return Promise.resolve();
     },
-    label: () => label,
   });
   owner.start(project);
   await owner.commit("  Fixture ");
@@ -52,7 +49,6 @@ Deno.test("a rejected project rename keeps the typed name and context for retry"
       label = name;
       return Promise.resolve();
     },
-    label: () => label,
   });
   owner.start(project);
   await owner.commit("Denied");
@@ -68,19 +64,15 @@ Deno.test("a rejected project rename keeps the typed name and context for retry"
   assertEquals(owner.state.editing, undefined);
 });
 
-Deno.test("an admitted project rename retains the edit until native confirmation and publication", async () => {
+Deno.test("an admitted project rename retains the edit until native confirmation", async () => {
   const write = Promise.withResolvers<void>();
-  let label = project.title;
   const owner = createProjectRename({
     update: () => write.promise,
-    label: () => label,
   });
   owner.start(project);
   const saving = owner.commit("After");
   owner.cancel();
   owner.start({ ...project, directory: "/another" });
-  label = "After";
-  owner.observe();
   assertEquals(owner.state.editing, project);
   assertEquals(owner.state.pendingTitle, "After");
   write.resolve();
@@ -101,7 +93,6 @@ Deno.test("project rename and reset report each rejected operation under its dia
       });
       return Promise.reject(failure);
     },
-    label: () => project.title,
     reportOperation: (report) => {
       reported.push(operationFailureNote(report)?.id);
     },
@@ -118,4 +109,16 @@ Deno.test("project rename and reset report each rejected operation under its dia
     "operation/one/attempt-3",
   ]);
   assertEquals(owner.state.input, "Denied");
+});
+
+Deno.test("a confirmed project rename releases the editor without an exact label broadcast", async () => {
+  const owner = createProjectRename({
+    update: () => Promise.resolve(),
+  });
+  owner.start(project);
+  await owner.commit("Submitted name");
+  assertEquals(owner.state.pendingTitle, undefined);
+  assertEquals(owner.state.editing, undefined);
+  owner.start(project);
+  assertEquals(owner.editing, true);
 });

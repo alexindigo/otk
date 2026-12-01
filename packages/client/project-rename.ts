@@ -20,7 +20,6 @@ export interface ProjectRename extends InlineRename<ProjectRenameTarget> {
 
 export function createProjectRename(o: {
   update(target: ProjectRenameTarget, name: string): Promise<unknown>;
-  label(target: ProjectRenameTarget): string | undefined;
   factory?: StateFactory;
   reportOperation?: OperationReportPort;
 }): ProjectRename {
@@ -43,7 +42,8 @@ export function createProjectRename(o: {
       a.sidecarId === b.sidecarId && a.directory === b.directory &&
       a.projectID === b.projectID,
     rename: o.update,
-    current: o.label,
+    // project.update already confirms the write by native readback. A checkout
+    // label publication (possibly a newer name) is not part of that receipt.
     factory: o.factory,
     validate: (name) =>
       name
