@@ -20,6 +20,7 @@ import {
 } from "@otk/protocol";
 import type { InputGuard } from "./input-guard.ts";
 import type { Drafts } from "./drafts.ts";
+import type { ReloadOwner } from "./reload.ts";
 import { sessionKey } from "./index.ts";
 import {
   createNavigation,
@@ -128,6 +129,11 @@ export interface ShellView {
 export interface ShellNavigation {
   state: ShellNavigationState;
   taskNavigation: TaskNavigation;
+  composerReload: ReloadOwner;
+  composer(target: Selection): {
+    collapsed(): boolean;
+    open(): void;
+  };
   projectLanding():
     | import("./collection-state.ts").CollectionState
     | "unavailable";
@@ -181,6 +187,9 @@ export function createShellNavigation(o: {
     error: "",
     history: { at: 0 },
   });
+  // A helper's text box has its own explicit Open intent. Keep it in the
+  // tab checkpoint, independently of the server's D91 roster retention.
+  const composers = (o.factory ?? createState)({ opened: [] as string[] });
   let revision = 0,
     viewed = "",
     viewedFinish = 0,
@@ -537,6 +546,27 @@ export function createShellNavigation(o: {
         opened,
       },
     );
+  const composer: ShellNavigation["composer"] = (target) => {
+    const { sidecarId, sessionID } = target;
+    const key = sessionKey(sidecarId, sessionID);
+    const current = () =>
+      session.state.selection?.sidecarId === sidecarId &&
+      session.state.selection?.sessionID === sessionID;
+    const helper = () =>
+      !!target.rootID || current() &&
+        !!actions.info()?.parentID;
+    const opened = () => composers.state.opened.includes(key);
+    return {
+      collapsed: () => helper() && !opened(),
+      open() {
+        if (current() && helper() && !opened()) {
+          composers.update((state) => {
+            state.opened.push(key);
+          });
+        }
+      },
+    };
+  };
   function restoredDestination(
     target: Selection,
     connection: number,
@@ -938,11 +968,29 @@ export function createShellNavigation(o: {
         if (pendingRoute) await pendingRoute.completion.promise;
       } else projectPage(p, "replace");
     }
+    composers.update((state) => {
+      state.opened = state.opened.filter((key) => !keys.includes(key));
+    });
     for (const id of ids) model.close(id);
     return true;
   };
   return {
     taskNavigation,
+    composer,
+    composerReload: {
+      snapshot: () => [...composers.state.opened],
+      restore(value) {
+        if (
+          !Array.isArray(value) ||
+          !value.every((key) => typeof key === "string")
+        ) {
+          throw new Error("Invalid helper composer checkpoint");
+        }
+        composers.update((state) => {
+          state.opened = value;
+        });
+      },
+    },
     projectLanding() {
       const { project, projectSelection } = store.state;
       return projectSelection === "unavailable"

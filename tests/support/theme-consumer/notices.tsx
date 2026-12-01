@@ -194,7 +194,6 @@ export default function Notices(props: { prefs: Preferences }) {
             prefs={props.prefs}
             permissions={[]}
             onOpenChild={() => {}}
-            child={false}
             revert={null}
             busy={false}
             draft={drafts.get("theme-notice")}

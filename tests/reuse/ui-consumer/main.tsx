@@ -359,7 +359,6 @@ function ChildNavigation(): Element {
           loading={false}
           paging={false}
           busy={false}
-          child={false}
           activity={() => ({ unstarted: 0, running: false })}
           permissions={[]}
           revert={null}
