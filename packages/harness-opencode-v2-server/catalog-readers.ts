@@ -165,8 +165,13 @@ function costs(
   rows: NativeModel["cost"],
 ): { costs: ModelCostTier[]; free: boolean | null } {
   const result: ModelCostTier[] = [];
+  if (!Array.isArray(rows)) return { costs: result, free: null };
   let unknown = !rows.length, positive = false;
   for (const row of rows) {
+    if (!row || typeof row !== "object") {
+      unknown = true;
+      continue;
+    }
     const rates = [row.input, row.output, row.cache?.read, row.cache?.write];
     positive ||= rates.some((rate) =>
       typeof rate === "number" && Number.isFinite(rate) && rate > 0
@@ -191,6 +196,16 @@ function costs(
   }
   return { costs: result, free: positive ? false : unknown ? null : true };
 }
+function variants(model: NativeModel): string[] {
+  if (!Array.isArray(model.variants)) return [];
+  return [
+    ...new Set(
+      model.variants.flatMap((row) =>
+        typeof row?.id === "string" && row.id ? [row.id] : []
+      ),
+    ),
+  ];
+}
 export function mapModels(
   models: readonly NativeModel[],
   providers: readonly NativeProvider[],
@@ -198,45 +213,65 @@ export function mapModels(
   entries: NativeConfig,
 ): ModelCatalog {
   const catalog: ModelCatalog = { providers: [], defaultState: "unknown" };
+  const seen = new Set<string>();
   for (const provider of providers) {
+    if (
+      typeof provider?.id !== "string" || !provider.id || seen.has(provider.id)
+    ) continue;
+    seen.add(provider.id);
+    const modelsSeen = new Set<string>();
     catalog.providers.push({
       id: provider.id,
-      name: provider.name,
-      availability: provider.activation === "auto"
-        ? "automatic"
-        : provider.activation,
+      name: typeof provider.name === "string" && provider.name
+        ? provider.name
+        : provider.id,
+      ...(provider.activation === "auto"
+        ? { availability: "automatic" }
+        : provider.activation === "enabled" ||
+            provider.activation === "disabled"
+        ? { availability: provider.activation }
+        : {}),
       provenance: provenance(
         entries,
         (entry) => !!entry.info.providers?.[provider.id],
       ),
-      models: models.filter((model) =>
-        model.providerID === provider.id && model.enabled &&
-        (!model.type || model.type === "chat")
-      ).map((model) => {
+      models: models.flatMap((model) => {
+        if (
+          model?.providerID !== provider.id || model.enabled !== true ||
+          (model.type && model.type !== "chat") ||
+          typeof model.id !== "string" ||
+          !model.id || modelsSeen.has(model.id) ||
+          !["active", "alpha", "beta", "deprecated"].includes(model.status)
+        ) return [];
+        modelsSeen.add(model.id);
         const price = costs(model.cost);
-        return {
+        const limit = model.limit?.context;
+        const release = new Date(model.time?.released);
+        return [{
           id: model.id,
-          name: model.name,
+          name: typeof model.name === "string" && model.name
+            ? model.name
+            : model.id,
           status: model.status,
-          variants: model.variants.map((variant) => variant.id),
+          variants: variants(model),
           free: price.free,
           ...(price.costs.length ? { costs: price.costs } : {}),
           ...(price.costs.length === 1 && !price.costs[0].tier &&
               model.cost.length === 1
             ? { cost: price.costs[0] }
             : {}),
-          ...(Number.isFinite(model.limit.context) && model.limit.context > 0
-            ? { contextLimit: model.limit.context }
+          ...(Number.isFinite(limit) && limit > 0
+            ? { contextLimit: limit }
             : {}),
-          ...(Number.isFinite(model.time.released) && model.time.released > 0
-            ? { releaseDate: new Date(model.time.released).toISOString() }
+          ...(Number.isFinite(release.valueOf()) && release.valueOf() > 0
+            ? { releaseDate: release.toISOString() }
             : {}),
           provenance: provenance(
             entries,
             (entry) =>
               !!entry.info.providers?.[provider.id]?.models?.[model.id],
           ),
-        };
+        }];
       }),
     });
   }
@@ -254,7 +289,7 @@ export function mapModels(
     catalog.defaultState = matches ? "configured" : "applied";
     if (
       matches && configured.variant &&
-      applied.variants.some((variant) => variant.id === configured.variant)
+      variants(applied).includes(configured.variant)
     ) catalog.defaultVariant = configured.variant;
     catalog.provenance = provenance(
       entries,

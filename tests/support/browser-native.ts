@@ -398,8 +398,24 @@ export class BrowserV2Native implements BrowserNative {
           },
         ]
     );
+    // Native import stores session info and transcript separately. Keep the
+    // current pair coherent with the fixture's last explicit model switch.
+    const last = data.findLast((row) => object(row).type === "model-switched");
+    const selected = object((last && object(last).model) ?? {});
     const raw = await this.native.api.experimental.session.import({
-      info,
+      info: typeof selected.providerID === "string" &&
+          typeof selected.id === "string"
+        ? {
+          ...info,
+          model: {
+            providerID: selected.providerID,
+            id: selected.id,
+            ...(typeof selected.variant === "string"
+              ? { variant: selected.variant }
+              : {}),
+          },
+        }
+        : info,
       messages: JSON.parse(JSON.stringify(data)),
       location: { directory },
     });

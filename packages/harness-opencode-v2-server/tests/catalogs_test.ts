@@ -180,3 +180,38 @@ Deno.test("V2 command collisions retain native names and distinct skill identiti
   assert(retained.every((skill) => skill.source === "skill"));
   assertFalse(JSON.stringify(skills).includes("do-not-expose"));
 });
+
+Deno.test("V2 partial integration rows cannot poison other provider/model pairs", () => {
+  const partial = {
+    id: "claude-agent",
+    activation: "new-native-activation",
+  } as unknown as NativeProvider;
+  const opus = {
+    ...model("opus"),
+    providerID: "claude-agent",
+    cost: undefined,
+    limit: undefined,
+    time: { released: Number.MAX_SAFE_INTEGER },
+    variants: [{ id: "high" }, null],
+  } as unknown as NativeModel;
+  const fullyKnown = model("opus", [zero]);
+  const catalog = mapModels(
+    [opus, fullyKnown, fullyKnown],
+    [partial, provider, provider],
+    opus,
+    [],
+  );
+  const decoder = modelCatalogCodec.create();
+  for (const chunk of modelCatalogCodec.chunks(catalog, 1)) {
+    decoder.append(chunk);
+  }
+  assertEquals(decoder.finish(), catalog);
+  assertEquals(catalog.default, { provider: "claude-agent", model: "opus" });
+  assertEquals(catalog.providers.map((p) => [p.id, p.name, p.availability]), [
+    ["claude-agent", "claude-agent", undefined],
+    ["provider", "Provider", "automatic"],
+  ]);
+  assertEquals(catalog.providers[0].models[0].variants, ["high"]);
+  assertEquals(catalog.providers[0].models[0].free, null);
+  assertEquals(catalog.providers[1].models[0].free, true);
+});

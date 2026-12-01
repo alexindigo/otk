@@ -277,7 +277,7 @@ export class OpencodeV2ServerAdapter implements Harness {
             signal,
           )).location.directory,
         config.digest,
-        config.catalogs,
+        { ...config.catalogs, requestms: config.harness.requestms },
         diagnostic,
         reads,
       );
