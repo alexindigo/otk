@@ -85,6 +85,11 @@ export async function toolScript(
 export const workPanel = (page: Page) =>
   page.locator('#otk-panel-content[aria-label="Work log"]');
 
+// WP16 addendum 11: success-only details belong to the reply's footer.
+const completionDisclosure = 'footer button[aria-label="Completion details"]';
+export const completionDetails = (reply: Locator) =>
+  reply.locator(completionDisclosure);
+
 /** Open the Work log for this reply, not the latest reply in another view (D74). */
 export async function openWork(reply: Locator): Promise<Locator> {
   const page = reply.page();
@@ -218,14 +223,23 @@ export async function revealTool(
   if (!await row.count()) {
     const work = panel ?? await openLatestWork(page);
     row = work.locator(selector);
-    if (!await row.count()) {
-      for (
-        const fold of await work.locator(
-          '.otk-work-run > .otk-tree-node .otk-disclosure-button:not(.otk-tool-toggle)[aria-expanded="false"]',
-        ).all()
-      ) {
+    const closed = work.locator(
+      '.otk-work-run > .otk-tree-node .otk-disclosure-button:not(.otk-tool-toggle)[aria-expanded="false"]',
+    );
+    while (!await row.count() && await closed.count()) {
+      // D74: expanding a run changes the closed set. Settle the same
+      // control before finding the next run; never store its index.
+      const fold = await closed.first().elementHandle();
+      try {
         await fold.click();
-        if (await row.count()) break;
+        await expect.poll(() =>
+          fold.evaluate((button) =>
+            !button.isConnected ||
+            button.getAttribute("aria-expanded") === "true"
+          )
+        ).toBe(true);
+      } finally {
+        await fold.dispose();
       }
     }
   }
@@ -560,9 +574,9 @@ export async function runNativeTool(
   }, { timeout: 60_000, message: `Browser ownership of ${name} reply` })
     .toBeTruthy();
   const key = JSON.stringify(`reply:${turnID!}`);
-  const reply = page.locator(
-    `.otk-messages [data-virtual-key=${key}] [data-role="assistant"]`,
-  );
+  const replySelector =
+    `.otk-messages [data-virtual-key=${key}] [data-role="assistant"]`;
+  const reply = page.locator(replySelector);
   await expect(reply.getByText(answer, { exact: true })).toBeVisible({
     timeout: 60_000,
   });
@@ -583,7 +597,8 @@ export async function runNativeTool(
     });
   }, { message: `Browser publication of completed ${name} tool` }).toBe(true);
   await openWork(reply);
-  return result!;
+  // D74: the Work panel belongs to the grouped reply, not its tool's source.
+  return { ...result!, replySelector };
 }
 
 /** Join publication, disclose identity-owned ancestry, then measured scrolling. */
@@ -670,7 +685,7 @@ async function revealMeasured(
   }
   const probe = async () => {
     const measured = await pane.evaluate(
-      async (pane, { selector, messageID, live }) => {
+      async (pane, { selector, messageID, live, completionDisclosure }) => {
         // A scroll notification precedes nested virtual-window installation. Join
         // the measured range (including mounted identities), not only the wheel's
         // scrollend, before treating an absent selector as an exhausted range.
@@ -732,9 +747,17 @@ async function revealMeasured(
         // WP16 gives successful terminal records a footer-owned disclosure, so
         // their interval is not mounted until that public control is opened.
         // Acquire that ancestry through the real control, not a forced DOM row.
-        const completion = live && messageID && !pane.querySelector(selector)
+        const published = (globalThis as typeof globalThis & {
+          transcriptPublication?: Map<string, import("@otk/protocol").Message>;
+        }).transcriptPublication;
+        const footerRecord = messageID && published?.get(messageID)?.parts.some(
+          (part) =>
+            part.kind === "external" &&
+            part.activity?.completion?.placement === "footer",
+        );
+        const completion = live && footerRecord && !pane.querySelector(selector)
           ? pane.querySelector<HTMLElement>(
-            '.otk-record-completion button[aria-expanded="false"]',
+            `${completionDisclosure}[aria-expanded="false"]`,
           )
           : undefined;
         if (completion) {
@@ -784,7 +807,7 @@ async function revealMeasured(
               pane.scrollTop,
         };
       },
-      { selector, messageID, live },
+      { selector, messageID, live, completionDisclosure },
     );
     // Virtual overscan changes the first mounted match after a wheel. The
     // acquired record identity stays fixed while its geometry settles.

@@ -3,6 +3,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import {
+  completionDetails,
   highlightedRange,
   prompt,
   wheelTranscript,
@@ -178,8 +179,13 @@ test("messages.highlight-2000-lines-passive-latency", {
     { timeout: 30_000 },
   ).toBe(true);
   // A text-only reply has no Work strip for step or completion bookkeeping.
-  await expect(page.locator(measuredReply).locator(".otk-work-strip"))
-    .toHaveCount(0);
+  const reply = page.locator(measuredReply);
+  await expect(reply.locator(".otk-work-strip")).toHaveCount(0);
+  const v2 = state.controller.info!.version.startsWith("2.");
+  const details = completionDetails(reply);
+  if (v2) {
+    await expect(details).toHaveAttribute("aria-expanded", "false");
+  }
   await expect.poll(() =>
     page.locator(".otk-messages").evaluate((root) => {
       const codes = Array.from(root.querySelectorAll(".otk-code code"))
@@ -281,6 +287,13 @@ test("messages.highlight-2000-lines-passive-latency", {
   ).toBe(true);
   assertHighlightBudget(evidence.blocks.slice(1), 20);
   assertHighlightBudget(evidence.revisions, 200);
+  if (v2) {
+    await details.click();
+    await expect(details).toHaveAttribute("aria-expanded", "true");
+    await expect(
+      reply.getByRole("button", { name: "Execution succeeded", exact: true }),
+    ).toBeVisible();
+  }
   console.info(
     "Highlight measurements",
     JSON.stringify({

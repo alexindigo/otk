@@ -9,6 +9,7 @@ import {
   openWork,
   recordToggle,
   revealAcquired,
+  revealTool,
   runNativeTool,
   workPanel,
 } from "../../pages/transcript.ts";
@@ -62,7 +63,7 @@ test("messages.reveal-joins-delayed-browser-publication", {
     capture.release();
   }
   await reveal;
-  await openWork(page.locator(`[data-message="${part.messageID}"]`));
+  await openWork(page.locator(part.replySelector));
   await expect(
     workPanel(page).locator("[data-tool=bash]"),
   ).toBeVisible();
@@ -116,11 +117,20 @@ test("messages.work-reveal-survives-virtual-segment-replacement", {
     title: "Reveal a work record",
   });
   await openSession(state, page, session.id);
+  // The targeted tool is not the turn's first native step (D74).
+  await state.controller.call("queueScript", {
+    lease: state.lease.lease,
+    chunks: [],
+    tool: {
+      name: "read",
+      input: { filePath: `${state.directory}/src/probe.txt` },
+    },
+  });
   const work = await runNativeTool(state, page, session.id, "bash", {
     command: "pwd",
     description: "Locate project directory",
   });
-  const reply = page.locator(`[data-message="${work.messageID}"]`);
+  const reply = page.locator(work.replySelector);
   const strip = reply.locator(".otk-work-strip");
   await page.getByRole("tab", { name: "Sessions", exact: true }).click();
   await expect(workPanel(page)).toHaveCount(0);
@@ -186,6 +196,34 @@ test("messages.work-reveal-reacquires-a-retired-disclosure", {
   });
   await openActivityGroups(page);
   await expect(page.getByRole("button", { name: "Retained activity" }))
+    .toHaveAttribute("aria-expanded", "true");
+});
+
+test("messages.work-reveal-reacquires-closed-runs-after-expansion", {
+  tag: ["@messages", "@contracts"],
+}, async ({ page }) => {
+  // D74: a target may be behind the second run. Opening the first run
+  // removes its control from the closed set before we can inspect the next.
+  await page.setContent(
+    `<article data-role="assistant"><div class="otk-work-strip" aria-current="true">Work log</div></article>
+    <section id="otk-panel-content" aria-label="Work log">
+      <div class="otk-work-run"><div class="otk-tree-node">
+        <button class="otk-disclosure-button" aria-expanded="false" onclick="this.setAttribute('aria-expanded','true')">First run</button>
+      </div></div>
+      <div class="otk-work-run"><div class="otk-tree-node">
+        <button class="otk-disclosure-button" aria-expanded="false" onclick="this.setAttribute('aria-expanded','true');this.insertAdjacentHTML('afterend','<span data-tool=edit>Requested edit</span>')">Second run</button>
+      </div></div>
+    </section>`,
+  );
+  const tool = await revealTool(
+    page,
+    "[data-tool=edit]",
+    page.locator("article"),
+  );
+  await expect(tool).toHaveText("Requested edit");
+  await expect(page.getByRole("button", { name: "First run", exact: true }))
+    .toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("button", { name: "Second run", exact: true }))
     .toHaveAttribute("aria-expanded", "true");
 });
 
