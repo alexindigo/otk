@@ -295,6 +295,9 @@ export class InboxFeature implements FrameSource {
   });
   #stops: (() => void)[] = [];
   #projects = new Map<string, ProjectRecord>();
+  #projectRanks = new Map<string, Set<string>>();
+  #rankRetry: ReturnType<typeof setTimeout> | undefined;
+  #rankRetryQueued = false;
   #tasks = new Map<string, TaskRecord>();
   #templates: string[] = [];
   #closed = false;
@@ -596,12 +599,10 @@ export class InboxFeature implements FrameSource {
       ),
       stores.projects.listen((change) => {
         this.#identity();
-        this.projectOrder.admit(
-          change.user,
-          change.upsert.map((project) => project.directory),
-        );
+        const pending = this.#projectRanks.get(change.user) ??
+          new Set<string>();
         for (const project of change.upsert) {
-          this.summaries.ensure(project.directory);
+          pending.add(project.directory);
           const known = this.#policies.find((policy) =>
             policy.user === change.user &&
             policy.directory === project.directory
@@ -616,10 +617,6 @@ export class InboxFeature implements FrameSource {
             this.#projects.set(project.directory, project);
             this.#discoveryProject(project.directory);
             this.#publication.capture("projects", project.directory);
-            this.#publication.queue(`project:${project.directory}`, {
-              op: "project.upsert",
-              project,
-            });
           }
         }
         for (const directory of change.remove) {
@@ -636,7 +633,10 @@ export class InboxFeature implements FrameSource {
             });
           }
         }
-        this.#summaryDirectories();
+        if (pending.size) {
+          this.#projectRanks.set(change.user, pending);
+          this.#admitProjectRanks();
+        } else this.#summaryDirectories();
       }),
       stores.finishes.listen(({ session, time, terminal }) => {
         // A reentrant write can deliver a newer notification first.
@@ -784,6 +784,47 @@ export class InboxFeature implements FrameSource {
   #summaryDirectories(): void {
     this.summaries.retain([...this.#projects.keys(), ...this.#discovered]);
   }
+  /** Committed rows are current immediately, but their ordered publications wait. */
+  #admitProjectRanks(): void {
+    if (this.#closed) return;
+    for (const [user, directories] of this.#projectRanks) {
+      try {
+        this.projectOrder.admit(user, directories);
+      } catch (error) {
+        if (!this.#rankRetryQueued && this.#rankRetry === undefined) {
+          console.warn(
+            "Project order admission failed; retaining committed rows",
+            error,
+          );
+        }
+        continue;
+      }
+      this.#projectRanks.delete(user);
+      for (const directory of directories) {
+        const project = user === this.#user && this.#projects.get(directory);
+        if (project) {
+          this.#publication.queue(`project:${directory}`, {
+            op: "project.upsert",
+            project,
+          });
+        }
+        this.summaries.ensure(directory);
+      }
+    }
+    if (!this.#projectRanks.size) this.#summaryDirectories();
+    else if (!this.#rankRetryQueued && this.#rankRetry === undefined) {
+      this.#rankRetryQueued = true;
+      queueMicrotask(() => {
+        this.#admitProjectRanks();
+        this.#rankRetryQueued = false;
+        if (this.#closed || !this.#projectRanks.size) return;
+        this.#rankRetry = setTimeout(() => {
+          this.#rankRetry = undefined;
+          this.#admitProjectRanks();
+        }, 1000);
+      });
+    }
+  }
   #recordOpened(user: string, session: string, opened: boolean): void {
     const ids = this.#opened.get(user) ?? new Set<string>();
     if (opened) ids.add(session);
@@ -913,6 +954,8 @@ export class InboxFeature implements FrameSource {
   }
   close(): void {
     this.#closed = true;
+    clearTimeout(this.#rankRetry);
+    this.#projectRanks.clear();
     this.#dependencyAbort.abort();
     this.states.close();
     this.programs?.close();
