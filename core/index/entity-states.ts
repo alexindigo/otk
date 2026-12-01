@@ -495,6 +495,9 @@ export class EntityStates {
     const parent = this.#parents.get(entry.id);
     const moved = parent !== entry.parentID;
     const admitted = !this.#own.has(entry.id);
+    const relocated =
+      this.#taskOf.get(entry.id) === taskEntityID("session", entry.id) &&
+      this.#discoveredOf.get(entry.id) !== this.#discoveredScope(entry.id);
     const previous = this.#states.get(entityKey("session", entry.id));
     const tasks = new Set<string>();
     if (moved) {
@@ -531,7 +534,7 @@ export class EntityStates {
       // change. Refresh only this family's ancestors, not the catalog.
       this.#ancestors(entry.id, upserts);
     }
-    if (admitted || moved || entry.deleted) {
+    if (admitted || moved || relocated || entry.deleted) {
       for (
         const id of new Set([entry.id, ...this.family.descendants(entry.id)])
       ) {
@@ -603,6 +606,10 @@ export class EntityStates {
       runStartedAt: start,
     };
   }
+  #discoveredScope(root: string): string | undefined {
+    const directory = this.rootDirectory(root);
+    return directory ? taskEntityID("discovered", directory) : undefined;
+  }
   /** Move the existing contribution before applying any change in its value. */
   #assign(
     id: string,
@@ -621,10 +628,7 @@ export class EntityStates {
       : undefined;
     // Keep family supervision independent of the project-wide navigation lamp.
     // Both consume this one membership verdict and the same own contribution.
-    const directory = root && this.rootDirectory(root);
-    const discovered = directory
-      ? taskEntityID("discovered", directory)
-      : undefined;
+    const discovered = root ? this.#discoveredScope(root) : undefined;
     const oldDiscovered = this.#discoveredOf.get(id);
     if (oldDiscovered !== discovered) {
       if (oldDiscovered) {

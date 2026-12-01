@@ -5,6 +5,7 @@ import {
   entityKey,
   type EntityState,
   projectSessionHierarchy,
+  type ProjectSummary,
 } from "@otk/protocol";
 import { createInbox, type InboxChanges, type InboxRpc } from "../inbox.ts";
 import { createState, type StateFactory } from "../state.ts";
@@ -21,6 +22,66 @@ const snapshot = (): InboxSnapshot => ({
   seen: {},
   finishes: {},
   pathTemplates: [],
+});
+
+Deno.test("a scoped task answer follows accepted snapshot and summary rekeys", () => {
+  const scope = "/checkout/subdir";
+  const summary = (directory: string): ProjectSummary => ({
+    directory,
+    scopes: [scope],
+    topology: {
+      repoID: "native",
+      leafDirectory: directory,
+      canonicalRoot: directory,
+    },
+    status: "none",
+    sessionCount: null,
+    unseenCount: 0,
+    lastActivity: 0,
+    authority: "current",
+  });
+  const model = createInbox(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => 3,
+    undefined,
+    () => scope,
+  );
+  const task = { ...snapshot().tasks[0], directory: scope };
+  model.receive({
+    t: "inbox.snapshot",
+    epoch: 3,
+    generation: "a",
+    revision: 0,
+    inbox: {
+      ...snapshot(),
+      tasks: [task],
+      summaries: { "/checkout": summary("/checkout") },
+    },
+  });
+  assertEquals(model.projectTasks("/checkout"), [task]);
+  assertEquals(model.projectTasks(scope), undefined);
+  model.receive({
+    t: "inbox.summaries",
+    generation: "a",
+    from: 0,
+    revision: 2,
+    summaries: [summary("/moved")],
+    remove: ["/checkout"],
+  });
+  assertEquals(model.projectTasks("/checkout"), undefined);
+  assertEquals(model.projectTasks("/moved"), [task]);
+  const updated = { ...task, name: "Updated" };
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "task.upsert", task: updated }],
+  });
+  assertEquals(model.projectTasks("/moved"), [updated]);
+  model.stop();
 });
 
 Deno.test("entity patches use the existing inbox revision fence and preserve unrelated identities", () => {

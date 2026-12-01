@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertNotEquals } from "@std/assert";
 import {
   Checkouts,
   checkoutsMigrations,
@@ -11,6 +11,141 @@ import type { ProjectSeed } from "@otk/harness";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import { ProjectOrder } from "../../../core/features/project-order.ts";
 import { tempDir, test } from "../../support/resources.ts";
+
+const oldRemote = "github.com/org/old";
+const newRemote = "github.com/org/new";
+const checkout = (
+  directory: string,
+  two: Partial<{ remote: string; present: boolean }> = {},
+): ProjectSeed => ({
+  directory,
+  authority: "current",
+  sessionCount: 1,
+  lastActivity: 1,
+  identities: [{
+    source: "native",
+    repoID: directory,
+    canonicalRoot: "/z",
+    recordedRoot: directory,
+    repository: {
+      checkout: directory,
+      root: two.present === false ? null : directory,
+      present: two.present !== false,
+      evidence: two.present === false ? "none" : "git",
+      remote: { key: two.remote ?? oldRemote },
+    },
+  }],
+});
+
+test("only the current original remote anchor can inherit a departing slot", async () => {
+  const db = new OtkDb(await tempDir("order-successor-"), [
+    projectsMigrations,
+    checkoutsMigrations,
+  ], { busyms: 0 });
+  const identity = new ProjectIdentity(new Checkouts(db));
+  const store = new ProjectOrderStore(db);
+  const order = new ProjectOrder(store, identity);
+  const learn = (...seeds: ProjectSeed[]) =>
+    order.admit(
+      "u",
+      seeds.map((s) => s.directory),
+      identity.learn(seeds).directories,
+    );
+  try {
+    learn(checkout("/a"), checkout("/z"));
+    const original = store.alias("u", "/z")!;
+    assertEquals(store.root("u", original), "/z");
+    learn(checkout("/z", { present: false }));
+    assertEquals(store.root("u", original), "/a");
+    learn(checkout("/z"));
+    learn(checkout("/a", { remote: newRemote }));
+    assertEquals(store.root("u", original), "/z");
+    assertNotEquals(store.alias("u", "/a"), original);
+  } finally {
+    order.close();
+    db.close();
+  }
+});
+
+test("after a restart, a persisted departing anchor yields rank to the surviving remote", async () => {
+  const path = await tempDir("order-departure-");
+  const open = (legacy = false) =>
+    new OtkDb(path, [
+      projectsMigrations,
+      legacy
+        ? {
+          ...checkoutsMigrations,
+          migrations: checkoutsMigrations.migrations.slice(0, 4),
+        }
+        : checkoutsMigrations,
+    ], { busyms: 0 });
+  let original: string;
+  {
+    const db = open(true);
+    const history = new Checkouts(db);
+    const identity = new ProjectIdentity({
+      list: () => history.list(),
+      authority: () => history.authority(),
+      remotes: () => history.remotes(),
+      anchors: () => history.anchors(),
+      save: (records, authority, remotes, anchors) =>
+        history.save(records, authority, remotes, anchors),
+    });
+    const store = new ProjectOrderStore(db);
+    const order = new ProjectOrder(store, identity);
+    try {
+      identity.learn([checkout("/a"), checkout("/b"), checkout("/z")]);
+      order.admit("u", ["/a", "/b", "/z", "/zz-tail"]);
+      original = store.alias("u", "/z")!;
+      assertEquals(store.root("u", original), "/z");
+    } finally {
+      order.close();
+      db.close();
+    }
+  }
+  {
+    const db = open();
+    const store = new ProjectOrderStore(db);
+    try {
+      const identity = new ProjectIdentity(new Checkouts(db));
+      assertEquals(
+        store.root("u", original),
+        "/z",
+        "the upgrade preserves the saved slot",
+      );
+      identity.learn([checkout("/z", { remote: newRemote })]);
+      assertEquals(
+        store.root("u", original),
+        "/z",
+        "order commit has not run yet",
+      );
+    } finally {
+      db.close();
+    }
+  }
+  {
+    const db = open();
+    const store = new ProjectOrderStore(db);
+    const order = new ProjectOrder(
+      store,
+      new ProjectIdentity(new Checkouts(db)),
+    );
+    try {
+      order.admit("u", []);
+      assertEquals(store.root("u", original), "/a");
+      assertEquals(store.list("u").map((r) => r.root), [
+        "/a",
+        "/z",
+        "/zz-tail",
+      ]);
+      assertEquals(store.alias("u", "/b"), original);
+      assertNotEquals(store.alias("u", "/z"), original);
+    } finally {
+      order.close();
+      db.close();
+    }
+  }
+});
 
 test("D84 upgrade preserves rank and alias order, then reroots and splits directly after the old slot", async () => {
   const db = new OtkDb(await tempDir("grouped-order-"), [
@@ -108,7 +243,13 @@ test("project order preserves proven checkout continuity without conflating clon
     >();
     const identity = {
       topology: (directory: string) => topology.get(directory),
-      memberships: (directory: string) => membership.get(directory) ?? [],
+      retired(directory: string) {
+        const rows = membership.get(directory) ?? [];
+        return rows.length > 0 &&
+          rows.every((row) =>
+            row.inventory === "current" && row.availability === "removed"
+          );
+      },
     };
     const evidence = (
       directory: string,
@@ -175,7 +316,7 @@ test("project order preserves proven checkout continuity without conflating clon
     assertEquals(roots(), ["/a", "/new/otk", "/z", "/clone", "/future-clone"]);
     const cold = new ProjectOrder(store, {
       topology: () => undefined,
-      memberships: () => [],
+      retired: () => false,
     });
     cold.admit("u", ["/new/otk", "/otk"]);
     assertEquals(cold.frame("u").projects, order.frame("u").projects);
@@ -184,5 +325,114 @@ test("project order preserves proven checkout continuity without conflating clon
   } finally {
     db.close();
     await Deno.remove(path, { recursive: true });
+  }
+});
+
+test("a current but unproven checkout absence does not donate a persisted slot", async () => {
+  const path = await tempDir("order-unknown-");
+  const open = () =>
+    new OtkDb(path, [projectsMigrations, checkoutsMigrations], { busyms: 0 });
+  const fact = (directory: string): ProjectSeed => ({
+    directory,
+    authority: "current",
+    sessionCount: 1,
+    lastActivity: 1,
+    identities: [{
+      source: "native",
+      repoID: "repo",
+      canonicalRoot: directory,
+      recordedRoot: directory,
+      inventory: [{ directory, kind: "checkout" }],
+    }],
+  });
+  {
+    const db = open();
+    const identity = new ProjectIdentity(new Checkouts(db));
+    const order = new ProjectOrder(new ProjectOrderStore(db), identity);
+    try {
+      identity.learn([fact("/old")]);
+      order.admit("u", ["/old"]);
+      order.admit("u", ["/unrelated"]);
+    } finally {
+      order.close();
+      db.close();
+    }
+  }
+  const db = open();
+  const identity = new ProjectIdentity(new Checkouts(db));
+  const store = new ProjectOrderStore(db);
+  const order = new ProjectOrder(store, identity);
+  try {
+    const saved = store.alias("u", "/old");
+    const changes = identity.learn([fact("/new")]);
+    assertEquals(
+      identity.memberships("/old").map((m) => [m.availability, m.inventory]),
+      [["unknown", "current"]],
+    );
+    order.admit("u", ["/new"], changes.directories);
+    assertNotEquals(store.alias("u", "/new"), saved);
+    assertEquals(store.list("u").map((row) => row.root), [
+      "/unrelated",
+      "/new",
+    ]);
+  } finally {
+    order.close();
+    db.close();
+  }
+});
+
+test("transferring the root retains an owned root for surviving persisted aliases", async () => {
+  const db = new OtkDb(await tempDir("order-transfer-"), [projectsMigrations], {
+    busyms: 0,
+  });
+  const store = new ProjectOrderStore(db);
+  try {
+    const old = store.create("u", "/old", "old-native");
+    const target = store.create("u", "/target");
+    store.attach("u", "/keep", old);
+    store.attach("u", "/old", target);
+    assertEquals(store.list("u"), [
+      { id: old, root: "/keep", directories: ["/keep"] },
+      { id: target, root: "/target", directories: ["/target", "/old"] },
+    ]);
+    db.write((tx) => store.split("u", "/target", target, tx));
+    assertEquals(store.root("u", target), "/old");
+  } finally {
+    db.close();
+  }
+});
+
+test("project order upgrade repairs a stranded root without moving its saved slot", async () => {
+  const path = await tempDir("order-root-upgrade-");
+  const db = new OtkDb(path, [{
+    ...projectsMigrations,
+    migrations: projectsMigrations.migrations.slice(0, 3),
+  }], { busyms: 0 });
+  const store = new ProjectOrderStore(db);
+  let id: string, target: string;
+  try {
+    id = store.create("u", "/gone", "former");
+    target = store.create("u", "/target", "target");
+    store.attach("u", "/retained", id);
+    // Model the exact invalid row left by a pre-upgrade root transfer.
+    db.connection.prepare(
+      "UPDATE project_order_aliases SET id=?,ordinal=1 WHERE user='u' AND directory='/gone'",
+    ).run(target);
+  } finally {
+    db.close();
+  }
+  const upgraded = new OtkDb(path, [projectsMigrations], { busyms: 0 });
+  try {
+    assertEquals(new ProjectOrderStore(upgraded).list("u"), [
+      { id, root: "/retained", directories: ["/retained"] },
+      {
+        id: target,
+        root: "/target",
+        repo: "target",
+        directories: ["/target", "/gone"],
+      },
+    ]);
+  } finally {
+    upgraded.close();
   }
 });

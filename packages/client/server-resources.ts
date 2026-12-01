@@ -621,7 +621,7 @@ export function createServerResources(o: {
         () => attached(id),
         () =>
           visible?.project.sidecarId === id
-            ? projectOwner(id).resolve(visible.project.directory)
+            ? visible.project.directory
             : undefined,
       );
       inboxes.set(id, model);
