@@ -1304,6 +1304,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       signal,
     );
     const historical: SessionMetadata[][] = [];
+    const historicalTerminals = new Map<string, TerminalEvidence>();
     await this.digest?.projects?.(generation, signal);
     const locations = await client.read(
       (api) => api.debug.location.list({ signal }),
@@ -1421,6 +1422,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         if (!rows.length) break;
         historical.push(rows);
         for (const row of rows) {
+          if (row.activity) historicalTerminals.set(row.id, row.activity);
           if (row.parentID) owners.add(ids.decode(row.parentID));
         }
         after = rows.at(-1)!.id;
@@ -1534,6 +1536,16 @@ export class OpencodeV2ServerAdapter implements Harness {
           );
         } else this.#running.delete(raw.id);
         const entry = this.#metadata(raw, !!active[raw.id]);
+        // Reconcile the two reads before publishing. Publishing either one
+        // separately could grant legacy acknowledgement irreversibly.
+        const earlier = historicalTerminals.get(entry.id);
+        if (earlier) {
+          entry.activity = {
+            ...entry.activity,
+            ...latestTerminal(earlier, entry.activity),
+          };
+          historicalTerminals.delete(entry.id);
+        }
         const ended = previous !== undefined && !active[raw.id] &&
             millis(raw.time.idle) > previous
           ? millis(raw.time.idle)
@@ -1557,7 +1569,12 @@ export class OpencodeV2ServerAdapter implements Harness {
       }
       for (const rows of historical) {
         signal.throwIfAborted();
-        for (const row of rows) this.#merge(row);
+        for (const row of rows) {
+          if (
+            this.#errors.accepts(row.id) &&
+            (!row.activity || historicalTerminals.has(row.id))
+          ) this.#merge(row);
+        }
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
       // Request ownership still changes when its session metadata read is
