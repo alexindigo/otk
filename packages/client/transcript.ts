@@ -2154,9 +2154,10 @@ export function createTranscript(
             )
           );
           const { deleted } = boundary.extend(page, {
-            // A page cannot disprove a newer accepted mutation.
             // The raw page is a spatial witness, but not evidence against a
+            // newer accepted mutation. Catchup bodies share the page's proof.
             retain: (id) => newer(id) !== undefined,
+            bodies: messages,
           })!;
           i++;
           if (retain) {
