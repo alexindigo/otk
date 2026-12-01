@@ -46,6 +46,16 @@ export function validateCommandArguments(
   value: unknown,
   path = "arguments",
 ): void {
+  const problem = commandArgumentProblem(schema, value, path);
+  if (problem !== undefined) throw new Error(problem);
+}
+
+/** Discovery rejects inputs as data; only invocation and parsing throw. */
+export function commandArgumentProblem(
+  schema: CommandArguments,
+  value: unknown,
+  path = "arguments",
+): string | undefined {
   if (value === undefined && (schema.optional || schema.type === "none")) {
     return;
   }
@@ -54,40 +64,42 @@ export function validateCommandArguments(
     if (
       !value || typeof value !== "object" ||
       Object.getPrototypeOf(value) === Object.prototype
-    ) throw new Error(`Invalid ${path}: requires local input`);
+    ) return `Invalid ${path}: requires local input`;
     return;
   }
   if (schema.type === "none") {
-    throw new Error("This command takes no arguments");
+    return "This command takes no arguments";
   }
   if (schema.enum && !schema.enum.some((option) => option === value)) {
-    throw new Error(`Invalid ${path}: expected ${schema.enum.join(" | ")}`);
+    return `Invalid ${path}: expected ${schema.enum.join(" | ")}`;
   }
   if (schema.type === "array") {
     if (!Array.isArray(value)) {
-      throw new Error(`Invalid ${path}: expected array`);
+      return `Invalid ${path}: expected array`;
     }
     if (schema.items) {
       for (let index = 0; index < value.length; index++) {
-        validateCommandArguments(
+        const problem = commandArgumentProblem(
           schema.items,
           value[index],
           `${path}[${index}]`,
         );
+        if (problem !== undefined) return problem;
       }
     }
     return;
   }
   if (schema.type === "object") {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error(`Invalid ${path}: expected object`);
+      return `Invalid ${path}: expected object`;
     }
     for (const [key, field] of Object.entries(schema.properties ?? {})) {
-      validateCommandArguments(
+      const problem = commandArgumentProblem(
         field,
         (value as Record<string, unknown>)[key],
         `${path}.${key}`,
       );
+      if (problem !== undefined) return problem;
     }
     return;
   }
@@ -95,7 +107,7 @@ export function validateCommandArguments(
     typeof value !== schema.type ||
     (schema.type === "number" && !Number.isFinite(value))
   ) {
-    throw new Error(`Invalid ${path}: expected ${schema.type}`);
+    return `Invalid ${path}: expected ${schema.type}`;
   }
 }
 
