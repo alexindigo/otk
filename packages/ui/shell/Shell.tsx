@@ -1198,6 +1198,7 @@ export default function Shell(
                             }
                           >
                             {(target) => {
+                              const composer = navigation.composer(target);
                               const ports = sessionPorts({
                                 target,
                                 resources,
@@ -1310,8 +1311,6 @@ export default function Shell(
                                           .entities,
                                         entityKey("session", target.sessionID),
                                       )}
-                                      child={!!target.rootID ||
-                                        !!info()?.parentID}
                                       onOpenChild={(id) =>
                                         void commands.run("session.child", id)
                                           .catch(
@@ -1353,6 +1352,8 @@ export default function Shell(
                                       paging={session.state.paging}
                                       exhausted={session.state.exhausted}
                                       draft={draft()}
+                                      composerCollapsed={composer.collapsed()}
+                                      onJoinComposer={composer.open}
                                       composerSuspended={composerSuspended(
                                         target,
                                       )}

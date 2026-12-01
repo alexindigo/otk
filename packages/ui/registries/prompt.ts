@@ -23,8 +23,9 @@ export interface PromptProps {
   activity(): import("@otk/client").SessionActivity;
   deliveryVerdict?(input: DeliveryComposerInput): DeliveryVerdict;
   suspended?: boolean;
-  /** Start with settings only; the user can join this conversation. */
-  joinRequired?: boolean;
+  /** The session owner can publish a settings-only composer until Join. */
+  collapsed?: boolean;
+  onJoin?(): void;
   context?: {
     agent?: string;
     model?: import("@otk/protocol").ModelRef;
