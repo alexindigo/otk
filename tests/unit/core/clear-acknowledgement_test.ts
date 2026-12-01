@@ -70,6 +70,7 @@ function open(
   directory: string,
   rows: IndexMetadata[],
   beforeIdentities: () => Promise<void> | void = () => {},
+  identity: string | (() => string) = "alice",
 ) {
   const db = new OtkDb(directory, [
     projectsMigrations,
@@ -91,7 +92,7 @@ function open(
       templates: new ProjectTemplates(db),
     },
     index,
-    "alice",
+    identity,
     () => Promise.resolve([]),
     undefined,
     undefined,
@@ -146,6 +147,40 @@ const deliveredFailure = row(failure, {
     outcome: "failed",
     delivered: { parentID: root, receipt: "error", terminal: 22 },
   },
+});
+
+test("session and bulk acknowledgements retain their captured user over a held validation", async () => {
+  for (const method of ["sessions.seen", "sessions.acknowledge"] as const) {
+    let user = "alice";
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const f = open(await fixture(), [row(root, { activity: run(20) })], () => {
+      started.resolve();
+      return finish.promise;
+    }, () => user);
+    try {
+      const work = f.rpc.dispatch(
+        method,
+        method === "sessions.seen"
+          ? { sessionID: root, terminal: 20 }
+          : { scope: "subtree", sessionID: root },
+      );
+      await started.promise;
+      user = "bob";
+      finish.resolve();
+      await work;
+      assertEquals(
+        f.seen.tokens().map(({ user, session, time }) => ({
+          user,
+          session,
+          time,
+        })),
+        [{ user: "alice", session: root, time: 20 }],
+      );
+    } finally {
+      f.close();
+    }
+  }
 });
 
 test("restart retains an idle explicitly opened helper for keyed hydration", async () => {
