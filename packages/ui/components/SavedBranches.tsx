@@ -352,6 +352,7 @@ export default function SavedBranches(
                             onOpenChild={props.onOpenChild}
                             queued={false}
                             readOnly
+                            inlineWork
                             presentation={projection().presentations[id]}
                           />
                           <Show when={prompt()}>
