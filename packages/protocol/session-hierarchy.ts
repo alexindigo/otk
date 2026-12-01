@@ -23,6 +23,8 @@ export interface SessionHierarchyNode {
 export type TaskMembership = { kind: "pending" } | {
   kind: "unassigned";
   rootID: string;
+  /** Emitted for early protocol 29 consumers; not a current policy input. */
+  visibility?: "legacy";
 } | { kind: "assigned"; taskID: string; taskDirectory: string; rootID: string };
 
 /** An ordered task anchor is a destination only after the owner proves it. */
@@ -64,7 +66,7 @@ function membership(rootID?: string, task?: TaskRecord): TaskMembership {
       taskDirectory: task.directory,
       rootID,
     }
-    : { kind: "unassigned", rootID };
+    : { kind: "unassigned", rootID, visibility: "legacy" };
 }
 export interface HierarchySession {
   id: string;

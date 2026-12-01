@@ -45,6 +45,7 @@ test.describe("core capabilities", () => {
             membership: {
               kind: "unassigned",
               rootID: "tstv1-core",
+              visibility: "legacy",
             },
           }),
         })]),
