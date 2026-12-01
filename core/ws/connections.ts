@@ -187,12 +187,34 @@ export class Connections {
     }
   }
   #flushProjectFrames(connection: Connection): void {
-    if (!connection.welcomed) return;
-    const order = this.requests.projectOrder;
-    if (order && connection.orderRevision !== order.revision) {
-      this.#send(connection, order.frame(connection.principal));
+    if (!connection.welcomed || connection.ws.readyState !== WebSocket.OPEN) {
+      return;
     }
-    const programs = this.requests.programs?.frame(connection.principal);
+    const prepare = <T extends ProjectOrderFrame | ProgramsFrame>(
+      operation: T["t"],
+      read: () => T | undefined,
+    ): T | undefined => {
+      try {
+        return read();
+      } catch (cause) {
+        publicFailure(
+          cause,
+          (id, error) => this.requests.diagnostic?.(operation, id, error),
+        );
+        // No send means no revision advance; the next flush can repair it.
+      }
+    };
+    const order = prepare("projects.order", () => {
+      const owner = this.requests.projectOrder;
+      return owner && connection.orderRevision !== owner.revision
+        ? owner.frame(connection.principal)
+        : undefined;
+    });
+    if (order) this.#send(connection, order);
+    const programs = prepare(
+      "programs",
+      () => this.requests.programs?.frame(connection.principal),
+    );
     if (programs && programs.revision !== connection.programsRevision) {
       this.#send(connection, programs);
     }

@@ -304,3 +304,41 @@ test("a rejected current view baseline retires its connection, but an overtaken 
     await f.close();
   }
 });
+
+test("unavailable project order cannot interrupt a broadcast and retries the same revision", async () => {
+  const error = new Error("order unavailable");
+  const diagnostics: unknown[] = [];
+  let revision = 1, unavailable = false;
+  const f = await connectionFixture([], {
+    projectOrder: {
+      get revision() {
+        return revision;
+      },
+      frame() {
+        if (unavailable) throw error;
+        return { t: "projects.order", revision, projects: [] };
+      },
+      listen: () => () => {},
+    },
+    diagnostic: (_operation, _id, cause) => diagnostics.push(cause),
+  });
+  try {
+    await f.send({ t: "hello", protocol: PROTOCOL_VERSION });
+    const start = f.frames.length;
+    revision++;
+    unavailable = true;
+    f.connections.broadcast({ t: "bootstrap.complete" });
+    assertEquals(f.frames.slice(start).map((frame) => frame.t), [
+      "bootstrap.complete",
+    ]);
+    assertEquals(diagnostics, [error]);
+    unavailable = false;
+    f.connections.broadcast({ t: "bootstrap.complete" });
+    assertEquals(f.frames.slice(start + 1).map((frame) => frame.t), [
+      "projects.order",
+      "bootstrap.complete",
+    ]);
+  } finally {
+    await f.close();
+  }
+});
