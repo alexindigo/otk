@@ -21,7 +21,7 @@ export class ProjectOrder {
   constructor(
     readonly store: ProjectOrderStore,
     readonly identity:
-      & Pick<ProjectIdentity, "topology" | "memberships">
+      & Pick<ProjectIdentity, "topology" | "retired">
       & Partial<
         Pick<
           ProjectIdentity,
@@ -194,11 +194,9 @@ export class ProjectOrder {
         ) {
           return false;
         }
-        const memberships = this.identity.memberships(candidate.root);
-        return memberships.length > 0 &&
-          memberships.every((member) =>
-            member.inventory === "current" && member.availability !== "present"
-          );
+        return candidate.directories.every((alias) =>
+          this.identity.retired(alias)
+        );
       });
       if (retired.length === 1) {
         const id = retired[0].id;

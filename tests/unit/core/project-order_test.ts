@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertNotEquals } from "@std/assert";
 import {
   Checkouts,
   checkoutsMigrations,
@@ -108,7 +108,13 @@ test("project order preserves proven checkout continuity without conflating clon
     >();
     const identity = {
       topology: (directory: string) => topology.get(directory),
-      memberships: (directory: string) => membership.get(directory) ?? [],
+      retired(directory: string) {
+        const rows = membership.get(directory) ?? [];
+        return rows.length > 0 &&
+          rows.every((row) =>
+            row.inventory === "current" && row.availability === "removed"
+          );
+      },
     };
     const evidence = (
       directory: string,
@@ -175,7 +181,7 @@ test("project order preserves proven checkout continuity without conflating clon
     assertEquals(roots(), ["/a", "/new/otk", "/z", "/clone", "/future-clone"]);
     const cold = new ProjectOrder(store, {
       topology: () => undefined,
-      memberships: () => [],
+      retired: () => false,
     });
     cold.admit("u", ["/new/otk", "/otk"]);
     assertEquals(cold.frame("u").projects, order.frame("u").projects);
@@ -184,5 +190,58 @@ test("project order preserves proven checkout continuity without conflating clon
   } finally {
     db.close();
     await Deno.remove(path, { recursive: true });
+  }
+});
+
+test("a current but unproven checkout absence does not donate a persisted slot", async () => {
+  const path = await tempDir("order-unknown-");
+  const open = () =>
+    new OtkDb(path, [projectsMigrations, checkoutsMigrations], { busyms: 0 });
+  const fact = (directory: string): ProjectSeed => ({
+    directory,
+    authority: "current",
+    sessionCount: 1,
+    lastActivity: 1,
+    identities: [{
+      source: "native",
+      repoID: "repo",
+      canonicalRoot: directory,
+      recordedRoot: directory,
+      inventory: [{ directory, kind: "checkout" }],
+    }],
+  });
+  {
+    const db = open();
+    const identity = new ProjectIdentity(new Checkouts(db));
+    const order = new ProjectOrder(new ProjectOrderStore(db), identity);
+    try {
+      identity.learn([fact("/old")]);
+      order.admit("u", ["/old"]);
+      order.admit("u", ["/unrelated"]);
+    } finally {
+      order.close();
+      db.close();
+    }
+  }
+  const db = open();
+  const identity = new ProjectIdentity(new Checkouts(db));
+  const store = new ProjectOrderStore(db);
+  const order = new ProjectOrder(store, identity);
+  try {
+    const saved = store.alias("u", "/old");
+    const changes = identity.learn([fact("/new")]);
+    assertEquals(
+      identity.memberships("/old").map((m) => [m.availability, m.inventory]),
+      [["unknown", "current"]],
+    );
+    order.admit("u", ["/new"], changes.directories);
+    assertNotEquals(store.alias("u", "/new"), saved);
+    assertEquals(store.list("u").map((row) => row.root), [
+      "/unrelated",
+      "/new",
+    ]);
+  } finally {
+    order.close();
+    db.close();
   }
 });
