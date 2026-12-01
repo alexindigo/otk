@@ -8,6 +8,7 @@ import {
   isRealPrompt,
   knownDerived,
   MAX_MESSAGE_CURSOR_LENGTH,
+  mergePromptSelection,
   MESSAGE_PAGE_SIZE,
   OperationFailure,
   outcomeTime,
@@ -92,6 +93,19 @@ interface Baseline {
   source?: string;
   presentation?: import("@otk/protocol").ContentSession;
   notices?: import("@otk/protocol").PublicFailure[];
+}
+
+/** A current composer sends against the actual native session, not a historical
+ * switch row. A staged rewind instead keeps the selection at its cutoff. */
+function currentPrompt(
+  raw: NativeSession,
+  prompt?: LatestPrompt,
+): LatestPrompt | undefined {
+  if (!prompt || raw.revert?.messageID || !raw.model) return prompt;
+  return mergePromptSelection(prompt, {
+    model: { provider: raw.model.providerID, model: raw.model.id },
+    variant: raw.model.variant,
+  });
 }
 interface Cursor {
   v: 3;
@@ -984,7 +998,7 @@ export class Transcript {
     }
     // Scalar native context is authoritative before the page/replay is sealed.
     // A live step can have arrived while this first capture was still reading.
-    baseline.prompt = facts.metadata.prompt;
+    baseline.prompt = currentPrompt(baseline.raw, facts.metadata.prompt);
     for (const [id, context] of Object.entries(facts.contexts)) {
       const live = this.#live.get(id);
       const nativeParent = baseline.contexts.get(id)?.nativeParent ??
@@ -2120,7 +2134,7 @@ export class Transcript {
         },
         items,
         older,
-        prompt: facts.metadata.prompt,
+        prompt: currentPrompt(owner.raw, facts.metadata.prompt),
         catchup,
         helpers: {},
         recovering,
@@ -2166,7 +2180,11 @@ export class Transcript {
             "Message baseline was replaced",
           );
         }
-        result.prompt = coverage.prompt ?? result.prompt;
+        result.prompt = currentPrompt(
+          owner.raw,
+          coverage.prompt ?? result.prompt,
+        );
+        owner.prompt = result.prompt;
         for (const [turnID, turn] of Object.entries(result.turns)) {
           turn.boundary = coverage.boundaries.find((b) =>
             b.turnID === turnID
@@ -3603,7 +3621,6 @@ export class Transcript {
     const context = facts.contexts[raw.id];
     if (context) {
       this.#acceptFacts(baseline, facts);
-      baseline.prompt = facts.metadata.prompt;
       const message = this.#map(raw, id, context);
       if (message) this.#publish(id, { op: "message.upsert", message });
     }
