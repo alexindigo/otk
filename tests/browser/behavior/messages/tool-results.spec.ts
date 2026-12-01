@@ -73,11 +73,10 @@ test(
         expected: "src/probe.ts:2: export const otk_result_marker = 1;",
       },
     ];
-    const sourceIDs: string[] = [];
-    async function details(item: typeof cases[number], messageID: string) {
-      const message = `[data-message=${JSON.stringify(messageID)}]`;
-      await revealAcquired(page, `${message} .otk-work-strip`);
-      const work = await openWork(page.locator(message));
+    const replies: string[] = [];
+    async function details(item: typeof cases[number], reply: string) {
+      await revealAcquired(page, `${reply} .otk-work-strip`);
+      const work = await openWork(page.locator(reply));
       const selector = `[data-tool=${item.tool}]`;
       await expandTool(page, selector);
       const row = work.locator(selector);
@@ -128,7 +127,7 @@ test(
         item.name,
         item.input,
       );
-      sourceIDs.push(raw.messageID);
+      replies.push(raw.replySelector);
       expect(raw.state.output).toBeTruthy();
       if (item.content === ".otk-code code") {
         if (v2) {
@@ -142,7 +141,7 @@ test(
           "  Line 2: export const otk_result_marker = 1;",
         );
       }
-      await details(item, raw.messageID);
+      await details(item, raw.replySelector);
     }
     const history = await state.native<unknown[]>(
       `/session/${session.id}/message`,
@@ -159,7 +158,7 @@ test(
       String(nativeCount),
     );
     for (const [index, item] of cases.entries()) {
-      await details(item, sourceIDs[index]);
+      await details(item, replies[index]);
     }
   },
 );
