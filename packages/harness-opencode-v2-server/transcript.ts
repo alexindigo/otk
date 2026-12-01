@@ -12,6 +12,7 @@ import {
   MESSAGE_PAGE_SIZE,
   OperationFailure,
   outcomeTime,
+  randomID,
   sessionErrorMessage,
   sourceAt,
 } from "@otk/protocol";
@@ -280,6 +281,11 @@ export class Transcript {
     { session: string; controller: AbortController; task: Promise<void> }
   >();
   #lifetime = new AbortController();
+  #archiveGeneration = randomID();
+  #archiveEpoch(id: string): string {
+    const { generation, revision } = this.replay.version(id);
+    return `${this.#archiveGeneration}:${generation}:${revision}`;
+  }
   #revisions = 0;
   /** Last durable sequence per session aggregate delivered on this connection. */
   #watermarks = new Map<string, number>();
@@ -356,7 +362,10 @@ export class Transcript {
     return task;
   }
   start(): void {
-    if (this.#lifetime.signal.aborted) this.#lifetime = new AbortController();
+    if (this.#lifetime.signal.aborted) {
+      this.#lifetime = new AbortController();
+      this.#archiveGeneration = randomID();
+    }
     this.#checking = true;
     for (const [id, work] of this.#history) this.#armHistory(id, work);
   }
@@ -1214,6 +1223,7 @@ export class Transcript {
     }
   }
   disconnect(): void {
+    this.#archiveGeneration = randomID();
     this.#retireBaseline();
     this.#releaseShellLookups();
     this.#releaseHistory();
@@ -1263,6 +1273,12 @@ export class Transcript {
     if (changed || force) this.invalidate(id);
     return changed || force;
   }
+  #readSession(id: string, signal: AbortSignal): Promise<NativeSession> {
+    return this.reader.client().read(
+      (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
+      signal,
+    );
+  }
   async #baseline(id: string, signal: AbortSignal): Promise<Baseline> {
     ids.decode(id);
     signal.throwIfAborted();
@@ -1280,13 +1296,7 @@ export class Transcript {
       };
       this.#opening.set(id, opening);
       opening.promise = this.#own(
-        this.reader.client().read(
-          (api) =>
-            api.session.get({ sessionID: ids.decode(id) }, {
-              signal: controller.signal,
-            }),
-          controller.signal,
-        ).then((raw) => {
+        this.#readSession(id, controller.signal).then((raw) => {
           controller.signal.throwIfAborted();
           if (epoch !== this.replay.clock(id).epoch) {
             throw new HarnessError(
@@ -1639,13 +1649,15 @@ export class Transcript {
     signal.throwIfAborted();
     const token = before === undefined ? undefined : decode(before);
     const revision = this.requests.revision(id);
+    const epoch = snapshot
+      ? this.#archiveEpoch(id)
+      : this.replay.clock(id).epoch;
     let baseline = this.#baselines.get(id);
     if (
       token &&
-      (!baseline || !!token.snapshot !== snapshot || token.session !== id ||
-        token.epoch !== this.replay.clock(id).epoch ||
-        token.cutoff !== (baseline.raw.revert?.messageID ?? null) ||
-        (!snapshot && token.source !== baseline.source) ||
+      (!!token.snapshot !== snapshot || token.session !== id ||
+        token.epoch !== epoch ||
+        (!snapshot && (!baseline || token.source !== baseline.source)) ||
         token.revision !== revision)
     ) {
       throw new HarnessError(
@@ -1669,7 +1681,14 @@ export class Transcript {
       });
     }
     try {
-      baseline ??= await this.#baseline(id, signal);
+      baseline ??= snapshot
+        ? {
+          raw: await this.#readSession(id, signal),
+          epoch,
+          controller: new AbortController(),
+          contexts: new Map(),
+        }
+        : await this.#baseline(id, signal);
       const owner = baseline;
       signal = AbortSignal.any([
         signal,
@@ -1683,6 +1702,12 @@ export class Transcript {
         native = token
           ? token.native || undefined
           : (cutoff && compatible ? nativeCursor(cutoff) : undefined);
+      if (token && token.cutoff !== (boundary ?? null)) {
+        throw new HarnessError(
+          "cursor-stale",
+          "Messages changed. Refresh messages before continuing.",
+        );
+      }
       const cached = !snapshot && native
         ? this.#cache?.get(this.#key(id, owner, native))
         : undefined;
@@ -1913,7 +1938,7 @@ export class Transcript {
         ? encode({
           v: 3,
           session: id,
-          epoch: owner.epoch,
+          epoch: snapshot ? epoch : owner.epoch,
           cutoff: boundary ?? null,
           native: (reuse ? native : page.next) ?? "",
           source: facts.source,
@@ -1928,8 +1953,7 @@ export class Transcript {
         const session = mapSession(owner.raw);
         signal.throwIfAborted();
         if (
-          owner !== this.#baselines.get(id) ||
-          owner.epoch !== this.replay.clock(id).epoch ||
+          epoch !== this.#archiveEpoch(id) ||
           revision !== this.requests.revision(id)
         ) {
           throw new HarnessError(
@@ -2712,6 +2736,7 @@ export class Transcript {
     this.helperEdges.retire(id);
     await this.requests.remove(id);
     this.release(id);
+    this.replay.invalidate(id);
   }
   #emitShell(
     id: string,
