@@ -40,6 +40,9 @@ export function createPrograms(
   factory: StateFactory = createState,
   report?: OperationReportPort,
   sidecarId?: string,
+  openProjectSettings?: (
+    target: { directory: string; projectID: string },
+  ) => void | Promise<void>,
 ): ProgramsReplica {
   const clock = factory({ revision: 0 });
   let frame: ProgramsFrame | undefined;
@@ -120,6 +123,14 @@ export function createPrograms(
         const retired = next.retiredName ?? "the other project";
         report?.(
           operationNotice("conflict", `Merged ${retired} into ${survivor}`, {
+            recover: openProjectSettings && {
+              label: "Project settings",
+              run: () =>
+                openProjectSettings({
+                  directory: next.directory,
+                  projectID: next.survivor,
+                }),
+            },
             facts: {
               action: "execution.set",
               target: { sidecarId, directory: next.directory },

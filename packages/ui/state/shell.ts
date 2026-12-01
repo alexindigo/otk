@@ -98,6 +98,9 @@ export function createShellState(
     policy?: import("@otk/protocol").ClientRequestPolicy;
     confirm(message: string): Promise<boolean>;
     reportOperation: import("@otk/client").OperationReportPort;
+    openExecutionSettings?: Parameters<
+      typeof createServerResources
+    >[0]["openExecutionSettings"];
     promptCommitted?(message: import("@otk/protocol").UserMessage): void;
     sendNotice?: Parameters<typeof createSessionActions>[0]["sendNotice"];
   },
@@ -109,6 +112,7 @@ export function createShellState(
     factory: solidState,
     error: (error) => navigation.fail(error),
     reportOperation: o.reportOperation,
+    openExecutionSettings: o.openExecutionSettings,
     retirePermissionActivityDisclosures: (id) =>
       disclosures.retire({ scope: permissionActivityDisclosureScope(id) }),
     sidecars: (receive) =>

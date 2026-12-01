@@ -30,6 +30,7 @@ import {
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
+  type ProjectSelection,
   sameView,
   type Selection,
   sessionKey,
@@ -177,6 +178,7 @@ export default function Shell(
     build: props.build,
     confirm: confirmCommand,
     reportOperation,
+    openExecutionSettings: (target) => openExecutionSettings(target),
     promptCommitted: (message) => recentModel(message),
     sendNotice: (target, id, feedback) =>
       sendPort.publish?.(target, id, feedback),
@@ -204,6 +206,7 @@ export default function Shell(
     fail: (cause) => navigation.fail(cause),
   });
   const settings = () => navigation.state.settings;
+  const pendingCreation = () => navigation.taskNavigation.current().pending;
   const project = () => navigation.state.project;
   // Resolve the active model at the shell boundary rather than re-running
   // project identity lookup for every tab, crumb and status-light binding.
@@ -265,6 +268,28 @@ export default function Shell(
     (report) => notifications.report(report),
   );
   const keyboard = createKeyboard(commands, fail, isMacKeyboard());
+  async function openExecutionSettings(
+    target: ProjectSelection & { projectID: string },
+  ) {
+    const label = resources.projectLabel(target.sidecarId, target.directory);
+    const execution = resources.projectExecution({ ...target, label });
+    if (!execution) return;
+    const editor =
+      resources.server(target.sidecarId)?.capabilities.includes("projectEdit")
+        ? await resources.openProjectEditor(target, { reportOperation }).catch(
+          () => undefined,
+        )
+        : undefined;
+    await commands.run("dialog.open", {
+      id: "project-settings",
+      input: {
+        name: label,
+        editor,
+        execution,
+        openPrograms: () => void commands.run("settings.open"),
+      },
+    });
+  }
   const leaveSheet = async () => {
     if (sheet()) await commands.run("layout.panel.toggle");
   };
@@ -1571,31 +1596,11 @@ export default function Shell(
                                     )}
                                   onProject={(project) => {
                                     if (!project.directory) return;
-                                    const target = {
+                                    void openExecutionSettings({
                                       sidecarId: LOCAL_SIDECAR,
                                       directory: project.directory,
-                                      label: project.label ?? "Project",
-                                    };
-                                    const execution = resources
-                                      .projectExecution(target);
-                                    if (!execution) return;
-                                    void resources.openProjectEditor(target, {
-                                      reportOperation,
-                                    }).catch(() => undefined)
-                                      .then((editor) =>
-                                        commands.run("dialog.open", {
-                                          id: "project-settings",
-                                          input: {
-                                            name: target.label,
-                                            editor,
-                                            execution,
-                                            openPrograms: () =>
-                                              void commands.run(
-                                                "settings.open",
-                                              ),
-                                          },
-                                        })
-                                      ).catch(fail);
+                                      projectID: project.scope.id,
+                                    }).catch(fail);
                                   }}
                                 />
                                 <ContainerTemplates
