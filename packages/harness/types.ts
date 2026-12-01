@@ -37,8 +37,10 @@ export type {
 export interface HarnessSink {
   /** When provided, index callbacks and this view share the publisher's scope. */
   readonly index?: SessionIndexView;
-  /** Persisted unseen identities, not the retained population. */
+  /** Identities demanding keyed startup hydration, not the retained population. */
   readonly retainedSessions?: readonly string[];
+  /** Unseen terminal identities needing historical delivery proof. */
+  readonly retainedTerminalSessions?: readonly string[];
   connection(state: HarnessState): void;
   capabilitiesChanged?(): void;
   /** Background failure with producer-selected safe copy; never a session error.

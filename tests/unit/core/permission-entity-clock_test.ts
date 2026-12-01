@@ -23,8 +23,9 @@ Deno.test("server permission deadlines publish one verdict to the session, task 
       childQuestions: 0,
     },
   };
+  const supervision = new SessionSupervision();
   const states = new EntityStates(
-    new SessionSupervision(),
+    supervision,
     {
       getMetadata: (id) => id === root.id ? root : undefined,
       ancestors: (id) => id === "helper" ? [root.id] : [],
@@ -77,4 +78,13 @@ Deno.test("server permission deadlines publish one verdict to the session, task 
   put();
   assertEquals(project()?.state, "working");
   assertEquals(clock.pending, 0);
+
+  // The native inventory lists the automatic request first. Policy selects
+  // the second identity; neither the lamp nor its evidence may borrow the first.
+  supervision.permissions(() => ["manual"]);
+  put("automatic", "manual");
+  assertEquals(session()?.state, "working");
+  clock.advanceTo(1400);
+  assertEquals(session()?.evidence?.requests?.permissions, [{ id: "manual" }]);
+  assertEquals(project()?.state, "blocked");
 });

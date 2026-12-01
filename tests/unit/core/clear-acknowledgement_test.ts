@@ -70,6 +70,7 @@ function open(
   directory: string,
   rows: IndexMetadata[],
   beforeIdentities: () => Promise<void> | void = () => {},
+  identity: string | (() => string) = "alice",
 ) {
   const db = new OtkDb(directory, [
     projectsMigrations,
@@ -91,7 +92,7 @@ function open(
       templates: new ProjectTemplates(db),
     },
     index,
-    "alice",
+    identity,
     () => Promise.resolve([]),
     undefined,
     undefined,
@@ -116,7 +117,7 @@ function open(
     active: () => true,
   });
   feature.approvalAttention(
-    (id) => index.getMetadata(id)?.activity?.permissions?.keys.length ?? 0,
+    (_id, keys) => keys,
     () => () => {},
   );
   index.projectAuthority("current");
@@ -146,6 +147,58 @@ const deliveredFailure = row(failure, {
     outcome: "failed",
     delivered: { parentID: root, receipt: "error", terminal: 22 },
   },
+});
+
+test("session and bulk acknowledgements retain their captured user over a held validation", async () => {
+  for (const method of ["sessions.seen", "sessions.acknowledge"] as const) {
+    let user = "alice";
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const f = open(await fixture(), [row(root, { activity: run(20) })], () => {
+      started.resolve();
+      return finish.promise;
+    }, () => user);
+    try {
+      const work = f.rpc.dispatch(
+        method,
+        method === "sessions.seen"
+          ? { sessionID: root, terminal: 20 }
+          : { scope: "subtree", sessionID: root },
+      );
+      await started.promise;
+      user = "bob";
+      finish.resolve();
+      await work;
+      assertEquals(
+        f.seen.tokens().map(({ user, session, time }) => ({
+          user,
+          session,
+          time,
+        })),
+        [{ user: "alice", session: root, time: 20 }],
+      );
+    } finally {
+      f.close();
+    }
+  }
+});
+
+test("restart retains an idle explicitly opened helper for keyed hydration", async () => {
+  const path = await fixture();
+  const first = open(path, [row(root), row(success, { parentID: root })]);
+  try {
+    first.seen.setOpened("alice", success, true);
+    first.seen.setOpened("bob", failure, true);
+  } finally {
+    first.close();
+  }
+  const restarted = open(path, []);
+  try {
+    assertEquals(restarted.feature.retained(), [success]);
+    assertEquals(restarted.feature.retainedTerminals(), []);
+  } finally {
+    restarted.close();
+  }
 });
 
 test("Clear learns ownership of a legacy indexed helper from native identity", async () => {
