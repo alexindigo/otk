@@ -87,10 +87,8 @@
 .otk-toasts-pager {
   /* The paging control borrows the cards' width; it never widens the cards. */
   contain: inline-size;
-  align-self: stretch;
   display: flex;
   justify-content: flex-end;
-  flex: none;
 }
 .otk-toasts-more {
   pointer-events: auto;
@@ -148,4 +146,30 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* Keep the cards at the composer edge. Pagination follows them in keyboard
+   order, but its own row reserves space before the cards are sized. */
+.otk-toast-stack-frame {
+  display: contents;
+}
+.otk-toasts.is-paged {
+  display: grid;
+  grid-template: auto minmax(0, auto) / minmax(0, max-content);
+  align-content: end;
+  justify-content: end;
+  align-items: stretch;
+  --toast-flex-shrink: 0;
+}
+.is-paged > .otk-toast-stack-frame {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  grid-row: 2;
+  --scroll-track-pointer-events: auto;
+}
+.is-paged .otk-toast-stack {
+  justify-content: flex-start;
+}
+.otk-toasts-pager {
+  grid-row: 1;
+  margin-block-end: var(--space-2);
 }

@@ -360,12 +360,14 @@ export function applicationNotifications(input: {
           sessionID: ref.session,
         }).then((requests) => {
           if (candidates.get(incoming.id) !== incoming) return;
-          const request = incoming.dismissalKey
-            ? requests.find((request) =>
-              incoming.dismissalKey === `question/${request.id}`
-            )
-            : requests[0];
-          if (!request) return retract(incoming.id);
+          // The key prefers an episode; it does not prove the root is clear
+          // if that episode resolved before the inventory was read.
+          const request = requests.find((request) =>
+            incoming.dismissalKey === `question/${request.id}`
+          ) ?? requests[0];
+          if (!request) {
+            return retract(incoming.id);
+          }
           const idle = requestIdle(
             input.entry(ref.sidecar, request.sessionID)?.timeUpdated,
             Date.now(),
@@ -378,7 +380,9 @@ export function applicationNotifications(input: {
           candidates.set(incoming.id, enriched);
           publish(enriched, previous);
         }, (error) => {
-          if (candidates.get(incoming.id) !== incoming) return;
+          if (candidates.get(incoming.id) !== incoming) {
+            return;
+          }
           publish(incoming, previous);
           fail(error, {
             action: "question.list",

@@ -1178,13 +1178,18 @@ export function createShellNavigation(o: {
     async removeServer(id) {
       const revisionAtInvocation = revision;
       const selected = session.state.selection;
-      const discard = selected?.sidecarId === id
-        ? await guard.release({
-          draft: "dropped",
-          message: "Discard your unsent input before removing this server?",
-        })
-        : undefined;
+      const keys = new Set(o.drafts.serverKeys(id));
+      if (selected?.sidecarId === id) {
+        keys.add(sessionKey(id, selected.sessionID));
+      }
+      const discard = await guard.release({
+        draft: "dropped",
+        keys: [...keys],
+        message: "Discard your unsent input before removing this server?",
+      });
       if (discard === false || revisionAtInvocation !== revision) return false;
+      // Consent names the captured scope, not drafts created while it was open.
+      if (o.drafts.serverKeys(id).some((key) => !keys.has(key))) return false;
       // Settings can supersede the pending lookup without changing the URL.
       const hash = navigation.current()?.hash ?? "";
       const acceptedServer = (route(hash) ?? projectRoute(hash))?.sidecarId;
@@ -1197,7 +1202,8 @@ export function createShellNavigation(o: {
         return false;
       }
       resources.remove(id);
-      if (discard) discard();
+      discard();
+      for (const key of keys) o.drafts.drop(key);
       return true;
     },
     observeView(value) {
