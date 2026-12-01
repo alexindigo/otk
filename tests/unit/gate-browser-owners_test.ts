@@ -27,3 +27,23 @@ Deno.test("UI-only changes keep their ordinary area without adding owner specs",
   assertArrayIncludes(selection.areas, ["composer"]);
   assertEquals(selection.browserSpecs, []);
 });
+
+Deno.test("inline path layout owners select the exact visual witness", () => {
+  const spec = "tests/browser/contracts/visual/file-paths.spec.ts";
+  const owners = [
+    "packages/ui/components/ActionButton.tsx",
+    "packages/ui/components/Blocks.css",
+    "packages/ui/components/Blocks.tsx",
+    "packages/ui/components/Message.css",
+    "packages/ui/components/PathLink.css",
+    "packages/ui/components/PathLink.tsx",
+    "packages/ui/shell/Shell.css",
+    "packages/ui/theme.css",
+  ];
+  assertEquals(
+    owners.filter((owner) =>
+      !select([owner], [], "base").browserSpecs.includes(spec)
+    ),
+    [],
+  );
+});

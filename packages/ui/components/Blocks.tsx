@@ -49,14 +49,15 @@ export function Inlines(props: { items: Inline[] }) {
 }
 type InlineProps<K extends Inline["i"]> = { item: Inline & { i: K } };
 const TableWrap = createContext(false);
-function InlineText(props: { text: string }) {
-  if (!useContext(TableWrap)) return <>{props.text}</>;
-  // Keep path components intact without changing the displayed/copied text.
-  // This also allows URLs to wrap between path segments, not inside them.
+function InlineText(props: { text: string; breakAtSlashes?: boolean }) {
+  const table = useContext(TableWrap);
+  // Give paths soft breaks without changing their text or waiting for file.stat.
   return (
-    <For each={props.text.split(/(?<=[/\\])(?=[^\s/\\])/u)} keyed={false}>
-      {(chunk, index) => <>{index > 0 && <wbr />}{chunk()}</>}
-    </For>
+    <Show when={table || props.breakAtSlashes} fallback={props.text}>
+      <For each={props.text.split(/(?<=[/\\])(?=[^\s/\\])/u)} keyed={false}>
+        {(chunk, index) => <>{index > 0 && <wbr />}{chunk()}</>}
+      </For>
+    </Show>
   );
 }
 function TextInline(props: InlineProps<"text">) {
@@ -78,7 +79,10 @@ function TextInline(props: InlineProps<"text">) {
         >
           {(mention) => (
             <PathLink mention={mention()}>
-              <InlineText text={segment().text} />
+              <InlineText
+                text={segment().text}
+                breakAtSlashes={"path" in mention()}
+              />
             </PathLink>
           )}
         </Show>
@@ -92,9 +96,9 @@ function CodeInline(props: InlineProps<"code">) {
     kind: "code-span",
     data: { text: props.item.text },
   }));
-  const code = () => (
+  const code = (breakAtSlashes = false) => (
     <code class="otk-prose-code" ref={target}>
-      <InlineText text={props.item.text} />
+      <InlineText text={props.item.text} breakAtSlashes={breakAtSlashes} />
     </code>
   );
   return (
@@ -103,7 +107,9 @@ function CodeInline(props: InlineProps<"code">) {
         pathSegments(props.item.text, "code", context.style)[0]?.mention}
       fallback={code()}
     >
-      {(mention) => <PathLink mention={mention()}>{code()}</PathLink>}
+      {(mention) => (
+        <PathLink mention={mention()}>{code("path" in mention())}</PathLink>
+      )}
     </Show>
   );
 }

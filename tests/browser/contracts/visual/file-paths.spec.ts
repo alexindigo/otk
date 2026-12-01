@@ -193,22 +193,29 @@ test(
     await replyPaths(state, page, undefined, () => narrow(state, page));
     const link = page.getByRole("button", { name: shot(state), exact: true });
     await expect(link).toBeVisible();
-    const { fragments, first, preceding } = await link.evaluate((node) => {
+    await page.evaluate(() => document.fonts.ready.then(() => {}));
+    const { copied, lines, preceding } = await link.evaluate((node) => {
       const range = document.createRange();
+      range.selectNodeContents(node);
+      const copied = range.toString();
       let text = node.previousSibling!;
       while (
         text && (text.nodeType !== Node.TEXT_NODE || !text.textContent?.trim())
       ) text = text.previousSibling!;
       range.selectNodeContents(text);
-      const rects = node.getClientRects();
+      // A soft break can give one line several boxes, including zero-width ones.
+      const rects = Array.from(node.getClientRects()).filter((r) =>
+        r.width > 0
+      );
       return {
-        fragments: rects.length,
-        first: rects[0].top,
+        copied,
+        lines: [...new Set(rects.map((r) => r.top))],
         preceding: range.getBoundingClientRect().top,
       };
     });
-    expect(fragments).toBeGreaterThanOrEqual(2);
-    expect(Math.abs(first - preceding)).toBeLessThanOrEqual(1);
+    expect(copied).toBe(shot(state));
+    expect(lines.length).toBeGreaterThanOrEqual(2);
+    expect(Math.abs(lines[0] - preceding)).toBeLessThanOrEqual(1);
   },
 );
 
