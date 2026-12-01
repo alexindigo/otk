@@ -23,6 +23,47 @@ export interface PreferenceControlsProps {
   onSet(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
 }
 
+/** Shared segmented preference presentation; callers supply selection and intent. */
+export function PreferenceSegments<T extends string>(props: {
+  label: string;
+  description?: string;
+  value: unknown;
+  options: readonly { value: T; label: string }[];
+  onValue(value: T): void;
+}): Element {
+  return (
+    <>
+      <span class="otk-control-label" title={props.label}>{props.label}</span>
+      <div
+        class="otk-preference-segments"
+        role="group"
+        aria-label={props.label}
+      >
+        <For each={props.options}>
+          {(option) => (
+            <button
+              type="button"
+              data-otk-selection="horizontal"
+              {...selection({
+                selected: props.value === option.value,
+                kind: "pressed",
+              })}
+              {...tooltip(
+                `${props.label} - apply ${option.label} now.${
+                  props.description ? ` ${props.description}` : ""
+                }`,
+              )}
+              onClick={() => props.onValue(option.value)}
+            >
+              <SelectionContent>{option.label}</SelectionContent>
+            </button>
+          )}
+        </For>
+      </div>
+    </>
+  );
+}
+
 /** A Settings toggle reflects its published value, not the browser's intent. */
 export function SettingsToggle(props: {
   label: string;
@@ -58,7 +99,11 @@ export function SettingsToggle(props: {
 
 /** The browser owns native intent, never an optimistic preference snapshot. */
 export default function PreferenceControls(
-  props: PreferenceControlsProps & { group?: string; children?: Element },
+  props: PreferenceControlsProps & {
+    group?: string;
+    firstRow?: Element;
+    children?: Element;
+  },
 ): Element {
   const report = useOperationReporter();
   let alive = true;
@@ -96,6 +141,9 @@ export default function PreferenceControls(
   return (
     <div class="otk-preference-controls">
       <fieldset>
+        <Show when={props.firstRow}>
+          {(row) => <div class="otk-preference-control">{row()}</div>}
+        </Show>
         <For each={rows()} keyed={(row) => row.key}>
           {(row) => {
             const control = () =>
@@ -110,58 +158,36 @@ export default function PreferenceControls(
                   when={control().kind === "toggle"}
                   fallback={
                     <>
-                      <span class="otk-control-label" title={row().label}>
-                        {row().label}
-                      </span>
                       <Show
                         when={control().kind === "segmented"}
                         fallback={
-                          <Select
-                            containerClass="otk-preference-select"
-                            label={row().label}
-                            tooltip={[
-                              `${row().label} - open the choices.`,
-                              row().description,
-                            ].filter(Boolean).join(" ")}
-                            name={row().key}
-                            aria-label={row().label}
-                            value={String(props.prefs[row().key])}
-                            options={options()}
-                            onValue={(value) => change(row().key, value)}
-                          />
+                          <>
+                            <span class="otk-control-label" title={row().label}>
+                              {row().label}
+                            </span>
+                            <Select
+                              containerClass="otk-preference-select"
+                              label={row().label}
+                              tooltip={[
+                                `${row().label} - open the choices.`,
+                                row().description,
+                              ].filter(Boolean).join(" ")}
+                              name={row().key}
+                              aria-label={row().label}
+                              value={String(props.prefs[row().key])}
+                              options={options()}
+                              onValue={(value) => change(row().key, value)}
+                            />
+                          </>
                         }
                       >
-                        <div
-                          class="otk-preference-segments"
-                          role="group"
-                          aria-label={row().label}
-                        >
-                          <For each={options()}>
-                            {(option) => (
-                              <button
-                                type="button"
-                                data-otk-selection="horizontal"
-                                {...selection({
-                                  selected:
-                                    props.prefs[row().key] === option.value,
-                                  kind: "pressed",
-                                })}
-                                {...tooltip(
-                                  `${row().label} - apply ${option.label} now.${
-                                    row().description
-                                      ? ` ${row().description}`
-                                      : ""
-                                  }`,
-                                )}
-                                onClick={() => change(row().key, option.value)}
-                              >
-                                <SelectionContent>
-                                  {option.label}
-                                </SelectionContent>
-                              </button>
-                            )}
-                          </For>
-                        </div>
+                        <PreferenceSegments
+                          label={row().label}
+                          description={row().description}
+                          value={props.prefs[row().key]}
+                          options={options()}
+                          onValue={(value) => change(row().key, value)}
+                        />
                       </Show>
                     </>
                   }

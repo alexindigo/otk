@@ -702,6 +702,14 @@ composition. Explicit null disables sidecar persistence, not local connectivity;
 committing branch preservation still refuses visibly when storage is
 unavailable.
 
+`createTextSize` owns Appearance's browser-local size. It reads through the
+shell's `browserStorage()` before the shell mounts, accepts the retired server
+value from the page bootstrap only for a missing key, and saves the result to
+`otk.textSize`. Settings and document paint consume the same synchronous owner;
+tabs on the same origin see storage changes without an RPC. When persistence is
+blocked, the shell uses its normal operation feedback and changes last only
+until reload.
+
 `createSession().transcripts` exposes this collection and `.transcript` borrows
 the selected resource. The compatibility `state.content` references its
 canonical content. Model catalogs and usage leases retain their existing

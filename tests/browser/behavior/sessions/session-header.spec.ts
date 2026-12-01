@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { crumbContextMeter, crumbRow } from "../../pages/crumbs.ts";
@@ -7,7 +8,7 @@ import { prompt } from "../../pages/transcript.ts";
 test("sessions.header-title-and-usage-fit-on-one-line", {
   tag: "@sessions",
 }, async ({ state, page }) => {
-  await state.product("prefs.set", { key: "textSize", value: "125" });
+  await setTextSize(state, page, "125");
   await state.product("layout.patch", {
     leftCollapsed: false,
     rightCollapsed: false,

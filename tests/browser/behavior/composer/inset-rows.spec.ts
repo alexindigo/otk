@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -38,7 +39,7 @@ test.describe("composer notice inset", () => {
         String(width === 760),
       );
       for (const scale of ["100", "125"]) {
-        await state.product("prefs.set", { key: "textSize", value: scale });
+        await setTextSize(state, page, scale);
         await expect(page.locator("html")).toHaveCSS(
           "--otk-scale",
           String(Number(scale) / 100),
@@ -122,7 +123,7 @@ test.describe("composer takeover inset", () => {
         String(width === 760),
       );
       for (const scale of ["100", "125"]) {
-        await state.product("prefs.set", { key: "textSize", value: scale });
+        await setTextSize(state, page, scale);
         await expect(page.locator("html")).toHaveCSS(
           "--otk-scale",
           String(Number(scale) / 100),

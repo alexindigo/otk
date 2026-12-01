@@ -343,10 +343,8 @@ presentations validate and freeze the same control contract. Toggles may declare
 `onValue`/`offValue` to preserve a legacy stored representation while checked
 means on; absent mappings use true/false. UI and command consumers share
 `preferenceToggleValue`, so neither surface coerces or rewrites saved values.
-The visual feature contributes `textSize` as one of `90`, `100`, `110`, `125` or
-`150` (percentage strings), default `100`. Its settings-only segmented control
-uses the same validated registry, storage and broadcast contract; it does not
-contribute a second Display command or browser-local preference. Theme IDs are
+The visual feature contributes `reducedColors` and `animationsOff`. Text size is
+browser-local and does not belong to the preference protocol. Theme IDs are
 bounded, nonempty identifier strings, independent of installed palettes; missing
 palettes resolve to the consumer's dark base at paint time, without changing the
 saved ID. System retains OS-mode base selection. The shipped contract uses

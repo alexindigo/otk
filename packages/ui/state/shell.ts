@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { entityKey, randomID } from "@otk/protocol";
+import { entityKey, errorMessage, randomID } from "@otk/protocol";
 import {
   type BranchHistory,
   browserStorage,
@@ -19,6 +19,7 @@ import {
   createSessionRename,
   createSessionRevert,
   createShellNavigation,
+  createTextSize,
   createTranscriptScopes,
   type CurrentClient,
   type Disclosures,
@@ -68,6 +69,7 @@ export interface ShellWork extends WorkSessionActions {
 }
 
 export interface ShellState {
+  textSize: ReturnType<typeof createTextSize>;
   reload: import("@otk/client").Reload;
   listInteraction(project: ProjectSelection, task?: string): ListInteraction;
   disclosures: Disclosures;
@@ -95,6 +97,7 @@ export function createShellState(
     parts: PartRegistry;
     tools: ToolRegistry;
     build?: string;
+    legacyTextSize?: unknown;
     policy?: import("@otk/protocol").ClientRequestPolicy;
     confirm(message: string): Promise<boolean>;
     reportOperation: import("@otk/client").OperationReportPort;
@@ -107,6 +110,15 @@ export function createShellState(
 ): ShellState {
   const index = createIndex();
   const storage = browserStorage();
+  const textSize = createTextSize({
+    storage,
+    legacySeed: o.legacyTextSize,
+    diagnostic: (cause) =>
+      o.reportOperation(operationFailure(cause, {
+        facts: { actionLabel: "Saving Text size", reason: errorMessage(cause) },
+      })),
+  });
+  onCleanup(textSize.watch(window));
   const resources = createServerResources({
     index,
     factory: solidState,
@@ -719,6 +731,7 @@ export function createShellState(
   });
   return {
     reload,
+    textSize,
     interact: transcriptScopes.interact,
     listInteraction: listScopes.get,
     disclosures,

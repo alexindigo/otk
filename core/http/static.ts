@@ -62,12 +62,18 @@ export async function staticFile(
     return null;
   }
 }
+/** Optional application bootstrap facts, not live preference state. */
+export interface PageSeed {
+  legacyTextSize?: string;
+}
+
 export async function staticResponse(
   path: string,
   app: {
     staticRoot: string;
     cfg?: Pick<ServiceConfig, "requests" | "connection">;
     build?: string;
+    pageSeed?: PageSeed;
   },
   request?: { dest?: string | null },
 ): Promise<Response> {
@@ -94,10 +100,11 @@ export async function staticResponse(
     const facts = {
       ...(app.cfg ? { policy: clientRequestPolicy(app.cfg) } : {}),
       ...(app.build ? { build: app.build } : {}),
+      ...app.pageSeed,
     };
     const bootstrap = Object.keys(facts).length
       ? `<script type="application/json" id="otk-bootstrap">${
-        JSON.stringify(facts)
+        JSON.stringify(facts).replaceAll("<", "\\u003c")
       }</script>`
       : "";
     const text = new TextDecoder().decode(bytes).replace(

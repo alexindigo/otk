@@ -6,6 +6,7 @@ import type { Harness } from "@otk/harness";
 import type { BootstrapRequests } from "./bootstrap.ts";
 import type { TerminalSockets } from "../terminals/mux.ts";
 import type { InlineImages } from "../files/inline-images.ts";
+import type { PageSeed } from "./static.ts";
 declare module "@pathfinder/pathfinder" {
   interface App {
     cfg: ServiceConfig;
@@ -14,6 +15,7 @@ declare module "@pathfinder/pathfinder" {
     connections: Connections;
     backend: Harness;
     staticRoot: string;
+    pageSeed?: PageSeed;
     build: string;
     instance: string;
     operationDiagnostic?(operation: string, id: string, cause: unknown): void;

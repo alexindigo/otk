@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -20,7 +21,7 @@ test("sessions.clear-attention-reviews-a-subtree-and-keeps-live-input", {
   const theme = process.env.OTK_CLEAR_THEME;
   if (theme) {
     await state.product("prefs.set", { key: "theme", value: theme });
-    await state.product("prefs.set", { key: "textSize", value: "125" });
+    await setTextSize(state, page, "125");
     await state.product("prefs.set", { key: "animationsOff", value: true });
   }
   const main = "tstv1-otk";

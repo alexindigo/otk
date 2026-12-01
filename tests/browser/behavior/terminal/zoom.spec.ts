@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { cleanup, observe, open, viewport } from "../../pages/terminal.ts";
 
@@ -58,7 +59,7 @@ test("terminal.cells-follow-app-type-and-fit-the-live-pty-at-browser-zoom", {
           deviceScaleFactor: zoom,
           mobile: false,
         });
-        await state.product("prefs.set", { key: "textSize", value: textSize });
+        await setTextSize(state, page, textSize);
         await expect.poll(() =>
           page.evaluate(() => ({
             scale: getComputedStyle(document.documentElement).getPropertyValue(

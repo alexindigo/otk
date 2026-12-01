@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -180,7 +181,7 @@ test.describe("sidebar row-level presentation", () => {
     const archive = page.locator(".otk-archived-toggle");
     const inactive = page.locator(".otk-inactive-toggle");
     for (const scale of ["100", "125", "150"] as const) {
-      await state.product("prefs.set", { key: "textSize", value: scale });
+      await setTextSize(state, page, scale);
       await expect.poll(() =>
         page.locator("html").evaluate((html) =>
           Number(getComputedStyle(html).getPropertyValue("--otk-scale"))

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import {
   expectPrompt,
   promptBox,
@@ -102,7 +103,7 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
     for (const [width, layout] of [[1280, "wide"], [600, "narrow"]] as const) {
       await page.setViewportSize({ width, height: 800 });
       for (const size of ["150", "100"]) {
-        await state.product("prefs.set", { key: "textSize", value: size });
+        await setTextSize(state, page, size);
         await expect.poll(() =>
           page.locator("html").evaluate((html) =>
             getComputedStyle(html).getPropertyValue("--otk-scale").trim()
