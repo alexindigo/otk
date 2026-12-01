@@ -1147,10 +1147,17 @@ export class InboxFeature implements FrameSource {
   }
 
   #acknowledge(
+    principal: string,
     entries: readonly { session: string; terminal: number; runID?: string }[],
     tx: StoreWrite,
   ): number[] {
-    return this.stores.seen.acknowledgeMany(this.user, entries, tx);
+    return this.stores.seen.acknowledgeMany(principal, entries, tx);
+  }
+
+  #requireAcknowledgementProjection(principal: string): void {
+    if (this.#user !== principal) {
+      throw new HarnessError("params", "Acknowledgement view changed");
+    }
   }
 
   register(rpc: RpcRegistry): void {
@@ -1380,6 +1387,8 @@ export class InboxFeature implements FrameSource {
         };
       },
       handler: async (ctx, { sessionID: id, terminal, runID }) => {
+        const principal = ctx.execution?.principal ?? user();
+        this.#requireAcknowledgementProjection(principal);
         // The request captures the exact published run before validation can
         // suspend. A replay for a successor, guessed key, or stale view can
         // never turn into an acknowledgement of the current execution.
@@ -1392,7 +1401,7 @@ export class InboxFeature implements FrameSource {
         await this.#validateAcknowledgement(ctx, entries);
         return localWrite(
           ctx,
-          (tx) => this.#acknowledge(entries, tx)[0] ?? 0,
+          (tx) => this.#acknowledge(principal, entries, tx)[0] ?? 0,
           seenReceipt,
         );
       },
@@ -1412,9 +1421,10 @@ export class InboxFeature implements FrameSource {
         return { sessionID: sessionID(p)!, opened: p.opened };
       },
       handler: async (ctx, { sessionID, opened }) => {
+        const principal = ctx.execution?.principal ?? user();
         await ctx.sessionDirectory(sessionID);
         return localWrite(ctx, (tx) => {
-          s.seen.setOpened(user(), sessionID, opened, tx);
+          s.seen.setOpened(principal, sessionID, opened, tx);
           return opened;
         }, openedReceipt);
       },
@@ -1437,7 +1447,9 @@ export class InboxFeature implements FrameSource {
         throw new HarnessError("params", "Expected helpers or subtree scope");
       },
       handler: async (ctx, p) => {
+        const principal = ctx.execution?.principal ?? user();
         if (p.scope === "subtree") await ctx.sessionDirectory(p.sessionID);
+        this.#requireAcknowledgementProjection(principal);
         const ids = p.scope === "helpers"
           ? this.states.finishedHelpers(p.task)
           : this.states.subtree(p.sessionID);
@@ -1459,7 +1471,7 @@ export class InboxFeature implements FrameSource {
         }));
         await this.#validateAcknowledgement(ctx, entries);
         return localWrite(ctx, (tx) => {
-          this.#acknowledge(entries, tx);
+          this.#acknowledge(principal, entries, tx);
           // D91: acknowledging a run is not closing the session.
           return { sessions };
         }, acknowledgeReceipt);
