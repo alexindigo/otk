@@ -218,14 +218,23 @@ export async function revealTool(
   if (!await row.count()) {
     const work = panel ?? await openLatestWork(page);
     row = work.locator(selector);
-    if (!await row.count()) {
-      for (
-        const fold of await work.locator(
-          '.otk-work-run > .otk-tree-node .otk-disclosure-button:not(.otk-tool-toggle)[aria-expanded="false"]',
-        ).all()
-      ) {
+    const closed = work.locator(
+      '.otk-work-run > .otk-tree-node .otk-disclosure-button:not(.otk-tool-toggle)[aria-expanded="false"]',
+    );
+    while (!await row.count() && await closed.count()) {
+      // D74: expanding a run changes the closed set. Settle the same
+      // control before finding the next run; never store its index.
+      const fold = await closed.first().elementHandle();
+      try {
         await fold.click();
-        if (await row.count()) break;
+        await expect.poll(() =>
+          fold.evaluate((button) =>
+            !button.isConnected ||
+            button.getAttribute("aria-expanded") === "true"
+          )
+        ).toBe(true);
+      } finally {
+        await fold.dispose();
       }
     }
   }
