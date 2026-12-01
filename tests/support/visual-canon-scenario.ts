@@ -134,7 +134,7 @@ export async function visualCanonScenario() {
           ...parent,
           id: VISUAL_CHILD,
           parentID: VISUAL_PARENT,
-          title: "Confirm the canonical composer and breadcrumb layout",
+          title: "Confirm the composer layout",
         });
         others[0].title =
           "Check deployment evidence and capture a separate result";
@@ -154,6 +154,10 @@ export async function visualCanonScenario() {
       },
       capabilities: {
         promptDelivery: true,
+        permissions: {
+          listPermissions: () => Promise.resolve([]),
+          replyPermission: () => Promise.resolve(),
+        },
         agents: { listAgents: () => Promise.resolve(agents) },
         models: { listModels: () => Promise.resolve(catalog) },
         catalogs: {
