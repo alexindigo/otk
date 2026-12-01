@@ -79,6 +79,11 @@ export interface Draft {
   editor?: { text: string; chipID?: string };
 }
 export type DraftChange = Draft | ((current: Draft) => Draft);
+interface DraftDiscard {
+  readonly hasUnsent: boolean;
+  current(): boolean;
+  discard(): void;
+}
 export const emptyDraft = (): Draft => ({
   input: "",
   chips: [],
@@ -105,7 +110,7 @@ export function clearDraft(draft: Draft): Draft {
   return replaceDraftContent(draft, emptyDraft());
 }
 
-export const draftHasInput = (draft: Draft) =>
+export const draftHasInput = (draft: Readonly<Draft>) =>
   !!draft.input || draft.chips.length > 0 || !!draft.editor;
 const isReading = (draft: Draft) => draft.chips.some((chip) => chip.pending);
 
@@ -189,7 +194,8 @@ export interface Drafts {
     | undefined;
   recoveries(key: string): readonly DraftRecovery[];
   serverKeys(sidecarId: string): string[];
-  hasUnsent(key: string): boolean;
+  /** Destructive consent can release only this version of the key's custody. */
+  captureDiscard(key: string): DraftDiscard;
   drop(key: string): void;
   subscribe(listener: () => void): () => void;
 }
@@ -337,7 +343,7 @@ export function createDrafts(
     for (const [key, owner] of values) {
       retain(key, owner.draft);
       for (const { saved } of owner.captures.values()) retain(key, saved.draft);
-      retain(key, reverts.get(key)?.before);
+      retain(key, reverts.before(key));
     }
     for (const [id, file] of files) {
       if (live.has(id)) continue;
@@ -507,6 +513,10 @@ export function createDrafts(
       }
     };
   };
+  const drop = (key: string) => {
+    reverts.drop(key);
+    if (values.delete(key)) changed();
+  };
   return {
     reloadFiles,
     snapshot: () => {
@@ -675,15 +685,34 @@ export function createDrafts(
       const prefix = sessionKey(sidecarId, "");
       return [...values.keys()].filter((key) => key.startsWith(prefix));
     },
-    hasUnsent(key) {
+    captureDiscard(key) {
       const owner = values.get(key);
-      return !!owner && (draftHasInput(owner.draft) ||
-        [...owner.captures.values()].some(({ saved }) => !!saved.draft));
+      const revision = owner?.revision;
+      const before = reverts.before(key);
+      const kept = () =>
+        [...(owner?.captures.values() ?? [])].flatMap(
+          ({ saved }) => saved.draft ? [saved.draft] : [],
+        );
+      const copies = kept();
+      const current = () => {
+        if (
+          values.get(key) !== owner || owner?.revision !== revision ||
+          reverts.before(key) !== before
+        ) return false;
+        const now = kept();
+        return now.length === copies.length &&
+          now.every((copy, i) => copy === copies[i]);
+      };
+      return {
+        hasUnsent: !!owner && draftHasInput(owner.draft) || !!copies.length ||
+          !!before && draftHasInput(before),
+        current,
+        discard() {
+          if (current()) drop(key);
+        },
+      };
     },
-    drop(key) {
-      reverts.drop(key);
-      if (values.delete(key)) changed();
-    },
+    drop,
     subscribe: store.subscribe,
   };
 }

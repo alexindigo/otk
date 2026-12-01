@@ -23,6 +23,8 @@ export interface DraftReverts {
   ): () => "restored" | "edited" | "absent";
   /** Decision 47 seam: retain both values without choosing a conflict flow. */
   get(key: string): RevertDraft | undefined;
+  /** Stable identity of the original draft held in revert custody. */
+  before(key: string): Readonly<Draft> | undefined;
   drop(key: string): void;
 }
 
@@ -108,6 +110,7 @@ export function createDraftReverts(drafts: {
         edited: value.edited,
       };
     },
+    before: (key) => values.get(key)?.before,
     drop(key) {
       values.delete(key);
     },
