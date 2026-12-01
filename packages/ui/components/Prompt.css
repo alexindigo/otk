@@ -10,7 +10,7 @@
 }
 .otk-prompt-actions {
   display: grid;
-  grid-template-columns: [tools] auto [chips] minmax(0, 1fr) [steer] auto [send]
+  grid-template-columns: [chips] minmax(0, 1fr) [tools] auto [steer] auto [send]
     auto;
   grid-template-rows: auto;
   align-items: center;
@@ -18,7 +18,7 @@
   padding-top: var(--space-1);
 }
 .otk-prompt-fitted-slots {
-  grid-column: tools / steer;
+  grid-column: chips / steer;
   grid-row: 1;
 }
 .otk-prompt-steer-slot {

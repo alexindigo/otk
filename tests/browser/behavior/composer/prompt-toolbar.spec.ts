@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { receivedPrompt } from "../../fixtures/provider.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { prompt, settledNativeReply } from "../../pages/transcript.ts";
 
 test.use({ profile: "composer-pickers" });
 
@@ -143,5 +145,173 @@ test("composer.prompt-toolbar-keeps-controls-in-separate-tracks", {
       await expect(toolbar.getByRole("button", { name: "Variant: Low" }))
         .toBeVisible();
     }
+  }
+});
+
+test.describe("approved full toolbar", () => {
+  // Use the short, variant-capable model so the full row fits at both widths.
+  test.use({ profile: "composer-selection" });
+  for (const width of [1280, 800]) {
+    test(`composer.prompt-toolbar-approved-order-at-${width}`, {
+      tag: ["@composer", "@isolated"],
+    }, async ({ isolatedState: state, page }, info) => {
+      // Approved full row: plans/composer-corner/plan.md section 1, corroborated by
+      // 2026-11-29_1333_2-190-caret.png. 2.201 places Steer just before Send.
+      await page.setViewportSize({ width, height: 800 });
+      await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+      const { id } = await state.native<{ id: string }>("/session", "POST", {
+        title: "Review the release checklist",
+      });
+      await openSession(state, page, id, {
+        leftCollapsed: true,
+        rightCollapsed: true,
+      });
+      const toolbar = page.locator(".otk-prompt-actions");
+      const input = page.getByRole("textbox", { name: "Prompt", exact: true });
+      const steer = toolbar.getByRole("button", { name: "Steer", exact: true });
+      const primary = toolbar.getByRole("button", {
+        name: "Send",
+        exact: true,
+      });
+      await toolbar.getByRole("button", { name: /^Model:/ }).click();
+      await page.locator(
+        `.otk-model-picker [data-picker-key='["selected","chosen"]'] .otk-picker-option`,
+      ).click();
+      await expect(toolbar.getByRole("button", { name: /^Variant:/ }))
+        .toBeVisible();
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-otk-theme",
+        "otk-dark",
+      );
+      await page.evaluate(() => document.fonts.ready);
+
+      const order = (hasSteer: boolean) => [
+        "Auto-approve",
+        "Agent",
+        "Model",
+        "Variant",
+        "Attach files",
+        "Open terminal",
+        ...(hasSteer ? ["Steer"] : []),
+        "Send",
+      ];
+      const geometry = () =>
+        toolbar.evaluate((row) => {
+          const controls = Array.from(row.querySelectorAll("button")).filter((
+            button,
+          ) =>
+            !button.closest("[inert], [popover]") &&
+            button.checkVisibility({ checkVisibilityCSS: true })
+          ).map((button) => {
+            const label = button.getAttribute("aria-label") ??
+              button.textContent?.trim();
+            return {
+              name: label?.split(":", 1)[0],
+              rect: button.getBoundingClientRect().toJSON() as DOMRect,
+            };
+          });
+          return {
+            controls,
+            row: row.getBoundingClientRect().toJSON() as DOMRect,
+            gap: parseFloat(getComputedStyle(row).columnGap),
+          };
+        });
+      const checkOrder = async (hasSteer: boolean) => {
+        await expect(steer).toHaveCount(hasSteer ? 1 : 0);
+        await expect(toolbar.locator(".otk-prompt-steer-slot")).toBeAttached();
+        const expected = order(hasSteer);
+        await expect.poll(
+          async () => (await geometry()).controls.map(({ name }) => name),
+          { message: "Approved toolbar DOM order" },
+        ).toEqual(expected);
+        const { controls, row, gap } = await geometry();
+        expect(
+          [...controls].sort((a, b) => a.rect.left - b.rect.left).map((
+            { name },
+          ) => name),
+          "Approved toolbar visual order",
+        ).toEqual(expected);
+        const send = controls.at(-1)!.rect;
+        const center = (rect: DOMRect) => rect.top + rect.height / 2;
+        for (const [i, { name, rect }] of controls.entries()) {
+          expect(rect.width, `${name} is not clipped to zero`).toBeGreaterThan(
+            0,
+          );
+          expect(
+            Math.abs(center(rect) - center(send)),
+            `${name} row centerline`,
+          )
+            .toBeLessThanOrEqual(0.5);
+          if (i > 0) {
+            expect(rect.left, `${name} does not overlap`)
+              .toBeGreaterThanOrEqual(
+                controls[i - 1].rect.right - 0.5,
+              );
+          }
+        }
+        expect(Math.abs(controls[0].rect.left - row.left)).toBeLessThanOrEqual(
+          0.5,
+        );
+        expect(Math.abs(send.right - row.right)).toBeLessThanOrEqual(0.5);
+        expect(
+          controls[4].rect.left - controls[3].rect.right,
+          "flexible middle gap",
+        )
+          .toBeGreaterThan(2 * gap);
+        expect(controls[5].rect.left - controls[4].rect.right, "adjacent tools")
+          .toBeCloseTo(gap, 1);
+        return send;
+      };
+      await checkOrder(false);
+
+      const canSteer = state.controller.info!.version === "2.2.6";
+      const first = "Prepare the release checklist.";
+      const answer = "The checklist is ready.";
+      const held = await state.controller.call<{ gate: string }>(
+        "queueScript",
+        {
+          lease: state.lease.lease,
+          target: "selected",
+          chunks: [answer],
+          gate: "held",
+        },
+      );
+      const capture = async (name: string) => {
+        if (width === 1280 && canSteer) {
+          await page.screenshot({
+            path: info.outputPath(`composer-dark-${name}.png`),
+            fullPage: true,
+            animations: "disabled",
+          });
+        }
+      };
+      let active: DOMRect;
+      try {
+        await prompt(page, first);
+        await expect.poll(async () => {
+          const { selectedRequests } = await state.observe<{
+            selectedRequests: unknown[];
+          }>({ fields: ["selectedRequests"] });
+          return receivedPrompt(selectedRequests, first);
+        }, { timeout: 30_000, message: "Provider received the held turn" })
+          .toBe(true);
+        await expect(toolbar.getByRole("button", { name: "Stop", exact: true }))
+          .toBeVisible();
+        await input.fill("Also check the rollback instructions.");
+        await expect(primary).toBeEnabled();
+        active = await checkOrder(canSteer);
+        await capture("steer");
+      } finally {
+        await state.release(held.gate);
+      }
+      await settledNativeReply(state, id, answer);
+      await expect(page.getByText(answer, { exact: true })).toBeVisible();
+      const idle = await checkOrder(false);
+      for (const key of ["x", "y", "width", "height"] as const) {
+        expect(Math.abs(idle[key] - active[key]), `Send ${key} stays fixed`)
+          .toBeLessThanOrEqual(0.5);
+      }
+      await capture("idle");
+    });
   }
 });
