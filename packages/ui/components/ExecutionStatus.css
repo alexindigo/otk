@@ -1,0 +1,33 @@
+.otk-execution-status {
+  min-inline-size: 0;
+  display: grid;
+  align-items: center;
+  grid-template-columns: 28px minmax(0, 1fr);
+  row-gap: var(--space-1);
+}
+
+.otk-execution-status-led {
+  display: grid;
+  place-items: center;
+}
+
+.otk-execution-line,
+.otk-execution-line + .otk-execution-readout {
+  grid-column: 2;
+}
+
+.otk-execution-readout {
+  display: grid;
+  min-inline-size: 0;
+}
+
+.otk-execution-word { font-weight: 500; }
+
+.otk-execution-meta {
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
+}
+
+.otk-execution-status:is([data-status="error"], [data-status="needs-recovery"]) .otk-execution-word {
+  color: var(--otk-danger);
+}

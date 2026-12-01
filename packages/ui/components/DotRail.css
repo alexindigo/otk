@@ -151,7 +151,7 @@
   --live-link-live: var(--otk-accent-text);
   --live-link-period: 1.2s;
 }
-.otk-dot-rail[data-variant=check][data-state=found] {
+.otk-dot-rail[data-state=found] {
   background: var(--connection-light-connected);
 }
 .otk-dot-rail[data-variant=check] .otk-dot-rail-charge {

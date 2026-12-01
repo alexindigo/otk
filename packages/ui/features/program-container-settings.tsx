@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For, Show } from "solid-js";
-import type {
-  ProgramContainer,
-  ProgramContainerSettings,
-  ProgramTemplate,
-} from "@otk/protocol";
-import { SettingsToggle } from "../components/PreferenceControls.tsx";
-import Select from "../components/Select.tsx";
-import ActionButton from "../components/ActionButton.tsx";
-import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
+import type { ProgramTemplate } from "@otk/protocol";
+import { otherExecutionScope, type ProgramsReplica } from "@otk/client";
+import type { ExecutionProfile, ExecutionScope, ExecutionSet, ExecutionState, ProgramContainerAction, PublicFailure } from "@otk/protocol";
+import ExecutionList, { ExecutionRow } from "../components/ExecutionList.tsx";
+import { executionLabel, ExecutionPicker, ProfileActions, ProfileStatus } from "./execution-cells.tsx";
 
 export function ContainerTemplates(
   props: { templates: readonly ProgramTemplate[] },
@@ -52,107 +48,65 @@ export function ContainerTemplates(
   );
 }
 
-const states = {
-  "not-started": "Not started",
-  starting: "Starting",
-  running: "Running",
-  restarting: "Restarting",
-  stopping: "Stopping",
-  stopped: "Stopped",
-  "needs-recovery": "Needs recovery",
-  error: "Error",
-} as const;
-
-export function OtherContainerSettings(props: {
-  settings: ProgramContainerSettings;
-  ready: boolean;
-  onChange(setting: ProgramContainer): void;
-  onAction(action: "start" | "stop"): Promise<void>;
+export function ProgramExecutionSettings(props: {
+  programs: Pick<ProgramsReplica, "programs" | "execution" | "effective" | "profiles" | "profile" | "overrides">;
+  templates: readonly ProgramTemplate[];
+  connected: boolean;
+  showStatus: boolean;
+  onChange(setting: ExecutionSet): void;
+  onAction(action: "start" | "stop", target: ProgramContainerAction): Promise<void>;
+  onProject(project: ExecutionState): void;
+  onDetails?(failure: PublicFailure): void;
 }) {
-  const { commands } = useCommandPorts();
-  const start = ownedAction("Start container", () => props.onAction("start"), {
-    enabled: () => props.ready,
-  });
-  const stop = ownedAction("Stop container", () => props.onAction("stop"), {
-    enabled: () => props.ready,
-  });
-  const startControl = commands.control(start.commandId, undefined, {
-    target: { label: "Other's container" },
-    shown: () => props.settings.status === "running",
-    unshown: "Other's container is not running.",
-    recovery: "Check the container status before trying Start again.",
-  });
-  const stopControl = commands.control(stop.commandId, undefined, {
-    target: { label: "Other's container" },
-    shown: () => props.settings.status === "stopped",
-    unshown: "Other's container is not stopped.",
-    recovery: "Check the container status before trying Stop again.",
-  });
-  return (
-    <section class="otk-project-settings" aria-label="Programs">
+  const scopes = () => [
+    ...props.programs.programs.map(({ id, name }) => ({ scope: { kind: "program", id } as const, name })),
+    { scope: otherExecutionScope, name: "Other" },
+  ];
+  const actions = (profile?: ExecutionProfile) => <Show when={profile}>{(row) => (
+    <ProfileActions profile={row()} connected={props.connected} control={props.onAction} details={props.onDetails} />
+  )}</Show>;
+  const status = (profile?: ExecutionProfile) => <Show when={props.showStatus}><ProfileStatus profile={profile} /></Show>;
+  const retained = (scope: ExecutionScope, projects: readonly ExecutionState[]) =>
+    props.programs.profiles().filter((profile) => {
+      if (profile.scopes.length || profile.status === "stopped" && !profile.sessions) return false;
+      if (profile.scope.kind === scope.kind && profile.scope.id === scope.id) return true;
+      if (profile.scope.kind === "project") {
+        const parent = props.programs.effective(profile.scope.id)?.parentScope;
+        return parent ? parent.kind === scope.kind && parent.id === scope.id : scope.kind === "other";
+      }
+      return scope.kind === "other" && !props.programs.programs.some((program) => program.id === profile.scope.id) &&
+        !projects.some((project) => project.scope.id === profile.scope.id);
+    });
+  return <section class="otk-project-settings" aria-label="Programs">
+    <header>
       <h2>Programs</h2>
-      <article class="otk-sidecar-card" aria-label="Other">
-        <header>
-          <h3>Other</h3>
-        </header>
-        <SettingsToggle
-          label="Run in a container"
-          tooltip="Choose where Other's new sessions run."
-          role="switch"
-          checked={props.settings.setting.container}
-          disabled={!props.ready}
-          onChange={(container) =>
-            props.onChange({ ...props.settings.setting, container })}
-        />
-        <Select
-          label="Container template"
-          tooltip="Choose the template for Other's container."
-          value={props.settings.setting.template}
-          options={props.settings.templates.flatMap((template) =>
-            "error" in template
-              ? []
-              : [{ value: template.name, label: template.label }]
-          )}
-          readonly={!props.settings.setting.container || !props.ready}
-          onValue={(template) =>
-            props.onChange({ ...props.settings.setting, template })}
-        />
-        <Show
-          when={props.settings.restartRequired || props.settings.livePlacement}
-        >
-          <p>
-            {props.settings.livePlacement
-              ? "Applies to new sessions"
-              : props.settings.controls && props.settings.setting.container
-              ? "The existing profile keeps its launch snapshot"
-              : "Takes effect after restart"}
-          </p>
-        </Show>
-        <Show when={props.settings.status}>
-          {(status) => (
-            <div class="otk-preference-control">
-              <span role="status">Container: {states[status()]}</span>
-              <Show when={props.settings.controls && status() === "running"}>
-                <ActionButton action={stopControl}>
-                  Stop
-                </ActionButton>
-              </Show>
-              <Show
-                when={props.settings.controls &&
-                  ["not-started", "stopped", "needs-recovery", "error"]
-                    .includes(status())}
-              >
-                <ActionButton action={startControl}>
-                  Start
-                </ActionButton>
-              </Show>
-            </div>
-          )}
-        </Show>
-        <Show when={props.settings.error}>
-          {(error) => <p role="alert">{error()}</p>}
-        </Show>
-      </article>
-    </section>
-  );
+      <p>Where each program's new sessions run.</p>
+    </header>
+    <ExecutionList label="Programs" scopeLabel="Program" showStatus={props.showStatus}>
+      <For each={scopes()} keyed={(item) => item.scope.id}>{(item) => {
+        const scope = () => item().scope;
+        const entry = () => props.programs.execution(scope());
+        const profile = () => props.programs.profile(entry()?.targetProfile);
+        const projects = () => props.programs.overrides(scope());
+        return <>
+          <ExecutionRow name={item().name}
+            target={<ExecutionPicker setting={entry()?.desired ?? { mode: "host" }} templates={props.templates}
+              readonly={!props.connected || !entry()} onChange={(setting) => props.onChange({ ...setting, scope: scope() })} />}
+            status={status(profile())} actions={actions(profile())} />
+          <For each={retained(scope(), projects())} keyed={(profile) => profile.key}>{(profile) => (
+            <ExecutionRow name={profile().label} subordinate target={<span class="otk-control-label">Existing sessions only</span>}
+              status={status(profile())} actions={actions(profile())} />
+          )}</For>
+          <For each={projects()} keyed={(entry) => entry.scope.id}>{(project) => {
+            const profile = () => props.programs.profile(project().targetProfile);
+            return <ExecutionRow name={project().label ?? project().directory ?? "Project"} subordinate
+              target={<><div class="otk-control-label">{executionLabel(project().desired, props.templates)}</div><div class="otk-execution-meta">Set in the project</div></>}
+              status={status(profile())}
+              actions={<>{actions(profile())}<button class="otk-control-label" type="button" onClick={() => props.onProject(project())}>Project settings</button></>} />;
+          }}</For>
+        </>;
+      }}</For>
+    </ExecutionList>
+    <p class="otk-execution-meta">Changes apply to new sessions. Existing sessions stay where they run; a container is never stopped for you.</p>
+  </section>;
 }

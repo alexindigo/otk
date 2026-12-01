@@ -63,6 +63,8 @@ import type { NoteSession, NotificationLocation } from "./notifications.ts";
 import { sessionTitle } from "./session-title.ts";
 import { createProjectEditor, type ProjectEditor } from "./project-editor.ts";
 import { createProjectSettings } from "./project-settings.ts";
+import { createExecutionEditor, type ExecutionEditor } from "./execution-editor.ts";
+import { executionIndicator, type ExecutionIndicator } from "./execution-owner.ts";
 import {
   operationFailure,
   type OperationReportPort,
@@ -147,6 +149,9 @@ export interface ServerResources {
     target: ProjectSelection & { projectID?: string },
     options: { signal?: AbortSignal; reportOperation?: OperationReportPort },
   ): Promise<ProjectEditor>;
+  projectExecution(target: ProjectSelection & { label: string }): ExecutionEditor | undefined;
+  executionOwner(sidecarId: string, entry?: Pick<import("@otk/protocol").SessionMetadata, "owner" | "ownerKind" | "ownerSource">, directory?: string): ExecutionIndicator | undefined;
+  projectExecutionTarget(project: ProjectSelection): import("@otk/protocol").ExecutionState | undefined;
   fileFacts(id: string): FileFacts;
   frecencyCatalog(id: string, directory: string): FrecencyCatalogLease;
   approvals(id: string): ApprovalModel;
@@ -161,7 +166,8 @@ export interface ServerResources {
   ): Readonly<
     Pick<
       ReturnType<typeof createPrograms>,
-      "ready" | "auto" | "programs" | "settled" | "containerSettings"
+       "ready" | "auto" | "programs" | "settled" | "containerSettings"
+       | "execution" | "effective" | "profiles" | "profile" | "overrides"
     >
   >;
   taskActions(project: ProjectSelection): TaskActions;
@@ -262,6 +268,8 @@ export interface ServerResources {
     setting: import("@otk/protocol").ProgramContainer,
   ): Promise<void>;
   changeProgramContainer(action: "start" | "stop"): Promise<void>;
+  setExecution(sidecarId: string, setting: import("@otk/protocol").ExecutionSet): Promise<void>;
+  controlExecution(sidecarId: string, action: "start" | "stop", target: import("@otk/protocol").ProgramContainerAction): Promise<void>;
   setPreference(key: keyof Preferences, value: unknown): Promise<void>;
   stop(): void;
 }
@@ -913,6 +921,27 @@ export function createServerResources(o: {
     for (const id of projections.keys()) projection(id);
   });
   const api: ServerResources = {
+    projectExecutionTarget({ sidecarId, directory }) {
+      const id = projectOrder(sidecarId).slot(directory)?.id;
+      const replica = programs(sidecarId);
+      return id ? replica.effective(id) : replica.execution({ kind: "other", id: "other" });
+    },
+    executionOwner(sidecarId, entry, directory) {
+      return executionIndicator(server(sidecarId), programs(sidecarId), entry,
+        directory ? projectOrder(sidecarId).slot(directory)?.id : undefined);
+    },
+    projectExecution({ sidecarId, directory, label }) {
+      const order = projectOrder(sidecarId);
+      const liveID = () => order.slot(directory)?.id;
+      const projectID = liveID();
+      if (!projectID) return;
+      return createExecutionEditor({
+        factory, projectID, name: label, programs: programs(sidecarId), liveID,
+        connected: () => attached(sidecarId),
+        showStatus: () => (server(sidecarId)?.roster?.instances.length ?? 0) > 1,
+        save: (value) => api.setExecution(sidecarId, value),
+      });
+    },
     async openProjectEditor({ sidecarId, directory, projectID }, options) {
       const connection = sidecars.connection(sidecarId);
       const lease = declares(sidecarId, "catalogs")
@@ -1482,6 +1511,14 @@ export function createServerResources(o: {
         `programs.container.${action}`,
         { program: "other" },
       );
+    },
+    async setExecution(sidecarId, setting) {
+      const replica = programs(sidecarId);
+      const result = await sidecars.connection(sidecarId).rpc.call("execution.set", setting);
+      await replica.settled(result.revision);
+    },
+    async controlExecution(sidecarId, action, target) {
+      await sidecars.connection(sidecarId).rpc.call(`programs.container.${action}`, target);
     },
     async setPreference(key, value) {
       await sidecars.connection(LOCAL_SIDECAR).rpc.call("prefs.set", {

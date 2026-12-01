@@ -8,8 +8,7 @@ import {
 import { createMemo, For, Show } from "solid-js";
 
 /** A decorative trail; the caller owns the meaning of its motion. */
-export default function DotRail(
-  props:
+type RailInputs =
     & {
       flow?: "start" | "end";
       fade?: boolean;
@@ -29,10 +28,20 @@ export default function DotRail(
         variant?: never;
         check?: never;
         request?: never;
-        state: "running" | "idle";
+        state: "running" | "idle" | "found";
       }
-    ),
-) {
+    );
+
+export default function DotRail(props: RailInputs) {
+  return <Rail {...props} />;
+}
+
+/** An execution transition carries evidence and never paints an idle line. */
+export function ExecutionRail(props: { phase: "moving" | "stopping" | "ready" }) {
+  return <Rail state={props.phase === "ready" ? "found" : "running"} flow={props.phase === "stopping" ? "start" : undefined} />;
+}
+
+function Rail(props: RailInputs) {
   const charge = createMemo(() => {
     const fact = props.check;
     if (fact?.kind !== "waiting") return;
