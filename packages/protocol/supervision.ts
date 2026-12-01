@@ -21,6 +21,8 @@ export interface TerminalEvidence {
   outcome?: TerminalOutcome;
   /** Acquired history/backfill is state, never a new live terminal edge. */
   terminalOrigin?: "live" | "historical";
+  /** A live observation of this exact run survives historical enrichment. */
+  terminalObservedLive?: boolean;
   /** Native scalar history proves exactly one terminal record at this token.
    * Null revokes an earlier proof when history is ambiguous or the edge is live. */
   legacyAcknowledgement?: { terminal: number; runID: string } | null;
@@ -71,6 +73,13 @@ export function latestTerminal(
           : {}),
       };
     }
+    const observedLive = value.terminalOrigin === "live" ||
+      value.terminalObservedLive === true || !replaces &&
+        (prior.terminalOrigin === "live" ||
+          prior.terminalObservedLive === true);
+    if (observedLive || prior.terminalObservedLive !== undefined) {
+      result.terminalObservedLive = observedLive;
+    }
     const proof = value.legacyAcknowledgement !== undefined
       ? value.legacyAcknowledgement
       : replaces
@@ -79,8 +88,7 @@ export function latestTerminal(
     if (proof !== undefined || prior.legacyAcknowledgement !== undefined) {
       // Also overwrite stale proof when composed over other activity fields.
       result.legacyAcknowledgement = proof?.terminal === result.terminal &&
-          proof?.runID === result.runID && value.terminalOrigin !== "live" &&
-          (replaces || prior.terminalOrigin !== "live")
+          proof?.runID === result.runID && !observedLive
         ? proof
         : null;
     }
