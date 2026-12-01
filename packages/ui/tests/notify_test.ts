@@ -1,12 +1,162 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { NotificationHub, operationFailure } from "@otk/client";
 import {
+  CommandHub,
+  createEntityStateStore,
+  type EntryChanges,
+  NotificationHub,
+  operationFailure,
+  type SidecarConnection,
+} from "@otk/client";
+import {
+  DEFAULT_PREFS,
+  type EntityState,
+  type IndexEntry,
+} from "@otk/protocol";
+import {
+  applicationNotifications,
   operationReportsDuringStartup,
   serverNotifications,
 } from "../shell/notifications.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { registerToastChannel } from "../features/notify/toast.ts";
+
+Deno.test("a pending question alert survives when the keyed question resolves before enrichment", async () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  const globals = {
+    document: Object.assign(new EventTarget(), {
+      querySelector: () => null,
+      createElement: () => ({ remove() {} }),
+      head: { append() {} },
+      documentElement: {},
+      hasFocus: () => true,
+      visibilityState: "visible",
+    }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+  };
+  const saved = Object.keys(globals).map((key) =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  const id = "tstv1-asking";
+  const entry: IndexEntry = {
+    id,
+    directory: "/fixture",
+    title: "Asking for input",
+    projectID: "fixture",
+    timeCreated: 1,
+    timeUpdated: 2,
+    archived: false,
+    status: "idle",
+    digest: { state: "digesting", revision: 0, turns: {} },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const entities = createEntityStateStore({ read: () => ({}) });
+  let emit: ((changes: EntryChanges) => void) | undefined;
+  let reply = Promise.withResolvers<{ id: string; sessionID: string }[]>();
+  const connection = {
+    supports: (kind: string) => kind === "questions",
+    requests: { observeOperations: () => () => {} },
+    rpc: { call: () => reply.promise },
+  } as unknown as SidecarConnection;
+  const app = applicationNotifications({
+    commands: new CommandHub(),
+    prefs: () => ({
+      ...DEFAULT_PREFS,
+      "notify.toast": true,
+      "notify.os": false,
+      "notify.sound": false,
+    }),
+    selection: () => undefined,
+    viewing: () => false,
+    entry: () => entry,
+    observeEntries: (_, listener) => {
+      emit = listener;
+      return () => emit = undefined;
+    },
+    entities: () => entities,
+    connection: () => connection,
+  });
+  let revision = 0;
+  const publish = (questions: string[]) => {
+    const counts = {
+      blocked: +!!questions.length,
+      working: 0,
+      finished: 0,
+      unseen: 0,
+    };
+    const entity: EntityState = {
+      id,
+      kind: "session",
+      state: questions.length ? "blocked" : "none",
+      previous: "none",
+      counts,
+      evidence: {
+        work: false,
+        descendants: counts,
+        questions: questions.length,
+        permissions: 0,
+        requests: {
+          permissions: [],
+          questions: questions.map((id) => ({ id })),
+        },
+      },
+    };
+    emit?.({
+      generation: "fixed",
+      baseline: revision === 0,
+      revision: revision++,
+      changes: [{ id, after: entry, entity }],
+    });
+  };
+  const key = () => app.toast.state.items[0]?.note.dismissalKey;
+  try {
+    app.receive("local", {
+      t: "error",
+      code: "fixture",
+      reason: "client-outdated",
+      message: "Do not emit a separate diagnostic",
+    });
+    publish([]);
+    publish(["first", "second"]);
+    publish(["second"]);
+    reply.resolve([{ id: "second", sessionID: id }]);
+    await reply.promise;
+    assertEquals(key(), "question/second");
+    reply = Promise.withResolvers();
+    publish(["third", "second"]);
+    reply.resolve([{ id: "second", sessionID: id }, {
+      id: "third",
+      sessionID: id,
+    }]);
+    await reply.promise;
+    assertEquals(key(), "question/third");
+    reply = Promise.withResolvers();
+    publish(["fourth", "third"]);
+    reply.resolve([]);
+    await reply.promise;
+    assertEquals(app.toast.state.items, []);
+  } finally {
+    app.stop();
+    entities.stop();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
 
 Deno.test("startup operation reports keep retirement across attachment", () => {
   const port = operationReportsDuringStartup();

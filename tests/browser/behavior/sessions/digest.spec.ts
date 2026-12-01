@@ -6,6 +6,67 @@ import { openSession, wire } from "../../fixtures/wire.ts";
 import { hoverCompletedUsage, prompt } from "../../pages/transcript.ts";
 import { contextMenu, sessionContext } from "../../pages/sessions.ts";
 
+isolatedTest("sessions.deleted-view-shows-late-send-draft-recovery", {
+  tag: ["@sessions", "@composer", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const session = await state.native<{ id: string; nativeID: string }>(
+    "/session",
+    "POST",
+    { title: "Deleted with a retained Send" },
+  );
+  const id = state.sessionID(session.nativeID ?? session.id);
+  const frames = await wire(
+    page,
+    (frame) =>
+      frame.method === "session.prompt"
+        // Reject before native admission using the real prompt method's
+        // validation. The original retained client Send ID is unchanged.
+        ? { ...frame, params: { ...frame.params, sessionID: "" } }
+        : frame,
+  );
+  const isSendReply = (type: string) =>
+    type === "request.result" || type === "request.rejected" ||
+    type === "error";
+  frames.hold((frame, request) =>
+    request?.method === "session.prompt" && isSendReply(frame.t)
+  );
+  await openSession(state, page, id);
+  const text = "Keep the late rejected Send draft";
+  await prompt(page, text);
+  await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+  await state.native(`/session/${session.id}`, "DELETE");
+  const deleted = page.getByRole("region", {
+    name: "Deleted session",
+    exact: true,
+  });
+  await deleted.getByRole("button", { name: "Close session", exact: true })
+    .click();
+  await expect(deleted).toHaveCount(0);
+  await page.getByRole("tabpanel", { name: "Sessions", exact: true })
+    .locator(`[data-session="${id}"]`).getByRole("button").click();
+  await expect(deleted).toBeVisible();
+  frames.release();
+  const recover = deleted.getByRole("button", {
+    name: "Recover draft",
+    exact: true,
+  });
+  await expect(recover).toBeVisible();
+  await expect(
+    deleted.getByRole("button", { name: "Discard draft", exact: true }),
+  )
+    .toBeVisible();
+  await recover.click();
+  const draft = deleted.getByRole("textbox", {
+    name: "Unsent draft",
+    exact: true,
+  });
+  await expect(draft).toHaveValue(text);
+  await expect(draft).not.toBeEditable();
+  await expect(recover).toHaveCount(0);
+  expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    .toHaveLength(1);
+});
+
 test(
   "sessions.native-summaries-lazy-detail-tombstone-retained-task-metadata-only",
   { tag: ["@sessions"] },

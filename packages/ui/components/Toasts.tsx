@@ -43,6 +43,7 @@ import { sessionTargetOpenControl } from "./session-open.ts";
 import StatusLight from "./StatusLight.tsx";
 import { MetaItem, MetaRow } from "./MetaRow.tsx";
 import { ProjectAvatar } from "./ProjectChip.tsx";
+import ScrollRegion from "./ScrollRegion.tsx";
 import ServerCheck from "./ServerCheck.tsx";
 
 export default function Toasts(
@@ -76,6 +77,7 @@ export default function Toasts(
     revision();
     return props.model.remaining();
   });
+  const paged = () => remaining().length > 0;
   const overflow = () => {
     const items = remaining();
     const failures = items.filter((item) => item.note.kind === "error")
@@ -103,28 +105,16 @@ export default function Toasts(
     <section
       ref={(el) => stack = el}
       tabindex={-1}
-      class="otk-toasts"
+      class={["otk-toasts", { "is-paged": paged() }]}
       aria-label="Notifications"
       aria-live="polite"
     >
-      <div class="otk-toast-stack">
-        <Show when={remaining().length > 0}>
-          <div class="otk-toasts-pager">
-            <button
-              {...tooltip(
-                "More notifications - load the next group in this stack.",
-              )}
-              ref={(el) => more = el}
-              type="button"
-              class="otk-toasts-more"
-              onClick={() => props.model.more()}
-            >
-              <span class="otk-control-label" title={overflow()}>
-                {overflow()}
-              </span>
-            </button>
-          </div>
-        </Show>
+      <ScrollRegion
+        class="otk-toast-stack"
+        frameClass="otk-toast-stack-frame"
+        axis="y"
+        inactive={!paged()}
+      >
         <For
           each={layout().slots}
           keyed={(slot) => slot.item.note.id}
@@ -545,7 +535,24 @@ export default function Toasts(
             );
           }}
         </For>
-      </div>
+      </ScrollRegion>
+      <Show when={paged()}>
+        <div class="otk-toasts-pager">
+          <button
+            {...tooltip(
+              "More notifications - load the next group in this stack.",
+            )}
+            ref={(el) => more = el}
+            type="button"
+            class="otk-toasts-more"
+            onClick={() => props.model.more()}
+          >
+            <span class="otk-control-label" title={overflow()}>
+              {overflow()}
+            </span>
+          </button>
+        </div>
+      </Show>
     </section>
   );
 }
