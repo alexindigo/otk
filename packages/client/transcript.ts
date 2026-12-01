@@ -1942,7 +1942,7 @@ export function createTranscript(
       if (inFlight) return inFlight;
       if (repairingHead) return repairingHead;
       if (!selected || state.loading || state.paging) return Promise.resolve();
-      if (state.gaps.length && !missing && acquired.ranges()[0]?.next != null) {
+      if (state.gaps.length && !missing && acquired.frontier != null) {
         return owner.bridge();
       }
       if (acquired.next !== undefined && !missing) return paginate();
@@ -2025,7 +2025,7 @@ export function createTranscript(
           if (!page || !boundary.current()) {
             boundary.release();
             lease = acquired.leasePage();
-            repair = !lease && acquired.ranges()[0]?.next === undefined;
+            repair = !lease && acquired.frontier === undefined;
             continue;
           }
           if (boundaryRead) boundaryRead.deliver = undefined;
@@ -2073,7 +2073,7 @@ export function createTranscript(
           baseline(messages);
           const added = messages.some((m) => !projection.materialized(m.id));
           const gaps = acquired.gaps();
-          const next = acquired.ranges()[0]?.next;
+          const next = acquired.frontier;
           let again = i < limit && next != null &&
             (requested ? gaps.some(({ key }) => key === requested) : !added);
           const insertion = projection.insertion(
