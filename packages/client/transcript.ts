@@ -263,6 +263,13 @@ export function createTranscript(
     complete?: MessagePage & { load: LoadCoverage };
     deliver?(page: MessagePage & { load: LoadCoverage }): void;
   } | undefined;
+  let boundarySettlement:
+    | {
+      signal: AbortSignal;
+      done: Promise<void>;
+      waitingForCoverage(): boolean;
+    }
+    | undefined;
   const coverage = (load: LoadCoverage): boolean => {
     const pending = boundaryRead;
     if (
@@ -346,49 +353,68 @@ export function createTranscript(
     // Atomic body delivery may paint early, but the admitted native read owns
     // its slot through metadata coverage. Otherwise warm bodies admit an
     // unbounded population of unfinished interactive metadata publications.
-    void acquire(() => {
-      reading();
-      const request: NonNullable<typeof boundaryRead> = pending = {
-        intent,
-        epoch: sidecar.viewEpoch,
-        before,
-        revision: -1,
-        prompt: state.latestPrompt?.id,
-        deliver: early.resolve,
-      };
-      boundaryRead = request;
-      return rpc.call("session.messages", {
-        sessionID: target.sessionID,
-        before,
-        ...(retryRecovery ? { retryRecovery: true } : {}),
-      }, { intent, signal: requestSignal }).then((page) => {
-        if (requestSignal.aborted || boundaryRead !== request) {
-          early.reject(
-            requestSignal.reason ??
-              new DOMException("Message boundary was replaced", "AbortError"),
-          );
-          return;
-        }
-        if (!request.streamed) early.resolve(page);
-        else {
-          request.complete = page;
-          finishCoverage();
-        }
-      });
-    }, requestSignal).catch((error) => {
-      const cause = deadline.aborted && !signal.aborted
-        ? new Error("History is taking longer than expected. Retry messages.")
-        : error;
-      if (!pending?.streamed) early.reject(cause);
-      else if (!signal.aborted && boundaryRead === pending) {
-        reportReadFailure(cause, "Loading messages");
-        if (readFacts) readStage("ready", readFacts.generation);
-        setState((draft) => {
-          draft.load = undefined;
-          draft.pageError = draft.error = failureValue(cause);
+    const admit = () =>
+      acquire(() => {
+        requestSignal.throwIfAborted();
+        reading();
+        const request: NonNullable<typeof boundaryRead> = pending = {
+          intent,
+          epoch: sidecar.viewEpoch,
+          before,
+          revision: -1,
+          prompt: state.latestPrompt?.id,
+          deliver: early.resolve,
+        };
+        boundaryRead = request;
+        return rpc.call("session.messages", {
+          sessionID: target.sessionID,
+          before,
+          ...(retryRecovery ? { retryRecovery: true } : {}),
+        }, { intent, signal: requestSignal }).then((page) => {
+          if (requestSignal.aborted || boundaryRead !== request) {
+            early.reject(
+              requestSignal.reason ??
+                new DOMException("Message boundary was replaced", "AbortError"),
+            );
+            return;
+          }
+          if (!request.streamed) early.resolve(page);
+          else {
+            request.complete = page;
+            finishCoverage();
+          }
         });
-      }
-    });
+      }, requestSignal);
+    // Serialize pages in this lifetime through the final coverage, not just
+    // through first paint. Waiting here does not reserve a shared read slot.
+    const previous = boundarySettlement;
+    const done =
+      (previous?.signal === signal && previous.waitingForCoverage()
+        ? previous.done.then(admit)
+        : admit())
+        .catch((error) => {
+          const cause = deadline.aborted && !signal.aborted
+            ? new Error(
+              "History is taking longer than expected. Retry messages.",
+            )
+            : error;
+          if (!pending?.streamed) early.reject(cause);
+          else if (!signal.aborted && boundaryRead === pending) {
+            reportReadFailure(cause, "Loading messages");
+            if (readFacts) readStage("ready", readFacts.generation);
+            setState((draft) => {
+              draft.load = undefined;
+              draft.pageError = draft.error = failureValue(cause);
+            });
+          }
+        }).finally(() => {
+          if (boundarySettlement?.done === done) boundarySettlement = undefined;
+        });
+    boundarySettlement = {
+      signal,
+      done,
+      waitingForCoverage: () => pending?.streamed === true,
+    };
     return early.promise;
   };
   const scope = sessionKey(target.sidecarId, target.sessionID);
@@ -996,12 +1022,12 @@ export function createTranscript(
           readStage("reading", progressGeneration);
         },
       );
+      if (!current(id, request)) return;
       const messages = page.items;
       if (boundaryRead) {
         boundaryRead.deliver = undefined;
         boundaryRead.prompt = page.prompt?.id;
       }
-      if (!current(id, request)) return;
       if (page.load && !coverage(page.load)) {
         throw new Error("Invalid message coverage");
       }
