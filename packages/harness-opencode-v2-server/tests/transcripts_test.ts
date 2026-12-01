@@ -1549,6 +1549,17 @@ for (const failure of ["none", "hidden", "retained"] as const) {
       const controller = new AbortController();
       controller.abort();
       await assertRejects(() => t.snapshot(id, undefined, controller.signal));
+      if (failure === "none") {
+        const detached = await t.snapshot(id);
+        assert(detached.older);
+        const expected = await t.snapshot(id, detached.older);
+        t.subscriptions(id, 0);
+        assert(t.replay.clock(id).epoch !== live.clock.epoch);
+        const next = await t.snapshot(id, detached.older);
+        assertEquals(next.items, expected.items);
+        t.invalidate(id);
+        await assertRejects(() => t.snapshot(id, detached.older!));
+      }
     } finally {
       await t.stop();
     }
