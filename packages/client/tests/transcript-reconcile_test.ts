@@ -376,6 +376,78 @@ Deno.test("a bridge omission cannot delete a retained row updated after the page
   }
 });
 
+Deno.test("a catchup-only row joins the acquired earlier page", async () => {
+  const f = fixture();
+  let ensuring: Promise<void> | undefined;
+  try {
+    await f.reply(40);
+    await f.reply(40);
+    const a = f.transcript;
+    const earlier = a.older();
+    const message = {
+      ...messages(40)[15],
+      id: "catchup",
+      time: { created: 15.5 },
+    };
+    await f.reply(40, (page) => {
+      page.clock = { epoch: "fixture", seq: 1 };
+      page.catchup = [{
+        clock: page.clock,
+        event: { op: "message.upsert", message },
+      }];
+    });
+    await earlier;
+    assertEquals(a.state.messagesByID[message.id], message);
+    let ready = false;
+    ensuring = a.ensure(message.id).then(() => {
+      ready = true;
+    });
+    void ensuring.catch(() => {});
+    await flush();
+    assert(
+      ready,
+      "a consumer can use the acquired catchup body without another page",
+    );
+  } finally {
+    f.stop();
+    await ensuring?.catch(() => {});
+  }
+});
+
+Deno.test("a bridge cannot treat an admitted catchup body as an omission", async () => {
+  const f = fixture();
+  const replace = (page: MessagePage) => {
+    page.version = { generation: 1, revision: 0 };
+  };
+  try {
+    await f.reply(40);
+    await f.reply(40);
+    const a = f.transcript;
+    const newest = a.refetch();
+    await f.reply(60, replace);
+    await newest;
+    const bridge = a.bridge();
+    await f.reply(60, replace);
+    const incoming = {
+      ...messages(60)[35],
+      time: { created: 35, updated: 61 },
+    };
+    await f.reply(60, (page) => {
+      replace(page);
+      page.items = page.items.filter(({ id }) => id !== "35");
+      page.clock = { epoch: "fixture", seq: 1 };
+      page.catchup = [{
+        clock: page.clock,
+        event: { op: "message.upsert", message: incoming },
+      }];
+    });
+    await bridge;
+    assertEquals(a.state.messagesByID["35"]?.time, incoming.time);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("initial invalidation fences old authority and later invalidation retains the acquired history", async () => {
   const f = fixture();
   try {

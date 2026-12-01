@@ -206,6 +206,7 @@ export function createAcquiredRange() {
     older: MessageCursor | null,
     messages: readonly Message[],
     retain?: (id: string) => boolean,
+    bodies: readonly Message[] = messages,
   ) {
     const index = ranges.indexOf(range);
     const proof = [...acquired(range)];
@@ -218,10 +219,16 @@ export function createAcquiredRange() {
     // `before` is opaque. Its preceding acquired page witnesses an exclusive
     // upper bound; without that witness, absence does not establish deletion.
     const upper = proof.at(-1)?.[1].lower;
+    const covered = new Map(
+      [...messages, ...bodies].map((message) => [message.id, message]),
+    );
+    const loaded = new Set(covered.keys());
     const deleted = upper
       ? absent(
         ranges.slice(index).flatMap((r) =>
-          [...r.ids.values()].filter(({ id }) => !retain?.(id))
+          [...r.ids.values()].filter(({ id }) =>
+            !loaded.has(id) && !retain?.(id)
+          )
         ),
         messages,
         older,
@@ -229,16 +236,17 @@ export function createAcquiredRange() {
       )
       : [];
     range.links = new Map(proof);
-    install(range, before, older, messages);
-    const loaded = new Set(messages.map((message) => message.id));
+    const members = [...covered.values()];
+    install(range, before, older, messages, [[...loaded]]);
+    for (const message of bodies) range.ids.set(message.id, position(message));
     let count = 0;
     for (const prior of ranges.slice(index + 1)) {
-      if (!joins(prior, messages, older, true)) break;
+      if (!joins(prior, members, older, true)) break;
       absorb(range, prior, true, loaded);
       count++;
     }
     ranges.splice(index + 1, count);
-    prune(deleted, messages, range);
+    prune(deleted, members, range);
     return { joined: count > 0, deleted };
   }
 
@@ -299,6 +307,7 @@ export function createAcquiredRange() {
           page: Pick<MessagePage, "older" | "items">,
           evidence?: {
             retain?(id: string): boolean;
+            bodies?: readonly Message[];
           },
         ) {
           if (current()) {
@@ -308,6 +317,7 @@ export function createAcquiredRange() {
               page.older,
               page.items,
               evidence?.retain,
+              evidence?.bodies,
             );
           }
         },
