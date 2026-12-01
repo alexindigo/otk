@@ -4,9 +4,16 @@ import type { Drafts } from "./drafts.ts";
 export interface ReleaseInput {
   /** Stored drafts survive ordinary navigation; destructive releases say otherwise. */
   draft: "kept" | "dropped";
-  /** Captured draft identities being released; defaults to the current session. */
-  keys?: readonly string[];
+  /** Live scope of the destructive operation; defaults to the current session. */
+  keys?: () => readonly string[];
   message?: string;
+}
+
+interface DiscardConsent {
+  /** Recheck immediately before starting the destructive operation. */
+  current(): boolean;
+  /** After success, discard only the captured versions that still match. */
+  discard(): void;
 }
 
 export interface InputGuard {
@@ -19,7 +26,7 @@ export interface InputGuard {
   release(input?: ReleaseInput & { draft: "kept" }): true;
   release(
     input: ReleaseInput & { draft: "dropped" },
-  ): Promise<false | (() => void)>;
+  ): Promise<false | DiscardConsent>;
   permit(owner: string, message: string): boolean | Promise<boolean>;
 }
 export interface InputRetention {
@@ -66,17 +73,19 @@ export function createInputGuard(
   function release(input?: ReleaseInput & { draft: "kept" }): true;
   function release(
     input: ReleaseInput & { draft: "dropped" },
-  ): Promise<false | (() => void)>;
+  ): Promise<false | DiscardConsent>;
   function release(
     input: ReleaseInput = { draft: "kept" },
-  ): true | Promise<false | (() => void)> {
+  ): true | Promise<false | DiscardConsent> {
     if (input.draft === "kept") return true;
     // Read only what the pending mutation can actually remove. Neither consent
     // nor navigation consumes this captured draft; only committed deletion does.
-    const key = o.key(), keys = input.keys ?? [key];
-    const retention = keys.includes(key) ? o.retention?.() : undefined;
-    const losesDraft = keys.some((key) => o.drafts.hasUnsent(key));
-    const losesInput = keys.includes(key) &&
+    const key = o.key(), scope = input.keys ?? (() => [o.key()]);
+    const keys = new Set(scope());
+    const drafts = [...keys].map((key) => o.drafts.captureDiscard(key));
+    const retention = keys.has(key) ? o.retention?.() : undefined;
+    const losesDraft = drafts.some((draft) => draft.hasUnsent);
+    const losesInput = keys.has(key) &&
       ([...dirty.keys()].some((owner) => isDirty(owner, retention)) ||
         !!retention?.inputs.length);
     return (async () => {
@@ -86,7 +95,18 @@ export function createInputGuard(
             "Discard your unsent input for the sessions being deleted?",
         )
       ) return false;
-      return () => retention?.discard();
+      return {
+        current() {
+          const latest = new Set(scope());
+          return latest.size === keys.size &&
+            [...latest].every((key) => keys.has(key)) &&
+            drafts.every((draft) => draft.current());
+        },
+        discard() {
+          retention?.discard();
+          for (const draft of drafts) draft.discard();
+        },
+      };
     })();
   }
   return {

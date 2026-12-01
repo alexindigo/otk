@@ -332,6 +332,29 @@
       ]
     },
     {
+      "area": "sessions",
+      "owners": [
+        "packages/client/draft-revert.ts",
+        "packages/client/drafts.ts",
+        "packages/client/input-guard.ts",
+        "packages/client/shell-navigation.ts"
+      ],
+      "specs": [
+        "tests/browser/behavior/sessions/actions.spec.ts",
+        "tests/browser/behavior/sessions/task-tabs-cleanup.spec.ts"
+      ]
+    },
+    {
+      "area": "transport",
+      "owners": [
+        "packages/client/draft-revert.ts",
+        "packages/client/drafts.ts",
+        "packages/client/input-guard.ts",
+        "packages/client/shell-navigation.ts"
+      ],
+      "specs": ["tests/browser/contracts/transport/capabilities.spec.ts"]
+    },
+    {
       "area": "transport",
       "owners": [
         "core/features/inbox.ts",
