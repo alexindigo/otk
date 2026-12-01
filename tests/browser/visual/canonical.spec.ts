@@ -145,6 +145,7 @@ test(
         sidebar: () => page.locator(".otk-project-inbox"),
         "model-menu": () => picker(page).locator("[popover]:popover-open"),
         "sessions-panel": () => page.locator(".otk-right-panel"),
+        "right-rail": () => page.locator(".otk-right-rail"),
         "update-toast": () => toast(page),
         "question-dock": () => page.locator(".otk-question-dock"),
         "settings-header": () => settings(page).locator(":scope > header"),
@@ -157,6 +158,7 @@ test(
         "composer-input",
         "task-crumbs",
         "sidebar",
+        "right-rail",
       ];
       const shot = async (
         scene: string,
@@ -227,6 +229,7 @@ test(
           "composer-toolbar",
           "task-crumbs",
           "sidebar",
+          "right-rail",
         ], async () => {
           await open(parent);
           const shield = prompt(page).getByRole("button", {
@@ -278,7 +281,7 @@ test(
         await expect(steer(page)).toHaveCount(0);
         await shot(
           "task-crumbs",
-          ["task-crumbs", "task-strip", "sidebar"],
+          ["task-crumbs", "task-strip", "sidebar", "right-rail"],
           async () => {
             if (width === 600) {
               await state.product("layout.patch", {
@@ -344,7 +347,7 @@ test(
         await expect(regions["sessions-panel"]()).toBeHidden();
         await shot(
           "question-dock",
-          ["question-dock", "task-crumbs"],
+          ["question-dock", "task-crumbs", "right-rail"],
           async () => {
             await action(state, "freeze");
             await expect(
@@ -365,6 +368,7 @@ test(
           "update-toast",
           "composer-toolbar",
           "sidebar",
+          "right-rail",
         ], async () => {
           await open(parent);
           await update();
@@ -390,6 +394,7 @@ test(
           "settings-header",
           "settings-rows",
           "sidebar",
+          "right-rail",
         ], async () => {
           await page.locator(".otk-settings-entry").click();
           await expect(settings(page)).toBeVisible();
