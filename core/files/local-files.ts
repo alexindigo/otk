@@ -40,6 +40,59 @@ const SNIFF_BYTES = 1024;
 const STAT_MS = 1000;
 const HEADER_BYTES = 256 * 1024;
 export type ImageLimits = { maxbytes: number; maxpixels: number };
+
+function inspectImage(bytes: Uint8Array, limits: ImageLimits) {
+  let mime = rasterType(bytes);
+  const dimensions = mime
+    ? rasterSize(bytes.subarray(0, HEADER_BYTES), mime)
+    : svgSize(asText(bytes) ?? "");
+  if (!mime && dimensions) mime = "image/svg+xml";
+  if (
+    !mime || !dimensions ||
+    dimensions.some((value) => !Number.isFinite(value) || value <= 0)
+  ) {
+    return { reason: "not-image" as const };
+  }
+  const [width, height] = dimensions;
+  if (width * height > limits.maxpixels) {
+    return {
+      reason: "too-many-pixels" as const,
+      width,
+      height,
+      limit: limits.maxpixels,
+    };
+  }
+  return { mime, width, height };
+}
+
+export async function attachmentImageBytes(
+  bytes: Uint8Array<ArrayBuffer>,
+  name: string,
+  limits: ImageLimits,
+) {
+  const unavailable = (reason: InlineImageReason) => ({
+    fact: { path: "", status: "unavailable" as const, reason },
+  });
+  if (bytes.length > limits.maxbytes) return unavailable("too-large");
+  const inspection = inspectImage(bytes, limits);
+  if (inspection.reason) return unavailable(inspection.reason);
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  const etag = `"${
+    Array.from(
+      new Uint8Array(hash),
+      (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("")
+  }"`;
+  const fact: ImageGood = {
+    path: "",
+    status: "image",
+    resolved: "",
+    name,
+    ...inspection,
+    size: bytes.length,
+  };
+  return { fact, bytes, etag };
+}
 type ImageGood = Extract<InlineImageFact, { status: "image" }>;
 type ImageUnavailable = Extract<InlineImageFact, { status: "unavailable" }>;
 
@@ -493,11 +546,7 @@ export class LocalFiles {
         opened.size > limits.maxbytes || opened.bytes.length > limits.maxbytes
       ) return tooLarge(Math.max(opened.bytes.length, opened.size));
       if (opened.size !== info.size) return unavailable("missing");
-      let type = rasterType(opened.bytes);
-      let size: [number, number] | undefined;
-      if (type) {
-        size = rasterSize(opened.bytes.subarray(0, HEADER_BYTES), type);
-      } else {
+      if (!rasterType(opened.bytes)) {
         if (
           opened.bytes.length < opened.size && !complete &&
           mightBeSvg(asText(opened.bytes, true) ?? "not svg")
@@ -512,21 +561,9 @@ export class LocalFiles {
         if (opened.bytes.length !== opened.size) {
           return unavailable("not-image");
         }
-        size = svgSize(asText(opened.bytes) ?? "");
-        if (size) type = "image/svg+xml";
       }
-      if (
-        !type || !size ||
-        size.some((value) => !Number.isFinite(value) || value <= 0)
-      ) return unavailable("not-image");
-      const [width, height] = size;
-      if (width * height > limits.maxpixels) {
-        return unavailable("too-many-pixels", {
-          width,
-          height,
-          limit: limits.maxpixels,
-        });
-      }
+      const inspection = inspectImage(opened.bytes, limits);
+      if (inspection.reason) return unavailable(inspection.reason, inspection);
       if (complete && opened.bytes.length !== opened.size) {
         return unavailable("missing");
       }
@@ -536,9 +573,7 @@ export class LocalFiles {
           status: "image",
           resolved,
           name: basename(resolved),
-          mime: type,
-          width,
-          height,
+          ...inspection,
           size: opened.size,
         },
         bytes: opened.bytes,

@@ -80,6 +80,7 @@ export * from "./discovery.ts";
 export * from "./public-defaults.ts";
 export * from "./connection.ts";
 export * from "./rpc.ts";
+export * from "./task-images.ts";
 export * from "./state.ts";
 export * from "./providers.ts";
 export * from "./reduce.ts";

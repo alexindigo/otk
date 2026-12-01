@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { RequestHandles } from "./core/features/request-handles.ts";
+import { registerTaskImages } from "./core/features/task-images.ts";
 import {
   CatalogSnapshots,
   catalogSnapshotsMigrations,
@@ -331,6 +332,7 @@ export async function startApplication(
     registerShell(rpc);
     registerCommands(rpc);
     registerHistory(rpc);
+    registerTaskImages(rpc);
     registerSavedBranches(rpc, backend, new SavedBranches(store));
     registerFiles(rpc);
     registerAgents(rpc);
@@ -426,6 +428,14 @@ export async function startApplication(
       concurrency: cfg.images.concurrency,
       directory: async (id, signal) =>
         (await rpc.context.sessionDirectories([id], signal))[id],
+      attachment: (input, signal) => {
+        const target = rpc.context.sessionTarget(input.sessionID);
+        if (target.available === false) {
+          throw new Error("Image owner is unavailable");
+        }
+        return target.harness.capabilities.images?.attachment(input, signal) ??
+          Promise.resolve(null);
+      },
     });
     registerLocalFiles(rpc, files, inlineImages);
     inbox.terminalDependencies(terminals.tracking);

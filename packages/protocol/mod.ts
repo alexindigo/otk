@@ -52,6 +52,7 @@ export * from "./providers.ts";
 export * from "./callbacks.ts";
 export * from "./terminals.ts";
 export * from "./local-files.ts";
+export * from "./task-images.ts";
 export type {
   ProjectMove,
   ProjectMoveTarget,

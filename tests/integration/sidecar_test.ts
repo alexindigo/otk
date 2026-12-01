@@ -49,6 +49,7 @@ v1Test(
         "digests",
         "files",
         "history",
+        "images",
         "models",
         "permissions",
         "projectEdit", // WP9: native project editing is capability-selected.

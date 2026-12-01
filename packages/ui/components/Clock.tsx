@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import ChromeMeta from "./ChromeMeta.tsx";
 
-export function clockText(at: number, precise = false): string {
+export function clockText(
+  at: number,
+  precise = false,
+  relativeTo?: number,
+): string {
   if (precise) {
     return new Date(at).toLocaleString(undefined, {
       year: "numeric",
@@ -14,10 +18,22 @@ export function clockText(at: number, precise = false): string {
       timeZoneName: "short",
     });
   }
-  return new Date(at).toLocaleTimeString(undefined, {
+  const time = new Date(at).toLocaleTimeString(undefined, {
     hour: "numeric",
     minute: "2-digit",
   });
+  if (relativeTo === undefined) return time;
+  const date = new Date(at),
+    today = new Date(relativeTo),
+    yesterday = new Date(relativeTo);
+  yesterday.setDate(yesterday.getDate() - 1);
+  return date.toDateString() === today.toDateString()
+    ? time
+    : date.toDateString() === yesterday.toDateString()
+    ? `Yesterday ${time}`
+    : `${
+      date.toLocaleDateString(undefined, { month: "short", day: "numeric" })
+    } ${time}`;
 }
 export function clockTitle(at: number): string {
   return new Date(at).toLocaleString(undefined, { timeZoneName: "short" });
@@ -29,6 +45,7 @@ export default function Clock(
     at: number;
     class?: string;
     precise?: boolean;
+    relativeTo?: number;
     "data-record-time"?: string;
   },
 ) {
@@ -40,7 +57,7 @@ export default function Clock(
         title={clockTitle(props.at)}
         data-record-time={props["data-record-time"]}
       >
-        {clockText(props.at, props.precise)}
+        {clockText(props.at, props.precise, props.relativeTo)}
       </time>
     </ChromeMeta>
   );
