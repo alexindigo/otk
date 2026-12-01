@@ -50,6 +50,11 @@ export interface PendingTaskMember {
   phase: "pending" | "failed" | "ready";
   reason?: string;
 }
+/** A local creation intent, never a session selection or URL. */
+export interface PendingCreationTarget {
+  readonly sidecarId: string;
+  readonly pendingID: PendingTaskMember["id"];
+}
 export interface TaskNavigationView {
   task?: TaskRecord;
   members: readonly TaskMember[];

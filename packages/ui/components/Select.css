@@ -8,14 +8,20 @@
 .otk-select-trigger {
   inline-size: 100%;
   min-block-size: var(--control-height);
-  border: var(--control-border) solid var(--muted);
+  border: var(--control-border) solid var(--select-trigger-border,
+    var(--muted));
   border-radius: var(--radius-control);
   background: var(--bg);
   padding-block: 0;
-  padding-inline: var(--space-2) 0;
+  padding-inline: var(--select-trigger-inset, var(--space-2)) 0;
   text-align: start;
 }
 .otk-select-value {
   block-size: var(--form-control-size);
   padding-block: 0;
+}
+.otk-select-detail {
+  margin-inline-start: var(--space-1);
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
 }

@@ -21,7 +21,7 @@ import {
 } from "@otk/protocol";
 import type { InputGuard } from "./input-guard.ts";
 import { RequestFailure } from "./failures.ts";
-import type { Drafts } from "./drafts.ts";
+import { draftHasInput, type Drafts } from "./drafts.ts";
 import type { ReloadOwner } from "./reload.ts";
 import { sessionKey } from "./index.ts";
 import {
@@ -50,6 +50,7 @@ import { LOCAL_SIDECAR } from "./sidecars.ts";
 import {
   type CreateSessionIntent,
   createTaskNavigation,
+  type PendingCreationTarget,
   type PendingTaskMember,
   sessionCreationOffer,
   type TaskNavigation,
@@ -161,6 +162,8 @@ export interface ShellNavigation {
   available(input?: ProjectSelection): boolean;
   create(input?: ProjectSelection): Promise<void>;
   dispatchCreate(intent: CreateSessionIntent): Promise<void>;
+  canOpenPendingCreation(target?: PendingCreationTarget): boolean;
+  openPendingCreation(target: PendingCreationTarget): boolean;
   retryCreation(): void;
   cancelCreation(): void;
   createOffer(): { intent: CreateSessionIntent; label: string } | undefined;
@@ -229,12 +232,13 @@ export function createShellNavigation(o: {
     }
     return at;
   };
+  const findTask = (p: ProjectSelection, taskID: string) => {
+    const inbox = resources.inbox(p.sidecarId);
+    return inbox.state.inbox.tasks.find(({ id }) => id === taskID) ??
+      inbox.projectTasks(p.directory)?.find(({ id }) => id === taskID);
+  };
   const taskNavigation = createTaskNavigation(
-    (p, taskID) => {
-      const inbox = resources.inbox(p.sidecarId);
-      return inbox.state.inbox.tasks.find(({ id }) => id === taskID) ??
-        inbox.projectTasks(p.directory)?.find(({ id }) => id === taskID);
-    },
+    findTask,
     o.factory,
     {
       entry: (p, id) => resources.entry(p.sidecarId, id),
@@ -934,6 +938,32 @@ export function createShellNavigation(o: {
     pending.dismiss?.();
     taskNavigation.waiting();
   };
+  const pendingLocation = (
+    identity?: PendingCreationTarget,
+  ): CreateSessionIntent | undefined => {
+    const row = creation?.row;
+    if (
+      !identity || row?.phase !== "failed" || row.id !== identity.pendingID ||
+      row.target.sidecarId !== identity.sidecarId ||
+      !resources.server(identity.sidecarId)
+    ) return;
+    const target = row.target;
+    if (target.kind === "project") return target;
+    const task = findTask(target, target.taskID);
+    if (task && !task.closed) return { ...target, directory: task.directory };
+  };
+  const openPendingCreation = (identity: PendingCreationTarget): boolean => {
+    const pending = creation;
+    const target = pendingLocation(identity);
+    if (!pending || !target) return false;
+    if (taskNavigation.current().pending?.id !== identity.pendingID) {
+      if (!projectPage(presentation(target))) return false;
+      taskNavigation.accept(target);
+    }
+    closeSettings();
+    pending.at = revision;
+    return taskNavigation.current().pending?.id === identity.pendingID;
+  };
   async function runWaiting(pending: NonNullable<typeof creation>) {
     const target = pending.row.target;
     const { sidecarId, directory } = target;
@@ -961,10 +991,9 @@ export function createShellNavigation(o: {
       if (creation !== pending || controller.signal.aborted) return;
       const current = pending.at === revision && !task.closed;
       const draftKey = sessionKey(sidecarId, pending.row.id);
-      if (o.drafts.hasUnsent(draftKey)) {
-        o.drafts.writer(sessionKey(sidecarId, created.id))(
-          o.drafts.get(draftKey),
-        );
+      const draft = o.drafts.current(draftKey);
+      if (draftHasInput(draft)) {
+        o.drafts.writer(sessionKey(sidecarId, created.id))(draft);
         o.drafts.drop(draftKey);
       }
       creation = undefined;
@@ -985,7 +1014,7 @@ export function createShellNavigation(o: {
       taskNavigation.waiting(pending.row);
       pending.dismiss = o.reportOperation?.(
         operationNotice(
-          "conflict",
+          "error",
           `Couldn't start the ${pending.row.label} container`,
           {
             cause,
@@ -996,6 +1025,7 @@ export function createShellNavigation(o: {
                 `${reason} Nothing ran on the host; the new session waits for Retry.`,
             },
             taskID,
+            pendingCreation: { sidecarId, pendingID: pending.row.id },
           },
         ),
       );
@@ -1092,6 +1122,8 @@ export function createShellNavigation(o: {
   };
   return {
     taskNavigation,
+    canOpenPendingCreation: (target) => !!pendingLocation(target),
+    openPendingCreation,
     cancelCreation,
     retryCreation() {
       if (creation?.row.phase === "failed") void runWaiting(creation);

@@ -52,6 +52,8 @@ export interface ExecutionState {
   targetKind?: ExecutionOwnerKind;
   targetOwner?: ExecutionOwner;
   targetProfile?: string;
+  /** Live roots placed explicitly on Host in this canonical project. */
+  explicitHostSessions?: number;
   parentScope?: ExecutionScope;
   label?: string;
   directory?: string;

@@ -22,6 +22,7 @@ import {
   type EntityStateStore,
   lamp,
   type Note,
+  type NoteAction,
   noteServerNotice,
   notificationBody,
   notificationFailure,
@@ -142,25 +143,37 @@ export default function Toasts(
               note().location || note().operation?.label
                 ? undefined
                 : note().operation?.sessionID;
-            const sessionOpen = () => {
+            const targetOpen = () => {
               if (unknownSession()) return;
               const offers = note().actions.filter(({ command }) =>
-                command === "session.open"
+                command === "session.open" ||
+                command === "session.open-pending"
               );
               return offers.find((action) => action.default) ?? offers[0];
             };
             const actions = () =>
               note().actions.filter((action) =>
-                action !== sessionOpen() &&
+                action !== targetOpen() &&
                 !(unknownSession() && action.command === "session.open")
               );
-            const openControl = (args: unknown, label: string) => {
-              const action = sessionTargetOpenControl(
-                commands,
-                args as Selection,
-                label,
-                item().delivery.current,
-              );
+            const openControl = (offer: NoteAction, label: string) => {
+              const active = item().delivery.current;
+              const action = offer.command === "session.open-pending"
+                ? commands.control(offer.command, offer.args, {
+                  active,
+                  target: { label },
+                  // The navigation owner already returns its shown verdict.
+                  shown: () => true,
+                  unshown: "The pending session did not open.",
+                  recovery:
+                    "Return to the task or project with the pending session",
+                })
+                : sessionTargetOpenControl(
+                  commands,
+                  offer.args as Selection,
+                  label,
+                  active,
+                );
               return {
                 ...action,
                 availability: () => {
@@ -181,7 +194,7 @@ export default function Toasts(
                 : failure()?.heading ?? note().title;
             const body = () => {
               const text = failure()?.reason ??
-                (!sessionOpen() ? note().body : undefined);
+                (!targetOpen() ? note().body : undefined);
               return text !== heading() ? text : undefined;
             };
             const preview = () => {
@@ -194,7 +207,7 @@ export default function Toasts(
               if (unknownSession()) return notificationBody(note());
               // The synthetic "OTK" fallback is not a label for an explicit
               // Open offer's captured session.
-              if (sessionOpen() && !failure()?.value.facts?.target) {
+              if (targetOpen() && !failure()?.value.facts?.target) {
                 return note().body;
               }
               return failure()?.target.label ?? note().body;
@@ -217,14 +230,16 @@ export default function Toasts(
             );
             const targetLabel = (label: () => string) => (
               <Show
-                when={sessionOpen()}
+                when={targetOpen()}
                 fallback={<span class="otk-control-label">{label()}</span>}
               >
                 {(action) => (
                   <ActionButton
                     class="otk-toast-target otk-control-label"
-                    href={failure()?.target.href}
-                    action={openControl(action().args, label())}
+                    href={action().command === "session.open"
+                      ? failure()?.target.href
+                      : undefined}
+                    action={openControl(action(), label())}
                     title={`Open ${label()}`}
                     unoffered={<span>{label()}</span>}
                   >
@@ -234,7 +249,7 @@ export default function Toasts(
               </Show>
             );
             const fallbackOpen = () => {
-              const action = sessionOpen();
+              const action = targetOpen();
               if (!action) return;
               const loc = location();
               return loc
@@ -252,7 +267,9 @@ export default function Toasts(
                   const sessionLabel = () => notificationSessionLabel(loc());
                   return (
                     <MetaRow whole intrinsic class="otk-toast-location">
-                      <MetaItem rank={2}>{strong()}</MetaItem>
+                      <Show when={!note().operation?.pendingID}>
+                        <MetaItem rank={2}>{strong()}</MetaItem>
+                      </Show>
                       <MetaItem
                         rank={0}
                         required
@@ -281,6 +298,7 @@ export default function Toasts(
                         {(label) => (
                           <MetaItem
                             rank={3}
+                            required={!!note().operation?.pendingID}
                             class="otk-toast-session"
                             title={label()}
                           >
@@ -311,7 +329,7 @@ export default function Toasts(
             const detailsLocation = () =>
               location() ? notificationBody(note()) : unknownSession() ||
                 failure()?.target.label ||
-                (sessionOpen() ? note().body : undefined) ||
+                (targetOpen() ? note().body : undefined) ||
                 "OTK";
             const titleId = createUniqueId();
             const dismiss = (
@@ -411,6 +429,9 @@ export default function Toasts(
                             </>
                           }
                         >
+                          <Show when={note().operation?.pendingID}>
+                            {strong()}
+                          </Show>
                           {locationLine()}
                         </Show>
                       </div>
@@ -488,7 +509,7 @@ export default function Toasts(
                                   <ActionButton
                                     class="otk-toast-action"
                                     action={openControl(
-                                      action().args,
+                                      action(),
                                       action().label,
                                     )}
                                     tooltip={action().description}

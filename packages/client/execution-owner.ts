@@ -26,17 +26,15 @@ export function executionIndicator(
   const instance = server.roster.instances.find((row) =>
     row.id === session?.owner
   );
-  const target = !session && projectID
-    ? programs.effective(projectID)
-    : undefined;
+  const project = projectID ? programs.effective(projectID) : undefined;
   const kind = session
     ? session.ownerKind ??
       (instance?.container ? "container-default" : "host-default")
-    : target?.targetKind;
+    : project?.targetKind;
   if (!kind || kind === "host-default") return;
   const profile = session
     ? programs.profile(session.owner)
-    : programs.profile(target?.targetProfile);
+    : programs.profile(project?.targetProfile);
   const status = instance?.container?.status;
   return {
     kind,
@@ -46,7 +44,9 @@ export function executionIndicator(
     status: kind === "host-custom" ? undefined : profile?.status ??
       (status === "restarting" ? "reconnecting" : status) ?? "stopped",
     template: profile?.templateLabel,
-    count: profile?.sessions,
-    source: session?.ownerSource ?? target?.targetOwner?.source,
+    count: kind === "host-custom"
+      ? project?.explicitHostSessions
+      : profile?.sessions,
+    source: session ? session.ownerSource : project?.targetOwner?.source,
   };
 }

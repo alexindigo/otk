@@ -79,7 +79,7 @@ export interface ProjectSessionsProps {
   executionOwner?(
     entry: Pick<
       import("@otk/protocol").SessionMetadata,
-      "owner" | "ownerKind" | "ownerSource"
+      "directory" | "owner" | "ownerKind" | "ownerSource"
     >,
   ): import("@otk/client").ExecutionIndicator | undefined;
   entry?(id: string): IndexEntry | undefined;

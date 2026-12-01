@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ExecutionIndicator, PendingTaskMember } from "@otk/client";
+import type {
+  ActionControl,
+  ExecutionIndicator,
+  PendingTaskMember,
+} from "@otk/client";
 import { Show } from "solid-js";
 import ComposerNotice from "./ComposerNotice.tsx";
 import ExecutionStatus from "./ExecutionStatus.tsx";
 import ActionButton from "./ActionButton.tsx";
-import type { ActionControl } from "@otk/client";
 import "./ExecutionNotice.css" with { type: "text" };
 
 export function WaitingExecutionNotice(props: {
@@ -35,20 +38,28 @@ export function WaitingExecutionNotice(props: {
             : [props.fact, "The session opens when it's ready."].filter(Boolean)
               .join(". ")}
         />
-        <Show when={!ready()}>
-          <ActionButton action={props.cancel} tooltip="Cancel session creation">
-            Cancel
-          </ActionButton>
-        </Show>
-        <Show when={failed()}>
-          <ActionButton
-            action={props.retry}
-            class="otk-execution-retry"
-            tooltip="Retry the same session creation"
-          >
-            Retry
-          </ActionButton>
-        </Show>
+        <div class="otk-execution-notice-actions">
+          <Show when={!ready()}>
+            <ActionButton
+              action={props.cancel}
+              class={failed()
+                ? "otk-action-compact"
+                : "otk-action-compact otk-action-surfaced"}
+              tooltip="Cancel session creation"
+            >
+              Cancel
+            </ActionButton>
+            <Show when={failed()}>
+              <ActionButton
+                action={props.retry}
+                class="otk-action-compact otk-primary"
+                tooltip="Retry the same session creation"
+              >
+                Retry
+              </ActionButton>
+            </Show>
+          </Show>
+        </div>
       </div>
     </ComposerNotice>
   );
@@ -67,6 +78,7 @@ export function StoppedExecutionNotice(
         />
         <ActionButton
           action={props.start}
+          class="otk-action-compact otk-action-surfaced"
           tooltip="Start the session's container"
         >
           Start

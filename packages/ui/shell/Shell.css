@@ -75,9 +75,7 @@
   flex: 1 1 0;
   min-block-size: 0;
   display: grid;
-  place-items: center;
-  padding-inline: var(--space-4);
-}
-.otk-waiting-session > div {
-  inline-size: min(100%, var(--lane-width));
+  grid-template-columns: minmax(0, var(--lane-width));
+  place-content: center;
+  padding-inline: var(--lane-gutter);
 }

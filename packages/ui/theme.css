@@ -302,6 +302,16 @@ small {
   contain: inline-size;
   flex-basis: 0;
 }
+.otk-action-compact {
+  min-block-size: var(--control-size);
+  padding: 0 var(--space-3);
+  border: 1px solid transparent;
+}
+.otk-action-surfaced {
+  border-color: var(--otk-border);
+  background: var(--otk-surface);
+  color: var(--otk-fg);
+}
 .otk-pill {
   min-block-size: var(--row-compact);
   display: inline-flex;

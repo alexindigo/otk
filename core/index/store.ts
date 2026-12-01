@@ -314,6 +314,8 @@ export class IndexStore extends SessionIndex {
     const start = performance.now();
     if (
       !previous || entry.owner !== previous.owner ||
+      entry.ownerKind !== previous.ownerKind ||
+      entry.parentID !== previous.parentID ||
       entry.directory !== previous.directory ||
       entry.deleted !== previous.deleted
     ) {

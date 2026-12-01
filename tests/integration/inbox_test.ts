@@ -118,6 +118,8 @@ test("existing state upgrades to programs; atomic moves publish before rows and 
                 kind: "host-default",
                 source: "From Other (default)",
               },
+              // The discovered Host session was not placed under an override.
+              explicitHostSessions: 0,
               label: basename(directory),
               directory,
               parentScope: other,

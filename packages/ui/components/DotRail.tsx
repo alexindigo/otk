@@ -25,7 +25,7 @@ type RailInputs =
       check?: never;
     }
     | {
-      variant?: never;
+      variant?: "execution";
       check?: never;
       request?: never;
       state: "running" | "idle" | "found";
@@ -42,6 +42,7 @@ export function ExecutionRail(
 ) {
   return (
     <Rail
+      variant="execution"
       state={props.phase === "ready" ? "found" : "running"}
       flow={props.phase === "stopping" ? "start" : undefined}
     />

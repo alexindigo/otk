@@ -59,7 +59,7 @@ import { createProjectOrder, orderProjectRows } from "./project-order.ts";
 import { createPrograms, type ProjectProgram } from "./programs.ts";
 import { createFileFacts, type FileFacts } from "./file-facts.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
-import type { NoteSession, NotificationLocation } from "./notifications.ts";
+import type { NotificationLocation } from "./notifications.ts";
 import { sessionTitle } from "./session-title.ts";
 import { createProjectEditor, type ProjectEditor } from "./project-editor.ts";
 import { createProjectSettings } from "./project-settings.ts";
@@ -162,7 +162,7 @@ export interface ServerResources {
     sidecarId: string,
     entry?: Pick<
       import("@otk/protocol").SessionMetadata,
-      "owner" | "ownerKind" | "ownerSource"
+      "directory" | "owner" | "ownerKind" | "ownerSource"
     >,
     directory?: string,
   ): ExecutionIndicator | undefined;
@@ -261,7 +261,7 @@ export interface ServerResources {
   checkoutLabel(sidecarId: string, directory: string): string;
   projectLabel(sidecarId: string, directory: string): string;
   notificationLocation(
-    target: NoteSession,
+    target: { sidecar: string; session?: string },
     operation?: import("./notifications.ts").Note["operation"],
   ): NotificationLocation | undefined;
   updateProject(
@@ -971,11 +971,12 @@ export function createServerResources(o: {
         : replica.execution({ kind: "other", id: "other" });
     },
     executionOwner(sidecarId, entry, directory) {
+      const checkout = entry?.directory || directory;
       return executionIndicator(
         server(sidecarId),
         programs(sidecarId),
         entry,
-        directory ? projectOrder(sidecarId).slot(directory)?.id : undefined,
+        checkout ? projectOrder(sidecarId).slot(checkout)?.id : undefined,
       );
     },
     projectExecution({ sidecarId, directory, label, projectID: expected }) {
@@ -1374,7 +1375,7 @@ export function createServerResources(o: {
     checkoutLabel: (id, directory) => projectOwner(id).label(directory),
     projectLabel: (id, directory) => projectOwner(id).projectLabel(directory),
     notificationLocation({ sidecar, session }, operation) {
-      const entry = o.index.getMetadata(sidecar, session);
+      const entry = session ? o.index.getMetadata(sidecar, session) : undefined;
       const projects = projectOwner(sidecar);
       const source = operation?.directory ?? entry?.directory;
       if (!source) return undefined;
@@ -1382,7 +1383,9 @@ export function createServerResources(o: {
       const project = { sidecarId: sidecar, directory };
       const model = tabs(project);
       model.update(tabInput(project));
-      const title = session
+      const title = operation?.pendingID
+        ? "New session"
+        : session
         ? sessionTitle(session, entry?.title ?? operation?.label)
         : undefined;
       const task = operation?.taskID

@@ -267,4 +267,7 @@ export {
   type ExecutionEditor,
 } from "./execution-editor.ts";
 export type { ExecutionIndicator } from "./execution-owner.ts";
-export type { PendingTaskMember } from "./task-navigation.ts";
+export type {
+  PendingCreationTarget,
+  PendingTaskMember,
+} from "./task-navigation.ts";

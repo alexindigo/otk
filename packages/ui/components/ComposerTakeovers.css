@@ -37,22 +37,6 @@
     --surface-action-pill-inset: var(--pill-block-inset);
   }
 }
-.otk-composer-dock .otk-composer {
-  position: relative;
-  --prompt-input-outline: none;
-  flex: 0 0 auto;
-  min-height: 0;
-  background: var(--otk-bg-elevated);
-  border: var(--composer-frame-stroke) solid var(--otk-border);
-  border-radius: var(--radius-composer);
-  box-shadow: var(--otk-composer-shadow);
-}
-.otk-composer[hidden] {
-  display: none;
-}
-.otk-composer:focus-within {
-  border-color: var(--otk-action-focus);
-}
 .otk-composer-activity {
   border-inline: var(--composer-frame-stroke) solid transparent;
   padding-inline: var(--composer-content-inset);
@@ -158,13 +142,46 @@
   min-block-size: 0;
   flex: 0 1 auto;
 }
-.otk-composer-frame {
-  position: relative;
-}
 .otk-composer-reopen:not(:empty) {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-1);
   padding-inline: var(--composer-content-inset);
   padding-block-end: var(--space-2);
+}
+.otk-composer-frame {
+  position: relative;
+  --composer-stroke: var(--composer-frame-stroke, 1px);
+}
+.otk-composer-frame .otk-composer {
+  position: relative;
+  --prompt-input-outline: none;
+  flex: 0 0 auto;
+  min-height: 0;
+  background: var(--otk-bg-elevated);
+  border: var(--composer-stroke) solid var(--otk-border);
+  border-radius: var(--radius-composer);
+  box-shadow: var(--otk-composer-shadow);
+}
+.otk-composer[hidden] {
+  display: none;
+}
+.otk-composer:has([contenteditable="plaintext-only"]:focus) {
+  border-color: var(--otk-action-focus);
+}
+.otk-composer-frame.is-joined {
+  --composer-notice-bg: var(--otk-bg-side);
+  --composer-notice-inset: var(--space-2);
+  min-inline-size: 0;
+  border: var(--composer-stroke) solid var(--otk-border);
+  border-radius: var(--radius-composer);
+  box-shadow: var(--otk-composer-shadow);
+}
+.otk-composer-frame.is-joined .otk-composer {
+  border-width: var(--composer-stroke) 0 0;
+  border-radius: 0 0 var(--radius-composer) var(--radius-composer);
+  box-shadow: none;
+}
+.otk-composer-frame.is-joined:has(.otk-composer [contenteditable="plaintext-only"]:focus) {
+  border-color: var(--otk-action-focus);
 }
