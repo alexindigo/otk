@@ -48,7 +48,7 @@ Deno.test("checkout anchors and legacy helper records cannot partition a task", 
   assertEquals(owner.ancestors("leaf"), ["child", "root"]);
 });
 
-Deno.test("missing, late, deleted and cyclic ancestry never removes a mandatory node", async () => {
+Deno.test("protocol 29 retains the unassigned wire marker without changing hierarchy admission", async () => {
   const owner = new SessionHierarchy();
   owner.configure(new ProjectIdentity(), () => [], () => true);
   const child = { id: "child", directory: "/tree", parentID: "parent" };
@@ -64,9 +64,10 @@ Deno.test("missing, late, deleted and cyclic ancestry never removes a mandatory 
   });
   assertEquals(reads, [["parent"]]);
   assertEquals(owner.node("child")?.rootID, "parent");
-  assertEquals(owner.node("child")?.membership, {
+  assertEquals(JSON.parse(JSON.stringify(owner.node("child")?.membership)), {
     kind: "unassigned",
     rootID: "parent",
+    visibility: "legacy",
   });
   owner.remove("parent");
   assertEquals(owner.node("child")?.mandatory, true);

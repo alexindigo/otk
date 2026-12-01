@@ -171,6 +171,26 @@ test("Discovered carries proven roots and their cross-checkout helpers once", ()
   assertEquals(discovered()?.state, "none");
 });
 
+test("a directory-only root move relocates the whole Discovered family", () => {
+  const o = owner();
+  const discovered = (dir: string) =>
+    o.states.get(entityKey("task", taskEntityID("discovered", dir)));
+  o.put(base);
+  o.put({
+    ...base,
+    id: "helper",
+    directory: "/helper",
+    parentID: base.id,
+    activity: { work: keys("helper-run") },
+  });
+  assertEquals(discovered("/p")?.counts.working, 1);
+  o.put({ ...base, directory: "/moved" });
+  assertEquals(discovered("/p"), undefined);
+  assertEquals(discovered("/moved")?.counts.working, 1);
+  assertEquals(discovered("/moved")?.discovered?.members, 2);
+  assertEquals(discovered("/moved")?.discovered?.roster?.[0]?.id, base.id);
+});
+
 test("an orphan result and an in-flight settlement read prove no live session work", () => {
   const o = owner();
   for (const pending of ["native-confirmation", "result:orphan"]) {

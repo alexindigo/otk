@@ -15,7 +15,10 @@ Protocol 29 publishes root-owned task membership and reversible task visibility.
 It fences older clients that would interpret a closed saved task as an open tab
 or reconstruct membership using checkout scope. The `tasks.destination` read
 admits only the keyed session ancestry; `tasks.open` validates that destination
-and its close revision at the mutation boundary.
+and its close revision at the mutation boundary. Unassigned hierarchy nodes
+still emit `visibility: "legacy"` for early protocol 29 peers. Current
+Discovered consumers use the root membership verdict, not that compatibility
+marker.
 
 `PROTOCOL_VERSION` changes only for incompatible wire changes. New optional
 fields and ignorable additive messages do not require a bump while existing
