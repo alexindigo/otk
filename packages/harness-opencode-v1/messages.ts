@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
+import { HarnessError, imageEncodedLimit } from "@otk/harness";
 import type { Client } from "./client.ts";
 import type { Info, RawPart } from "./types.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
@@ -73,12 +73,19 @@ export class Messages {
     message: string,
     signal?: AbortSignal,
     directory = this.directory(id),
+    attachmentBudget?: number,
   ): Promise<NativeMessage> {
     return await this.client.json<NativeMessage>(
       `/session/${encodeURIComponent(ids.decode(id))}/message/${
         encodeURIComponent(message)
       }`,
-      { query: { directory }, signal },
+      {
+        query: { directory },
+        signal,
+        maxResponseBytes: attachmentBudget === undefined
+          ? undefined
+          : imageEncodedLimit(attachmentBudget),
+      },
     );
   }
 }

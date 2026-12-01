@@ -4,11 +4,16 @@ import {
   type DigestImageFact,
   type HistoryAttachment,
   type ImageAttachmentInput,
+  imageAttachmentKey,
+  imageEncodedLimit,
+  imageMime,
   imageName,
   imagePath,
+  imageTooLarge,
+  inlineImageAttachment,
 } from "@otk/harness";
-import { OperationFailure, uploadSize } from "@otk/protocol";
 import type { Info, RawPart } from "./types.ts";
+import type { NativeMessage } from "./messages.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 
 function fact(
@@ -67,6 +72,47 @@ export function v1ImageFacts(
   });
 }
 
+export function v1ApiImageAttachment(
+  message: NativeMessage,
+  input: ImageAttachmentInput,
+): HistoryAttachment[] {
+  const key = imageAttachmentKey(input.partID);
+  const session = ids.decode(input.sessionID);
+  if (
+    !key || message?.info?.id !== input.messageID ||
+    message.info.sessionID !== session || !Array.isArray(message.parts)
+  ) return [];
+  const parts = message.parts.filter((part) =>
+    part?.sessionID === session && part.messageID === input.messageID
+  );
+  if (key.tool === undefined && message.info.role === "user") {
+    const file = parts.filter((p) => p.type === "file")[key.ordinal];
+    return file
+      ? inlineImageAttachment(input, {
+        name: file.filename,
+        mime: file.mime,
+        uri: file.url,
+      })
+      : [];
+  }
+  if (key.tool === undefined || message.info.role !== "assistant") return [];
+  const tools = parts.filter((p) => p.type === "tool" && p.id === key.tool);
+  if (tools.length !== 1 || !tools[0].tool) return [];
+  const state = tools[0].state;
+  const file = Array.isArray(state?.attachments)
+    ? state.attachments[key.ordinal]
+    : undefined;
+  return file
+    ? inlineImageAttachment(input, {
+      name: file.filename ?? (tools[0].tool === "read"
+        ? state?.input?.filePath ?? state?.input?.path
+        : undefined),
+      mime: file.mime,
+      uri: file.url,
+    })
+    : [];
+}
+
 const data = "CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END";
 const files = `WITH parts AS (
   SELECT p.id,p.message_id,${data} AS data,json_extract(m.data,'$.agent') AS agent,
@@ -123,7 +169,9 @@ export function v1SqlImageAttachment(
   input: ImageAttachmentInput,
 ): HistoryAttachment[] {
   const { sessionID, messageID, partID, maxBytes } = input;
-  const attached = partID.startsWith("file:"), split = partID.lastIndexOf(":");
+  const key = imageAttachmentKey(partID);
+  if (!key) return [];
+  const attached = key.tool === undefined;
   const row = db.prepare(
     `${files} SELECT coalesce(json_extract(item,'$.filename'),fallback_name) AS name,json_extract(item,'$.mime') AS mime,
     length(json_extract(item,'$.url')) AS chars,
@@ -135,34 +183,13 @@ export function v1SqlImageAttachment(
     .get(
       JSON.stringify([messageID]),
       ids.decode(sessionID),
-      Math.ceil(maxBytes / 3) * 4 + 256,
-      Number(partID.slice(split + 1)),
-      ...(attached ? [] : [partID.slice(5, split)]),
+      imageEncodedLimit(maxBytes),
+      key.ordinal,
+      ...(attached ? [] : [key.tool!]),
     );
-  if (!row || typeof row.mime !== "string" || !row.mime.startsWith("image/")) {
+  if (!row || !imageMime(row.mime)) {
     return [];
   }
-  const large = () => {
-    throw new OperationFailure(
-      "rejected",
-      "image-too-large",
-      new Error("Image exceeds the byte limit"),
-    );
-  };
-  if (row.chars && !row.url) large();
-  const dataBase64 = typeof row.url === "string"
-    ? /^data:image\/[^;,]+;base64,([A-Za-z0-9+/]*={0,2})$/is.exec(row.url)?.[1]
-    : undefined;
-  if (!dataBase64 || dataBase64.length % 4) return [];
-  if (uploadSize(dataBase64) > maxBytes) large();
-  return [{
-    ref: { messageID, partID },
-    part: {
-      kind: "file",
-      source: "upload",
-      name: imageName(row.name, "Image"),
-      mime: row.mime,
-      dataBase64,
-    },
-  }];
+  if (row.chars && !row.url) imageTooLarge();
+  return inlineImageAttachment(input, { ...row, uri: row.url });
 }
