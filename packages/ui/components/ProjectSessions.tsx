@@ -76,7 +76,12 @@ export interface ProjectSessionsProps {
   onRows?(keys: readonly string[], query: string): void;
   progress?: { busy: boolean; announcement: string };
   metadata?(id: string): MergedMetadata | undefined;
-  executionOwner?(entry: Pick<import("@otk/protocol").SessionMetadata, "owner" | "ownerKind" | "ownerSource">): import("@otk/client").ExecutionIndicator | undefined;
+  executionOwner?(
+    entry: Pick<
+      import("@otk/protocol").SessionMetadata,
+      "owner" | "ownerKind" | "ownerSource"
+    >,
+  ): import("@otk/client").ExecutionIndicator | undefined;
   entry?(id: string): IndexEntry | undefined;
   interaction?: ListInteraction;
   holdOrder?(): () => void;
@@ -439,7 +444,11 @@ export default function ProjectSessions(
                       {(session) => (
                         <>
                           <Show when={props.executionOwner?.(session())}>
-                            {(owner) => <MetaItem rank={1}><OwnerIndicator small owner={owner()} /></MetaItem>}
+                            {(owner) => (
+                              <MetaItem rank={1}>
+                                <OwnerIndicator small owner={owner()} />
+                              </MetaItem>
+                            )}
                           </Show>
                           <SessionStateMeta
                             entities={entities()}

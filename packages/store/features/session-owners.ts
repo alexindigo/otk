@@ -2,7 +2,11 @@
 import type { OtkDb } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 type StoredPlacement = {
-  kind: "host-default" | "host-custom" | "container-default" | "container-custom";
+  kind:
+    | "host-default"
+    | "host-custom"
+    | "container-default"
+    | "container-custom";
   source: string;
 };
 
@@ -31,13 +35,20 @@ export class SessionOwners {
     const row = this.db.connection.prepare(
       "SELECT owner_kind, owner_source FROM session_owners WHERE session_id=?",
     ).get(id);
-    return row?.owner_kind ? { kind: row.owner_kind as StoredPlacement["kind"], source: String(row.owner_source) } : undefined;
+    return row?.owner_kind
+      ? {
+        kind: row.owner_kind as StoredPlacement["kind"],
+        source: String(row.owner_source),
+      }
+      : undefined;
   }
 
   recordPlacement(id: string, instance: string, owner: StoredPlacement): void {
-    this.db.write(() => this.db.connection.prepare(
-      "UPDATE session_owners SET owner_kind=?, owner_source=? WHERE session_id=? AND instance_id=? AND owner_kind IS NULL",
-    ).run(owner.kind, owner.source, id, instance));
+    this.db.write(() =>
+      this.db.connection.prepare(
+        "UPDATE session_owners SET owner_kind=?, owner_source=? WHERE session_id=? AND instance_id=? AND owner_kind IS NULL",
+      ).run(owner.kind, owner.source, id, instance)
+    );
   }
 
   /** Check a complete witness (e.g. child and parent) before inserting any of it. */

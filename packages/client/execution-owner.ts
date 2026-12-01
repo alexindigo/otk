@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ExecutionOwnerKind, ExecutionProfileStatus, SessionMetadata } from "@otk/protocol";
+import type {
+  ExecutionOwnerKind,
+  ExecutionProfileStatus,
+  SessionMetadata,
+} from "@otk/protocol";
 import type { ProgramsReplica } from "./programs.ts";
 import type { SidecarState } from "./sidecars.ts";
 
@@ -19,18 +23,28 @@ export function executionIndicator(
   projectID?: string,
 ): ExecutionIndicator | undefined {
   if (!server?.roster || server.roster.instances.length <= 1) return;
-  const instance = server.roster.instances.find((row) => row.id === session?.owner);
-  const target = !session && projectID ? programs.effective(projectID) : undefined;
+  const instance = server.roster.instances.find((row) =>
+    row.id === session?.owner
+  );
+  const target = !session && projectID
+    ? programs.effective(projectID)
+    : undefined;
   const kind = session
-    ? session.ownerKind ?? (instance?.container ? "container-default" : "host-default")
+    ? session.ownerKind ??
+      (instance?.container ? "container-default" : "host-default")
     : target?.targetKind;
   if (!kind || kind === "host-default") return;
-  const profile = session ? programs.profile(session.owner) : programs.profile(target?.targetProfile);
+  const profile = session
+    ? programs.profile(session.owner)
+    : programs.profile(target?.targetProfile);
   const status = instance?.container?.status;
   return {
     kind,
-    name: kind === "host-custom" ? "Host (this server's opencode)" : `${profile?.label ?? instance?.label ?? "Execution"} container`,
-    status: kind === "host-custom" ? undefined : profile?.status ?? (status === "restarting" ? "reconnecting" : status) ?? "stopped",
+    name: kind === "host-custom"
+      ? "Host (this server's opencode)"
+      : `${profile?.label ?? instance?.label ?? "Execution"} container`,
+    status: kind === "host-custom" ? undefined : profile?.status ??
+      (status === "restarting" ? "reconnecting" : status) ?? "stopped",
     template: profile?.templateLabel,
     count: profile?.sessions,
     source: session?.ownerSource ?? target?.targetOwner?.source,

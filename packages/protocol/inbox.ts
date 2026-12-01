@@ -383,7 +383,10 @@ export interface InboxRpcMethods {
   };
   "tasks.createSession": {
     params: ({ taskID: string } | { directory: string; name?: string }) & {
-      waitFor?: Extract<import("./programs.ts").DesiredExecution, { mode: "container" }>;
+      waitFor?: Extract<
+        import("./programs.ts").DesiredExecution,
+        { mode: "container" }
+      >;
     };
     result: { task: TaskRecord; session: ContentSession };
   };

@@ -173,7 +173,9 @@ export async function startApplication(
     });
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
-    const stopPlacement = ownership.observePlacement((id) => index.refreshPlacement(id));
+    const stopPlacement = ownership.observePlacement((id) =>
+      index.refreshPlacement(id)
+    );
     sources.push({ listen: () => () => {}, close: stopPlacement });
     index.bindProjectOwners(ownership, instance.descriptor.id);
     const digests = bindInstanceDigests(
@@ -276,9 +278,18 @@ export async function startApplication(
             ) return await containers.start(pinned);
             const desired = pinned ? undefined : desiredFor(scope);
             const expected = scope.waitFor;
-            if (!pinned && expected && (desired?.mode !== "container" || expected.template !== desired.template ||
-              expected.scope.kind !== desired.scope.kind || expected.scope.id !== desired.scope.id)) {
-              throw unavailableContainer(new Error("The execution setting changed. Start a new session to use the new setting."));
+            if (
+              !pinned && expected &&
+              (desired?.mode !== "container" ||
+                expected.template !== desired.template ||
+                expected.scope.kind !== desired.scope.kind ||
+                expected.scope.id !== desired.scope.id)
+            ) {
+              throw unavailableContainer(
+                new Error(
+                  "The execution setting changed. Start a new session to use the new setting.",
+                ),
+              );
             }
             if (desired?.mode === "container") {
               return await containers.start(

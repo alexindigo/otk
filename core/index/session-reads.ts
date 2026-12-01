@@ -24,10 +24,20 @@ import {
 } from "./ownership.ts";
 
 type Source = { core: HarnessCore; admission?: SessionAdmission };
-function owned<T extends { id: string; parentID?: string }>(row: T, admission?: SessionAdmission): T {
+function owned<T extends { id: string; parentID?: string }>(
+  row: T,
+  admission?: SessionAdmission,
+): T {
   if (!admission) return row;
-  const placement = admission.placement?.(row.id) ?? (row.parentID ? admission.placement?.(row.parentID) : undefined);
-  return { ...row, owner: admission.instanceID, ...(placement ? { ownerKind: placement.kind, ownerSource: placement.source } : {}) };
+  const placement = admission.placement?.(row.id) ??
+    (row.parentID ? admission.placement?.(row.parentID) : undefined);
+  return {
+    ...row,
+    owner: admission.instanceID,
+    ...(placement
+      ? { ownerKind: placement.kind, ownerSource: placement.source }
+      : {}),
+  };
 }
 type SortKey = Pick<SessionListResult["items"][number], "id" | "timeUpdated">;
 type Position = {

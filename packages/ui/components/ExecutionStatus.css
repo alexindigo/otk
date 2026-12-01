@@ -21,7 +21,9 @@
   min-inline-size: 0;
 }
 
-.otk-execution-word { font-weight: 500; }
+.otk-execution-word {
+  font-weight: 500;
+}
 
 .otk-execution-meta {
   color: var(--otk-fg-3);

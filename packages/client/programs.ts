@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  OTHER_CONTAINER_PROGRAM,
-  type ExecutionProfile,
   type ExecutionConflict,
+  type ExecutionProfile,
   type ExecutionScope,
   type ExecutionState,
+  OTHER_CONTAINER_PROGRAM,
   type ProgramMembership,
   type ProgramsFrame,
   type ServerFrame,
@@ -88,9 +88,12 @@ export function createPrograms(
     },
     overrides(scope) {
       void clock.state.revision;
-      return frame?.execution?.filter((entry) => entry.scope.kind === "project" &&
-        entry.setting.mode !== "inherit" && entry.parentScope?.id === scope.id &&
-        entry.parentScope.kind === scope.kind) ?? [];
+      return frame?.execution?.filter((entry) =>
+        entry.scope.kind === "project" &&
+        entry.setting.mode !== "inherit" &&
+        entry.parentScope?.id === scope.id &&
+        entry.parentScope.kind === scope.kind
+      ) ?? [];
     },
     profile(key) {
       return this.profiles().find((profile) => profile.key === key);
@@ -107,7 +110,12 @@ export function createPrograms(
             ? "Inherit"
             : setting.mode === "host"
             ? "Host"
-            : `Container: ${templateLabel(frame?.containerSettings?.templates ?? [], setting.template)}`;
+            : `Container: ${
+              templateLabel(
+                frame?.containerSettings?.templates ?? [],
+                setting.template,
+              )
+            }`;
         const survivor = next.survivorName ?? next.directory;
         const retired = next.retiredName ?? "the other project";
         report?.(
@@ -115,7 +123,11 @@ export function createPrograms(
             facts: {
               action: "execution.set",
               target: { sidecarId, directory: next.directory },
-              reason: `${survivor} kept its setting: ${choice(next.kept)}. ${retired} used ${choice(next.discarded)}; that setting was not applied. Existing sessions stay where they run.`,
+              reason: `${survivor} kept its setting: ${
+                choice(next.kept)
+              }. ${retired} used ${
+                choice(next.discarded)
+              }; that setting was not applied. Existing sessions stay where they run.`,
             },
           }),
         );
@@ -155,9 +167,15 @@ export function createPrograms(
   };
 }
 
-export const otherExecutionScope = { kind: "other", id: OTHER_CONTAINER_PROGRAM } as const;
+export const otherExecutionScope = {
+  kind: "other",
+  id: OTHER_CONTAINER_PROGRAM,
+} as const;
 
-export function templateLabel(templates: readonly import("@otk/protocol").ProgramTemplate[], name: string): string {
+export function templateLabel(
+  templates: readonly import("@otk/protocol").ProgramTemplate[],
+  name: string,
+): string {
   const row = templates.find((entry) => entry.name === name);
   return row && "label" in row ? row.label : name;
 }

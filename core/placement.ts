@@ -3,7 +3,10 @@
 export type PlacementScope = Readonly<{
   directory: string;
   projectID?: string;
-  waitFor?: Extract<import("@otk/protocol").DesiredExecution, { mode: "container" }>;
+  waitFor?: Extract<
+    import("@otk/protocol").DesiredExecution,
+    { mode: "container" }
+  >;
 }>;
 
 /** During the singleton rollout, only registered targets can change routing.

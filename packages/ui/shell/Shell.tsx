@@ -31,8 +31,8 @@ import {
   historyTarget,
   LOCAL_SIDECAR,
   sameView,
-  sessionKey,
   type Selection,
+  sessionKey,
   shellTitle,
 } from "@otk/client";
 
@@ -1123,52 +1123,118 @@ export default function Shell(
                               </>
                             )}
                           </Show>
-                          <Show when={navigation.taskNavigation.current().pending}>
+                          <Show
+                            when={navigation.taskNavigation.current().pending}
+                          >
                             {(pending) => {
-                              const key = () => sessionKey(pending().target.sidecarId, pending().id);
+                              const key = () =>
+                                sessionKey(
+                                  pending().target.sidecarId,
+                                  pending().id,
+                                );
                               const unavailable = async (): Promise<never> => {
-                                throw new Error("The session has not opened yet");
+                                throw new Error(
+                                  "The session has not opened yet",
+                                );
                               };
-                              return <section class="otk-waiting-session" aria-label="New session">
-                                <div class="otk-composer-stack">
-                                  <WaitingExecutionNotice member={pending()}
-                                    fact={resources.programs(pending().target.sidecarId).profile(pending().profile)?.fact}
-                                    cancel={navigation.cancelCreation} retry={navigation.retryCreation} />
-                                  <div class="otk-composer-input">
-                                    <SessionProvider ports={{
-                                      supports: () => false, rpc: unavailable, sessionID: () => pending().id,
-                                      directory: async () => pending().target.directory, entry: () => undefined,
-                                      permissions: () => [], questions: () => [], prefs: () => toggles.state.prefs,
-                                      dirty: () => {}, act: (action) => action(), submit: unavailable,
-                                      history: async () => [], attachments: unavailable,
-                                    }}>
-                                      <Prompt owner={resources.executionOwner(pending().target.sidecarId, undefined, pending().target.directory)}
-                                        value={drafts.get(key())} onChange={(change) => drafts.writer(key())(change)}
-                                        connected={false} sendingUnavailable activity={() => ({ running: false, unstarted: 0 })}
-                                        onSubmit={unavailable} onStop={unavailable} />
-                                    </SessionProvider>
+                              return (
+                                <section
+                                  class="otk-waiting-session"
+                                  aria-label="New session"
+                                >
+                                  <div class="otk-waiting-composer">
+                                    <WaitingExecutionNotice
+                                      member={pending()}
+                                      fact={resources.programs(
+                                        pending().target.sidecarId,
+                                      ).profile(pending().profile)?.fact}
+                                      cancel={{
+                                        availability: () => ({
+                                          available: true,
+                                        }),
+                                        subscribe: () => () => {},
+                                        run: async () => {
+                                          navigation.cancelCreation();
+                                          return { kind: "shown" };
+                                        },
+                                      }}
+                                      retry={{
+                                        availability: () => ({
+                                          available: true,
+                                        }),
+                                        subscribe: () => () => {},
+                                        run: async () => {
+                                          navigation.retryCreation();
+                                          return { kind: "shown" };
+                                        },
+                                      }}
+                                    />
+                                    <div class="otk-waiting-input">
+                                      <SessionProvider
+                                        ports={{
+                                          supports: () => false,
+                                          rpc: unavailable,
+                                          sessionID: () => pending().id,
+                                          directory: async () =>
+                                            pending().target.directory,
+                                          entry: () => undefined,
+                                          permissions: () => [],
+                                          questions: () => [],
+                                          prefs: () => toggles.state.prefs,
+                                          dirty: () => {},
+                                          act: (action) => action(),
+                                          submit: unavailable,
+                                          history: async () => [],
+                                          attachments: unavailable,
+                                        }}
+                                      >
+                                        <Prompt
+                                          owner={resources.executionOwner(
+                                            pending().target.sidecarId,
+                                            undefined,
+                                            pending().target.directory,
+                                          )}
+                                          value={drafts.get(key())}
+                                          onChange={(change) =>
+                                            drafts.writer(key())(change)}
+                                          connected={false}
+                                          sendingUnavailable
+                                          activity={() => ({
+                                            running: false,
+                                            unstarted: 0,
+                                          })}
+                                          onSubmit={unavailable}
+                                          onStop={unavailable}
+                                        />
+                                      </SessionProvider>
+                                    </div>
                                   </div>
-                                </div>
-                              </section>;
+                                </section>
+                              );
                             }}
                           </Show>
                           <Show
-                            when={!navigation.taskNavigation.current().pending && session.state.selection}
+                            when={!navigation.taskNavigation.current()
+                              .pending && session.state.selection}
                             keyed
                             fallback={
                               <Show
-                                when={!navigation.taskNavigation.current().pending && project()}
+                                when={!navigation.taskNavigation.current()
+                                  .pending && project()}
                                 fallback={
-                                  <Show when={!navigation.taskNavigation.current().pending}>
-                                  <div class="otk-welcome">
-                                    <PaneState>
-                                      <PaneHero
-                                        title="Open Terminal Kit"
-                                        signal="rest"
-                                        readout="Choose a project to supervise its sessions."
-                                      />
-                                    </PaneState>
-                                  </div>
+                                  <Show
+                                    when={!navigation.taskNavigation.current()
+                                      .pending}
+                                  >
+                                    <div class="otk-welcome">
+                                      <PaneState>
+                                        <PaneHero
+                                          title="Open Terminal Kit"
+                                          signal="rest"
+                                          readout="Choose a project to supervise its sessions."
+                                        />
+                                      </PaneState>
+                                    </div>
                                   </Show>
                                 }
                               >
@@ -1325,13 +1391,35 @@ export default function Shell(
                                 >
                                   <SessionProvider ports={ports}>
                                     <SessionView
-                                      executionOwner={resources.executionOwner(target.sidecarId, actions.selectedEntry() ?? info(), project()?.directory)}
+                                      executionOwner={resources.executionOwner(
+                                        target.sidecarId,
+                                        actions.selectedEntry() ?? info(),
+                                        project()?.directory,
+                                      )}
                                       onStartOwner={(() => {
-                                        const entry = actions.selectedEntry() ?? info();
-                                        const status = resources.executionOwner(target.sidecarId, entry)?.status;
-                                        return entry?.owner && status === "stopped" ? () => {
-                                          void resources.controlExecution(target.sidecarId, "start", { instance: entry.owner! }).catch(fail);
-                                        } : undefined;
+                                        const entry = actions.selectedEntry() ??
+                                          info();
+                                        const status = resources.executionOwner(
+                                          target.sidecarId,
+                                          entry,
+                                        )?.status;
+                                        return entry?.owner &&
+                                            status === "stopped"
+                                          ? {
+                                            availability: () => ({
+                                              available: true,
+                                            }),
+                                            subscribe: () => () => {},
+                                            run: async () => {
+                                              await resources.controlExecution(
+                                                target.sidecarId,
+                                                "start",
+                                                { instance: entry.owner! },
+                                              );
+                                              return { kind: "shown" as const };
+                                            },
+                                          }
+                                          : undefined;
                                       })()}
                                       dockHost={dockHost}
                                       initialLoad={initialLoad()}
@@ -1458,22 +1546,50 @@ export default function Shell(
                                   programs={resources.programs(LOCAL_SIDECAR)}
                                   templates={settings().templates}
                                   connected={resources.connected(LOCAL_SIDECAR)}
-                                  showStatus={(sidecars.state.list.find((server) => server.id === LOCAL_SIDECAR)?.roster?.instances.length ?? 0) > 1}
+                                  showStatus={(sidecars.state.list.find((
+                                    server,
+                                  ) => server.id === LOCAL_SIDECAR)?.roster
+                                    ?.instances.length ?? 0) > 1}
                                   onChange={(setting) => {
-                                    void resources.setExecution(LOCAL_SIDECAR, setting)
+                                    void resources.setExecution(
+                                      LOCAL_SIDECAR,
+                                      setting,
+                                    )
                                       .catch(fail);
                                   }}
                                   onAction={(action, target) =>
-                                    resources.controlExecution(LOCAL_SIDECAR, action, target)}
+                                    resources.controlExecution(
+                                      LOCAL_SIDECAR,
+                                      action,
+                                      target,
+                                    )}
                                   onProject={(project) => {
                                     if (!project.directory) return;
-                                    const target = { sidecarId: LOCAL_SIDECAR, directory: project.directory, label: project.label ?? "Project" };
-                                    const execution = resources.projectExecution(target);
+                                    const target = {
+                                      sidecarId: LOCAL_SIDECAR,
+                                      directory: project.directory,
+                                      label: project.label ?? "Project",
+                                    };
+                                    const execution = resources
+                                      .projectExecution(target);
                                     if (!execution) return;
-                                    void resources.openProjectEditor(target, { reportOperation }).catch(() => undefined)
-                                      .then((editor) => commands.run("dialog.open", {
-                                        id: "project-settings", input: { name: target.label, editor, execution, openPrograms: () => void commands.run("settings.open") },
-                                      })).catch(fail);
+                                    void resources.openProjectEditor(target, {
+                                      reportOperation,
+                                    }).catch(() => undefined)
+                                      .then((editor) =>
+                                        commands.run("dialog.open", {
+                                          id: "project-settings",
+                                          input: {
+                                            name: target.label,
+                                            editor,
+                                            execution,
+                                            openPrograms: () =>
+                                              void commands.run(
+                                                "settings.open",
+                                              ),
+                                          },
+                                        })
+                                      ).catch(fail);
                                   }}
                                 />
                                 <ContainerTemplates

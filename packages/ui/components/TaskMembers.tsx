@@ -33,9 +33,24 @@ export default function TaskMembers(props: {
   nested?: boolean;
 }): Element {
   const items = () => props.members.map((row) => ({ ...row, key: row.id }));
-  const status = (row: TaskMember) => row.waiting
-    ? <ExecutionLed state={row.waiting === "failed" ? "error" : row.waiting === "ready" ? "connected" : "connecting"} />
-    : <StatusLight small state={lamp(row.lamp)} dependencies={row.dependencies} />;
+  const status = (row: TaskMember) =>
+    row.waiting
+      ? (
+        <ExecutionLed
+          state={row.waiting === "failed"
+            ? "error"
+            : row.waiting === "ready"
+            ? "connected"
+            : "connecting"}
+        />
+      )
+      : (
+        <StatusLight
+          small
+          state={lamp(row.lamp)}
+          dependencies={row.dependencies}
+        />
+      );
   const label = (
     row: () => TaskMember,
     compact: () => boolean,
@@ -110,7 +125,8 @@ export default function TaskMembers(props: {
   };
   return (
     <Show
-      when={(props.members.length >= 2 || props.members.some((member) => member.waiting)) && props.selected}
+      when={(props.members.length >= 2 ||
+        props.members.some((member) => member.waiting)) && props.selected}
       fallback={props.current()}
     >
       <div
@@ -161,7 +177,9 @@ export default function TaskMembers(props: {
                   }
                 >
                   <Show when={row().waiting} fallback={props.current()}>
-                    <span class="otk-task-member-control">{label(row, compact)}</span>
+                    <span class="otk-task-member-control">
+                      {label(row, compact)}
+                    </span>
                   </Show>
                 </Show>
               </div>

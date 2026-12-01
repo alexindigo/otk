@@ -35,9 +35,18 @@ export function admitCreated(
     foreignSession();
   }
   const scope = ctx.sessionAdmission;
-  if (ctx.executionOwner) scope?.recordPlacement?.(session.id, ctx.executionOwner);
+  if (ctx.executionOwner) {
+    scope?.recordPlacement?.(session.id, ctx.executionOwner);
+  }
   const placement = scope?.placement?.(session.id);
-  return scope && placement ? { ...session, owner: scope.instanceID, ownerKind: placement.kind, ownerSource: placement.source } : session;
+  return scope && placement
+    ? {
+      ...session,
+      owner: scope.instanceID,
+      ownerKind: placement.kind,
+      ownerSource: placement.source,
+    }
+    : session;
 }
 
 export function parseCreatedSession(value: unknown): CreatedSessionReceipt {

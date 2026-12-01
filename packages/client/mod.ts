@@ -257,7 +257,14 @@ export {
   type OperationReport,
   type OperationReportPort,
 } from "./failure-features.ts";
-export { otherExecutionScope, type ProgramsReplica, templateLabel } from "./programs.ts";
-export { createExecutionEditor, type ExecutionEditor } from "./execution-editor.ts";
+export {
+  otherExecutionScope,
+  type ProgramsReplica,
+  templateLabel,
+} from "./programs.ts";
+export {
+  createExecutionEditor,
+  type ExecutionEditor,
+} from "./execution-editor.ts";
 export type { ExecutionIndicator } from "./execution-owner.ts";
 export type { PendingTaskMember } from "./task-navigation.ts";

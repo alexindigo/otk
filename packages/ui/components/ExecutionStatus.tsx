@@ -11,7 +11,12 @@ export const executionStatuses = {
   starting: { word: "Starting...", led: "connecting", rail: "running" },
   running: { word: "Running", led: "connected" },
   reconnecting: { word: "Reconnecting...", led: "connecting", rail: "running" },
-  stopping: { word: "Stopping...", led: "connecting", rail: "running", flow: "start" },
+  stopping: {
+    word: "Stopping...",
+    led: "connecting",
+    rail: "running",
+    flow: "start",
+  },
   "needs-recovery": { word: "Needs recovery", led: "error" },
   error: { word: "Couldn't start", led: "error" },
   ready: { word: "Running", led: "connected", rail: "found" },
@@ -34,15 +39,30 @@ export default function ExecutionStatus(props: {
   };
   return (
     <div class="otk-execution-status" data-status={props.status} role="status">
-      <Show when={rail()} fallback={
-        <span class="otk-execution-status-led">
-          <ExecutionLed state={status().led} />
-        </span>
-      }>
-        {(line) => <span class="otk-execution-line"><ExecutionRail phase={line() === "found" ? "ready" : props.status === "stopping" ? "stopping" : "moving"} /></span>}
+      <Show
+        when={rail()}
+        fallback={
+          <span class="otk-execution-status-led">
+            <ExecutionLed state={status().led} />
+          </span>
+        }
+      >
+        {(line) => (
+          <span class="otk-execution-line">
+            <ExecutionRail
+              phase={line() === "found"
+                ? "ready"
+                : props.status === "stopping"
+                ? "stopping"
+                : "moving"}
+            />
+          </span>
+        )}
       </Show>
       <span class="otk-execution-readout">
-        <span class="otk-control-label otk-execution-word">{props.word ?? status().word}</span>
+        <span class="otk-control-label otk-execution-word">
+          {props.word ?? status().word}
+        </span>
         <Show when={props.meta}>
           <span class="otk-control-label otk-execution-meta">{props.meta}</span>
         </Show>

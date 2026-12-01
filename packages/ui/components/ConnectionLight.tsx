@@ -4,8 +4,8 @@ import StateShape from "./StateShape.tsx";
 import {
   CONNECTION_STATES,
   type ConnectionInput,
-  type ConnectionLightState,
   connectionLabel,
+  type ConnectionLightState,
   connectionState,
 } from "./connection-light.ts";
 
@@ -14,15 +14,42 @@ export default function ConnectionLight(
   props: { small?: boolean; connection: ConnectionInput },
 ): import("solid-js").Element {
   const state = () => connectionState(props.connection);
-  return <ConnectionMark state={state()} label={`${CONNECTION_STATES[state()].label}. ${connectionLabel(props.connection)}`} small={props.small} />;
+  return (
+    <ConnectionMark
+      state={state()}
+      label={`${CONNECTION_STATES[state()].label}. ${
+        connectionLabel(props.connection)
+      }`}
+      small={props.small}
+    />
+  );
 }
 
 /** The execution owner has a status without an OTK transport connection. */
-export function ExecutionLed(props: { state: "connected" | "connecting" | "disconnected" | "error"; tiny?: boolean }) {
-  return <ConnectionMark state={props.state} label={CONNECTION_STATES[props.state].label} small tiny={props.tiny} />;
+export function ExecutionLed(
+  props: {
+    state: "connected" | "connecting" | "disconnected" | "error";
+    tiny?: boolean;
+  },
+) {
+  return (
+    <ConnectionMark
+      state={props.state}
+      label={CONNECTION_STATES[props.state].label}
+      small
+      tiny={props.tiny}
+    />
+  );
 }
 
-function ConnectionMark(props: { state: ConnectionLightState; label: string; small?: boolean; tiny?: boolean }) {
+function ConnectionMark(
+  props: {
+    state: ConnectionLightState;
+    label: string;
+    small?: boolean;
+    tiny?: boolean;
+  },
+) {
   return (
     <span
       class="otk-connection-light otk-connection-color"

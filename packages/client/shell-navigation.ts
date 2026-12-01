@@ -48,8 +48,8 @@ import { createState, type StateFactory } from "./state.ts";
 import { LOCAL_SIDECAR } from "./sidecars.ts";
 import {
   type CreateSessionIntent,
-  type PendingTaskMember,
   createTaskNavigation,
+  type PendingTaskMember,
   sessionCreationOffer,
   type TaskNavigation,
 } from "./task-navigation.ts";
@@ -201,7 +201,9 @@ export function createShellNavigation(o: {
   let creation: {
     row: PendingTaskMember;
     controller?: AbortController;
-    waitFor: NonNullable<import("@otk/protocol").RpcParams<"tasks.createSession">["waitFor"]>;
+    waitFor: NonNullable<
+      import("@otk/protocol").RpcParams<"tasks.createSession">["waitFor"]
+    >;
     at: number;
     dismiss?: void | (() => void);
   } | undefined;
@@ -880,11 +882,22 @@ export function createShellNavigation(o: {
     const taskID = target.kind === "task" ? target.taskID : undefined;
     const intent = advanceIntent();
     const execution = resources.projectExecutionTarget(target);
-    const profile = resources.programs(sidecarId).profile(execution?.targetProfile);
-    if (execution?.desired.mode === "container" && profile?.status !== "running") {
+    const profile = resources.programs(sidecarId).profile(
+      execution?.targetProfile,
+    );
+    if (
+      execution?.desired.mode === "container" && profile?.status !== "running"
+    ) {
       creation = {
-        row: { id: randomID(), target, label: profile?.label ?? execution.label ?? "Selected", profile: profile?.key, phase: "pending" },
-        waitFor: execution.desired, at: intent,
+        row: {
+          id: randomID(),
+          target,
+          label: profile?.label ?? execution.label ?? "Selected",
+          profile: profile?.key,
+          phase: "pending",
+        },
+        waitFor: execution.desired,
+        at: intent,
       };
       await runWaiting(creation);
       return;
@@ -929,8 +942,11 @@ export function createShellNavigation(o: {
     const controller = pending.controller = new AbortController();
     taskNavigation.waiting(pending.row);
     try {
-      const { session: created, task } = await resources.sidecars.connection(sidecarId).rpc.call(
-        "tasks.createSession", { ...(taskID ? { taskID } : { directory }), waitFor: pending.waitFor },
+      const { session: created, task } = await resources.sidecars.connection(
+        sidecarId,
+      ).rpc.call(
+        "tasks.createSession",
+        { ...(taskID ? { taskID } : { directory }), waitFor: pending.waitFor },
         { owner: taskID ?? directory, signal: controller.signal },
       );
       if (creation !== pending || controller.signal.aborted) return;
@@ -941,7 +957,9 @@ export function createShellNavigation(o: {
       const current = pending.at === revision && !task.closed;
       const draftKey = sessionKey(sidecarId, pending.row.id);
       if (o.drafts.hasUnsent(draftKey)) {
-        o.drafts.writer(sessionKey(sidecarId, created.id))(o.drafts.get(draftKey));
+        o.drafts.writer(sessionKey(sidecarId, created.id))(
+          o.drafts.get(draftKey),
+        );
         o.drafts.drop(draftKey);
       }
       creation = undefined;
@@ -956,11 +974,22 @@ export function createShellNavigation(o: {
       const reason = failure ? failure.text : "The container is unavailable.";
       pending.row = { ...pending.row, phase: "failed", reason };
       taskNavigation.waiting(pending.row);
-      pending.dismiss = o.reportOperation?.(operationNotice("conflict", `Couldn't start the ${pending.row.label} container`, {
-        cause,
-        facts: { actionLabel: "Creating session", target: { sidecarId, directory, label: "New session" }, reason: `${reason} Nothing ran on the host; the new session waits for Retry.` },
-        taskID,
-      }));
+      pending.dismiss = o.reportOperation?.(
+        operationNotice(
+          "conflict",
+          `Couldn't start the ${pending.row.label} container`,
+          {
+            cause,
+            facts: {
+              actionLabel: "Creating session",
+              target: { sidecarId, directory, label: "New session" },
+              reason:
+                `${reason} Nothing ran on the host; the new session waits for Retry.`,
+            },
+            taskID,
+          },
+        ),
+      );
     }
   }
   const creationTarget = (

@@ -11,5 +11,11 @@
 .otk-owner-indicator:is([data-owner-kind="host-custom"], [data-owner-kind="container-custom"]) {
   color: var(--otk-accent-text);
 }
-.otk-owner-indicator > svg { inline-size: 16px; block-size: 16px; }
-.otk-owner-indicator[data-small] > svg { inline-size: 14px; block-size: 14px; }
+.otk-owner-indicator > svg {
+  inline-size: 16px;
+  block-size: 16px;
+}
+.otk-owner-indicator[data-small] > svg {
+  inline-size: 14px;
+  block-size: 14px;
+}

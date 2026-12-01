@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertObjectMatch, assertRejects, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertObjectMatch,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
 import { entityKey, type ExecutionState } from "@otk/protocol";
 import {
   OtkDb,
@@ -70,9 +76,10 @@ test("execution publishes owner kind even when the explicit setting equals its d
       id: programs.create("u", { name: "Work", projects: [a, b] }),
     } as const;
     const project = { kind: "project", id: a } as const;
-    const target = (id: string) => programs.frame("u").execution!.find(
-      (entry) => entry.scope.kind === "project" && entry.scope.id === id,
-    )!;
+    const target = (id: string) =>
+      programs.frame("u").execution!.find(
+        (entry) => entry.scope.kind === "project" && entry.scope.id === id,
+      )!;
     assertObjectMatch(target(a), { targetKind: "host-default" });
     store.policies.setExecution(project, { mode: "host" });
     assertObjectMatch(target(a), { targetKind: "host-custom" });
@@ -89,9 +96,18 @@ test("execution publishes owner kind even when the explicit setting equals its d
 test("execution profile publications follow lifecycle and retain old containers after a policy change", async () => {
   const harness = stub();
   const instances = new InstanceRegistry({ id: "host", kind: "stub" }, harness);
-  const runtime = new ProgramContainerRuntime("debian", [{
-    name: "debian", label: "Debian", network: "host", opencode: "2.2.6", mounts: [],
-  }], undefined, () => Promise.reject(new Error("Must not start a container")));
+  const runtime = new ProgramContainerRuntime(
+    "debian",
+    [{
+      name: "debian",
+      label: "Debian",
+      network: "host",
+      opencode: "2.2.6",
+      mounts: [],
+    }],
+    undefined,
+    () => Promise.reject(new Error("Must not start a container")),
+  );
   const { programs, store, a, close } = await setup(runtime);
   try {
     const scope = {
@@ -99,14 +115,27 @@ test("execution profile publications follow lifecycle and retain old containers 
       id: programs.create("u", { name: "Work", projects: [a] }),
     } as const;
     const frame = () => programs.frame("u");
-    store.policies.setExecution(scope, { mode: "container", template: "debian" });
+    store.policies.setExecution(scope, {
+      mode: "container",
+      template: "debian",
+    });
     assertObjectMatch(frame(), {
-      profiles: [{ templateLabel: "Debian", status: "not-started", scopes: [scope] }],
+      profiles: [{
+        templateLabel: "Debian",
+        status: "not-started",
+        scopes: [scope],
+      }],
     });
     const instance = instances.add({ id: "p-work", kind: "stub" }, stub());
     runtime.add({
-      instance, scope, template: "debian", generation: 1,
-      lifecycle: { startContainer: async () => {}, stopContainer: async () => {} },
+      instance,
+      scope,
+      template: "debian",
+      generation: 1,
+      lifecycle: {
+        startContainer: async () => {},
+        stopContainer: async () => {},
+      },
     });
     runtime.publishStatus("p-work", "running");
     assertObjectMatch(frame(), {
@@ -356,11 +385,14 @@ test("Other's container setting is server-scoped and independent of the running 
       container: true,
       template: "debian",
     });
-    assertObjectMatch(await rpc.dispatch("execution.get", { scope: other }) as ExecutionState, {
-      scope: other,
-      setting: { mode: "container", template: "debian" },
-      desired: { mode: "container", scope: other, template: "debian" },
-    });
+    assertObjectMatch(
+      await rpc.dispatch("execution.get", { scope: other }) as ExecutionState,
+      {
+        scope: other,
+        setting: { mode: "container", template: "debian" },
+        desired: { mode: "container", scope: other, template: "debian" },
+      },
+    );
     const restarted = new ProjectPrograms(
       store,
       programs.order,
