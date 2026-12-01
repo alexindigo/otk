@@ -3,7 +3,11 @@ import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import { prompt, scrollTranscript } from "../../pages/transcript.ts";
+import {
+  prompt,
+  scrollTranscript,
+  toolScript,
+} from "../../pages/transcript.ts";
 import { chips, messages, pendingChips, upload } from "../../pages/composer.ts";
 import { send } from "../../pages/primary-action.ts";
 import {
@@ -114,7 +118,10 @@ test("revert.saved-branch-survives-send-and-reload", {
     bytes: image,
   }]);
   await expect(pendingChips(page)).toHaveCount(0);
-  await state.queue(["The saved earlier reply."]);
+  await toolScript(state, "bash", {
+    command: "pwd",
+    description: "Inspect saved working directory",
+  }, "The saved earlier reply.");
   await prompt(page, exact);
   await expect(page.locator(".otk-messages")).toContainText(
     "The saved earlier reply.",
@@ -200,6 +207,14 @@ test("revert.saved-branch-survives-send-and-reload", {
   );
   await expect(saved).toContainText("Files are not restored");
   await expect(saved).toContainText("The saved earlier reply.");
+  const savedTool = saved.locator('[data-tool="bash"]').filter({
+    hasText: "Inspect saved working directory",
+  });
+  await expect(savedTool).toBeVisible();
+  await savedTool.locator(".otk-tool-toggle").click();
+  await expect(savedTool.locator(".otk-tool-body")).toBeVisible();
+  await savedTool.locator(".otk-tool-toggle").click();
+  await expect(saved.locator(".otk-work-strip")).toHaveCount(0);
   // Scoped facts may explicitly explain unknown captured timing. A saved
   // reply footer must still never borrow a live fallback or digest state.
   // WP6 moves the separate agent disclosure into the footer; only the
@@ -231,12 +246,12 @@ test("revert.saved-branch-survives-send-and-reload", {
   );
   await rightClick(page, ".otk-messages");
   await pick(page, "Saved conversation copies (1)");
-  await expect(saved).toContainText("The saved earlier reply.");
   await expect(saved).toContainText("New draft to keep");
   // The saved reader starts at the top after reload. Acquire its nested
   // metadata window through the saved pane, not the live transcript.
   await saved.locator(".otk-saved-messages").hover();
   await page.mouse.wheel(0, 2_000);
+  await expect(saved).toContainText("The saved earlier reply.");
   await expect(saved.locator(outcome)).toHaveAttribute("datetime", completedAt);
   await saved.locator(".otk-reply-start .otk-entity-pill").hover();
   await expect(saved.locator(".otk-entity-facts")).toContainText("This reply");

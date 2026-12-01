@@ -109,6 +109,8 @@ export default function Message(
     queued: boolean;
     /** Saved presentation has no live-history mutation or usage actions. */
     readOnly?: boolean;
+    /** Render captured work with the existing part renderers, not a live panel. */
+    inlineWork?: boolean;
     presentation?: MessagePresentation;
     control?(control: MessageControl): (() => void) | void;
     copySource?(
@@ -171,6 +173,7 @@ export default function Message(
       segments(),
       JSON.stringify(props.prefs),
       (part) => parts.presentation(part, props.prefs),
+      props.inlineWork,
     )
   );
   const frames = () => framing().frames;
