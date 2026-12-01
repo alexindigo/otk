@@ -55,6 +55,14 @@ test("attention.question-answer-survives-session-switch", {
   await state.queue(["Answer received."]);
   await prompt(page, "Ask for a choice");
   const dock = page.getByRole("region", { name: "Pending question" });
+  const rail = dock.locator(".otk-dot-rail");
+  await expect(rail).toHaveAttribute("data-variant", "arrival");
+  const yellow = await page.locator("html").evaluate((root) =>
+    getComputedStyle(root).getPropertyValue("--status-light-finished").trim()
+  );
+  expect(yellow).not.toBe("");
+  await expect(rail).toHaveCSS("--rail-sweep-ink", yellow);
+  await expect(rail).not.toHaveAttribute("data-state", "running");
   await dock.getByRole("button", { name: /Typed/ }).click();
   await expect(dock.getByRole("tab")).toHaveCount(0);
   await dock.getByRole("button", { name: "Send answer", exact: true }).click();
