@@ -1549,6 +1549,30 @@ Deno.test("shell navigation normalizes roots and same-session reselection visits
   assertEquals(f.location.hash, "#/local/tstv1-root/tstv1-unknown");
   f.stop();
 });
+Deno.test("an explicit open of a restored helper is not deduplicated with its URL", async () => {
+  const root = "tstv1-root", helper = "tstv1-helper";
+  const f = fixture(`#/local/${root}/${helper}`);
+  try {
+    f.entries("local", [shellEntry(root), shellEntry(helper, "/p", root)]);
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, helper);
+    const opens = () => f.calls.filter((call) => call[1] === "sessions.opened");
+    assertEquals(opens(), [], "restoring the URL is not an explicit open");
+    const pushes = f.pushes.length;
+    const first = f.navigation.openChild(helper);
+    const second = f.navigation.openChild(helper);
+    assertEquals(await Promise.all([first, second]), [true, true]);
+    await settled();
+    assertEquals(f.pushes.length, pushes);
+    assertEquals(opens(), [[
+      "local",
+      "sessions.opened",
+      { sessionID: helper, opened: true },
+    ]]);
+  } finally {
+    f.stop();
+  }
+});
 Deno.test("shell navigation opens existing project roots or project-only hashes and home", async () => {
   const f = fixture();
   f.navigation.showSettings();
