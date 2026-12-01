@@ -78,6 +78,17 @@ Deno.test("Console Run accepts prompt lines and continuations, not displayed out
   assertEquals(run("output\n> not a continuation"), undefined);
 });
 
+Deno.test("Console Run strips indented continuation prompts but preserves command indentation", () => {
+  assertEquals(
+    codeRunText({
+      kind: "fence",
+      lang: "console",
+      text: "  $ echo a \\" + "\r\n\t  >   b \\" + "\r\n    c\r\nout",
+    }),
+    "echo a \\" + "\n  b \\" + "\n    c",
+  );
+});
+
 Deno.test("Run exposes the reason before invoking its session terminal", () => {
   const source = { kind: "fence", lang: "bash", text: "pwd" } as const;
   assertEquals(

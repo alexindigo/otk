@@ -31,7 +31,7 @@ function consoleCommands(text: string): string {
     const prompt = /^\s*\$ (.*)$/.exec(line);
     if (prompt) commands.push(prompt[1]);
     else if (commands.at(-1)?.endsWith("\\")) {
-      commands.push(line.replace(/^> /, ""));
+      commands.push(line.replace(/^\s*> /, ""));
     }
   }
   return commands.join("\n");

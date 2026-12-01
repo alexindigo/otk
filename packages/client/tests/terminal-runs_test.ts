@@ -219,6 +219,54 @@ Deno.test("terminal runs: a detached old target is released without bytes on rep
   assertEquals(runs.pending?.terminalID, "b");
 });
 
+Deno.test("terminal runs: reusing a detached target first erases its replaced confirmation", async () => {
+  const { box, runs, calls, target, detach, paste } = harness();
+  await paste("one");
+  detach();
+  runs.attach(target("b"));
+  await paste("two", "b");
+  runs.attach(target("a"));
+  const newer = box.run("three");
+  runs.deliver("a");
+  await newer;
+  const writes = calls.filter(([, id]) => id === "a");
+  assertEquals(writes, [
+    ["paste", "a", "one"],
+    ["erase", "a", 3],
+    ["paste", "a", "three"],
+    ["submit", "a"],
+  ]);
+});
+
+Deno.test("terminal runs: refuse reuse when a detached paste can no longer be erased exactly", async () => {
+  const { box, runs, calls, target, detach, paste } = harness();
+  await paste("one");
+  detach();
+  runs.attach(target("b"));
+  await paste("two", "b");
+  runs.attach(target("a"));
+  runs.input("a");
+  const unsafe = box.run("not sent");
+  runs.deliver("a");
+  await assertRejects(
+    () => unsafe,
+    client.RequestFailure,
+    "Use a new terminal",
+  );
+  assertEquals(calls, [["paste", "a", "one"], ["paste", "b", "two"]]);
+  assertEquals(runs.pending?.text, "two");
+  runs.present(["b"]);
+  runs.attach(target("fresh"));
+  const safe = box.run("fresh command");
+  runs.deliver("fresh");
+  await safe;
+  assertEquals(calls.slice(-3), [
+    ["erase", "b", 3],
+    ["paste", "fresh", "fresh command"],
+    ["submit", "fresh"],
+  ]);
+});
+
 Deno.test("terminal runs: a throwing target fails the run and the remaining queue with one cause", async () => {
   const { box, runs, target, calls } = harness();
   const cause = new Error("write rejected");
