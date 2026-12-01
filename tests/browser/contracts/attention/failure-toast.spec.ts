@@ -134,3 +134,38 @@ test("attention.oversized-failure-keeps-complete-reason-reachable", {
   });
   expect(geometry).toEqual({ separate: true, reachable: true });
 });
+
+test(
+  "attention.toast-viewport-reserves-pagination-outside-the-card-scrollport",
+  {
+    tag: ["@attention", "@visual", "@isolated"],
+  },
+  async ({ isolatedState: state, page }) => {
+    await page.setViewportSize({ width: 600, height: 160 });
+    await page.goto(state.url + "/?scene=failures");
+    await page.getByRole("button", { name: "Mixed notifications", exact: true })
+      .click();
+    const stack = page.getByRole("region", { name: "Notifications" });
+    const pager = stack.locator(".otk-toasts-more");
+    const cards = stack.locator(".otk-toast");
+    await expect(cards).toHaveCount(3);
+    await expect(pager).toBeInViewport({ ratio: 1 });
+    expect(
+      await pager.evaluate((button) => {
+        const slot = button.parentElement!;
+        const cards = slot.previousElementSibling?.querySelector(".otk-scroll");
+        return {
+          last: slot === slot.parentElement!.lastElementChild,
+          overflow: !!cards && cards.scrollHeight > cards.clientHeight,
+          separate: !!cards &&
+            cards.getBoundingClientRect().top >=
+              slot.getBoundingClientRect().bottom,
+        };
+      }),
+    ).toEqual({ last: true, overflow: true, separate: true });
+    const first = await cards.first().getAttribute("data-note");
+    await pager.click();
+    await expect(cards.first()).not.toHaveAttribute("data-note", first!);
+    await expect(pager).toBeInViewport({ ratio: 1 });
+  },
+);
