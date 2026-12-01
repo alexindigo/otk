@@ -70,8 +70,7 @@ const joinAction = {
 /** Input and submission lifetime; concrete prompt concepts are injected features. */
 export default function Prompt(props: PromptProps): import("solid-js").Element {
   const session = useSessionPorts();
-  const [joined, setJoined] = createSignal(false);
-  const collapsed = () => !!props.joinRequired && !joined();
+  const collapsed = () => !!props.collapsed;
   const editable = () => !collapsed() && !props.suspended;
   const pending = () => primaryState().sending;
   const report = useOperationReporter();
@@ -213,9 +212,6 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     ) {
       ctx.focus();
     }
-  });
-  createEffect(joined, (joined) => {
-    if (joined && editable()) ctx.focus();
   });
   const facts = (draft: PromptProps["value"]) => ({
     active,
@@ -664,8 +660,12 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             ].filter(Boolean).join(". ")}
             onInvoke={() => {
               if (props.suspended) return;
-              if (collapsed()) setJoined(true);
-              else void activate("button");
+              if (collapsed()) {
+                props.onJoin?.();
+                queueMicrotask(() => {
+                  if (active && editable()) ctx.focus();
+                });
+              } else void activate("button");
             }}
           >
             {collapsed()
