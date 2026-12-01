@@ -43,7 +43,7 @@ Deno.test("unmounted request input stays with its owner until an accepted destru
   deleted = false;
   guard.clear();
   assertEquals(discarded, 0); // An intervening navigation cannot consume it.
-  discard();
+  discard.discard();
   assertEquals(discarded, 1);
 });
 
@@ -63,9 +63,12 @@ Deno.test("release of another draft cannot consume current retained request inpu
       },
     }),
   });
-  const discard = await guard.release({ draft: "dropped", keys: ["other"] });
+  const discard = await guard.release({
+    draft: "dropped",
+    keys: () => ["other"],
+  });
   if (!discard) throw new Error("Expected consent");
-  discard();
+  discard.discard();
   guard.clear();
   assertEquals(discarded, 0);
 });
@@ -118,12 +121,12 @@ Deno.test("deleted Close hands off exact request input without prompting, then R
   assertEquals(observations, [undefined, [kept, prior]]);
   assertEquals(drafts.current("deleted"), emptyDraft());
   assertEquals(
-    await guard.release({ draft: "dropped", keys: ["other"] }) !== false,
+    await guard.release({ draft: "dropped", keys: () => ["other"] }) !== false,
     true,
   );
   assertEquals(prompts, 0);
   assertEquals(
-    await guard.release({ draft: "dropped", keys: ["deleted"] }),
+    await guard.release({ draft: "dropped", keys: () => ["deleted"] }),
     false,
   );
   assertEquals(prompts, 1);
