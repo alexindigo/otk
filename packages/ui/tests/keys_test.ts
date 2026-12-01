@@ -247,6 +247,20 @@ Deno.test("keys: opt-in typing, predicate, unregister, composition and repeat li
   assert(!km.dispatch({ ...ev("Tab"), repeat: true }));
   assertEquals(calls, 2);
 });
+Deno.test("keymap leaves typed Space to text even for an in-prompt override", () => {
+  const km = make();
+  km.bind({ id: "insert", command: "insert", key: "Enter", inPrompt: true });
+  km.bind({ id: "palette", command: "palette", key: "Ctrl+k", inPrompt: true });
+  const target = {
+    closest: (selector: string) =>
+      selector.includes("[role=textbox]") ? {} : null,
+  } as unknown as EventTarget;
+  km.setKeymap({ insert: " ", palette: "Ctrl+ " });
+  assert(!km.dispatch({ ...ev(" "), target }));
+  assert(!km.dispatch({ ...ev(" "), target, shiftKey: true }));
+  assert(km.dispatch({ ...ev(" "), target, ctrlKey: true }));
+  assert(km.dispatch(ev(" ")));
+});
 Deno.test("keymap publishes indexed shortcuts only on binding changes", () => {
   const km = make();
   const id = "action";
