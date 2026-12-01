@@ -80,6 +80,8 @@ export class TerminalRuns {
   #queued: RunIntent[] = [];
   #pending?: RunIntent;
   #targets = new Map<string, TerminalRunTarget>();
+  // A detached PTY can outlive both its renderer and the Run/Cancel offer.
+  #cleanup = new Map<string, { erase: number } | "unknown">();
   #released = false;
   #delivering = false;
 
@@ -162,9 +164,29 @@ export class TerminalRuns {
         const run = this.#queued.shift();
         if (!run) break;
         try {
-          const previous = this.#pending?.state.terminalID;
-          if (this.#pending && previous && !this.cancel()) {
-            this.#end(this.#pending, "released");
+          const cleanup = this.#cleanup.get(terminalID);
+          if (cleanup === "unknown") {
+            this.#end(
+              run,
+              "failed",
+              this.box.unavailableFailure(
+                "The previous paste could not be cleared safely. Use a new terminal to run this command.",
+              ),
+            );
+            continue;
+          }
+          if (cleanup) {
+            this.#cleanup.set(terminalID, "unknown");
+            target.erase(cleanup.erase);
+            this.#cleanup.delete(terminalID);
+          }
+          const pending = this.#pending;
+          const previous = pending?.state.terminalID;
+          if (pending && previous && !this.cancel()) {
+            this.#cleanup.set(previous, {
+              erase: eraseCount(pending.state.text),
+            });
+            this.#end(pending, "released");
           }
           const { text, mode } = run.state;
           if (
@@ -187,12 +209,15 @@ export class TerminalRuns {
             );
             continue;
           }
+          this.#cleanup.set(terminalID, "unknown");
           target.paste(text);
           run.state = { ...run.state, terminalID };
           if (mode === "submit") {
             target.submit();
+            this.#cleanup.delete(terminalID);
             this.#end(run, "submitted");
           } else {
+            this.#cleanup.delete(terminalID);
             run.state = { ...run.state, phase: "pending" };
             this.#pending = run;
             run.resolve();
@@ -217,14 +242,15 @@ export class TerminalRuns {
     write: (target: TerminalRunTarget, text: string) => void,
   ): boolean {
     const run = this.#pending;
-    const target = run?.state.terminalID &&
-      this.#targets.get(run.state.terminalID);
-    if (!run || !target) return false;
+    const id = run?.state.terminalID;
+    const target = id && this.#targets.get(id);
+    if (!run || !id || !target) return false;
     try {
       write(target, run.state.text);
       this.#end(run, phase);
       return true;
     } catch (cause) {
+      this.#cleanup.set(id, "unknown");
       this.#end(run, "failed", cause);
       throw cause;
     } finally {
@@ -244,6 +270,7 @@ export class TerminalRuns {
   }
 
   input(terminalID: string): void {
+    if (this.#cleanup.has(terminalID)) this.#cleanup.set(terminalID, "unknown");
     if (this.#pending?.state.terminalID !== terminalID) return;
     this.#end(this.#pending, "released");
     this.#changed();
@@ -251,6 +278,9 @@ export class TerminalRuns {
 
   present(terminalIDs: readonly string[]): void {
     const terminalID = this.#pending?.state.terminalID;
+    for (const id of this.#cleanup.keys()) {
+      if (!terminalIDs.includes(id)) this.#cleanup.delete(id);
+    }
     if (terminalID && !terminalIDs.includes(terminalID)) this.input(terminalID);
   }
 
@@ -274,6 +304,7 @@ export class TerminalRuns {
   release(): void {
     this.#released = true;
     this.#targets.clear();
+    this.#cleanup.clear();
     if (this.#pending) this.#end(this.#pending, "released");
     this.#failQueued(this.box.unavailableFailure());
     this.#changed();
