@@ -342,3 +342,31 @@ Deno.test("initial invalidation fences old authority and later invalidation reta
     f.stop();
   }
 });
+
+Deno.test("continuity recovery replaces an invalidated in-flight recovery", async () => {
+  const f = fixture();
+  const waitForRetry = async () => {
+    await new Promise((resolve) => setTimeout(resolve, policy.retryms));
+    await flush();
+  };
+  const invalidate = () =>
+    f.owner.receive("server", {
+      t: "content",
+      sessionID: "a",
+      clock: { epoch: "fixture", seq: 1 },
+      event: { op: "stream.reconcile" },
+    }, true);
+  try {
+    await f.reply(10);
+    invalidate();
+    await waitForRetry();
+    const cancelled = f.next();
+    invalidate();
+    await waitForRetry();
+    const replacement = await f.reply(10);
+    assert(cancelled.ref.key !== replacement.ref.key);
+    assertEquals(f.transcript.state.continuity, "ready");
+  } finally {
+    f.stop();
+  }
+});
