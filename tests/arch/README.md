@@ -417,14 +417,15 @@ contain its fact-bound rail: an optional child cannot justify a painted wrapper.
 Mount the inset with the reachability fact, not with optional slots for every
 kind. A literal paint state, cast or `idle` fallback is not a fact. Keep paired
 fixtures for a guarded fact and its missing-input mutant; the staged check also
-exercises import aliases.
+exercises import aliases. The takeover arrival rail and its shared header
+require the published attention request. The sweep tracks request identity; its
+colour and the resting line reuse existing theme tokens by request kind, not
+work state. The rail does not change the session lamp's entity state.
 
 Pending exceptions (no file or component ignore):
 
 - 2.197 `paneHeroRestField2197`: `PaneHero.tsx` / `PaneHero`,
   `<DotSignal moving={props.signal === "loading"} field />`.
-- 2.189 #9 `takeoverSweepQuestion9`: `TakeoverHeader.tsx` / `TakeoverHeader`,
-  `<DotRail class="otk-takeover-signal" state="running" sweep />`.
 - 2.198 `workTimeBar2198`: `WorkRunList.tsx` / `WorkRow`,
   `<WorkTimeBar extent={timing()?.extent} />`.
 
