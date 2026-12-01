@@ -205,6 +205,7 @@ export function createAcquiredRange() {
     before: MessageCursor,
     older: MessageCursor | null,
     messages: readonly Message[],
+    retain?: (id: string) => boolean,
   ) {
     const index = ranges.indexOf(range);
     const proof = [...acquired(range)];
@@ -219,7 +220,9 @@ export function createAcquiredRange() {
     const upper = proof.at(-1)?.[1].lower;
     const deleted = upper
       ? absent(
-        ranges.slice(index).flatMap((r) => [...r.ids.values()]),
+        ranges.slice(index).flatMap((r) =>
+          [...r.ids.values()].filter(({ id }) => !retain?.(id))
+        ),
         messages,
         older,
         upper,
@@ -292,9 +295,20 @@ export function createAcquiredRange() {
       return {
         before,
         current,
-        extend(page: Pick<MessagePage, "older" | "items">) {
+        extend(
+          page: Pick<MessagePage, "older" | "items">,
+          evidence?: {
+            retain?(id: string): boolean;
+          },
+        ) {
           if (current()) {
-            return installOlder(range, before, page.older, page.items);
+            return installOlder(
+              range,
+              before,
+              page.older,
+              page.items,
+              evidence?.retain,
+            );
           }
         },
         release() {

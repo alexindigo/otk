@@ -2133,7 +2133,11 @@ export function createTranscript(
             : pageFirst;
           const newer = (id: string) => newerMutation(id, page.clock);
           for (const { event } of page.catchup) {
-            if (event.op === "message.remove") tombstones.add(event.messageID);
+            if (event.op === "message.remove" && !newer(event.messageID)) {
+              tombstones.add(event.messageID);
+            } else if (event.op === "message.upsert") {
+              tombstones.delete(event.message.id);
+            }
             if (outsideAcquiredRange(event, first, page.older !== null)) {
               continue;
             }
@@ -2149,7 +2153,11 @@ export function createTranscript(
               (pageIDs.has(message.id) && page.clock.seq >= clock!.seq)
             )
           );
-          const { deleted } = boundary.extend(page)!;
+          const { deleted } = boundary.extend(page, {
+            // A page cannot disprove a newer accepted mutation.
+            // The raw page is a spatial witness, but not evidence against a
+            retain: (id) => newer(id) !== undefined,
+          })!;
           i++;
           if (retain) {
             for (const message of messages) visited.add(message.id);

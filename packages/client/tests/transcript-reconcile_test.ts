@@ -351,6 +351,31 @@ Deno.test("an older snapshot cannot restore a row deleted after its content cloc
   }
 });
 
+Deno.test("a bridge omission cannot delete a retained row updated after the page clock", async () => {
+  const f = fixture();
+  try {
+    await f.reply(40);
+    await f.reply(40);
+    const a = f.transcript;
+    assert(a.state.messagesByID["35"]);
+    const newest = a.refetch();
+    await f.reply(60);
+    await newest;
+    const bridge = a.bridge();
+    await f.reply(60); // 40-49
+    const fresh = { ...messages(60)[35], time: { created: 35, updated: 61 } };
+    f.receive(1, { op: "message.upsert", message: fresh });
+    await f.reply(60, (page) => {
+      assert(page.items.some(({ id }) => id === "35"));
+      page.items = page.items.filter(({ id }) => id !== "35");
+    });
+    await bridge;
+    assertEquals(a.state.messagesByID["35"]?.time, fresh.time);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("initial invalidation fences old authority and later invalidation retains the acquired history", async () => {
   const f = fixture();
   try {
