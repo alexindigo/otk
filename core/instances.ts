@@ -42,6 +42,7 @@ type InstanceIdentity = Readonly<{
   label?: string;
   pluginNamespace?: string;
   upgradeOwner?: string | null;
+  protectedLocalPaths?: readonly string[];
 }>;
 type InstanceStatus =
   | "idle"

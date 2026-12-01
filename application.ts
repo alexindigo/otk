@@ -420,6 +420,10 @@ export async function startApplication(
         ...protectedConfigPaths(cfg, environment),
       ]
         .filter((path): path is string => !!path),
+      protectedPaths: () =>
+        [...instances.values()].flatMap((owner) =>
+          owner.descriptor.protectedLocalPaths ?? []
+        ),
     });
     const inlineImages = new InlineImages({
       files,
