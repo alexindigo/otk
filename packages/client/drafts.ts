@@ -12,6 +12,7 @@ import {
 import type { ReloadFile, ReloadFiles } from "./reload.ts";
 import { failureValue } from "./failure-features.ts";
 import { RequestFailure } from "./failures.ts";
+import { sessionKey } from "./index.ts";
 
 export interface DraftSendCapture {
   readonly draft: Draft;
@@ -187,6 +188,8 @@ export interface Drafts {
     | ((outcome: SendOutcome) => boolean | void)
     | undefined;
   recoveries(key: string): readonly DraftRecovery[];
+  serverKeys(sidecarId: string): string[];
+  hasUnsent(key: string): boolean;
   drop(key: string): void;
   subscribe(listener: () => void): () => void;
 }
@@ -671,6 +674,15 @@ export function createDrafts(
           recovery ? [recovery] : []
         )
         : [];
+    },
+    serverKeys(sidecarId) {
+      const prefix = sessionKey(sidecarId, "");
+      return [...values.keys()].filter((key) => key.startsWith(prefix));
+    },
+    hasUnsent(key) {
+      const owner = values.get(key);
+      return !!owner && (draftHasInput(owner.draft) ||
+        [...owner.captures.values()].some(({ saved }) => !!saved.draft));
     },
     drop(key) {
       reverts.drop(key);

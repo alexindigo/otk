@@ -75,11 +75,7 @@ export function createInputGuard(
     // nor navigation consumes this captured draft; only committed deletion does.
     const key = o.key(), keys = input.keys ?? [key];
     const retention = keys.includes(key) ? o.retention?.() : undefined;
-    const losesDraft = keys.some((key) => {
-      const draft = o.drafts.current(key);
-      return !!draft.input.trim() || draft.chips.length > 0 || !!draft.editor ||
-        o.drafts.recoveries(key).length > 0;
-    });
+    const losesDraft = keys.some((key) => o.drafts.hasUnsent(key));
     const losesInput = keys.includes(key) &&
       ([...dirty.keys()].some((owner) => isDirty(owner, retention)) ||
         !!retention?.inputs.length);
