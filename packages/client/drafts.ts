@@ -432,13 +432,9 @@ export function createDrafts(
         // the newer draft parked by this exchange.
         value.saved.draft = owner.draft;
         value.saved.waiting = false;
-        if (cause === "stop-unconfirmed") {
-          if (
-            value.saved.draft.input.trim() || value.saved.draft.chips.length ||
-            value.saved.draft.editor
-          ) {
-            offer(key, owner, id, value, "recoverable");
-          } else owner.captures.delete(id);
+        if (!draftHasInput(value.saved.draft)) owner.captures.delete(id);
+        else if (cause === "stop-unconfirmed") {
+          offer(key, owner, id, value, "recoverable");
         }
         writer(key)(recovered);
       },

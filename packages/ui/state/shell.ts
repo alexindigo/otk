@@ -724,9 +724,7 @@ export function createShellState(
     session,
     drafts,
     deletedRecoveries: (target) =>
-      drafts.recoveries(sessionKey(target.sidecarId, target.sessionID)).filter(
-        (recovery) => recovery.cause === "deleted-close",
-      ),
+      drafts.recoveries(sessionKey(target.sidecarId, target.sessionID)),
     branchHistory,
     current,
     actions,
