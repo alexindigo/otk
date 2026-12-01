@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 test.use({ profile: "contract-messages-public-ui" });
@@ -35,12 +35,11 @@ test("menus.public-dialog-pending-rejection-retains-form-and-visible-focus", {
   await page.locator("[data-reject]").evaluate((el) =>
     (el as HTMLElement).click()
   );
-  const { card } = await expectOtkNotice(page, {
-    title: "Save task failed",
-    reason: /OTK has no further details/,
-    kind: "error",
-    lifetime: "sticky",
-  });
+  const { card } = await expectBrowserOperationDiagnostic(
+    page,
+    "Save task failed",
+    "Private failure",
+  );
   await expect(dialog.getByRole("alert")).toHaveCount(1);
   const error = await boxes();
   expect(error.every((v, n) => Math.abs(v - idle[n]) <= 1)).toBe(true);
