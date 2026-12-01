@@ -687,6 +687,57 @@ export function createTranscript(
   let clock: ContentClock | undefined;
   // Keep the last accepted clock even when live admission drops its clock.
   let lastClock: ContentClock | undefined;
+  // Earlier reads can overlap live changes, including removals of bodies yet
+  // to be acquired. Keep only bounded clocked identity evidence, not bodies.
+  const mutations = new Map<
+    string,
+    { seq: number; removed: boolean; bytes: number }
+  >();
+  let mutationEpoch: string | undefined, mutationBytes = 0, mutationFloor = 0;
+  const resetMutations = (epoch?: string) => {
+    mutations.clear();
+    mutationEpoch = epoch;
+    mutationBytes = mutationFloor = 0;
+  };
+  const noteMutation = ({ clock, event }: ClockedContent) => {
+    if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
+    const id = event.op === "message.upsert"
+      ? event.message.id
+      : "messageID" in event
+      ? event.messageID
+      : undefined;
+    if (!id) return;
+    const previous = mutations.get(id);
+    if (previous && clock.seq <= previous.seq) return;
+    if (previous) {
+      mutations.delete(id);
+      mutationBytes -= previous.bytes;
+    }
+    const bytes = new TextEncoder().encode(id).byteLength;
+    mutations.set(id, {
+      seq: clock.seq,
+      removed: event.op === "message.remove" ||
+        (event.op !== "message.upsert" && previous?.removed === true),
+      bytes,
+    });
+    mutationBytes += bytes;
+    const settings = policy()!;
+    while (
+      mutations.size > settings.replayops ||
+      mutationBytes > settings.replaybytes
+    ) {
+      const [id, dropped] = mutations.entries().next().value!;
+      mutations.delete(id);
+      mutationBytes -= dropped.bytes;
+      mutationFloor = Math.max(mutationFloor, dropped.seq);
+    }
+  };
+  const newerMutation = (id: string, clock: ContentClock) => {
+    const mutation = mutations.get(id);
+    return mutationEpoch === clock.epoch && mutation && mutation.seq > clock.seq
+      ? mutation
+      : undefined;
+  };
   let resuming = false;
   let missing = false, retry: ReturnType<typeof setTimeout> | undefined;
   let recoveryAttempted = false;
@@ -925,6 +976,8 @@ export function createTranscript(
       !pageIDs.has(value.messageID)
     );
     clock = lastClock = replay.at(-1)?.clock ?? page.clock;
+    if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
+    for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
     authority = minimum = page.version;
     baseline(items);
     buffer = [];
@@ -1176,7 +1229,9 @@ export function createTranscript(
     ) return false;
     if (delta.events.length) {
       setState((draft) => {
-        for (const { event } of delta.events) {
+        for (const frame of delta.events) {
+          noteMutation(frame);
+          const { event } = frame;
           if (event.op === "message.upsert") baseline([event.message]);
           if (event.op === "part.upsert") notePart(event.part, false);
           applyLive(draft, event);
@@ -1229,6 +1284,7 @@ export function createTranscript(
     buffer = [];
     bufferBytes = 0;
     clock = lastClock = undefined;
+    resetMutations();
     resuming = false;
     authority = minimum = undefined;
     retriedVersion = undefined;
@@ -1912,6 +1968,7 @@ export function createTranscript(
             return;
           }
           if (duplicate) return;
+          noteMutation({ clock: frame.clock, event: frame.event });
           const insertion = projection.insertion(
             "live-commit",
             frame.event.op === "message.upsert" ? [frame.event.message.id] : [],
@@ -2060,6 +2117,12 @@ export function createTranscript(
             invalidate();
             return;
           }
+          if (
+            mutationEpoch === page.clock.epoch && page.clock.seq < mutationFloor
+          ) {
+            invalidate();
+            return;
+          }
           const pageIDs = new Set(page.items.map(({ id }) => id));
           let loaded = { ...emptyContent(), messages: page.items };
           const tombstones = new Set<string>();
@@ -2068,6 +2131,7 @@ export function createTranscript(
               (!pageFirst || compareMessages(retained, pageFirst) < 0)
             ? retained
             : pageFirst;
+          const newer = (id: string) => newerMutation(id, page.clock);
           for (const { event } of page.catchup) {
             if (event.op === "message.remove") tombstones.add(event.messageID);
             if (outsideAcquiredRange(event, first, page.older !== null)) {
@@ -2079,9 +2143,11 @@ export function createTranscript(
           // stream owns current off-page rows even when the page clock is ahead.
           // On-page bodies still must not roll back current rows.
           const messages = loaded.messages.filter((message) =>
-            !projection.materialized(message.id) ||
-            !acquired.current(message.id) ||
-            (pageIDs.has(message.id) && page.clock.seq >= clock!.seq)
+            !newer(message.id)?.removed && (
+              !projection.materialized(message.id) ||
+              !acquired.current(message.id) ||
+              (pageIDs.has(message.id) && page.clock.seq >= clock!.seq)
+            )
           );
           const { deleted } = boundary.extend(page)!;
           i++;
@@ -2104,6 +2170,9 @@ export function createTranscript(
               page.catchup.length ? undefined : page,
             );
             let content = draft.content;
+            for (const { id: messageID } of page.items) {
+              if (newer(messageID)?.removed) tombstones.add(messageID);
+            }
             for (const messageID of new Set([...deleted, ...tombstones])) {
               content = apply(content, { op: "message.remove", messageID });
             }
