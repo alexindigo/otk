@@ -24,6 +24,11 @@ import {
 } from "./ownership.ts";
 
 type Source = { core: HarnessCore; admission?: SessionAdmission };
+function owned<T extends { id: string; parentID?: string }>(row: T, admission?: SessionAdmission): T {
+  if (!admission) return row;
+  const placement = admission.placement?.(row.id) ?? (row.parentID ? admission.placement?.(row.parentID) : undefined);
+  return { ...row, owner: admission.instanceID, ...(placement ? { ownerKind: placement.kind, ownerSource: placement.source } : {}) };
+}
 type SortKey = Pick<SessionListResult["items"][number], "id" | "timeUpdated">;
 type Position = {
   /** Omitted is the first page; null is an exhausted stream. */
@@ -147,9 +152,7 @@ export class SessionReads {
     const row = await source.core.getSession(id, signal, purpose);
     signal?.throwIfAborted();
     this.#accept(source, id, row);
-    return source.admission
-      ? { ...row, owner: source.admission.instanceID }
-      : row;
+    return owned(row, source.admission);
   };
 
   listMessages: HarnessCore["listMessages"] = async (id, opts, signal) => {
@@ -164,7 +167,7 @@ export class SessionReads {
       return source.admission
         ? {
           ...page,
-          session: { ...page.session, owner: source.admission.instanceID },
+          session: owned(page.session, source.admission),
         }
         : page;
     };
@@ -197,7 +200,7 @@ export class SessionReads {
     return source.admission
       ? {
         ...page,
-        session: { ...page.session, owner: source.admission.instanceID },
+        session: owned(page.session, source.admission),
       }
       : page;
   };
@@ -250,7 +253,7 @@ export class SessionReads {
         items: page.items.filter((row) =>
           (typeof parent !== "string" || row.parentID === parent) &&
           source.admission!.claim(row.id, row.parentID)
-        ),
+        ).map((row) => owned(row, source.admission)),
       };
     };
     return {

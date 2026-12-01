@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DiagnosticSink } from "@otk/protocol";
+import type { DiagnosticSink, ExecutionOwner } from "@otk/protocol";
 import type { SessionOwners } from "@otk/store";
 import { ExecutionFailure } from "../requests/failures.ts";
 
@@ -22,11 +22,15 @@ export interface SessionAdmission extends InstancePublication {
   /** Test an address without taking ownership of an unobserved ID. */
   allows(id: string): boolean;
   claim(id: string, parentID?: string): boolean;
+  placement?(id: string): ExecutionOwner | undefined;
+  recordPlacement?(id: string, owner: ExecutionOwner): void;
 }
 
 /** Shared admission authority; SQLite owns cold and nonresident identities. */
 export class OwnershipMap {
   #known = new Map<string, string>();
+  #placement = new Map<string, ExecutionOwner>();
+  #placed = new Set<(id: string) => void>();
   #admitted = new Set<(id: string) => void>();
 
   constructor(
@@ -45,6 +49,17 @@ export class OwnershipMap {
     return () => this.#admitted.delete(listener);
   }
 
+  placement(id: string): ExecutionOwner | undefined {
+    const value = this.#placement.get(id) ?? this.store.placement(id);
+    if (value) this.#placement.set(id, value);
+    return value;
+  }
+
+  observePlacement(listener: (id: string) => void): () => void {
+    this.#placed.add(listener);
+    return () => this.#placed.delete(listener);
+  }
+
   scope(source: InstancePublication): SessionAdmission {
     const { instanceID } = source;
     const rejected = (id: string, owner: string): false => {
@@ -56,6 +71,13 @@ export class OwnershipMap {
     };
     return {
       ...source,
+      placement: (id) => this.placement(id),
+      recordPlacement: (id, owner) => {
+        if (!source.active() || this.get(id) !== instanceID || this.placement(id)) return;
+        this.store.recordPlacement(id, instanceID, owner);
+        this.#placement.set(id, owner);
+        for (const listener of this.#placed) listener(id);
+      },
       owns: (id) => source.active() && this.get(id) === instanceID,
       allows: (id) => {
         if (!source.active()) return false;

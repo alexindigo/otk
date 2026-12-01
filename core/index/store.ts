@@ -37,13 +37,22 @@ export class IndexStore extends SessionIndex {
   sessionInstance(id: string): string | undefined {
     return this.#owners?.get(id);
   }
+
+  refreshPlacement(id: string): void {
+    const row = this.getMetadata(id);
+    const owner = this.#owners?.placement(id);
+    if (row && owner) this.upsertMetadata({ ...row, ownerKind: owner.kind, ownerSource: owner.source });
+  }
   readonly hierarchy = new SessionHierarchy((id) => this.projectInstance(id));
 
   /** A port, not another index. All writes reuse the aggregate publication hooks. */
   scoped(admission: SessionAdmission): SessionIndexView {
     const { active, owns, claim, allows, instanceID } = admission;
     const admit = ({ id, parentID }: SessionMetadata) => claim(id, parentID);
-    const tag = (entry: SessionMetadata) => ({ ...entry, owner: instanceID });
+    const tag = (entry: SessionMetadata): SessionMetadata => {
+      const value = admission.placement?.(entry.id) ?? (entry.parentID ? admission.placement?.(entry.parentID) : undefined);
+      return { ...entry, owner: instanceID, ...(value ? { ownerKind: value.kind, ownerSource: value.source } : {}) };
+    };
     const upsert = (entry: SessionMetadata) => {
       if (admit(entry)) this.upsertMetadata(tag(entry));
     };

@@ -466,6 +466,8 @@ export interface ContentSession {
   hierarchy?: import("./session-hierarchy.ts").SessionHierarchyNode;
   id: string;
   owner?: string;
+  ownerKind?: import("./programs.ts").ExecutionOwnerKind;
+  ownerSource?: string;
   directory: string;
   title: string;
   parentID?: string;
