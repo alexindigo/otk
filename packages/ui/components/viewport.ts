@@ -332,6 +332,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   let newMessages = false;
   let onEnd: (() => boolean) | undefined;
   const initial = capture();
+  let sampled:
+    | { revision: number; facts: ReturnType<typeof capture> }
+    | undefined;
   let snapshot: ViewportSnapshot = Object.freeze({
     revision: 0,
     newMessages,
@@ -487,6 +490,8 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     revision++;
     schedule();
   };
+  const currentSample = () =>
+    sampled?.revision === revision ? sampled.facts : undefined;
   const notify = () => {
     if (publishing) return;
     publishing = true;
@@ -501,12 +506,12 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         // Measure the natural tail before moving there. Using the clamped DOM
         // top for this demand can retire the tail descendants that must settle.
         const demandTop = owner.following() && !bridge && !insertion()
-          ? Math.max(0, viewport.scrollHeight - viewport.clientHeight)
+          ? (currentSample() ?? capture()).maximum
           : undefined;
         for (const change of listeners.keys()) change(demandTop);
       }
       if (disposed || pending || changing || leases) return;
-      const facts = capture();
+      const facts = currentSample() ?? capture();
       const scrollTop = facts.top, viewportHeight = facts.height;
       const contentHeight = facts.content, following = intent.kind === "Follow";
       const distanceFromBottom = Math.max(
@@ -717,8 +722,13 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         }
       } else if (track.present && !admitted) trackChanged = track.fit(0);
       // Fitting the track can change the native range and clamp the prior top.
-      if (trackChanged || sampledAt !== revision) facts = capture();
+      if (trackChanged || sampledAt !== revision) {
+        facts = capture();
+        sampledAt = revision;
+      }
       const wrote = wanted !== undefined && applyPosition(wanted, facts);
+      const positioned = wrote ? viewport.scrollTop : facts.top;
+      sampled = { revision: sampledAt, facts: { ...facts, top: positioned } };
       // This is the single materialization notification. It follows the position
       // write and can open measurement leases, but not another intent.
       materializing = true;
@@ -731,11 +741,11 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       if (
         follow && !target && wanted === facts.maximum && !bridge &&
         !track.present && !insertion() && geometry && row &&
-        (wrote ? viewport.scrollTop : facts.top) === facts.maximum
+        positioned === facts.maximum
       ) committedTail = { geometry, row };
       if (command?.kind === "reveal" && target?.measured) {
         const anchor = target.anchor;
-        const top = command.explicit && wrote ? viewport.scrollTop : facts.top;
+        const top = command.explicit ? positioned : facts.top;
         intent = !command.explicit ? state : {
           kind: "Read",
           source: anchor &&
@@ -902,6 +912,8 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   // Native notices report geometry only. A focus scroll or a clamp may not
   // transfer an attachment or cancel an acquired navigation.
   const scroll = () => {
+    // A native scroll/focus clamp can change top without a layout revision.
+    sampled = undefined;
     if (pending) return;
     if (!tail && !anchored()) {
       for (const change of listeners.keys()) change();
@@ -916,11 +928,12 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (entries.some(({ target }) => !boxReaders.has(target))) layout();
   });
   const mutations = new MutationObserver(() => {
-    if (disposed || !flows.size) return;
-    if (!postDOM) {
-      layout();
-      commit(true);
-    }
+    if (disposed || !flows.size || postDOM) return;
+    // Passive changes may arrive in several tasks before the same paint.
+    // Follow in a virtual window has its own keyed settlement. Non-window tail
+    // growth and a retained reading anchor still need immediate compensation.
+    layout();
+    if (anchored() || owner.following() && !root()) commit(true);
   });
   const observeMutations = () => {
     mutations.disconnect();

@@ -9,11 +9,11 @@ import {
 } from "./failure-features.ts";
 import { type Feedback, RequestReleased } from "./failures.ts";
 import {
+  commandArgumentProblem,
   type CommandArguments,
   freezeCommandArguments,
   noCommandArguments,
   parseCommandArguments,
-  validateCommandArguments,
 } from "./command-arguments.ts";
 export type { CommandArguments } from "./command-arguments.ts";
 /** Invocation-time context supplied by the consumer, never browser globals. */
@@ -243,19 +243,11 @@ export class CommandHub {
         reason: "Command input is already being handled",
       };
     }
-    try {
-      validateCommandArguments(
-        this.metadata(id)!.arguments ?? noCommandArguments,
-        args,
-      );
-    } catch (error) {
-      return {
-        available: false,
-        reason: error instanceof Error
-          ? error.message
-          : "Invalid command arguments",
-      };
-    }
+    const reason = commandArgumentProblem(
+      this.metadata(id)!.arguments ?? noCommandArguments,
+      args,
+    );
+    if (reason !== undefined) return { available: false, reason };
     const available: CommandAvailability =
       command.availability?.(context, args) ??
         ((command.enabled?.(context, args) ?? true) ? { available: true } : {
@@ -446,17 +438,13 @@ export class CommandHub {
       (a.context?.order ?? 0) - (b.context?.order ?? 0)
     ).flatMap((command) => {
       const contribution = command.context;
-      if (contribution?.items) {
-        try {
-          validateCommandArguments(
+      if (
+        contribution?.items && commandArgumentProblem(
             contribution.arguments ?? this.metadata(command.id)!.arguments ??
               noCommandArguments,
             target.data,
-          );
-        } catch {
-          return [];
-        }
-      }
+          ) !== undefined
+      ) return [];
       const items: { key?: string; title?: string; args: unknown }[] =
         command.context?.items?.(target.data) ??
           (command.context?.items ? [] : [{

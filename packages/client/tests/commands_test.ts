@@ -6,6 +6,50 @@ import {
   assertThrows,
 } from "@std/assert";
 import { CommandHub } from "@otk/client";
+
+Deno.test("command discovery does not construct errors for unavailable inputs", () => {
+  const hub = new CommandHub();
+  hub.register({
+    id: "copy.record",
+    title: "Copy record",
+    category: "Record",
+    arguments: { type: "object" },
+    run() {},
+  });
+  hub.register({
+    id: "copy.record.binding",
+    title: "Copy record binding",
+    category: "Record",
+    action: "copy.record",
+    run() {},
+  });
+  const NativeError = globalThis.Error;
+  let errors = 0;
+  const projected = (() => {
+    try {
+      globalThis.Error = new Proxy(NativeError, {
+        construct(target, args, constructor) {
+          errors++;
+          return Reflect.construct(target, args, constructor);
+        },
+      });
+      return { rows: hub.availableCommands(), listed: hub.list() };
+    } finally {
+      globalThis.Error = NativeError;
+    }
+  })();
+  assertEquals(projected.rows, []);
+  assertEquals(projected.listed.map(({ availability }) => availability), [
+    { available: false, reason: "Invalid arguments: expected object" },
+    { available: false, reason: "Invalid arguments: expected object" },
+  ]);
+  assertEquals(
+    errors,
+    0,
+    "Inspecting availability must not build error stacks",
+  );
+});
+
 Deno.test("commands: invocation context, args, enabled state, metadata and owned unregister", async () => {
   let session = "one", calls = 0;
   const hub = new CommandHub(() => ({ session }), () => ["Mod+k"]);

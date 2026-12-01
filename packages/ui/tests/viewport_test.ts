@@ -1103,8 +1103,10 @@ function viewportFixture(
     pane: HTMLElement;
     height(value: number): void;
     resize(): void;
+    mutate(): void;
     flush(): void;
     writes(): number;
+    heightReads(): number;
   }) => void | Promise<void>,
   { tail = true } = {},
 ) {
@@ -1120,7 +1122,7 @@ function viewportFixture(
   const saved = names.map((name) =>
     Object.getOwnPropertyDescriptor(globalThis, name)
   );
-  let next = 0, resize = () => {};
+  let next = 0, resize = () => {}, mutate = () => {};
   const frames = new Map<number, FrameRequestCallback>();
   class FixtureElement extends EventTarget {
     closest() {
@@ -1130,12 +1132,17 @@ function viewportFixture(
   class Pane extends FixtureElement {
     writes = 0;
     naturalHeight = 1000;
-    clientHeight = 100;
+    heightReads = 0;
+    readonly #visibleHeight = 100;
+    get clientHeight() {
+      this.heightReads++;
+      return this.#visibleHeight;
+    }
     track: FixtureTrack | undefined;
     #top = 0;
     get scrollHeight() {
       return Math.max(
-        this.clientHeight,
+        this.#visibleHeight,
         this.naturalHeight +
           (parseFloat(this.track?.style.blockSize ?? "") || 0),
       );
@@ -1150,14 +1157,14 @@ function viewportFixture(
     get scrollTop() {
       // Native clamping changes the stored offset; it cannot resurrect when a
       // later layout grows the scroll range again.
-      this.#top = Math.min(this.#top, this.scrollHeight - this.clientHeight);
+      this.#top = Math.min(this.#top, this.scrollHeight - this.#visibleHeight);
       return this.#top;
     }
     set scrollTop(value: number) {
       this.writes++;
       this.#top = Math.max(
         0,
-        Math.min(value, this.scrollHeight - this.clientHeight),
+        Math.min(value, this.scrollHeight - this.#visibleHeight),
       );
     }
   }
@@ -1191,6 +1198,9 @@ function viewportFixture(
       disconnect() {}
     },
     class {
+      constructor(callback: () => void) {
+        mutate = callback;
+      }
       observe() {}
       disconnect() {}
     },
@@ -1225,8 +1235,10 @@ function viewportFixture(
         (pane as unknown as Pane).naturalHeight = value;
       },
       resize: () => resize(),
+      mutate: () => mutate(),
       flush,
       writes: () => (pane as unknown as Pane).writes,
+      heightReads: () => (pane as unknown as Pane).heightReads,
     });
     if (result) return result.finally(cleanup);
   } catch (error) {
@@ -1287,6 +1299,59 @@ Deno.test("viewport position publications coalesce and retirement suppresses pen
       lease.release();
     }
   }, { tail: false });
+});
+
+Deno.test("viewport reuses a settled native sample for demand and snapshot", async () => {
+  await viewportFixture(async ({ pane, flush, heightReads }) => {
+    const lease = acquireViewport(pane), owner = lease.owner;
+    try {
+      owner.follow();
+      // Place the native top before taking the count; no scroll write is
+      // needed, so any extra read is a second sample of unchanged geometry.
+      pane.scrollTop = 900;
+      await Promise.resolve();
+      const reads = heightReads();
+      let demand: unknown;
+      const unsubscribe = owner.subscribe((top) => {
+        demand = top;
+      });
+      flush();
+      await Promise.resolve();
+      unsubscribe();
+      assertEquals(demand, 900);
+      assertEquals(owner.snapshot().scrollTop, 900);
+      assertEquals(heightReads() - reads, 1, "Only the complete commit sample");
+    } finally {
+      lease.release();
+    }
+  }, { tail: false });
+});
+
+Deno.test("repeated passive content changes share one viewport frame", async () => {
+  await viewportFixture(
+    async ({ pane, height, mutate, flush, heightReads }) => {
+      const lease = acquireViewport(pane), owner = lease.owner;
+      const release = owner.observe(pane);
+      try {
+        flush();
+        await Promise.resolve();
+        const reads = heightReads();
+        height(1100);
+        mutate();
+        height(1200);
+        mutate();
+        assertEquals(heightReads() - reads, 0);
+        flush();
+        await Promise.resolve();
+        assertEquals(owner.snapshot().contentHeight, 1200);
+        assertEquals(heightReads() - reads, 1);
+      } finally {
+        release();
+        lease.release();
+      }
+    },
+    { tail: false },
+  );
 });
 
 Deno.test("sibling window measurements publish one viewport revision", async () => {
