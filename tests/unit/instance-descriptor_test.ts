@@ -42,6 +42,7 @@ Deno.test("stock V1 instance descriptor snapshot", () => {
       pluginNamespace: "opencode-v1",
       upgradeOwner: "host",
       placementRole: "default",
+      protectedLocalPaths: ["/operator/.local/state/opencode/service.json"],
     },
   );
 });
@@ -79,6 +80,7 @@ Deno.test("stock V2 instance descriptor snapshot", () => {
       pluginNamespace: "opencode-v2-server",
       upgradeOwner: "host",
       placementRole: "default",
+      protectedLocalPaths: ["/operator/state/opencode/service.json"],
     },
   );
 });
@@ -123,6 +125,10 @@ Deno.test("Docker Other instance descriptor snapshot", () => {
       pluginNamespace: "opencode-in-docker",
       upgradeOwner: null,
       placementRole: "other",
+      protectedLocalPaths: [
+        "/operator/data/otk/instances/other/otk/active-service.json",
+        "/operator/data/otk/instances/other/otk/service.json",
+      ],
     },
   );
 });

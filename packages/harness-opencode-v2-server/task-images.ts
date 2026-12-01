@@ -6,19 +6,24 @@ import {
   type DigestImageFact,
   type HistoryAttachment,
   type ImageAttachmentInput,
+  imageAttachmentKey,
+  imageEncodedLimit,
+  imageMime as mimeImage,
   imageName,
   imagePath,
+  imageTooLarge,
+  inlineImageAttachment,
 } from "@otk/harness";
-import { OperationFailure, uploadSize } from "@otk/protocol";
+import { uploadSize } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { record, text } from "./map.ts";
-import type { NativeMessage } from "./messages.ts";
+import type { Messages, NativeMessage } from "./messages.ts";
 
 const items = (items: unknown): unknown[] => Array.isArray(items) ? items : [];
 const json = (column: string) =>
   `CASE WHEN json_valid(${column}) THEN ${column} END`;
-const mimeImage = (mime: unknown): mime is string =>
-  typeof mime === "string" && mime.startsWith("image/");
+const mediaHash = (uri: unknown) =>
+  typeof uri === "string" ? /^media:([a-f0-9]{64})$/.exec(uri)?.[1] : undefined;
 
 function toolFact(
   part: unknown,
@@ -155,25 +160,43 @@ export function sqlImageFacts(
   return out;
 }
 
-export function encodedImage(
-  uri: unknown,
-  data: unknown,
-  maxBytes: number,
-): string | undefined {
-  const raw = typeof data === "string"
-    ? data
-    : typeof uri === "string"
-    ? /^data:image\/[^;,]+;base64,([A-Za-z0-9+/]*={0,2})$/is.exec(uri)?.[1]
-    : undefined;
-  if (!raw || raw.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) return;
-  if (uploadSize(raw) > maxBytes) {
-    throw new OperationFailure(
-      "rejected",
-      "image-too-large",
-      new Error("Image exceeds the byte limit"),
+export async function apiImageAttachment(
+  messages: Pick<Messages, "imageMessage" | "imageMedia">,
+  input: ImageAttachmentInput,
+  budget: number,
+  signal: AbortSignal,
+): Promise<HistoryAttachment[]> {
+  const key = imageAttachmentKey(input.partID);
+  if (!key) return [];
+  const message = await messages.imageMessage(
+    input.sessionID,
+    input.messageID,
+    budget,
+    signal,
+  );
+  signal.throwIfAborted();
+  if (!message || message.id !== input.messageID) return [];
+  let item: Record<string, unknown>;
+  if (key.tool === undefined && message.type === "user") {
+    item = record(items(message.files)[key.ordinal]);
+  } else if (key.tool !== undefined && message.type === "assistant") {
+    const matches = items(message.content).map(record).filter((part) =>
+      part.type === "tool" && part.id === key.tool
     );
-  }
-  return raw;
+    if (matches.length !== 1) return [];
+    item = record(items(record(matches[0].state).content)[key.ordinal]);
+    if (item.type !== "file") return [];
+  } else return [];
+  if (!mimeImage(item.mime)) return [];
+  const hash = mediaHash(item.uri);
+  if (!hash) return inlineImageAttachment(input, item);
+  const bytes = await messages.imageMedia(hash, input.maxBytes, signal);
+  signal.throwIfAborted();
+  if (bytes.byteLength > input.maxBytes) imageTooLarge();
+  if (
+    createHash("sha256").update(new Uint8Array(bytes)).digest("hex") !== hash
+  ) return [];
+  return inlineImageAttachment(input, { ...item, data: encodeBase64(bytes) });
 }
 
 export function sqlImageAttachment(
@@ -182,13 +205,15 @@ export function sqlImageAttachment(
 ): HistoryAttachment[] {
   const session = ids.decode(input.sessionID),
     { messageID, partID, maxBytes } = input;
-  const maxChars = Math.ceil(maxBytes / 3) * 4 + 256;
+  const key = imageAttachmentKey(partID);
+  if (!key) return [];
+  const maxChars = imageEncodedLimit(maxBytes);
   const bounded = (sql: string) =>
     `SELECT name,mime,length(uri) AS uri_chars,length(data) AS data_chars,
     CASE WHEN length(uri)<=${maxChars} THEN uri END AS uri,
     CASE WHEN length(data)<=${maxChars} THEN data END AS data FROM (${sql})`;
   const selection = "SELECT * FROM session_message WHERE session_id=? AND id=?";
-  const attached = partID.startsWith("file:");
+  const attached = key.tool === undefined;
   const item = attached
     ? db.prepare(
       bounded(
@@ -199,32 +224,19 @@ export function sqlImageAttachment(
         },'$.files') f WHERE m.type='user' AND f.key=? AND f.type='object'`,
       ),
     )
-      .get(session, messageID, Number(partID.slice(5)))
-    : (() => {
-      const split = partID.lastIndexOf(":"),
-        toolID = partID.slice(5, split),
-        ordinal = Number(partID.slice(split + 1));
-      return db.prepare(
-        bounded(
-          `WITH selected AS (${selection}),tools AS (${nativeTools}),files AS (${toolFiles})
+      .get(session, messageID, key.ordinal)
+    : db.prepare(
+      bounded(
+        `WITH selected AS (${selection}),tools AS (${nativeTools}),files AS (${toolFiles})
          SELECT name,mime,uri,NULL AS data FROM files WHERE part_id=? AND ordinal=? LIMIT 1`,
-        ),
-      ).get(session, messageID, toolID, ordinal);
-    })();
+      ),
+    ).get(session, messageID, key.tool!, key.ordinal);
   if (!item || !mimeImage(item.mime)) return [];
   if (Number(item.uri_chars) > maxChars || Number(item.data_chars) > maxChars) {
-    throw new OperationFailure(
-      "rejected",
-      "image-too-large",
-      new Error("Image exceeds the byte limit"),
-    );
+    imageTooLarge();
   }
-  let raw: string | undefined;
-  if (
-    typeof item.uri === "string" && /^media:[a-f0-9]{64}$/.test(item.uri) &&
-    blobTables(db)
-  ) {
-    const hash = item.uri.slice(6);
+  const hash = mediaHash(item.uri);
+  if (hash && blobTables(db)) {
     const b = db.prepare(
       `SELECT b.bytes,length(b.data) AS actual,CASE WHEN length(b.data)<=? THEN b.data END AS data
       FROM blob_ref r JOIN blob b ON b.hash=r.hash WHERE r.session_id=? AND r.message_id=? AND r.hash=?`,
@@ -232,27 +244,16 @@ export function sqlImageAttachment(
       .get(maxBytes, session, messageID, hash);
     if (!b || b.bytes !== b.actual) return [];
     if (Number(b.actual) > maxBytes) {
-      throw new OperationFailure(
-        "rejected",
-        "image-too-large",
-        new Error("Image exceeds the byte limit"),
-      );
+      imageTooLarge();
     }
     if (b.data instanceof Uint8Array) {
       if (createHash("sha256").update(b.data).digest("hex") !== hash) return [];
-      raw = encodeBase64(b.data);
+      return inlineImageAttachment(input, {
+        ...item,
+        data: encodeBase64(b.data),
+      });
     }
-  } else raw = encodedImage(item.uri, item.data, maxBytes);
-  return raw
-    ? [{
-      ref: { messageID, partID },
-      part: {
-        kind: "file",
-        source: "upload",
-        name: imageName(item.name, "Image"),
-        mime: item.mime,
-        dataBase64: raw,
-      },
-    }]
-    : [];
+    return [];
+  }
+  return inlineImageAttachment(input, item);
 }

@@ -131,6 +131,21 @@ export interface LoadSources {
   authState?: Tree;
   env: Record<string, string>;
 }
+
+// Private startup provenance, never a setting or a browser projection.
+const loadedConfigPaths = new WeakMap<ServiceConfig, readonly string[]>();
+
+export function protectedConfigPaths(
+  cfg: ServiceConfig,
+  env: Readonly<Record<string, string>>,
+): readonly (string | undefined)[] {
+  return [
+    operatorConfigDirectory(env),
+    env.OTK_CONFIG,
+    ...loadedConfigPaths.get(cfg) ?? [],
+  ];
+}
+
 export function operatorConfigDirectory(
   env: Readonly<Record<string, string>>,
 ): string | undefined {
@@ -355,6 +370,7 @@ export function config(sources: Omit<LoadSources, "authState">): ServiceConfig {
     ...sources,
     authState: authState ?? undefined,
   });
+  loadedConfigPaths.set(result.config, result.loaded.slice(1));
   result.config.state.path = path;
   const diagnostic = diagnosticsLog(result.config.log.level);
   if (result.config.harness.type === "opencode1") {

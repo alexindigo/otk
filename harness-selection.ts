@@ -7,6 +7,7 @@ import {
   discoverV2,
   probeVersion,
   serviceFile,
+  serviceRegistrationPath,
 } from "@otk/harness-opencode-v2-server";
 import { HarnessError } from "@otk/harness";
 import {
@@ -35,6 +36,7 @@ type HostInstance = {
   digestStatePath: string;
   upgradeOwner: "host";
   placementRole: "default";
+  protectedLocalPaths: readonly string[];
 };
 type RegisteredNative = { serviceFile: string; db: string };
 
@@ -60,6 +62,7 @@ export type InstanceDescriptor = Readonly<
     pluginNamespace?: "opencode-in-docker";
     upgradeOwner: null;
     placementRole: DockerProfile["owner"]["kind"];
+    protectedLocalPaths: readonly string[];
   }
 >;
 
@@ -79,11 +82,15 @@ export function describeInstance(
     );
   }
 
+  const registration = kind === "opencode-v2-server"
+    ? selected.file
+    : serviceRegistrationPath(env);
   const host: HostInstance = {
     id: "host",
     digestStatePath: cfg.state.path,
     upgradeOwner: "host",
     placementRole: "default",
+    protectedLocalPaths: registration ? [registration] : [],
   };
   const db = harnessDb(cfg, env);
   if (kind === "opencode-v2-server") {
@@ -113,13 +120,14 @@ export function describeContainer(
   env: Record<string, string>,
   docker = dockerConfigForProfile(profile, env),
 ): Extract<InstanceDescriptor, { kind: "opencode-in-docker" }> {
-  const { activeServiceFile, db } = dockerPaths(docker);
+  const { activeServiceFile, serviceFile, db } = dockerPaths(docker);
   return {
     id: profile.key,
     kind: "opencode-in-docker",
     docker,
     profile,
     native: { serviceFile: activeServiceFile, db },
+    protectedLocalPaths: [activeServiceFile, serviceFile],
     digestStatePath: dockerDigestPath(statePath, profile.key),
     ...(profile.key === OTHER_CONTAINER_PROGRAM
       ? { pluginNamespace: "opencode-in-docker" as const }
