@@ -193,11 +193,26 @@ export class RequestLifetimes {
       const loading = Promise.withResolvers<PermissionRequest[]>();
       const result = loading.promise.then((rows) => {
         controller.signal.throwIfAborted();
-        const live = [...events.values()].filter((op) =>
-          op.op === "permission.remove" ||
-          belongsToSession(op.request.sessionID, scope, entry)
+        const inventorySessions = new Map(
+          rows.map(({ id, sessionID }) => [id, sessionID]),
         );
-        this.replace("permission", rows, scope, entry, live);
+        const admitted = (request: PermissionRequest) =>
+          this.#permissionInScope(
+            request,
+            scope,
+            entry,
+            inventorySessions.get(request.id) === request.sessionID,
+          );
+        const live = [...events.values()].filter((op) =>
+          op.op === "permission.remove" || admitted(op.request)
+        );
+        this.replace(
+          "permission",
+          rows.filter((row) => !events.has(row.id) && admitted(row)),
+          scope,
+          entry,
+          live,
+        );
         const inventory = this.permissions(scope, entry);
         // Replayed events carry positive arrivals across a changed route. A
         // read begun before that route cannot prove inventory completeness.
@@ -325,7 +340,7 @@ export class RequestLifetimes {
       if (op.op === "permission.upsert") {
         for (const [scope, { ids, entry }] of this.#permissionScopes) {
           if (
-            !ids.has(id) && belongsToSession(op.request.sessionID, scope, entry)
+            !ids.has(id) && this.#permissionInScope(op.request, scope, entry)
           ) {
             this.#permissionScopes.delete(scope);
           }
@@ -410,6 +425,7 @@ export class RequestLifetimes {
         requestDisclosureIdentity(this.server, kind, op.request).scope
     ) this.#retireDisclosure(kind, preceding);
     if (op.op === "permission.upsert") {
+      if (row.sessionID !== op.request.sessionID) row.scopes = undefined;
       row.permission = op.request;
       row.sessionID = op.request.sessionID;
     }
@@ -665,17 +681,41 @@ export class RequestLifetimes {
       this.#changed();
     });
   }
-  #inScope(row: RequestLifetime, scope: string, entry: SessionLookup): boolean {
+  #permissionInScope(
+    request: PermissionRequest,
+    scope: string,
+    entry: SessionLookup,
+    inventory = false,
+  ): boolean {
+    if (this.#deleted(request.sessionID)) return false;
+    const prior = this.get("permission", request.id);
+    return this.#inScope(
+      {
+        sessionID: request.sessionID,
+        scopes: prior?.sessionID === request.sessionID
+          ? prior.scopes
+          : undefined,
+      },
+      scope,
+      entry,
+      inventory,
+    );
+  }
+  #inScope(
+    row: Pick<RequestLifetime, "sessionID" | "scopes">,
+    scope: string,
+    entry: SessionLookup,
+    inventory = false,
+  ): boolean {
     if (!row.sessionID) return false;
-    if (belongsToSession(row.sessionID, scope, entry)) return true;
-    if (!row.scopes?.has(scope)) return false;
     // A successful inventory bridges missing ancestry, not a later proven move.
     const seen = new Set<string>();
     let id: string | undefined = row.sessionID;
     while (id && !seen.has(id)) {
+      if (id === scope) return true;
       seen.add(id);
       const known = entry(id);
-      if (!known) return true;
+      if (!known) return inventory || row.scopes?.has(scope) === true;
       id = known.parentID;
     }
     return false;
