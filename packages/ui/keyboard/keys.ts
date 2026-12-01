@@ -279,10 +279,15 @@ export function makeKeymap(adapter: {
         e.isComposing || e.repeat || e.defaultPrevented ||
         localKeyboard(e.target)
       ) return false;
+      // Remapping a command allowed in the prompt must not take typed spaces.
+      const typing = textField(e.target);
+      if (typing && e.key === " " && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        return false;
+      }
       for (const a of actions) {
         if (
           !a.key || !bindingMatches(a.key, e, mac) ||
-          (textField(e.target) && !a.inPrompt) ||
+          (typing && !a.inPrompt) ||
           conditions.get(a.id)?.() === false
         ) continue;
         if (adapter.request(a) === false) continue;
