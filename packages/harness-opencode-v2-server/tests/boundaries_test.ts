@@ -140,7 +140,7 @@ Deno.test("NT3 live terminal-only compaction, streamed lifecycle and selection r
     );
     assert(titles.includes("Context compacted"));
     assert(titles.includes("Context compacted by provider"));
-    assert(titles.includes("Switched variant to high"));
+    assert(titles.includes("Switched variant to high (fixture/model)"));
     assertEquals(
       eventMessage({
         type: "session.execution.interrupted",
@@ -455,17 +455,22 @@ Deno.test("NT3 switch boundaries preserve previous and current values, including
   const model = { providerID: "fixture", id: "model", variant: "high" };
   for (
     const [value, title] of [
-      [{ type: "model-switched", model }, "Switched to model - high"],
+      [{ type: "model-switched", model }, "Switched to fixture/model - high"],
+      [{
+        type: "model-switched",
+        model,
+        previous: { ...model, providerID: "other" },
+      }, "Switched from other/model - high to fixture/model - high"],
       [{
         type: "model-switched",
         model,
         previous: { ...model, variant: "low" },
-      }, "Switched variant to high"],
+      }, "Switched variant to high (fixture/model)"],
       [{
         type: "model-switched",
         model: { ...model, variant: undefined },
         previous: model,
-      }, "Switched variant to Default"],
+      }, "Switched variant to Default (fixture/model)"],
       [
         { type: "agent-switched", agent: "plan", previous: "build" },
         "Switched agent to plan",

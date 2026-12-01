@@ -153,7 +153,7 @@ export class V2Catalogs {
     client: () => V2Client,
     readonly directory: (id: string, signal?: AbortSignal) => Promise<string>,
     policy: DigestPolicy,
-    options: { pending: number; concurrency: number },
+    options: { pending: number; concurrency: number; requestms: number },
     diagnostic: (error: unknown) => void,
     reads?: ProviderReadPort,
   ) {
@@ -167,6 +167,7 @@ export class V2Catalogs {
     const source = reads;
     this.catalogs = new DirectoryCatalogs(source, {
       pending: options.pending,
+      requestms: options.requestms,
       watchFiles: true,
       diagnostic,
       contributions: {

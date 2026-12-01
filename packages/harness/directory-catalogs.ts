@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ProviderReadPort } from "./provider-reads.ts";
-import { preserveFailure } from "@otk/protocol";
+import { FailureCause, preserveFailure } from "@otk/protocol";
 import type {
   CatalogDemand,
   CatalogDemandIntent,
@@ -79,26 +79,31 @@ export interface CatalogLease {
 }
 export interface DirectoryCatalogOptions {
   pending: number;
+  /** Absolute acquisition budget, including admission and invalidated attempts. */
+  requestms?: number;
   contributions?: CatalogContributions;
   /** Only project file discovery is filesystem-driven. Native config is event-driven. */
   watchFiles?: boolean;
   watch?: (paths: readonly string[]) => Deno.FsWatcher;
   diagnostic?: (error: unknown) => void;
 }
-function detached<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return work.then((value) => structuredClone(value));
-  signal.throwIfAborted();
+function cancellable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
   return new Promise((resolve, reject) => {
     const abort = () => reject(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
     void work.then((value) => {
       signal.removeEventListener("abort", abort);
-      if (!signal.aborted) resolve(structuredClone(value));
+      if (!signal.aborted) resolve(value);
     }, (error) => {
       signal.removeEventListener("abort", abort);
       reject(error);
     });
+    if (signal.aborted) abort();
   });
+}
+function detached<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  return cancellable(work, signal).then((value) => structuredClone(value));
 }
 /** One canonical volatile value per directory/kind, borrowed by every consumer. */
 export class DirectoryCatalogs {
@@ -463,6 +468,12 @@ export class DirectoryCatalogs {
       const signal = kind === "files"
         ? AbortSignal.any([controller.signal, resource.fileController.signal])
         : controller.signal;
+      const deadline = new AbortController();
+      const timer = setTimeout(() => {
+        const reason =
+          `The native catalog did not settle while reading ${kind}.`;
+        deadline.abort(new FailureCause(reason, { reason }));
+      }, this.options.requestms ?? 60_000);
       const work = Promise.resolve().then(async () => {
         do {
           signal.throwIfAborted();
@@ -482,19 +493,30 @@ export class DirectoryCatalogs {
             ? new AbortController()
             : undefined;
           current.promotion = promotion;
-          const attempt = AbortSignal.any([signal, acquisition.signal]);
+          const attempt = AbortSignal.any([
+            signal,
+            deadline.signal,
+            acquisition.signal,
+          ]);
           try {
-            const value = await acquire(
-              resource.directory,
-              attempt,
-              owner,
-              current.intent,
-              promotion?.signal,
+            attempt.throwIfAborted();
+            const value = await cancellable(
+              acquire(
+                resource.directory,
+                attempt,
+                owner,
+                current.intent,
+                promotion?.signal,
+              ),
+              deadline.signal,
             );
             attempt.throwIfAborted();
-            if (!current.dirty) {
+            // Invalidation queues a new read, but a complete value is still
+            // last-good. Never discard first fill merely because refresh is due.
+            if (!current.dirty || snapshotKind(kind)) {
               current.state = {
-                state: "ready",
+                state: current.dirty ? "digesting" : "ready",
+                ...(current.dirty ? { transferState: "refreshing" } : {}),
                 revision: current.state.revision + 1,
                 value,
               };
@@ -503,23 +525,28 @@ export class DirectoryCatalogs {
             }
           } catch (error) {
             signal.throwIfAborted();
-            if (acquisition.signal.reason === promoted) {
+            if (
+              acquisition.signal.reason === promoted && !deadline.signal.aborted
+            ) {
               current.dirty = true;
               continue;
             }
+            const cause = deadline.signal.aborted
+              ? deadline.signal.reason
+              : error;
             current.state = {
               ...current.state,
               state: "unavailable",
               transferState: undefined,
-              failure: preserveFailure(error, {
+              failure: preserveFailure(cause, {
                 code: "native.unavailable",
                 retry: "same-intent",
                 diagnosticID: crypto.randomUUID(),
               }),
             };
-            this.options.diagnostic?.(error);
             this.#publish(resource);
-            throw error;
+            this.options.diagnostic?.(cause);
+            throw cause;
           } finally {
             if (current.acquisition === acquisition) {
               current.acquisition = undefined;
@@ -529,6 +556,7 @@ export class DirectoryCatalogs {
         } while (current.dirty);
         return current.state.value;
       }).finally(() => {
+        clearTimeout(timer);
         if (current.work === work) current.work = undefined;
       });
       current.work = work;

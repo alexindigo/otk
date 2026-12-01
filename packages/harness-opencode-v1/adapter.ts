@@ -300,6 +300,7 @@ export class OpencodeV1Adapter implements Harness {
     );
     this.catalogs = new DirectoryCatalogs(catalogReads, {
       pending: cfg.catalogs.pending,
+      requestms: cfg.harness.requestms,
       questions: this.#questions,
       watchFiles: true,
       diagnostic: (error) =>
