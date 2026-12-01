@@ -94,6 +94,7 @@ jobs:
           - {
               id: integration-2.2.6,
               version: "2.2.6",
+              migration_version: "1.19.3",
               timeout: 60,
               tiers: "prepare,integration",
             }
@@ -199,12 +200,20 @@ jobs:
         with:
           path: /opt/otk-test/provider-cache/opencode-${{ matrix.version }}
           key: provider-${{ matrix.version }}-${{ hashFiles('tests/support/prepare-provider-cache.ts') }}
+      - name: Restore migration provider cache
+        if: matrix.migration_version
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /opt/otk-test/provider-cache/opencode-${{ matrix.migration_version }}
+          key: provider-${{ matrix.migration_version }}-${{ hashFiles('tests/support/prepare-provider-cache.ts') }}
       - name: Provision toolchain
         id: provision
+        env:
+          migration_version: ${{ matrix.migration_version }}
         run: |
           # The V2 migration fixture starts stock V1 and uses its provider cache.
-          if [[ $CI_JOB_ID == integration-2.2.6 ]]; then
-            GITHUB_ENV= GITHUB_PATH= bash scripts/ci/provision.sh 1.19.3
+          if [[ -n $migration_version ]]; then
+            GITHUB_ENV= GITHUB_PATH= bash scripts/ci/provision.sh "$migration_version"
           fi
           bash scripts/ci/provision.sh "$OTK_TEST_VERSION"
       - name: Run full-house slice
