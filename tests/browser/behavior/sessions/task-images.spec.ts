@@ -322,6 +322,19 @@ test("sessions.task-images-source-filter-preview-and-reveal", {
   await page.mouse.up();
   await expect.poll(() => viewport.evaluate((el) => el.scrollLeft))
     .toBeGreaterThan(0);
+  // A refreshed task-image group changes the dialog context, not the image.
+  // The existing zoom and pan must survive that publication.
+  await state.product("session.rename", {
+    sessionID: first.id,
+    title: "Composer layout updated",
+  });
+  await expect(dialog.getByText("Composer layout updated", { exact: true }))
+    .toBeVisible();
+  await expect.poll(() =>
+    image.evaluate((img) => img.getBoundingClientRect().width)
+  ).toBe(1600);
+  await expect.poll(() => viewport.evaluate((el) => el.scrollLeft))
+    .toBeGreaterThan(0);
   const link = dialog.getByRole("link", { name: "Open in new tab" });
   await expect(link).toHaveAttribute("target", "_blank");
   const opened = page.waitForEvent("popup");
