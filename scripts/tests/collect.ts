@@ -7,9 +7,14 @@ const version = Deno.args[0];
 if (!version || version !== Deno.env.get("OTK_TEST_VERSION")) {
   throw new Error("Collection version must match this lane's OTK_TEST_VERSION");
 }
-const projects = [`oc-${version}`, `scale-${version}`, "themes"];
+const projects = [
+  `oc-${version}`,
+  `scale-${version}`,
+  "themes",
+  "visual-canonical",
+];
 const collection: { id: string; project: string }[] = [];
-for (const kind of ["test", "scale", "themes"]) {
+for (const [index, kind] of ["test", "scale", "themes", "visual"].entries()) {
   const root = join(
     Deno.cwd(),
     ".test-state/runs",
@@ -24,13 +29,7 @@ for (const kind of ["test", "scale", "themes"]) {
       kind,
       "--",
       "--list",
-      `--project=${
-        kind === "test"
-          ? projects[0]
-          : kind === "scale"
-          ? projects[1]
-          : projects[2]
-      }`,
+      `--project=${projects[index]}`,
     ],
     env: {
       OTK_TEST_COLLECTION: "1",
@@ -44,12 +43,26 @@ for (const kind of ["test", "scale", "themes"]) {
   const report = JSON.parse(
     await Deno.readTextFile(join(root, "outcomes.json")),
   );
+  if (
+    kind === "visual" && (report.collectionError || report.rows.length !== 1 ||
+      report.rows[0].stableID !== "visual.canonical" ||
+      report.rows[0].project !== "visual-canonical")
+  ) {
+    throw new Error("Expected the one canonical visual contract");
+  }
   for (const row of report.rows) {
     if (!qualificationTags(row.tags).length) {
       throw new Error(`No area: ${row.stableID}`);
     }
     collection.push({ id: row.stableID, project: row.project });
   }
+}
+if (
+  (entries as Quarantine[]).some((entry) =>
+    entry.project === "visual-canonical"
+  )
+) {
+  throw new Error("Canonical visual tests cannot be quarantined");
 }
 validateQuarantine(
   (entries as Quarantine[]).filter((entry) => projects.includes(entry.project)),
