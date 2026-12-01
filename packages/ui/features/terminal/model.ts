@@ -32,6 +32,7 @@ import { terminalSocketFor } from "../../terminal/connections.ts";
 interface Pane {
   alive: boolean;
   hasTerminalState: boolean;
+  failure?: FeedbackFailure;
   sink?: TerminalSink;
   renderer?: TerminalRenderer;
   attachment?: TerminalAttachment;
@@ -99,11 +100,17 @@ export function createTerminalPanel(
     intent: { id: string; focus: boolean } | undefined,
     observed: string | undefined,
     creating: Promise<void> | undefined;
-  const fail = (cause: unknown, actionLabel: string) => {
+  const fail = (cause: unknown, actionLabel: string, pane?: Pane) => {
     if (!alive) return;
     const facts = { actionLabel, target: operations?.target ?? { sessionID } };
     const failure = failureValue(cause, facts);
     if (!failure) return;
+    const error = new FeedbackFailure(failure);
+    if (pane) {
+      pane.failure = error;
+      const requested = intent?.id ?? terminals.state.selected;
+      if (!requested || panes.get(requested) !== pane) return;
+    }
     operations?.report(operationFailure(cause, { facts }));
     const code = failure.failure?.value.code;
     if (code === "terminal-unavailable" || code === "method") {
@@ -112,7 +119,6 @@ export function createTerminalPanel(
     store.update((state) => {
       state.error = failure;
     });
-    const error = new FeedbackFailure(failure);
     box?.runs.fail(error);
     return error;
   };
@@ -123,16 +129,20 @@ export function createTerminalPanel(
       box.unavailable || creating ||
       terminals.state.loading || terminals.state.error
     ) return;
-    const selected = terminals.state.list.find((item) =>
-      item.id === terminals.state.selected
-    );
+    const requested = intent?.id ?? terminals.state.selected;
+    const selected = terminals.state.list.find((item) => item.id === requested);
     if (!selected || selected.status !== "running") {
       void create(false);
       return;
     }
     const pane = panes.get(selected.id);
+    if (pane?.failure) {
+      box.runs.fail(pane.failure);
+      return;
+    }
     if (
-      !pane?.alive || !pane.attachment || !pane.renderer ||
+      selected.id !== terminals.state.selected || !pane?.alive ||
+      !pane.attachment || !pane.renderer ||
       !box.runs.ready(selected.id) ||
       terminals.state.disconnected.includes(selected.id)
     ) return;
@@ -219,7 +229,8 @@ export function createTerminalPanel(
       state.selection = "";
     });
     const pane = panes.get(id);
-    if (pane) activate(id, pane);
+    if (pane?.failure) drain();
+    else if (pane) activate(id, pane);
   };
   const select = (id: string) => prepare(id, true);
   const unlisten = terminals.subscribe(() => {
@@ -392,7 +403,11 @@ export function createTerminalPanel(
         renderer.theme(theme.snapshot().colors);
         if (terminals.state.selected === id && !intent) prepare(id);
         else activate(id, pane);
-      }).catch((cause) => fail(cause, "Opening terminal"));
+      }).catch((cause) => {
+        if (pane.alive && panes.get(id) === pane) {
+          fail(cause, "Opening terminal", pane);
+        }
+      });
       return () => {
         pane.alive = false;
         pane.detachRun?.();

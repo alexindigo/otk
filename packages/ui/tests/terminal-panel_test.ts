@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+} from "@std/assert";
 import {
   createTerminalPanel,
   terminalPrompt,
@@ -154,6 +159,48 @@ Deno.test("removing a pending terminal selection prepares the authoritative fall
     assertEquals(panel.wants("1"), false);
   } finally {
     panel.dispose();
+  }
+});
+
+Deno.test("a failed selected pane rejects later programs until replaced", async () => {
+  const connection = {
+    base: new URL("http://fixture/api/"),
+    options: {},
+    rpc: { call: () => Promise.resolve([{ id: "1", status: "running" }]) },
+  } as unknown as SidecarConnection;
+  const theme = {
+    subscribe: () => () => {},
+    snapshot: () => ({}),
+  } as unknown as ThemeEngine;
+  const box = new TerminalBox();
+  const panel = createTerminalPanel(
+    connection,
+    "tstv1-a",
+    theme,
+    () => {},
+    undefined,
+    box,
+    () => Promise.reject(new Error("Renderer unavailable")),
+  );
+  try {
+    await panel.start();
+    const first = assertRejects(() => box.run("queued"), FeedbackFailure);
+    const unmount = panel.mount("1", {} as HTMLElement);
+    const failure = await first;
+    const later = box.paste("later");
+    const observed = later.catch((cause) => cause);
+    assertEquals(box.runs.waiting, false);
+    assertStrictEquals(await observed, failure);
+    unmount();
+    const replacement = box.run("replacement");
+    const replaced = replacement.catch((cause) => cause);
+    assert(box.runs.waiting, "a replacement pane can accept input again");
+    box.close();
+    assert(await replaced instanceof RequestFailure);
+  } finally {
+    box.close();
+    panel.dispose();
+    terminalSocketFor(connection).stop();
   }
 });
 
