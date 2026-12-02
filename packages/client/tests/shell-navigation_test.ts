@@ -503,7 +503,8 @@ function fixture(
     }),
     drafts = client.createDrafts(),
     messages: string[] = [];
-  let consent = true, listener: (() => void) | undefined, at = 0;
+  let consent: boolean | Promise<boolean> = true;
+  let listener: (() => void) | undefined, at = 0;
   const stack: { state: unknown; hash: string }[] = [{ state: null, hash }];
   const location = { hash, pathname: "/app", search: "?a=1" },
     pushes: string[] = [];
@@ -594,7 +595,7 @@ function fixture(
     location,
     pushes,
     messages,
-    consent(value: boolean) {
+    consent(value: boolean | Promise<boolean>) {
       consent = value;
     },
     external(next: string) {
@@ -1779,6 +1780,42 @@ Deno.test("removing a background server protects and disposes all its draft cust
     f.stop();
   }
 });
+
+for (const change of ["edit", "fill", "create"]) {
+  Deno.test(`server removal keeps a draft changed during confirmation: ${change}`, async () => {
+    const f = fixture();
+    try {
+      await settled();
+      const existing = client.sessionKey("remote", "tstv1-parked");
+      const key = client.sessionKey("remote", "tstv1-background");
+      const write = (text: string) => ({ ...client.emptyDraft(), input: text });
+      f.drafts.writer(existing)(write("This draft triggers confirmation"));
+      if (change !== "create") {
+        f.drafts.writer(key)(write(change === "edit" ? "Original draft" : ""));
+      }
+      const held = Promise.withResolvers<boolean>();
+      f.consent(held.promise);
+      const removing = f.navigation.removeServer("remote");
+      assertEquals(f.messages, [
+        "Discard your unsent input before removing this server?",
+      ]);
+      f.drafts.writer(key)(write("Written after the question opened"));
+      held.resolve(true);
+      assertEquals(await removing, false);
+      assertEquals(f.calls.some((call) => call[0] === "remove"), false);
+      assertEquals(
+        f.drafts.current(key).input,
+        "Written after the question opened",
+      );
+      f.consent(true);
+      assertEquals(await f.navigation.removeServer("remote"), true);
+      assertEquals(f.messages.length, 2);
+      assertEquals(f.drafts.current(key).input, "");
+    } finally {
+      f.stop();
+    }
+  });
+}
 for (const rejected of [false, true]) {
   Deno.test(`shell navigation later intent supersedes pending creation ${rejected ? "failure" : "success"}`, async () => {
     const f = fixture(), held = Promise.withResolvers<unknown>();
@@ -2260,6 +2297,76 @@ Deno.test("delete confirmation drops only successfully deleted family drafts and
     assertEquals(f.drafts.get("local/tstv1-other"), draft);
     assertEquals(f.location.hash, "#project/local/%2Fp");
     assertEquals(f.messages.length, 2);
+  } finally {
+    f.stop();
+  }
+});
+
+for (const change of ["edit", "new helper"]) {
+  Deno.test(`session deletion keeps a draft changed during confirmation: ${change}`, async () => {
+    const f = fixture();
+    const root = shellEntry("tstv1-selected");
+    const helper = shellEntry("tstv1-helper", "/p", root.id);
+    const other = shellEntry("tstv1-other");
+    const rootKey = client.sessionKey("local", root.id);
+    const helperKey = client.sessionKey("local", helper.id);
+    const write = (text: string) => ({ ...client.emptyDraft(), input: text });
+    try {
+      f.entries(
+        "local",
+        change === "edit" ? [root, helper, other] : [root, other],
+      );
+      await settled();
+      f.drafts.writer(rootKey)(write("This draft triggers confirmation"));
+      const held = Promise.withResolvers<boolean>();
+      f.consent(held.promise);
+      const removing = f.navigation.remove({
+        sidecarId: "local",
+        sessionID: root.id,
+      });
+      await settled();
+      assertEquals(f.messages, [
+        "Discard your unsent input for the sessions being deleted?",
+      ]);
+      if (change === "new helper") f.entries("local", [root, helper, other]);
+      f.drafts.writer(helperKey)(write("Written after the question opened"));
+      held.resolve(true);
+      assertEquals(await removing, false);
+      assertEquals(f.calls.some((call) => call[1] === "session.delete"), false);
+      assertEquals(
+        f.drafts.current(helperKey).input,
+        "Written after the question opened",
+      );
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("a draft written during native session deletion survives its completion", async () => {
+  const f = fixture();
+  const root = "tstv1-selected", key = client.sessionKey("local", root);
+  const write = (text: string) => ({ ...client.emptyDraft(), input: text });
+  try {
+    await settled();
+    f.drafts.writer(key)(write("Confirmed draft"));
+    const held = Promise.withResolvers<null>();
+    f.reply((_id, method) =>
+      method === "session.delete" ? held.promise : Promise.resolve(null)
+    );
+    const removing = f.navigation.remove({
+      sidecarId: "local",
+      sessionID: root,
+    });
+    await settled();
+    assertEquals(f.calls.some((call) => call[1] === "session.delete"), true);
+    f.drafts.writer(key)(write("Written while native deletion was pending"));
+    held.resolve(null);
+    assertEquals(await removing, true);
+    assertEquals(
+      f.drafts.current(key).input,
+      "Written while native deletion was pending",
+    );
   } finally {
     f.stop();
   }

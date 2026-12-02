@@ -925,15 +925,20 @@ export function createShellNavigation(o: {
         `Close "${entry.title}"? Its task will stay visible while it has known activity or an unseen finish. The session remains in Sessions and in the agent service.`,
       )
     ) return false;
-    const ids = disposition === "kept"
-      ? [target.sessionID]
-      : actions.familyEntries(target).map((entry) => entry.id);
+    const affected = () =>
+      disposition === "kept"
+        ? [target.sessionID]
+        : actions.familyEntries(target).map((entry) => entry.id);
+    const ids = affected();
     const keys = ids.map((id) => sessionKey(target.sidecarId, id));
     const shown = () =>
       session.state.selection?.sidecarId === target.sidecarId &&
       ids.includes(session.state.selection.sessionID);
     const discard = disposition === "dropped"
-      ? await guard.release({ draft: "dropped", keys })
+      ? await guard.release({
+        draft: "dropped",
+        keys: () => affected().map((id) => sessionKey(target.sidecarId, id)),
+      })
       : undefined;
     if (discard === false) return false;
     if (intent !== revision) return false;
@@ -946,9 +951,9 @@ export function createShellNavigation(o: {
       : undefined;
     const remaining = taskTab?.sessions.find((id) => !ids.includes(id));
     if (disposition === "dropped") {
+      if (!discard?.current()) return false;
       await actions.remove(target);
-      if (discard) discard();
-      for (const key of keys) o.drafts.drop(key);
+      discard.discard();
       if (shown()) guard.clear();
     }
     if (disposition === "kept" && !deleted()) {
@@ -1177,19 +1182,22 @@ export function createShellNavigation(o: {
     },
     async removeServer(id) {
       const revisionAtInvocation = revision;
-      const selected = session.state.selection;
-      const keys = new Set(o.drafts.serverKeys(id));
-      if (selected?.sidecarId === id) {
-        keys.add(sessionKey(id, selected.sessionID));
-      }
+      const keys = () => {
+        const selected = session.state.selection;
+        const keys = o.drafts.serverKeys(id);
+        if (selected?.sidecarId === id) {
+          keys.push(sessionKey(id, selected.sessionID));
+        }
+        return keys;
+      };
       const discard = await guard.release({
         draft: "dropped",
-        keys: [...keys],
+        keys,
         message: "Discard your unsent input before removing this server?",
       });
-      if (discard === false || revisionAtInvocation !== revision) return false;
-      // Consent names the captured scope, not drafts created while it was open.
-      if (o.drafts.serverKeys(id).some((key) => !keys.has(key))) return false;
+      if (!discard || revisionAtInvocation !== revision || !discard.current()) {
+        return false;
+      }
       // Settings can supersede the pending lookup without changing the URL.
       const hash = navigation.current()?.hash ?? "";
       const acceptedServer = (route(hash) ?? projectRoute(hash))?.sidecarId;
@@ -1202,8 +1210,7 @@ export function createShellNavigation(o: {
         return false;
       }
       resources.remove(id);
-      discard();
-      for (const key of keys) o.drafts.drop(key);
+      discard.discard();
       return true;
     },
     observeView(value) {
