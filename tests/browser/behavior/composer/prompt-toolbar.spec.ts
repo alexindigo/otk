@@ -185,6 +185,23 @@ test.describe("approved full toolbar", () => {
         "otk-dark",
       );
       await page.evaluate(() => document.fonts.ready);
+      const model = toolbar.getByRole("button", { name: /^Model:/ });
+      const provider = model.locator(".otk-composer-provider");
+      const modelName = model.locator(".otk-composer-model-name");
+      await expect(provider).toHaveText("Chosen provider");
+      await expect(modelName).toHaveText("Chosen model");
+      const weight = (label: typeof provider) =>
+        label.evaluate((node) => Number(getComputedStyle(node).fontWeight));
+      expect(await weight(modelName)).toBeGreaterThan(await weight(provider));
+      await expect(
+        toolbar.getByRole("button", { name: /^Agent:/ })
+          .locator(".otk-control-accessory svg"),
+      ).toBeVisible();
+      await expect(model.locator(".otk-control-accessory svg")).toBeVisible();
+      await expect(
+        toolbar.getByRole("button", { name: /^Variant:/ })
+          .locator(".otk-control-accessory svg"),
+      ).toBeVisible();
 
       const order = (hasSteer: boolean) => [
         "Auto-approve",
