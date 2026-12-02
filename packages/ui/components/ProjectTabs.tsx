@@ -32,6 +32,7 @@ import type {
 } from "@otk/protocol";
 import {
   type ClientTabs,
+  type ComposerCatalog,
   failureValue,
   type InboxTab,
   type MergedEntry,
@@ -86,7 +87,7 @@ export default function ProjectTabs(props: {
   entries?: MergedEntry[];
   currentEntry?(id: string): IndexEntry | undefined;
   inbox: InboxSnapshot;
-  catalog?: ModelCatalog;
+  catalog?: ComposerCatalog<ModelCatalog>;
   entry?: IndexEntry;
   eligible?(target: import("@otk/client").Selection): boolean;
   showCost?: boolean;
@@ -703,7 +704,9 @@ export default function ProjectTabs(props: {
                 title={meter().tokens === undefined
                   ? "Session cost"
                   : `${"Session context"}; latest reported context tokens; ${
-                    meter().limit === undefined
+                    meter().phase === "pending"
+                      ? "limit pending"
+                      : meter().limit === undefined
                       ? "context window unavailable"
                       : `${contextRange()}, ${
                         (meter().tokens! / meter().limit! * 100).toFixed(1)
@@ -712,6 +715,7 @@ export default function ProjectTabs(props: {
                 data-tokens={meter().tokens}
                 data-cost={shownCost()}
                 data-limit={meter().limit}
+                data-limit-phase={meter().phase}
               >
                 <Show when={meter().tokens !== undefined}>
                   <span>
@@ -722,18 +726,27 @@ export default function ProjectTabs(props: {
                       exactCount(meter().tokens!),
                     )}
                   </span>
-                  <Show when={meter().fraction !== undefined}>
-                    <span
-                      class="otk-context-bar"
-                      role="meter"
-                      aria-label="Context window used"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={meter().fraction! * 100}
-                      aria-valuetext={contextRange()}
-                    >
+                  <span
+                    class="otk-context-bar"
+                    role={meter().phase === "known" ? "meter" : undefined}
+                    aria-label={meter().phase === "known"
+                      ? "Context window used"
+                      : undefined}
+                    aria-valuemin={meter().phase === "known" ? 0 : undefined}
+                    aria-valuemax={meter().phase === "known" ? 100 : undefined}
+                    aria-valuenow={meter().fraction === undefined
+                      ? undefined
+                      : meter().fraction! * 100}
+                    aria-valuetext={meter().phase === "known"
+                      ? contextRange()
+                      : undefined}
+                  >
+                    <Show when={meter().fraction !== undefined}>
                       <span style={{ width: `${meter().fraction! * 100}%` }} />
-                    </span>
+                    </Show>
+                  </span>
+                  <Show when={meter().phase === "pending"}>
+                    <span>Limit pending</span>
                   </Show>
                 </Show>
                 <Show when={shownCost() !== undefined}>

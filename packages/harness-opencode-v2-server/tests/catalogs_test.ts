@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertFalse } from "@std/assert";
+import { type NativeReadLane, ReadAdmission } from "@otk/harness";
 import { modelCatalogCodec } from "@otk/protocol";
 import {
+  catalogReaders,
   mapAgents,
   mapCommands,
   mapConfig,
@@ -13,6 +15,7 @@ import {
   type NativeModel,
   type NativeProvider,
 } from "../catalog-readers.ts";
+import { V2Client } from "../client.ts";
 
 function model(id = "model", cost: NativeModel["cost"] = []): NativeModel {
   return {
@@ -52,6 +55,85 @@ const config: NativeConfig = [{ type: "directory", path: "/config" }, {
   },
 }];
 const zero = { input: 0, output: 0, cache: { read: 0, write: 0 } };
+
+Deno.test("V2 held model catalog does not block native digest source proof", async () => {
+  const admission = new ReadAdmission();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const lifetime = new AbortController();
+  const proof = new AbortController();
+  const lanes: (NativeReadLane | undefined)[] = [];
+  const nativeModel = model();
+  const location = { directory: "/catalog" };
+  const client = new V2Client(
+    { endpoint: { url: "http://127.0.0.1:42" }, version: "2.2.6", pid: 42 },
+    10000,
+    lifetime.signal,
+    async (input) => {
+      switch (new URL(String(input)).pathname) {
+        case "/api/model":
+          started.resolve();
+          await release.promise;
+          return Response.json({ location, data: [nativeModel] });
+        case "/api/provider":
+          return Response.json({ location, data: [provider] });
+        case "/api/model/default":
+          return Response.json({ location, data: nativeModel });
+        case "/api/config":
+          return Response.json(config);
+        case "/api/project":
+          return Response.json([]);
+        default:
+          throw new Error(`Unexpected native read: ${input}`);
+      }
+    },
+    (signal, lane) => {
+      lanes.push(lane);
+      return admission.acquire(signal, true, undefined, lane);
+    },
+  );
+  const reading = catalogReaders(() => client)["catalog.models"]!(
+    location,
+    lifetime.signal,
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      started.promise,
+      reading.then(() => {
+        throw new Error("Model catalog finished without a held native read");
+      }),
+    ]);
+    timer = setTimeout(
+      () => proof.abort(new Error("Source proof was blocked")),
+      5000,
+    );
+    // This is the default-lane project identity read used by digest source proof.
+    assertEquals(
+      await client.read(
+        (api) => api.project.list({ archived: true }, { signal: proof.signal }),
+        proof.signal,
+      ),
+      [],
+    );
+    release.resolve();
+    const catalog = await reading;
+    assertEquals(catalog.providers[0].models[0].contextLimit, 200000);
+    assertEquals(lanes, [
+      "isolated",
+      undefined,
+      "isolated",
+      "isolated",
+      "isolated",
+    ]);
+  } finally {
+    clearTimeout(timer);
+    release.resolve();
+    lifetime.abort();
+    await reading.catch(() => {});
+    await client.join();
+  }
+});
 
 Deno.test("V2 catalogs preserve IDs and allowlist metadata instead of native request/config bodies", () => {
   const agents = mapAgents(
