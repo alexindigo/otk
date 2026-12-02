@@ -7,7 +7,7 @@ import {
   viewByUrl,
   visibleOnScreen,
 } from "../../pages/sessions.ts";
-import { subagents } from "../../pages/crumbs.ts";
+import { crumbRow, subagents } from "../../pages/crumbs.ts";
 
 test.use({ profile: "contract-sessions-hierarchy" });
 test(
@@ -137,7 +137,13 @@ test("sessions.working-inventory-ends-but-undelivered-trail-retains-helpers", {
     });
   }
   await expect(crumb(helper)).toHaveCount(0);
-  await expect(crumb(nested)).toHaveCount(0);
+  // D101: delivery does not remove the explicitly opened nested helper.
+  await expect(crumb(nested)).toHaveCount(1);
+  await expect.poll(() =>
+    crumbRow(page).locator("[data-crumb]").evaluateAll((crumbs) =>
+      crumbs.map((node) => node.getAttribute("data-crumb"))
+    )
+  ).toEqual([root, nested]);
   // D91 retains only the explicitly opened nested helper after delivery.
   await expect(inventory).toHaveAccessibleName("Subagents: 1 opened");
   await expect(agent(helper)).toHaveCount(0);

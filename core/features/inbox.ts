@@ -1468,6 +1468,16 @@ export class InboxFeature implements FrameSource {
         await ctx.sessionDirectory(sessionID);
         return localWrite(ctx, (tx) => {
           s.seen.setOpened(principal, sessionID, opened, tx);
+          const request = ctx.execution?.key;
+          if (request) {
+            s.seen.db.afterCommit(tx, () => {
+              if (principal !== this.user) return;
+              this.#publication.opened({
+                sessionID,
+                request: { clientID: request.clientID, key: request.key },
+              });
+            });
+          }
           return opened;
         }, openedReceipt);
       },

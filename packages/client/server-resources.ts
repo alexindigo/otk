@@ -909,7 +909,7 @@ export function createServerResources(o: {
         input: () => tabInput(p),
         ...(taskNavigation && {
           navigation: route,
-          taskNavigation: () => route() && taskNavigation?.current(),
+          taskNavigation: (path) => route() && taskNavigation?.current(path),
         }),
         session: (sessionID) =>
           sidecars.connection(p.sidecarId).rpc.call("session.get", {
