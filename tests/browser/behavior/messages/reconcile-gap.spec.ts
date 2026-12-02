@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Message, ServerFrame } from "@otk/protocol";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -12,7 +13,7 @@ import {
 
 test.use({ profile: "messages-tools" });
 
-for (const witness of ["visible", "load", "failed"] as const) {
+for (const witness of ["visible", "load", "failed", "catchup"] as const) {
   test(`messages.reconcile-gap-${witness}`, {
     tag: ["@messages", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
@@ -83,6 +84,12 @@ for (const witness of ["visible", "load", "failed"] as const) {
       return false;
     }, { timeout: 15_000 }).toBe(true);
     await revealAcquired(page, `${turn} .otk-work-strip`);
+    const overlap = witness === "catchup"
+      ? await page.evaluate((id) =>
+        (globalThis as typeof globalThis & {
+          transcriptPublication: Map<string, Message>;
+        }).transcriptPublication.get(id), anchored)
+      : undefined;
     await fold.getByText("Work log", { exact: true }).click();
     await expect(fold).toHaveAttribute("aria-current", "true");
     await scrollTranscript(page, true);
@@ -251,6 +258,60 @@ for (const witness of ["visible", "load", "failed"] as const) {
     await stable();
     const height = await measure();
     if (witness === "visible") await shots("loading");
+    if (witness === "catchup") {
+      expect(overlap).toBeDefined();
+      const body = () =>
+        socket.held.find(({ frame }) =>
+          frame.t === "load.chunk" &&
+          !!(frame.data as { page?: unknown }).page
+        );
+      await expect.poll(() => !!body()).toBe(true);
+      const held = body()!;
+      const chunk = held.frame as unknown as Extract<
+        ServerFrame,
+        { t: "load.chunk" }
+      >;
+      if (chunk.data.kind !== "message-page" || !chunk.data.page) {
+        throw new Error("The bridge did not publish a message page");
+      }
+      const raw = chunk.data.page;
+      expect(raw.older).not.toBeNull();
+      expect(raw.items.map(({ id }) => id)).not.toContain(anchored);
+      const marker = "Catch-up updated the retained prompt.";
+      socket.held.splice(socket.held.indexOf(held), 1);
+      socket.fault({
+        ...chunk,
+        data: {
+          ...chunk.data,
+          page: {
+            ...raw,
+            catchup: [...raw.catchup, {
+              clock: raw.clock,
+              event: {
+                op: "message.upsert",
+                message: {
+                  ...overlap!,
+                  parts: [...overlap!.parts, {
+                    kind: "text",
+                    id: `${anchored}-catchup`,
+                    blocks: [{
+                      b: "paragraph",
+                      inline: [{ i: "text", text: marker }],
+                    }],
+                    synthetic: false,
+                  }],
+                } satisfies Message,
+              },
+            }],
+          },
+        },
+      });
+      await expect(pane.getByText(marker, { exact: true })).toBeAttached();
+      await expect(gap, "catch-up is not proof that the gap was read")
+        .toHaveCount(1);
+      await wheelTranscript(page, -8, fold);
+      before = await sample(true);
+    }
     socket.release();
     await expect(gap.getByText("Earlier messages not loaded", { exact: true }))
       .toBeVisible();
