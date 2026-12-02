@@ -28,10 +28,11 @@ Deno.test("the shared linkifier recognizes native session IDs without changing t
   for (const text of [`prefix_${id}`, `${id}Z`, "ses_not_an_id"]) {
     assertEquals(pathSegments(text, "prose"), [{ text }]);
   }
-  // Lexical recognition never asserts existence; an unresolved reference still
-  // carries the exact text the presenter must fall back to.
+  // Lexical recognition keeps the exact source independently of index admission.
   const unknown = "ses_000000000000UnknownSession";
-  assertEquals(pathSegments(unknown, "code")[0].text, unknown);
+  assertEquals(pathSegments(unknown, "code"), [
+    { text: unknown, mention: { raw: unknown, sessionID: unknown } },
+  ]);
   assertEquals(sessionMentionID(id, `opcv2-${id}`), `opcv2-${id}`);
   assertEquals(sessionMentionID(`opcv2-${id}`, `opcv1-${id}`), `opcv2-${id}`);
   assertEquals(sessionMentionID(unknown), undefined);

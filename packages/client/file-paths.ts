@@ -6,7 +6,10 @@ import {
   type PathSemantics,
   sessionIDQualifier,
 } from "@otk/protocol";
+import type { EntityStateStore } from "./entity-state.ts";
 import { formatBytes } from "./format.ts";
+import type { ServerResources } from "./server-resources.ts";
+import type { Selection } from "./session.ts";
 
 export type PathMention = {
   raw: string;
@@ -29,6 +32,51 @@ export function sessionMentionID(
   if (from && isSessionID(from)) {
     return from.slice(0, from.indexOf("-") + 1) + id;
   }
+}
+
+export interface SessionReference {
+  sourceID: string;
+  label: string;
+  target?: Selection;
+  known: boolean;
+  entities?: EntityStateStore;
+}
+
+/** Recognition establishes a reference; index admission only enriches it. */
+export function bindSessionReference(
+  mention: SessionMention,
+  from: { sidecarId?: string; sessionID?: string },
+  sources?: Partial<
+    Pick<ServerResources, "entry" | "entities" | "retainSessionReference">
+  >,
+): { read(): SessionReference; retain(): (() => void) | undefined } {
+  const sessionID = sessionMentionID(mention.sessionID, from.sessionID);
+  const target = sessionID
+    ? { sidecarId: from.sidecarId ?? "local", sessionID }
+    : undefined;
+  return {
+    read() {
+      const entry = target && sources?.entry?.(
+        target.sidecarId,
+        target.sessionID,
+      );
+      const known = entry && !entry.deleted ? entry : undefined;
+      return {
+        sourceID: mention.raw,
+        target,
+        known: !!known,
+        label: known?.title || mention.raw,
+        entities: known && target
+          ? sources?.entities?.(target.sidecarId)
+          : undefined,
+      };
+    },
+    retain: () =>
+      target && sources?.retainSessionReference?.(
+        target.sidecarId,
+        target.sessionID,
+      ),
+  };
 }
 
 export function textRuns(items: readonly Inline[]): readonly Inline[] {
