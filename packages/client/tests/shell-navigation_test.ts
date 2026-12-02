@@ -1306,6 +1306,7 @@ Deno.test("task selection with no owner destination lands on task home, not a ca
     );
     f.calls.length = 0;
     await f.navigation.selectTask(project, task.id);
+    await settled();
     assertEquals(f.calls.filter((call) => call[1] === "tasks.select"), [[
       "local",
       "tasks.select",
@@ -1316,6 +1317,124 @@ Deno.test("task selection with no owner destination lands on task home, not a ca
     assertEquals(tabs.state.selected, { kind: "task", id: task.id });
     assertEquals(tabs.state.sessionID, undefined);
     assertEquals(tabs.crumbs(), []);
+  } finally {
+    f.stop();
+  }
+});
+
+for (const transport of ["pending", "offline"] as const) {
+  Deno.test(`local navigation publishes before transport: ${transport}`, () => {
+    const f = fixture("");
+    const project = { sidecarId: "local", directory: "/p" };
+    const other = { ...project, directory: "/other" };
+    const row = shellEntry("tstv1-other");
+    const task = shellTask("target", [row.id]);
+    const entry = {
+      ...row,
+      hierarchy: projectSessionHierarchy([row], [task]).get(row.id)!,
+    };
+    const never = new Promise<never>(() => {});
+    try {
+      f.resources.receive("local", {
+        t: "inbox.snapshot",
+        generation: "local-navigation",
+        revision: 0,
+        summaryRevision: 0,
+        inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+      });
+      f.entries("local", [entry]);
+      const rpc = f.resources.sidecars.connection("local").rpc;
+      const call = rpc.call.bind(rpc);
+      rpc.call = (method, params, options) => {
+        if (method === "tasks.select") {
+          assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+          assertEquals(f.navigation.state.destinationLoad?.title, task.name);
+          assertEquals(f.session.state.selection, undefined);
+          return never;
+        }
+        if (method === "tasks.destination") {
+          assertEquals(f.session.state.selection?.sessionID, row.id);
+          return never;
+        }
+        return call(method, params, options);
+      };
+      f.resources.projectSession = (target) => {
+        assertEquals(f.navigation.state.project, target);
+        assertEquals(f.session.state.selection, undefined);
+        assertEquals(f.navigation.state.destinationLoad?.phase, "loading");
+        return never;
+      };
+      if (transport === "offline") {
+        f.servers.update((state) => state.list[0].status = "reconnecting");
+      }
+
+      void f.navigation.selectTask(project, task.id);
+      assertEquals(f.navigation.taskNavigation.follow(), {
+        ...project,
+        kind: "task",
+        taskID: task.id,
+      });
+      assertEquals(f.navigation.state.destinationLoad, {
+        title: task.name,
+        phase: "loading",
+      });
+      assertEquals(f.session.state.selection, undefined);
+
+      void f.navigation.openSessionInTask({
+        sidecarId: "local",
+        sessionID: row.id,
+      });
+      assertEquals(f.session.state.selection?.sessionID, row.id);
+      assertEquals(f.navigation.state.destinationLoad, undefined);
+
+      f.navigation.openProject(project); // Includes the same-project path.
+      assertEquals(f.session.state.selection, undefined);
+      assertEquals(f.navigation.state.project, project);
+      assertEquals(f.navigation.state.destinationLoad?.phase, "loading");
+
+      f.navigation.openAttention(other);
+      assertEquals(f.navigation.state.project, other);
+      assertEquals(f.navigation.state.destinationLoad?.phase, "loading");
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("a failed task lookup retains the selected destination and retries in place", async () => {
+  const f = fixture("");
+  const project = { sidecarId: "local", directory: "/p" };
+  const task = shellTask("pending", []);
+  let lookups = 0;
+  try {
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "retry-task",
+      revision: 0,
+      inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+    });
+    f.reply((_server, method) => {
+      if (method !== "tasks.select") return Promise.resolve(null);
+      return ++lookups === 1
+        ? Promise.reject(new Error("Lost task reply"))
+        : Promise.resolve({ task });
+    });
+    void f.navigation.selectTask(project, task.id);
+    const at = f.navigation.state.history.at;
+    await settled();
+    assertEquals(f.navigation.state.destinationLoad?.phase, "unavailable");
+    assertEquals(f.session.state.selection, undefined);
+    assertEquals(f.navigation.taskNavigation.follow(), {
+      ...project,
+      kind: "task",
+      taskID: task.id,
+    });
+    f.navigation.retryDestination();
+    assertEquals(f.navigation.state.destinationLoad?.phase, "loading");
+    await settled();
+    assertEquals(f.navigation.state.destinationLoad, undefined);
+    assertEquals(f.navigation.state.history.at, at);
+    assertEquals(lookups, 2);
   } finally {
     f.stop();
   }
@@ -1359,7 +1478,7 @@ Deno.test("an accepted helper route selects the owning task without changing its
   }
 });
 
-Deno.test("open commands settle on the accepted view or on supersession, never on the URL alone", async () => {
+Deno.test("open commands publish known views before the lookup and fence superseded completion", async () => {
   const f = fixture("");
   const row = shellEntry("tstv1-other");
   const target = { sidecarId: "local", sessionID: row.id };
@@ -1380,7 +1499,7 @@ Deno.test("open commands settle on the accepted view or on supersession, never o
     await settled();
     assertEquals(f.location.hash, "#/local/tstv1-other");
     assertEquals(observed, undefined);
-    assertEquals(f.session.state.selection, undefined);
+    assertEquals(f.session.state.selection, target);
     f.navigation.showSettings();
     assertEquals(await opening, false);
     held.resolve({
@@ -1388,8 +1507,55 @@ Deno.test("open commands settle on the accepted view or on supersession, never o
       hierarchy: projectSessionHierarchy([row], []).get(row.id)!,
     });
     await settled();
-    assertEquals(f.session.state.selection, undefined);
+    assertEquals(f.session.state.selection, target);
     assertEquals(f.navigation.state.pendingSelection, undefined);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("a locally accepted task session persists only project location fields before the destination reply", async () => {
+  const f = fixture("");
+  const row = shellEntry("tstv1-other");
+  const task = shellTask("location", [row.id]);
+  const hierarchy = projectSessionHierarchy([row], [task]).get(row.id)!;
+  const target = { sidecarId: "local", sessionID: row.id };
+  const held = Promise.withResolvers<TaskDestination>();
+  try {
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "task-location",
+      revision: 0,
+      inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+    });
+    f.entries("local", [{ ...row, hierarchy }]);
+    const rpc = f.resources.sidecars.connection("local").rpc;
+    const call = rpc.call.bind(rpc);
+    rpc.call = (method, params, options) =>
+      method === "tasks.destination"
+        ? held.promise as never
+        : call(method, params, options);
+
+    const opening = f.navigation.openSessionInTask(target);
+    assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+    f.navigation.observeView({
+      selected: f.session.state.selection,
+      directory: row.directory,
+      loading: true,
+      settings: false,
+      connected: true,
+      finish: 0,
+    });
+    await settled();
+    const writes = () => f.calls.filter((c) => c[1] === "layout.location");
+    const expected = [["local", "layout.location", {
+      ...target,
+      directory: task.directory,
+    }]];
+    assertEquals(writes(), expected);
+    held.resolve({ directory: row.directory, hierarchy, task });
+    assert(await opening);
+    assertEquals(writes(), expected);
   } finally {
     f.stop();
   }

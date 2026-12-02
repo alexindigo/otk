@@ -34,8 +34,14 @@ test("transport.created-before-index", {
       request.params?.sessionID === id
     );
   await expect.poll(heldDestination).toBeDefined();
-  await expectPrompt(input, seedDraft);
-  await expect(input).not.toBeEditable();
+  // Placement succeeded; unresolved metadata belongs to the new route, not
+  // the old conversation. Its draft is kept and checked after navigating back.
+  await expect(input).toHaveCount(0);
+  await expect(
+    page.getByRole("status", { name: "" }).filter({
+      hasText: "Loading...",
+    }).first(),
+  ).toBeVisible();
 
   // Replay only the destination's original frame; index delivery stays held.
   holdDestination = false;

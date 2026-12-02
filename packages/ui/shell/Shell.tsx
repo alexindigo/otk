@@ -83,6 +83,7 @@ import {
 import { registerServerCommands } from "./commands/server.ts";
 import { permissionNotificationDetail } from "../features/permission-notification.tsx";
 import { CommandProvider } from "../keyboard/context.tsx";
+import ActionButton from "../components/ActionButton.tsx";
 import { createShellState } from "../state/shell.ts";
 import { sidebarTime } from "../state/sidebar-time.ts";
 import { createPanelPresentation } from "../state/panel-presentation.ts";
@@ -598,6 +599,22 @@ export default function Shell(
       ? loadStatus()
       : "";
   };
+  const destinationLoad = navigation.destinationLoad;
+  onCleanup(commands.register({
+    id: "navigation.retry",
+    title: "Retry loading this destination",
+    description: "Try loading this destination again.",
+    category: "Navigation",
+    scope: "control",
+    enabled: () => destinationLoad()?.phase === "unavailable",
+    run: navigation.retryDestination,
+  }));
+  const retryDestination = commands.control("navigation.retry", undefined, {
+    target: { label: "Selected destination" },
+    shown: () => destinationLoad()?.phase !== "unavailable",
+    unshown: "The destination did not start loading.",
+    recovery: "Reconnect and try loading this destination again.",
+  });
   const projectProgress = (id: string) => {
     const progress = resources.progress(id);
     return progress.busy ? progress.text : "";
@@ -1153,7 +1170,10 @@ export default function Shell(
                               </>
                             )}
                           </Show>
-                          <Show when={pendingCreation()?.id} keyed>
+                          <Show
+                            when={!destinationLoad() && pendingCreation()?.id}
+                            keyed
+                          >
                             {(id) => {
                               // The composer ports can run during teardown.
                               // Their identity outlives this selection read.
@@ -1250,18 +1270,46 @@ export default function Shell(
                               );
                             }}
                           </Show>
+                          <Show when={destinationLoad()}>
+                            {(load) => (
+                              <div class="otk-welcome">
+                                <PaneState>
+                                  <PaneHero
+                                    context={load().context}
+                                    title={load().title}
+                                    signal={load().phase === "loading"
+                                      ? "loading"
+                                      : "rest"}
+                                    readout={load().phase === "loading"
+                                      ? load().context
+                                        ? "Loading sessions..."
+                                        : "Loading..."
+                                      : "Couldn't load this view."}
+                                  />
+                                  <Show when={load().phase === "unavailable"}>
+                                    <ActionButton
+                                      action={retryDestination}
+                                      class="otk-button"
+                                    >
+                                      Retry
+                                    </ActionButton>
+                                  </Show>
+                                </PaneState>
+                              </div>
+                            )}
+                          </Show>
                           <Show
-                            when={!navigation.taskNavigation.current()
-                              .pending && session.state.selection}
+                            when={!destinationLoad() && !pendingCreation() &&
+                              session.state.selection}
                             keyed
                             fallback={
                               <Show
-                                when={!navigation.taskNavigation.current()
-                                  .pending && project()}
+                                when={!destinationLoad() &&
+                                  !pendingCreation() && project()}
                                 fallback={
                                   <Show
-                                    when={!navigation.taskNavigation.current()
-                                      .pending}
+                                    when={!destinationLoad() &&
+                                      !pendingCreation()}
                                   >
                                     <div class="otk-welcome">
                                       <PaneState>
