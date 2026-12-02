@@ -162,6 +162,7 @@ export function sqlImageFacts(
 
 export async function apiImageAttachment(
   messages: Pick<Messages, "imageMessage" | "imageMedia">,
+  nativeVersion: string,
   input: ImageAttachmentInput,
   budget: number,
   signal: AbortSignal,
@@ -176,6 +177,13 @@ export async function apiImageAttachment(
   );
   signal.throwIfAborted();
   if (!message || message.id !== input.messageID) return [];
+  // Prove session, then message item, then its hash and matching bytes.
+  if ("sessionID" in message) {
+    if (message.sessionID !== ids.decode(input.sessionID)) return [];
+  } else if (nativeVersion !== "2.2.6") {
+    // Only the pinned stock GET proves ownership without returning sessionID.
+    return [];
+  }
   let item: Record<string, unknown>;
   if (key.tool === undefined && message.type === "user") {
     item = record(items(message.files)[key.ordinal]);
