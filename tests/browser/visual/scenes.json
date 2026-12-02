@@ -42,7 +42,8 @@
     "transcript-error",
     "settings-programs",
     "settings-execution",
-    "form-dock"
+    "form-dock",
+    "task-crumbs-opened"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -420,6 +421,8 @@
       "form-dock": [
         [372, 499, 736, 281]
       ]
-    }
+    },
+    "task-crumbs-opened@1280": { "task-crumbs": [[248, 52, 984, 35]] },
+    "task-crumbs-opened@600": { "task-crumbs": [[48, 52, 504, 35]] }
   }
 }
