@@ -290,7 +290,13 @@ test(
         await expect(runningReply(page)).toBeHidden();
         await shot(
           "task-crumbs",
-          ["task-crumbs", "task-strip", "sidebar", "right-rail"],
+          [
+            "task-crumbs",
+            "task-strip",
+            "sidebar",
+            "right-rail",
+            ...(width === 600 ? ["composer-toolbar" as const] : []),
+          ],
           async () => {
             if (width === 600) {
               await state.product("layout.patch", {
