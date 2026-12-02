@@ -16,7 +16,11 @@ import type { NavigationDefault } from "./navigation-default.ts";
 import { readExecution } from "../requests/policies.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
-import { markLayoutCommit } from "./layout-commits.ts";
+import {
+  expectedLayout,
+  markLayoutCommit,
+  requireLayoutRevision,
+} from "./layout-commits.ts";
 
 /** Field intents merge at the authoritative owner, never against view props. */
 export function register(
@@ -48,17 +52,29 @@ export function register(
       () => ({ resource: "layout" }),
       receipt,
     ),
-    params: (patch) => patch,
+    params: ({ expectedLayout: raw, ...patch }) => {
+      const revision = expectedLayout(raw);
+      const fields = SHELL_CHROME_FIELDS.filter((field) =>
+        Object.hasOwn(patch, field)
+      );
+      if (
+        revision && (fields.length !== 1 || Object.keys(patch).length !== 1)
+      ) {
+        throw new HarnessError("params", "Expected one guarded layout field");
+      }
+      return { patch, revision, fields };
+    },
     // No await between reading and saving: other gestures/tabs cannot interleave.
     // Prefs validates the complete result before persistence or broadcast.
-    handler: (ctx, patch) =>
+    handler: (ctx, { patch, revision, fields }) =>
       localWrite(
         ctx,
         (tx) => {
+          if (revision) requireLayoutRevision(prefs, fields[0], revision);
           markLayoutCommit(
             prefs,
             tx,
-            SHELL_CHROME_FIELDS.filter((field) => Object.hasOwn(patch, field)),
+            fields,
             ctx.execution?.key,
           );
           return prefs.set(

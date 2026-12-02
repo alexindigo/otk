@@ -212,6 +212,47 @@ Deno.test("reload carries mutation custody, not unresolved document demand", asy
   requests.stop();
 });
 
+Deno.test("D85 generic request checkpoints never replay feature-owned guarded layout choices", () => {
+  let bookmark: RememberedRequests | undefined;
+  const tracker = new RequestTracker({
+    send() {},
+    storage: { load: () => undefined, save: (value) => bookmark = value },
+  });
+  tracker.connect(fixtureRequests().window, 10);
+  const expectedLayout = { epoch: "prefs-epoch", order: 3 };
+  const guarded = [
+    tracker.capture("layout.patch", { rightCollapsed: true, expectedLayout }),
+    tracker.capture("layout.project", {
+      directory: "/project",
+      expectedLayout,
+    }),
+    tracker.capture("layout.tree", { kind: "task", expectedLayout }),
+  ];
+  const normal = tracker.start("layout.patch", { rightWidth: 340 });
+  const checkpoint = tracker.snapshot() as {
+    operations: { state: typeof normal.state }[];
+  };
+  assertEquals(bookmark?.operations.map(({ ref }) => ref.key), [
+    normal.state.ref.key,
+  ]);
+  assertEquals(checkpoint.operations.map(({ state }) => state.ref.key), [
+    normal.state.ref.key,
+  ]);
+  const restored = new RequestTracker({ send() {} });
+  restored.restore({
+    ...checkpoint,
+    operations: [
+      ...checkpoint.operations,
+      ...guarded.map(({ state }) => ({ state, params: { expectedLayout } })),
+    ],
+  });
+  assertEquals(restored.operations().map(({ state }) => state.ref.key), [
+    normal.state.ref.key,
+  ]);
+  tracker.stop();
+  restored.stop();
+});
+
 Deno.test("unreadable checkpoint leaves startup usable and blocks overwriting retained work", async () => {
   let writes = 0;
   const reload = createReload({

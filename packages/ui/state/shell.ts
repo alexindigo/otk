@@ -124,6 +124,17 @@ export function createShellState(
     factory: solidState,
     error: (error) => navigation.fail(error),
     reportOperation: o.reportOperation,
+    layoutStorage: {
+      key: `otk.pending-layout.v1:${o.api.href}`,
+      area: browserStorage("sessionStorage"),
+      diagnostic: (cause) =>
+        o.reportOperation(operationFailure(cause, {
+          facts: {
+            actionLabel: "Keeping layout choices across reload",
+            reason: errorMessage(cause),
+          },
+        })),
+    },
     openExecutionSettings: o.openExecutionSettings,
     retirePermissionActivityDisclosures: (id) =>
       disclosures.retire({ scope: permissionActivityDisclosureScope(id) }),

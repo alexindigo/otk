@@ -319,6 +319,7 @@ export function createServerResources(o: {
   error?: (error: unknown) => void;
   diagnostic?: (error: unknown) => void;
   reportOperation?: OperationReportPort;
+  layoutStorage?: Parameters<typeof createShellLayout>[0]["storage"];
   openExecutionSettings?(
     target: ProjectSelection & { projectID: string },
   ): void | Promise<void>;
@@ -332,14 +333,28 @@ export function createServerResources(o: {
   const factory = o.factory ?? createState;
   const shellLayout = createShellLayout({
     factory,
+    storage: o.layoutStorage,
+    failed: o.reportOperation && ((cause, retry) => {
+      const retire = o.reportOperation?.(operationFailure(cause, {
+        facts: { actionLabel: "Saving layout", reason: "Layout not saved" },
+        recover: {
+          label: "Retry",
+          run: () => {
+            retire?.();
+            return retry();
+          },
+        },
+      }));
+    }),
     intent: () => sidecars.connection(LOCAL_SIDECAR).rpc.intent(),
-    persist: (patch, intent) => {
+    persist: (patch, intent, expectedLayout, choice) => {
       if (stopped) throw new RequestReleased("Shell layout owner stopped");
       return sidecars.connection(LOCAL_SIDECAR).rpc.call(
         "layout.patch",
-        patch,
+        expectedLayout ? { ...patch, expectedLayout } : patch,
         {
           intent,
+          ...(expectedLayout ? { choice, presentation: "feature-owned" } : {}),
         },
       );
     },
