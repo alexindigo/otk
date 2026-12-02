@@ -220,6 +220,7 @@ export function registerComposerPickers(prompt: PromptRegistry): void {
       const modelTrigger = () => (
         <ModelLabel
           class="otk-picker-label"
+          emphasis
           provider={selection().model.providerName}
           name={selection().model.name}
         />

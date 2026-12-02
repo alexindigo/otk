@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { randomID } from "@otk/protocol";
+import { preserveFailure, randomID } from "@otk/protocol";
 import type {
   CatalogChunk,
   CatalogChunkKinds,
@@ -9,6 +9,7 @@ import type {
   CatalogValue,
   DirectoryCatalog,
   DirectoryCatalogKinds,
+  PublicFailure,
   ServerFrame,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
@@ -16,6 +17,7 @@ import type { CatalogOwner, CatalogState } from "./catalog-resource.ts";
 import { presentFailure } from "./failure-features.ts";
 export interface DirectoryCatalogState {
   catalog?: DirectoryCatalog;
+  watchFailure?: PublicFailure;
 }
 export interface DirectoryCatalogLease {
   readonly state: DirectoryCatalogState;
@@ -264,6 +266,7 @@ export function createDirectoryCatalogs(o: {
   };
   const watch = (r: Resource) => {
     const at = ++r.version;
+    r.current.watchFailure = undefined;
     r.controller.abort();
     r.controller = new AbortController();
     const demands = [...r.demands].map(([kind, value]) =>
@@ -280,7 +283,16 @@ export function createDirectoryCatalogs(o: {
       if (r.alive && at === r.version) install(r, value);
     })
       .catch((cause) => {
-        if (r.alive && at === r.version) o.diagnostic?.(cause);
+        if (!r.alive || at !== r.version) return;
+        r.current.watchFailure = preserveFailure(cause, {
+          code: "native.unavailable",
+          diagnosticID: randomID(),
+          retry: "same-intent",
+        });
+        r.notify();
+        o.diagnostic?.(cause);
+      }).finally(() => {
+        if (at === r.version) r.work = undefined;
       });
     for (const intent of ["warm", "consumer"] as const) {
       const kinds = demands.filter(([, value]) => value === intent).map((
@@ -303,6 +315,7 @@ export function createDirectoryCatalogs(o: {
     r.watch = undefined;
     r.staging.clear();
     r.current.catalog = undefined;
+    r.current.watchFailure = undefined;
     r.notify();
     resources.delete(r.directory);
   };
@@ -374,6 +387,10 @@ export function createDirectoryCatalogs(o: {
             void store.state.revision;
             return current.catalog;
           },
+          get watchFailure() {
+            void store.state.revision;
+            return current.watchFailure;
+          },
         };
         r = {
           directory,
@@ -441,6 +458,17 @@ export function createDirectoryCatalogs(o: {
           });
         });
       };
+      const retry = async (kind?: keyof DirectoryCatalogKinds) => {
+        if (!alive || !resource.alive) return;
+        if (resource.current.watchFailure) {
+          // Without a watch, refresh cannot publish a replacement to borrowers.
+          watch(resource);
+          resource.notify();
+        } else if (!resource.work) {
+          await refresh(resource, kind === undefined ? undefined : [kind]);
+        }
+        await ready(kind);
+      };
       const lease: DirectoryCatalogLease = {
         state: resource.state,
         subscribe,
@@ -468,7 +496,7 @@ export function createDirectoryCatalogs(o: {
         },
         warm: (kinds) =>
           alive ? demand(resource, kinds, "warm") : Promise.resolve(),
-        refresh: () => alive ? refresh(resource) : Promise.resolve(),
+        refresh: () => retry(),
         view<K extends keyof DirectoryCatalogKinds>(
           kind: K,
           project?: (
@@ -476,26 +504,26 @@ export function createDirectoryCatalogs(o: {
           ) => DirectoryCatalogKinds[K],
         ): CatalogOwner<DirectoryCatalogKinds[K]> {
           const state = (): CatalogState<DirectoryCatalogKinds[K]> => {
-            const current = lease.state.catalog?.values[kind];
-            if (!current) {
-              return {
-                tag: !lease.state.catalog &&
-                    (kind === "agents" || kind === "models") &&
-                    o.supportsChoice?.(kind)
-                  ? "first-loading"
-                  : "unsupported",
-              };
+            const { catalog, watchFailure } = lease.state;
+            const current = catalog?.values[kind];
+            const supported = current !== undefined || (!catalog &&
+              (kind === "agents" || kind === "models") &&
+              o.supportsChoice?.(kind));
+            if (!supported) return { tag: "unsupported" };
+            if (!current && !watchFailure) {
+              return { tag: "first-loading" };
             }
-            const value = current.value === undefined
+            const value = current?.value === undefined
               ? undefined
               : project
               ? project(current.value)
               : current.value;
-            if (current.state === "unavailable") {
+            if (watchFailure || current?.state === "unavailable") {
+              const failure = watchFailure ?? current?.failure;
               return {
                 tag: "failed",
                 cause: presentFailure({
-                  ...(current.failure ?? {
+                  ...(failure ?? {
                     code: "native.unavailable",
                     diagnosticID: randomID(),
                     retry: "same-intent",
@@ -503,7 +531,7 @@ export function createDirectoryCatalogs(o: {
                   facts: {
                     actionLabel: `Loading ${kind}`,
                     target: { directory: resource.directory },
-                    ...current.failure?.facts,
+                    ...failure?.facts,
                   },
                 }),
                 ...(value === undefined ? {} : { value }),
@@ -511,7 +539,7 @@ export function createDirectoryCatalogs(o: {
             }
             if (value === undefined) return { tag: "first-loading" };
             return {
-              tag: current.state === "ready" ? "ready" : "refreshing",
+              tag: current?.state === "ready" ? "ready" : "refreshing",
               value,
             };
           };
@@ -525,11 +553,7 @@ export function createDirectoryCatalogs(o: {
               await ready(kind);
               return state();
             },
-            refresh: async () => {
-              if (!alive) return;
-              await refresh(resource, [kind]);
-              await ready(kind);
-            },
+            refresh: () => retry(kind),
             dispose() {},
           };
         },
