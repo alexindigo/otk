@@ -419,12 +419,32 @@ export async function desktopScene(
     case "panel-sessions":
       return await shot({ "right-panel": panel }, async () => {
         await openPanel();
-        await expect(panel.getByText("Release review", { exact: true }))
+        const sessions = panel.getByRole("navigation", {
+          name: "Project sessions",
+          exact: true,
+        });
+        const tree = sessions.getByRole("list", {
+          name: "Task groups and sessions",
+          exact: true,
+        });
+        await expect(tree.getByText("Release review", { exact: true }))
           .toBeVisible();
         await expect(
-          panel.getByText("Review release evidence", { exact: true }),
+          tree.getByText("Review release evidence", { exact: true }),
         )
           .toBeVisible();
+        // Task rows can paint while the list is loading, and a row's title
+        // can still be a placeholder while its session facts arrive.
+        await expect(tree.getByRole("button", {
+          name: /^Confirm the composer layout(?:,|$)/,
+        })).toBeVisible();
+        await expect(tree.getByRole("button", {
+          name: /^Check the nightly build(?:,|$)/,
+        })).toBeVisible();
+        // The panel's aria-busy also includes background summary indexing.
+        await expect(
+          sessions.locator(".otk-session-loading-slot").getByRole("status"),
+        ).toHaveCount(0);
         await blur();
       });
     case "panel-timeline":
