@@ -132,7 +132,7 @@ export function createShellState(
   const { sidecars, entry } = resources;
   const listScopes = createListScopes(solidState);
   const toggles = createToggles(resources.setPreference);
-  const layout = () => toggles.state.prefs.shellLayout;
+  const layout = resources.shellLayout;
   const expanded = (collapsed: boolean | undefined) =>
     collapsed === undefined ? undefined : !collapsed;
   const treeStore = (kind: SessionTreeKind): DurableStore => ({
