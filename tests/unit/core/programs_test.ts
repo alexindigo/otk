@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertObjectMatch, assertRejects, assertThrows } from "@std/assert";
 import { entityKey, type ExecutionState } from "@otk/protocol";
 import {
   OtkDb,
@@ -61,6 +61,65 @@ async function setup(runtime?: ProgramContainerRuntime) {
 
 const other = { kind: "other", id: "other" } as const;
 const mode = ["inherit", "host", "container"] as const;
+
+test("execution publishes owner kind even when the explicit setting equals its default", async () => {
+  const { programs, store, a, b, close } = await setup();
+  try {
+    const program = {
+      kind: "program",
+      id: programs.create("u", { name: "Work", projects: [a, b] }),
+    } as const;
+    const project = { kind: "project", id: a } as const;
+    const target = (id: string) => programs.frame("u").execution!.find(
+      (entry) => entry.scope.kind === "project" && entry.scope.id === id,
+    )!;
+    assertObjectMatch(target(a), { targetKind: "host-default" });
+    store.policies.setExecution(project, { mode: "host" });
+    assertObjectMatch(target(a), { targetKind: "host-custom" });
+    const choice = { mode: "container", template: "debian" } as const;
+    store.policies.setExecution(program, choice);
+    store.policies.setExecution(project, choice);
+    assertObjectMatch(target(a), { targetKind: "container-custom" });
+    assertObjectMatch(target(b), { targetKind: "container-default" });
+  } finally {
+    close();
+  }
+});
+
+test("execution profile publications follow lifecycle and retain old containers after a policy change", async () => {
+  const harness = stub();
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, harness);
+  const runtime = new ProgramContainerRuntime("debian", [{
+    name: "debian", label: "Debian", network: "host", opencode: "2.2.6", mounts: [],
+  }], undefined, () => Promise.reject(new Error("Must not start a container")));
+  const { programs, store, a, close } = await setup(runtime);
+  try {
+    const scope = {
+      kind: "program",
+      id: programs.create("u", { name: "Work", projects: [a] }),
+    } as const;
+    const frame = () => programs.frame("u");
+    store.policies.setExecution(scope, { mode: "container", template: "debian" });
+    assertObjectMatch(frame(), {
+      profiles: [{ templateLabel: "Debian", status: "not-started", scopes: [scope] }],
+    });
+    const instance = instances.add({ id: "p-work", kind: "stub" }, stub());
+    runtime.add({
+      instance, scope, template: "debian", generation: 1,
+      lifecycle: { startContainer: async () => {}, stopContainer: async () => {} },
+    });
+    runtime.publishStatus("p-work", "running");
+    assertObjectMatch(frame(), {
+      profiles: [{ key: "p-work", status: "running", scopes: [scope] }],
+    });
+    store.policies.setExecution(scope, { mode: "host" });
+    assertObjectMatch(frame(), {
+      profiles: [{ key: "p-work", status: "running", scopes: [] }],
+    });
+  } finally {
+    close();
+  }
+});
 
 test("execution publishes the full project, program and Other precedence matrix", async () => {
   const { programs, order, db, a, b, close } = await setup();
@@ -249,6 +308,8 @@ test("project retirement keeps the survivor's execution and reports the discarde
       t: "execution.conflict",
       survivor: a,
       retired: b,
+      survivorName: "a",
+      retiredName: "b",
       directory: "/a",
       kept: { mode: "host" },
       discarded: { mode: "container", template: "work" },
@@ -295,7 +356,7 @@ test("Other's container setting is server-scoped and independent of the running 
       container: true,
       template: "debian",
     });
-    assertEquals(await rpc.dispatch("execution.get", { scope: other }), {
+    assertObjectMatch(await rpc.dispatch("execution.get", { scope: other }) as ExecutionState, {
       scope: other,
       setting: { mode: "container", template: "debian" },
       desired: { mode: "container", scope: other, template: "debian" },
