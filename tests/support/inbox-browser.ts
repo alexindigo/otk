@@ -21,6 +21,7 @@ export async function inboxBrowserFixture(
     capabilities: Capabilities;
     seed(entries: IndexEntry[]): void;
     now(): number;
+    environment?: Readonly<Record<string, string>>;
     programContainers?:
       import("../../core/features/program-container-runtime.ts").ProgramContainerRuntime;
   },
@@ -241,6 +242,7 @@ export async function inboxBrowserFixture(
     ),
     staticRoot,
     {
+      environment: setup?.environment,
       programContainers: setup?.programContainers,
       upgrades: [{
         owner: id,

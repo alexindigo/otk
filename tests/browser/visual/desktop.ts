@@ -316,6 +316,10 @@ export async function desktopScenes(
         ),
       ).toBeVisible();
       await blur();
+      expect(
+        await page.getByRole("img", { name: /^Running in terminal/ }).count(),
+        "The canonical terminal must not publish a foreground dependency",
+      ).toBe(0);
     });
     const terminal = page.getByRole("region", {
       name: "Terminal",
