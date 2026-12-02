@@ -413,7 +413,12 @@ export async function desktopScenes(
     await freshPage();
     await shot(
       "transcript-running",
-      { transcript: reviewTranscript() },
+      {
+        transcript: reviewTranscript(),
+        "composer-toolbar": page.locator(
+          ".otk-prompt:not([hidden] *) .otk-prompt-actions",
+        ),
+      },
       async () => {
         await act("succeed");
         await openReview();
