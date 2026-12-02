@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -61,7 +62,7 @@ test("visual.markdown-tables-wrap-words-and-scroll-in-the-reply", {
         deviceScaleFactor: zoom,
         mobile: false,
       });
-      await state.product("prefs.set", { key: "textSize", value: textSize });
+      await setTextSize(state, page, textSize);
       await expect.poll(() =>
         page.evaluate(() => [
           innerWidth,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { readableLabel, sidebarGeometry } from "./sidebar-geometry.ts";
 import { expect } from "../../fixtures/evidence.ts";
@@ -30,7 +31,7 @@ async function sweep(
   await page.setViewportSize({ width: 1280, height: 860 });
   for (const width of [200, 298]) {
     for (const scale of ["100", "125"]) {
-      await state.product("prefs.set", { key: "textSize", value: scale });
+      await setTextSize(state, page, scale);
       await state.product("layout.patch", {
         leftWidth: width,
         leftCollapsed: false,
@@ -63,7 +64,7 @@ async function sweep(
       }
     }
   }
-  await state.product("prefs.set", { key: "textSize", value: "125" });
+  await setTextSize(state, page, "125");
   await state.product("layout.patch", {
     leftCollapsed: true,
     rightCollapsed: true,
@@ -183,7 +184,7 @@ test.describe("composer", () => {
     const facts: unknown[] = [];
     for (const [vw, scale] of [[1280, "100"], [900, "125"]] as const) {
       await page.setViewportSize({ width: vw, height: 800 });
-      await state.product("prefs.set", { key: "textSize", value: scale });
+      await setTextSize(state, page, scale);
       if (vw === 900) {
         // D74 / WL3: inspect live composer controls, not ones left inert
         // underneath the right-panel sheet.

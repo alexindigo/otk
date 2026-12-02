@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -274,7 +275,7 @@ test("visual.row-title-min", { tag: ["@visual", "@isolated"] }, async (
     await expect(rail).toHaveCSS("width", `${width}px`);
   };
   for (const scale of ["125", "100"]) {
-    await state.product("prefs.set", { key: "textSize", value: scale });
+    await setTextSize(state, page, scale);
     await expect(page.locator("html")).toHaveCSS(
       "--otk-scale",
       scale === "125" ? "1.25" : "1",
@@ -329,7 +330,7 @@ test("visual.row-title-min", { tag: ["@visual", "@isolated"] }, async (
       }
     }
   }
-  await state.product("prefs.set", { key: "textSize", value: "125" });
+  await setTextSize(state, page, "125");
   await expect(page.locator("html")).toHaveCSS("--otk-scale", "1.25");
   await page.locator('[data-panel-view="timeline"]').click();
   const timeline = page.locator(".otk-timeline-row");
@@ -408,7 +409,7 @@ test(
     info,
   ) => {
     await page.setViewportSize({ width: 900, height: 800 });
-    await state.product("prefs.set", { key: "textSize", value: "125" });
+    await setTextSize(state, page, "125");
     await state.product("layout.patch", { leftWidth: 248, rightWidth: 300 });
     const session = await seed(state, "Prepare facade rollout");
     // The session crumb and selected task tab have distinct owners (D92 / 2.139).

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { promptBox } from "../../support/prompt.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
@@ -323,7 +324,7 @@ test(
     });
     await jump.click();
     await bottom();
-    await state.product("prefs.set", { key: "textSize", value: "125" });
+    await setTextSize(state, page, "125");
     await expect(page.locator("html")).toHaveCSS("--otk-scale", "1.25");
     await bottom();
     await tailGap();

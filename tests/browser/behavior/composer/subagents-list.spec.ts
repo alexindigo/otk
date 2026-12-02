@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -19,9 +20,12 @@ const themes = [["otk-dark", "dark"], ["otk-light", "linen"], [
 const lineSelector = ".otk-composer-activity-line";
 const dropdown =
   '.otk-popover-panel:popover-open:has([role="menu"][aria-label="Subagents"])';
-const settings = async (state: Parameters<typeof openSession>[0]) => {
+const settings = async (
+  state: Parameters<typeof openSession>[0],
+  page: Parameters<typeof openSession>[1],
+) => {
   await state.product("prefs.set", { key: "notify.toast", value: false });
-  await state.product("prefs.set", { key: "textSize", value: "125" });
+  await setTextSize(state, page, "125");
   await state.product("prefs.set", { key: "theme", value: "otk-dark" });
 };
 
@@ -212,7 +216,7 @@ test(
   tags,
   async ({ isolatedState: state, page }, info) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await settings(state);
+    await settings(state, page);
     await openTask(state, page);
     const pill = page.locator(".otk-subagents-trigger");
     await expect(pill).toBeVisible();
@@ -301,7 +305,7 @@ test(
   tags,
   async ({ isolatedState: state, page }, info) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await settings(state);
+    await settings(state, page);
     await openTask(state, page);
     // The supplied terminals are seconds old. Read these same clocks two
     // minutes later to exercise a numeric age and the fixed suffix slot.
@@ -439,7 +443,7 @@ test(
   tags,
   async ({ isolatedState: state, page }, info) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await settings(state);
+    await settings(state, page);
     await openTask(state, page);
     await expect(page.locator("html")).toHaveCSS("--otk-scale", "1.25");
     const trigger = page.locator(".otk-subagents-trigger");
@@ -524,7 +528,7 @@ test(
   tags,
   async ({ isolatedState: state, page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await settings(state);
+    await settings(state, page);
     await openTask(state, page);
     await page.locator(".otk-subagents-trigger").click();
     const menu = page.getByRole("menu", { name: "Subagents", exact: true });
