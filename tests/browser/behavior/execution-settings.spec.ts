@@ -1,9 +1,51 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { ProjectOrderFrame } from "@otk/protocol";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
 
 test.use({ profile: "messages-private-home" });
+
+test("settings.execution-merge-opens-surviving-project", {
+  tag: ["@menus", "@sessions"],
+}, async ({ isolatedState: state, page }) => {
+  const { session } = await state.product("tasks.createSession", {
+    directory: state.directory,
+  });
+  const stream = await wire(page);
+  await openSession(state, page, session.id);
+  const order = stream.received.filter(({ t }) => t === "projects.order").at(
+    -1,
+  ) as ProjectOrderFrame | undefined;
+  expect(order).toBeDefined();
+  const project = order!.projects.find(({ directories }) =>
+    directories.includes(state.directory)
+  )!;
+  stream.fault({
+    t: "execution.conflict",
+    survivor: project.id,
+    retired: "retired-fixture-project",
+    directory: state.directory,
+    survivorName: "Active project",
+    retiredName: "Retired project",
+    kept: { mode: "inherit" },
+    discarded: { mode: "host" },
+  });
+  const toast = page.locator(".otk-toast").filter({
+    hasText: "Merged Retired project into Active project",
+  });
+  await expect(toast).toHaveCount(1);
+  await toast.getByRole("button", { name: "Project settings", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", { name: /^Project settings:/ });
+  await expect(dialog.getByRole("region", { name: "Execution", exact: true }))
+    .toBeVisible();
+  await expect(
+    dialog.getByRole("button", {
+      name: /^New sessions run on: Same as program/,
+    }),
+  ).toBeVisible();
+});
 
 test(
   "settings.project-execution-draft",

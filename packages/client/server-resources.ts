@@ -156,7 +156,7 @@ export interface ServerResources {
     options: { signal?: AbortSignal; reportOperation?: OperationReportPort },
   ): Promise<ProjectEditor>;
   projectExecution(
-    target: ProjectSelection & { label: string },
+    target: ProjectSelection & { label: string; projectID?: string },
   ): ExecutionEditor | undefined;
   executionOwner(
     sidecarId: string,
@@ -316,6 +316,9 @@ export function createServerResources(o: {
   error?: (error: unknown) => void;
   diagnostic?: (error: unknown) => void;
   reportOperation?: OperationReportPort;
+  openExecutionSettings?(
+    target: ProjectSelection & { projectID: string },
+  ): void | Promise<void>;
   retirePermissionActivityDisclosures?(sidecarId: string): void;
   /** One release input for catalog warm-up. Until decision 30, acquisition is page-ready. */
   pageReady?: (
@@ -337,7 +340,14 @@ export function createServerResources(o: {
     if (!replica) {
       programReplicas.set(
         id,
-        replica = createPrograms(factory, o.reportOperation, id),
+        replica = createPrograms(
+          factory,
+          o.reportOperation,
+          id,
+          o.openExecutionSettings &&
+            ((target) =>
+              o.openExecutionSettings!({ sidecarId: id, ...target })),
+        ),
       );
     }
     return replica;
@@ -968,13 +978,14 @@ export function createServerResources(o: {
         directory ? projectOrder(sidecarId).slot(directory)?.id : undefined,
       );
     },
-    projectExecution({ sidecarId, directory, label }) {
+    projectExecution({ sidecarId, directory, label, projectID: expected }) {
       const replica = programs(sidecarId);
       const order = projectOrder(sidecarId);
       const liveID = () => order.slot(directory)?.id;
       const projectID = liveID();
       if (
-        !projectID || !replica.containerSettings?.livePlacement ||
+        !projectID || expected && projectID !== expected ||
+        !replica.containerSettings?.livePlacement ||
         !replica.effective(projectID)
       ) return;
       return createExecutionEditor({
