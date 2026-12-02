@@ -7,3 +7,21 @@ export function tooltip(text?: string, preview = false) {
     "data-otk-tooltip": text ? (preview ? "preview" : "action") : undefined,
   } as const;
 }
+
+export interface HelpFacts {
+  name: string;
+  details: string;
+  source?: string;
+}
+
+/** Read-only facts use the same passive help admission as action help. */
+export function factHelp(facts: HelpFacts) {
+  return {
+    "aria-label": [facts.name, facts.details, facts.source].filter(Boolean)
+      .join("\n"),
+    "data-otk-tooltip": "facts",
+    "data-otk-help-name": facts.name,
+    "data-otk-help-details": facts.details,
+    "data-otk-help-source": facts.source,
+  } as const;
+}

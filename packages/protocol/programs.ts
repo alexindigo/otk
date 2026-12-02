@@ -33,16 +33,58 @@ export type DesiredExecution =
   | { mode: "container"; scope: ExecutionScope; template: string };
 
 export type ExecutionSet = { scope: ExecutionScope } & ExecutionSetting;
+export type ExecutionOwnerKind =
+  | "host-default"
+  | "host-custom"
+  | "container-default"
+  | "container-custom";
+
+/** Placement provenance. This does not track later setting changes. */
+export interface ExecutionOwner {
+  kind: ExecutionOwnerKind;
+  source: string;
+}
+
 export interface ExecutionState {
   scope: ExecutionScope;
   setting: ExecutionSetting;
   desired: DesiredExecution;
+  targetKind?: ExecutionOwnerKind;
+  targetOwner?: ExecutionOwner;
+  targetProfile?: string;
+  /** Live roots placed explicitly on Host in this canonical project. */
+  explicitHostSessions?: number;
+  parentScope?: ExecutionScope;
+  label?: string;
+  directory?: string;
+}
+
+export type ExecutionProfileStatus =
+  | Exclude<ProgramContainerStatus, "restarting">
+  | "reconnecting";
+
+export interface ExecutionProfile {
+  key: string;
+  instance?: string;
+  label: string;
+  template: string;
+  templateLabel: string;
+  scope: ExecutionScope;
+  scopes: readonly ExecutionScope[];
+  status: ExecutionProfileStatus;
+  sessions: number;
+  projectSessions?: Readonly<Record<string, number>>;
+  fact?: string;
+  failure?: import("./requests.ts").PublicFailure;
+  controls: boolean;
 }
 
 export interface ExecutionConflict {
   t: "execution.conflict";
   survivor: string;
   retired: string;
+  survivorName?: string;
+  retiredName?: string;
   directory: string;
   kept: ExecutionSetting;
   discarded: ExecutionSetting;
@@ -96,6 +138,7 @@ export interface ProgramsFrame {
   members: Record<string, ProgramMembership>;
   containerSettings?: ProgramContainerSettings;
   execution?: readonly ExecutionState[];
+  profiles?: readonly ExecutionProfile[];
 }
 export interface ProgramCreate {
   name: string;
