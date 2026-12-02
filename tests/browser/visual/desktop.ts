@@ -300,9 +300,10 @@ export async function desktopScenes(
       await expect(viewport).toBeVisible();
       await expect.poll(() => terminalText(page)).not.toBe("Terminal output");
       await viewport.click();
-      // Never paint the allocated directory, hostname, app startup files or cursor blink.
+      // Clear startup output and set a stable title and prompt with shell
+      // builtins only. A foreground child enters real dependency tracking.
       await page.keyboard.type(
-        "unset PROMPT_COMMAND; PS1='review$ '; clear; printf '\\033]2;Release checks\\007PASS  Release checks\\nPASS  Panel navigation\\n'",
+        "unset PROMPT_COMMAND; PS1='review$ '; builtin printf '\\033[H\\033[2J\\033[3J\\033]2;Release checks\\007PASS  Release checks\\nPASS  Panel navigation\\n'",
       );
       await page.keyboard.press("Enter");
       await expect.poll(() => terminalText(page)).toContain(
