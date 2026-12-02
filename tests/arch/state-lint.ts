@@ -10,6 +10,7 @@ import { catalogAdmission } from "./state-lint-catalog.ts";
 import { taskNavigationContract } from "./state-lint-task-navigation.ts";
 import { sessionOwnerVerdicts } from "./state-lint-owner-verdict.ts";
 import { statusCopy } from "./state-lint-status-copy.ts";
+import { releaseOutcomes } from "./state-lint-action-outcome.ts";
 import {
   helpAdmission,
   interactionRow,
@@ -48,6 +49,7 @@ const rules = {
   S18: "one-captured-task-intent",
   S19: "bind-owner-verdict",
   S20: "status-copy-has-subject",
+  S21: "no-silent-action-refusal",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -902,6 +904,17 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
         operation,
         owner: "task navigation",
       }));
+    releaseOutcomes(file, (node, operation) =>
+      findings.push({
+        path: file.path,
+        line: node.loc!.start.line,
+        column: node.loc!.start.column + 1,
+        rule: "S21",
+        message:
+          "Publish refused actions with a reason through the release owner.",
+        operation,
+        owner: "shell navigation",
+      }));
     return findings;
   }).sort((
     a,
@@ -966,6 +979,7 @@ export function report(
     S18: 0,
     S19: 0,
     S20: 0,
+    S21: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -1019,6 +1033,7 @@ export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
       rule === "S13" || rule === "S14" || rule === "S15" || rule === "S16" ||
       rule === "S17" || rule === "S18" || rule === "S19" || rule === "S20" ||
+      rule === "S21" ||
       rule !== "S10" && current === "fail"
     )
     ? 1
