@@ -27,6 +27,9 @@ interface Range {
   links: Map<MessageCursor | undefined, PageLink>;
   next: Frontier;
   ids: Map<string, Position>;
+  // Acquired from a raw page or uninterrupted live delivery. Replayed bodies
+  // may be retained in ids without witnessing page overlap.
+  overlapIDs: Set<string>;
   observed: Set<string>;
 }
 
@@ -61,7 +64,11 @@ function install(
   };
   range.links.set(before, link);
   range.next = older;
-  for (const message of messages) range.ids.set(message.id, position(message));
+  for (const message of messages) {
+    range.ids.set(message.id, position(message));
+    range.overlapIDs.add(message.id);
+  }
+  return link;
 }
 
 function newest(messages: readonly Message[]): Range {
@@ -69,6 +76,7 @@ function newest(messages: readonly Message[]): Range {
     key: `range:${messages.at(-1)?.id ?? ""}`,
     links: new Map(),
     ids: new Map(),
+    overlapIDs: new Set(),
     observed: new Set(),
     next: undefined,
   };
@@ -76,11 +84,11 @@ function newest(messages: readonly Message[]): Range {
 
 function joins(
   range: Range,
-  items: readonly Message[],
+  page: readonly Message[],
   older: MessageCursor | null,
   same: boolean,
 ) {
-  return items.some(({ id }) => range.ids.has(id)) ||
+  return page.some(({ id }) => range.overlapIDs.has(id)) ||
     (same && older !== null && range.links.has(older));
 }
 
@@ -93,6 +101,7 @@ function absorb(
   for (const [id, value] of prior.ids) {
     if (!range.ids.has(id)) range.ids.set(id, value);
   }
+  for (const id of prior.overlapIDs) range.overlapIDs.add(id);
   if (!same) return;
   for (const id of prior.observed) range.observed.add(id);
 
@@ -164,7 +173,10 @@ export function createAcquiredRange() {
         }
       }
       if (!removed.size) continue;
-      for (const id of removed) range.observed.delete(id);
+      for (const id of removed) {
+        range.overlapIDs.delete(id);
+        range.observed.delete(id);
+      }
       for (const link of range.links.values()) {
         link.groups = link.groups.map((ids) =>
           ids.filter((id) => !removed.has(id))
@@ -204,49 +216,52 @@ export function createAcquiredRange() {
     range: Range,
     before: MessageCursor,
     older: MessageCursor | null,
-    messages: readonly Message[],
+    page: readonly Message[],
     retain?: (id: string) => boolean,
-    bodies: readonly Message[] = messages,
+    bodies: readonly Message[] = page,
   ) {
     const index = ranges.indexOf(range);
-    const proof = [...acquired(range)];
+    const links = [...acquired(range)];
     if (
       older !== null &&
-      (older === before || proof.some(([key]) => key === older))
+      (older === before || links.some(([key]) => key === older))
     ) {
       throw new Error("Message cursor did not advance");
     }
     // `before` is opaque. Its preceding acquired page witnesses an exclusive
     // upper bound; without that witness, absence does not establish deletion.
-    const upper = proof.at(-1)?.[1].lower;
-    const covered = new Map(
-      [...messages, ...bodies].map((message) => [message.id, message]),
-    );
-    const loaded = new Set(covered.keys());
-    const deleted = upper
+    const upper = links.at(-1)?.[1].lower;
+    const omitted = upper
       ? absent(
         ranges.slice(index).flatMap((r) =>
-          [...r.ids.values()].filter(({ id }) =>
-            !loaded.has(id) && !retain?.(id)
-          )
+          [...r.ids.values()].filter(({ id }) => !retain?.(id))
         ),
-        messages,
+        page,
         older,
         upper,
       )
       : [];
-    range.links = new Map(proof);
-    const members = [...covered.values()];
-    install(range, before, older, messages, [[...loaded]]);
-    for (const message of bodies) range.ids.set(message.id, position(message));
+    const pageIDs = new Set(page.map(({ id }) => id));
+    const loaded = new Set([...pageIDs, ...bodies.map(({ id }) => id)]);
+    range.links = new Map(links);
+    const link = install(range, before, older, page);
     let count = 0;
     for (const prior of ranges.slice(index + 1)) {
-      if (!joins(prior, members, older, true)) break;
+      if (!joins(prior, page, older, true)) break;
       absorb(range, prior, true, loaded);
       count++;
     }
     ranges.splice(index + 1, count);
-    prune(deleted, members, range);
+    // Replay is newer than the page's absence. It can preserve an ID but
+    // cannot erase or take ownership from a separate acquired range.
+    const deleted = omitted.filter((id) => !loaded.has(id));
+    prune(deleted, page, range);
+    for (const message of bodies) {
+      const owner = ranges.find(({ ids }) => ids.has(message.id)) ?? range;
+      owner.ids.set(message.id, position(message));
+      if (owner !== range) owner.observed.add(message.id);
+      else if (!pageIDs.has(message.id)) link.groups[0].push(message.id);
+    }
     return { joined: count > 0, deleted };
   }
 
@@ -353,13 +368,14 @@ export function createAcquiredRange() {
       }));
     },
     known: (id: string) => ranges.some((range) => range.ids.has(id)),
-    observe(message: Message) {
+    observe(message: Message, uninterrupted: boolean) {
       // Only the first accepted live upsert proves a newly acquired body.
       // A header on its own does not revalidate any previously acquired row.
       const head = ranges[0];
       if (head && !ranges.some((range) => range.ids.has(message.id))) {
         head.ids.set(message.id, position(message));
         head.observed.add(message.id);
+        if (uninterrupted) head.overlapIDs.add(message.id);
       }
     },
     remove(id: string) {
@@ -436,6 +452,9 @@ export function createAcquiredRange() {
           }
           next.push({
             ids,
+            overlapIDs: new Set(
+              [...ids.keys()].filter((id) => range.overlapIDs.has(id)),
+            ),
             key: i === 0 ? range.key : `range:${last}`,
             links,
             next: frontier,
