@@ -50,7 +50,11 @@ export interface TaskMember {
   lamp: EntityLamp;
   dependencies?: number;
   required: boolean;
-  waiting?: PendingTaskMember["phase"];
+  waiting?: {
+    kind: "pending";
+    phase: PendingTaskMember["phase"];
+    creation: PendingCreationTarget;
+  };
 }
 export interface PendingTaskMember {
   id: string;
@@ -79,7 +83,13 @@ export interface TaskNavigation {
   current(activePath?: TrailModel["path"]): TaskNavigationView;
   follow(): TaskLocation | undefined;
   accept(location?: TaskLocation): void;
-  waiting(target: CreateSessionIntent, value?: PendingTaskMember): void;
+  waiting(
+    target: CreateSessionIntent,
+    value?: PendingTaskMember,
+    select?: boolean,
+  ): void;
+  selectWaiting(id?: string): void;
+  selectedWaiting(): PendingTaskMember | undefined;
   creation(project?: ProjectSelection): CreateSessionIntent | undefined;
 }
 export function createTaskNavigation(
@@ -97,15 +107,14 @@ export function createTaskNavigation(
     {
       location?: TaskLocation;
       waiting: Partial<Record<string, PendingTaskMember>>;
+      selectedWaiting?: string;
     }
   >({ waiting: {} });
   const follow = () => route.state.location;
-  const current = (activePath: TrailModel["path"] = []): TaskNavigationView => {
-    const location = follow();
-    const task = location?.kind === "task"
-      ? tasks(location, location.taskID)
-      : undefined;
-    const pending = location && location.kind !== "discovered"
+  const taskAt = (location?: TaskLocation) =>
+    location?.kind === "task" ? tasks(location, location.taskID) : undefined;
+  const waitingAt = (location?: TaskLocation, task?: TaskRecord) =>
+    location && location.kind !== "discovered"
       ? route.state.waiting[
         pendingCreationKey({
           ...location,
@@ -113,19 +122,34 @@ export function createTaskNavigation(
         })
       ]
       : undefined;
+  const selectedWaiting = (pending?: PendingTaskMember) =>
+    pending && pending.id === route.state.selectedWaiting ? pending : undefined;
+  const current = (activePath: TrailModel["path"] = []): TaskNavigationView => {
+    const location = follow();
+    const task = taskAt(location);
+    const pending = waitingAt(location, task);
+    const selected = selectedWaiting(pending);
     const pendingRow: TaskMember[] = pending
       ? [{
         id: pending.id,
         title: "New session",
         lamp: { state: "none" },
         required: true,
-        waiting: pending.phase,
+        waiting: {
+          kind: "pending",
+          phase: pending.phase,
+          creation: {
+            sidecarId: pending.target.sidecarId,
+            creationKey: pendingCreationKey(pending.target),
+            pendingID: pending.id,
+          },
+        },
       }]
       : [];
     if (location?.kind !== "task") {
       return {
         members: pendingRow,
-        selected: pending?.id,
+        selected: selected?.id,
         follow: location,
         pending,
       };
@@ -180,7 +204,7 @@ export function createTaskNavigation(
     return {
       task,
       members: [...members, ...pendingRow],
-      selected: pending?.id ?? (root && rooted.has(root) ? root : undefined),
+      selected: selected?.id ?? (root && rooted.has(root) ? root : undefined),
       follow: location,
       pending,
     };
@@ -188,16 +212,34 @@ export function createTaskNavigation(
   return {
     current,
     follow,
+    selectWaiting(id) {
+      if (route.state.selectedWaiting !== id) {
+        route.update((draft) => {
+          draft.selectedWaiting = id;
+        });
+      }
+    },
+    selectedWaiting() {
+      const location = follow();
+      return selectedWaiting(waitingAt(location, taskAt(location)));
+    },
     accept(location?: TaskLocation) {
       route.update((draft) => {
         draft.location = location;
       });
     },
-    waiting(target, value) {
+    waiting(target, value, select) {
       route.update((draft) => {
         const key = pendingCreationKey(target);
-        if (value) draft.waiting[key] = value;
-        else delete draft.waiting[key];
+        if (value) {
+          draft.waiting[key] = value;
+          if (select) draft.selectedWaiting = value.id;
+        } else {
+          if (draft.waiting[key]?.id === draft.selectedWaiting) {
+            delete draft.selectedWaiting;
+          }
+          delete draft.waiting[key];
+        }
       });
     },
     creation(project?: ProjectSelection): CreateSessionIntent | undefined {
