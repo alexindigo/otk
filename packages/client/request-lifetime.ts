@@ -461,11 +461,25 @@ export class RequestLifetimes {
     if (op.op === "permission.upsert" || op.op === "permission.remove") {
       const id = op.op === "permission.upsert" ? op.request.id : op.requestID;
       this.#atomic(() => {
-        const recover = new Map<string, PermissionSource>();
+        const overflow = new Map<string, PermissionSource>();
+        const departures = new Map<string, PermissionSource>();
+        const previous = this.get("permission", id)?.permission;
+        const moved = op.op === "permission.upsert" && previous &&
+          previous.sessionID !== op.request.sessionID;
         let bytes: number | undefined;
         for (const [scope, read] of this.#permissionReads) {
           const attempt = read.attempt!;
           const { entry, budget } = read.source;
+          if (
+            moved && op.op === "permission.upsert" &&
+            this.#permissionInScope(previous, scope, entry) &&
+            !this.#permissionInScope(op.request, scope, entry)
+          ) {
+            // The old read may contain the old owner even if the destination
+            // event is outside its journal. Only a fresh read can prove absence.
+            departures.set(scope, read.source);
+            continue;
+          }
           if (
             op.op === "permission.upsert"
               ? this.#permissionRoute(op.request, scope, entry) === "outside"
@@ -476,10 +490,11 @@ export class RequestLifetimes {
           if (
             !budget || ++attempt.count > budget.replayops ||
             attempt.bytes > budget.replaybytes
-          ) recover.set(scope, read.source);
+          ) overflow.set(scope, read.source);
           else attempt.events.set(id, op);
         }
         if (op.op === "permission.upsert") {
+          if (moved) this.#retirePermissionScopes(id);
           for (const [scope, { ids, source }] of this.#permissionScopes) {
             if (
               !ids.has(id) &&
@@ -489,7 +504,10 @@ export class RequestLifetimes {
         }
         if (op.op === "permission.remove") this.#retirePermissionScopes(id);
         this.#receive(op);
-        for (const [scope, source] of recover) {
+        for (const [scope, source] of departures) {
+          this.#recoverPermissionScope(scope, source);
+        }
+        for (const [scope, source] of overflow) {
           this.#recoverPermissionScope(scope, source, true);
         }
       });
