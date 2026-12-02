@@ -34,8 +34,8 @@ const requestMetadata = createRequestMetadata();
 export type ClientIntent = Omit<IntentIdentity, "window">;
 
 export interface RequestOptions {
-  /** An exact request consumed by its session's send lifecycle. */
-  presentation?: "delivery" | "delivery-result";
+  /** An exact request consumed by a feature rather than fallback feedback. */
+  presentation?: "delivery" | "delivery-result" | "feature-owned";
   signal?: AbortSignal;
   intent?: ClientIntent;
   owner?: string;

@@ -383,7 +383,14 @@ export function operationFailureNote(
     title,
     detail: {
       kind: "failure",
-      value: { ...details, heading: title, details: diagnostic },
+      value: {
+        ...details,
+        heading: title,
+        reason: report.title
+          ? report.facts?.reason ?? details.reason
+          : details.reason,
+        details: diagnostic,
+      },
     },
     id: grouped
       ? `operation/${note.id}`
