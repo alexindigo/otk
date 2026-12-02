@@ -3,6 +3,9 @@ import { join } from "@std/path";
 import { type Quarantine, validateQuarantine } from "./report.ts";
 import { qualificationTags } from "./qualification-areas.ts";
 import entries from "../../tests/browser/quarantine.json" with { type: "json" };
+import scenes from "../../tests/browser/visual/scenes.json" with {
+  type: "json",
+};
 const version = Deno.args[0];
 if (!version || version !== Deno.env.get("OTK_TEST_VERSION")) {
   throw new Error("Collection version must match this lane's OTK_TEST_VERSION");
@@ -44,11 +47,18 @@ for (const [index, kind] of ["test", "scale", "themes", "visual"].entries()) {
     await Deno.readTextFile(join(root, "outcomes.json")),
   );
   if (
-    kind === "visual" && (report.collectionError || report.rows.length !== 1 ||
-      report.rows[0].stableID !== "visual.canonical" ||
-      report.rows[0].project !== "visual-canonical")
+    kind === "visual" && (report.collectionError ||
+      report.rows.some((row: { project: string }) =>
+        row.project !== "visual-canonical"
+      ) ||
+      report.rows.map((row: { stableID: string }) => row.stableID).sort().join(
+          "\0",
+        ) !==
+        Object.keys(scenes.frames).sort().join("\0"))
   ) {
-    throw new Error("Expected the one canonical visual contract");
+    throw new Error(
+      "Expected one canonical test for every registered visual frame",
+    );
   }
   for (const row of report.rows) {
     if (!qualificationTags(row.tags).length) {

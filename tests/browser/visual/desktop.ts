@@ -5,8 +5,9 @@ import {
   expect,
   type Locator,
   type Page,
+  test,
+  type TestInfo,
 } from "@playwright/test";
-import { isolatedTest as test } from "../fixtures/isolated.ts";
 import type { TestState } from "../fixtures/test-state.ts";
 import { promptBox } from "../support/prompt.ts";
 import {
@@ -22,11 +23,37 @@ const reviewImage = new URL(
 const VISUAL_REVIEW = "tstv1-canonical-review";
 const VISUAL_TIME = 1_790_000_000_000;
 
-export async function desktopScenes(
+export const desktopScenes = new Set([
+  "composer-model",
+  "composer-agent",
+  "composer-variant",
+  "composer-draft",
+  "transcript-reply",
+  "terminal-dock",
+  "panel-sessions",
+  "panel-timeline",
+  "panel-work-collapsed",
+  "panel-work-expanded",
+  "panel-images-yours",
+  "panel-images-agent",
+  "image-dialog",
+  "permission-dock",
+  "panel-activity",
+  "transcript-running",
+  "transcript-error",
+  "settings-programs",
+  "settings-execution",
+  "form-dock",
+]);
+
+export async function desktopScene(
+  scene: string,
+  width: number,
   browser: Browser,
   state: TestState,
   run: Awaited<ReturnType<typeof visualRun>>,
   settle: (page: Page) => Promise<void>,
+  info: TestInfo,
 ) {
   const act = (
     action:
@@ -54,18 +81,15 @@ export async function desktopScenes(
       rightView: "sessions",
     });
   await collapsedLayout();
-  const width = 1280;
-  const desktopContext = () =>
-    state.newContext(browser, {
-      viewport: { width, height: registry.height },
-      deviceScaleFactor: 1,
-      locale: "en-US",
-      timezoneId: "UTC",
-      colorScheme: "dark",
-      reducedMotion: "reduce",
-    });
-  let context = await desktopContext();
-  let page = await context.newPage();
+  const context = await state.newContext(browser, {
+    viewport: { width, height: registry.height },
+    deviceScaleFactor: 1,
+    locale: "en-US",
+    timezoneId: "UTC",
+    colorScheme: "dark",
+    reducedMotion: "reduce",
+  });
+  const page = await context.newPage();
   await page.clock.setFixedTime(VISUAL_TIME);
   const openReview = async () => {
     await page.goto(`${state.url}/#/local/${VISUAL_REVIEW}`);
@@ -75,19 +99,11 @@ export async function desktopScenes(
       "otk-dark",
     );
   };
-  const freshPage = async () => {
-    await context.close();
-    await collapsedLayout();
-    context = await desktopContext();
-    page = await context.newPage();
-    await page.clock.setFixedTime(VISUAL_TIME);
-  };
   const shot = async (
-    scene: string,
     regions: Record<string, Locator>,
     ready: () => Promise<void>,
   ) => {
-    await test.step(`${scene}@${width}`, async () => {
+    await test.step("Capture and compare", async () => {
       const start = performance.now();
       const bounds: Record<string, Rect> = {};
       let failure: unknown;
@@ -106,6 +122,7 @@ export async function desktopScenes(
         failure = error;
       }
       await run.capture(
+        info,
         scene,
         width,
         await page.screenshot({
@@ -145,10 +162,6 @@ export async function desktopScenes(
       (document.activeElement as HTMLElement | null)?.blur()
     );
   };
-  const closePicker = async () => {
-    await page.keyboard.press("Escape");
-    await blur();
-  };
   const imageReady = async (scope: Locator, name: string) => {
     const tile = scope.getByRole("button", {
       name: `Open image: ${name}`,
@@ -160,368 +173,458 @@ export async function desktopScenes(
     ).toBe(512);
     return tile;
   };
-  try {
+  const openWithCatalog = async () => {
+    await act("release");
     await openReview();
-    const model = button(/^Model:/);
-    const heldCatalog = async () => {
-      await expect(
-        transcript.getByText("Check the release checklist", { exact: false }),
-      ).toBeVisible();
-      // A real first click must open the chooser even before the catalog is published.
-      const [chooser] = await Promise.all([
-        page.waitForEvent("filechooser", { timeout: 3500 }),
-        button("Attach files").click(),
-      ]);
-      await chooser.setFiles([]);
-      await expect(button("Open terminal")).toBeVisible();
-      await expect(button("Send")).toBeVisible();
-      await model.click();
-      await expect(page.getByText("Loading models...", { exact: true }))
-        .toBeVisible();
-      await expect.poll(async () =>
-        (await state.observe<{ demands: string[] }>()).demands
-      ).toContain(state.directory);
-    };
-    await heldCatalog();
-    // Issue 2.214: enforce this in the historical replay, before the fix can
-    // provide the first approved held-catalog baseline.
-    if (process.env.OTK_VISUAL_HELD_REPLAY === "1") {
-      await test.step("composer-catalog-pending@1280", async () => {
-        await settle(page);
-        await page.screenshot({
-          path: test.info().outputPath("composer-catalog-pending.png"),
-          animations: "disabled",
-          caret: "hide",
-        });
+    await expect(meter).toHaveAttribute(
+      "aria-valuetext",
+      "42,446 of 128,000 tokens",
+    );
+  };
+  const panelTab = async (name: string) => {
+    await tab(name).click();
+    await expect(tab(name)).toHaveAttribute("aria-selected", "true");
+    await blur();
+  };
+  const openPanel = async () => {
+    await openWithCatalog();
+    await draft();
+    if (!await panel.isVisible()) await button("Open right panel").click();
+  };
+  const selectAgentImages = async () => {
+    await openPanel();
+    await panelTab("Images");
+    await button("Agent images").click();
+    await expect(button("Agent images")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await imageReady(panel, "panel-review.png");
+    await blur();
+  };
+  const showWork = async () => {
+    await openWithCatalog();
+    await draft();
+    await transcript.getByRole("button", { name: /^Work log:/ }).click();
+  };
+  const draft = async () => {
+    await promptBox(page).fill(
+      "Keep this panel mockup with the release notes.",
+    );
+    const [chooser] = await Promise.all([
+      page.waitForEvent("filechooser", { timeout: 3500 }),
+      button("Attach files").click(),
+    ]);
+    await chooser.setFiles({
+      name: "release-mockup.png",
+      mimeType: "image/png",
+      buffer: await readFile(reviewImage),
+    });
+    await expect(input.getByText("Image 1", { exact: true })).toBeVisible();
+    await expect(button("Send")).toBeEnabled();
+    await expect(button(/^Model: OpenAI GPT-6\.1 Sol/)).toBeVisible();
+    await expect(meter).toBeVisible();
+    await blur();
+  };
+  const failedReview = async () => {
+    await act("release");
+    await act("succeed");
+    await openReview();
+    await expect(transcript.locator(".otk-response-progress")).toBeVisible();
+    await act("fail");
+    await expect(transcript.getByText(
+      "The provider could not finish the report. Try again.",
+      { exact: false },
+    )).toBeVisible();
+  };
+  switch (scene) {
+    case "composer-model": {
+      const model = button(/^Model:/);
+      const heldCatalog = async () => {
         await expect(
-          meter,
-          "Context bar must stay visible while the catalog is held",
+          transcript.getByText("Check the release checklist", { exact: false }),
+        ).toBeVisible();
+        // A real first click must open the chooser even before the catalog is published.
+        const [chooser] = await Promise.all([
+          page.waitForEvent("filechooser", { timeout: 3500 }),
+          button("Attach files").click(),
+        ]);
+        await chooser.setFiles([]);
+        await expect(button("Open terminal")).toBeVisible();
+        await expect(button("Send")).toBeVisible();
+        await model.click();
+        await expect(page.getByText("Loading models...", { exact: true }))
+          .toBeVisible();
+        await expect.poll(async () =>
+          (await state.observe<{ demands: string[] }>()).demands
+        ).toContain(state.directory);
+      };
+      return await shot({
+        "composer-toolbar": toolbar,
+        "model-menu": opened,
+        "task-crumbs": crumbs,
+      }, async () => {
+        await openReview();
+        await heldCatalog();
+        // Issue 2.214: retain the historical held-catalog witness.
+        if (process.env.OTK_VISUAL_HELD_REPLAY === "1") {
+          await test.step("composer-catalog-pending@1280", async () => {
+            await settle(page);
+            await page.screenshot({
+              path: info.outputPath("composer-catalog-pending.png"),
+              animations: "disabled",
+              caret: "hide",
+            });
+            await expect(
+              meter,
+              "Context bar must stay visible while the catalog is held",
+            ).toBeVisible();
+          });
+        }
+        await act("release");
+        await expect(page.getByRole("option", { name: "GPT-6.1 Sol" }))
+          .toHaveAttribute("aria-selected", "true");
+        await expect(page.getByRole("option", { name: "Claude Opus" }))
+          .toBeEnabled();
+        await expect(page.getByText("Loading models...", { exact: true }))
+          .toHaveCount(0);
+        await expect(meter).toHaveAttribute(
+          "aria-valuetext",
+          "42,446 of 128,000 tokens",
+        );
+      });
+    }
+    case "composer-agent":
+      return await shot({
+        "composer-toolbar": toolbar,
+        "agent-menu": opened,
+        "task-crumbs": crumbs,
+      }, async () => {
+        await openWithCatalog();
+        await button(/^Agent: Build/).click();
+        await expect(page.getByRole("option", { name: /^Plan/ })).toBeEnabled();
+        await expect(page.getByRole("option", { name: /^Review/ }))
+          .toBeEnabled();
+      });
+    case "composer-variant":
+      return await shot({
+        "composer-toolbar": toolbar,
+        "variant-menu": opened,
+        "task-crumbs": crumbs,
+      }, async () => {
+        await openWithCatalog();
+        await button(/^Variant: High/).click();
+        await expect(page.getByRole("option", { name: "Medium", exact: true }))
+          .toBeEnabled();
+        await expect(page.getByRole("option", { name: "High", exact: true }))
+          .toHaveAttribute("aria-selected", "true");
+      });
+    case "composer-draft":
+      return await shot({
+        "composer-toolbar": toolbar,
+        "composer-input": input,
+        "task-crumbs": crumbs,
+      }, async () => {
+        await openWithCatalog();
+        await draft();
+      });
+    case "transcript-reply":
+      return await shot({
+        transcript,
+        "task-crumbs": crumbs,
+        "composer-toolbar": toolbar,
+        "composer-input": input,
+        sidebar,
+      }, async () => {
+        await openWithCatalog();
+        await draft();
+        await expect(
+          transcript.getByText("The panels match the mockup.", {
+            exact: false,
+          }),
+        ).toBeVisible();
+        await expect(transcript.getByRole("button", { name: /^Work log:/ }))
+          .toBeVisible();
+        await expect(
+          transcript.getByRole("button", { name: "Copy reply", exact: true }),
+        ).toBeVisible();
+        await expect(
+          transcript.getByText(/1 model call.*42\.4K tokens.*\$0\.17/),
+        )
+          .toBeVisible();
+        await expect(transcript.getByText("panel-mockup.png", { exact: false }))
+          .toBeVisible();
+        await expect(sidebar.getByText("Release engineering", { exact: true }))
+          .toBeVisible();
+        await expect(page.locator(".otk-discovered-label")).toBeVisible();
+        await expect(sidebar.getByRole("img", { name: "Working", exact: true }))
+          .toBeVisible();
+      });
+    case "terminal-dock": {
+      await shot({
+        "terminal-dock": page.getByRole("region", {
+          name: "Terminal",
+          exact: true,
+        }),
+        "composer-toolbar": toolbar,
+        "composer-input": input,
+      }, async () => {
+        await openWithCatalog();
+        await draft();
+        await button("Open terminal").click();
+        const viewport = terminalViewport(page);
+        await expect(viewport).toBeVisible();
+        await expect.poll(() => terminalText(page)).not.toBe("Terminal output");
+        await viewport.click();
+        // Clear startup output and set a stable title and prompt with shell
+        // builtins only. A foreground child enters real dependency tracking.
+        await page.keyboard.type(
+          "unset PROMPT_COMMAND; PS1='review$ '; builtin printf '\\033[H\\033[2J\\033[3J\\033]2;Release checks\\007PASS  Release checks\\nPASS  Panel navigation\\n'",
+        );
+        await page.keyboard.press("Enter");
+        await expect.poll(() => terminalText(page)).toContain(
+          "PASS  Panel navigation\nreview$",
+        );
+        await expect(
+          page.getByRole("tablist", { name: "Terminals" }).getByText(
+            "Release checks",
+            { exact: true },
+          ),
+        ).toBeVisible();
+        await blur();
+        expect(
+          await page.getByRole("img", { name: /^Running in terminal/ }).count(),
+          "The canonical terminal must not publish a foreground dependency",
+        ).toBe(0);
+      });
+      const terminal = page.getByRole("region", {
+        name: "Terminal",
+        exact: true,
+      });
+      await terminal.getByRole("button", { name: "Hide terminal", exact: true })
+        .click();
+      await expect(terminal).toBeHidden();
+      for (
+        const terminal of await state.product("terminal.list", {
+          sessionID: VISUAL_REVIEW,
+        })
+      ) {
+        await state.product("terminal.close", {
+          sessionID: VISUAL_REVIEW,
+          terminalID: terminal.id,
+        });
+      }
+      return;
+    }
+    case "panel-sessions":
+      return await shot({ "right-panel": panel }, async () => {
+        await openPanel();
+        await expect(panel.getByText("Release review", { exact: true }))
+          .toBeVisible();
+        await expect(
+          panel.getByText("Review release evidence", { exact: true }),
+        )
+          .toBeVisible();
+        await blur();
+      });
+    case "panel-timeline":
+      return await shot({ "right-panel": panel }, async () => {
+        await openPanel();
+        await panelTab("Timeline");
+        await expect(
+          panel.getByText("Check the release checklist", { exact: false }),
+        ).toBeVisible();
+      });
+    case "panel-work-collapsed":
+      return await shot({ "right-panel": panel }, async () => {
+        await showWork();
+        await expect(panel.locator('[data-tool="bash"]')).toBeVisible();
+        await expect(
+          panel.getByText("PASS  Panel navigation", { exact: false }),
+        )
+          .toBeHidden();
+        await blur();
+      });
+    case "panel-work-expanded":
+      return await shot({ "right-panel": panel }, async () => {
+        await showWork();
+        await panel.locator('[data-tool="bash"]').getByRole("button", {
+          expanded: false,
+        }).click();
+        await expect(
+          panel.getByText("PASS  Panel navigation", { exact: false }),
+        )
+          .toBeVisible();
+        await blur();
+      });
+    case "panel-images-yours":
+      return await shot({ "right-panel": panel }, async () => {
+        await openPanel();
+        await panelTab("Images");
+        await expect(button("Your images")).toHaveAttribute(
+          "aria-pressed",
+          "true",
+        );
+        await imageReady(panel, "panel-mockup.png");
+      });
+    case "panel-images-agent":
+      return await shot({ "right-panel": panel }, selectAgentImages);
+    case "image-dialog": {
+      const imageDialog = page.getByRole("dialog");
+      return await shot({
+        "image-dialog": imageDialog,
+        "right-panel": panel,
+      }, async () => {
+        await selectAgentImages();
+        await (await imageReady(panel, "panel-review.png")).click();
+        const original = imageDialog.getByRole("img", {
+          name: "panel-review.png",
+        });
+        await expect(original).toBeVisible();
+        await expect.poll(() =>
+          original.evaluate((img: HTMLImageElement) => img.naturalWidth)
+        ).toBe(512);
+      });
+    }
+    case "permission-dock":
+      await shot({
+        "permission-dock": page.locator(".otk-permission-dock"),
+      }, async () => {
+        await act("release");
+        await act("freeze");
+        await openReview();
+        await expect(button("Allow once")).toBeVisible();
+        await expect(
+          page.getByText("deno task check:release", { exact: true }).first(),
+        ).toBeVisible();
+        await blur();
+      });
+      await act("stop");
+      await expect(button("Allow once")).toBeHidden();
+      return;
+    case "panel-activity": {
+      const activity = page.locator(".otk-right-panel");
+      return await shot({ "right-panel": activity }, async () => {
+        await act("release");
+        await openReview();
+        if (!await activity.isVisible()) {
+          await button("Open right panel").click();
+        }
+        await panelTab("Activity");
+        await expect(
+          activity.getByText("deno task check:release", { exact: false })
+            .first(),
         ).toBeVisible();
       });
     }
-    await act("release");
-    await shot("composer-model", {
-      "composer-toolbar": toolbar,
-      "model-menu": opened,
-      "task-crumbs": crumbs,
-    }, async () => {
-      await expect(page.getByRole("option", { name: "GPT-6.1 Sol" }))
-        .toHaveAttribute("aria-selected", "true");
-      await expect(page.getByRole("option", { name: "Claude Opus" }))
-        .toBeEnabled();
-      await expect(page.getByText("Loading models...", { exact: true }))
-        .toHaveCount(0);
-      await expect(meter).toHaveAttribute(
-        "aria-valuetext",
-        "42,446 of 128,000 tokens",
+    case "transcript-running":
+      return await shot(
+        {
+          transcript: reviewTranscript(),
+          "composer-toolbar": page.locator(
+            ".otk-prompt:not([hidden] *) .otk-prompt-actions",
+          ),
+        },
+        async () => {
+          await act("release");
+          await act("succeed");
+          await openReview();
+          const transcript = reviewTranscript();
+          await expect(transcript.locator(".otk-response-progress"))
+            .toBeVisible();
+          await page.reload();
+          await expect(
+            transcript.getByText("I am checking the latest report bundle."),
+          ).toBeVisible();
+          await expect(transcript.locator(".otk-response-progress"))
+            .toBeVisible();
+        },
       );
-    });
-    await closePicker();
-    await shot("composer-agent", {
-      "composer-toolbar": toolbar,
-      "agent-menu": opened,
-      "task-crumbs": crumbs,
-    }, async () => {
-      await button(/^Agent: Build/).click();
-      await expect(page.getByRole("option", { name: /^Plan/ })).toBeEnabled();
-      await expect(page.getByRole("option", { name: /^Review/ })).toBeEnabled();
-    });
-    await closePicker();
-    await shot("composer-variant", {
-      "composer-toolbar": toolbar,
-      "variant-menu": opened,
-      "task-crumbs": crumbs,
-    }, async () => {
-      await button(/^Variant: High/).click();
-      await expect(page.getByRole("option", { name: "Medium", exact: true }))
-        .toBeEnabled();
-      await expect(page.getByRole("option", { name: "High", exact: true }))
-        .toHaveAttribute("aria-selected", "true");
-    });
-    await closePicker();
-    await shot("composer-draft", {
-      "composer-toolbar": toolbar,
-      "composer-input": input,
-      "task-crumbs": crumbs,
-    }, async () => {
-      await promptBox(page).fill(
-        "Keep this panel mockup with the release notes.",
+    case "transcript-error":
+      return await shot(
+        { transcript: reviewTranscript() },
+        async () => {
+          await failedReview();
+          const error = reviewTranscript().getByText(
+            "The provider could not finish the report. Try again.",
+            { exact: false },
+          );
+          await expect(error).toBeVisible();
+          await page.reload();
+          await expect(error).toBeVisible();
+        },
       );
-      const [chooser] = await Promise.all([
-        page.waitForEvent("filechooser", { timeout: 3500 }),
-        button("Attach files").click(),
-      ]);
-      await chooser.setFiles({
-        name: "release-mockup.png",
-        mimeType: "image/png",
-        buffer: await readFile(reviewImage),
-      });
-      await expect(input.getByText("Image 1", { exact: true })).toBeVisible();
-      await expect(button("Send")).toBeEnabled();
-      await expect(button(/^Model: OpenAI GPT-6\.1 Sol/)).toBeVisible();
-      await expect(meter).toBeVisible();
-      await blur();
-    });
-    await shot("transcript-reply", {
-      transcript,
-      "task-crumbs": crumbs,
-      "composer-toolbar": toolbar,
-      "composer-input": input,
-      sidebar,
-    }, async () => {
-      await expect(
-        transcript.getByText("The panels match the mockup.", { exact: false }),
-      ).toBeVisible();
-      await expect(transcript.getByRole("button", { name: /^Work log:/ }))
-        .toBeVisible();
-      await expect(
-        transcript.getByRole("button", { name: "Copy reply", exact: true }),
-      ).toBeVisible();
-      await expect(transcript.getByText(/1 model call.*42\.4K tokens.*\$0\.17/))
-        .toBeVisible();
-      await expect(transcript.getByText("panel-mockup.png", { exact: false }))
-        .toBeVisible();
-      await expect(sidebar.getByText("Release engineering", { exact: true }))
-        .toBeVisible();
-      await expect(page.locator(".otk-discovered-label")).toBeVisible();
-      await expect(sidebar.getByRole("img", { name: "Working", exact: true }))
-        .toBeVisible();
-    });
-    await shot("terminal-dock", {
-      "terminal-dock": page.getByRole("region", {
-        name: "Terminal",
-        exact: true,
-      }),
-      "composer-toolbar": toolbar,
-      "composer-input": input,
-    }, async () => {
-      await button("Open terminal").click();
-      const viewport = terminalViewport(page);
-      await expect(viewport).toBeVisible();
-      await expect.poll(() => terminalText(page)).not.toBe("Terminal output");
-      await viewport.click();
-      // Clear startup output and set a stable title and prompt with shell
-      // builtins only. A foreground child enters real dependency tracking.
-      await page.keyboard.type(
-        "unset PROMPT_COMMAND; PS1='review$ '; builtin printf '\\033[H\\033[2J\\033[3J\\033]2;Release checks\\007PASS  Release checks\\nPASS  Panel navigation\\n'",
-      );
-      await page.keyboard.press("Enter");
-      await expect.poll(() => terminalText(page)).toContain(
-        "PASS  Panel navigation\nreview$",
-      );
-      await expect(
-        page.getByRole("tablist", { name: "Terminals" }).getByText(
-          "Release checks",
-          { exact: true },
-        ),
-      ).toBeVisible();
-      await blur();
-      expect(
-        await page.getByRole("img", { name: /^Running in terminal/ }).count(),
-        "The canonical terminal must not publish a foreground dependency",
-      ).toBe(0);
-    });
-    const terminal = page.getByRole("region", {
-      name: "Terminal",
-      exact: true,
-    });
-    await terminal.getByRole("button", { name: "Hide terminal", exact: true })
-      .click();
-    await expect(terminal).toBeHidden();
-    const panelTab = async (name: string) => {
-      await tab(name).click();
-      await expect(tab(name)).toHaveAttribute("aria-selected", "true");
-      await blur();
-    };
-    await shot("panel-sessions", { "right-panel": panel }, async () => {
-      if (!await panel.isVisible()) await button("Open right panel").click();
-      await expect(panel.getByText("Release review", { exact: true }))
-        .toBeVisible();
-      await expect(panel.getByText("Review release evidence", { exact: true }))
-        .toBeVisible();
-      await blur();
-    });
-    await shot("panel-timeline", { "right-panel": panel }, async () => {
-      await panelTab("Timeline");
-      await expect(
-        panel.getByText("Check the release checklist", { exact: false }),
-      ).toBeVisible();
-    });
-    await shot("panel-work-collapsed", { "right-panel": panel }, async () => {
-      await transcript.getByRole("button", { name: /^Work log:/ }).click();
-      await expect(panel.locator('[data-tool="bash"]')).toBeVisible();
-      await expect(panel.getByText("PASS  Panel navigation", { exact: false }))
-        .toBeHidden();
-      await blur();
-    });
-    await shot("panel-work-expanded", { "right-panel": panel }, async () => {
-      await panel.locator('[data-tool="bash"]').getByRole("button", {
-        expanded: false,
-      }).click();
-      await expect(panel.getByText("PASS  Panel navigation", { exact: false }))
-        .toBeVisible();
-      await blur();
-    });
-    await shot("panel-images-yours", { "right-panel": panel }, async () => {
-      await panelTab("Images");
-      await expect(button("Your images")).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      await imageReady(panel, "panel-mockup.png");
-    });
-    await shot("panel-images-agent", { "right-panel": panel }, async () => {
-      await button("Agent images").click();
-      await expect(button("Agent images")).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      await imageReady(panel, "panel-review.png");
-      await blur();
-    });
-    const imageDialog = page.getByRole("dialog");
-    await shot("image-dialog", {
-      "image-dialog": imageDialog,
-      "right-panel": panel,
-    }, async () => {
-      await (await imageReady(panel, "panel-review.png")).click();
-      const original = imageDialog.getByRole("img", {
-        name: "panel-review.png",
-      });
-      await expect(original).toBeVisible();
-      await expect.poll(() =>
-        original.evaluate((img: HTMLImageElement) => img.naturalWidth)
-      ).toBe(512);
-    });
-    await freshPage();
-    await shot("permission-dock", {
-      "permission-dock": page.locator(".otk-permission-dock"),
-    }, async () => {
-      await act("freeze");
-      await openReview();
-      await expect(button("Allow once")).toBeVisible();
-      await expect(
-        page.getByText("deno task check:release", { exact: true }).first(),
-      ).toBeVisible();
-      await blur();
-    });
-    await act("stop");
-    await expect(button("Allow once")).toBeHidden();
-    await freshPage();
-    const activity = page.locator(".otk-right-panel");
-    await shot("panel-activity", { "right-panel": activity }, async () => {
-      await openReview();
-      if (!await activity.isVisible()) await button("Open right panel").click();
-      await panelTab("Activity");
-      await expect(
-        activity.getByText("deno task check:release", { exact: false }).first(),
-      ).toBeVisible();
-    });
-    await freshPage();
-    await shot(
-      "transcript-running",
-      {
-        transcript: reviewTranscript(),
-        "composer-toolbar": page.locator(
-          ".otk-prompt:not([hidden] *) .otk-prompt-actions",
-        ),
-      },
-      async () => {
-        await act("succeed");
-        await openReview();
-        const transcript = reviewTranscript();
-        await expect(transcript.locator(".otk-response-progress"))
-          .toBeVisible();
-        await page.reload();
-        await expect(
-          transcript.getByText("I am checking the latest report bundle."),
-        ).toBeVisible();
-        await expect(transcript.locator(".otk-response-progress"))
-          .toBeVisible();
-      },
-    );
-    await freshPage();
-    await shot(
-      "transcript-error",
-      { transcript: reviewTranscript() },
-      async () => {
-        await act("fail");
-        await openReview();
-        const error = reviewTranscript().getByText(
-          "The provider could not finish the report. Try again.",
-          { exact: false },
-        );
-        await expect(error).toBeVisible();
-        await page.reload();
-        await expect(error).toBeVisible();
-      },
-    );
-    const settings = page.getByRole("region", {
-      name: "Settings",
-      exact: true,
-    });
-    await shot("settings-programs", { "settings-body": settings }, async () => {
-      await button("Settings").click();
-      const programs = settings.getByRole("table", {
-        name: "Programs",
+    case "settings-programs": {
+      const settings = page.getByRole("region", {
+        name: "Settings",
         exact: true,
       });
-      const section = settings.getByRole("region", {
-        name: "Programs",
-        exact: true,
-      });
-      await expect(
-        programs.getByRole("rowheader", { name: /Release engineering/i }),
-      ).toBeAttached();
-      await section.evaluate((region) =>
-        region.scrollIntoView({ block: "start" })
-      );
-      await expect(section).toBeInViewport();
-      await blur();
-    });
-    await freshPage();
-    await act("disconnect");
-    const dialog = page.getByRole("dialog", { name: /^Project settings:/ });
-    await shot(
-      "settings-execution",
-      { "settings-dialog": dialog },
-      async () => {
-        await openReview();
-        const project = button(/^Project: otk/);
-        await project.click();
-        await page.getByText("Edit project", { exact: true }).click();
-        const execution = dialog.getByRole("region", {
-          name: "Execution",
+      return await shot({ "settings-body": settings }, async () => {
+        await failedReview();
+        await button("Settings").click();
+        const programs = settings.getByRole("table", {
+          name: "Programs",
+          exact: true,
+        });
+        const section = settings.getByRole("region", {
+          name: "Programs",
           exact: true,
         });
         await expect(
-          execution.getByRole("rowheader", {
-            name: "Program Release engineering",
-            exact: true,
-          }),
-        ).toBeVisible();
-        await expect(
-          execution.getByText("Overridden by this project", { exact: true }),
-        ).toBeVisible();
+          programs.getByRole("rowheader", { name: /Release engineering/i }),
+        ).toBeAttached();
+        await section.evaluate((region) =>
+          region.scrollIntoView({ block: "start" })
+        );
+        await expect(section).toBeInViewport();
         await blur();
-      },
-    );
-    await freshPage();
-    await shot("form-dock", {
-      "form-dock": page.getByRole("region", {
-        name: "Pending form",
-        exact: true,
-      }),
-    }, async () => {
-      await act("thaw");
-      await openReview();
-      await expect(page.getByRole("textbox", { name: "Report name" }))
-        .toHaveValue("December release");
-      await expect(page.getByText("Include check results", { exact: true }))
-        .toBeVisible();
-      await blur();
-    });
-  } finally {
-    await context.close();
+      });
+    }
+    case "settings-execution": {
+      const dialog = page.getByRole("dialog", { name: /^Project settings:/ });
+      return await shot(
+        { "settings-dialog": dialog },
+        async () => {
+          await failedReview();
+          await act("disconnect");
+          const project = button(/^Project: otk/);
+          await project.click();
+          await page.getByText("Edit project", { exact: true }).click();
+          const execution = dialog.getByRole("region", {
+            name: "Execution",
+            exact: true,
+          });
+          await expect(
+            execution.getByRole("rowheader", {
+              name: "Program Release engineering",
+              exact: true,
+            }),
+          ).toBeVisible();
+          await expect(
+            execution.getByText("Overridden by this project", { exact: true }),
+          ).toBeVisible();
+          await blur();
+        },
+      );
+    }
+    case "form-dock":
+      return await shot({
+        "form-dock": page.getByRole("region", {
+          name: "Pending form",
+          exact: true,
+        }),
+      }, async () => {
+        await failedReview();
+        await act("disconnect");
+        await act("thaw");
+        await page.reload();
+        await expect(page.getByRole("textbox", { name: "Report name" }))
+          .toHaveValue("December release");
+        await expect(page.getByText("Include check results", { exact: true }))
+          .toBeVisible();
+        await blur();
+      });
+    default:
+      throw new Error(`No desktop scene implementation for ${scene}`);
   }
 }
