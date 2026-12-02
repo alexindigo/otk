@@ -1,0 +1,13 @@
+{
+  "schema": 2,
+  "issue": "2.210",
+  "reason": "Attach an image from its preview to the selected session's draft.",
+  "changes": [
+    {
+      "scene": "image-dialog",
+      "width": 1280,
+      "region": "image-dialog",
+      "expect": "The paperclip and Add to prompt label sit beside Show message in the dialog footer."
+    }
+  ]
+}

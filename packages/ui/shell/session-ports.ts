@@ -31,6 +31,7 @@ export function sessionPorts(o: {
   prefs(): Preferences;
   liveClock?: SessionPorts["liveClock"];
   tabs?(): ClientTabs | undefined;
+  mountDraftImageComposer?: SessionPorts["mountDraftImageComposer"];
 }): SessionPorts {
   const target = { ...o.target }, { resources, actions, session } = o;
   const connection = resources.sidecars.connection(target.sidecarId);
@@ -101,6 +102,7 @@ export function sessionPorts(o: {
     },
     feedback: connection.rpc.feedback(target.sessionID),
     sessionID: () => target.sessionID,
+    mountDraftImageComposer: o.mountDraftImageComposer,
     composerTarget: () => {
       const title =
         resources.entry(target.sidecarId, target.sessionID)?.title ??

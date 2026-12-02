@@ -28,6 +28,8 @@ export default function ActionButton(props: {
   descriptionID?: string;
   tooltip?: string;
   statusDescription?: string;
+  /** Keep an unavailable action in the tab order so its reason can be read. */
+  focusableUnavailable?: boolean;
   id?: string;
   inline?: { popup?: "dialog" | "menu"; description?: string };
   href?: string;
@@ -143,10 +145,12 @@ export default function ActionButton(props: {
         }}
         {...native.attributes}
         aria-label={props.label}
-        disabled={!props.inline && props.href === undefined
+        disabled={!props.focusableUnavailable && !props.inline &&
+            props.href === undefined
           ? unavailableOrBusy()
           : undefined}
-        aria-disabled={(props.inline || props.href !== undefined ||
+        aria-disabled={(props.focusableUnavailable || props.inline ||
+            props.href !== undefined ||
             pending()) &&
             disabled()
           ? "true"

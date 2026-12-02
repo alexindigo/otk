@@ -12,9 +12,9 @@
 .otk-task-image-sources {
   display: flex;
   gap: var(--space-1);
+  --selection-padding: var(--space-1) var(--space-2);
 }
 .otk-task-images-controls input,
-.otk-task-image-sources button,
 .otk-task-image-older {
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-row);
@@ -130,4 +130,38 @@
   .otk-task-images {
     --thumb-min: 168px;
   }
+}
+.otk-task-image-preview {
+  display: grid;
+  isolation: isolate;
+  min-inline-size: 0;
+}
+.otk-task-image-preview > * {
+  grid-area: 1 / 1;
+}
+.otk-task-image-preview:hover .otk-task-image-tile::after {
+  box-shadow: inset 0 0 0 1px var(--otk-fg-2);
+}
+.otk-task-image-add {
+  place-self: start end;
+  z-index: 1;
+  margin: var(--space-1);
+  inline-size: var(--control-size);
+  block-size: var(--control-size);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-control);
+  background: var(--otk-bg);
+  color: var(--otk-fg-2);
+  opacity: 0;
+}
+.otk-task-image-preview:is(:hover, :focus-within) .otk-task-image-add {
+  opacity: 1;
+}
+.otk-task-image-add[aria-disabled=true] {
+  color: var(--otk-fg-3);
+  background: var(--otk-bg);
+  cursor: default;
 }
