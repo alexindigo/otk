@@ -16,6 +16,7 @@ import type {
 } from "@otk/protocol";
 import { usageHeader, UsageLedger } from "@otk/protocol";
 import { encodeBase64 } from "@std/encoding/base64";
+import { join } from "@std/path";
 import { publishUsage, turnDetail } from "./usage-summary.ts";
 import { PermissionStore, Projects } from "@otk/store";
 import { ProgramContainerRuntime } from "../../core/features/program-container-runtime.ts";
@@ -76,6 +77,7 @@ const question: QuestionRequest = {
 export async function visualCanonScenario(rich = false) {
   const root = await fixture();
   const now = () => VISUAL_TIME - 1_000;
+  let environment: Readonly<Record<string, string>> | undefined;
   if (rich) {
     // This controller is a dedicated process for the desktop visual fixture.
     // Fix the wall clock before constructing the real stores so a real
@@ -86,6 +88,18 @@ export async function visualCanonScenario(rich = false) {
       Date.now = wallClock;
     });
     Date.now = now;
+
+    // Product shells normally start with -l. Guest profiles can run children
+    // such as Debian's `id -u`, which legitimately enter the PTY inventory.
+    // Start the real Bash PTY without profile work for this idle scene. Keep
+    // the launcher basename equal to the shell's Linux comm for tracking.
+    const shell = join(root, "bash");
+    await Deno.writeTextFile(
+      shell,
+      "#!/bin/sh\nexec /bin/bash --noprofile --norc -i\n",
+      { createNew: true, mode: 0o700 },
+    );
+    environment = { ...Deno.env.toObject(), SHELL: shell };
   }
   let asking = false;
   let loaded = false;
@@ -272,6 +286,7 @@ export async function visualCanonScenario(rich = false) {
       }
       : undefined,
     {
+      environment,
       now,
       programContainers: rich
         ? new ProgramContainerRuntime(
