@@ -12,7 +12,7 @@ import { promptBox } from "../support/prompt.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
 import { desktopScenes } from "./desktop.ts";
-import { settle, test } from "./fixtures.ts";
+import { settle, test, viewConversation } from "./fixtures.ts";
 
 const parent = "tstv1-otk", child = "tstv1-canonical-child";
 const fixedTime = 1_790_000_000_000;
@@ -98,6 +98,7 @@ async function captureCanonical(
     rightView: "sessions",
   });
   const page = await newPage();
+  const view = viewConversation(page);
   const regions = {
     "composer-toolbar": () => prompt(page).locator(".otk-prompt-actions"),
     "composer-input": () => prompt(page).locator(".otk-prompt-field"),
@@ -168,7 +169,7 @@ async function captureCanonical(
     });
   };
   const open = async (id: string) => {
-    await page.goto(`${state.url}/#/local/${id}`);
+    await view(id, () => page.goto(`${state.url}/#/local/${id}`));
     await expect(transcript(page)).toHaveAttribute("aria-busy", "false");
     await expect(
       page.getByText(`Transcript for ${id.slice(6)}`, { exact: true }),
