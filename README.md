@@ -642,6 +642,18 @@ Notification actions share guarded session navigation and background-family
 permission commands, preserving draft and URL/state ownership. No service worker
 or Web Push is required.
 
+## Where new sessions run
+
+Settings > Programs selects Host or a container template for each program and
+for Other. Project settings > Execution can override its program, or follow it
+with Same as program. Changes apply to new sessions only; existing sessions
+keep their original owner even when the setting changes. Templates are read-only.
+
+Containers start on demand or with Start. Stop is explicit; a settings change
+or an OTK restart does not stop a container. If a new session must wait for a
+container, it opens in place when ready. On failure, Retry or Cancel; work never
+falls back to Host.
+
 ## Application ownership
 
 | # | Entry or area                                                            | Responsibility                                                                                                                                                           |
