@@ -111,11 +111,17 @@ export function parseIntent(value: unknown, frames: Registry) {
   const intent = value as {
     schema: unknown;
     reason: unknown;
+    issue?: unknown;
     changes: unknown;
   };
   if (
-    !intent || Object.keys(intent).sort().join() !== "changes,reason,schema" ||
-    intent.schema !== 1 || typeof intent.reason !== "string" ||
+    !intent ||
+    !(intent.schema === 1 &&
+        Object.keys(intent).sort().join() === "changes,reason,schema" ||
+      intent.schema === 2 &&
+        Object.keys(intent).sort().join() === "changes,issue,reason,schema" &&
+        typeof intent.issue === "string" && !!intent.issue.trim()) ||
+    typeof intent.reason !== "string" ||
     !intent.reason.trim() ||
     !Array.isArray(intent.changes) || !intent.changes.length
   ) {
@@ -124,7 +130,10 @@ export function parseIntent(value: unknown, frames: Registry) {
   const expected = new Map<string, Set<string>>();
   for (const entry of intent.changes) {
     if (
-      !entry || Object.keys(entry).sort().join() !== "region,scene,width" ||
+      !entry || !(intent.schema === 1
+        ? Object.keys(entry).sort().join() === "region,scene,width"
+        : Object.keys(entry).sort().join() === "expect,region,scene,width" &&
+          typeof entry.expect === "string" && !!entry.expect.trim()) ||
       typeof entry.scene !== "string" || !name.test(entry.scene) ||
       !Number.isSafeInteger(entry.width) || typeof entry.region !== "string"
     ) {
@@ -137,7 +146,9 @@ export function parseIntent(value: unknown, frames: Registry) {
     ) {
       throw new Error(`Unknown visual intent region: ${key}:${entry.region}`);
     }
-    if (!expected.has(key)) expected.set(key, new Set());
+    if (!expected.has(key)) {
+      expected.set(key, new Set());
+    }
     const set = expected.get(key)!;
     if (set.has(entry.region)) {
       throw new Error(`Duplicate visual intent: ${key}:${entry.region}`);

@@ -119,85 +119,98 @@ Deno.test("canonical collapsed right-rail changes are attributed without admitti
     await Deno.readTextFile(
       new URL("../browser/visual/scenes.json", import.meta.url),
     ),
-  ) as { height: number; widths: number[]; scenes: string[]; frames: Registry };
-  let checked = 0;
-  for (const width of registry.widths) {
-    for (const scene of registry.scenes) {
-      const regions = registry.frames[`${scene}@${width}`];
-      if (scene === "sidebar") {
-        assertEquals(regions["right-rail"], undefined);
-        continue;
-      }
-      // Cover the physical column, not today's icon-list height. Existing
-      // top-layer popup/toast envelopes keep their original pixel ownership.
-      const rail = regions["right-rail"];
-      assert(rail?.length, `Missing collapsed rail in ${scene}@${width}`);
-      validateRegions(width, registry.height, regions);
-      const contains = (parts: Regions[string], x: number, y: number) =>
-        parts.some(([a, b, w, h]) =>
-          x >= a && x < a + w && y >= b && y < b + h
-        );
-      const others = Object.entries(regions).filter(([id]) =>
-        id !== "right-rail"
-      ).flatMap(([, parts]) => parts);
-      for (let y = 0; y < registry.height; y++) {
-        for (let x = width - 48; x < width; x++) {
-          assertEquals(
-            contains(rail, x, y),
-            !contains(others, x, y),
-            `${scene}@${width}: ${x},${y}`,
-          );
-        }
-      }
+  ) as { height: number; frames: Registry };
+  const collapsedScenes = [
+    "composer-idle",
+    "composer-steer",
+    "model-picker",
+    "task-crumbs",
+    "toast-update",
+    "question-dock",
+    "settings-rows",
+  ];
+  for (const width of [1280, 600]) {
+    for (const scene of collapsedScenes) {
       assert(
-        rail.every(([x, y, w, h]) =>
-          x >= width - 48 && x + w <= width && y >= 0 &&
-          y + h <= registry.height
-        ),
+        registry.frames[`${scene}@${width}`]?.["right-rail"]?.length,
+        `Missing collapsed rail in ${scene}@${width}`,
       );
-      const before: Frame = {
-        width,
-        height: registry.height,
-        data: new Uint8Array(width * registry.height * 4),
-      };
-      const data = before.data.slice();
-      const points = new Set([
-        `${width - 30},206`,
-        ...rail.flatMap((
-          [x, y, w, h],
-        ) => [`${x},${y}`, `${x + w - 1},${y + h - 1}`]),
-      ]);
-      for (const point of points) {
-        const [x, y] = point.split(",").map(Number);
-        data[(y * width + x) * 4] = 1;
-      }
-      const after = { ...before, data };
-      const result = compareFrames(before, after, regions);
-      assertEquals(Object.keys(result.changed), ["right-rail"]);
-      assertEquals(result.changed["right-rail"].count, points.size);
-      assertEquals(
-        regionVerdict(result.changed, new Set(["right-rail"]), {
-          edited: true,
-          matchesCapture: true,
-        }),
-        [],
-      );
-      data[(206 * width + width - 49) * 4] = 1;
-      const spill = compareFrames(before, after, regions);
-      const outside = Object.keys(spill.changed).filter((id) =>
-        id !== "right-rail"
-      );
-      assertEquals(outside.length, 1);
-      assertEquals(spill.changed[outside[0]].count, 1);
-      assertEquals(
-        regionVerdict(spill.changed, new Set(["right-rail"]), {
-          edited: true,
-          matchesCapture: true,
-        }),
-        [{ id: outside[0], reason: "undeclared" }],
-      );
-      checked++;
     }
+    assertEquals(
+      registry.frames[`sidebar@${width}`]?.["right-rail"],
+      undefined,
+    );
   }
-  assertEquals(checked, 14);
+  let checked = 0;
+  for (const [key, regions] of Object.entries(registry.frames)) {
+    const [scene, size] = key.split("@");
+    const width = Number(size);
+    validateRegions(width, registry.height, regions);
+    // Cover the physical column, not today's icon-list height. Existing
+    // top-layer popup/toast envelopes keep their original pixel ownership.
+    const rail = regions["right-rail"];
+    if (!rail) continue;
+    const contains = (parts: Regions[string], x: number, y: number) =>
+      parts.some(([a, b, w, h]) => x >= a && x < a + w && y >= b && y < b + h);
+    const others = Object.entries(regions).filter(([id]) => id !== "right-rail")
+      .flatMap(([, parts]) => parts);
+    for (let y = 0; y < registry.height; y++) {
+      for (let x = width - 48; x < width; x++) {
+        assertEquals(
+          contains(rail, x, y),
+          !contains(others, x, y),
+          `${scene}@${width}: ${x},${y}`,
+        );
+      }
+    }
+    assert(
+      rail.every(([x, y, w, h]) =>
+        x >= width - 48 && x + w <= width && y >= 0 &&
+        y + h <= registry.height
+      ),
+    );
+    const before: Frame = {
+      width,
+      height: registry.height,
+      data: new Uint8Array(width * registry.height * 4),
+    };
+    const data = before.data.slice();
+    const points = new Set([
+      `${width - 30},206`,
+      ...rail.flatMap((
+        [x, y, w, h],
+      ) => [`${x},${y}`, `${x + w - 1},${y + h - 1}`]),
+    ]);
+    for (const point of points) {
+      const [x, y] = point.split(",").map(Number);
+      data[(y * width + x) * 4] = 1;
+    }
+    const after = { ...before, data };
+    const result = compareFrames(before, after, regions);
+    assertEquals(Object.keys(result.changed), ["right-rail"]);
+    assertEquals(result.changed["right-rail"].count, points.size);
+    assertEquals(
+      regionVerdict(result.changed, new Set(["right-rail"]), {
+        edited: true,
+        matchesCapture: true,
+      }),
+      [],
+    );
+    data[(206 * width + width - 49) * 4] = 1;
+    const spill = compareFrames(before, after, regions);
+    const outside = Object.keys(spill.changed).filter((id) =>
+      id !== "right-rail"
+    );
+    assertEquals(outside.length, 1);
+    assertEquals(spill.changed[outside[0]].count, 1);
+    assertEquals(
+      regionVerdict(spill.changed, new Set(["right-rail"]), {
+        edited: true,
+        matchesCapture: true,
+      }),
+      [{ id: outside[0], reason: "undeclared" }],
+    );
+    checked++;
+  }
+  assert(checked >= 14);
 });

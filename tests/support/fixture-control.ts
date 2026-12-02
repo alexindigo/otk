@@ -26,6 +26,7 @@ export const profiles = {
   "contract-scale-files": "v1",
   "contract-visual-inbox": "neutral",
   "contract-visual-canon": "neutral",
+  "contract-visual-desktop": "neutral",
   "contract-themes": "v1",
   "contract-visual-styles": "neutral",
   "contract-visual-provider-ports": "neutral",
