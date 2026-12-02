@@ -6,6 +6,14 @@ import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
 
 test.use({ profile: "messages-context" });
+const mainProvider = "context-fixture";
+const otherProvider = "context-fixture-other";
+const modelID = "beam-free";
+
+type NativeModel = { id: string; limit?: { context?: number } };
+type NativeProvider = { id: string; models: Record<string, NativeModel> };
+type CatalogRow = { provider: string; id: string; context?: number };
+
 test("messages.native-catalog-context-window", {
   tag: ["@messages", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
@@ -13,37 +21,60 @@ test("messages.native-catalog-context-window", {
     title: "Beam Free context",
   });
   const v2 = state.controller.info!.version.startsWith("2.");
-  const native = await state.native<
-    {
-      all: {
-        id: string;
-        models: Record<string, { limit: { context: number } }>;
-      }[];
-    }
-  >(v2 ? "/model" : "/provider");
-  expect(
-    v2
-      ? (native as unknown as {
-        data: {
-          providerID: string;
-          id: string;
-          limit: { context: number };
-        }[];
-      }).data
-        .find((model) =>
-          model.providerID === "opencode" && model.id === "beam-free"
-        )!.limit.context
-      : native.all.find((provider) => provider.id === "opencode")!
-        .models["beam-free"].limit.context,
-  ).toBe(10000);
+  const fixtureRows = (rows: CatalogRow[]) =>
+    rows.filter(({ provider }) =>
+      provider === mainProvider || provider === otherProvider
+    ).sort((a, b) =>
+      a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id)
+    );
+  const fromProviders = (providers: NativeProvider[]) =>
+    fixtureRows(
+      providers.flatMap(({ id, models }) =>
+        Object.values(models).map((model) => ({
+          provider: id,
+          id: model.id,
+          context: model.limit?.context,
+        }))
+      ),
+    );
+  const native = v2
+    ? fixtureRows((await state.native<{
+      data: (NativeModel & { providerID: string })[];
+    }>("/model")).data.map(({ providerID, id, limit }) => ({
+      provider: providerID,
+      id,
+      context: limit?.context,
+    })))
+    : fromProviders(
+      (await state.native<{ providers: NativeProvider[] }>(
+        "/config/providers",
+      )).providers,
+    );
+  expect(native, "Native selectable models publish both context limits")
+    .toEqual([
+      { provider: mainProvider, id: modelID, context: 10000 },
+      { provider: otherProvider, id: modelID, context: 20000 },
+    ]);
+  if (!v2) {
+    const directory = await state.native<{ all: NativeProvider[] }>(
+      "/provider",
+    );
+    expect(fromProviders(directory.all), "Fixture models are also in /provider")
+      .toEqual(native);
+  }
   const catalog = await state.product("models.list", { sessionID: session.id });
-  console.info(
-    "U1 catalog evidence",
-    JSON.stringify(
-      catalog.providers.find((provider) => provider.id === "opencode")!.models
-        .find((model) => model.id === "beam-free"),
+  expect(
+    fixtureRows(
+      catalog.providers.flatMap(({ id, models }) =>
+        models.map((model) => ({
+          provider: id,
+          id: model.id,
+          context: model.contextLimit,
+        }))
+      ),
     ),
-  );
+    "OTK publishes every selectable fixture model and its native limit",
+  ).toEqual(native);
   await openSession(state, page, session.id);
   await prompt(page, "Check catalog context usage");
   await expect(page.locator(".otk-messages")).toContainText(
@@ -72,7 +103,7 @@ test("messages.native-catalog-context-window", {
   );
   await page.locator(
     ".otk-model-picker .otk-picker-row[data-picker-key=" +
-      JSON.stringify(JSON.stringify(["other", "beam-free"])) +
+      JSON.stringify(JSON.stringify([otherProvider, modelID])) +
       "] .otk-picker-option",
   ).click();
   await expect(
@@ -98,7 +129,7 @@ test("messages.native-catalog-context-window", {
   await state.product("session.prompt", {
     sessionID: child.id,
     mode: "normal",
-    model: { provider: "opencode", model: "beam-free" },
+    model: { provider: mainProvider, model: modelID },
     parts: [{ kind: "text", text: "Check helper context" }],
   });
   await page.goto(`${state.url}/#/local/${child.id}`);
