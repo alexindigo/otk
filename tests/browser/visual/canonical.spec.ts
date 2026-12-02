@@ -8,11 +8,14 @@ import {
   type WebSocketRoute,
 } from "@playwright/test";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
-import type { TestState } from "../fixtures/test-state.ts";
+import { finishState, TestState } from "../fixtures/test-state.ts";
+import { Controller } from "../fixtures/protocol.ts";
+import type { TestLease } from "../../support/fixture-control.ts";
 import { crumbRow, taskCrumb } from "../pages/crumbs.ts";
 import { promptBox } from "../support/prompt.ts";
 import { registry, visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
+import { desktopScenes } from "./desktop.ts";
 
 test.use({ profile: "contract-visual-canon" });
 const parent = "tstv1-otk", child = "tstv1-canonical-child";
@@ -111,7 +114,7 @@ async function settle(page: Page) {
 test(
   "visual.canonical",
   { tag: "@visual" },
-  async ({ browser, isolatedState: state }, info) => {
+  async ({ browser, context, isolatedState: state }, info) => {
     const run = await visualRun(info, renderer(browser.version()));
     for (const width of registry.widths) {
       await state.controller.call("scenario", {
@@ -430,6 +433,18 @@ test(
       } finally {
         await context.close();
       }
+    }
+    const controller = await new Controller("visual-desktop", "2.2.6").start("contract-visual-desktop");
+    try {
+      const lease = await controller.call<TestLease>("beginTest", { identity: info.testId });
+      const desktop = new TestState(controller, lease, context);
+      try {
+        await desktopScenes(browser, desktop, run, settle);
+      } finally {
+        await finishState(desktop, info);
+      }
+    } finally {
+      await controller.stop();
     }
     await run.finish();
   },

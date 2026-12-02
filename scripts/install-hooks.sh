@@ -3,6 +3,17 @@
 set -euo pipefail
 cd -- "$(git rev-parse --show-toplevel)"
 source scripts/tests/state-lint-container.sh
+source scripts/tests/visual-hook.sh
+
+if [[ ${1:-} == --visual-image ]]; then
+  state_rootless
+  state_stage "$(git write-tree)"
+  image=$(visual_image "$stage/src")
+  podman --remote=false image exists "$image" || podman --remote=false build --http-proxy=false \
+    --layers --tag "$image" --file "$stage/src/scripts/tests/visual-hook.Containerfile" "$stage/src"
+  printf 'OTK visual hook image: %s\n' "$image"
+  exit
+fi
 
 configured=$(git config --get-all core.hooksPath || :)
 [[ -z $configured || $configured == .githooks ]] || state_die "Existing core.hooksPath ($configured); integrate the OTK hook without replacing it."

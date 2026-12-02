@@ -28,14 +28,14 @@ export const registry = JSON.parse(
   scenes: string[];
   frames: Registry;
 };
-const frameKeys = registry.widths.flatMap((w) =>
-  registry.scenes.map((s) => frameKey(s, w))
-);
-const paths = registry.widths.flatMap((w) =>
-  registry.scenes.map((s) => `dark-${w}/${s}.png`)
-);
+const frameKeys = Object.keys(registry.frames);
+const paths = frameKeys.map((key) => {
+  const [scene, width] = key.split("@");
+  return `dark-${width}/${scene}.png`;
+});
 const exportOnly = process.env.OTK_VISUAL_EXPORT === "1";
 const gateInput = process.env.OTK_VISUAL_INPUT;
+const perCommit = process.env.OTK_VISUAL_PER_COMMIT === "1";
 const candidateRoot = join(here, "baselines");
 const root = process.env.OTK_TEST_RUN_ROOT;
 const hash = (data: Uint8Array) =>
@@ -48,6 +48,9 @@ interface Input {
   tracked: string;
   map: string;
   mode: "check" | "bootstrap";
+  scope?: "commit" | "merge";
+  diffs?: Inventory;
+  intentPath?: string | null;
   approved: Inventory;
   proposed: Inventory;
   intent: unknown;
@@ -128,16 +131,20 @@ export async function visualRun(
     ? JSON.parse(inputBytes.toString("utf8"))
     : undefined;
   const beforeRoot = input ? join(gateInput!, "..", "approved") : candidateRoot;
-  const candidateFiles = await inventory(candidateRoot);
+  const candidateFiles: string[] = await inventory(candidateRoot);
   const bootstrap = input?.mode === "bootstrap" ||
     (exportOnly && !candidateFiles.length);
   if (
     registry.schema !== 1 || registry.height !== 800 ||
-    registry.widths.join() !== "1280,600" || registry.scenes.length !== 8 ||
-    new Set(frameKeys).size !== 16 ||
-    (!bootstrap && !exactKeys(Object.keys(registry.frames), frameKeys)) ||
-    (!(exportOnly && !candidateFiles.length) &&
-      !exactKeys(candidateFiles, paths))
+    registry.widths.join() !== "1280,600" ||
+    !exactKeys(
+      new Set(frameKeys.map((key) => key.split("@")[0])),
+      registry.scenes,
+    ) ||
+    frameKeys.some((key) => !/^[a-z][a-z0-9-]+@(1280|600)$/.test(key)) ||
+    (exportOnly
+      ? candidateFiles.some((path) => !paths.includes(path))
+      : !exactKeys(candidateFiles, paths))
   ) throw new Error("Incomplete visual inventory or scene registry");
   if (
     input && (
@@ -146,6 +153,8 @@ export async function visualRun(
       input.candidate !== process.env.OTK_VISUAL_CANDIDATE ||
       input.map !== hash(await readFile(join(here, "scenes.json"))) ||
       !["bootstrap", "check"].includes(input.mode) ||
+      (input.scope === "commit") !== perCommit ||
+      (perCommit && (bootstrap || !input.diffs)) ||
       !exactKeys(Object.keys(input.approved), bootstrap ? [] : paths) ||
       !exactKeys(Object.keys(input.proposed), paths) ||
       !exactKeys(await inventory(beforeRoot), bootstrap ? [] : paths) ||
@@ -178,6 +187,29 @@ export async function visualRun(
   const expected = intent === null
     ? new Map<string, Set<string>>()
     : parseIntent(intent, registry.frames);
+  if (perCommit && intent !== null && intent.schema !== 2) {
+    throw new Error(
+      "Commit intent needs an issue/decision and expected paint per region",
+    );
+  }
+  const intentID = input?.intentPath?.match(
+    /^tests\/browser\/visual\/intents\/([a-z0-9][a-z0-9-]*)\.json$/,
+  )?.[1];
+  const diffRoot = join(here, "diffs", intentID ?? "");
+  if (perCommit) {
+    const required = [...expected.keys()].map((key) => `${key}.png`);
+    if (
+      required.length && !intentID || !input?.diffs ||
+      !exactKeys(Object.keys(input.diffs), required) ||
+      Object.values(input.diffs).some((digest) =>
+        !/^[0-9a-f]{64}$/.test(digest)
+      )
+    ) {
+      throw new Error(
+        "Commit intent requires one tracked diff PNG per changed frame",
+      );
+    }
+  }
   const start = performance.now();
   const entries: Record<string, unknown> = Object.create(null);
   const failures: Record<string, string> = Object.create(null);
@@ -210,6 +242,7 @@ export async function visualRun(
         bounds,
         pixels: hash(frame.data),
         pngs: {} as Record<string, string>,
+        attachedDiff: null as string | null,
         renderMs,
         compareMs: 0,
       };
@@ -229,7 +262,7 @@ export async function visualRun(
       if (exportOnly || bootstrap) {
         row.pngs.after = await artifact(`${key}-after`, bytes);
       }
-      if (bootstrap) {
+      if (bootstrap || exportOnly && !candidateFiles.includes(path)) {
         if (
           !exportOnly &&
           compareFrames(
@@ -277,6 +310,26 @@ export async function visualRun(
           row.pngs.before = await artifact(`${key}-before`, previous);
           row.pngs.after ??= await artifact(`${key}-after`, bytes);
           row.pngs.diff = await artifact(`${key}-diff`, encode(difference));
+          if (perCommit && row.expected.length && input?.diffs) {
+            const attached = await pngBytes(
+              diffRoot,
+              `${key}.png`,
+              input.diffs[`${key}.png`],
+            );
+            if (
+              !diff ||
+              compareFrames(
+                decode(attached, width, registry.height),
+                difference,
+                {},
+              ).diff
+            ) {
+              error(
+                "attachment",
+                "committed diff does not match rendered diff",
+              );
+            } else row.attachedDiff = hash(attached);
+          }
           for (
             const id of new Set([...Object.keys(changed), ...row.expected])
           ) {
@@ -305,6 +358,8 @@ export async function visualRun(
         schema: 1,
         stage: "visual-canonical",
         mode: exportOnly ? "export-only" : input?.mode ?? "focused",
+        scope: input?.scope ?? null,
+        intent,
         base: input?.base ?? null,
         candidate: input?.candidate ?? null,
         tracked: input?.tracked ?? null,
