@@ -86,13 +86,17 @@ export type CatalogValues = {
 };
 export interface DirectoryCatalog {
   directory: string;
-  /** Scoped watch owner; omitted on the legacy singleton. */
-  instance?: string;
   generation: string;
   revision: number;
   paths: PathSemantics;
   values: CatalogValues;
 }
+/** The lease owner's instance is part of every published catalog route. */
+export interface CatalogPublication extends DirectoryCatalog {
+  instance: string;
+}
+/** Routing identity of untagged catalog publications from older servers. */
+export const LEGACY_CATALOG_INSTANCE = "host";
 /** Subscription retains values; only an explicit per-kind intent admits acquisition. */
 export type CatalogDemandIntent = "warm" | "consumer";
 export interface CatalogDemand {
@@ -109,7 +113,7 @@ interface CatalogLocation {
 export interface CatalogRpcMethods {
   "catalogs.watch": {
     params: CatalogLocation & { files?: true };
-    result: DirectoryCatalog;
+    result: CatalogPublication;
   };
   "catalogs.demand": {
     params: CatalogLocation & CatalogDemand;
@@ -163,7 +167,7 @@ export type CatalogChunk = {
   [K in keyof CatalogChunkKinds]: {
     t: "catalog.chunk";
     directory: string;
-    instance?: string;
+    instance: string;
     generation: string;
     revision: number;
     transfer: string;

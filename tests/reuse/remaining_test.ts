@@ -75,6 +75,7 @@ Deno.test("plain consumer shares 251 session borrows and retires one hundred par
     await lease.ready();
     owner.receive({
       t: "catalog.chunk",
+      instance: "host",
       directory: "/same",
       generation: `g-${n}`,
       revision: 1,
@@ -91,6 +92,7 @@ Deno.test("plain consumer shares 251 session borrows and retires one hundred par
     lease.release();
     owner.receive({
       t: "catalog.chunk",
+      instance: "host",
       directory: "/same",
       generation: `g-${n}`,
       revision: 1,

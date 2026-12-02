@@ -44,6 +44,7 @@ Deno.test("an independent feature contributes catalog values and chunks without 
   for (const [part, items] of chunks.entries()) {
     owner.receive({
       t: "catalog.chunk",
+      instance: "host",
       directory: "/external",
       generation: "g",
       revision: 1,
