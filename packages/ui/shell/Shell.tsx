@@ -1132,11 +1132,12 @@ export default function Shell(
                                   pending().target.sidecarId,
                                   pending().id,
                                 );
-                              const unavailable = async (): Promise<never> => {
-                                throw new Error(
-                                  "The session has not opened yet",
+                              const unavailable = (): Promise<never> =>
+                                Promise.reject(
+                                  new Error(
+                                    "The session has not opened yet",
+                                  ),
                                 );
-                              };
                               return (
                                 <section
                                   class="otk-waiting-session"
@@ -1153,9 +1154,11 @@ export default function Shell(
                                           available: true,
                                         }),
                                         subscribe: () => () => {},
-                                        run: async () => {
+                                        run: () => {
                                           navigation.cancelCreation();
-                                          return { kind: "shown" };
+                                          return Promise.resolve({
+                                            kind: "shown",
+                                          });
                                         },
                                       }}
                                       retry={{
@@ -1163,9 +1166,11 @@ export default function Shell(
                                           available: true,
                                         }),
                                         subscribe: () => () => {},
-                                        run: async () => {
+                                        run: () => {
                                           navigation.retryCreation();
-                                          return { kind: "shown" };
+                                          return Promise.resolve({
+                                            kind: "shown",
+                                          });
                                         },
                                       }}
                                     />
@@ -1175,8 +1180,10 @@ export default function Shell(
                                           supports: () => false,
                                           rpc: unavailable,
                                           sessionID: () => pending().id,
-                                          directory: async () =>
-                                            pending().target.directory,
+                                          directory: () =>
+                                            Promise.resolve(
+                                              pending().target.directory,
+                                            ),
                                           entry: () => undefined,
                                           permissions: () => [],
                                           questions: () => [],
@@ -1184,7 +1191,7 @@ export default function Shell(
                                           dirty: () => {},
                                           act: (action) => action(),
                                           submit: unavailable,
-                                          history: async () => [],
+                                          history: () => Promise.resolve([]),
                                           attachments: unavailable,
                                         }}
                                       >

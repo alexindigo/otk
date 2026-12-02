@@ -7,7 +7,7 @@ test.use({ profile: "messages-private-home" });
 
 test(
   "settings.project-execution-draft",
-  { tag: ["@settings", "@projects"] },
+  { tag: ["@menus", "@sessions"] },
   async ({ isolatedState: state, page }, info) => {
     const { session } = await state.product("tasks.createSession", {
       directory: state.directory,
