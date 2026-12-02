@@ -2438,6 +2438,19 @@ Deno.test("close session clears only its view and retains its task membership an
       inbox: { ...inbox.state.inbox, tasks: [task] },
     });
     await settled();
+    assert(
+      await f.navigation.openSessionInTask({
+        sidecarId: "local",
+        sessionID: "tstv1-other",
+      }),
+    );
+    assert(
+      f.navigation.navigate({
+        sidecarId: "local",
+        sessionID: "tstv1-selected",
+      }),
+    );
+    await settled();
     const tabs = f.resources.tabs({ sidecarId: "local", directory: "/p" });
     tabs.observeSelection("tstv1-selected");
     f.calls.length = 0;
@@ -2469,7 +2482,7 @@ Deno.test("close session clears only its view and retains its task membership an
     assertEquals(tabs.state.sessionID, "tstv1-other");
     assertEquals(
       f.navigation.state.history.at,
-      0,
+      2,
       "close replaces the released entry",
     );
     assert(f.resources.entry("local", "tstv1-selected"));
@@ -2796,6 +2809,16 @@ Deno.test("close helper returns to its immediate parent without removing inherit
         tasks: [shellTask("task", ["tstv1-selected"])],
       },
     });
+    await settled();
+    assert(
+      await f.navigation.openSessionInTask({
+        sidecarId: "local",
+        sessionID: "tstv1-selected",
+      }),
+    );
+    assert(
+      f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-helper" }),
+    );
     await settled();
     const tabs = f.resources.tabs({ sidecarId: "local", directory: "/p" });
     tabs.observeSelection("tstv1-helper");
