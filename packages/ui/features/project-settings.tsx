@@ -26,7 +26,11 @@ import {
   ExecutionPicker,
   ProfileStatus,
 } from "./execution-cells.tsx";
-import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
+import {
+  ownedAction,
+  useCommandPorts,
+  useOperationReporter,
+} from "../keyboard/context.tsx";
 
 export interface ProjectSettingsInput {
   key?: string;
@@ -157,30 +161,38 @@ function ConflictReview(props: {
   );
 }
 
+function ProjectExecutionSlot(props: DialogProps<ProjectSettingsInput>) {
+  return (
+    <Show when={props.input.execution}>
+      {(editor) => (
+        <ProjectExecution
+          editor={editor()}
+          openPrograms={() => {
+            props.close();
+            props.input.openPrograms?.();
+          }}
+        />
+      )}
+    </Show>
+  );
+}
+
 function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
   return (
     <section class="otk-native-project-settings" aria-label="Project settings">
       <Show
         when={props.input.editor}
         fallback={
-          <p>
-            This server can't edit the project's name, icon or startup script.
-            Execution still applies.
-          </p>
+          <>
+            <p>
+              This server can't edit the project's name, icon or startup script.
+              Execution still applies.
+            </p>
+            <ProjectExecutionSlot {...props} />
+          </>
         }
       >
         {(editor) => <NativeProjectSettings {...props} editor={editor()} />}
-      </Show>
-      <Show when={props.input.execution}>
-        {(editor) => (
-          <ProjectExecution
-            editor={editor()}
-            openPrograms={() => {
-              props.close();
-              props.input.openPrograms?.();
-            }}
-          />
-        )}
       </Show>
     </section>
   );
@@ -191,6 +203,7 @@ function ProjectExecution(
 ) {
   const editor = props.editor;
   const { commands } = useCommandPorts();
+  const report = useOperationReporter();
   retainForReload(`project-execution:${editor.projectID}`, {
     snapshot: editor.checkpoint,
     restore: editor.restore,
@@ -235,7 +248,7 @@ function ProjectExecution(
                 <ExecutionPicker
                   setting={setting()}
                   templates={editor.templates}
-                  inherit={`Same as program: ${target()}`}
+                  inherit={target()}
                   readonly={!editor.editable}
                   onChange={editor.edit}
                 />
@@ -255,9 +268,12 @@ function ProjectExecution(
             />
             <ExecutionRow
               name={programName()}
+              inset
               target={
                 <>
-                  <div class="otk-control-label">{target()}</div>
+                  <div class="otk-control-label" title={target()}>
+                    {target()}
+                  </div>
                   <div class="otk-project-execution-feedback">
                     {editor.project?.setting.mode === "inherit"
                       ? "In effect"
@@ -288,12 +304,16 @@ function ProjectExecution(
       </Show>
       <div class="otk-control-row">
         <ActionButton
+          class={editor.canSave
+            ? "otk-action-compact otk-primary"
+            : "otk-action-compact"}
           action={commands.control(save.commandId, undefined, {
             target: { label: editor.name },
             shown: () => !editor.dirty,
             unshown: "The execution setting was not saved.",
             recovery: "Check the published project setting and try again.",
           })}
+          onFeedback={(outcome) => report(outcome.feedback)}
         >
           {editor.saving ? "Saving execution..." : "Save execution"}
         </ActionButton>
@@ -361,7 +381,8 @@ function NativeProjectSettings(
     );
   };
   const iconPicker = nativeFilePicker((file) => void upload(file));
-  return (
+  // Keep the review slots stable without putting them ahead of the form.
+  const feedback = () => (
     <>
       <section
         class={["otk-project-dismiss", {
@@ -410,6 +431,10 @@ function NativeProjectSettings(
           {review("startScript", "startup script")}
         </ScrollRegion>
       </div>
+    </>
+  );
+  return (
+    <>
       <Show when={editor.state.fields.length}>
         <Form
           spacious
@@ -570,15 +595,15 @@ function NativeProjectSettings(
         </Form>
       </Show>
       <Show when={!editor.state.fields.length}>
-        <div class="otk-project-availability">
-          <FeedbackStatus
-            feedback={{
-              kind: "info",
-              text: "This server has no writable project settings.",
-            }}
-          />
-        </div>
+        <FeedbackStatus
+          feedback={{
+            kind: "info",
+            text: "This server has no writable project settings.",
+          }}
+        />
       </Show>
+      <ProjectExecutionSlot {...props} />
+      {feedback()}
     </>
   );
 }

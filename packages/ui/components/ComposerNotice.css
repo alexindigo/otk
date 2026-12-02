@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-composer-notice {
-  background: var(--otk-surface-2);
+  background: var(--composer-notice-bg, var(--otk-surface-2));
   padding-block: var(--space-1);
-  padding-inline: var(--composer-content-inset, var(--space-4));
+  padding-inline: var(--composer-content-inset, var(--composer-notice-inset,
+    var(--space-4)));
   font: 400 var(--text-ui)/var(--line-ui) var(--font-ui);
   color: var(--otk-fg-2);
   border-radius: var(--radius-composer) var(--radius-composer) 0 0;

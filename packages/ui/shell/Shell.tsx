@@ -102,6 +102,7 @@ import { ProviderSettings } from "../features/provider-settings.tsx";
 import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
 import Prompt from "../components/Prompt.tsx";
 import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
+import { ComposerFrame } from "../components/ComposerTakeovers.tsx";
 import Settings from "../components/Settings.tsx";
 import Setup from "../components/Setup.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
@@ -706,6 +707,10 @@ export default function Shell(
     available: navigation.available,
     create: navigation.create,
     open: navigation.openSessionInTask,
+    pending: {
+      canOpen: navigation.canOpenPendingCreation,
+      open: navigation.openPendingCreation,
+    },
     child: navigation.openChild,
     older: () => session.older(),
     retry: () => session.refetch(),
@@ -1170,76 +1175,77 @@ export default function Shell(
                                   class="otk-waiting-session"
                                   aria-label="New session"
                                 >
-                                  <div class="otk-waiting-composer">
-                                    <WaitingExecutionNotice
-                                      member={pending()}
-                                      fact={resources.programs(
-                                        pending().target.sidecarId,
-                                      ).profile(pending().profile)?.fact}
-                                      cancel={{
-                                        availability: () => ({
-                                          available: true,
-                                        }),
-                                        subscribe: () => () => {},
-                                        run: () => {
-                                          navigation.cancelCreation();
-                                          return Promise.resolve({
-                                            kind: "shown",
-                                          });
-                                        },
-                                      }}
-                                      retry={{
-                                        availability: () => ({
-                                          available: true,
-                                        }),
-                                        subscribe: () => () => {},
-                                        run: () => {
-                                          navigation.retryCreation();
-                                          return Promise.resolve({
-                                            kind: "shown",
-                                          });
-                                        },
-                                      }}
-                                    />
-                                    <div class="otk-waiting-input">
-                                      <SessionProvider
-                                        ports={{
-                                          supports: () => false,
-                                          rpc: unavailable,
-                                          sessionID: () => id,
-                                          directory: () =>
-                                            Promise.resolve(directory),
-                                          entry: () => undefined,
-                                          permissions: () => [],
-                                          questions: () => [],
-                                          prefs: () => toggles.state.prefs,
-                                          dirty: () => {},
-                                          act: (action) => action(),
-                                          submit: unavailable,
-                                          history: () => Promise.resolve([]),
-                                          attachments: unavailable,
+                                  <ComposerFrame
+                                    notice={
+                                      <WaitingExecutionNotice
+                                        member={pending()}
+                                        fact={resources.programs(
+                                          pending().target.sidecarId,
+                                        ).profile(pending().profile)?.fact}
+                                        cancel={{
+                                          availability: () => ({
+                                            available: true,
+                                          }),
+                                          subscribe: () => () => {},
+                                          run: () => {
+                                            navigation.cancelCreation();
+                                            return Promise.resolve({
+                                              kind: "shown",
+                                            });
+                                          },
                                         }}
-                                      >
-                                        <Prompt
-                                          owner={resources.executionOwner(
-                                            sidecarId,
-                                            undefined,
-                                            directory,
-                                          )}
-                                          value={drafts.get(key)}
-                                          onChange={drafts.writer(key)}
-                                          connected={false}
-                                          sendingUnavailable
-                                          activity={() => ({
-                                            running: false,
-                                            unstarted: 0,
-                                          })}
-                                          onSubmit={unavailable}
-                                          onStop={unavailable}
-                                        />
-                                      </SessionProvider>
-                                    </div>
-                                  </div>
+                                        retry={{
+                                          availability: () => ({
+                                            available: true,
+                                          }),
+                                          subscribe: () => () => {},
+                                          run: () => {
+                                            navigation.retryCreation();
+                                            return Promise.resolve({
+                                              kind: "shown",
+                                            });
+                                          },
+                                        }}
+                                      />
+                                    }
+                                  >
+                                    <SessionProvider
+                                      ports={{
+                                        supports: () => false,
+                                        rpc: unavailable,
+                                        sessionID: () => id,
+                                        directory: () =>
+                                          Promise.resolve(directory),
+                                        entry: () => undefined,
+                                        permissions: () => [],
+                                        questions: () => [],
+                                        prefs: () => toggles.state.prefs,
+                                        dirty: () => {},
+                                        act: (action) => action(),
+                                        submit: unavailable,
+                                        history: () => Promise.resolve([]),
+                                        attachments: unavailable,
+                                      }}
+                                    >
+                                      <Prompt
+                                        owner={resources.executionOwner(
+                                          sidecarId,
+                                          undefined,
+                                          directory,
+                                        )}
+                                        value={drafts.get(key)}
+                                        onChange={drafts.writer(key)}
+                                        connected={false}
+                                        sendingUnavailable
+                                        activity={() => ({
+                                          running: false,
+                                          unstarted: 0,
+                                        })}
+                                        onSubmit={unavailable}
+                                        onStop={unavailable}
+                                      />
+                                    </SessionProvider>
+                                  </ComposerFrame>
                                 </section>
                               );
                             }}

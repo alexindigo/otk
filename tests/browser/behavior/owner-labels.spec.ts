@@ -73,6 +73,9 @@ test("sessions.explicit-host-placement-keeps-its-indicator", {
   await expect(inheritedRow.locator("[data-owner-kind]")).toHaveCount(0);
   await composer.hover();
   await expect(page.getByRole("tooltip")).toContainText("Set in this project");
+  await expect(page.getByRole("tooltip")).toContainText("1 session");
+  await expect(explicitRow.getByRole("img", { name: /^Host .*1 session/ }))
+    .toBeVisible();
   await page.keyboard.press("Escape");
   await page.mouse.move(2, 2);
   await page.keyboard.press("Tab");

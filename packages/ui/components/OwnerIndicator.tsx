@@ -4,7 +4,8 @@ import { Show } from "solid-js";
 import { ContainerIcon, ServerIcon } from "./ChromeIcons.tsx";
 import { ExecutionLed } from "./ConnectionLight.tsx";
 import { executionStatuses } from "./ExecutionStatus.tsx";
-import { tooltip } from "./tooltip.ts";
+import { nativeAttributes } from "./native-attributes.ts";
+import { factHelp } from "./tooltip.ts";
 import "./OwnerIndicator.css" with { type: "text" };
 
 export default function OwnerIndicator(
@@ -17,22 +18,24 @@ export default function OwnerIndicator(
     const sessions = count === undefined
       ? undefined
       : `${count} ${count === 1 ? "session" : "sessions"}`;
-    return [
+    return {
       name,
-      template,
-      [status()?.word, sessions].filter(Boolean).join(", "),
+      details: [template, [status()?.word, sessions].filter(Boolean).join(", ")]
+        .filter(Boolean).join("\n"),
       source,
-    ].filter(Boolean).join("\n");
+    };
   };
+  const native = nativeAttributes(() => factHelp(hint()));
   return (
     <span
+      ref={native.ref}
       class="otk-owner-indicator"
       data-owner-kind={props.owner.kind}
       data-small={props.small || undefined}
+      data-otk-focus="content"
       role="img"
-      aria-label={hint()}
       tabindex={0}
-      {...tooltip(hint())}
+      {...native.attributes}
     >
       <Show when={props.owner.kind !== "host-custom"} fallback={<ServerIcon />}>
         <ContainerIcon />

@@ -1,15 +1,52 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createSignal, type Element, onSettled } from "solid-js";
+import { createSignal, type Element, onSettled, Show } from "solid-js";
 import { hoverIntent } from "../hover-intent.ts";
+import type { HelpFacts } from "../tooltip.ts";
 import Popover, {
   cancelHelpOnOpen,
   canShowHelp,
   type PopoverControl,
 } from "./Popover.tsx";
 
-/** One passive Popover for action help; fact previews carry their own help. */
+type Help = { text: string } | HelpFacts;
+const helpAttributes = [
+  "data-otk-tooltip",
+  "aria-description",
+  "data-otk-help-name",
+  "data-otk-help-details",
+  "data-otk-help-source",
+];
+const passive = (control: HTMLElement) =>
+  control.dataset.otkTooltip === "action" ||
+  control.dataset.otkTooltip === "facts";
+
+function readHelp(control: HTMLElement): Help | undefined {
+  if (control.dataset.otkTooltip === "facts") {
+    const { otkHelpName, otkHelpDetails, otkHelpSource } = control.dataset;
+    if (otkHelpName) {
+      return {
+        name: otkHelpName,
+        details: otkHelpDetails ?? "",
+        source: otkHelpSource ?? "",
+      };
+    }
+  } else if (control.dataset.otkTooltip === "action") {
+    const text = control.getAttribute("aria-description");
+    if (text) return { text };
+  }
+}
+
+/** One passive Popover for plain action help and read-only facts. */
 export default function TooltipHost(): Element {
-  const [text, setText] = createSignal("");
+  const [help, setHelp] = createSignal<Help>({ text: "" });
+  const facts = () => {
+    const content = help();
+    return "name" in content ? content : undefined;
+  };
+  const text = () => {
+    const content = help();
+    return "text" in content ? content.text : "";
+  };
   let visible = false;
   const closed = () => {
     visible = false;
@@ -22,10 +59,9 @@ export default function TooltipHost(): Element {
     let candidate: HTMLElement | undefined;
     const updates = new MutationObserver(() => {
       if (!visible) return;
-      const description = candidate?.getAttribute("aria-description");
-      if (description && candidate?.dataset.otkTooltip === "action") {
-        setText(description);
-      } else hide();
+      const content = candidate && readHelp(candidate);
+      if (content) setHelp(content);
+      else hide();
     });
     const hide = () => {
       intent?.cancel();
@@ -45,10 +81,10 @@ export default function TooltipHost(): Element {
             !canShowHelp(next) || visible ||
             (reason === "keyboard" && !next.matches(":focus-visible"))
           ) return;
-          const description = next.getAttribute("aria-description");
-          if (!description) return;
+          const content = readHelp(next);
+          if (!content) return;
           visible = true;
-          setText(description);
+          setHelp(content);
           const { x, y, width, height } = next.getBoundingClientRect();
           surface.open({ origin: next, x, y, width, height }, reason);
         },
@@ -57,7 +93,7 @@ export default function TooltipHost(): Element {
       if (next) {
         updates.observe(next, {
           attributes: true,
-          attributeFilter: ["aria-description", "data-otk-tooltip"],
+          attributeFilter: helpAttributes,
         });
       }
     };
@@ -67,7 +103,7 @@ export default function TooltipHost(): Element {
         ? el.closest<HTMLElement>("[data-otk-tooltip]")
         : null;
       switchTo(
-        control?.dataset.otkTooltip === "action" && canShowHelp(control)
+        control && passive(control) && canShowHelp(control)
           ? control
           : undefined,
       );
@@ -99,7 +135,22 @@ export default function TooltipHost(): Element {
       onClose={closed}
       control={(control) => surface = control}
     >
-      <span class="otk-action-help">{text()}</span>
+      <Show
+        when={facts()}
+        fallback={<span class="otk-action-help">{text()}</span>}
+      >
+        {(value) => (
+          <span class="otk-help-facts">
+            <strong>{value().name}</strong>
+            <Show when={value().details}>
+              <span class="otk-help-details">{value().details}</span>
+            </Show>
+            <Show when={value().source}>
+              <span class="otk-help-source">{value().source}</span>
+            </Show>
+          </span>
+        )}
+      </Show>
     </Popover>
   );
 }

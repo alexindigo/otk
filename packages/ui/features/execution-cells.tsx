@@ -19,14 +19,13 @@ export function ExecutionButton(
     label: string;
     help: string;
     run(): void | Promise<void>;
-    class?: string;
   },
 ) {
   const { commands } = useCommandPorts();
   const action = ownedAction(props.help, () => props.run());
   return (
     <ActionButton
-      class={props.class}
+      class="otk-action-compact"
       action={commands.control(action.commandId, undefined, {
         target: { label: props.label },
         shown: () => true,
@@ -74,7 +73,11 @@ export function ExecutionPicker(props: {
     }
     return [
       ...(props.inherit !== undefined
-        ? [{ value: "inherit", label: props.inherit }]
+        ? [{
+          value: "inherit",
+          label: "Same as program",
+          detail: props.inherit,
+        }]
         : []),
       { value: "host", label: "Host" },
       ...rows,
@@ -175,6 +178,7 @@ export function ProfileActions(props: {
       </Show>
       <Show when={action() && props.profile.controls}>
         <ActionButton
+          class="otk-action-compact otk-action-surfaced"
           action={commands.control(run.commandId, undefined, {
             target: { label: props.profile.label },
             shown: () => true,

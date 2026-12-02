@@ -30,6 +30,7 @@ export default function ExecutionList(props: {
 export function ExecutionRow(props: {
   name: string;
   subordinate?: boolean;
+  inset?: boolean;
   target: Element;
   status?: Element;
   actions?: Element;
@@ -39,6 +40,7 @@ export function ExecutionRow(props: {
       class="otk-execution-row"
       role="row"
       data-subordinate={props.subordinate || undefined}
+      data-inset={props.inset || undefined}
     >
       <span
         class="otk-control-label otk-execution-name"

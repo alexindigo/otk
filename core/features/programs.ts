@@ -129,6 +129,9 @@ export class ProjectPrograms {
       user: string,
       directory: string,
     ) => string | undefined = () => undefined,
+    readonly explicitHostSessions?: (
+      projectFor: (directory: string) => string | undefined,
+    ) => ReadonlyMap<string, number>,
   ) {
     this.#stops = [
       store.listen(({ user }) => this.#publish(user)),
@@ -142,7 +145,7 @@ export class ProjectPrograms {
     ];
     if (runtime) {
       this.#containerPolicy();
-      this.#stops.push(runtime.listen(() => this.#publishContainer()));
+      this.#stops.push(runtime.listen(() => this.#publishAll()));
     }
   }
   #containerPolicy(): void {
@@ -154,12 +157,14 @@ export class ProjectPrograms {
       )
     );
   }
-  #publishContainer(): void {
+  #publishAll(): void {
     for (const user of this.#frames.keys()) this.#publish(user);
   }
 
-  profilesChanged(): void {
-    if (this.runtime?.configured()) this.#publishContainer();
+  inventoryChanged(): void {
+    if (this.explicitHostSessions || this.runtime?.configured()) {
+      this.#publishAll();
+    }
   }
   #containerSettings(): ProgramContainerSettings | undefined {
     const runtime = this.runtime;
@@ -372,6 +377,14 @@ export class ProjectPrograms {
       rows.map((row) => [row.id, (row.name ?? row.owner)!]),
     );
     const roots = new Map(projects.map(({ id, root }) => [id, root]));
+    const aliases = new Map(
+      projects.flatMap(({ id, directories }) =>
+        directories.map((directory) => [directory, id] as const)
+      ),
+    );
+    const hosts = this.explicitHostSessions?.((directory) =>
+      aliases.get(directory)
+    );
     const label = (scope: ExecutionScope): string => {
       if (scope.kind === "other") return "Other";
       if (scope.kind === "program") {
@@ -421,6 +434,9 @@ export class ProjectPrograms {
         desired,
         targetKind,
         targetOwner: { kind: targetKind, source },
+        explicitHostSessions: scope.kind === "project" && hosts
+          ? hosts.get(scope.id) ?? 0
+          : undefined,
         parentScope,
         label: label(scope),
         directory: roots.get(scope.id),

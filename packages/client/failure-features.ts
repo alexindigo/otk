@@ -41,6 +41,7 @@ import { sessionTitle } from "./session-title.ts";
 import { projectHash } from "./project-navigation.ts";
 import { folderName } from "./project-names.ts";
 import type { Note } from "./notifications.ts";
+import type { PendingCreationTarget } from "./task-navigation.ts";
 import { localFailure, RequestFailure, RequestReleased } from "./failures.ts";
 import type { OperationState, RequestTracker } from "./requests.ts";
 import { bootstrapRequestMetadata } from "./bootstrap-request-metadata.ts";
@@ -239,12 +240,13 @@ type OperationReportOptions = {
   readonly facts?: FailureFacts;
   readonly occurrence?: string;
   readonly taskID?: string;
+  readonly pendingCreation?: PendingCreationTarget;
   readonly severity?: "recovery" | "quiet";
   readonly recover?: { readonly label: string; run(): void | Promise<void> };
   readonly discard?: { readonly label: string; run(): void | Promise<void> };
   readonly dismiss?: () => void;
 };
-type OperationNoticeKind = "conflict" | "warning" | "info";
+type OperationNoticeKind = "conflict" | "warning" | "info" | "error";
 /** A producer submits facts, not a delivery. Only the notification owner
  * converts this capability to a card. */
 export type OperationReport =
@@ -315,6 +317,17 @@ export function operationFailureNote(
   report: OperationReport,
 ): Note | undefined {
   const kind = report.kind === "failure" ? "error" : report.kind;
+  const pending = report.pendingCreation;
+  const operation = (target?: FailureTarget): Note["operation"] => ({
+    ...target,
+    taskID: report.taskID,
+    ...pending,
+  });
+  const pendingAction = pending && {
+    label: "New session",
+    command: "session.open-pending",
+    args: pending,
+  };
   const lifetime = kind === "info" ||
       (kind !== "conflict" && report.severity === "quiet")
     ? "timed"
@@ -328,8 +341,8 @@ export function operationFailureNote(
       lifetime,
       title: report.title,
       body: report.facts?.reason,
-      operation: { ...target, taskID: report.taskID },
-      actions: [],
+      operation: operation(target),
+      actions: pendingAction ? [pendingAction] : [],
     };
   }
   const grouped = report.kind === "failure" && report.group &&
@@ -395,7 +408,8 @@ export function operationFailureNote(
     id: grouped
       ? `operation/${note.id}`
       : `operation/${target?.sidecarId ?? "local"}/${occurrence}`,
-    operation: { ...target, taskID: report.taskID },
+    operation: operation(target),
+    actions: pendingAction ? [pendingAction] : note.actions,
     dismissalKey: grouped ? note.dismissalKey : occurrence,
     lifetime,
   };

@@ -163,7 +163,7 @@ export function applicationNotifications(input: {
     const target = note.operation;
     const location = target && input.locate?.({
       sidecar: target.sidecarId ?? LOCAL_SIDECAR,
-      session: target.sessionID ?? "",
+      session: target.sessionID,
     }, target);
     const failure = notificationFailure(note);
     if (failure && !previous) {
@@ -241,7 +241,7 @@ export function applicationNotifications(input: {
       }
       const location = input.locate?.({
         sidecar,
-        session: target.sessionID ?? "",
+        session: target.sessionID,
       }, target);
       if (
         !location || previous.location?.task && previous.location.session ||

@@ -114,6 +114,19 @@
 .otk-action-help {
   white-space: pre-line;
 }
+.otk-help-facts {
+  display: grid;
+  gap: calc(var(--space-1) / 2);
+}
+.otk-help-details {
+  color: var(--otk-fg-2);
+  white-space: pre-line;
+}
+.otk-help-source {
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
+  line-height: var(--line-meta);
+}
 .otk-popover-panel.otk-popover-beside {
   /* Start on the free side of a trailing-edge card. Narrow frames can
      flip inline or use the full-width space above that card. */

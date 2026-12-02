@@ -20,6 +20,11 @@ test("sessions.execution-waits-and-retries-without-falling-back", {
   });
   const { session, task } = await state.product("tasks.createSession", {
     directory: state.directory,
+    name: "Container startup",
+  });
+  await state.product("tasks.createSession", {
+    directory: state.directory,
+    name: "Another task",
   });
   const scope = { kind: "other", id: "other" } as const;
   const waitFor = {
@@ -91,6 +96,18 @@ test("sessions.execution-waits-and-retries-without-falling-back", {
   await expect(toast).toHaveCount(1);
   await expect(toast.getByRole("button", { name: "Details", exact: true }))
     .toBeVisible();
+  const openPending = toast.getByRole("button", {
+    name: "New session",
+    exact: true,
+  });
+  await expect(openPending).toBeVisible();
+  await page.getByRole("tab", { name: "Another task", exact: true }).click();
+  await expect(pane).toHaveCount(0);
+  await openPending.focus();
+  await page.keyboard.press("Enter");
+  await expect(failure).toBeVisible();
+  await expect(crumb).toHaveAttribute("data-task-member", pendingID!);
+  expect(stream.sent.filter(({ frame }) => createReply(frame))).toHaveLength(1);
   await assertNoHost();
 
   stream.hold((frame) => frame.t === "programs");

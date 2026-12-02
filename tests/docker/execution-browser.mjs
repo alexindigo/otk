@@ -85,6 +85,10 @@ try {
     waitingTitle.evaluate((el) => el.scrollWidth - el.clientWidth)
   ).toBeLessThanOrEqual(0);
   await capture("waiting-container-dark.png");
+  const pendingText = "Review this after the container starts.";
+  await pane.getByRole("textbox", { name: "Prompt", exact: true }).click();
+  await page.keyboard.insertText(pendingText);
+  await expect(pane.locator("[data-prompt-run]")).toHaveText(pendingText);
   await expect.poll(() => !!release, { timeout: 120_000 }).toBe(true);
   assert.equal(result.outcome.ok, true, JSON.stringify(result.outcome));
   const { session } = result.outcome.result;
@@ -107,6 +111,9 @@ try {
   release();
   await expect(page).toHaveURL(new RegExp(`${session.id}$`));
   await expect(pane).toHaveCount(0);
+  await expect(page.locator(".otk-prompt [data-prompt-run]")).toHaveText(
+    pendingText,
+  );
   assert.equal(await page.evaluate(() => globalThis.mh17Green), true);
   const owner = ownerInComposer("container-custom");
   await expect(owner).toBeVisible();
@@ -119,9 +126,12 @@ try {
   await expect(page.locator('.otk-prompt [aria-description^="Model variant"]'))
     .toBeVisible();
   await owner.hover();
-  await expect(page.getByRole("tooltip")).toContainText(
-    `project container ${templateLabel} Running, 1 session Set in this project`,
-  );
+  const help = page.getByRole("tooltip");
+  await expect(help.locator(".otk-help-facts > *")).toHaveText([
+    "project container",
+    `${templateLabel} Running, 1 session`,
+    "Set in this project (custom; program Right runs in a container)",
+  ]);
   await capture("owner-container-dark.png");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Collapse right panel", exact: true })

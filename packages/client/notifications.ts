@@ -30,7 +30,12 @@ export interface Note {
     | "server";
   readonly sessionRef?: NoteSession;
   /** App operations never use attention channel or viewed-session policy. */
-  readonly operation?: Readonly<FailureTarget & { taskID?: string }>;
+  readonly operation?: Readonly<
+    FailureTarget & {
+      taskID?: string;
+      pendingID?: string;
+    }
+  >;
   readonly lifetime?: "sticky" | "timed";
   readonly createdAt?: number;
   /** A delivery snapshot borrowed from the target's project and task owners. */
