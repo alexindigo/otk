@@ -58,6 +58,22 @@ export const SHELL_CHROME_FIELDS = [
   "rightView",
 ] as const;
 export type ShellChromeField = typeof SHELL_CHROME_FIELDS[number];
+export interface LayoutRevision {
+  readonly epoch: string;
+  readonly order: number;
+}
+export const LAYOUT_SUPERSEDED = "layout.superseded";
+
+/** Only guarded choices have a feature-owned cross-document replay. */
+export function isGuardedLayoutChoice(
+  method: string,
+  params: unknown,
+): boolean {
+  return (method === "layout.patch" || method === "layout.project" ||
+    method === "layout.tree") &&
+    !!params && typeof params === "object" &&
+    Object.hasOwn(params, "expectedLayout");
+}
 export interface ShellLayoutCommit {
   readonly order: number;
   readonly request: Readonly<Pick<IntentIdentity, "clientID" | "key">> | null;
@@ -89,7 +105,10 @@ export interface LayoutRpcMethods {
     params: { directory: string; preferred?: string; attention?: boolean };
     result: string | null;
   };
-  "layout.patch": { params: Partial<ShellLayout>; result: Preferences };
+  "layout.patch": {
+    params: Partial<ShellLayout> & { expectedLayout?: LayoutRevision };
+    result: Preferences;
+  };
   "layout.project": {
     params: { sidecarId: string; directory: string; collapsed: boolean };
     result: Preferences;

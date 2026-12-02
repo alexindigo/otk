@@ -34,8 +34,11 @@ export const isPreference: PreferenceRegistry["validate"] = preferences.validate
 
 export { registerDiffPreferences } from "./preferences/diff.ts";
 export {
+  isGuardedLayoutChoice,
   isProjectLocation,
   isSessionTreeKind,
+  LAYOUT_SUPERSEDED,
+  type LayoutRevision,
   projectLayoutKey,
   type ProjectLocation,
   registerLayoutPreferences,
