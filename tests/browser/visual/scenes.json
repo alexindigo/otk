@@ -218,6 +218,9 @@
       ]
     },
     "task-crumbs@600": {
+      "composer-toolbar": [
+        [232, 740, 288, 32]
+      ],
       "task-crumbs": [
         [200, 52, 352, 35]
       ],
@@ -404,6 +407,9 @@
     "transcript-running@1280": {
       "transcript": [
         [248, 110, 984, 480]
+      ],
+      "composer-toolbar": [
+        [372, 735, 736, 46]
       ]
     },
     "transcript-error@1280": {
