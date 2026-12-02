@@ -11,7 +11,7 @@ import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { finishState, TestState } from "../fixtures/test-state.ts";
 import { Controller } from "../fixtures/protocol.ts";
 import type { TestLease } from "../../support/fixture-control.ts";
-import { crumbRow, taskCrumb } from "../pages/crumbs.ts";
+import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
 import { promptBox } from "../support/prompt.ts";
 import { registry, visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
@@ -435,6 +435,43 @@ test(
           });
           await expect(settings(page).getByText("Appearance", { exact: true }))
             .toBeVisible();
+        });
+
+        // Run last in each viewport so the Open gesture cannot change a prior
+        // scene's roster or session history.
+        await shot("task-crumbs-opened", ["task-crumbs"], async () => {
+          await page.close();
+          await state.product("layout.patch", {
+            leftCollapsed: width === 600,
+            rightCollapsed: true,
+          });
+          page = await context.newPage();
+          await page.clock.setFixedTime(fixedTime);
+          await open(child);
+          await taskCrumb(page, child).click();
+          await expect(subagents(page)).toHaveAccessibleName(
+            "Subagents: 1 opened",
+          );
+          await taskCrumb(page, parent).click();
+          await expect(taskCrumb(page, parent)).toHaveAttribute(
+            "aria-current",
+            "page",
+          );
+          await expect(
+            transcript(page).getByText("Transcript for otk", { exact: true }),
+          ).toBeVisible();
+          await expect(subagents(page)).toHaveAccessibleName(
+            "Subagents: 1 opened",
+          );
+          await taskCrumb(page, parent).blur();
+          await expect(page.locator(".otk-app")).toHaveAttribute(
+            "data-left-collapsed",
+            String(width === 600),
+          );
+        });
+        await state.product("sessions.opened", {
+          sessionID: child,
+          opened: false,
         });
       } finally {
         await context.close();
