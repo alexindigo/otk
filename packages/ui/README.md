@@ -1527,14 +1527,15 @@ no task-opening item. Background grouped sessions offer Open as task, using the
 same guarded navigation and task owner. Ordinary visible-control reselection
 remains available independently of context projection. `session.close`
 contributes Close session to every session target and the command palette. The
-navigation owner removes explicit task membership through the single-member
-operation, releases the tab view and returns helpers to their immediate parent.
-Sessions remain in the Sessions panel and backend. Closing working, blocked or
-unseen-finished sessions asks for confirmation and retains the mandatory phantom
-until idle and seen. Project rows share their existing Mark active / Mark
-inactive command with the visible project CommandMenu projection, including
-shared invocation and row error feedback. Project/task kinds carry sidecar,
-directory and task identities instead of component-specific kinds.
+navigation owner releases the view and returns helpers to their immediate
+parent. Task membership, the Sessions panel row, and the conversation stay; the
+close feedback points to Move to task if the session remains a task member.
+Closing working, blocked or unseen-finished sessions asks for confirmation and
+retains the mandatory phantom until idle and seen. Project rows share their
+existing Mark active / Mark inactive command with the visible project
+CommandMenu projection, including shared invocation and row error feedback.
+Project/task kinds carry sidecar, directory and task identities instead of
+component-specific kinds.
 
 Session targets also carry their title origin (`tab`, `chip` or `row`). The
 session-action command owner contributes Rename when `sessionActions` is

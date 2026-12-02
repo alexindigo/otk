@@ -2317,17 +2317,24 @@ Deno.test("deleted Close parks input only on the accepted current view release",
     });
     f.guard.mark("permissions", true, text);
     f.consent(false);
+    const pendingWrite = Promise.withResolvers<null>();
     f.reply((_sidecar, method, params) =>
       method === "sessions.opened" && !(params as { opened: boolean }).opened
-        ? Promise.reject(new Error("view release failed"))
+        ? pendingWrite.promise
         : Promise.resolve(null)
     );
-    await assertRejects(
-      () => f.navigation.close(),
+    const close = f.navigation.close();
+    const failed = assertRejects(
+      () => close,
       Error,
       "view release failed",
     );
-    assertEquals(f.location.hash, `#/local/${id}`);
+    // D97: close releases the current view before the opened flag is saved.
+    assertEquals(f.location.hash, "#project/local/%2Fp");
+    f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
+    pendingWrite.reject(new Error("view release failed"));
+    await failed;
+    assertEquals(f.location.hash, "#/local/tstv1-other");
     assertEquals(requests.draft("permission", "p"), text);
     assertEquals(f.drafts.recoveries(key), []);
 
@@ -2336,17 +2343,8 @@ Deno.test("deleted Close parks input only on the accepted current view release",
       shellEntry("tstv1-other"),
     ]);
     f.reply(() => Promise.resolve(null));
-    const directory = f.actions.directory;
-    const held = Promise.withResolvers<string>();
-    f.actions.directory = (selection) =>
-      selection.sessionID === id ? held.promise : directory(selection);
-    const superseded = f.navigation.close();
-    f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
     await settled();
     assertEquals(f.session.state.selection?.sessionID, "tstv1-other");
-    held.resolve("/p");
-    assertEquals(await superseded, false);
-    f.actions.directory = directory;
     assertEquals(await f.navigation.close(target), true);
     assertEquals(requests.draft("permission", "p"), text);
     assertEquals(f.drafts.recoveries(key), []);
@@ -2470,7 +2468,7 @@ Deno.test("delete confirmation drops only successfully deleted family drafts and
 
 for (const change of ["edit", "new helper"]) {
   Deno.test(`session deletion keeps a draft changed during confirmation: ${change}`, async () => {
-    const f = fixture();
+    const f = fixture(undefined, undefined, true, true, true);
     const root = shellEntry("tstv1-selected");
     const helper = shellEntry("tstv1-helper", "/p", root.id);
     const other = shellEntry("tstv1-other");
@@ -2499,6 +2497,10 @@ for (const change of ["edit", "new helper"]) {
       held.resolve(true);
       assertEquals(await removing, false);
       assertEquals(f.calls.some((call) => call[1] === "session.delete"), false);
+      assertEquals(
+        f.reports.at(-1)?.facts?.reason,
+        "The unsent input or affected sessions changed. Review them and try again.",
+      );
       assertEquals(
         f.drafts.current(helperKey).input,
         "Written after the question opened",
@@ -2716,32 +2718,33 @@ Deno.test("navigation observes project selection without replacing the canonical
   }
 });
 
-Deno.test("failed close membership and a later route preserve the current view and dirty input", async () => {
+Deno.test("a failed opened-flag write never restores the closed view or consumes its draft", async () => {
   const f = fixture();
   try {
-    f.guard.mark("permissions", true);
+    const key = client.sessionKey("local", "tstv1-selected");
+    f.drafts.writer(key)({ ...client.emptyDraft(), input: "Unsent" });
     f.resources.inbox("local").state.inbox.tasks = [
       shellTask("task", ["tstv1-selected"]),
     ];
-    f.reply(() => Promise.reject(new Error("membership failed")));
-    let failure: unknown;
-    try {
-      await f.navigation.close();
-    } catch (error) {
-      failure = error;
-    }
-    assertEquals((failure as Error).message, "membership failed");
-    assertEquals(f.location.hash, "#/local/tstv1-selected");
-    assertEquals(f.guard.dirty("permissions"), true);
-    assertEquals(f.messages, []);
-    const held = Promise.withResolvers<unknown>();
-    f.reply(() => held.promise);
+    const held = Promise.withResolvers<null>();
+    f.reply((_sidecar, method, params) =>
+      method === "sessions.opened" && !(params as { opened: boolean }).opened
+        ? held.promise
+        : Promise.resolve(null)
+    );
     const closing = f.navigation.close();
-    await settled();
+    const failure = assertRejects(
+      () => closing,
+      Error,
+      "Opened flag not saved",
+    );
+    assertEquals(f.location.hash, "#project/local/%2Fp");
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-other" });
-    held.resolve(null);
-    await closing;
+    held.reject(new Error("Opened flag not saved"));
+    await failure;
     assertEquals(f.location.hash, "#/local/tstv1-other");
+    assertEquals(f.drafts.current(key).input, "Unsent");
+    assertEquals(f.messages, []);
   } finally {
     f.stop();
   }
