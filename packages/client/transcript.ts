@@ -460,7 +460,11 @@ export function createTranscript(
     op.op === "message.upsert" && bounded && first &&
     !projection.state.messagesByID[op.message.id] &&
     compareMessages(op.message, first) < 0;
-  const apply = (content: ContentState, op: ContentOp): ContentState => {
+  const apply = (
+    content: ContentState,
+    op: ContentOp,
+    uninterrupted = false,
+  ): ContentState => {
     if (isAttentionOp(op)) {
       requests.receive(op);
       return attach(contentMetadata(content));
@@ -524,7 +528,7 @@ export function createTranscript(
     const recordBefore = projection.state.records;
     const projected = projection.apply(op);
     if (op.op === "message.upsert" && projection.materialized(op.message.id)) {
-      acquired.observe(op.message);
+      acquired.observe(op.message, uninterrupted);
     }
     // A native message may be one step of a reply. Retire the logical key
     // only when the reply itself is deleted, not when one step is removed.
@@ -742,6 +746,8 @@ export function createTranscript(
   let missing = false, retry: ReturnType<typeof setTimeout> | undefined;
   let recoveryAttempted = false;
   let hasBaseline = false;
+  // A raw head restores the boundary; replay can restore content, not proof.
+  let uninterruptedLive = false;
   // A create receipt proves emptiness until the first authoritative page.
   // It is not a metadata read, page or content clock.
   let creation = false;
@@ -847,6 +853,7 @@ export function createTranscript(
     }, settings.retryms);
   };
   const invalidate = () => {
+    uninterruptedLive = false;
     sources.invalidate();
     creation = false;
     missing = true;
@@ -984,6 +991,7 @@ export function createTranscript(
     bufferBytes = 0;
     fetching = false;
     hasBaseline = true;
+    uninterruptedLive = true;
     creation = false;
     initialResync = false;
     setState((draft) => {
@@ -1176,7 +1184,11 @@ export function createTranscript(
     sources.invalidate();
     void reacquireNewest("resume-miss");
   };
-  const applyLive = (draft: TranscriptState, event: ContentOp) => {
+  const applyLive = (
+    draft: TranscriptState,
+    event: ContentOp,
+    uninterrupted: boolean,
+  ) => {
     if (
       draft.temperature === "warm" && event.op === "message.upsert" &&
       !projection.state.messagesByID[event.message.id] &&
@@ -1187,7 +1199,7 @@ export function createTranscript(
             compareMessages(event.message, first) < 0;
         })())
     ) return; // Old, parked identities do not resurrect their source.
-    draft.content = apply(draft.content, event);
+    draft.content = apply(draft.content, event, uninterrupted);
     if (event.op === "session.selection") {
       if (draft.latestPrompt) {
         draft.latestPrompt = mergePromptSelection(
@@ -1234,7 +1246,7 @@ export function createTranscript(
           const { event } = frame;
           if (event.op === "message.upsert") baseline([event.message]);
           if (event.op === "part.upsert") notePart(event.part, false);
-          applyLive(draft, event);
+          applyLive(draft, event, false);
         }
         publishGaps(draft);
         draft.clock = delta.clock;
@@ -1296,6 +1308,7 @@ export function createTranscript(
     missing = false;
     fetching = false;
     hasBaseline = false;
+    uninterruptedLive = false;
     initialResync = false;
     attentionReads = undefined;
     setState((draft) => {
@@ -1730,6 +1743,7 @@ export function createTranscript(
       if (sidecarId !== target.sidecarId) return;
       if (frame.t === "harness") {
         const linked = frame.state === "connected";
+        if (!linked) uninterruptedLive = false;
         if (nativeConnected !== linked) {
           nativeConnected = linked;
           // Readiness changes even when last-good bodies and their clocks stay.
@@ -1838,12 +1852,14 @@ export function createTranscript(
           return;
         }
         clock = undefined;
+        uninterruptedLive = false;
         sources.invalidate();
         missing = true;
         void reacquireNewest("invalidated");
         return;
       }
       if (frame.t === "welcome") {
+        uninterruptedLive = false;
         minimum = retriedVersion = undefined;
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
@@ -1974,7 +1990,7 @@ export function createTranscript(
             frame.event.op === "message.upsert" ? [frame.event.message.id] : [],
           );
           setState((draft) => {
-            applyLive(draft, frame.event);
+            applyLive(draft, frame.event, uninterruptedLive);
             draft.clock = clock;
             draft.insertion = insertion(draft.revision + 1) ?? draft.insertion;
             if (frame.event.op === "message.remove" && draft.gaps.length) {
@@ -2155,7 +2171,7 @@ export function createTranscript(
           );
           const { deleted } = boundary.extend(page, {
             // The raw page is a spatial witness, but not evidence against a
-            // newer accepted mutation. Catchup bodies share the page's proof.
+            // newer accepted mutation. Admitted bodies replay after page proof.
             retain: (id) => newer(id) !== undefined,
             bodies: messages,
           })!;
