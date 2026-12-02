@@ -355,8 +355,9 @@ staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
 including plain feature helpers and their direct re-exports. Tests, declaration
 files and generated/vendor artifacts are not view consumers. The checked-in
 `mode` is `report` for rollout: findings are not exemptions or a saved baseline.
-Parse and inventory failures and S8/S9/S11/S12/S13/S14/S15/S16/S17/S18/S19/S20
-findings are errors in both modes.
+Parse and inventory failures and
+S8/S9/S11/S12/S13/S14/S15/S16/S17/S18/S19/S20/S21 findings are errors in both
+modes.
 
 The seven checks cover copied domain state, raw evidence, event-driven mutation,
 duplicated semantic derivation, unmanaged layout, unmanaged browser lifetimes,
@@ -459,6 +460,11 @@ binding have separate roles.
 
 See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
 for the repo-local installer and report command.
+
+S21 (`no-silent-action-refusal`, D85/D97) blocks in both modes. At the shell's
+session and server release boundary, refusals must go through the owner's
+visible feedback or forward an already reported release result. Browser tests
+separately prove the local effect, the visible reason and retained input.
 
 ### Transcript boundaries
 

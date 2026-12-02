@@ -1127,19 +1127,19 @@ preference broadcasts own the saved snapshot. Current task membership resolves
 the restored session's tab, including helper ancestry. Missing, foreign or
 closed locations use the same resolver's newest-root fallback.
 
-`close(target?)` captures the target's server/project and removes only explicit
-task membership through `TaskActions.remove`. It releases the tab view without
-deleting backend metadata, returns helpers to their immediate parent, and keeps
-later navigation authoritative across an asynchronous mutation. Current input
-uses the same release guard; mandatory activity uses an injected confirmation.
-`ClientTabs.close` clears only selection and remembered member state. Closing a
-view changes neither task membership nor Discovered membership. `remove(target)`
+`close(target?)` releases the view locally and saves the explicit opened flag
+separately. It returns helpers to their immediate parent, keeps drafts and
+backend metadata, and cannot restore the released view on a persistence failure.
+Mandatory activity uses an injected confirmation. `ClientTabs.close` clears
+remembered member state, not membership. When a closed session remains in its
+task, the close owner explains why and points to Move to task. `remove(target)`
 shares that same captured view-release owner, declares that the family's drafts
 will be dropped, then invokes SessionActions.remove. Only a successful native
 deletion drops those drafts and releases the affected view. Cancellation or
-failure preserves the draft; later navigation remains authoritative.
-Authoritative deletion retains task membership and a tombstone; `removeFromTask`
-is a separate user-metadata-only action.
+failure preserves the draft; later navigation remains authoritative. A changed
+release or discard scope refuses the action with a visible reason. Authoritative
+deletion retains task membership and a tombstone; `removeFromTask` is a separate
+user-metadata-only action.
 
 `createSessionActions({resources, session, current})` owns session-target
 directory resolution (index, matching selected info, then authoritative lookup),
