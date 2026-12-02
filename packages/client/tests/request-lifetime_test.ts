@@ -123,6 +123,246 @@ Deno.test("notification and dock acquire the same scoped permission inventory", 
   ]);
   assertEquals(reads, 2);
 });
+
+Deno.test("unrelated permission events do not exhaust a scope read", async () => {
+  const owner = new RequestLifetimes();
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const scope = permission.sessionID;
+  let readSignal!: AbortSignal;
+  const read = owner.readPermissions(scope, () => ({}), (signal) => {
+    readSignal = signal;
+    return held.promise;
+  }, { replayops: 2, replaybytes: 1024 });
+  for (let i = 0; i < 3; i++) {
+    const id = `unrelated-${i}`;
+    owner.receive({
+      op: "permission.upsert",
+      request: { ...permission, id, sessionID: "unrelated" },
+    });
+    owner.receive({
+      op: "permission.remove",
+      requestID: id,
+      sessionID: "unrelated",
+    });
+  }
+  assertEquals(readSignal.aborted, false);
+  held.resolve([permission]);
+  assertEquals(await read, [permission]);
+  assertEquals(owner.permissions(scope), [permission]);
+});
+
+Deno.test("a permission replay overflow immediately re-reads the same scope", async () => {
+  const owner = new RequestLifetimes();
+  const first = Promise.withResolvers<PermissionRequest[]>();
+  const recovery = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const scope = permission.sessionID;
+  const read = owner.readPermissions(scope, () => undefined, (signal) => {
+    signals.push(signal);
+    return signals.length === 1 ? first.promise : recovery.promise;
+  }, { replayops: 1, replaybytes: 8192 });
+  owner.receive({
+    op: "permission.upsert",
+    request: { ...permission, id: "changes-during-read" },
+  });
+  owner.receive({
+    op: "permission.remove",
+    requestID: "changes-during-read",
+    sessionID: scope,
+  });
+  assertEquals(signals.length, 2);
+  assertEquals(signals.map((signal) => signal.aborted), [true, false]);
+  assertEquals(owner.permissionRecovery(scope)?.kind, "pending");
+  first.resolve([]);
+  recovery.resolve([permission]);
+  assertEquals(await read, [permission]);
+  assertEquals(owner.permissions(scope), [permission]);
+  assertEquals(owner.permissionRecovery(scope), undefined);
+});
+
+Deno.test("a second permission overflow stays visible and Retry gets a fresh read", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const fresh = Promise.withResolvers<PermissionRequest[]>();
+  const ready = Promise.withResolvers<void>();
+  owner.subscribe(() => {
+    if (!owner.permissionRecovery(scope) && owner.permissions(scope).length) {
+      ready.resolve();
+    }
+  });
+  let reads = 0;
+  const interrupted = owner.readPermissions(scope, () => undefined, () => {
+    return ++reads < 3 ? held.promise : fresh.promise;
+  }, { replayops: 1, replaybytes: 8192 });
+  const result = interrupted.catch((error) => error);
+  for (let i = 0; i < 4; i++) {
+    owner.receive({
+      op: "permission.upsert",
+      request: { ...permission, id: "changing" },
+    });
+  }
+  assertEquals(reads, 2);
+  assertEquals((await result).name, "AbortError");
+  const feedback = owner.permissionRecovery(scope);
+  assertEquals(feedback?.action?.label, "Retry");
+  feedback?.action?.run();
+  assertEquals(reads, 3);
+  assertEquals(owner.permissionRecovery(scope)?.kind, "pending");
+  held.resolve([]);
+  fresh.resolve([permission]);
+  await ready.promise;
+  assertEquals(owner.permissions(scope), [permission]);
+});
+
+for (const duringRead of [false, true]) {
+  const scenario = duringRead ? "in flight" : "covered";
+  Deno.test(`routing into a permission scope re-reads it (${scenario})`, async () => {
+    const owner = new RequestLifetimes();
+    const scope = permission.sessionID;
+    const moved = {
+      ...permission,
+      id: "helper-permission",
+      sessionID: "helper",
+      time: 2,
+    };
+    let helper = permissionEntry(moved.sessionID);
+    const entry = (id: string) => id === moved.sessionID ? helper : undefined;
+    const first = Promise.withResolvers<PermissionRequest[]>();
+    const recovery = Promise.withResolvers<PermissionRequest[]>();
+    let calls = 0;
+    const read = owner.readPermissions(scope, entry, () => {
+      return ++calls === 1 ? first.promise : recovery.promise;
+    }, { replayops: 8, replaybytes: 8192 });
+    if (!duringRead) {
+      first.resolve([permission]);
+      await read;
+    }
+    owner.receive({ op: "permission.upsert", request: moved });
+    assertEquals(
+      owner.permissions(scope, entry),
+      duringRead ? [] : [permission],
+    );
+    const before = helper;
+    helper = { ...helper, parentID: scope };
+    owner.observePermissionScopes({
+      generation: "index",
+      revision: 2,
+      baseline: false,
+      changes: [{ id: moved.sessionID, before, after: helper }],
+    }, entry);
+    assertEquals(calls, 2);
+    first.resolve([permission]);
+    recovery.resolve([permission, moved]);
+    const inventory = await owner.readPermissions(scope, entry, () => {
+      throw new Error("demand must join recovery, not start another read");
+    }, { replayops: 8, replaybytes: 8192 });
+    if (duringRead) assertEquals(await read, inventory);
+    assertEquals(inventory, [permission, moved]);
+    assertEquals(owner.permissions(scope, entry), [permission, moved]);
+  });
+}
+
+Deno.test("moving a permission re-derives both covering scopes", async () => {
+  const owner = new RequestLifetimes();
+  const before = permission.sessionID;
+  const after = "new-session";
+  const entry = () => ({});
+  const budget = { replayops: 8, replaybytes: 8192 };
+  const existing = { ...permission, id: "other-permission", sessionID: after };
+  const updated = { ...permission, title: "Edited in place" };
+  assertEquals(
+    await owner.readPermissions(
+      before,
+      entry,
+      () => Promise.resolve([permission]),
+      budget,
+    ),
+    [permission],
+  );
+  assertEquals(
+    await owner.readPermissions(
+      after,
+      entry,
+      () => Promise.resolve([existing]),
+      budget,
+    ),
+    [existing],
+  );
+  const unexpected = () => Promise.reject(new Error("coverage was discarded"));
+  owner.receive({ op: "permission.upsert", request: updated });
+  assertEquals(await owner.readPermissions(before, entry, unexpected, budget), [
+    updated,
+  ]);
+
+  const moved = { ...updated, sessionID: after };
+  owner.receive({ op: "permission.upsert", request: moved });
+  assertEquals(owner.permissions(before, entry), []);
+  assertEquals(owner.permissions(after, entry), [moved, existing]);
+  let oldReads = 0;
+  assertEquals(
+    await owner.readPermissions(before, entry, () => {
+      oldReads++;
+      return Promise.resolve([]);
+    }, budget),
+    [],
+  );
+  assertEquals(oldReads, 1);
+  let newReads = 0;
+  assertEquals(
+    await owner.readPermissions(after, entry, () => {
+      newReads++;
+      return Promise.resolve([moved, existing]);
+    }, budget),
+    [moved, existing],
+  );
+  assertEquals(newReads, 1);
+});
+
+Deno.test("a stale scope read cannot move a live permission back to its old session", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const entry = () => ({});
+  const moved = { ...permission, sessionID: "new-session" };
+  owner.receive({ op: "permission.upsert", request: permission });
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const fresh = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const read = owner.readPermissions(scope, entry, (signal) => {
+    signals.push(signal);
+    return signals.length === 1 ? held.promise : fresh.promise;
+  }, { replayops: 8, replaybytes: 8192 });
+  owner.receive({ op: "permission.upsert", request: moved });
+  held.resolve([permission]);
+  await Promise.resolve();
+  assertEquals(owner.permissions(scope, entry), []);
+  assertEquals(owner.permissions(moved.sessionID, entry), [moved]);
+  assertEquals(signals.map((signal) => signal.aborted), [true, false]);
+  assertEquals(owner.permissionRecovery(scope)?.kind, "pending");
+  fresh.resolve([]);
+  assertEquals(await read, []);
+  assertEquals(owner.permissions(moved.sessionID, entry), [moved]);
+});
+
+function permissionEntry(id: string): import("@otk/protocol").IndexEntry {
+  return {
+    id,
+    directory: "/repo",
+    projectID: "project",
+    title: id,
+    archived: false,
+    status: "idle",
+    timeCreated: 1,
+    timeUpdated: 1,
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+    digest: { state: "digesting", revision: 0, turns: {} },
+  };
+}
 const question: QuestionRequest = {
   id: "q",
   sessionID: "child",

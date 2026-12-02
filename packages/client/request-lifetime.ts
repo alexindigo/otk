@@ -13,6 +13,7 @@ import { type EntryChanges, permissionRouting } from "./entry-observations.ts";
 import type { ParkDeletedInput } from "./input-guard.ts";
 import type { DisclosureIdentity } from "./disclosure.ts";
 import { formQuestionID } from "./forms.ts";
+import type { Feedback } from "./failures.ts";
 
 export type RequestKind = "permission" | "question" | "form";
 export type AttentionRequest =
@@ -76,16 +77,27 @@ function retainedText(draft: unknown): string {
 type PermissionOp = Extract<ContentOp, {
   op: "permission.upsert" | "permission.remove";
 }>;
-type PermissionRead = {
+type PermissionSource = {
+  entry: SessionLookup;
+  load: (signal: AbortSignal) => Promise<PermissionRequest[]>;
+  budget?: { replayops: number; replaybytes: number };
+};
+type PermissionAttempt = {
   controller: AbortController;
   events: Map<string, PermissionOp>;
-  entry: SessionLookup;
-  budget?: { replayops: number; replaybytes: number };
   count: number;
   bytes: number;
   routingChanged: boolean;
-  result: Promise<PermissionRequest[]>;
+};
+type PermissionRead = {
+  source: PermissionSource;
+  attempt?: PermissionAttempt;
+  result: PromiseWithResolvers<PermissionRequest[]>;
   users: number;
+};
+type PermissionRecovery = {
+  state: "rereading" | "failed";
+  source: PermissionSource;
 };
 /** One identity owns authority, local presentation and retained input. Views only project it. */
 export class RequestLifetimes {
@@ -100,8 +112,9 @@ export class RequestLifetimes {
   #permissionReads = new Map<string, PermissionRead>();
   #permissionScopes = new Map<
     string,
-    { ids: Set<string>; entry: SessionLookup }
+    { ids: Set<string>; source: PermissionSource }
   >();
+  #permissionRecoveries = new Map<string, PermissionRecovery>();
   constructor(
     readonly now: () => number = () => performance.now(),
     readonly retireDisclosures?: (scope: string) => void,
@@ -179,7 +192,7 @@ export class RequestLifetimes {
     scope: string,
     entry: SessionLookup,
     load: (signal: AbortSignal) => Promise<PermissionRequest[]>,
-    budget: PermissionRead["budget"],
+    budget: PermissionSource["budget"],
     signal?: AbortSignal,
   ): Promise<PermissionRequest[]> {
     signal?.throwIfAborted();
@@ -188,63 +201,7 @@ export class RequestLifetimes {
     }
     let current = this.#permissionReads.get(scope);
     if (!current) {
-      const controller = new AbortController();
-      const events = new Map<string, PermissionOp>();
-      const loading = Promise.withResolvers<PermissionRequest[]>();
-      const result = loading.promise.then((rows) => {
-        controller.signal.throwIfAborted();
-        const inventorySessions = new Map(
-          rows.map(({ id, sessionID }) => [id, sessionID]),
-        );
-        const admitted = (request: PermissionRequest) =>
-          this.#permissionInScope(
-            request,
-            scope,
-            entry,
-            inventorySessions.get(request.id) === request.sessionID,
-          );
-        const live = [...events.values()].filter((op) =>
-          op.op === "permission.remove" || admitted(op.request)
-        );
-        this.replace(
-          "permission",
-          rows.filter((row) => !events.has(row.id) && admitted(row)),
-          scope,
-          entry,
-          live,
-        );
-        const inventory = this.permissions(scope, entry);
-        // Replayed events carry positive arrivals across a changed route. A
-        // read begun before that route cannot prove inventory completeness.
-        if (inventory.length && !current?.routingChanged) {
-          this.#permissionScopes.set(scope, {
-            ids: new Set(inventory.map((r) => r.id)),
-            entry,
-          });
-        }
-        return inventory;
-      }).finally(() => {
-        if (this.#permissionReads.get(scope) === current) {
-          this.#permissionReads.delete(scope);
-        }
-      });
-      current = {
-        controller,
-        events,
-        entry,
-        budget,
-        count: 0,
-        bytes: 0,
-        routingChanged: false,
-        result,
-        users: 0,
-      };
-      this.#permissionReads.set(scope, current);
-      try {
-        loading.resolve(load(controller.signal));
-      } catch (error) {
-        loading.reject(error);
-      }
+      current = this.#startPermissionRead(scope, { entry, load, budget });
     }
     const read = current;
     read.users++;
@@ -255,8 +212,10 @@ export class RequestLifetimes {
       released = true;
       if (cancelled) signal?.removeEventListener("abort", cancelled);
       if (--read.users === 0 && this.#permissionReads.get(scope) === read) {
-        this.#permissionReads.delete(scope);
-        read.controller.abort();
+        this.#abortPermissionRead(scope, read);
+        if (this.#permissionRecoveries.has(scope)) {
+          this.#publishPermissionRecovery(scope, read.source, "failed");
+        }
       }
     };
     return new Promise<PermissionRequest[]>((resolve, reject) => {
@@ -267,8 +226,150 @@ export class RequestLifetimes {
         };
         signal.addEventListener("abort", cancelled, { once: true });
       }
-      void read.result.then(resolve, reject);
+      void read.result.promise.then(resolve, reject);
     }).finally(release);
+  }
+  permissionRecovery(scope: string): Feedback | undefined {
+    const recovery = this.#permissionRecoveries.get(scope);
+    if (!recovery) return;
+    if (recovery.state === "rereading") {
+      return { kind: "pending", text: "Re-reading permission requests..." };
+    }
+    return {
+      kind: "info",
+      text: "Permission requests could not be refreshed",
+      action: {
+        label: "Retry",
+        description: "Retry loading permission requests for this session",
+        run: () => {
+          if (this.#permissionRecoveries.get(scope) === recovery) {
+            this.#demandPermissionRecovery(scope, recovery.source);
+          }
+        },
+      },
+    };
+  }
+  #demandPermissionRecovery(scope: string, source: PermissionSource): void {
+    const { entry, load, budget } = source;
+    // Failure is published by the read owner even without an external waiter.
+    void this.readPermissions(scope, entry, load, budget).catch(() => {});
+  }
+  #publishPermissionRecovery(
+    scope: string,
+    source: PermissionSource,
+    state: PermissionRecovery["state"],
+  ): void {
+    this.#permissionRecoveries.set(scope, { state, source });
+    this.#changed();
+  }
+  #startPermissionRead(
+    scope: string,
+    source: PermissionSource,
+  ): PermissionRead {
+    const read: PermissionRead = {
+      source,
+      result: Promise.withResolvers<PermissionRequest[]>(),
+      users: 0,
+    };
+    this.#permissionReads.set(scope, read);
+    const recovery = this.#permissionRecoveries.has(scope);
+    if (recovery) {
+      this.#permissionRecoveries.set(scope, {
+        state: "rereading",
+        source,
+      });
+    }
+    this.#attemptPermissionRead(scope, read);
+    if (recovery) this.#changed();
+    return read;
+  }
+  #attemptPermissionRead(scope: string, read: PermissionRead): void {
+    const attempt = read.attempt = {
+      controller: new AbortController(),
+      events: new Map(),
+      count: 0,
+      bytes: 0,
+      routingChanged: false,
+    } satisfies PermissionAttempt;
+    const { controller, events } = attempt;
+    const { entry, load } = read.source;
+    const current = () =>
+      this.#permissionReads.get(scope) === read &&
+      read.attempt === attempt;
+    void (async () => {
+      try {
+        const rows = await load(controller.signal);
+        if (!current()) return;
+        this.#atomic(() => {
+          const inventorySessions = new Map(
+            rows.map(({ id, sessionID }) => [id, sessionID]),
+          );
+          const admitted = (request: PermissionRequest) =>
+            this.#permissionInScope(
+              request,
+              scope,
+              entry,
+              inventorySessions.get(request.id) === request.sessionID,
+            );
+          const live = [...events.values()].filter((op) =>
+            op.op === "permission.remove" || admitted(op.request)
+          );
+          this.replace(
+            "permission",
+            rows.filter((row) => !events.has(row.id) && admitted(row)),
+            scope,
+            entry,
+            live,
+          );
+          const inventory = this.permissions(scope, entry);
+          // A read begun before a route change cannot prove completeness.
+          if (inventory.length && !attempt.routingChanged) {
+            this.#permissionScopes.set(scope, {
+              ids: new Set(inventory.map((r) => r.id)),
+              source: read.source,
+            });
+          }
+          this.#permissionReads.delete(scope);
+          this.#permissionRecoveries.delete(scope);
+          read.result.resolve(inventory);
+        });
+      } catch (error) {
+        if (!current()) return;
+        this.#permissionReads.delete(scope);
+        if (this.#permissionRecoveries.has(scope)) {
+          this.#publishPermissionRecovery(scope, read.source, "failed");
+        }
+        read.result.reject(error);
+      }
+    })();
+  }
+  #abortPermissionRead(scope: string, read: PermissionRead): void {
+    this.#permissionReads.delete(scope);
+    const controller = read.attempt!.controller;
+    controller.abort();
+    read.result.reject(controller.signal.reason);
+  }
+  #recoverPermissionScope(
+    scope: string,
+    source: PermissionSource,
+    overflow = false,
+  ): void {
+    this.#permissionScopes.delete(scope);
+    const current = this.#permissionReads.get(scope);
+    if (overflow && this.#permissionRecoveries.has(scope) && current) {
+      this.#abortPermissionRead(scope, current);
+      this.#publishPermissionRecovery(scope, current.source, "failed");
+    } else {
+      this.#publishPermissionRecovery(scope, source, "rereading");
+      if (current) {
+        const previous = current.attempt!.controller;
+        current.attempt = undefined;
+        previous.abort();
+        this.#attemptPermissionRead(scope, current);
+      } else {
+        this.#demandPermissionRecovery(scope, source);
+      }
+    }
   }
   /** New routing facts invalidate coverage before notification consumers run. */
   observePermissionScopes(change: EntryChanges, entry: SessionLookup): void {
@@ -277,26 +378,52 @@ export class RequestLifetimes {
     );
     const beforeEntry: SessionLookup = (id) =>
       previousEntries.has(id) ? previousEntries.get(id) : entry(id);
-    for (const { id, before, after } of change.changes) {
+    const relevant = change.changes.filter(({ before, after }) => {
       const previous = permissionRouting(before);
       const current = permissionRouting(after);
+      return previous?.fresh !== current?.fresh ||
+        before?.parentID !== after?.parentID ||
+        before?.deleted !== after?.deleted ||
+        previous?.keys.length !== current?.keys.length ||
+        previous?.keys.some((key, i) => key !== current?.keys[i]);
+    });
+    if (!relevant.length) return;
+    const pending = [...this.#records.values()].flatMap((row) =>
+      row.state === "pending" && row.permission ? [row.permission] : []
+    );
+    const recover = new Map<string, PermissionSource>();
+    for (const [scope, read] of this.#permissionReads) {
+      const attempt = read.attempt!;
       if (
-        previous?.fresh === current?.fresh &&
-        before?.parentID === after?.parentID &&
-        before?.deleted === after?.deleted &&
-        previous?.keys.length === current?.keys.length &&
-        previous?.keys.every((key, i) => key === current?.keys[i]) !== false
-      ) continue;
-      for (const [scope, read] of this.#permissionReads) {
-        if (
+        relevant.some(({ id }) =>
           belongsToSession(id, scope, beforeEntry) ||
-          belongsToSession(id, scope, read.entry)
-        ) read.routingChanged = true;
-      }
-      for (const [scope, { ids }] of this.#permissionScopes) {
+          belongsToSession(id, scope, read.source.entry)
+        )
+      ) attempt.routingChanged = true;
+      if (
+        pending.some((request) =>
+          !attempt.events.has(request.id) &&
+          this.#permissionRoute(request, scope, beforeEntry) === "outside" &&
+          this.#permissionInScope(request, scope, read.source.entry)
+        )
+      ) recover.set(scope, read.source);
+    }
+    for (const [scope, { ids, source }] of this.#permissionScopes) {
+      if (
+        pending.some((request) =>
+          !ids.has(request.id) &&
+          !this.#permissionInScope(request, scope, beforeEntry) &&
+          this.#permissionInScope(request, scope, source.entry)
+        )
+      ) recover.set(scope, source);
+      for (const { id, after } of relevant) {
+        const current = permissionRouting(after);
         if (
           current?.fresh && current.keys.some((key) => !ids.has(key)) &&
-            belongsToSession(id, scope, entry) ||
+          belongsToSession(id, scope, entry)
+        ) {
+          recover.set(scope, source);
+        } else if (
           [...ids].some((key) => {
             const row = this.get("permission", key);
             return row?.sessionID === id &&
@@ -306,47 +433,85 @@ export class RequestLifetimes {
         ) this.#permissionScopes.delete(scope);
       }
     }
+    this.#atomic(() => {
+      for (const [scope, source] of recover) {
+        this.#recoverPermissionScope(scope, source);
+      }
+    });
   }
   resetPermissionScopes(
     matches: (scope: string, entry: SessionLookup) => boolean = () => true,
   ): void {
-    for (const [scope, { entry }] of this.#permissionScopes) {
-      if (matches(scope, entry)) this.#permissionScopes.delete(scope);
+    for (const [scope, { source }] of this.#permissionScopes) {
+      if (matches(scope, source.entry)) this.#permissionScopes.delete(scope);
     }
     for (const [scope, read] of this.#permissionReads) {
-      if (!matches(scope, read.entry)) continue;
-      read.controller.abort();
-      this.#permissionReads.delete(scope);
+      if (matches(scope, read.source.entry)) {
+        this.#abortPermissionRead(scope, read);
+      }
+    }
+    for (const [scope, { source }] of this.#permissionRecoveries) {
+      if (matches(scope, source.entry)) {
+        this.#permissionRecoveries.delete(scope);
+        this.#changed();
+      }
     }
   }
   receive(op: ContentOp): void {
     if (op.op === "permission.upsert" || op.op === "permission.remove") {
       const id = op.op === "permission.upsert" ? op.request.id : op.requestID;
-      // Routing may arrive after the event. Admission belongs at the read's
-      // publication boundary, not at the time the event entered the journal.
-      const bytes = this.#permissionReads.size
-        ? JSON.stringify(op).length * 2
-        : 0;
-      for (const [scope, read] of this.#permissionReads) {
-        read.bytes += bytes;
-        if (
-          !read.budget || ++read.count > read.budget.replayops ||
-          read.bytes > read.budget.replaybytes
-        ) {
-          this.#permissionReads.delete(scope);
-          read.controller.abort();
-        } else read.events.set(id, op);
-      }
-      if (op.op === "permission.upsert") {
-        for (const [scope, { ids, entry }] of this.#permissionScopes) {
+      this.#atomic(() => {
+        const overflow = new Map<string, PermissionSource>();
+        const departures = new Map<string, PermissionSource>();
+        const previous = this.get("permission", id)?.permission;
+        const moved = op.op === "permission.upsert" && previous &&
+          previous.sessionID !== op.request.sessionID;
+        let bytes: number | undefined;
+        for (const [scope, read] of this.#permissionReads) {
+          const attempt = read.attempt!;
+          const { entry, budget } = read.source;
           if (
-            !ids.has(id) && this.#permissionInScope(op.request, scope, entry)
+            moved && op.op === "permission.upsert" &&
+            this.#permissionInScope(previous, scope, entry) &&
+            !this.#permissionInScope(op.request, scope, entry)
           ) {
-            this.#permissionScopes.delete(scope);
+            // The old read may contain the old owner even if the destination
+            // event is outside its journal. Only a fresh read can prove absence.
+            departures.set(scope, read.source);
+            continue;
+          }
+          if (
+            op.op === "permission.upsert"
+              ? this.#permissionRoute(op.request, scope, entry) === "outside"
+              : !attempt.events.has(id) &&
+                !this.#permissionScopes.get(scope)?.ids.has(id)
+          ) continue;
+          attempt.bytes += bytes ??= JSON.stringify(op).length * 2;
+          if (
+            !budget || ++attempt.count > budget.replayops ||
+            attempt.bytes > budget.replaybytes
+          ) overflow.set(scope, read.source);
+          else attempt.events.set(id, op);
+        }
+        if (op.op === "permission.upsert") {
+          if (moved) this.#retirePermissionScopes(id);
+          for (const [scope, { ids, source }] of this.#permissionScopes) {
+            if (
+              !ids.has(id) &&
+              this.#permissionInScope(op.request, scope, source.entry)
+            ) this.#permissionScopes.delete(scope);
           }
         }
-      }
-      if (op.op === "permission.remove") this.#retirePermissionScopes(id);
+        if (op.op === "permission.remove") this.#retirePermissionScopes(id);
+        this.#receive(op);
+        for (const [scope, source] of departures) {
+          this.#recoverPermissionScope(scope, source);
+        }
+        for (const [scope, source] of overflow) {
+          this.#recoverPermissionScope(scope, source, true);
+        }
+      });
+      return;
     }
     this.#receive(op);
   }
@@ -687,9 +852,17 @@ export class RequestLifetimes {
     entry: SessionLookup,
     inventory = false,
   ): boolean {
-    if (this.#deleted(request.sessionID)) return false;
+    return this.#permissionRoute(request, scope, entry, inventory) === "in";
+  }
+  #permissionRoute(
+    request: PermissionRequest,
+    scope: string,
+    entry: SessionLookup,
+    inventory = false,
+  ): "in" | "unknown" | "outside" {
+    if (this.#deleted(request.sessionID)) return "outside";
     const prior = this.get("permission", request.id);
-    return this.#inScope(
+    return this.#scopeRoute(
       {
         sessionID: request.sessionID,
         scopes: prior?.sessionID === request.sessionID
@@ -707,18 +880,26 @@ export class RequestLifetimes {
     entry: SessionLookup,
     inventory = false,
   ): boolean {
-    if (!row.sessionID) return false;
+    return this.#scopeRoute(row, scope, entry, inventory) === "in";
+  }
+  #scopeRoute(
+    row: Pick<RequestLifetime, "sessionID" | "scopes">,
+    scope: string,
+    entry: SessionLookup,
+    inventory: boolean,
+  ): "in" | "unknown" | "outside" {
+    if (!row.sessionID) return "outside";
     // A successful inventory bridges missing ancestry, not a later proven move.
     const seen = new Set<string>();
     let id: string | undefined = row.sessionID;
     while (id && !seen.has(id)) {
-      if (id === scope) return true;
+      if (id === scope) return "in";
       seen.add(id);
       const known = entry(id);
-      if (!known) return inventory || row.scopes?.has(scope) === true;
+      if (!known) return inventory || row.scopes?.has(scope) ? "in" : "unknown";
       id = known.parentID;
     }
-    return false;
+    return "outside";
   }
   #pending(
     scope?: string,
