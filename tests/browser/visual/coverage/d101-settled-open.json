@@ -1,0 +1,7 @@
+{
+  "issue": "2.215 / D101",
+  "frames": {
+    "task-crumbs-opened@1280": "Parent selected after a real helper Open settles; the existing Subagents pill shows the retained helper.",
+    "task-crumbs-opened@600": "The same settled Open with both rails collapsed at narrow width."
+  }
+}
