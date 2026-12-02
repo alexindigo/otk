@@ -35,6 +35,13 @@ test("settings.execution-merge-opens-surviving-project", {
     hasText: "Merged Retired project into Active project",
   });
   await expect(toast).toHaveCount(1);
+  for (const theme of ["otk-light", "otk-light-stone", "otk-dark"]) {
+    await state.product("prefs.set", { key: "theme", value: theme });
+    await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
+    await expect(
+      toast.getByRole("button", { name: "Project settings", exact: true }),
+    ).toBeVisible();
+  }
   await toast.getByRole("button", { name: "Project settings", exact: true })
     .click();
   const dialog = page.getByRole("dialog", { name: /^Project settings:/ });

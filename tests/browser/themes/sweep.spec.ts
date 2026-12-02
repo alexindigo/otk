@@ -34,6 +34,66 @@ interface Theme {
   mode: string;
   colors: Record<string, string>;
 }
+
+test(
+  "themes.step-17-execution-primitives",
+  { tag: ["@themes", "@visual"] },
+  async ({ isolatedState: state, page, context }, info) => {
+    const facts = await state.observe<{ scenes: string }>();
+    const { themes } =
+      await (await page.request.get(facts.scenes + "/manifest.json"))
+        .json() as { themes: Theme[] };
+    await page.goto(
+      facts.scenes + "/styles/?scene=execution&server=" +
+        encodeURIComponent(state.url),
+    );
+    await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+    const samples = page.getByRole("region", {
+      name: "Execution status samples",
+    });
+    const owners = page.getByRole("region", { name: "Owner samples" });
+    const waiting = page.getByRole("region", { name: "Waiting samples" });
+    const cdp = await context.newCDPSession(page);
+    for (const theme of themes) {
+      await test.step(theme.id, async () => {
+        await state.product("prefs.set", { key: "theme", value: theme.id });
+        await tokens(page, theme);
+        await expect(samples.locator("[data-status]")).toHaveCount(9);
+        await expect(samples.locator("[data-state=running]")).toHaveCount(3);
+        await expect(samples.locator("[data-state=found]")).toHaveCount(1);
+        await expect(samples.locator("[data-state=idle]")).toHaveCount(0);
+        await expect(owners.locator("[data-owner-kind=container-default]"))
+          .toHaveCount(4);
+        await expect(owners.locator("[data-owner-kind=container-custom]"))
+          .toHaveCount(4);
+        await expect(
+          owners.locator(
+            "[data-owner-kind=host-custom] [data-connection-state]",
+          ),
+        ).toHaveCount(0);
+        for (const kind of ["container-default", "container-custom"]) {
+          for (
+            const status of ["connected", "disconnected", "connecting", "error"]
+          ) {
+            await expect(
+              owners.locator(
+                `[data-owner-kind=${kind}] [data-connection-state=${status}]`,
+              ),
+            ).toBeVisible();
+          }
+        }
+        await expect(
+          waiting.getByRole("button", { name: "Cancel", exact: true }),
+        ).toHaveCount(2);
+        await expect(
+          waiting.getByRole("button", { name: "Retry", exact: true }),
+        ).toBeVisible();
+        await expect(waiting.locator("[data-state=found]")).toHaveCount(1);
+        await capture(page, cdp, info, `mh17-execution-primitives-${theme.id}`);
+      });
+    }
+  },
+);
 const ids = Array.from({ length: 11 }, (_, i) => `tstv1-visual-${i + 1}`)
   .concat("tstv1-otk");
 async function settled(page: Page) {
