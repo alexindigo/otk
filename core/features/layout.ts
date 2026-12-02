@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  disclosureLayoutField,
   isProjectLocation,
   isSessionTreeKind,
   type Preferences,
@@ -16,7 +17,12 @@ import type { NavigationDefault } from "./navigation-default.ts";
 import { readExecution } from "../requests/policies.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
-import { markLayoutCommit } from "./layout-commits.ts";
+import {
+  changedDisclosures,
+  expectedLayout,
+  markLayoutCommit,
+  requireLayoutRevision,
+} from "./layout-commits.ts";
 
 /** Field intents merge at the authoritative owner, never against view props. */
 export function register(
@@ -48,22 +54,35 @@ export function register(
       () => ({ resource: "layout" }),
       receipt,
     ),
-    params: (patch) => patch,
+    params: ({ expectedLayout: raw, ...patch }) => {
+      const revision = expectedLayout(raw);
+      const fields = [...SHELL_CHROME_FIELDS, "discoveredCollapsed" as const]
+        .filter((field) => Object.hasOwn(patch, field));
+      if (
+        revision && (fields.length !== 1 || Object.keys(patch).length !== 1)
+      ) {
+        throw new HarnessError("params", "Expected one guarded layout field");
+      }
+      return { patch, revision, fields };
+    },
     // No await between reading and saving: other gestures/tabs cannot interleave.
     // Prefs validates the complete result before persistence or broadcast.
-    handler: (ctx, patch) =>
+    handler: (ctx, { patch, revision, fields }) =>
       localWrite(
         ctx,
         (tx) => {
+          const before = prefs.get().shellLayout;
+          const after = { ...before, ...patch };
+          if (revision) requireLayoutRevision(prefs, fields[0], revision);
           markLayoutCommit(
             prefs,
             tx,
-            SHELL_CHROME_FIELDS.filter((field) => Object.hasOwn(patch, field)),
+            [...new Set([...fields, ...changedDisclosures(before, after)])],
             ctx.execution?.key,
           );
           return prefs.set(
             "shellLayout",
-            { ...prefs.get().shellLayout, ...patch },
+            after,
             tx,
           );
         },
@@ -81,11 +100,15 @@ export function register(
         sidecarId: text(value, "sidecarId")!,
         directory: text(value, "directory")!,
         collapsed: value.collapsed,
+        revision: expectedLayout(value.expectedLayout),
       };
     },
     handler: (ctx, value) =>
       localWrite(ctx, (tx) => {
         const layout = prefs.get().shellLayout;
+        const field = disclosureLayoutField(value);
+        requireLayoutRevision(prefs, field, value.revision);
+        markLayoutCommit(prefs, tx, [field], ctx.execution?.key);
         return prefs.set("shellLayout", {
           ...layout,
           projectCollapsed: {
@@ -108,11 +131,15 @@ export function register(
         kind: value.kind,
         id: text(value, "id")!,
         collapsed: value.collapsed,
+        revision: expectedLayout(value.expectedLayout),
       };
     },
     handler: (ctx, value) =>
       localWrite(ctx, (tx) => {
         const layout = prefs.get().shellLayout;
+        const field = disclosureLayoutField(value);
+        requireLayoutRevision(prefs, field, value.revision);
+        markLayoutCommit(prefs, tx, [field], ctx.execution?.key);
         const treeCollapsed = { ...layout.treeCollapsed };
         const key = treeLayoutKey(value);
         if (value.collapsed) treeCollapsed[key] = true;

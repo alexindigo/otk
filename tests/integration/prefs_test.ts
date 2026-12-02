@@ -48,6 +48,70 @@ test("old server text size seeds the page but is no longer a preference", async 
   }
 });
 
+test("existing stored disclosures survive startup and accept unguarded saves", async () => {
+  const fake = new FakeLlm(), oc = await selectedNative(fake);
+  const stored: Preferences["shellLayout"] = {
+    ...DEFAULT_PREFS.shellLayout,
+    discoveredCollapsed: true,
+    projectCollapsed: {
+      '["local","/stored"]': true,
+      '["local","/open"]': false,
+    },
+    treeCollapsed: {
+      '["local","task","stored"]': true,
+      '["local","ungrouped","stored"]': true,
+      '["local","session","opcv2-stored"]': true,
+    },
+  };
+  const server = await SidecarTest.start(oc, {}, {
+    beforeStart(statePath) {
+      const db = new OtkDb(statePath, [prefsMigrations], { busyms: 5000 });
+      try {
+        db.connection.prepare(
+          "INSERT INTO prefs(key, value, updated) VALUES (?, ?, ?)",
+        ).run("shellLayout", JSON.stringify(stored), 1);
+      } finally {
+        db.close();
+      }
+    },
+  });
+  const client = new WsClient(server.url);
+  try {
+    await client.connect();
+    assertEquals(
+      (await client.rpc<Preferences>("prefs.get", {})).shellLayout,
+      stored,
+    );
+    await client.rpc("layout.project", {
+      sidecarId: "local",
+      directory: "/stored",
+      collapsed: false,
+    });
+    await client.rpc("layout.tree", {
+      sidecarId: "local",
+      kind: "task",
+      id: "stored",
+      collapsed: false,
+    });
+    await client.rpc("layout.patch", { discoveredCollapsed: false });
+    const next = (await client.rpc<Preferences>("prefs.get", {})).shellLayout;
+    assertEquals(next.discoveredCollapsed, false);
+    assertEquals(next.projectCollapsed, {
+      '["local","/stored"]': false,
+      '["local","/open"]': false,
+    });
+    assertEquals(next.treeCollapsed, {
+      '["local","ungrouped","stored"]': true,
+      '["local","session","opcv2-stored"]': true,
+    });
+  } finally {
+    await client.close();
+    await server.stop();
+    await oc.stop();
+    await fake.stop();
+  }
+});
+
 test("layout.tree merges collapse intents and deletes expanded keys", async () => {
   const fake = new FakeLlm(), oc = await selectedNative(fake);
   const server = await SidecarTest.start(oc);

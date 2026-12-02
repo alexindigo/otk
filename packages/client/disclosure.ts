@@ -91,6 +91,10 @@ export const permissionActivityDisclosureScope = (server?: string): string =>
 export interface DurableStore {
   read(identity: DisclosureIdentity): boolean | undefined;
   save(identity: DisclosureIdentity, open: boolean): Promise<void>;
+  /** The shared preference owner already publishes this choice and its outcome. */
+  status?(
+    identity: DisclosureIdentity,
+  ): { pending: boolean; error: unknown; failureOrder: number };
 }
 export interface DisclosureState {
   open(): boolean;
@@ -248,6 +252,8 @@ export function createDisclosures({
         return current() ? value : undefined;
       };
       const baseline = () => store?.read(value.identity);
+      const owned = () =>
+        current() ? store?.status?.(value.identity) : undefined;
       const intent = (saved: boolean | undefined) => {
         const state = read();
         if (
@@ -264,6 +270,12 @@ export function createDisclosures({
       };
       const set = (open: boolean): Promise<void> => {
         if (!current()) return Promise.resolve();
+        if (store?.status) {
+          value.intent = undefined;
+          const saved = store.save(value.identity, open);
+          publish([key], [kind]);
+          return saved;
+        }
         const revision = ++value.revision;
         value.intent = open;
         value.error = undefined;
@@ -304,10 +316,12 @@ export function createDisclosures({
       };
       return {
         open,
-        chosen: () => intent(baseline()) !== undefined,
-        pending: () => read()?.pending ?? false,
-        error: () => read()?.error,
-        failureOrder: () => read()?.failureOrder ?? 0,
+        chosen: () =>
+          intent(baseline()) !== undefined || !!owned()?.pending ||
+          !!owned()?.failureOrder,
+        pending: () => owned()?.pending ?? read()?.pending ?? false,
+        error: () => owned()?.error ?? read()?.error,
+        failureOrder: () => owned()?.failureOrder ?? read()?.failureOrder ?? 0,
         set,
         retry: () => set(open()),
       };

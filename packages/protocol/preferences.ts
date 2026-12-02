@@ -34,8 +34,13 @@ export const isPreference: PreferenceRegistry["validate"] = preferences.validate
 
 export { registerDiffPreferences } from "./preferences/diff.ts";
 export {
+  type DisclosureLayoutField,
+  disclosureLayoutField,
+  isGuardedLayoutChoice,
   isProjectLocation,
   isSessionTreeKind,
+  LAYOUT_SUPERSEDED,
+  type LayoutRevision,
   projectLayoutKey,
   type ProjectLocation,
   registerLayoutPreferences,
@@ -47,6 +52,7 @@ export {
   type ShellLayout,
   type ShellLayoutCommit,
   type ShellLayoutCommits,
+  type ShellLayoutField,
   treeLayoutKey,
 } from "./preferences/layout.ts";
 export { registerKeymapPreferences } from "./preferences/keymap.ts";

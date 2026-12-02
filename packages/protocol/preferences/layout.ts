@@ -58,6 +58,27 @@ export const SHELL_CHROME_FIELDS = [
   "rightView",
 ] as const;
 export type ShellChromeField = typeof SHELL_CHROME_FIELDS[number];
+export type DisclosureLayoutField =
+  | "discoveredCollapsed"
+  | `project:${string}`
+  | `tree:${string}`;
+export type ShellLayoutField = ShellChromeField | DisclosureLayoutField;
+export interface LayoutRevision {
+  readonly epoch: string;
+  readonly order: number;
+}
+export const LAYOUT_SUPERSEDED = "layout.superseded";
+
+/** Only guarded choices have a feature-owned cross-document replay. */
+export function isGuardedLayoutChoice(
+  method: string,
+  params: unknown,
+): boolean {
+  return (method === "layout.patch" || method === "layout.project" ||
+    method === "layout.tree") &&
+    !!params && typeof params === "object" &&
+    Object.hasOwn(params, "expectedLayout");
+}
 export interface ShellLayoutCommit {
   readonly order: number;
   readonly request: Readonly<Pick<IntentIdentity, "clientID" | "key">> | null;
@@ -66,7 +87,7 @@ export interface ShellLayoutCommit {
 export interface ShellLayoutCommits {
   readonly epoch: string;
   readonly fields: Readonly<
-    Partial<Record<ShellChromeField, ShellLayoutCommit>>
+    Partial<Record<ShellLayoutField, ShellLayoutCommit>>
   >;
 }
 export type SessionTreeKind = "task" | "ungrouped" | "session";
@@ -89,16 +110,35 @@ export interface LayoutRpcMethods {
     params: { directory: string; preferred?: string; attention?: boolean };
     result: string | null;
   };
-  "layout.patch": { params: Partial<ShellLayout>; result: Preferences };
+  "layout.patch": {
+    params: Partial<ShellLayout> & { expectedLayout?: LayoutRevision };
+    result: Preferences;
+  };
   "layout.project": {
-    params: { sidecarId: string; directory: string; collapsed: boolean };
+    params: {
+      sidecarId: string;
+      directory: string;
+      collapsed: boolean;
+      expectedLayout?: LayoutRevision;
+    };
     result: Preferences;
   };
   "layout.location": { params: ProjectLocation; result: Preferences };
   "layout.tree": {
-    params: SessionTreeTarget & { collapsed: boolean };
+    params: SessionTreeTarget & {
+      collapsed: boolean;
+      expectedLayout?: LayoutRevision;
+    };
     result: Preferences;
   };
+}
+
+export function disclosureLayoutField(
+  target: SessionTreeTarget | { sidecarId?: string; directory: string },
+): `project:${string}` | `tree:${string}` {
+  return "kind" in target
+    ? `tree:${treeLayoutKey(target)}`
+    : `project:${projectLayoutKey(target)}`;
 }
 export function isProjectLocation(value: unknown): value is ProjectLocation {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;

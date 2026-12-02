@@ -3,6 +3,7 @@ import { randomID } from "@otk/protocol";
 import {
   canonicalRequest,
   createRequestMetadata,
+  isGuardedLayoutChoice,
   isSessionID,
   REQUEST_WINDOW_EXPIRED_FACTS,
   requestFailureFacts,
@@ -33,6 +34,11 @@ const requestMetadata = createRequestMetadata();
 /** Preparation reserves identity, not transport authority. Welcome owns windows. */
 export type ClientIntent = Omit<IntentIdentity, "window">;
 
+export interface ChoiceAdmission {
+  window: string;
+  principal?: string;
+}
+
 export interface RequestOptions {
   /** An exact request consumed by a feature rather than fallback feedback. */
   presentation?: "delivery" | "delivery-result" | "feature-owned";
@@ -41,6 +47,11 @@ export interface RequestOptions {
   owner?: string;
   origin?: import("@otk/protocol").RequestOrigin;
   facts?: import("@otk/protocol").FailureFacts;
+  /** A guarded choice keeps its own exact admission across documents. */
+  choice?: {
+    admission?: ChoiceAdmission;
+    dispatched(admission: ChoiceAdmission): void;
+  };
 }
 export interface OperationState {
   presentation?: RequestOptions["presentation"];
@@ -99,6 +110,7 @@ export interface RequestTrackerOptions {
   kind?: (method: string) => "read" | "mutation" | "lease";
 }
 interface Pending {
+  choice?: RequestOptions["choice"];
   principal?: string;
   state: OperationState;
   params?: unknown;
@@ -205,7 +217,8 @@ export class RequestTracker {
         server: this.options.server ?? "",
         clientID: this.clientID,
         operations: [...this.#pending.values()].filter((item) =>
-          active(item.state) && this.#hasReloadCustody(item.state.method)
+          active(item.state) && this.#hasReloadCustody(item.state.method) &&
+          !isGuardedLayoutChoice(item.state.method, item.params)
         ).map(({ state, principal }) => ({
           principal,
           ref: { ...state.ref },
@@ -228,6 +241,7 @@ export class RequestTracker {
       operations: [...this.#pending.values()].filter((item) =>
         item.state.phase !== "released" &&
         this.#hasReloadCustody(item.state.method) &&
+        !isGuardedLayoutChoice(item.state.method, item.params) &&
         !requestMetadata.get(item.state.method)?.privatePayload
       ).map(({ state, params, principal, submitted }) => ({
         state,
@@ -264,6 +278,7 @@ export class RequestTracker {
         throw new Error("Reload request custody belongs to another tab");
       }
       if (!this.#hasReloadCustody(saved.state.method)) continue;
+      if (isGuardedLayoutChoice(saved.state.method, saved.params)) continue;
       const item = this.#pending.get(saved.state.ref.key) ??
         this.#create({ ...saved.state, connection: "reconnecting" });
       item.state = { ...saved.state, connection: "reconnecting" };
@@ -334,6 +349,7 @@ export class RequestTracker {
         item.state = { ...item.state, ref: { ...item.state.ref, window } };
         frame = { ...frame, ref: item.state.ref };
         item.submitted = true;
+        item.choice?.dispatched({ window, principal: item.principal });
       }
     }
     try {
@@ -484,13 +500,17 @@ export class RequestTracker {
     options: RequestOptions = {},
   ): Operation<unknown> {
     const intent = options.intent ?? this.intent();
+    const choice = isGuardedLayoutChoice(method, params)
+      ? options.choice
+      : undefined;
+    const admission = choice?.admission;
     const prior = this.#pending.get(intent.key);
     const ref: RequestRef = {
       clientID: intent.clientID,
       key: intent.key,
       // A submitted operation retains its receipt authority across reconnects.
       // New work receives a window only when it is actually dispatched.
-      window: prior?.state.ref.window ??
+      window: prior?.state.ref.window ?? admission?.window ??
         (method.startsWith("bootstrap.") ? "bootstrap" : ""),
       id: randomID(),
       ...(options.intent?.origin ?? options.origin
@@ -542,6 +562,15 @@ export class RequestTracker {
       JSON.parse(canonical),
       canonical,
     );
+    item.choice = choice;
+    if (admission) {
+      item.submitted = true;
+      item.principal = admission.principal;
+      if (item.principal !== this.#principal) {
+        item.operation.release();
+        return item.operation;
+      }
+    }
     // Reservation precedes publication and transport, including synchronous receivers.
     const release = () => item.operation.release();
     options.signal?.addEventListener("abort", release, { once: true });

@@ -49,6 +49,69 @@ export function layoutOwnerErrors(source: string): string[] {
       : [fn.body];
     return values.length === 1 ? parsed.value(values[0]) : undefined;
   };
+  // Guarded RPCs can only persist the proven rest patch from the decoder.
+  // Neither the envelope nor the guard from the wire is that patch.
+  const decoderField = options?.type === "ObjectExpression"
+    ? options.properties.find((p) =>
+      p.type === "ObjectProperty" && property(p.key) === "params"
+    )
+    : undefined;
+  let intentBinding = patch;
+  const guarded = patch?.type === "ObjectPattern";
+  if (decoderField && !guarded) return error;
+  if (guarded) {
+    const decoder = decoderField?.type === "ObjectProperty"
+      ? parsed.value(decoderField.value)
+      : undefined;
+    if (decoder?.type !== "ArrowFunctionExpression" || decoder.async) {
+      return ["guarded layout requires explicit parameter decoding"];
+    }
+    const wire = decoder.params[0];
+    const decoded = output(decoder);
+    if (
+      wire?.type !== "ObjectPattern" || wire.properties.length !== 2 ||
+      decoded?.type !== "ObjectExpression"
+    ) return ["guarded layout decoder must separate metadata from the patch"];
+    const [guard, rest] = wire.properties;
+    if (
+      guard?.type !== "ObjectProperty" || guard.computed ||
+      property(guard.key) !== "expectedLayout" || rest?.type !== "RestElement"
+    ) {
+      return [
+        "guarded layout decoder must remove expectedLayout by destructuring",
+      ];
+    }
+    const outputPatch = decoded.properties.find((p) =>
+      p.type === "ObjectProperty" && !p.computed && property(p.key) === "patch"
+    );
+    const restBinding = parsed.access(rest.argument);
+    const patchBinding = outputPatch?.type === "ObjectProperty"
+      ? parsed.access(outputPatch.value)
+      : undefined;
+    if (
+      !restBinding || !patchBinding ||
+      patchBinding.binding !== restBinding.binding ||
+      patchBinding.fields.length || decoded.properties.some((p) =>
+        p.type !== "ObjectProperty" || p.computed
+      ) || decoded.properties.filter((p) =>
+          p.type === "ObjectProperty" && property(p.key) === "patch"
+        ).length !== 1
+    ) {
+      return [
+        "guarded layout decoder must return only the rest value as patch",
+      ];
+    }
+    const inputPatch = patch.properties.find((p) =>
+      p.type === "ObjectProperty" && !p.computed && property(p.key) === "patch"
+    );
+    if (
+      inputPatch?.type !== "ObjectProperty" ||
+      inputPatch.value.type !== "Identifier"
+    ) {
+      return ["guarded layout handler must bind its decoded patch"];
+    }
+    intentBinding = inputPatch.value;
+  }
   let writer = handler;
   let call = output(handler);
   if (call?.type === "CallExpression") {
@@ -83,6 +146,7 @@ export function layoutOwnerErrors(source: string): string[] {
     }
   }
   if (
+    (guarded && writer === handler) ||
     call?.type !== "CallExpression" ||
     parsed.string(call.arguments[0]) !== "shellLayout"
   ) return error;
@@ -127,13 +191,15 @@ export function layoutOwnerErrors(source: string): string[] {
   ) return error;
   const getter = parsed.access(read.callee);
   const fields = parsed.access(intent.argument);
-  const input = parsed.access(patch);
+  const input = parsed.access(intentBinding);
+  const path = guarded ? "patch" : "";
   return getter?.binding === saved.binding && getter.fields.length === 1 &&
       getter.fields[0] === "get" && fields && input &&
-      !fields.fields.length && !input.fields.length &&
+      fields.fields.length === input.fields.length &&
+      input.fields.join(".") === path && fields.fields.join(".") === path &&
       fields.binding === input.binding
     ? []
-    : error;
+    : ["layout merge must use the original field patch and owner read"];
 }
 Deno.test("composer and tool hosts remain open while client owns browser drafts", async () => {
   for (
@@ -287,7 +353,7 @@ Deno.test("layout controls send field intents to the authoritative persistence o
   );
   assertMatch(
     shell,
-    /\brpc\.call\(\s*"layout\.patch",\s*patch,\s*\{\s*intent,/,
+    /\brpc\.call\(\s*"layout\.patch",\s*expectedLayout \? \{ \.\.\.patch, expectedLayout \} : patch,\s*\{\s*intent,/,
   );
   const owner = await Deno.readTextFile(
     new URL("core/features/layout.ts", root),
@@ -486,6 +552,42 @@ Deno.test("layout ownership follows the synchronous atomic-write callback and it
       "function commit(context, run) { return run(fakeScope); }",
     ]
   ) assert(layoutOwnerErrors(source(body, imports)).length > 0, imports);
+});
+
+Deno.test("layout revision guard cannot escape the transaction or become stored data", () => {
+  const source = (params: string, handler: string) => `
+    import { localWrite } from "../requests/policies.ts";
+    export function register(rpc, prefs) {
+      rpc.register("layout.patch", { params: ${params}, handler: ${handler} });
+    }
+  `;
+  const decode =
+    "({ expectedLayout, ...patch }) => ({ patch, revision: expectedLayout })";
+  const save =
+    '(ctx, { patch, revision }) => localWrite(ctx, tx => prefs.set("shellLayout", { ...prefs.get().shellLayout, ...patch }, tx), receipt)';
+  assertEquals(layoutOwnerErrors(source(decode, save)), []);
+  assert(
+    layoutOwnerErrors(
+      source(
+        decode,
+        '(ctx, { patch }) => prefs.set("shellLayout", { ...prefs.get().shellLayout, ...patch })',
+      ),
+    ).length > 0,
+    "an unguarded out-of-transaction write was accepted",
+  );
+  assert(
+    layoutOwnerErrors(
+      source(
+        decode,
+        save.replace("...patch", "...patch, expectedLayout: revision"),
+      ),
+    ).length > 0,
+    "an explicit persisted guard was accepted",
+  );
+  assert(
+    layoutOwnerErrors(source("wire => ({ patch: wire })", save)).length > 0,
+    "a patch containing the unsplit guard was accepted",
+  );
 });
 
 for (
