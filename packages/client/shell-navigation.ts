@@ -160,6 +160,8 @@ export interface ShellNavigation {
   retryDestination(): void;
   subscribe(listener: (state: ShellNavigationState) => void): () => void;
   navigate(selection: Selection): boolean;
+  requestOpen(selection: Selection): boolean;
+  viewSession(selection: Selection): Promise<boolean>;
   back(): boolean;
   forward(): boolean;
   traverse(direction: "back" | "forward"): Promise<boolean>;
@@ -231,7 +233,7 @@ export function createShellNavigation(o: {
   const creations = new Map<string, PendingCreation>();
   // History can reopen a task without recording a new explicit D76 open.
   type RouteCause = "default" | "explicit" | "history" | "restore";
-  let routeCause: RouteCause = "explicit";
+  let routeCause: RouteCause = "default";
   let capturedDestination: TaskDestination | undefined;
   let attentionIntent: boolean | undefined;
   let behindSettings: { entry: NavigationEntry; cause: RouteCause } | undefined;
@@ -241,7 +243,7 @@ export function createShellNavigation(o: {
     cause: RouteCause;
     at: number;
     connection?: number;
-    helperOpenPublished?: true;
+    openPublished?: true;
     destination?: TaskDestination;
     completion: PromiseWithResolvers<boolean>;
   } | undefined;
@@ -548,16 +550,18 @@ export function createShellNavigation(o: {
     const previous = session.state.selection;
     const alreadyShown = previous?.sidecarId === target.sidecarId &&
       previous.sessionID === target.sessionID;
-    const openHelperLocally = cause === "explicit" && !entry?.deleted &&
-      !!entry?.parentID && entry.hierarchy?.ancestry === "complete" &&
-      entry.hierarchy.membership?.kind === "assigned" && !!task && !task.closed;
+    const membership = entry?.hierarchy?.membership;
+    const openLocally = cause === "explicit" && !entry?.deleted &&
+      entry?.hierarchy?.ancestry === "complete" &&
+      (membership?.kind === "unassigned" ||
+        membership?.kind === "assigned" && !!task && !task.closed);
     if (
       destination || cause !== "restore" &&
         entry?.hierarchy?.ancestry === "complete" && !task?.closed
     ) {
       publishSession(target, destination, false);
-      if (openHelperLocally) {
-        attempt.helperOpenPublished = true;
+      if (openLocally) {
+        attempt.openPublished = true;
         void setOpened(target, true).catch(fail);
       }
     } else if (!alreadyShown) {
@@ -846,7 +850,7 @@ export function createShellNavigation(o: {
       store.update((draft) => delete draft.pendingSelection);
       finishDestination();
       if (
-        cause === "explicit" && !attempt.helperOpenPublished && !deleted &&
+        cause === "explicit" && !attempt.openPublished && !deleted &&
         !task?.closed &&
         destination?.hierarchy.membership?.kind !== "pending"
       ) {
@@ -868,7 +872,7 @@ export function createShellNavigation(o: {
     const at = revision;
     routeCause = explicit ? "explicit" : "default";
     const accepted = navigation.open(hashFor(selection), mode);
-    routeCause = "explicit";
+    routeCause = "default";
     if (!accepted) return false;
     closeSettings();
     // The URL can already name this session after a restore or history move.
@@ -899,8 +903,11 @@ export function createShellNavigation(o: {
     return true;
   };
   // Completion is available to remote-dependent callers; publication is local.
-  const openSessionInTask = async (target: Selection): Promise<boolean> => {
-    if (!navigate(target, undefined, true)) return false;
+  const selectSession = async (
+    target: Selection,
+    explicit = false,
+  ): Promise<boolean> => {
+    if (!navigate(target, undefined, explicit)) return false;
     const attempt = pendingRoute;
     if (
       attempt?.at === revision &&
@@ -936,7 +943,7 @@ export function createShellNavigation(o: {
       } else if (value.sessionID && value.destination) {
         capturedDestination = value.destination;
         try {
-          navigate({ sidecarId, sessionID: value.sessionID }, "replace", true);
+          navigate({ sidecarId, sessionID: value.sessionID }, "replace");
         } finally {
           capturedDestination = undefined;
         }
@@ -1040,7 +1047,6 @@ export function createShellNavigation(o: {
               navigate(
                 { sidecarId: target.sidecarId, sessionID: id },
                 mode,
-                explicitAttention,
               )
             ) {
               missingRemembered(id);
@@ -1533,27 +1539,29 @@ export function createShellNavigation(o: {
         resolveProject();
       }
     },
-    navigate: (target) => navigate(target, undefined, true),
-    openSessionInTask,
+    navigate: (target) => navigate(target),
+    requestOpen: (target) => navigate(target, undefined, true),
+    viewSession: (target) => selectSession(target),
+    openSessionInTask: (target) => selectSession(target, true),
     async followMembership(target) {
       const current = session.state.selection;
       if (
         current?.sidecarId !== target.sidecarId ||
         current.sessionID !== target.sessionID
       ) {
-        return await openSessionInTask(target);
+        return await selectSession(target);
       }
       advanceIntent();
       store.update((draft) => {
         draft.pendingSelection = target;
       });
-      return await admitSessionRoute(target, "explicit");
+      return await admitSessionRoute(target, "default");
     },
     async selectDiscovered(location, page = false) {
       const current = !page &&
         resources.tabs(location).rememberedFor("discovered");
       if (current) {
-        return await openSessionInTask({
+        return await selectSession({
           sidecarId: location.sidecarId,
           sessionID: current,
         });
@@ -1590,12 +1598,12 @@ export function createShellNavigation(o: {
       try {
         applyRoute(resume.entry.hash, resume.entry, "command");
       } finally {
-        routeCause = "explicit";
+        routeCause = "default";
       }
     },
     openAttention: (target) => openProject(target, true),
     openProject,
-    openChild: (id) => openSessionInTask(actions.child(id)),
+    openChild: (id) => selectSession(actions.child(id), true),
     projectHome: () =>
       !!store.state.project &&
       projectPage(store.state.project),

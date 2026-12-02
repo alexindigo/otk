@@ -1839,6 +1839,28 @@ Deno.test("an explicit open of a restored helper is not deduplicated with its UR
     f.stop();
   }
 });
+Deno.test("D103 viewing an exact session does not record Open", async () => {
+  const f = fixture("");
+  const root = shellEntry("tstv1-selected");
+  const helper = shellEntry("tstv1-helper", "/p", root.id);
+  const target = { sidecarId: "local", sessionID: helper.id };
+  try {
+    f.entries("local", [root, helper]);
+    assert(f.navigation.navigate(target));
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, helper.id);
+    assertEquals(f.calls.filter((call) => call[1] === "sessions.opened"), []);
+    assert(await f.navigation.openSessionInTask(target));
+    await settled();
+    assertEquals(f.calls.filter((call) => call[1] === "sessions.opened"), [[
+      "local",
+      "sessions.opened",
+      { sessionID: helper.id, opened: true },
+    ]]);
+  } finally {
+    f.stop();
+  }
+});
 Deno.test("shell navigation opens existing project roots or project-only hashes and home", async () => {
   const f = fixture();
   f.navigation.showSettings();
