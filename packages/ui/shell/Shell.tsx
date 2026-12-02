@@ -93,7 +93,7 @@ import { isMacKeyboard } from "../keyboard/keys.ts";
 import DisplayMenu from "../components/DisplayMenu.tsx";
 import Login from "../components/Login.tsx";
 import NotificationSettings from "../components/NotificationSettings.tsx";
-import { paintVisualPreferences } from "../features/visual.ts";
+import { paintTextSize, paintVisualPreferences } from "../features/visual.ts";
 import { ProjectSettings } from "../features/projects.tsx";
 import {
   ContainerTemplates,
@@ -143,6 +143,7 @@ export default function Shell(
     api: URL;
     policy?: import("@otk/protocol").ClientRequestPolicy;
     build?: string;
+    legacyTextSize?: unknown;
   },
 ): import("solid-js").Element {
   const { parts, panels, tools } = useUiRegistries();
@@ -171,6 +172,7 @@ export default function Shell(
     work,
     liveClock,
     toggles,
+    textSize,
     interact,
   } = createShellState({
     api: props.api,
@@ -178,6 +180,7 @@ export default function Shell(
     tools,
     policy: props.policy,
     build: props.build,
+    legacyTextSize: props.legacyTextSize,
     confirm: confirmCommand,
     reportOperation,
     openExecutionSettings: (target) => openExecutionSettings(target),
@@ -250,6 +253,15 @@ export default function Shell(
   const [leftRail, setLeftRail] = createSignal<HTMLElement>();
   const layout = () => resources.shellLayout();
   const presentation = createPanelPresentation({ app: root, leftRail, layout });
+  // Before mounting shell content, not after the first server publication.
+  paintTextSize(textSize.value);
+  const [size, setSize] = createSignal(textSize.value);
+  onCleanup(textSize.subscribe((value) => {
+    paintTextSize(value);
+    setSize(value);
+    presentation.measure();
+  }));
+  const textSizeControl = { value: size, set: textSize.set };
   const sheet = () => presentation.mode() === "sheet";
   const panelToggleTitle = () =>
     sheet()
@@ -481,7 +493,6 @@ export default function Shell(
     () => [
       toggles.state.prefs.reducedColors,
       toggles.state.prefs.animationsOff,
-      toggles.state.prefs.textSize,
     ],
     () => {
       paintVisualPreferences(toggles.state.prefs);
@@ -1616,6 +1627,7 @@ export default function Shell(
                       appearance={
                         <>
                           <VisualSettings
+                            textSize={textSizeControl}
                             prefs={toggles.state.prefs}
                             ready={toggles.state.ready}
                             onSet={(key, value) =>

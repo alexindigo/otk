@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import type { Locator, Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -259,7 +260,7 @@ async function matrix(state: TestState, page: Page, side: "left" | "right") {
       content: `:root{font-size:${root}px}`,
     });
     for (const text of ["100", "125"]) {
-      await state.product("prefs.set", { key: "textSize", value: text });
+      await setTextSize(state, page, text);
       await expect(page.locator("html")).toHaveCSS(
         "--otk-scale",
         String(+text / 100),

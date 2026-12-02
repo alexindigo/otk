@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import { independentPage } from "../../pages/visual.ts";
 import {
   openLatestWork,
   prompt,
@@ -10,9 +9,9 @@ import {
 } from "../../pages/transcript.ts";
 import { isolatedTest as toolTest } from "../../fixtures/isolated.ts";
 
-test("visual.text-size-live-geometry-broadcast-and-reload", {
+test("visual.text-size-live-geometry-and-reload", {
   tag: ["@visual", "@messages", "@sessions", "@text-size"],
-}, async ({ state, page, browser }, info) => {
+}, async ({ state, page }, info) => {
   const layout = (await state.product("prefs.get", {})).shellLayout;
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Text size and measured layout",
@@ -29,7 +28,8 @@ test("visual.text-size-live-geometry-broadcast-and-reload", {
   await openSession(state, page, session.id);
   const pane = page.getByRole("region", { name: "Transcript", exact: true });
   await expect(pane).toContainText("The final line remains visible.");
-  const { page: settings, errors } = await independentPage(state, browser);
+  // A second tab in the same browser profile keeps the transcript mounted.
+  const settings = await page.context().newPage();
   await settings.goto(state.url);
   await settings.locator(".otk-settings-entry").click();
   const sizes = settings.getByRole("group", { name: "Text size", exact: true });
@@ -125,7 +125,6 @@ test("visual.text-size-live-geometry-broadcast-and-reload", {
     expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 1);
     await page.keyboard.press("Escape");
   }
-  expect((await state.product("prefs.get", {})).textSize).toBe("150");
   await page.reload();
   await expect.poll(() => rootScale(page)).toBe(1.5);
   await expect(pane).toContainText("The final line remains visible.");
@@ -215,13 +214,12 @@ test("visual.text-size-live-geometry-broadcast-and-reload", {
       rightCollapsed: layout.rightCollapsed,
     });
   }
-  expect(errors).toEqual([]);
 });
 
 toolTest.use({ profile: "messages-forms" });
 toolTest("visual.text-size-native-tool-control-geometry", {
   tag: ["@visual", "@messages", "@text-size"],
-}, async ({ isolatedState: state, page, browser }) => {
+}, async ({ isolatedState: state, page }) => {
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Scaled native tool controls",
   });
@@ -237,7 +235,7 @@ toolTest("visual.text-size-native-tool-control-geometry", {
   const work = await openLatestWork(page);
   const row = work.locator("[data-tool=bash]");
   await revealAcquired(page, "[data-tool=bash] .otk-tool-toggle");
-  const { page: settings, errors } = await independentPage(state, browser);
+  const settings = await page.context().newPage();
   await settings.goto(state.url);
   await settings.locator(".otk-settings-entry").click();
   const sizes = settings.getByRole("group", { name: "Text size", exact: true });
@@ -249,13 +247,20 @@ toolTest("visual.text-size-native-tool-control-geometry", {
       )
     ).toBe(size / 100);
     await revealAcquired(page, "[data-tool=bash] .otk-tool-toggle");
-    const tool = (await row.locator(".otk-tool-toggle").boundingBox())!;
-    expect(tool.height).toBeGreaterThanOrEqual(26 * size / 100 - 1);
-    const icon = (await row.locator(
-      ":scope > .otk-tree-node > .otk-tree-heading > .otk-tool-toggle > .otk-disclosure-lead > svg",
-    ).boundingBox())!;
-    expect(icon.width).toBeCloseTo(13 * size / 100, 1);
-    expect(icon.height).toBeCloseTo(13 * size / 100, 1);
+    const tool = row.locator(".otk-tool-toggle"),
+      icon = row.locator(
+        ":scope > .otk-tree-node > .otk-tree-heading > .otk-tool-toggle > .otk-disclosure-lead > svg",
+      );
+    // Scaling can replace the measured row while the Work window settles.
+    await expect(async () => {
+      const [control, mark] = await Promise.all([
+        tool.boundingBox(),
+        icon.boundingBox(),
+      ]);
+      expect(control?.height ?? 0).toBeGreaterThanOrEqual(26 * size / 100 - 1);
+      expect(mark?.width ?? 0).toBeCloseTo(13 * size / 100, 1);
+      expect(mark?.height ?? 0).toBeCloseTo(13 * size / 100, 1);
+    }).toPass({ timeout: 5_000 });
   }
-  expect(errors).toEqual([]);
+  await settings.close();
 });

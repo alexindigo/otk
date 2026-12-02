@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { type Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -21,11 +22,12 @@ const themes = [["otk-dark", "dark"], ["otk-light", "linen"], [
 const capture = process.env.OTK_FILE_PATH_SCREENSHOTS;
 const setDisplay = async (
   state: TestState,
+  page: Page,
   theme: string,
   size: string,
 ) => {
   await state.product("prefs.set", { key: "theme", value: theme });
-  await state.product("prefs.set", { key: "textSize", value: size });
+  await setTextSize(state, page, size);
 };
 const awaitDisplay = async (page: Page, theme: string, size: string) => {
   await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
@@ -78,7 +80,7 @@ for (const [theme, label] of themes) {
           socket.send(message);
         });
       });
-      await setDisplay(state, theme, scale);
+      await setDisplay(state, page, theme, scale);
       const id = await replyPaths(
         state,
         page,

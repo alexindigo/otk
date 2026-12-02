@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { promptBox } from "../../support/prompt.ts";
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
@@ -170,7 +171,7 @@ test("composer.notice-row-aligns-pointer-and-retained-failure", {
       ]] as const
     ) {
       await page.setViewportSize({ width, height: 800 });
-      await state.product("prefs.set", { key: "textSize", value: scale });
+      await setTextSize(state, page, scale);
       await expect(page.locator("html")).toHaveCSS(
         "--otk-scale",
         String(Number(scale) / 100),
@@ -230,7 +231,7 @@ test("composer.notice-row-aligns-pointer-and-retained-failure", {
       }
     }
     await page.setViewportSize({ width: 1280, height: 800 });
-    await state.product("prefs.set", { key: "textSize", value: "100" });
+    await setTextSize(state, page, "100");
     await expect(page.locator("html")).toHaveCSS("--otk-scale", "1");
     await state.product("layout.patch", { rightCollapsed: false });
     await expect(page.locator(".otk-app")).toHaveAttribute(

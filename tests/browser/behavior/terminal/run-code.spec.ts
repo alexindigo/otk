@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import type { Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
@@ -64,7 +65,7 @@ test(
       await expectRunOutput(page, "otk-run-a", "otk-run-b");
       if (capture) {
         for (const scale of ["100", "125"]) {
-          await state.product("prefs.set", { key: "textSize", value: scale });
+          await setTextSize(state, page, scale);
           await expect.poll(() =>
             page.locator("html").evaluate((root) =>
               getComputedStyle(root).getPropertyValue("--otk-scale").trim()

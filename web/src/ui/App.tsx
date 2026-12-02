@@ -12,6 +12,7 @@ export default function App(props: { theme: ThemeEngine }) {
       api={apiBase("", import.meta.url)}
       policy={policy}
       build={typeof boot.build === "string" ? boot.build : undefined}
+      legacyTextSize={boot.legacyTextSize}
     />
   );
 }
