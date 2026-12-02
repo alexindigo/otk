@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "../components/tooltip.ts";
 import { createUniqueId, For, Show } from "solid-js";
-import type { ProjectEditor, ProjectSettingConflict } from "@otk/client";
+import type { ExecutionEditor, ProjectEditor, ProjectSettingConflict } from "@otk/client";
 import type { ProjectSettingField as ProjectEditField } from "@otk/client";
 import { SettingsToggle } from "../components/PreferenceControls.tsx";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
@@ -15,22 +15,27 @@ import "./project-settings.css" with { type: "text" };
 import { retainForReload } from "../state/reload.tsx";
 import ActionButton from "../components/ActionButton.tsx";
 import ScrollRegion from "../components/ScrollRegion.tsx";
+import ExecutionList, { ExecutionRow } from "../components/ExecutionList.tsx";
+import { executionLabel, ExecutionPicker, ProfileStatus } from "./execution-cells.tsx";
+import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
 
 export interface ProjectSettingsInput {
   key?: string;
   name: string;
-  editor: ProjectEditor;
+  editor?: ProjectEditor;
+  execution?: ExecutionEditor;
+  openPrograms?(): void;
 }
 export function registerProjectSettings(dialogs: DialogRegistry): void {
   dialogs.register<ProjectSettingsInput>({
     id: "project-settings",
     size: "editor",
     title: (input) =>
-      `Project settings: ${input.editor.state.values.name || input.name}`,
+      `Project settings: ${input.editor?.state.values.name || input.name}`,
     dismiss: (input, close) => {
-      if (input.editor.dismiss()) close();
+      if (input.editor?.dismiss() ?? true) close();
     },
-    ended: (input) => input.editor.dispose(),
+    ended: (input) => input.editor?.dispose(),
     component: ProjectSettingsPage,
   });
 }
@@ -144,7 +149,67 @@ function ConflictReview(props: {
 }
 
 function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
-  const editor = props.input.editor;
+  return <section class="otk-native-project-settings" aria-label="Project settings">
+    <Show when={props.input.editor} fallback={<p>This server can't edit the project's name, icon or startup script. Execution still applies.</p>}>
+      {(editor) => <NativeProjectSettings {...props} editor={editor()} />}
+    </Show>
+    <Show when={props.input.execution}>
+      {(editor) => <ProjectExecution editor={editor()} openPrograms={() => {
+        props.close();
+        props.input.openPrograms?.();
+      }} />}
+    </Show>
+  </section>;
+}
+
+function ProjectExecution(props: { editor: ExecutionEditor; openPrograms(): void }) {
+  const editor = props.editor;
+  const { commands } = useCommandPorts();
+  retainForReload(`project-execution:${editor.projectID}`, { snapshot: editor.checkpoint, restore: editor.restore });
+  const save = ownedAction("Save execution", () => editor.save(), { enabled: () => editor.canSave });
+  const target = () => editor.inherited ? executionLabel(editor.inherited.desired, editor.templates) : "";
+  const programName = () => editor.inherited?.scope.kind === "program" ? `Program ${editor.inherited.label}` : "Other";
+  const effect = () => editor.setting?.mode === "inherit"
+    ? "New sessions will follow the program. Running sessions stay."
+    : editor.setting?.mode === "host" ? "New sessions will start on Host. Running sessions stay."
+    : `New sessions will start in the ${editor.name} container. Running sessions stay.`;
+  return <section class="otk-project-execution" aria-label="Execution">
+    <header><h2>Execution</h2><p>Where {editor.name}'s new sessions run. A setting here overrides the program.</p></header>
+    <Show when={editor.setting}>
+      {(setting) => <ExecutionList label="Execution" scopeLabel="Set in" showStatus={editor.showStatus}>
+        <ExecutionRow name="This project"
+          target={<ExecutionPicker setting={setting()} templates={editor.templates} inherit={`Same as program: ${target()}`}
+            readonly={!editor.editable} onChange={editor.edit} />}
+          status={<Show when={editor.showStatus && editor.project?.setting.mode === "container"}>
+            <ProfileStatus profile={editor.programs.profile(editor.project?.targetProfile)} />
+          </Show>} />
+        <ExecutionRow name={programName()}
+          target={<><div class="otk-control-label">{target()}</div><div class="otk-execution-meta">
+            {editor.project?.setting.mode === "inherit" ? "In effect" : "Overridden by this project"}
+          </div></>}
+          status={<Show when={editor.showStatus}>
+            <ProfileStatus profile={editor.programs.profile(editor.inherited?.targetProfile)} project={{ id: editor.projectID, name: editor.name }} />
+          </Show>}
+          actions={<button type="button" onClick={props.openPrograms}>Programs</button>} />
+      </ExecutionList>}
+    </Show>
+    <div class="otk-control-row">
+      <ActionButton action={commands.control(save.commandId, undefined, {
+        target: { label: editor.name }, shown: () => !editor.dirty,
+        unshown: "The execution setting was not saved.", recovery: "Check the published project setting and try again.",
+      })}>{editor.saving ? "Saving execution..." : "Save execution"}</ActionButton>
+      <span class="otk-execution-meta" role="status"><Show when={editor.dirty} fallback="Saved">
+        <strong class="otk-execution-unsaved">Unsaved.</strong> {effect()}
+      </Show></span>
+    </div>
+    <Show when={editor.retargeted}>
+      <p role="status">This folder now belongs to another project. Copy any edits you want to keep, then reopen Project settings.</p>
+    </Show>
+  </section>;
+}
+
+function NativeProjectSettings(props: DialogProps<ProjectSettingsInput> & { editor: ProjectEditor }) {
+  const editor = props.editor;
   if (props.input.key) {
     retainForReload(
       `project-settings:${props.input.key}`,
@@ -185,7 +250,7 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
   };
   const iconPicker = nativeFilePicker((file) => void upload(file));
   return (
-    <section class="otk-native-project-settings" aria-label="Project settings">
+    <>
       <section
         class={["otk-project-dismiss", {
           "is-confirming": editor.state.confirming,
@@ -405,6 +470,6 @@ function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
           />
         </div>
       </Show>
-    </section>
+    </>
   );
 }
