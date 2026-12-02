@@ -48,10 +48,10 @@
   "frames": {
     "composer-idle@1280": {
       "composer-toolbar": [
-        [380, 735, 720, 45]
+        [372, 735, 736, 45]
       ],
       "composer-input": [
-        [380, 679, 720, 56]
+        [372, 670, 736, 65]
       ],
       "task-crumbs": [
         [248, 52, 984, 35]
@@ -131,6 +131,11 @@
       "composer-toolbar": [
         [380, 735, 508, 45]
       ],
+      "composer-frame": [
+        [372, 670, 736, 6],
+        [372, 676, 516, 59],
+        [372, 735, 8, 45]
+      ],
       "sidebar": [
         [0, 0, 248, 800]
       ],
@@ -165,10 +170,10 @@
     },
     "composer-idle@600": {
       "composer-toolbar": [
-        [80, 735, 440, 45]
+        [72, 735, 456, 45]
       ],
       "composer-input": [
-        [80, 679, 440, 56]
+        [72, 670, 456, 65]
       ],
       "task-crumbs": [
         [48, 52, 504, 35]
@@ -248,6 +253,11 @@
       ],
       "composer-toolbar": [
         [80, 735, 128, 45]
+      ],
+      "composer-frame": [
+        [72, 670, 456, 6],
+        [72, 676, 136, 59],
+        [72, 735, 8, 45]
       ],
       "sidebar": [
         [0, 0, 48, 800]
@@ -413,11 +423,17 @@
       ],
       "composer-toolbar": [
         [372, 735, 736, 46]
+      ],
+      "composer-frame": [
+        [372, 670, 736, 65]
       ]
     },
     "transcript-error@1280": {
       "transcript": [
         [248, 110, 984, 480]
+      ],
+      "composer-frame": [
+        [372, 670, 736, 110]
       ]
     },
     "settings-programs@1280": {
@@ -431,7 +447,13 @@
         [372, 499, 736, 281]
       ]
     },
-    "task-crumbs-opened@1280": { "task-crumbs": [[248, 52, 984, 35]] },
-    "task-crumbs-opened@600": { "task-crumbs": [[48, 52, 504, 35]] }
+    "task-crumbs-opened@1280": {
+      "task-crumbs": [[248, 52, 984, 35]],
+      "composer-frame": [[372, 670, 736, 110]]
+    },
+    "task-crumbs-opened@600": {
+      "task-crumbs": [[48, 52, 504, 35]],
+      "composer-frame": [[72, 670, 456, 110]]
+    }
   }
 }
