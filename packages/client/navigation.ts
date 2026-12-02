@@ -6,6 +6,7 @@ interface Position {
   owner: string;
   position: number;
   page?: true;
+  taskID?: string;
 }
 function position(history: Pick<History, "state">): Position | undefined {
   const value = history.state?.otkNavigation;
@@ -18,6 +19,7 @@ export interface NavigationEntry {
   hash: string;
   /** A deliberate project page, not a pending project default. */
   page?: true;
+  taskID?: string;
   title?: string;
   project?: string;
 }
@@ -37,7 +39,7 @@ export interface Navigation {
   open(
     hash: string,
     mode?: Mode,
-    entry?: Pick<NavigationEntry, "page">,
+    entry?: Pick<NavigationEntry, "page" | "taskID">,
   ): boolean;
   go(delta: -1 | 1): boolean;
   /** Resolves after route acceptance or after returning from a declined guard. */
@@ -62,6 +64,7 @@ function validEntry(value: unknown): value is NavigationEntry {
   const entry = value as Partial<NavigationEntry>;
   return typeof entry.hash === "string" &&
     (entry.page === undefined || entry.page === true) &&
+    (entry.taskID === undefined || typeof entry.taskID === "string") &&
     (entry.title === undefined || typeof entry.title === "string") &&
     (entry.project === undefined || typeof entry.project === "string");
 }
@@ -106,9 +109,17 @@ export function createNavigation(
     fail(error: unknown): void;
   } | undefined;
   const storageKey = () => `otk.navigation.v1:${owner}`;
-  const state = (index: number, page?: true) => ({
+  const state = (
+    index: number,
+    { page, taskID }: Pick<NavigationEntry, "page" | "taskID"> = {},
+  ) => ({
     ...history.state,
-    otkNavigation: { owner, position: index, ...(page ? { page } : {}) },
+    otkNavigation: {
+      owner,
+      position: index,
+      ...(page ? { page } : {}),
+      ...(taskID ? { taskID } : {}),
+    },
   });
   const truncate = (index: number) => {
     for (const key of entries.keys()) if (key > index) entries.delete(key);
@@ -133,30 +144,41 @@ export function createNavigation(
     back: entries.get(at - 1) ?? (at > floor ? "unrecorded" : undefined),
     forward: entries.get(at + 1),
   });
-  const open: Navigation["open"] = (hash, mode = "push", { page } = {}) => {
+  const open: Navigation["open"] = (
+    hash,
+    mode = "push",
+    { page, taskID } = {},
+  ) => {
     if (stopped) return false;
     // Re-selecting an already accepted entry must not invalidate its pending
     // destination lookup. This is not a second route change.
-    if (!restoring && hash === current && entries.get(at)?.page === page) {
+    if (
+      !restoring && hash === current && entries.get(at)?.page === page &&
+      entries.get(at)?.taskID === taskID
+    ) {
       return true;
     }
     options.intent();
     if (restoring) {
-      queued = [hash, mode, { page }];
+      queued = [hash, mode, { page, taskID }];
       return false;
     }
-    if (hash === current) {
+    if (hash === current && entries.get(at)?.taskID === taskID) {
       // Home (or a project click) can change the intent of the same URL.
       mode = "replace";
     } else if (!options.accept(hash)) return false;
     const url = location.pathname + location.search + hash;
     if (mode === "push") {
-      history.pushState(state(at + 1, page), "", url);
+      history.pushState(state(at + 1, { page, taskID }), "", url);
       truncate(at);
       at++;
-    } else history.replaceState(state(at, page), "", url);
+    } else history.replaceState(state(at, { page, taskID }), "", url);
     current = hash;
-    const entry = { hash, ...(page ? { page } : {}) };
+    const entry = {
+      hash,
+      ...(page ? { page } : {}),
+      ...(taskID ? { taskID } : {}),
+    };
     entries.set(at, entry);
     options.apply(hash, entry, "command");
     publish();
@@ -200,9 +222,16 @@ export function createNavigation(
     current = hash;
     at = next;
     const recorded = entries.get(at), page = owned && target.page === true;
-    const entry = owned && recorded?.hash === hash && !!recorded.page === page
-      ? recorded
-      : { hash, ...(page ? { page: true as const } : {}) };
+    const taskID = owned ? target.taskID : undefined;
+    const entry =
+      owned && recorded?.hash === hash && !!recorded.page === page &&
+        recorded.taskID === taskID
+        ? recorded
+        : {
+          hash,
+          ...(page ? { page: true as const } : {}),
+          ...(taskID ? { taskID } : {}),
+        };
     entries.set(at, entry);
     options.apply(hash, entry, "history");
     publish();
@@ -296,11 +325,17 @@ export function createNavigation(
         // Blocked or corrupt storage must not prevent routing.
       }
       const recorded = entries.get(at), page = previous?.page === true;
-      const entry = recorded?.hash === current && !!recorded.page === page
+      const taskID = previous?.taskID;
+      const entry = recorded?.hash === current && !!recorded.page === page &&
+          recorded.taskID === taskID
         ? recorded
-        : { hash: current, ...(page ? { page: true as const } : {}) };
+        : {
+          hash: current,
+          ...(page ? { page: true as const } : {}),
+          ...(taskID ? { taskID } : {}),
+        };
       entries.set(at, entry);
-      history.replaceState(state(at, entry.page), "");
+      history.replaceState(state(at, entry), "");
       unlisten = environment.listen(changed);
       options.apply(current, entry, "start");
       publish();

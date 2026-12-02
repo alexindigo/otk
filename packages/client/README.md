@@ -1451,16 +1451,21 @@ Discovered tab outside the task scroller. Published per-directory entities
 provide the root count and aggregate lamp; neither depends on loading a session
 list. The tab, tree, trail and session actions consume the same membership.
 
-Task tab clicks pass only the task ID to `ShellNavigation.selectTask`. The
-server verifies a proposed remembered member against current membership and
-returns the authoritative destination. A stale hint never creates an invalid
-task/session pair. Session opens, history and direct links use the same guarded
-route owner. It selects the owning project without changing the native checkout
-used by the session. Close keeps the task ID, roots, order and drafts.
-`entities()` exposes the borrowed replica to presentation. Standalone callers
-can supply `inbox.entities` instead. Metadata, supervision and client operation
-overlays never manufacture tab state. State revision and grace expiry invalidate
-cached paint without borrowing the catalog.
+Task tab clicks pass only the task ID to `ShellNavigation.selectTask`. The owner
+selects the task and publishes its loading pane before asking the server to
+verify the remembered member. Session and project clicks also publish their
+destination before fetching. A locally proven session can render its retained
+transcript immediately; unresolved destinations show their own loading or retry
+state, never the outgoing transcript. Reconnect resumes that same destination,
+and revision and connection fences keep old results from navigating. The server
+still verifies current membership; a stale hint never creates an invalid
+task/session pair. Session opens, history and direct links use the same route
+owner. It selects the owning project without changing the native checkout used
+by the session. Close keeps the task ID, roots, order and drafts. `entities()`
+exposes the borrowed replica to presentation. Standalone callers can supply
+`inbox.entities` instead. Metadata, supervision and client operation overlays
+never manufacture tab state. State revision and grace expiry invalidate cached
+paint without borrowing the catalog.
 
 Opening a Discovered member remembers that exact session, not its root. The
 Discovered page is a separate history entry; the page crumb returns without
