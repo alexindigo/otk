@@ -25,8 +25,12 @@ const picker = (page: Page) => prompt(page).locator(".otk-model-picker");
 const toast = (page: Page) => page.locator('[data-note="server/local"]');
 const transcript = (page: Page) =>
   page.getByRole("region", { name: "Transcript", exact: true });
-const steer = (page: Page) =>
-  page.getByRole("button", { name: "Steer", exact: true });
+const stop = (page: Page) =>
+  prompt(page).getByRole("button").filter({
+    has: page.locator(".otk-stop-icon"),
+  });
+const runningReply = (page: Page) =>
+  page.locator('.otk-live-link[data-state="running"]');
 const settings = (page: Page) =>
   page.getByRole("region", { name: "Settings", exact: true });
 
@@ -264,7 +268,7 @@ test(
           (document.activeElement as HTMLElement | null)?.blur()
         );
         await shot("composer-idle", chrome, async () => {
-          await expect(steer(page)).toHaveCount(0);
+          await expect(runningReply(page)).toBeHidden();
           await expect(
             prompt(page).getByRole("button", { name: "Send", exact: true }),
           ).toBeVisible();
@@ -272,16 +276,18 @@ test(
         });
         await shot("composer-steer", chrome, async () => {
           await action(state, "hold");
+          await expect(stop(page)).toBeVisible();
+          await expect(runningReply(page)).toBeVisible();
           await promptBox(page).fill(
             "Keep the previous review and confirm the ordering.",
           );
-          await expect(steer(page)).toBeEnabled();
+          await expect(runningReply(page)).toBeVisible();
           await promptBox(page).blur();
         });
         await action(state, "release");
         await promptBox(page).fill("");
         await promptBox(page).blur();
-        await expect(steer(page)).toHaveCount(0);
+        await expect(runningReply(page)).toBeHidden();
         await shot(
           "task-crumbs",
           ["task-crumbs", "task-strip", "sidebar", "right-rail"],
@@ -434,9 +440,13 @@ test(
         await context.close();
       }
     }
-    const controller = await new Controller("visual-desktop", "2.2.6").start("contract-visual-desktop");
+    const controller = await new Controller("visual-desktop", "2.2.6").start(
+      "contract-visual-desktop",
+    );
     try {
-      const lease = await controller.call<TestLease>("beginTest", { identity: info.testId });
+      const lease = await controller.call<TestLease>("beginTest", {
+        identity: info.testId,
+      });
       const desktop = new TestState(controller, lease, context);
       try {
         await desktopScenes(browser, desktop, run, settle);
