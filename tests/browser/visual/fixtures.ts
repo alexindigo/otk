@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { expect, type Page, test as base } from "@playwright/test";
+import { finishState, TestState } from "../fixtures/test-state.ts";
+import { Controller } from "../fixtures/protocol.ts";
+import type { TestLease } from "../../support/fixture-control.ts";
+import { registry, visualRun } from "./artifacts.ts";
+
+function renderer(chromium: string) {
+  const os = Object.fromEntries(
+    readFileSync("/etc/os-release", "utf8").split("\n")
+      .filter((line) => /^[A-Z_]+=/.test(line)).map((line) =>
+        line.replaceAll('"', "").split(/=(.*)/s)
+      ),
+  );
+  const fonts = Object.keys(registry.renderer).filter((k) =>
+    k.startsWith("fonts-") || k === "libfreetype6"
+  );
+  const packages = execFileSync("dpkg-query", [
+    "-W",
+    "-f=${Version}\n",
+    ...fonts,
+  ], { encoding: "utf8" }).trim().split("\n");
+  // dpkg-query emits matches in package-name order.
+  return {
+    chromium,
+    platform: process.platform,
+    arch: process.arch,
+    os: `${os.ID}:${os.VERSION_ID}`,
+    ...Object.fromEntries(fonts.sort().map((name, i) => [name, packages[i]])),
+  };
+}
+
+export async function settle(page: Page) {
+  await page.mouse.move(0, 0);
+  const missing = await page.evaluate(async () => {
+    const faces = [
+      ["IBM Plex Sans", 400],
+      ["IBM Plex Sans", 500],
+      ["IBM Plex Sans", 600],
+      ["IBM Plex Mono", 400],
+      ["IBM Plex Mono", 600],
+    ];
+    const absent = [];
+    for (const [face, weight] of faces) {
+      const loaded = await document.fonts.load(
+        `${weight} 14px "${face}"`,
+        "Studio Approval 0123",
+      );
+      if (!loaded.length || loaded.some((font) => font.status !== "loaded")) {
+        absent.push(`${face}/${weight}`);
+      }
+    }
+    await document.fonts.ready;
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    );
+    return absent;
+  });
+  expect(missing, "bundled font fallback").toEqual([]);
+}
+
+type VisualWorker = {
+  desktop: boolean;
+  controller: Controller;
+  run: Awaited<ReturnType<typeof visualRun>>;
+};
+
+export const test = base.extend<{ state: TestState }, VisualWorker>({
+  desktop: [false, { scope: "worker", option: true }],
+  controller: [async ({ desktop }, use, info) => {
+    const controller = await new Controller(
+      `visual-${info.workerIndex}`,
+      info.project.metadata.nativeVersion,
+    ).start(desktop ? "contract-visual-desktop" : "contract-visual-canon");
+    try {
+      await use(controller);
+    } finally {
+      await controller.stop();
+    }
+  }, { scope: "worker" }],
+  run: [async ({ browser }, use) => {
+    await use(await visualRun(renderer(browser.version())));
+  }, { scope: "worker" }],
+  state: async ({ controller }, use, info) => {
+    const lease = await controller.call<TestLease>("beginTest", {
+      identity: info.testId,
+    });
+    const state = new TestState(controller, lease);
+    try {
+      await use(state);
+    } finally {
+      await finishState(state, info);
+    }
+  },
+});

@@ -104,6 +104,7 @@ export async function visualCanonScenario(rich = false) {
   let asking = false;
   let loaded = false;
   let desktop = false;
+  let executionConfigured = false;
   let pendingPermission = false;
   let pendingForm: FormRequest | undefined;
   const formWatchers = new Set<() => void>();
@@ -489,9 +490,19 @@ export async function visualCanonScenario(rich = false) {
             baseline,
           };
           return lease;
-        case "endTest":
+        case "endTest": {
+          if (desktop && richMessages.length > 2) {
+            richMessages.length = 2;
+            f.update(VISUAL_REVIEW, { status: "idle" });
+          }
+          if (pendingForm) {
+            pendingForm = undefined;
+            f.update(VISUAL_REVIEW, {}, { permissions: [], inputs: [] });
+            formWatchers.forEach((notify) => notify());
+          }
           lease = undefined;
           return null;
+        }
         case "productRpc":
           return await client.rpc(frame.params.method, frame.params.params);
         case "observe":
@@ -501,9 +512,10 @@ export async function visualCanonScenario(rich = false) {
           if (frame.params.sessionID === VISUAL_REVIEW) {
             switch (action) {
               case "hold": {
-                desktop = true;
                 loaded = false;
                 demands.clear();
+                if (desktop) break;
+                desktop = true;
                 f.add({
                   ...entry,
                   id: VISUAL_REVIEW,
@@ -583,6 +595,7 @@ export async function visualCanonScenario(rich = false) {
                 formWatchers.forEach((notify) => notify());
                 break;
               case "disconnect": {
+                if (executionConfigured) break;
                 // Like the step 17 board, make the tracked project explicitly
                 // run on Host while its parent program selects a template.
                 await client.rpc("projects.add", {
@@ -614,6 +627,7 @@ export async function visualCanonScenario(rich = false) {
                   mode: "container",
                   template: "debian",
                 });
+                executionConfigured = true;
                 break;
               }
               case "succeed":
@@ -651,10 +665,16 @@ export async function visualCanonScenario(rich = false) {
             }
             return null;
           }
-          if (frame.params.target === "model-catalog" && action === "hold") {
-            loaded = false;
-            demands.clear();
-            return null;
+          if (frame.params.target === "model-catalog") {
+            if (action === "hold") {
+              loaded = false;
+              demands.clear();
+              return null;
+            }
+            if (action === "release") {
+              publishCatalog();
+              return null;
+            }
           }
           if (action === "hold" || action === "release") {
             f.update(VISUAL_PARENT, {

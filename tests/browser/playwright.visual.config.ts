@@ -2,13 +2,18 @@
 import { defineConfig } from "@playwright/test";
 import base from "./playwright.config.ts";
 
+const reporters = typeof base.reporter === "string"
+  ? [[base.reporter] as [string]]
+  : base.reporter ?? [];
+
 export default defineConfig({
   ...base,
-  testMatch: ["visual/canonical.spec.ts"],
+  testMatch: ["visual/canonical.spec.ts", "visual/desktop.spec.ts"],
   testIgnore: [],
   fullyParallel: false,
   workers: 1,
   retries: 0,
+  reporter: [...reporters, ["./visual/receipt.ts"]],
   projects: [{
     name: "visual-canonical",
     metadata: { nativeVersion: "2.2.6" },
