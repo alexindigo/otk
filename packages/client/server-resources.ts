@@ -49,7 +49,11 @@ import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
 import { createTaskActions, type TaskActions } from "./task-actions.ts";
 import type { SessionListRow } from "./session-tree.ts";
 import { createServerSessionRows } from "./server-session-rows.ts";
-import { entityKey } from "@otk/protocol";
+import {
+  type DisclosureLayoutField,
+  disclosureLayoutField,
+  entityKey,
+} from "@otk/protocol";
 import type { DirectoryCatalogLease } from "./directory-catalogs.ts";
 import type { FrecencyCatalogLease } from "./frecency-catalogs.ts";
 import { createServerCatalogs } from "./server-catalogs.ts";
@@ -287,6 +291,8 @@ export interface ServerResources {
   add(url: string, label: string): Promise<string>;
   remove(id: string): void;
   shellLayout(): ShellLayout;
+  disclosureStatus: ReturnType<typeof createShellLayout>["disclosureStatus"];
+  discoveredCollapse(collapsed: boolean): Promise<void>;
   layout(patch: Partial<ShellLayout>): Promise<void>;
   projectCollapse(project: ProjectSelection, collapsed: boolean): Promise<void>;
   treeCollapse(target: SessionTreeTarget, collapsed: boolean): Promise<void>;
@@ -319,6 +325,7 @@ export function createServerResources(o: {
   error?: (error: unknown) => void;
   diagnostic?: (error: unknown) => void;
   reportOperation?: OperationReportPort;
+  layoutStorage?: Parameters<typeof createShellLayout>[0]["storage"];
   openExecutionSettings?(
     target: ProjectSelection & { projectID: string },
   ): void | Promise<void>;
@@ -332,16 +339,76 @@ export function createServerResources(o: {
   const factory = o.factory ?? createState;
   const shellLayout = createShellLayout({
     factory,
+    storage: o.layoutStorage,
+    failed: o.reportOperation && ((cause, retry, field) => {
+      const tree = field.startsWith("tree:") || field.startsWith("project:") ||
+        field === "discoveredCollapsed";
+      const retire = o.reportOperation?.(operationFailure(cause, {
+        facts: tree
+          ? {
+            actionLabel: "Saving tree layout",
+            reason: "Disclosure not saved",
+          }
+          : { actionLabel: "Saving layout", reason: "Layout not saved" },
+        recover: {
+          label: "Retry",
+          run: () => {
+            retire?.();
+            return retry();
+          },
+        },
+      }));
+    }),
     intent: () => sidecars.connection(LOCAL_SIDECAR).rpc.intent(),
-    persist: (patch, intent) => {
+    persist: (patch, intent, expectedLayout, choice) => {
       if (stopped) throw new RequestReleased("Shell layout owner stopped");
       return sidecars.connection(LOCAL_SIDECAR).rpc.call(
         "layout.patch",
-        patch,
+        expectedLayout ? { ...patch, expectedLayout } : patch,
         {
           intent,
+          ...(expectedLayout ? { choice, presentation: "feature-owned" } : {}),
         },
       );
+    },
+    persistDisclosure: (
+      field: DisclosureLayoutField,
+      collapsed,
+      intent,
+      expectedLayout,
+      choice,
+    ) => {
+      if (stopped) throw new RequestReleased("Disclosure owner stopped");
+      const rpc = sidecars.connection(LOCAL_SIDECAR).rpc;
+      const options = {
+        intent,
+        choice,
+        presentation: "feature-owned" as const,
+      };
+      const guard = expectedLayout ? { expectedLayout } : {};
+      if (field === "discoveredCollapsed") {
+        return rpc.call("layout.patch", {
+          discoveredCollapsed: collapsed,
+          ...guard,
+        }, options);
+      }
+      if (field.startsWith("project:")) {
+        const [sidecarId, directory] = JSON.parse(field.slice(8));
+        return rpc.call("layout.project", {
+          sidecarId,
+          directory,
+          collapsed,
+          ...guard,
+        }, options);
+      }
+      const [sidecarId, kind, id] = JSON.parse(field.slice(5));
+      return rpc.call("layout.tree", {
+        sidecarId,
+        kind,
+        id,
+        collapsed,
+        ...guard,
+      }, options);
     },
   });
   const orders = new Map<string, ReturnType<typeof createProjectOrder>>();
@@ -1552,20 +1619,14 @@ export function createServerResources(o: {
       sidecars.remove(id);
     },
     shellLayout: () => shellLayout.state.layout,
+    disclosureStatus: shellLayout.disclosureStatus,
+    discoveredCollapse: (collapsed) =>
+      shellLayout.disclosure("discoveredCollapsed", collapsed),
     layout: shellLayout.patch,
-    async projectCollapse(project, collapsed) {
-      await sidecars.connection(LOCAL_SIDECAR).rpc.call("layout.project", {
-        sidecarId: project.sidecarId,
-        directory: project.directory,
-        collapsed,
-      });
-    },
-    async treeCollapse(target, collapsed) {
-      await sidecars.connection(LOCAL_SIDECAR).rpc.call("layout.tree", {
-        ...target,
-        collapsed,
-      });
-    },
+    projectCollapse: (project, collapsed) =>
+      shellLayout.disclosure(disclosureLayoutField(project), collapsed),
+    treeCollapse: (target, collapsed) =>
+      shellLayout.disclosure(disclosureLayoutField(target), collapsed),
     async rememberLocation(location) {
       await sidecars.connection(LOCAL_SIDECAR).rpc.call(
         "layout.location",

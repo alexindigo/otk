@@ -49,6 +49,11 @@ test(
     const rail = page.locator('aside[data-side="left"]');
     await expect(rail).toHaveAttribute("data-collapsed", "false");
 
+    const saves = () =>
+      frames.sent.filter(({ frame }) =>
+        frame.t === "request" && frame.method === "layout.patch" &&
+        typeof frame.params?.leftCollapsed === "boolean"
+      ).map(({ frame }) => frame);
     frames.hold((frame) => frame.t === "prefs");
     await page.getByRole("button", { name: "Collapse projects", exact: true })
       .click();
@@ -57,7 +62,7 @@ test(
     await page.getByRole("button", { name: "Expand projects", exact: true })
       .click();
     await expect(rail).toHaveAttribute("data-collapsed", "false");
-    await expect.poll(() => frames.held.length).toBe(2);
+    expect(saves().map((frame) => frame.params?.leftCollapsed)).toEqual([true]);
 
     // Capture intervening mutations, including changes that occur and revert
     // within one frame. The first actual change must come from the other tab.
@@ -78,6 +83,27 @@ test(
       });
     });
     frames.release();
+
+    const secondEcho = () =>
+      frames.received.some((frame) => {
+        const publication = frame as unknown as Extract<
+          import("@otk/protocol").ServerFrame,
+          { t: "prefs" }
+        >;
+        const key = saves()[1]?.ref?.key;
+        return frame.t === "prefs" && !!key &&
+          publication.layoutCommits?.fields.leftCollapsed?.request?.key ===
+            key &&
+          publication.prefs.shellLayout.leftCollapsed === false;
+      });
+    await expect.poll(secondEcho).toBe(true);
+    expect(saves().map((frame) => frame.params?.leftCollapsed)).toEqual([
+      true,
+      false,
+    ]);
+    await expect(rail).toHaveAttribute("data-collapsed", "false");
+    expect(await rail.evaluate((el) => Reflect.get(el, "layoutChanges")))
+      .toEqual([]);
 
     const other = await page.context().newPage();
     try {
