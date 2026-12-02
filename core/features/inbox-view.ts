@@ -199,7 +199,10 @@ export function openInboxView(
   };
   o.views.set(id, baseline);
   const stop = o.listen((frame) => {
-    if (frame.t === "inbox.settlement" && !delivered) return;
+    if (
+      (frame.t === "inbox.settlement" || frame.t === "inbox.opened") &&
+      !delivered
+    ) return;
     if (frame.t !== "inbox.patch") emit(frame);
   });
   const publish = (changes: readonly InboxPublication[]) => {

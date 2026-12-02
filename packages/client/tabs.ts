@@ -96,7 +96,7 @@ export interface TabSources {
   session(sessionID: string): Promise<TabSession>;
   /** Production tabs only borrow the accepted location. */
   navigation?(): TaskLocation | undefined;
-  taskNavigation?(): TaskNavigationView | undefined;
+  taskNavigation?(path: TrailModel["path"]): TaskNavigationView | undefined;
 }
 export interface TabState {
   selected?: TabSelection;
@@ -170,9 +170,6 @@ export function createTabs(
       factory,
       { entry: (_, id) => lookup(id), entities: () => entities() },
     );
-  const taskNavigation = (): TaskNavigationView =>
-    sources?.taskNavigation?.() ?? standaloneRoute?.current() ??
-      { members: [] };
   const route = sources?.navigation ?? standaloneRoute!.follow;
   const local = (selection?: TabSelection, member?: string) =>
     standaloneRoute?.accept(
@@ -403,6 +400,11 @@ export function createTabs(
       entities(),
       state.sessionID,
     );
+  };
+  const taskNavigation = (): TaskNavigationView => {
+    const path = trail().path;
+    return sources?.taskNavigation?.(path) ?? standaloneRoute?.current(path) ??
+      { members: [] };
   };
   const lookup = (id: string) => {
     prepare();

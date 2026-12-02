@@ -4,6 +4,7 @@ import type {
   InboxBaseline,
   InboxOp,
   InboxSnapshot,
+  OpenedEcho,
   ProjectRecord,
   ProjectSummary,
   ServerFrame,
@@ -39,6 +40,7 @@ export class InboxPublisher {
   #generation = crypto.randomUUID();
   #revision = 0;
   #pending = new Map<string, InboxPublication>();
+  #openedEchoes: OpenedEcho[] = [];
   #summaryPending = new Map<string, ProjectSummary | null>();
   #summaryRevision = 0;
   #settlements = new Map<string, SessionSettlement>();
@@ -80,6 +82,7 @@ export class InboxPublisher {
     this.#generation = crypto.randomUUID();
     this.#revision = 0;
     this.#pending.clear();
+    this.#openedEchoes = [];
     this.#summaryPending.clear();
     this.#settlements.clear();
     this.#settlementPending.clear();
@@ -212,6 +215,10 @@ export class InboxPublisher {
     this.#pending.set(key, { value: op, ...scope });
     this.#schedule();
   }
+  opened(echo: OpenedEcho): void {
+    this.#openedEchoes.push(echo);
+    this.#schedule();
+  }
   #schedule(): void {
     if (this.#scheduled || this.o.closed()) return;
     this.#scheduled = true;
@@ -244,6 +251,7 @@ export class InboxPublisher {
     if (this.o.closed()) return;
     if (!this.#pending.size) {
       this.#flushSettlements();
+      this.#flushOpened();
       return;
     }
     const changes = [...this.#pending.values()],
@@ -261,6 +269,15 @@ export class InboxPublisher {
     for (const listener of this.#listeners) listener(structuredClone(frame));
     for (const listener of this.publications) listener(changes);
     this.#flushSettlements();
+    this.#flushOpened();
+  }
+  #flushOpened(): void {
+    const echoes = this.#openedEchoes;
+    if (!echoes.length || this.o.closed()) return;
+    this.#openedEchoes = [];
+    for (const listener of this.#listeners) {
+      listener({ t: "inbox.opened", generation: this.#generation, echoes });
+    }
   }
   #flushSettlements(): void {
     if (!this.#settlementPending.size || this.o.closed()) return;

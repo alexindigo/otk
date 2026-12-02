@@ -34,7 +34,7 @@ export function registerInboxTasks(
   o: {
     index: IndexStore;
     tasks: ReadonlyMap<string, TaskRecord>;
-    opened: ReadonlyMap<string, ReadonlySet<string>>;
+    opened: ReadonlyMap<string, ReadonlyMap<string, number | null>>;
     directory(view: ViewLease): string | undefined;
   },
 ): void {

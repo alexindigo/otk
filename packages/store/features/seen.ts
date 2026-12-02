@@ -23,6 +23,9 @@ export const seenMigrations: FeatureMigrations = {
     version: 5,
     sql:
       "CREATE TABLE session_run_seen (user TEXT NOT NULL,session TEXT NOT NULL,run TEXT NOT NULL,terminal INTEGER NOT NULL,PRIMARY KEY(user,session,run)) STRICT;",
+  }, {
+    version: 6,
+    sql: "ALTER TABLE session_seen ADD COLUMN opened_at INTEGER;",
   }],
 };
 export interface SeenChange {
@@ -31,6 +34,7 @@ export interface SeenChange {
   time: number;
   terminal?: number;
   opened?: boolean;
+  openedAt?: number;
   runID?: string;
 }
 export class Seen extends MetadataChanges<SeenChange> {
@@ -85,7 +89,7 @@ export class Seen extends MetadataChanges<SeenChange> {
         return terminal;
       }
       const row = this.db.connection.prepare(
-        "INSERT INTO session_seen(user,session,time,terminal) VALUES(?,?,0,?) ON CONFLICT(user,session) DO UPDATE SET terminal=MAX(terminal,excluded.terminal) RETURNING terminal,opened",
+        "INSERT INTO session_seen(user,session,time,terminal) VALUES(?,?,0,?) ON CONFLICT(user,session) DO UPDATE SET terminal=MAX(terminal,excluded.terminal) RETURNING terminal,opened,opened_at",
       ).get(key(user), key(session), terminal)!;
       const time = Number(row.terminal);
       this.changed({
@@ -94,6 +98,7 @@ export class Seen extends MetadataChanges<SeenChange> {
         time,
         terminal: time,
         opened: !!row.opened,
+        ...(row.opened_at === null ? {} : { openedAt: Number(row.opened_at) }),
       }, scope);
       return time;
     }, tx);
@@ -107,11 +112,26 @@ export class Seen extends MetadataChanges<SeenChange> {
   ): void {
     this.db.write((scope) => {
       const row = this.db.connection.prepare(
-        "INSERT INTO session_seen(user,session,time,opened,open_generation) VALUES(?,?,0,?,1) ON CONFLICT(user,session) DO UPDATE SET opened=excluded.opened,open_generation=open_generation+1 RETURNING terminal",
-      ).get(key(user), key(session), Number(opened));
+        `INSERT INTO session_seen(user,session,time,opened,open_generation,opened_at)
+         VALUES(?,?,0,?,1,?) ON CONFLICT(user,session) DO UPDATE SET
+         opened_at=CASE WHEN opened=1 AND excluded.opened=1 THEN opened_at ELSE excluded.opened_at END,
+         opened=excluded.opened,open_generation=open_generation+1 RETURNING terminal,opened_at`,
+      ).get(
+        key(user),
+        key(session),
+        Number(opened),
+        opened ? this.now() : null,
+      );
       if (!row) return;
       const time = Number(row.terminal);
-      this.changed({ user, session, time, terminal: time, opened }, scope);
+      this.changed({
+        user,
+        session,
+        time,
+        terminal: time,
+        opened,
+        ...(row.opened_at === null ? {} : { openedAt: Number(row.opened_at) }),
+      }, scope);
     }, tx);
   }
   /** Capture retention independently of any run acknowledgement. Legacy opens
@@ -174,12 +194,13 @@ export class Seen extends MetadataChanges<SeenChange> {
   }
   tokens(): SeenChange[] {
     return this.db.connection.prepare(
-      "SELECT user,session,terminal,opened FROM session_seen",
+      "SELECT user,session,terminal,opened,opened_at FROM session_seen",
     ).all().map((row) => ({
       user: String(row.user),
       session: String(row.session),
       time: Number(row.terminal),
       ...(row.opened ? { opened: true } : {}),
+      ...(row.opened_at === null ? {} : { openedAt: Number(row.opened_at) }),
     }));
   }
   all(): { user: string; session: string; time: number }[] {

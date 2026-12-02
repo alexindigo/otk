@@ -129,7 +129,7 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
   const tabs = await Deno.readTextFile("packages/client/tabs.ts");
   assert(tabs.includes("const publishTrail = createTrail()"));
   const ui = await Deno.readTextFile("packages/ui/components/ProjectTabs.tsx");
-  assert(ui.includes("props.model.trail()"));
+  assert(ui.includes("createMemo(() => props.model.trail())"));
   const renderer = await Deno.readTextFile(
     "packages/ui/components/TaskTrail.tsx",
   );
@@ -151,6 +151,28 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
   assert(!subagents.includes("sessionAncestors"));
   const work = await Deno.readTextFile("packages/ui/components/LiveWork.tsx");
   assert(!work.includes('kind === "helper"'));
+});
+Deno.test("D85 task chrome binds ancestry and member slots from their owners", async () => {
+  const tabs = await Deno.readTextFile("packages/client/tabs.ts");
+  const resources = await Deno.readTextFile(
+    "packages/client/server-resources.ts",
+  );
+  const navigation = await Deno.readTextFile(
+    "packages/client/task-navigation.ts",
+  );
+  const chrome = await Deno.readTextFile(
+    "packages/ui/components/ProjectTabs.tsx",
+  );
+  assert(tabs.includes("const path = trail().path"));
+  assert(tabs.includes("sources?.taskNavigation?.(path)"));
+  assert(tabs.includes("standaloneRoute?.current(path)"));
+  assert(resources.includes("taskNavigation?.current(path)"));
+  assert(navigation.includes("new Set(activePath.map(({ id }) => id))"));
+  assert(navigation.includes("if (onPath.has(id)) continue"));
+  assert(chrome.includes("model={trail()}"));
+  assert(chrome.includes("members={taskNavigation().members}"));
+  assert(chrome.includes("selected={taskNavigation().selected}"));
+  assert(chrome.includes("current={currentTrail}"));
 });
 Deno.test("trail decision contract is selected by session, tab and crumb changes", async () => {
   const contract = await Deno.readTextFile(
