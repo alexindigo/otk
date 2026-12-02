@@ -238,6 +238,109 @@ Deno.test("a bridge grows without timestamp-only joining and keeps its gap key u
   assertEquals(coverage.gaps(), []);
 });
 
+Deno.test("catchup for the older range cannot close the gap before a raw overlap", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page(null, 3), [], changed);
+  coverage.head(page("b9", 9, 10), messages(3), same);
+  const first = coverage.leasePage()!;
+  assertEquals(first.extend(page("b6", 6, 7, 8), { bodies: messages(3) }), {
+    joined: false,
+    deleted: [],
+  });
+  first.release();
+  assertEquals(coverage.gaps(), [{ key: "gap:m3", older: "m3", newer: "m6" }]);
+  assertEquals(coverage.current("m3"), true);
+
+  const second = coverage.leasePage()!;
+  assertEquals(second.before, "b6");
+  assertEquals(second.extend(page(null, 3, 4, 5)), {
+    joined: true,
+    deleted: [],
+  });
+  second.release();
+  assertEquals(coverage.gaps(), []);
+  assertEquals(coverage.next, null);
+  assertEquals(coverage.current("m4"), true);
+  assertEquals(coverage.current("m5"), true);
+});
+
+Deno.test("a raw head cannot join on an ID held only as catchup content", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b8", 8, 9), [], changed);
+  const read = coverage.leasePage()!;
+  assertEquals(read.extend(page("b6", 6, 7), { bodies: messages(12) }), {
+    joined: false,
+    deleted: [],
+  });
+  read.release();
+  assertEquals(coverage.current("m12"), true);
+
+  assertEquals(
+    coverage.head(page("b12", 12, 13), messages(6, 7, 8, 9, 12), same),
+    { joined: false, deleted: [] },
+  );
+  assertEquals(coverage.gaps(), [{ key: "gap:m9", older: "m9", newer: "m12" }]);
+  assertEquals(coverage.frontier, "b12");
+});
+
+Deno.test("a raw head overlaps an uninterrupted live tail after its raw page was trimmed", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b8", 8, 9), [], changed);
+  for (const message of messages(10, 11, 12)) coverage.observe(message, true);
+  const ordered = messages(8, 9, 10, 11, 12).map(({ id }) => id);
+  coverage.trim(ordered, new Set(["m8", "m9"]));
+  assertEquals(coverage.head(page("b12", 12, 13), messages(10, 11, 12), same), {
+    joined: true,
+    deleted: [],
+  });
+  assertEquals(coverage.gaps(), []);
+  assertEquals(coverage.frontier, "b12");
+});
+
+Deno.test("observed replay content does not witness raw overlap", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b8", 8, 9), [], changed);
+  coverage.observe(messages(12)[0], false);
+  assertEquals(coverage.current("m12"), true);
+  assertEquals(coverage.head(page("b12", 12, 13), messages(8, 9, 12), same), {
+    joined: false,
+    deleted: [],
+  });
+  assertEquals(coverage.gaps(), [{ key: "gap:m9", older: "m9", newer: "m12" }]);
+});
+
+Deno.test("a raw bridge cursor still joins when the page carries catchup content", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page("b3", 3, 4), [], changed);
+  coverage.extend("range:m4", "b3", null, messages(1, 2));
+  coverage.head(page("b9", 9, 10), messages(1, 2, 3, 4), same);
+  const read = coverage.leasePage()!;
+  assertEquals(read.extend(page("b3", 5, 6, 7, 8), { bodies: messages(11) }), {
+    joined: true,
+    deleted: [],
+  });
+  read.release();
+  assertEquals(coverage.gaps(), []);
+  assertEquals(coverage.next, null);
+  assertEquals(coverage.current("m1"), true);
+  assertEquals(coverage.current("m11"), true);
+});
+
+Deno.test("only raw bounds establish absence, and an admitted upsert survives it", () => {
+  const coverage = createAcquiredRange();
+  coverage.head(page(null, 1, 2, 3, 4, 5), [], changed);
+  coverage.head(page("b8", 8, 9), messages(1, 2, 3, 4, 5), changed);
+  const read = coverage.leasePage()!;
+  assertEquals(read.extend(page("b4", 4, 6, 7), { bodies: messages(1, 5) }), {
+    joined: true,
+    deleted: [],
+  });
+  read.release();
+  assertEquals(coverage.current("m5"), true);
+  assertEquals(coverage.known("m2"), true);
+  assertEquals(coverage.known("m3"), true);
+});
+
 Deno.test("bridge deletion respects its exclusive upper boundary and an exhausted lower bound", () => {
   const coverage = createAcquiredRange();
   coverage.head(page(null, 1, 2, 3, 4, 5), [], changed);
