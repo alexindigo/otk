@@ -997,8 +997,10 @@ boundary joins its deferred DOM reconciliation to the same geometry commit. The
 root's shared flow observer also commits DOM-content mutations outside window
 rows, such as loading/control replacement, before another task can observe an
 uncompensated flow. It shares flow leases and the same position application;
-ResizeObserver retains font/CSS size ownership. Neither observer changes reader
-intent or bypasses pending measurement leases.
+ResizeObserver retains font/CSS size ownership. When the viewport box resizes,
+the owner can compensate an unchanged, committed Follow tail during resize
+delivery. Neither observer changes reader intent or bypasses pending measurement
+leases for settlement.
 
 Reader displacement marks source transfer pending even when the target rows have
 not materialized and no measurement barrier has started yet. The old attachment
