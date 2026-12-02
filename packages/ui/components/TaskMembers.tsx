@@ -161,6 +161,7 @@ export default function TaskMembers(props: {
                 ref={place.ref}
                 {...place.attributes}
                 data-task-member={row().id}
+                data-execution-waiting={row().waiting}
               >
                 <Show
                   when={row().id === props.selected}

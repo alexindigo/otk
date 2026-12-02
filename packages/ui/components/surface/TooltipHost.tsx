@@ -99,7 +99,7 @@ export default function TooltipHost(): Element {
       onClose={closed}
       control={(control) => surface = control}
     >
-      {text()}
+      <span class="otk-action-help">{text()}</span>
     </Popover>
   );
 }

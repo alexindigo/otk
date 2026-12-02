@@ -111,6 +111,9 @@
   overflow-wrap: anywhere;
   font: var(--text-ui)/var(--line-ui) var(--font-ui);
 }
+.otk-action-help {
+  white-space: pre-line;
+}
 .otk-popover-panel.otk-popover-beside {
   /* Start on the free side of a trailing-edge card. Narrow frames can
      flip inline or use the full-width space above that card. */
