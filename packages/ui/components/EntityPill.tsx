@@ -5,12 +5,11 @@ import { createMemo, Show } from "solid-js";
 import {
   type ActionControl,
   type EntityFacts,
-  type EntityStateStore,
   entityTimeValue,
   hashFor,
   label,
   lamp,
-  type Selection,
+  type SessionReference,
 } from "@otk/client";
 import { entityKey } from "@otk/protocol";
 import TimeValue from "./TimeValue.tsx";
@@ -23,48 +22,50 @@ import { sessionOpenControl, sessionSelectionControl } from "./session-open.ts";
 /** Data-only shared preview. No session lookup or cross-scope fallback. */
 export default function EntityPill(
   props:
-    & { label: string }
-    & (
-      | {
-        facts: EntityFacts;
-        open?: ActionControl;
-        onOpenChild?(id: string): void;
-        reference?: never;
-      }
-      | {
-        reference: Selection & {
-          sourceID: string;
-          entities?: EntityStateStore;
-          fail?(cause: unknown): void;
-        };
-        facts?: never;
-        open?: never;
-        onOpenChild?: never;
-      }
-    ),
+    | {
+      label: string;
+      facts: EntityFacts;
+      open?: ActionControl;
+      onOpenChild?(id: string): void;
+      reference?: never;
+      onFailure?: never;
+    }
+    | {
+      reference: SessionReference;
+      onFailure?(cause: unknown): void;
+      label?: never;
+      facts?: never;
+      open?: never;
+      onOpenChild?: never;
+    },
 ): import("solid-js").Element {
   const { commands } = useCommandPorts();
+  const title = () => props.reference ? props.reference.label : props.label;
+  const target = () => props.reference?.target;
+  const href = () => {
+    const selection = target();
+    return selection && hashFor(selection);
+  };
   const open = createMemo(() =>
     props.open ??
       (props.facts?.session.id
         ? sessionOpenControl(
           commands,
           props.facts.session.id,
-          props.facts.session.title ?? props.label,
+          props.facts.session.title ?? title(),
           props.onOpenChild,
         )
         : undefined)
   );
   const work = () => props.facts?.reply ?? props.facts?.tool;
   const activate = () => {
-    const target = props.reference;
-    if (target) {
-      void sessionSelectionControl(commands, {
-        sidecarId: target.sidecarId,
-        sessionID: target.sessionID,
-      }, props.label).run().then((result) => {
-        if (result.kind === "failed") target.fail?.(result.feedback);
-      });
+    const selection = target();
+    if (selection) {
+      void sessionSelectionControl(commands, selection, title()).run().then(
+        (result) => {
+          if (result.kind === "failed") props.onFailure?.(result.feedback);
+        },
+      );
     }
   };
   const state = () =>
@@ -77,49 +78,55 @@ export default function EntityPill(
   return (
     <Popover
       tooltip={props.reference
-        ? "Session reference - open the referenced conversation."
-        : `${props.label} details - pin this preview open.`}
-      label={props.reference ? props.label : `${props.label} details`}
+        ? target()
+          ? "Session reference - open the referenced conversation."
+          : "Session reference - no conversation context to open it from."
+        : `${title()} details - pin this preview open.`}
+      label={props.reference ? title() : `${title()} details`}
       class={props.reference ? "otk-entity otk-entity-reference" : "otk-entity"}
       triggerClass="otk-entity-pill otk-pill-surface"
       trigger={
         <>
-          <Show when={props.reference}>
-            {(target) => (
-              <>
-                <span class="otk-entity-lamp">
-                  <StatusLight
-                    state={lamp(
-                      target().entities,
-                      entityKey("session", target().sessionID),
-                    )}
-                    small
-                  />
-                </span>
-              </>
+          <Show when={props.reference?.known && target()}>
+            {(selection) => (
+              <span class="otk-entity-lamp">
+                <StatusLight
+                  state={lamp(
+                    props.reference?.entities,
+                    entityKey("session", selection().sessionID),
+                  )}
+                  small
+                />
+              </span>
             )}
           </Show>
-          <span class="otk-control-label">{props.label}</span>
+          <span class="otk-control-label">{title()}</span>
         </>
       }
-      title={props.label}
+      title={title()}
       size="content"
       preview
-      pinOnClick={!props.reference}
-      href={props.reference && hashFor(props.reference)}
-      onActivate={props.reference && activate}
+      pinOnClick={!target()}
+      href={href()}
+      onActivate={target() && activate}
       panelRole={props.reference ? "tooltip" : undefined}
       copySource={props.reference?.sourceID}
     >
       <Show when={props.reference}>
-        {(target) => <span>{target().sourceID}</span>}
+        {(reference) => (
+          <span>
+            {reference().known
+              ? reference().sourceID
+              : "Session details are not available yet."}
+          </span>
+        )}
       </Show>
       <Show when={props.facts}>
         {(facts) => (
           <>
             <dl class="otk-entity-facts">
               <dt>Agent</dt>
-              <dd>{props.label}</dd>
+              <dd>{title()}</dd>
               <Show when={facts().model}>
                 {(model) => (
                   <>
