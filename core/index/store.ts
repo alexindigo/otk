@@ -37,13 +37,33 @@ export class IndexStore extends SessionIndex {
   sessionInstance(id: string): string | undefined {
     return this.#owners?.get(id);
   }
+
+  refreshPlacement(id: string): void {
+    const row = this.getMetadata(id);
+    const owner = this.#owners?.placement(id);
+    if (row && owner) {
+      this.upsertMetadata({
+        ...row,
+        ownerKind: owner.kind,
+        ownerSource: owner.source,
+      });
+    }
+  }
   readonly hierarchy = new SessionHierarchy((id) => this.projectInstance(id));
 
   /** A port, not another index. All writes reuse the aggregate publication hooks. */
   scoped(admission: SessionAdmission): SessionIndexView {
     const { active, owns, claim, allows, instanceID } = admission;
     const admit = ({ id, parentID }: SessionMetadata) => claim(id, parentID);
-    const tag = (entry: SessionMetadata) => ({ ...entry, owner: instanceID });
+    const tag = (entry: SessionMetadata): SessionMetadata => {
+      const value = admission.placement?.(entry.id) ??
+        (entry.parentID ? admission.placement?.(entry.parentID) : undefined);
+      return {
+        ...entry,
+        owner: instanceID,
+        ...(value ? { ownerKind: value.kind, ownerSource: value.source } : {}),
+      };
+    };
     const upsert = (entry: SessionMetadata) => {
       if (admit(entry)) this.upsertMetadata(tag(entry));
     };
@@ -235,6 +255,12 @@ export class IndexStore extends SessionIndex {
     return () => this.#observers.delete(listener);
   }
   #listeners = new Set<(frame: ServerFrame) => void>();
+  #inventory = new Set<() => void>();
+  #inventoryChanged = false;
+  observeInventory(listener: () => void): () => void {
+    this.#inventory.add(listener);
+    return () => this.#inventory.delete(listener);
+  }
   #pending: IndexOp[] = [];
   #scheduled = false;
   rev = 0;
@@ -259,6 +285,7 @@ export class IndexStore extends SessionIndex {
     previous: ReadonlyMap<string, IndexEntry>,
   ): void {
     const start = performance.now();
+    this.#inventoryChanged = true;
     this.#catalogs.clear();
     this.#pending = [];
     this.hierarchy.reset(entries);
@@ -285,6 +312,15 @@ export class IndexStore extends SessionIndex {
     delta?: DigestIndexDelta,
   ): void {
     const start = performance.now();
+    if (
+      !previous || entry.owner !== previous.owner ||
+      entry.ownerKind !== previous.ownerKind ||
+      entry.parentID !== previous.parentID ||
+      entry.directory !== previous.directory ||
+      entry.deleted !== previous.deleted
+    ) {
+      this.#inventoryChanged = true;
+    }
     if (!delta) this.hierarchy.entry(entry);
     if (
       !delta ||
@@ -305,12 +341,17 @@ export class IndexStore extends SessionIndex {
     this.diagnostics?.("index:observers", performance.now() - start);
   }
   protected override removed(id: string): void {
+    this.#inventoryChanged = true;
     this.hierarchy.remove(id);
     this.#catalogs.clear();
     for (const listener of this.#removals) listener(id);
     this.#queue({ op: "remove", id });
   }
   #emit(frame: ServerFrame): void {
+    if (this.#inventoryChanged) {
+      this.#inventoryChanged = false;
+      for (const listener of this.#inventory) listener();
+    }
     for (const listener of this.#listeners) listener(frame);
   }
   #flush(): void {

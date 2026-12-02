@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CommandContext, CommandHub, Selection } from "@otk/client";
+import type {
+  CommandContext,
+  CommandHub,
+  PendingCreationTarget,
+  Selection,
+} from "@otk/client";
 import type { SessionContextTarget } from "../../features/session-context.ts";
 /** Navigation feature owns the command contracts; the consumer owns the guards. */
 export function registerSessionCommands(commands: CommandHub, actions: {
   available(input?: { sidecarId: string; directory: string }): boolean;
   create(input?: { sidecarId: string; directory: string }): Promise<void>;
   open(input: Selection): void | boolean | Promise<boolean>;
+  pending?: {
+    canOpen(target?: PendingCreationTarget): boolean;
+    open(target: PendingCreationTarget): boolean;
+  };
   /** False when guarded navigation refused the transition. */
   child(id: string): boolean | Promise<boolean>;
   older(): Promise<void>;
@@ -81,6 +90,25 @@ export function registerSessionCommands(commands: CommandHub, actions: {
       run: actions.retry,
     }),
   ];
+  const { pending } = actions;
+  if (pending) {
+    releases.push(commands.register({
+      id: "session.open-pending",
+      title: "Open new session",
+      description: "New session - return to the pending session.",
+      category: "Session",
+      arguments: {
+        type: "object",
+        properties: {
+          sidecarId: { type: "string" },
+          pendingID: { type: "string" },
+        },
+      },
+      enabled: (_ctx, target?: PendingCreationTarget) =>
+        pending.canOpen(target),
+      run: (_ctx, target: PendingCreationTarget) => pending.open(target),
+    }));
+  }
   return () => releases.forEach((release) => release());
 }
 

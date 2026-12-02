@@ -10,7 +10,7 @@ import type { Requests, StoreWrite, Tasks } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { localWrite, nativeExecution } from "../requests/policies.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
-import { text } from "../ws/params.ts";
+import { object, text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
 import { pendingTaskCreate, placedTaskCreate } from "./inbox-receipts.ts";
 import { receiptTarget } from "./placed-target.ts";
@@ -128,13 +128,38 @@ export function taskCreate(
           },
         },
         params(p): RpcParams<"tasks.createSession"> {
+          const waitFor = p.waitFor === undefined
+            ? undefined
+            : object(p.waitFor);
+          const parent = waitFor && object(waitFor.scope);
+          const kind = parent?.kind;
+          if (
+            waitFor && (waitFor.mode !== "container" || !parent ||
+              kind !== "project" && kind !== "program" && kind !== "other" ||
+              kind === "other" && parent.id !== "other")
+          ) {
+            throw new HarnessError("params", "Expected a container target");
+          }
+          const fence = waitFor && parent
+            ? {
+              waitFor: {
+                mode: "container" as const,
+                scope: {
+                  kind,
+                  id: text(parent, "id")!,
+                } as import("@otk/protocol").ExecutionScope,
+                template: text(waitFor, "template")!,
+              },
+            }
+            : {};
           if (p.taskID !== undefined && p.directory === undefined) {
-            return { taskID: text(p, "taskID")! };
+            return { taskID: text(p, "taskID")!, ...fence };
           }
           if (p.taskID === undefined && p.directory !== undefined) {
             return {
               directory: projectPath(text(p, "directory")!),
               name: text(p, "name", true),
+              ...fence,
             };
           }
           throw new HarnessError(
@@ -152,7 +177,10 @@ export function taskCreate(
           }
           const execution = ctx.execution;
           const target = ctx.preparePlacedTarget
-            ? await ctx.preparePlacedTarget({ directory }, execution)
+            ? await ctx.preparePlacedTarget(
+              { directory, waitFor: p.waitFor },
+              execution,
+            )
             : ctx.placedTarget({ directory }, execution);
           const current = taskID ? tasks.get(taskID) : undefined;
           if (

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  ExecutionConflict,
-  ExecutionScope,
-  ExecutionState,
-  ProgramMembership,
-  ProgramsFrame,
-  ServerFrame,
+import {
+  type ExecutionConflict,
+  type ExecutionProfile,
+  type ExecutionScope,
+  type ExecutionState,
+  OTHER_CONTAINER_PROGRAM,
+  type ProgramMembership,
+  type ProgramsFrame,
+  type ServerFrame,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import {
@@ -23,6 +25,10 @@ export interface ProgramsReplica {
   readonly containerSettings: ProgramsFrame["containerSettings"];
   readonly programs: readonly Readonly<ProgramsFrame["programs"][number]>[];
   execution(scope: ExecutionScope): ExecutionState | undefined;
+  effective(projectID: string): ExecutionState | undefined;
+  profiles(): readonly ExecutionProfile[];
+  overrides(scope: ExecutionScope): readonly ExecutionState[];
+  profile(key: string | undefined): ExecutionProfile | undefined;
   member(id: string): ProjectProgram | undefined;
   receive(frame: ServerFrame): void;
   settled(revision: number): Promise<void>;
@@ -34,6 +40,9 @@ export function createPrograms(
   factory: StateFactory = createState,
   report?: OperationReportPort,
   sidecarId?: string,
+  openProjectSettings?: (
+    target: { directory: string; projectID: string },
+  ) => void | Promise<void>,
 ): ProgramsReplica {
   const clock = factory({ revision: 0 });
   let frame: ProgramsFrame | undefined;
@@ -73,6 +82,25 @@ export function createPrograms(
         entry.scope.kind === scope.kind && entry.scope.id === scope.id
       );
     },
+    effective(projectID) {
+      return this.execution({ kind: "project", id: projectID });
+    },
+    profiles() {
+      void clock.state.revision;
+      return frame?.profiles ?? [];
+    },
+    overrides(scope) {
+      void clock.state.revision;
+      return frame?.execution?.filter((entry) =>
+        entry.scope.kind === "project" &&
+        entry.setting.mode !== "inherit" &&
+        entry.parentScope?.id === scope.id &&
+        entry.parentScope.kind === scope.kind
+      ) ?? [];
+    },
+    profile(key) {
+      return this.profiles().find((profile) => profile.key === key);
+    },
     member(id: string): ProjectProgram | undefined {
       void clock.state.revision;
       return members.get(id);
@@ -85,17 +113,32 @@ export function createPrograms(
             ? "Inherit"
             : setting.mode === "host"
             ? "Host"
-            : `Container (${setting.template})`;
+            : `Container: ${
+              templateLabel(
+                frame?.containerSettings?.templates ?? [],
+                setting.template,
+              )
+            }`;
+        const survivor = next.survivorName ?? next.directory;
+        const retired = next.retiredName ?? "the other project";
         report?.(
-          operationNotice("conflict", "Project execution settings differed", {
+          operationNotice("conflict", `Merged ${retired} into ${survivor}`, {
+            recover: openProjectSettings && {
+              label: "Project settings",
+              run: () =>
+                openProjectSettings({
+                  directory: next.directory,
+                  projectID: next.survivor,
+                }),
+            },
             facts: {
               action: "execution.set",
               target: { sidecarId, directory: next.directory },
-              reason: `Kept ${
+              reason: `${survivor} kept its setting: ${
                 choice(next.kept)
-              } for the surviving project; discarded ${
+              }. ${retired} used ${
                 choice(next.discarded)
-              }. Existing sessions were not moved.`,
+              }; that setting was not applied. Existing sessions stay where they run.`,
             },
           }),
         );
@@ -133,4 +176,17 @@ export function createPrograms(
     },
     stop: reset,
   };
+}
+
+export const otherExecutionScope = {
+  kind: "other",
+  id: OTHER_CONTAINER_PROGRAM,
+} as const;
+
+export function templateLabel(
+  templates: readonly import("@otk/protocol").ProgramTemplate[],
+  name: string,
+): string {
+  const row = templates.find((entry) => entry.name === name);
+  return row && "label" in row ? row.label : name;
 }

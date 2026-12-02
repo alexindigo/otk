@@ -2,6 +2,7 @@
 import {
   type DesiredExecution,
   type DiagnosticSink,
+  type ExecutionProfile,
   type ExecutionScope,
   isCancellation,
   OperationFailure,
@@ -23,6 +24,7 @@ type Managed = {
   lifecycle: ContainerLifecycle;
   scope: ExecutionScope;
   template: string;
+  templateLabel?: string;
   generation: number;
 };
 type LifecyclePort = {
@@ -102,6 +104,7 @@ export class ProgramContainerRuntime {
     this.#profiles.set(profile.instance.descriptor.id, profile);
     profile.instance.container = { status: "stopped" };
     this.#publishPlacement();
+    for (const listener of this.#listeners) listener();
     return profile;
   }
 
@@ -169,6 +172,80 @@ export class ProgramContainerRuntime {
       return "needs-recovery";
     }
     return id ? this.#profiles.get(id)?.instance.container?.status : undefined;
+  }
+
+  /** Projection only: unmaterialized targets never acquire a runtime here. */
+  profiles(
+    targets: readonly ContainerTarget[],
+    label: (scope: ExecutionScope) => string,
+    counts: (
+      id: string,
+    ) => Pick<ExecutionProfile, "sessions" | "projectSessions">,
+  ): ExecutionProfile[] {
+    const targetsByScope = new Map(
+      targets.map((target) => [scopeKey(target.scope), target]),
+    );
+    const rows: ExecutionProfile[] = [];
+    for (
+      const { instance, scope, template, templateLabel } of this.#profiles
+        .values()
+    ) {
+      const id = instance.descriptor.id;
+      const chosen = targetsByScope.get(scopeKey(scope));
+      const selected = chosen !== undefined && this.instanceFor(chosen) === id;
+      const state = instance.container!;
+      const title = templateLabel ?? this.templateLabel(template);
+      rows.push({
+        key: id,
+        instance: id,
+        scope,
+        scopes: selected ? [scope] : [],
+        label: selected ? label(scope) : `${label(scope)} (${title})`,
+        template,
+        templateLabel: title,
+        status: state.status === "restarting" ? "reconnecting" : state.status,
+        ...counts(id),
+        failure: state.failure,
+        fact: state.failure?.facts?.reason,
+        controls: state.status !== "needs-recovery",
+      });
+    }
+    for (const { scope, template } of targets) {
+      if (
+        rows.some((row) =>
+          row.scopes.some((s) => scopeKey(s) === scopeKey(scope))
+        )
+      ) continue;
+      const healthy = this.templates.find((row) => row.name === template);
+      const issue = healthy && "error" in healthy
+        ? healthy.error
+        : !healthy
+        ? "Template not found"
+        : undefined;
+      const legacy = scope.kind === "other" && this.#legacyFailure;
+      rows.push({
+        key: legacy
+          ? OTHER_CONTAINER_PROGRAM
+          : JSON.stringify([scope.kind, scope.id, template]),
+        ...(legacy ? { instance: OTHER_CONTAINER_PROGRAM } : {}),
+        scope,
+        scopes: [scope],
+        label: label(scope),
+        template,
+        templateLabel: this.templateLabel(template),
+        sessions: 0,
+        status: legacy ? "needs-recovery" : issue ? "error" : "not-started",
+        ...(legacy ? { failure: legacy } : {}),
+        fact: issue,
+        controls: !legacy && !issue,
+      });
+    }
+    return rows;
+  }
+
+  templateLabel(name: string): string {
+    const entry = this.templates.find((item) => item.name === name);
+    return entry && "label" in entry ? entry.label : name;
   }
 
   publishStatus(

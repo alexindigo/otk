@@ -30,8 +30,10 @@ import {
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
+  type ProjectSelection,
   sameView,
   type Selection,
+  sessionKey,
   shellTitle,
 } from "@otk/client";
 
@@ -94,10 +96,13 @@ import { paintVisualPreferences } from "../features/visual.ts";
 import { ProjectSettings } from "../features/projects.tsx";
 import {
   ContainerTemplates,
-  OtherContainerSettings,
+  ProgramExecutionSettings,
 } from "../features/program-container-settings.tsx";
 import { ProviderSettings } from "../features/provider-settings.tsx";
 import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
+import Prompt from "../components/Prompt.tsx";
+import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
+import { ComposerFrame } from "../components/ComposerTakeovers.tsx";
 import Settings from "../components/Settings.tsx";
 import Setup from "../components/Setup.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
@@ -174,6 +179,7 @@ export default function Shell(
     build: props.build,
     confirm: confirmCommand,
     reportOperation,
+    openExecutionSettings: (target) => openExecutionSettings(target),
     promptCommitted: (message) => recentModel(message),
     sendNotice: (target, id, feedback) =>
       sendPort.publish?.(target, id, feedback),
@@ -201,6 +207,7 @@ export default function Shell(
     fail: (cause) => navigation.fail(cause),
   });
   const settings = () => navigation.state.settings;
+  const pendingCreation = () => navigation.taskNavigation.current().pending;
   const project = () => navigation.state.project;
   // Resolve the active model at the shell boundary rather than re-running
   // project identity lookup for every tab, crumb and status-light binding.
@@ -262,6 +269,28 @@ export default function Shell(
     (report) => notifications.report(report),
   );
   const keyboard = createKeyboard(commands, fail, isMacKeyboard());
+  async function openExecutionSettings(
+    target: ProjectSelection & { projectID: string },
+  ) {
+    const label = resources.projectLabel(target.sidecarId, target.directory);
+    const execution = resources.projectExecution({ ...target, label });
+    if (!execution) return;
+    const editor =
+      resources.server(target.sidecarId)?.capabilities.includes("projectEdit")
+        ? await resources.openProjectEditor(target, { reportOperation }).catch(
+          () => undefined,
+        )
+        : undefined;
+    await commands.run("dialog.open", {
+      id: "project-settings",
+      input: {
+        name: label,
+        editor,
+        execution,
+        openPrograms: () => void commands.run("settings.open"),
+      },
+    });
+  }
   const leaveSheet = async () => {
     if (sheet()) await commands.run("layout.panel.toggle");
   };
@@ -678,6 +707,10 @@ export default function Shell(
     available: navigation.available,
     create: navigation.create,
     open: navigation.openSessionInTask,
+    pending: {
+      canOpen: navigation.canOpenPendingCreation,
+      open: navigation.openPendingCreation,
+    },
     child: navigation.openChild,
     older: () => session.older(),
     retry: () => session.refetch(),
@@ -912,6 +945,8 @@ export default function Shell(
             projectLabel: resources.projectLabel,
             projectMetadata: resources.projectMetadata,
             openProjectEditor: resources.openProjectEditor,
+            projectExecution: resources.projectExecution,
+            executionOwner: resources.executionOwner,
             metadataEntry: resources.metadataEntry,
             sessionCollection: resources.sessionCollection,
             holdTaskOrder: resources.holdTaskOrder,
@@ -1118,22 +1153,126 @@ export default function Shell(
                               </>
                             )}
                           </Show>
+                          <Show when={pendingCreation()?.id} keyed>
+                            {(id) => {
+                              // The composer ports can run during teardown.
+                              // Their identity outlives this selection read.
+                              const initial = pendingCreation()!;
+                              const { sidecarId, directory } = initial.target;
+                              const key = sessionKey(sidecarId, id);
+                              const pending = () => {
+                                const current = pendingCreation();
+                                return current?.id === id ? current : initial;
+                              };
+                              const unavailable = (): Promise<never> =>
+                                Promise.reject(
+                                  new Error(
+                                    "The session has not opened yet",
+                                  ),
+                                );
+                              return (
+                                <section
+                                  class="otk-waiting-session"
+                                  aria-label="New session"
+                                >
+                                  <ComposerFrame
+                                    notice={
+                                      <WaitingExecutionNotice
+                                        member={pending()}
+                                        fact={resources.programs(
+                                          pending().target.sidecarId,
+                                        ).profile(pending().profile)?.fact}
+                                        cancel={{
+                                          availability: () => ({
+                                            available: true,
+                                          }),
+                                          subscribe: () => () => {},
+                                          run: () => {
+                                            navigation.cancelCreation();
+                                            return Promise.resolve({
+                                              kind: "shown",
+                                            });
+                                          },
+                                        }}
+                                        retry={{
+                                          availability: () => ({
+                                            available: true,
+                                          }),
+                                          subscribe: () => () => {},
+                                          run: () => {
+                                            navigation.retryCreation();
+                                            return Promise.resolve({
+                                              kind: "shown",
+                                            });
+                                          },
+                                        }}
+                                      />
+                                    }
+                                  >
+                                    <SessionProvider
+                                      ports={{
+                                        supports: () => false,
+                                        rpc: unavailable,
+                                        sessionID: () => id,
+                                        directory: () =>
+                                          Promise.resolve(directory),
+                                        entry: () => undefined,
+                                        permissions: () => [],
+                                        questions: () => [],
+                                        prefs: () => toggles.state.prefs,
+                                        dirty: () => {},
+                                        act: (action) => action(),
+                                        submit: unavailable,
+                                        history: () => Promise.resolve([]),
+                                        attachments: unavailable,
+                                      }}
+                                    >
+                                      <Prompt
+                                        owner={resources.executionOwner(
+                                          sidecarId,
+                                          undefined,
+                                          directory,
+                                        )}
+                                        value={drafts.get(key)}
+                                        onChange={drafts.writer(key)}
+                                        connected={false}
+                                        sendingUnavailable
+                                        activity={() => ({
+                                          running: false,
+                                          unstarted: 0,
+                                        })}
+                                        onSubmit={unavailable}
+                                        onStop={unavailable}
+                                      />
+                                    </SessionProvider>
+                                  </ComposerFrame>
+                                </section>
+                              );
+                            }}
+                          </Show>
                           <Show
-                            when={session.state.selection}
+                            when={!navigation.taskNavigation.current()
+                              .pending && session.state.selection}
                             keyed
                             fallback={
                               <Show
-                                when={project()}
+                                when={!navigation.taskNavigation.current()
+                                  .pending && project()}
                                 fallback={
-                                  <div class="otk-welcome">
-                                    <PaneState>
-                                      <PaneHero
-                                        title="Open Terminal Kit"
-                                        signal="rest"
-                                        readout="Choose a project to supervise its sessions."
-                                      />
-                                    </PaneState>
-                                  </div>
+                                  <Show
+                                    when={!navigation.taskNavigation.current()
+                                      .pending}
+                                  >
+                                    <div class="otk-welcome">
+                                      <PaneState>
+                                        <PaneHero
+                                          title="Open Terminal Kit"
+                                          signal="rest"
+                                          readout="Choose a project to supervise its sessions."
+                                        />
+                                      </PaneState>
+                                    </div>
+                                  </Show>
                                 }
                               >
                                 {(owner) => (
@@ -1289,6 +1428,36 @@ export default function Shell(
                                 >
                                   <SessionProvider ports={ports}>
                                     <SessionView
+                                      executionOwner={resources.executionOwner(
+                                        target.sidecarId,
+                                        actions.selectedEntry() ?? info(),
+                                        project()?.directory,
+                                      )}
+                                      onStartOwner={(() => {
+                                        const entry = actions.selectedEntry() ??
+                                          info();
+                                        const status = resources.executionOwner(
+                                          target.sidecarId,
+                                          entry,
+                                        )?.status;
+                                        return entry?.owner &&
+                                            status === "stopped"
+                                          ? {
+                                            availability: () => ({
+                                              available: true,
+                                            }),
+                                            subscribe: () => () => {},
+                                            run: async () => {
+                                              await resources.controlExecution(
+                                                target.sidecarId,
+                                                "start",
+                                                { instance: entry.owner! },
+                                              );
+                                              return { kind: "shown" as const };
+                                            },
+                                          }
+                                          : undefined;
+                                      })()}
                                       dockHost={dockHost}
                                       initialLoad={initialLoad()}
                                       presence={session.state.presence}
@@ -1410,15 +1579,35 @@ export default function Shell(
                           >
                             {(settings) => (
                               <>
-                                <OtherContainerSettings
-                                  settings={settings()}
-                                  ready={resources.connected(LOCAL_SIDECAR)}
+                                <ProgramExecutionSettings
+                                  programs={resources.programs(LOCAL_SIDECAR)}
+                                  templates={settings().templates}
+                                  connected={resources.connected(LOCAL_SIDECAR)}
+                                  showStatus={(sidecars.state.list.find((
+                                    server,
+                                  ) => server.id === LOCAL_SIDECAR)?.roster
+                                    ?.instances.length ?? 0) > 1}
                                   onChange={(setting) => {
-                                    void resources.setProgramContainer(setting)
+                                    void resources.setExecution(
+                                      LOCAL_SIDECAR,
+                                      setting,
+                                    )
                                       .catch(fail);
                                   }}
-                                  onAction={(action) =>
-                                    resources.changeProgramContainer(action)}
+                                  onAction={(action, target) =>
+                                    resources.controlExecution(
+                                      LOCAL_SIDECAR,
+                                      action,
+                                      target,
+                                    )}
+                                  onProject={(project) => {
+                                    if (!project.directory) return;
+                                    void openExecutionSettings({
+                                      sidecarId: LOCAL_SIDECAR,
+                                      directory: project.directory,
+                                      projectID: project.scope.id,
+                                    }).catch(fail);
+                                  }}
                                 />
                                 <ContainerTemplates
                                   templates={settings().templates}

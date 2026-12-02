@@ -89,6 +89,7 @@ export async function start(
       scope,
       generation: profile.generation,
       template: profile.templateSnapshot.name,
+      templateLabel: profile.templateSnapshot.label,
     });
   };
   const programContainers: ProgramContainerRuntime =

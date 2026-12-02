@@ -7,6 +7,8 @@ export interface SessionMetadata {
   taskCreateMarker?: string;
   /** Stable, sidecar-local instance ID. Omission is legacy singleton metadata. */
   owner?: string;
+  ownerKind?: import("./programs.ts").ExecutionOwnerKind;
+  ownerSource?: string;
   parentID?: string;
   directory: string;
   projectID: string;

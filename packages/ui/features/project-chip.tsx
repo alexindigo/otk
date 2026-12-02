@@ -39,9 +39,14 @@ export default function ProjectLocation(props: {
       project={project?.state.value?.[0]}
       repository={repository?.state.value?.[0]}
       pending={loading()}
-      onEdit={props.sidecarId &&
-          shell?.servers().find((server) => server.id === props.sidecarId)
-            ?.capabilities.includes("projectEdit")
+      onEdit={props.sidecarId && shell &&
+          (shell.servers().find((server) => server.id === props.sidecarId)
+            ?.capabilities.includes("projectEdit") ||
+            shell.projectExecution?.({
+              sidecarId: props.sidecarId,
+              directory: props.directory,
+              label: name(),
+            }))
         ? async (ready) => {
           const target = {
             sidecarId: props.sidecarId!,
@@ -51,13 +56,23 @@ export default function ProjectLocation(props: {
           const projectID = project?.state.value?.[0]?.id;
           setLoading(true);
           try {
-            const editor = await shell.openProjectEditor({
-              ...target,
-              projectID,
-            }, {
-              signal: controller.signal,
-              reportOperation,
-            });
+            const execution = shell.projectExecution?.(target);
+            const supported = shell.servers().find((server) =>
+              server.id === target.sidecarId
+            )
+              ?.capabilities.includes("projectEdit");
+            const editor = supported
+              ? await shell.openProjectEditor({
+                ...target,
+                projectID,
+              }, {
+                signal: controller.signal,
+                reportOperation,
+              }).catch((cause) => {
+                if (!execution) throw cause;
+                return undefined;
+              })
+              : undefined;
             try {
               controller.signal.throwIfAborted();
               ready();
@@ -66,15 +81,17 @@ export default function ProjectLocation(props: {
                 input: {
                   key: JSON.stringify([
                     target.sidecarId,
-                    editor.target.directory,
-                    editor.target.projectID,
+                    editor?.target.directory ?? target.directory,
+                    editor?.target.projectID ?? execution?.projectID,
                   ]),
                   name: target.label,
                   editor,
+                  execution,
+                  openPrograms: () => void commands.run("settings.open"),
                 },
               });
             } catch (cause) {
-              editor.dispose();
+              editor?.dispose();
               throw cause;
             }
           } catch (cause) {

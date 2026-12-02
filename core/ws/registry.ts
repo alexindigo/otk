@@ -3,6 +3,7 @@ import { type Harness, HarnessError } from "@otk/harness";
 import type { OtkDb } from "@otk/store";
 import type {
   CapabilityName,
+  ExecutionOwner,
   IndexMetadata,
   RpcMethod,
   RpcResult,
@@ -26,6 +27,7 @@ import {
 interface PlacementActivation {
   place(scope: PlacementScope, execution?: RequestExecution): Promise<string>;
   resume(id: string, execution?: RequestExecution): Promise<void>;
+  owner?(scope: PlacementScope): ExecutionOwner | undefined;
 }
 
 export interface SessionTarget {
@@ -33,6 +35,7 @@ export interface SessionTarget {
   readonly sessionAdmission?: SessionAdmission;
   readonly providerGeneration?: string;
   readonly available?: boolean;
+  readonly executionOwner?: ExecutionOwner;
 }
 
 /** Shared resources; features own their validation and operation handlers. */
@@ -141,10 +144,20 @@ export class RpcRegistry {
       },
       preparePlacedTarget: async (scope, execution) => {
         const activation = this.#sessions?.activation;
+        if (!activation && scope.waitFor) {
+          throw new OperationFailure(
+            "rejected",
+            "instance.unavailable",
+            undefined,
+            { reason: "The requested container is unavailable." },
+          );
+        }
         if (!activation) return this.context.placedTarget(scope, execution);
+        const owner = activation.owner?.(scope);
         const preparing = activation.place(scope, execution);
         const id = await (execution?.wait?.(preparing) ?? preparing);
-        return this.#namedTarget(id);
+        const target = this.#namedTarget(id);
+        return owner ? { ...target, executionOwner: owner } : target;
       },
       prepareSessionTarget: async (id, execution) => {
         const sessions = this.#sessions;
@@ -154,7 +167,9 @@ export class RpcRegistry {
           const preparing = sessions.activation.resume(owner, execution);
           await (execution?.wait?.(preparing) ?? preparing);
         }
-        return this.#target(id);
+        const target = this.#target(id);
+        const ownerKind = sessions?.ownership.placement(id);
+        return ownerKind ? { ...target, executionOwner: ownerKind } : target;
       },
       instanceTarget: (id) => this.#namedTarget(id),
       instanceTargets: () =>

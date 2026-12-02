@@ -21,6 +21,9 @@
   grid-column: chips / steer;
   grid-row: 1;
 }
+.otk-prompt-owner-slot {
+  display: contents;
+}
 .otk-prompt-steer-slot {
   grid-column: steer;
   grid-row: 1;

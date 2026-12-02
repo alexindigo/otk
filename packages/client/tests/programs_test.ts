@@ -13,6 +13,8 @@ Deno.test("an execution merge reports its difference through the shared notifica
     t: "execution.conflict",
     survivor: "a",
     retired: "b",
+    survivorName: "Active project",
+    retiredName: "Retired project",
     directory: "/work",
     kept: { mode: "inherit" },
     discarded: { mode: "container", template: "work" },
@@ -24,7 +26,7 @@ Deno.test("an execution merge reports its difference through the shared notifica
     [[
       "conflict",
       "sticky",
-      "Kept Inherit for the surviving project; discarded Container (work). Existing sessions were not moved.",
+      "Active project kept its setting: Inherit. Retired project used Container: work; that setting was not applied. Existing sessions stay where they run.",
       { sidecarId: "fixture", directory: "/work", taskID: undefined },
     ]],
   );

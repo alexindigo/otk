@@ -10,6 +10,7 @@ import "./ProjectSessions.css" with { type: "text" };
 import ActionButton from "./ActionButton.tsx";
 import { type ServerResources, snapshotSessionContents } from "@otk/client";
 import SidebarRow, { SidebarFeedback, SidebarFrame } from "./SidebarRow.tsx";
+import OwnerIndicator from "./OwnerIndicator.tsx";
 import { ControlIcon } from "./ControlValue.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
 import {
@@ -75,6 +76,12 @@ export interface ProjectSessionsProps {
   onRows?(keys: readonly string[], query: string): void;
   progress?: { busy: boolean; announcement: string };
   metadata?(id: string): MergedMetadata | undefined;
+  executionOwner?(
+    entry: Pick<
+      import("@otk/protocol").SessionMetadata,
+      "directory" | "owner" | "ownerKind" | "ownerSource"
+    >,
+  ): import("@otk/client").ExecutionIndicator | undefined;
   entry?(id: string): IndexEntry | undefined;
   interaction?: ListInteraction;
   holdOrder?(): () => void;
@@ -436,6 +443,13 @@ export default function ProjectSessions(
                     <Show when={entry()}>
                       {(session) => (
                         <>
+                          <Show when={props.executionOwner?.(session())}>
+                            {(owner) => (
+                              <MetaItem rank={1}>
+                                <OwnerIndicator small owner={owner()} />
+                              </MetaItem>
+                            )}
+                          </Show>
                           <SessionStateMeta
                             entities={entities()}
                             entityKey={stateKey}
