@@ -2,7 +2,16 @@
 import { expect, test as ordinary } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { prompt } from "../../pages/composer.ts";
+import { taskCrumb } from "../../pages/crumbs.ts";
+import {
+  chips,
+  completeUpload,
+  holdUploads,
+  pendingChips,
+  prompt,
+  readyChips,
+  upload,
+} from "../../pages/composer.ts";
 import { expectPrompt } from "../../support/prompt.ts";
 import {
   activity,
@@ -12,6 +21,128 @@ import {
 } from "../../pages/sessions.ts";
 
 test.use({ profile: "contract-sessions-close" });
+
+for (const draft of [false, true]) {
+  test(
+    `sessions.task-close-before-opened-receipt-${draft ? "draft" : "empty"}`,
+    {
+      tag: ["@sessions", "@contracts", "@isolated"],
+    },
+    async ({ isolatedState: state, page }) => {
+      const current = "tstv1-otk", next = "tstv1-second";
+      const task = await state.product("tasks.create", {
+        directory: state.directory,
+        name: "Editor",
+        sessions: [current, next],
+      });
+      const frames = await wire(page);
+      await openSession(state, page, current);
+      await expect(taskCrumb(page, current)).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      if (draft) await prompt(page).fill("Keep my unsent draft");
+      frames.hold((frame, request) =>
+        frame.t === "request.result" && request?.method === "sessions.opened" &&
+        request.params?.sessionID === current && request.params.opened === false
+      );
+      try {
+        await sessionContext(
+          page,
+          `[data-crumb="${current}"]`,
+          "session.close",
+        );
+        await expect.poll(() => frames.held.length).toBe(1);
+        await expect(taskCrumb(page, next)).toHaveAttribute(
+          "aria-current",
+          "page",
+          { timeout: 3_000 },
+        );
+        await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+      } finally {
+        frames.release();
+      }
+      await expect(
+        page.getByText(
+          'The session is still in "Editor". Use Move to task... to move it.',
+        ),
+      )
+        .toBeVisible();
+      expect(
+        (await state.product("tasks.list", { directory: state.directory }))[0]
+          .sessions,
+      ).toEqual([current, next]);
+      await openSession(state, page, current);
+      await expectPrompt(prompt(page), draft ? "Keep my unsent draft" : "");
+    },
+  );
+}
+
+test("sessions.background-task-member-close-explains-retained-membership", {
+  tag: ["@sessions", "@contracts", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const current = "tstv1-otk", background = "tstv1-second";
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Editor",
+    sessions: [current, background],
+  });
+  await openSession(state, page, background);
+  await openSession(state, page, current);
+  await sessionContext(
+    page,
+    `[data-task-member="${background}"] button`,
+    "session.close",
+  );
+  await expect(taskCrumb(page, current)).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(page.locator(`[data-task-member="${background}"]`))
+    .toBeVisible();
+  await expect(
+    page.getByText(
+      'The session is still in "Editor". Use Move to task... to move it.',
+    ),
+  )
+    .toBeVisible();
+});
+
+test("sessions.task-close-keeps-an-attachment-completed-during-confirmation", {
+  tag: ["@sessions", "@contracts", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const current = "tstv1-otk", next = "tstv1-second";
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Editor",
+    sessions: [current, next],
+  });
+  await openSession(state, page, current);
+  await holdUploads(page);
+  await prompt(page).fill("Keep this draft and attachment");
+  await upload(page, [{ name: "notes.txt", bytes: "bm90ZXM=" }]);
+  await expect(pendingChips(page)).toHaveCount(1);
+  await expect.poll(() =>
+    page.evaluate(() => (globalThis as unknown as Window).composerReads.length)
+  ).toBe(1);
+  await activity(state, current, "hold");
+  await sessionContext(page, `[data-crumb="${current}"]`, "session.close");
+  const confirmation = page.getByRole("dialog", { name: "Confirm action" });
+  await expect(confirmation).toContainText("Its task will stay visible");
+  await completeUpload(page, 0);
+  await expect(readyChips(page)).toHaveCount(1);
+  await confirmation.getByRole("button", { name: "Continue" }).click();
+  await expect(taskCrumb(page, next)).toHaveAttribute("aria-current", "page");
+  await activity(state, current, "release");
+  await openSession(state, page, current);
+  await expectPrompt(prompt(page), /Keep this draft and attachment/);
+  await expect(readyChips(page)).toHaveCount(1);
+  await expect(chips(page)).toContainText("[File 1]");
+});
+
 test("sessions.close-surfaces-membership-and-mandatory-phantom", {
   tag: ["@sessions", "@contracts", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
