@@ -31,3 +31,6 @@
 .otk-prompt-setting:hover {
   background: var(--otk-hover);
 }
+.otk-composer-model-name.is-emphasized {
+  font-weight: 600;
+}

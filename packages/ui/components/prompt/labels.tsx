@@ -23,14 +23,21 @@ export function PromptSetting(
 }
 
 export function ModelLabel(
-  props: { provider?: string; name?: string; class?: string },
+  props: {
+    provider?: string;
+    name?: string;
+    class?: string;
+    emphasis?: boolean;
+  },
 ): Element {
   return (
     <span class={["otk-composer-model", props.class]}>
       <Show when={props.provider}>
         <span class="otk-composer-provider">{props.provider}</span>
       </Show>
-      <span class="otk-composer-model-name">
+      <span
+        class={["otk-composer-model-name", { "is-emphasized": props.emphasis }]}
+      >
         {props.name ?? "Default model"}
       </span>
     </span>
