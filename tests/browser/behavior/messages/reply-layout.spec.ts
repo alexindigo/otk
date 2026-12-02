@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import type { Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -65,7 +66,7 @@ test("messages.reply-footer-aligns-and-yields-whole-items", {
     leftCollapsed: false,
     rightCollapsed: true,
   });
-  await state.product("prefs.set", { key: "textSize", value: "125" });
+  await setTextSize(state, page, "125");
   await page.setViewportSize({ width: 720, height: 800 });
   await expect.poll(() =>
     page.locator("html").evaluate((root) =>

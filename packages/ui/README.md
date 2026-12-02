@@ -1759,16 +1759,17 @@ component; reduced colours exposes connection-owned glyphs and descriptions.
 `ActivityIndicator` owns the neutral tool/thinking spinner, without a session
 state input. It retains reduced-colour and reduced-motion support.
 
-`paintVisualPreferences` paints authoritative `textSize`, `reducedColors` /
+`paintVisualPreferences` paints authoritative `reducedColors` and
 `animationsOff` preferences supplied by the consumer; `VisualSettings` takes
-those preferences, readiness and an async setter. These settings are contributed
+those preferences, readiness and an async setter. Those settings are contributed
 by their shared protocol feature. Reduced colours replaces lamps with shapes and
 supplies `.otk-age-0` through `.otk-age-3` underline styles; the action accent
 is mixed towards content. Animations off and OS reduced motion suppress all
 component animation and transitions, including breathing and event blink.
 
-Appearance's Text size segments contribute five validated percentages through
-the same preference registry and prefs.set owner. The painter applies one root
+Appearance's Text size segments use the same control presentation and bind to
+the browser's synchronous `createTextSize` owner, not `prefs.set`. The shell
+paints the stored size before mounting. The painter applies one root
 `--otk-scale`; `--otk-unit` derives type, line, control and spacing dimensions.
 Production component gaps, padding and margins consume the shared `--space-*`
 roles, including menus and tool content; the visual preference units reject

@@ -27,6 +27,7 @@ import type { TerminalSockets } from "./terminals/mux.ts";
 import type { InlineImages } from "./files/inline-images.ts";
 import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
 import type { RequestHandles } from "./features/request-handles.ts";
+import type { PageSeed } from "./http/static.ts";
 
 export interface CoreOptions {
   cfg: ServiceConfig;
@@ -35,6 +36,7 @@ export interface CoreOptions {
   prefs: Prefs<Preferences>;
   rpc: RpcRegistry;
   staticRoot: string;
+  pageSeed?: PageSeed;
   index?: IndexStore;
   ownership?: OwnershipMap;
   sources?: readonly FrameSource[];
@@ -362,6 +364,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       backend,
       connections: transport,
       staticRoot,
+      pageSeed: options.pageSeed,
       ...identity,
       terminals: options.terminals,
       inlineImages: options.inlineImages,

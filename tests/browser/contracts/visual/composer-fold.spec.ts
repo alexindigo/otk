@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
@@ -248,7 +249,7 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
       const ranks = ["full", "compact", "collapsed"];
       const problems: string[] = [];
       for (const scale of ["100", "125"]) {
-        await state.product("prefs.set", { key: "textSize", value: scale });
+        await setTextSize(state, page, scale);
         await expect.poll(() =>
           page.locator("html").evaluate((el) =>
             Number(getComputedStyle(el).getPropertyValue("--otk-scale"))

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import {
@@ -24,7 +25,7 @@ for (
     async ({ isolatedState: state, page }, info) => {
       const f = await openImages(state, page, true);
       await state.product("prefs.set", { key: "theme", value: theme });
-      await state.product("prefs.set", { key: "textSize", value: "100" });
+      await setTextSize(state, page, "100");
       await expect(page.locator("html")).toHaveAttribute(
         "data-otk-theme",
         theme,

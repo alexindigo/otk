@@ -83,7 +83,12 @@ export {
   projectTemplatesMigrations,
   type TemplateChange,
 } from "./features/project-templates.ts";
-export { Prefs, prefsMigrations, type PrefsOptions } from "./features/prefs.ts";
+export {
+  Prefs,
+  prefsMigrations,
+  type PrefsOptions,
+  readRetiredPreference,
+} from "./features/prefs.ts";
 export {
   Frecency,
   FRECENCY_RETENTION,

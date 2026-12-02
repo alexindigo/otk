@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { prompt } from "../../pages/composer.ts";
 
@@ -56,7 +57,7 @@ test("composer.attachment-picker-first-click-through-toolbar-refit", {
     rightCollapsed: true,
     leftWidth: 360,
   });
-  await state.product("prefs.set", { key: "textSize", value: "150" });
+  await setTextSize(state, page, "150");
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Attachment picker in More actions",
   });

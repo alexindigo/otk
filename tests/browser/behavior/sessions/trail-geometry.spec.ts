@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { viewByUrl } from "../../pages/sessions.ts";
@@ -12,13 +13,13 @@ test.use({
   viewport: { width: 640, height: 800 },
 });
 
-test.beforeEach(async ({ isolatedState: state }) => {
+test.beforeEach(async ({ isolatedState: state, page }) => {
   await state.controller.call("scenario", {
     lease: state.lease.lease,
     action: "hold",
     target: "trail-decisions",
   });
-  await state.product("prefs.set", { key: "textSize", value: "125" });
+  await setTextSize(state, page, "125");
   await state.product("layout.patch", {
     leftCollapsed: false,
     // D74: crowd the conversation without an open sheet covering its controls.

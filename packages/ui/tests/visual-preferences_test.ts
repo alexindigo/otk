@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertMatch, assertStringIncludes } from "@std/assert";
-import { DEFAULT_PREFS, TEXT_SIZES } from "@otk/protocol";
-import { paintVisualPreferences } from "../features/visual.ts";
+import { DEFAULT_PREFS } from "@otk/protocol";
+import { TEXT_SIZES } from "@otk/client";
+import { paintTextSize, paintVisualPreferences } from "../features/visual.ts";
 
 Deno.test("visual painter applies the authoritative size as one root scale", () => {
   const properties = new Map<string, string>(),
@@ -16,7 +17,7 @@ Deno.test("visual painter applies the authoritative size as one root scale", () 
     },
   } as unknown as Document;
   for (const textSize of TEXT_SIZES) {
-    paintVisualPreferences({ ...DEFAULT_PREFS, textSize }, doc);
+    paintTextSize(textSize, doc);
     assertEquals([...properties], [[
       "--otk-scale",
       String(Number(textSize) / 100),
@@ -27,7 +28,7 @@ Deno.test("visual painter applies the authoritative size as one root scale", () 
     reducedColors: true,
     animationsOff: true,
   }, doc);
-  assertEquals(properties.get("--otk-scale"), "1");
+  assertEquals(properties.get("--otk-scale"), "1.5");
   assertEquals([...attributes.values()], [true, true]);
 });
 

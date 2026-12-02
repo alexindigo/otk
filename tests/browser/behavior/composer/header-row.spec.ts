@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { setTextSize } from "../../pages/text-size.ts";
 import type { Locator, Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -72,10 +73,7 @@ test.describe("live composer destination geometry", () => {
       }
       for (const [width, scale] of [[1280, 100], [900, 125], [900, 150]]) {
         await page.setViewportSize({ width, height: 900 });
-        await state.product("prefs.set", {
-          key: "textSize",
-          value: String(scale),
-        });
+        await setTextSize(state, page, String(scale));
         await expect(page.locator("html")).toHaveCSS(
           "--otk-scale",
           String(scale / 100),
@@ -198,10 +196,7 @@ test(
       const facts = [];
       for (const [width, scale] of [[1440, 100], [1440, 125], [900, 125]]) {
         await page.setViewportSize({ width, height: 800 });
-        await state.product("prefs.set", {
-          key: "textSize",
-          value: String(scale),
-        });
+        await setTextSize(state, page, String(scale));
         await expect(page.locator("html")).toHaveCSS(
           "--otk-scale",
           String(scale / 100),
@@ -572,10 +567,7 @@ test(
         String(width === 760),
       );
       for (const scale of [100, 125]) {
-        await state.product("prefs.set", {
-          key: "textSize",
-          value: String(scale),
-        });
+        await setTextSize(state, page, String(scale));
         await expect(page.locator("html")).toHaveCSS(
           "--otk-scale",
           String(scale / 100),
@@ -824,7 +816,7 @@ test(
     await activity(state, child, "hold");
     await openSession(state, page, root);
     await page.setViewportSize({ width: 1440, height: 900 });
-    await state.product("prefs.set", { key: "textSize", value: "125" });
+    await setTextSize(state, page, "125");
     await expect(page.locator("html")).toHaveCSS("--otk-scale", "1.25");
     const check = async (running: boolean) => {
       await expect(link(page)).toHaveAttribute(
