@@ -2,6 +2,7 @@
 import { type ComponentProps, type Element, onSettled, Show } from "solid-js";
 import {
   agentIdentity,
+  type CommandAvailability,
   type ComposerPickerKind,
   effectiveSelection,
   type SelectionField,
@@ -185,9 +186,11 @@ export function bindComposerFooter(
     }));
   }
 
-  let fileInput: HTMLInputElement | undefined;
+  let openAttach: (() => void) | undefined;
   const attachCommand = "prompt.attach";
   const withAttach = registry.composerHas("attach");
+  const attachDisabledReason = () =>
+    editable() ? undefined : "Attachments require an editable composer";
   if (withAttach) {
     ownedCommand(ctx, {
       id: attachCommand,
@@ -195,16 +198,41 @@ export function bindComposerFooter(
       description: "Attach files - choose files to add to this draft.",
       category: "Prompt",
       context: { kind: "composer", order: 30 },
-      enabled: editable,
-      run: () => fileInput?.click(),
+      availability: (): CommandAvailability => {
+        const reason = attachDisabledReason() ??
+          (!openAttach
+            ? "Attachments require an editable composer"
+            : undefined);
+        return reason ? { available: false, reason } : { available: true };
+      },
+      run: () => openAttach?.(),
     });
+    ctx.mount(() =>
+      ctx.keyboard.keymap.bind({
+        id: attachCommand,
+        command: attachCommand,
+        key: "",
+        inPrompt: true,
+      })
+    );
   }
-  const attach = ctx.commands.control(attachCommand, undefined, {
-    target: { label: "Attachments" },
-    shown: () => true,
-    unshown: "The file picker did not open.",
-    recovery: "Try opening the file picker again",
-  });
+  const attach = {
+    get disabledReason() {
+      return attachDisabledReason();
+    },
+    get hint() {
+      return hints.tooltip(attachCommand);
+    },
+    registerOpener(open: () => void) {
+      openAttach = open;
+      return () => {
+        if (openAttach === open) openAttach = undefined;
+      };
+    },
+    onFiles(files: File[]) {
+      void ctx.acceptFiles(files).catch(ctx.fail);
+    },
+  } satisfies NonNullable<ComponentProps<typeof ControlsGroup>["attach"]>;
 
   const report = useOperationReporter();
   const box = () => ctx.terminalBox?.();
@@ -254,11 +282,6 @@ export function bindComposerFooter(
   return {
     selection,
     pending: () => owner?.state.pending ?? false,
-    withAttach,
-    setFileInput: (input: HTMLInputElement) => fileInput = input,
-    acceptFiles: (files: File[]) => {
-      void ctx.acceptFiles(files).catch(ctx.fail);
-    },
     settings: {
       get permissions() {
         if (
@@ -432,7 +455,7 @@ export function bindComposerFooter(
       },
     } satisfies ComponentProps<typeof SettingsGroup>,
     get attach() {
-      return withAttach && !ctx.collapsed() ? { action: attach } : undefined;
+      return withAttach && !ctx.collapsed() ? attach : undefined;
     },
     terminal: withTerminal
       ? {
@@ -488,20 +511,6 @@ export default function ComposerFooter(props: {
           submit={props.submit}
         />
       </div>
-      <Show when={props.binding.withAttach}>
-        <input
-          ref={props.binding.setFileInput}
-          type="file"
-          multiple
-          hidden
-          aria-label="Attachments"
-          onChange={(event) => {
-            const files = Array.from(event.currentTarget.files ?? []);
-            event.currentTarget.value = "";
-            props.binding.acceptFiles(files);
-          }}
-        />
-      </Show>
     </>
   );
 }

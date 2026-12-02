@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { setTextSize } from "../../pages/text-size.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
+import { isolatedTest } from "../../fixtures/isolated.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/composer.ts";
 
 for (const phase of ["initial-load", "reload", "focused", "after-editor"]) {
@@ -105,4 +107,127 @@ test("composer.attachment-picker-first-click-through-toolbar-refit", {
     .toHaveCount(0);
   await expect(page.getByRole("button", { name: "Attach files", exact: true }))
     .toBeVisible();
+});
+
+const chooserTest = isolatedTest.extend({ profile: "composer-pickers" });
+
+chooserTest("composer.attachment-picker-preserves-local-gesture", {
+  tag: ["@composer", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Local chooser gesture",
+  });
+  const other = await state.native<{ id: string }>("/session", "POST", {
+    title: "Other composer",
+  });
+  await state.product("prefs.set", {
+    key: "keymap",
+    value: { "prompt.attach": "Ctrl+Shift+U" },
+  });
+  // Observe the invocation of the real DOM method, not just whether Chromium
+  // happens to keep transient activation alive after an async hop.
+  await page.addInitScript(() => {
+    const click = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function () {
+      if (this.type === "file") {
+        const event = globalThis.event;
+        performance.mark("composer-file-input-click", {
+          detail: {
+            event: event?.type ?? null,
+            trusted: event?.isTrusted ?? false,
+            nested: !!event?.eventPhase,
+          },
+        });
+        if (document.documentElement.hasAttribute("data-chooser-probe")) return;
+      }
+      click.call(this);
+    };
+  });
+  const frames = await wire(page);
+  await openSession(state, page, session.id);
+  const attach = page.getByRole("button", {
+    name: "Attach files",
+    exact: true,
+  });
+  // An outer JS stack prevents a queued microtask from passing this check.
+  // Suppress the real chooser for this diagnostic dispatch only.
+  const synchronous = await attach.evaluate(async (button) => {
+    document.documentElement.setAttribute("data-chooser-probe", "");
+    try {
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      const count = performance.getEntriesByName("composer-file-input-click")
+        .length;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      return count;
+    } finally {
+      document.documentElement.removeAttribute("data-chooser-probe");
+    }
+  });
+  expect(synchronous).toBe(1);
+  const model = page.locator(".otk-model-picker > button");
+  const marks = () =>
+    page.evaluate(() =>
+      performance.getEntriesByName("composer-file-input-click").map((entry) =>
+        (entry as PerformanceMark).detail
+      )
+    );
+  const opens = async (gesture: () => Promise<void>, event = "click") => {
+    const before = (await marks()).length;
+    const [chooser] = await Promise.all([
+      page.waitForEvent("filechooser", { timeout: 5000 }),
+      gesture(),
+    ]);
+    await chooser.setFiles([]);
+    expect((await marks()).slice(before)).toEqual([
+      { event, trusted: true, nested: true },
+    ]);
+  };
+  await model.click();
+  await expect(page.locator(".otk-model-picker :popover-open")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".otk-model-picker :popover-open")).toHaveCount(0);
+  await opens(() => attach.click());
+
+  const catalog = (action: "hold" | "release") =>
+    state.controller.call("scenario", {
+      lease: state.lease.lease,
+      target: "model-catalog",
+      action,
+    });
+  await expect.poll(() =>
+    frames.received.some((frame) =>
+      frame.t === "catalog.chunk" && frame.directory === state.directory &&
+      frame.kind === "models" && frame.last
+    )
+  ).toBe(true);
+  const cursor = frames.received.length;
+  await catalog("hold");
+  try {
+    await expect.poll(() =>
+      frames.received.slice(cursor).some((frame) =>
+        frame.t === "catalog.snapshot" &&
+        (frame.catalog as { values?: { models?: { state: string } } })
+            ?.values?.models?.state === "digesting"
+      )
+    ).toBe(true);
+    await opens(() => attach.click());
+  } finally {
+    await catalog("release");
+  }
+
+  const firstButton = await attach.elementHandle();
+  // Switch within the same page to exercise the component's unmount lifetime.
+  await page.evaluate((id) => location.hash = `/local/${id}`, other.id);
+  await expect(page).toHaveURL(new RegExp(`${other.id}$`));
+  await expect.poll(() => firstButton!.evaluate((node) => node.isConnected))
+    .toBe(false);
+  await page.evaluate((id) => location.hash = `/local/${id}`, session.id);
+  await expect(page).toHaveURL(new RegExp(`${session.id}$`));
+  for (let i = 0; i < 10; i++) await opens(() => attach.click());
+  await attach.focus();
+  await opens(() => page.keyboard.press("Enter"));
+  await attach.focus();
+  await opens(() => page.keyboard.press("Space"));
+  await prompt(page).focus();
+  await opens(() => page.keyboard.press("Control+Shift+U"), "keydown");
 });
