@@ -173,7 +173,8 @@ export class EntityStates {
     ) => void,
     readonly clock: EntityClock = systemClock,
     readonly onPermissionDeadline?: (id: string) => void,
-    readonly openedByUser: (id: string) => boolean = () => false,
+    readonly openedByUser: (id: string) => number | null | undefined = () =>
+      undefined,
     readonly membership: (
       id: string,
     ) => import("@otk/protocol").TaskMembership | undefined = () => undefined,
@@ -488,7 +489,7 @@ export class EntityStates {
       retainedTerminal,
       inputs,
       operation,
-      opened,
+      opened !== undefined,
     );
     const upserts: EntityState[] = [], removals: string[] = [];
     const contribution = this.#contribution(entry.id);
@@ -1107,7 +1108,7 @@ export class EntityStates {
     counts: EntityCounts,
     inputs: SessionInputs,
     operation: "working" | "blocked" | undefined,
-    opened: boolean,
+    opened: number | null | undefined,
   ): EntityState {
     const activity = entry.activity;
     const { cause, helper } = verdict;
@@ -1203,7 +1204,10 @@ export class EntityStates {
         ? before.state
         : before.previous,
       counts,
-      ...(opened ? { opened: true as const } : {}),
+      ...(opened === undefined ? {} : {
+        opened: true as const,
+        ...(opened === null ? {} : { openedAt: opened }),
+      }),
       ...(dependencies ? { dependencies } : {}),
       ...(verdict.terminal ? { terminal: verdict.terminal } : {}),
       ...(activity?.runID && verdict.terminal === activity.terminal
