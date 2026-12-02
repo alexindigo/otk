@@ -392,6 +392,9 @@
     "image-dialog@1280": {
       "image-dialog": [
         [329, 4, 622, 570]
+      ],
+      "right-panel": [
+        [960, 0, 320, 800]
       ]
     },
     "permission-dock@1280": {
