@@ -3,6 +3,7 @@ import "./PathLink.css" with { type: "text" };
 import {
   createContext,
   createEffect,
+  createMemo,
   createSignal,
   createUniqueId,
   type Element,
@@ -11,13 +12,14 @@ import {
 } from "solid-js";
 import {
   type ActionControl,
+  bindSessionReference,
   type EntityStateStore,
   type FileFacts,
   type InlineMention,
   type PathMention,
   pathTooltip,
   type ServerResources,
-  sessionMentionID,
+  type SessionMention,
 } from "@otk/client";
 import type { PathSemantics } from "@otk/protocol";
 import { useContentIdentity } from "../features/transcript-context.tsx";
@@ -49,52 +51,29 @@ export const FilePathServices = createContext<FilePathPorts | null>(null);
 export default function PathLink(
   props: { mention: InlineMention; children: Element },
 ): Element {
-  const identity = useContentIdentity();
-  const paths = useContext(PathContext);
-  const services = useContext(FilePathServices);
-  const sidecarId = () => identity.sidecarId ?? "local";
-  const session = () => {
-    if (!("sessionID" in props.mention) || paths?.streaming) return;
-    return props.mention.sessionID;
-  };
-  const canonical = () => {
-    const id = session();
-    return id ? sessionMentionID(id, identity.sessionID) : undefined;
-  };
-  createEffect(
-    () => [sidecarId(), canonical()] as const,
-    ([server, id]) =>
-      id ? services?.retainSessionReference?.(server, id) : undefined,
-  );
-  const entry = () => {
-    const id = canonical();
-    const value = id ? services?.entry?.(sidecarId(), id) : undefined;
-    return value && !value.deleted ? value : undefined;
-  };
   return (
     <Show
-      when={"path" in props.mention}
+      when={"sessionID" in props.mention ? props.mention : undefined}
       fallback={
-        <Show when={entry()} fallback={props.children}>
-          {(value) => (
-            <EntityPill
-              label={value().title || session()!}
-              reference={{
-                sidecarId: sidecarId(),
-                sessionID: value().id,
-                sourceID: session()!,
-                entities: services?.entities?.(sidecarId()),
-                fail: services?.fail,
-              }}
-            />
-          )}
-        </Show>
+        <FilePath mention={props.mention as PathMention}>
+          {props.children}
+        </FilePath>
       }
     >
-      <FilePath mention={props.mention as PathMention}>
-        {props.children}
-      </FilePath>
+      {(mention) => <SessionLink mention={mention()} />}
     </Show>
+  );
+}
+
+function SessionLink(props: { mention: SessionMention }): Element {
+  const identity = useContentIdentity();
+  const services = useContext(FilePathServices);
+  const reference = createMemo(() =>
+    bindSessionReference(props.mention, identity, services ?? undefined)
+  );
+  createEffect(reference, (binding) => binding.retain());
+  return (
+    <EntityPill reference={reference().read()} onFailure={services?.fail} />
   );
 }
 

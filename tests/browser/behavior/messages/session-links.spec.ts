@@ -1,7 +1,86 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../../fixtures/evidence.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
+import type { IndexEntry, IndexOp } from "@otk/protocol";
+
+function publishes(frame: Frame, id: string): boolean {
+  return frame.t === "index.snapshot"
+    ? (frame.entries as IndexEntry[]).some((entry) => entry.id === id)
+    : frame.t === "index.patch" &&
+      (frame.ops as IndexOp[]).some((op) =>
+        op.op === "upsert" && op.entry.id === id
+      );
+}
+
+test("messages.session-links-resolve-on-index-admission", {
+  tag: "@messages",
+}, async ({ state, page }, info) => {
+  const senior = await state.native<{ id: string }>("/session", "POST", {
+    title: "Senior conversation",
+  });
+  const title = "Junior cataloging";
+  const junior = await state.native<{ id: string }>("/session", "POST", {
+    parentID: senior.id,
+    title,
+  });
+  const nativeID = junior.id.slice(junior.id.indexOf("-") + 1);
+  const frames = await wire(page);
+  await openSession(state, page, senior.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+  // Delay only real index publications for the mentioned identity. Let the
+  // reply and its own completion arrive at the browser normally.
+  expect(frames.received.some((frame) => publishes(frame, junior.id))).toBe(
+    false,
+  );
+  frames.hold((frame) => publishes(frame, junior.id));
+  await state.queue([
+    `Junior is cataloging (session \`${nativeID}\`).\n\nPlain reference: ${nativeID}.`,
+  ]);
+  await prompt(page, "Who is cataloging?");
+  const message = page.locator('[data-role="assistant"]');
+  const code = message.getByText(/^Junior is cataloging/);
+  const prose = message.getByText(/^Plain reference:/);
+  await expect(code).toBeVisible();
+  await expect(prose).toBeVisible();
+  await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+  if (process.env.OTK_SESSION_REFERENCE_CAPTURE) {
+    await page.screenshot({
+      path: info.outputPath("references-before-admission.png"),
+      animations: "disabled",
+    });
+  }
+  for (const paragraph of [code, prose]) {
+    const reference = paragraph.getByRole("link", { name: nativeID });
+    await expect.soft(reference).toHaveAttribute(
+      "href",
+      `#/local/${junior.id}`,
+    );
+  }
+  frames.release();
+  for (const paragraph of [code, prose]) {
+    const pill = paragraph.getByRole("link", { name: title, exact: true });
+    await expect(pill).toHaveClass(/\botk-entity-pill\b/);
+    await expect(pill.locator(".otk-status-light")).toBeVisible();
+  }
+  if (process.env.OTK_SESSION_REFERENCE_CAPTURE) {
+    await page.screenshot({
+      path: info.outputPath("references-after-admission.png"),
+      animations: "disabled",
+    });
+  }
+  frames.hold((frame, request) =>
+    frame.t === "request.result" && request?.method === "tasks.destination" &&
+    request.params?.sessionID === junior.id
+  );
+  await code.getByRole("link", { name: title, exact: true }).click();
+  await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+  await expect(page).toHaveURL(new RegExp(`/${junior.id}$`));
+  frames.release();
+  await expect(page.locator(`[data-crumb="${junior.id}"]`)).toBeVisible();
+});
 
 for (const activation of ["click", "hover-click", "enter"] as const) {
   test(`messages.restored-session-pill-first-${activation}`, {
@@ -69,7 +148,8 @@ test("messages.session-link-restored-without-sidebar-row", {
   const reply = page.locator('[data-role="assistant"]');
   await state.queue([`Follow up in \`${raw}\`. Unresolved: \`${unknown}\`.`]);
   await prompt(page, "Which helper handled settings?");
-  await expect(reply.getByText(unknown, { exact: true })).toBeVisible();
+  const unresolved = reply.getByRole("link", { name: unknown, exact: true });
+  await expect(unresolved).toBeVisible();
   await expect(page.locator(".otk-turn-time")).toHaveText(/^Worked for /);
   await page.reload();
   await expect(page.locator('aside[data-side="right"]')).toHaveAttribute(
@@ -81,8 +161,7 @@ test("messages.session-link-restored-without-sidebar-row", {
   });
   await expect(link).toBeVisible();
   await expect(link.locator(".otk-status-light")).toBeVisible();
-  await expect(reply.locator("code").filter({ hasText: unknown }))
-    .toBeVisible();
+  await expect(unresolved).toBeVisible();
   await link.click();
   await expect(page).toHaveURL(new RegExp(`/${child.id}$`));
 });
@@ -106,7 +185,7 @@ test(
     const unknown = "ses_000000000000UnknownSession";
     const nativeID = child.id.slice(child.id.indexOf("-") + 1);
     const reply =
-      `Read the findings in (${nativeID}), or open \`${child.id}\`.\n\nUnresolved reference: \`${unknown}\`.`;
+      `Read the findings in (${nativeID}), or open \`${child.id}\`.\n\nUnresolved reference: \`${unknown}\`.\n\n\`\`\`text\n${nativeID}\n\`\`\``;
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await state.product("prefs.set", { key: "theme", value: "otk-dark" });
     await openSession(state, page, parent.id);
@@ -117,8 +196,10 @@ test(
     const links = message.getByRole("link");
     const link = message.getByRole("link", { name: title, exact: true })
       .first();
-    await expect(message.getByText(unknown, { exact: true })).toBeVisible();
-    await expect(links).toHaveCount(2);
+    await expect(message.getByRole("link", { name: unknown })).toBeVisible();
+    await expect(links).toHaveCount(3);
+    await expect(message.locator("pre")).toHaveText(nativeID);
+    await expect(message.locator("pre").getByRole("link")).toHaveCount(0);
     await expect(link).toHaveClass(/\botk-entity-pill\b/);
     await expect(link.locator(".otk-status-light")).toBeVisible();
     await expect(link).toHaveAccessibleName(title);
