@@ -101,6 +101,7 @@ import { OwnershipMap } from "./core/index/ownership.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
 import { PlacementResolver } from "./core/placement.ts";
+import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -172,6 +173,8 @@ export async function startApplication(
     });
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
+    const stopPlacement = ownership.observePlacement((id) => index.refreshPlacement(id));
+    sources.push({ listen: () => () => {}, close: stopPlacement });
     index.bindProjectOwners(ownership, instance.descriptor.id);
     const digests = bindInstanceDigests(
       instances,
@@ -265,12 +268,18 @@ export async function startApplication(
       ),
       containers?.configured()
         ? {
+          owner: (scope) => inbox.programs?.placementOwner(principal(), scope),
           place: async (scope, execution) => {
             const pinned = execution?.instanceID;
             if (
               pinned && pinned !== instance.descriptor.id
             ) return await containers.start(pinned);
             const desired = pinned ? undefined : desiredFor(scope);
+            const expected = scope.waitFor;
+            if (!pinned && expected && (desired?.mode !== "container" || expected.template !== desired.template ||
+              expected.scope.kind !== desired.scope.kind || expected.scope.id !== desired.scope.id)) {
+              throw unavailableContainer(new Error("The execution setting changed. Start a new session to use the new setting."));
+            }
             if (desired?.mode === "container") {
               return await containers.start(
                 desired,
