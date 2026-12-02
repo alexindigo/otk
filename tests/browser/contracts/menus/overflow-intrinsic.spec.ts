@@ -2,7 +2,7 @@
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { taskAncestry, taskCrumb } from "../../pages/crumbs.ts";
+import { crumbRow, taskCrumb } from "../../pages/crumbs.ts";
 
 test.use({ profile: "contract-visual-styles" });
 
@@ -48,11 +48,20 @@ test("menus.narrow-trail-items-start-at-the-row-edge", {
   await page.setViewportSize({ width: 600, height: 800 });
   await page.goto(state.url + "/?scene=lists");
   await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
-  const titles = JSON.stringify(["root" + "w".repeat(100), "leaf"]);
-  await page.evaluate(`styleTest.lists(${titles},'leaf')`);
-  // T2 gives the member picker and selected member's ancestry separate lanes.
-  const row = taskAncestry(page, taskCrumb(page, "leaf"))
-    .locator(".otk-overflow-row");
+  const root = "root" + "w".repeat(100);
+  // D104: "If its child parent is opened - it is expected."
+  await page.evaluate(
+    `styleTest.lists(${
+      JSON.stringify([root, "leaf"])
+    },'leaf',undefined,undefined,${JSON.stringify([root])})`,
+  );
+  // One visible family renders the ancestry directly, without a member picker.
+  const trail = crumbRow(page).getByRole("navigation", {
+    name: "Task sessions",
+    exact: true,
+  }).locator(".otk-trail").filter({ has: taskCrumb(page, "leaf") });
+  await expect(trail.locator("a[data-crumb]")).toHaveCount(2);
+  const row = trail.locator(".otk-overflow-row");
   await expect(row).toHaveAttribute("data-fit-mode", "scroll");
   const lane = row.locator(".otk-overflow-items");
   await lane.evaluate((el) => el.scrollTo({ left: 0, behavior: "instant" }));

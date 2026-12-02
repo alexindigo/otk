@@ -33,7 +33,10 @@ export default function Scene() {
     [entries, setEntries] = createSignal<MergedEntry[]>([]),
     [session, setSession] = createSignal<ContentSession>(),
     [inbox, setInbox] = createSignal<InboxSnapshot>(localTask([]));
-  function localTask(ids: string[]): InboxSnapshot {
+  function localTask(
+    ids: string[],
+    opened: readonly string[] = [],
+  ): InboxSnapshot {
     return {
       projects: [],
       tasks: [{
@@ -46,6 +49,17 @@ export default function Scene() {
       seen: {},
       finishes: {},
       pathTemplates: [],
+      entities: Object.fromEntries(opened.map((id) => [
+        entityKey("session", id),
+        {
+          kind: "session",
+          id,
+          state: "none",
+          previous: "none",
+          counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+          opened: true,
+        },
+      ])),
     };
   }
   const entry = (id: string, index: number, ids: string[]): MergedEntry => ({
@@ -69,8 +83,8 @@ export default function Scene() {
   });
   const createdSessions: CreateSessionIntent[] = [];
   styleTest.createdSessions = () => createdSessions;
-  styleTest.lists = (ids, selected = ids[0], editing, publication) => {
-    const snapshot = publication?.inbox ?? localTask(ids);
+  styleTest.lists = (ids, selected = ids[0], editing, publication, opened) => {
+    const snapshot = publication?.inbox ?? localTask(ids, opened);
     const task = snapshot.tasks[0];
     const rows = publication
       ? publication.entries.map((row) => ({ ...row, sidecarId: "local" }))

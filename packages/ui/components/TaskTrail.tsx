@@ -96,8 +96,7 @@ export default function TaskTrail(props: {
       current: row.id === props.selected,
     });
   const liveCrumb = (row: TaskCrumb) => {
-    const crumb = props.model.crumbs[row.depth];
-    return crumb?.id === row.id ? crumb : undefined;
+    return props.model.crumbs.find((crumb) => crumb.id === row.id);
   };
   const crumbContent = (
     row: () => TaskCrumb,

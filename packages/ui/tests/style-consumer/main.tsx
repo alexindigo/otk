@@ -55,6 +55,7 @@ const driver = {
     _selected?: string,
     _editing?: string,
     _publication?: { entries: IndexEntry[]; inbox: InboxSnapshot },
+    _opened?: readonly string[],
   ) => {},
   createdSessions: (): readonly CreateSessionIntent[] => [],
   menuItems: (_keys: string[]) => {},

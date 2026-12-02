@@ -3,6 +3,15 @@ import { assertEquals } from "@std/assert";
 import { createTaskNavigation } from "../task-navigation.ts";
 import { entityKey, type TaskRecord } from "@otk/protocol";
 import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
+import type { TrailCrumb } from "../task-breadcrumbs.ts";
+
+const trailCrumb = (id: string, depth = 0): TrailCrumb => ({
+  id,
+  kind: "member",
+  helper: depth > 0,
+  depth,
+  status: "none",
+});
 
 Deno.test("task navigation keeps both members after + and switching is selection only", () => {
   const project = { sidecarId: "local", directory: "/project" };
@@ -13,22 +22,31 @@ Deno.test("task navigation keeps both members after + and switching is selection
     order: 0,
     sessions: ["old"],
   };
-  const navigation = createTaskNavigation((_, id) =>
-    id === task.id ? task : undefined
+  const opened = new Map([["old", {}]]);
+  const replica = createEntityStateStore({ read: () => undefined });
+  const navigation = createTaskNavigation(
+    (_, id) => id === task.id ? task : undefined,
+    undefined,
+    { entry: () => undefined, entities: () => replica, opened: () => opened },
   );
   const home = { ...project, kind: "task" as const, taskID: task.id };
   navigation.accept(home);
   assertEquals(navigation.creation(), home);
-  const members = () => navigation.current().members.map(({ id }) => id);
+  const row = (current?: string) =>
+    navigation.current(current ? [trailCrumb(current)] : []);
+  const members = (current?: string) =>
+    row(current).members.map(({ id }) => id);
   assertEquals(members(), ["old"]);
   task = { ...task, sessions: ["old", "new"] };
+  opened.set("new", {});
   navigation.accept({ ...home, member: "new" });
-  assertEquals(members(), ["old", "new"]);
-  assertEquals(navigation.current().selected, "new");
+  assertEquals(members("new"), ["old", "new"]);
+  assertEquals(row("new").selected, "new");
   navigation.accept({ ...home, member: "old" });
-  assertEquals(members(), ["old", "new"]);
-  assertEquals(navigation.current().selected, "old");
+  assertEquals(members("old"), ["old", "new"]);
+  assertEquals(row("old").selected, "old");
   assertEquals(navigation.creation(), home);
+  replica.stop();
 });
 
 Deno.test("task navigation publishes ordered root verdicts even when a helper is foreground", () => {
@@ -69,10 +87,15 @@ Deno.test("task navigation publishes ordered root verdicts even when a helper is
         }
         : { title: ` ${id} title ` },
     entities: () => replica,
+    opened: () => new Map(task.sessions.map((id) => [id, {}])),
   });
   const home = { ...project, kind: "task" as const, taskID: task.id };
   navigation.accept({ ...home, member: "helper" });
-  const current = navigation.current();
+  // D103: the other sessions paint their existing verdicts when opened.
+  const current = navigation.current([
+    trailCrumb("idle"),
+    trailCrumb("helper", 1),
+  ]);
   assertEquals(current.selected, "idle");
   assertEquals(current.follow?.member, "helper");
   assertEquals(

@@ -12,7 +12,7 @@ import {
   type SessionHierarchyNode,
   taskEntityID,
 } from "@otk/protocol";
-import type { InboxStatus, OperationAttention } from "./inbox.ts";
+import type { InboxStatus, OpenedMark, OperationAttention } from "./inbox.ts";
 import {
   combinedLamp,
   createEntityStateStore,
@@ -96,6 +96,7 @@ export interface TabSources {
   session(sessionID: string): Promise<TabSession>;
   /** Production tabs only borrow the accepted location. */
   navigation?(): TaskLocation | undefined;
+  opened?(): ReadonlyMap<string, OpenedMark>;
   taskNavigation?(path: TrailModel["path"]): TaskNavigationView | undefined;
 }
 export interface TabState {
@@ -396,7 +397,7 @@ export function createTabs(
       dependencies,
     };
   }
-  const trail = () => {
+  const ancestry = () => {
     void store.state.revision;
     return publishTrail(
       grouping().owners,
@@ -405,8 +406,25 @@ export function createTabs(
       state.sessionID,
     );
   };
+  let previousAncestry: TrailModel | undefined;
+  let visibleTrail: TrailModel | undefined;
+  const trail = () => {
+    const full = ancestry();
+    if (route()?.kind !== "task") return full;
+    const marks = sources?.opened?.();
+    const crumbs = full.path.filter(({ id }) =>
+      id === state.sessionID ||
+      (marks ? marks.has(id) : entities().get(entityKey("session", id))?.opened)
+    );
+    if (
+      previousAncestry === full && visibleTrail &&
+      sameItems(visibleTrail.crumbs, crumbs)
+    ) return visibleTrail;
+    previousAncestry = full;
+    return visibleTrail = { ...full, crumbs };
+  };
   const taskNavigation = (): TaskNavigationView => {
-    const path = trail().path;
+    const path = trail().crumbs;
     return sources?.taskNavigation?.(path) ?? standaloneRoute?.current(path) ??
       { members: [] };
   };
@@ -579,7 +597,7 @@ export function createTabs(
     },
     crumbs: () => trail().crumbs,
     trail,
-    path: () => trail().path,
+    path: () => ancestry().path,
     rememberedFor,
     sessionFor,
     update(next: TabInput): void {
