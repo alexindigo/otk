@@ -380,7 +380,10 @@ export async function desktopScenes(
       await blur();
     });
     const imageDialog = page.getByRole("dialog");
-    await shot("image-dialog", { "image-dialog": imageDialog }, async () => {
+    await shot("image-dialog", {
+      "image-dialog": imageDialog,
+      "right-panel": panel,
+    }, async () => {
       await (await imageReady(panel, "panel-review.png")).click();
       const original = imageDialog.getByRole("img", {
         name: "panel-review.png",
