@@ -1,14 +1,51 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { templateLabel } from "@otk/client";
-import type { DesiredExecution, ExecutionProfile, ExecutionSetting, ProgramContainerAction, ProgramTemplate, PublicFailure } from "@otk/protocol";
+import type {
+  DesiredExecution,
+  ExecutionProfile,
+  ExecutionSetting,
+  ProgramContainerAction,
+  ProgramTemplate,
+  PublicFailure,
+} from "@otk/protocol";
 import { Show } from "solid-js";
 import ActionButton from "../components/ActionButton.tsx";
 import ExecutionStatus from "../components/ExecutionStatus.tsx";
 import Select from "../components/Select.tsx";
 import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
 
-export function executionLabel(target: DesiredExecution, templates: readonly ProgramTemplate[]) {
-  return target.mode === "host" ? "Host" : `Container: ${templateLabel(templates, target.template)}`;
+export function ExecutionButton(
+  props: {
+    label: string;
+    help: string;
+    run(): void | Promise<void>;
+    class?: string;
+  },
+) {
+  const { commands } = useCommandPorts();
+  const action = ownedAction(props.help, () => props.run());
+  return (
+    <ActionButton
+      class={props.class}
+      action={commands.control(action.commandId, undefined, {
+        target: { label: props.label },
+        shown: () => true,
+        unshown: props.help,
+        recovery: "Try again.",
+      })}
+    >
+      {props.label}
+    </ActionButton>
+  );
+}
+
+export function executionLabel(
+  target: DesiredExecution,
+  templates: readonly ProgramTemplate[],
+) {
+  return target.mode === "host"
+    ? "Host"
+    : `Container: ${templateLabel(templates, target.template)}`;
 }
 
 export function ExecutionPicker(props: {
@@ -18,69 +55,136 @@ export function ExecutionPicker(props: {
   readonly?: boolean;
   onChange(setting: ExecutionSetting): void;
 }) {
-  const value = () => props.setting.mode === "container" ? `container:${props.setting.template}` : props.setting.mode;
+  const value = () =>
+    props.setting.mode === "container"
+      ? `container:${props.setting.template}`
+      : props.setting.mode;
   const options = () => {
-    const rows = props.templates.flatMap((template) => "error" in template ? [] : [{
-      value: `container:${template.name}`, label: `Container: ${template.label}`,
-    }]);
+    const rows = props.templates.flatMap((template) =>
+      "error" in template ? [] : [{
+        value: `container:${template.name}`,
+        label: `Container: ${template.label}`,
+      }]
+    );
     const setting = props.setting;
-    if (setting.mode === "container" && !rows.some((row) => row.value === value())) {
+    if (
+      setting.mode === "container" && !rows.some((row) => row.value === value())
+    ) {
       rows.push({ value: value(), label: `Container: ${setting.template}` });
     }
     return [
-      ...(props.inherit !== undefined ? [{ value: "inherit", label: props.inherit }] : []),
-      { value: "host", label: "Host" }, ...rows,
+      ...(props.inherit !== undefined
+        ? [{ value: "inherit", label: props.inherit }]
+        : []),
+      { value: "host", label: "Host" },
+      ...rows,
     ];
   };
-  return <Select label="New sessions run on" value={value()} options={options()} readonly={props.readonly}
-    onValue={(value) => props.onChange(value === "host" || value === "inherit" ? { mode: value } : {
-      mode: "container", template: value.slice("container:".length),
-    })} />;
+  return (
+    <Select
+      label="New sessions run on"
+      containerClass="otk-execution-picker"
+      value={value()}
+      options={options()}
+      readonly={props.readonly}
+      onValue={(value) =>
+        props.onChange(
+          value === "host" || value === "inherit" ? { mode: value } : {
+            mode: "container",
+            template: value.slice("container:".length),
+          },
+        )}
+    />
+  );
 }
 
-export const sessionCount = (count: number) => `${count} ${count === 1 ? "session" : "sessions"}`;
+export const sessionCount = (count: number) =>
+  `${count} ${count === 1 ? "session" : "sessions"}`;
 
-export function ProfileStatus(props: { profile?: ExecutionProfile; project?: { id: string; name: string } }) {
-  return <Show when={props.profile}>{(profile) => (
-    <ExecutionStatus status={profile().status} meta={profile().status === "not-started"
-      ? "Starts with the first new session"
-      : profile().fact ?? (props.project
-        ? `${sessionCount(profile().projectSessions?.[props.project.id] ?? 0)} of ${props.project.name}`
-        : sessionCount(profile().sessions))} />
-  )}</Show>;
+export function ProfileStatus(
+  props: { profile?: ExecutionProfile; project?: { id: string; name: string } },
+) {
+  return (
+    <Show when={props.profile}>
+      {(profile) => (
+        <ExecutionStatus
+          status={profile().status}
+          meta={profile().status === "not-started"
+            ? "Starts with the first new session"
+            : profile().fact ?? (props.project
+              ? `${
+                sessionCount(profile().projectSessions?.[props.project.id] ?? 0)
+              } of ${props.project.name}`
+              : sessionCount(profile().sessions))}
+        />
+      )}
+    </Show>
+  );
 }
 
 export function ProfileActions(props: {
   profile: ExecutionProfile;
   connected: boolean;
-  control(action: "start" | "stop", target: ProgramContainerAction): Promise<void>;
+  control(
+    action: "start" | "stop",
+    target: ProgramContainerAction,
+  ): Promise<void>;
   details?(failure: PublicFailure): void;
 }) {
   const { commands } = useCommandPorts();
   const action = () => {
     switch (props.profile.status) {
-      case "not-started": case "stopped": case "error": return "start";
-      case "running": case "reconnecting": return "stop";
+      case "not-started":
+      case "stopped":
+      case "error":
+        return "start";
+      case "running":
+      case "reconnecting":
+        return "stop";
     }
   };
-  const label = () => action() === "stop" ? "Stop" : props.profile.status === "error" ? "Retry" : "Start";
+  const label = () =>
+    action() === "stop"
+      ? "Stop"
+      : props.profile.status === "error"
+      ? "Retry"
+      : "Start";
   const run = ownedAction("Control execution container", () => {
     const value = action();
     if (!value) return;
     const profile = props.profile;
-    return props.control(value, profile.instance ? { instance: profile.instance } : { scope: profile.scope });
-  }, { enabled: () => props.connected && !!action() && props.profile.controls });
-  return <>
-    <Show when={props.details && props.profile.failure}>
-      {(failure) => <button class="otk-control-label" type="button" onClick={() => props.details?.(failure())}>Details</button>}
-    </Show>
-    <Show when={action() && props.profile.controls}>
-      <ActionButton action={commands.control(run.commandId, undefined, {
-        target: { label: props.profile.label },
-        shown: () => true,
-        unshown: "The container did not change state.",
-        recovery: "Check the container status and try again.",
-      })}>{label()}</ActionButton>
-    </Show>
-  </>;
+    return props.control(
+      value,
+      profile.instance
+        ? { instance: profile.instance }
+        : { scope: profile.scope },
+    );
+  }, {
+    enabled: () => props.connected && !!action() && props.profile.controls,
+  });
+  return (
+    <>
+      <Show when={props.details && props.profile.failure}>
+        {(failure) => (
+          <ExecutionButton
+            label="Details"
+            help="Show container failure details"
+            run={() => props.details?.(failure())}
+          />
+        )}
+      </Show>
+      <Show when={action() && props.profile.controls}>
+        <ActionButton
+          action={commands.control(run.commandId, undefined, {
+            target: { label: props.profile.label },
+            shown: () => true,
+            unshown: "The container did not change state.",
+            recovery: "Check the container status and try again.",
+          })}
+        >
+          {label()}
+        </ActionButton>
+      </Show>
+    </>
+  );
 }

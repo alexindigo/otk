@@ -120,8 +120,15 @@ export class ProjectPrograms {
       & Pick<ProjectIdentity, "owner">
       & Partial<Pick<ProjectIdentity, "topology">>,
     readonly runtime?: ProgramContainerRuntime,
-    readonly counts: (id: string) => Pick<ExecutionProfile, "sessions" | "projectSessions"> = () => ({ sessions: 0 }),
-    readonly projectName: (user: string, directory: string) => string | undefined = () => undefined,
+    readonly counts: (
+      id: string,
+    ) => Pick<ExecutionProfile, "sessions" | "projectSessions"> = () => ({
+      sessions: 0,
+    }),
+    readonly projectName: (
+      user: string,
+      directory: string,
+    ) => string | undefined = () => undefined,
   ) {
     this.#stops = [
       store.listen(({ user }) => this.#publish(user)),
@@ -239,19 +246,28 @@ export class ProjectPrograms {
     const scope = this.#placementScope(user, input);
     return resolveExecution(
       scope,
-      scope.kind === "project" ? this.frame(user).members[scope.id]?.program : null,
+      scope.kind === "project"
+        ? this.frame(user).members[scope.id]?.program
+        : null,
       (key) => this.store.policies.execution(key),
     );
   }
-  placementOwner(user: string, input: PlacementScope): ExecutionOwner | undefined {
+  placementOwner(
+    user: string,
+    input: PlacementScope,
+  ): ExecutionOwner | undefined {
     const scope = this.#placementScope(user, input);
     const entry = this.frame(user).execution?.find((row) =>
       executionKey(row.scope) === executionKey(scope)
     );
     // An undiscovered checkout follows Other, it does not explicitly set it.
     return scope.kind === "project" ? entry?.targetOwner : {
-      kind: entry?.desired.mode === "container" ? "container-default" : "host-default",
-      source: entry?.desired.scope ? "From Other (default)" : "Built-in default",
+      kind: entry?.desired.mode === "container"
+        ? "container-default"
+        : "host-default",
+      source: entry?.desired.scope
+        ? "From Other (default)"
+        : "Built-in default",
     };
   }
   mergeExecution(
@@ -276,8 +292,12 @@ export class ProjectPrograms {
       survivor,
       retired,
       directory: this.order.root(user, survivor)!,
-      survivorName: this.frame(user).execution?.find(({ scope: s }) => s.kind === "project" && s.id === survivor)?.label,
-      retiredName: this.frame(user).execution?.find(({ scope: s }) => s.kind === "project" && s.id === retired)?.label,
+      survivorName: this.frame(user).execution?.find(({ scope: s }) =>
+        s.kind === "project" && s.id === survivor
+      )?.label,
+      retiredName: this.frame(user).execution?.find(({ scope: s }) =>
+        s.kind === "project" && s.id === retired
+      )?.label,
       kept,
       discarded,
     };
@@ -348,13 +368,19 @@ export class ProjectPrograms {
         { scope, setting },
       ) => [executionKey(scope), setting]),
     );
-    const names = new Map(rows.map((row) => [row.id, (row.name ?? row.owner)!]));
+    const names = new Map(
+      rows.map((row) => [row.id, (row.name ?? row.owner)!]),
+    );
     const roots = new Map(projects.map(({ id, root }) => [id, root]));
     const label = (scope: ExecutionScope): string => {
       if (scope.kind === "other") return "Other";
-      if (scope.kind === "program") return names.get(scope.id) ?? "Former program";
+      if (scope.kind === "program") {
+        return names.get(scope.id) ?? "Former program";
+      }
       const directory = roots.get(scope.id);
-      return directory ? this.projectName(user, directory) || basename(directory) || directory : "Former project";
+      return directory
+        ? this.projectName(user, directory) || basename(directory) || directory
+        : "Former project";
     };
     const read = (scope: ExecutionScope) => settings.get(executionKey(scope));
     const execution = [
@@ -362,37 +388,67 @@ export class ProjectPrograms {
       ...rows.map(({ id }): ExecutionScope => ({ kind: "program", id })),
       ...projects.map(({ id }): ExecutionScope => ({ kind: "project", id })),
     ].map((scope): ExecutionState => {
-      const program = scope.kind === "project" ? members[scope.id]?.program : undefined;
+      const program = scope.kind === "project"
+        ? members[scope.id]?.program
+        : undefined;
       const parentScope: ExecutionScope | undefined = scope.kind === "project"
         ? program ? { kind: "program", id: program } : other
         : undefined;
       const setting = read(scope) ?? inherit;
       const desired = resolveExecution(scope, program, read);
       const custom = setting.mode !== "inherit";
-      const targetKind = `${desired.mode}-${custom ? "custom" : "default"}` as const;
-      const parentLabel = parentScope && (parentScope.kind === "program" ? `program ${label(parentScope)}` : label(parentScope));
-      const parentTarget = parentScope && resolveExecution(parentScope, null, read);
+      const targetKind = `${desired.mode}-${
+        custom ? "custom" : "default"
+      }` as const;
+      const parentLabel = parentScope &&
+        (parentScope.kind === "program"
+          ? `program ${label(parentScope)}`
+          : label(parentScope));
+      const parentTarget = parentScope &&
+        resolveExecution(parentScope, null, read);
       const source = custom
         ? parentLabel
-          ? `Set in this project (custom; ${parentLabel} runs ${parentTarget?.mode === "container" ? "in a container" : "on Host"})`
+          ? `Set in this project (custom; ${parentLabel} runs ${
+            parentTarget?.mode === "container" ? "in a container" : "on Host"
+          })`
           : `Set in ${label(scope)} (custom)`
-        : parentLabel ? `From ${parentLabel} (default)` : "Built-in default";
+        : parentLabel
+        ? `From ${parentLabel} (default)`
+        : "Built-in default";
       return {
-        scope, setting, desired, targetKind, targetOwner: { kind: targetKind, source },
-        parentScope, label: label(scope), directory: roots.get(scope.id),
+        scope,
+        setting,
+        desired,
+        targetKind,
+        targetOwner: { kind: targetKind, source },
+        parentScope,
+        label: label(scope),
+        directory: roots.get(scope.id),
       };
     });
     const profiles = this.runtime?.configured()
-      ? this.runtime.profiles(execution.flatMap(({ setting, desired }) =>
-        setting.mode === "container" && desired.mode === "container" ? [desired] : []
-      ), label, this.counts)
+      ? this.runtime.profiles(
+        execution.flatMap(({ setting, desired }) =>
+          setting.mode === "container" && desired.mode === "container"
+            ? [desired]
+            : []
+        ),
+        label,
+        this.counts,
+      )
       : undefined;
-    const selectedProfiles = new Map(profiles?.flatMap((profile) =>
-      profile.scopes.map((scope) => [executionKey(scope), profile.key] as const)
-    ));
+    const selectedProfiles = new Map(
+      profiles?.flatMap((profile) =>
+        profile.scopes.map((scope) =>
+          [executionKey(scope), profile.key] as const
+        )
+      ),
+    );
     for (const state of execution) {
       if (state.desired.mode === "container") {
-        state.targetProfile = selectedProfiles.get(executionKey(state.desired.scope));
+        state.targetProfile = selectedProfiles.get(
+          executionKey(state.desired.scope),
+        );
       }
     }
     const changed = !before || auto !== before.auto ||
@@ -546,7 +602,9 @@ export class ProjectPrograms {
       handler: (_, target) => {
         const owner = user();
         requireScope(owner, target);
-        return this.frame(owner).execution!.find((row) => executionKey(row.scope) === executionKey(target))!;
+        return this.frame(owner).execution!.find((row) =>
+          executionKey(row.scope) === executionKey(target)
+        )!;
       },
     });
     rpc.register("execution.set", {

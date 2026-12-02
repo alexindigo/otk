@@ -73,7 +73,9 @@ export class OwnershipMap {
       ...source,
       placement: (id) => this.placement(id),
       recordPlacement: (id, owner) => {
-        if (!source.active() || this.get(id) !== instanceID || this.placement(id)) return;
+        if (
+          !source.active() || this.get(id) !== instanceID || this.placement(id)
+        ) return;
         this.store.recordPlacement(id, instanceID, owner);
         this.#placement.set(id, owner);
         for (const listener of this.#placed) listener(id);

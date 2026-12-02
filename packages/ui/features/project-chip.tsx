@@ -41,7 +41,12 @@ export default function ProjectLocation(props: {
       pending={loading()}
       onEdit={props.sidecarId && shell &&
           (shell.servers().find((server) => server.id === props.sidecarId)
-            ?.capabilities.includes("projectEdit") || shell.projectExecution?.({ sidecarId: props.sidecarId, directory: props.directory, label: name() }))
+            ?.capabilities.includes("projectEdit") ||
+            shell.projectExecution?.({
+              sidecarId: props.sidecarId,
+              directory: props.directory,
+              label: name(),
+            }))
         ? async (ready) => {
           const target = {
             sidecarId: props.sidecarId!,
@@ -52,18 +57,22 @@ export default function ProjectLocation(props: {
           setLoading(true);
           try {
             const execution = shell.projectExecution?.(target);
-            const supported = shell.servers().find((server) => server.id === target.sidecarId)
+            const supported = shell.servers().find((server) =>
+              server.id === target.sidecarId
+            )
               ?.capabilities.includes("projectEdit");
-            const editor = supported ? await shell.openProjectEditor({
-              ...target,
-              projectID,
-            }, {
-              signal: controller.signal,
-              reportOperation,
-            }).catch((cause) => {
-              if (!execution) throw cause;
-              return undefined;
-            }) : undefined;
+            const editor = supported
+              ? await shell.openProjectEditor({
+                ...target,
+                projectID,
+              }, {
+                signal: controller.signal,
+                reportOperation,
+              }).catch((cause) => {
+                if (!execution) throw cause;
+                return undefined;
+              })
+              : undefined;
             try {
               controller.signal.throwIfAborted();
               ready();

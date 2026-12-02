@@ -128,19 +128,30 @@ export function taskCreate(
           },
         },
         params(p): RpcParams<"tasks.createSession"> {
-          const waitFor = p.waitFor === undefined ? undefined : object(p.waitFor);
+          const waitFor = p.waitFor === undefined
+            ? undefined
+            : object(p.waitFor);
           const parent = waitFor && object(waitFor.scope);
           const kind = parent?.kind;
-          if (waitFor && (waitFor.mode !== "container" || !parent ||
-            kind !== "project" && kind !== "program" && kind !== "other" ||
-            kind === "other" && parent.id !== "other")) {
+          if (
+            waitFor && (waitFor.mode !== "container" || !parent ||
+              kind !== "project" && kind !== "program" && kind !== "other" ||
+              kind === "other" && parent.id !== "other")
+          ) {
             throw new HarnessError("params", "Expected a container target");
           }
-          const fence = waitFor && parent ? { waitFor: {
-            mode: "container" as const,
-            scope: { kind, id: text(parent, "id")! } as import("@otk/protocol").ExecutionScope,
-            template: text(waitFor, "template")!,
-          } } : {};
+          const fence = waitFor && parent
+            ? {
+              waitFor: {
+                mode: "container" as const,
+                scope: {
+                  kind,
+                  id: text(parent, "id")!,
+                } as import("@otk/protocol").ExecutionScope,
+                template: text(waitFor, "template")!,
+              },
+            }
+            : {};
           if (p.taskID !== undefined && p.directory === undefined) {
             return { taskID: text(p, "taskID")!, ...fence };
           }
@@ -166,7 +177,10 @@ export function taskCreate(
           }
           const execution = ctx.execution;
           const target = ctx.preparePlacedTarget
-            ? await ctx.preparePlacedTarget({ directory, waitFor: p.waitFor }, execution)
+            ? await ctx.preparePlacedTarget(
+              { directory, waitFor: p.waitFor },
+              execution,
+            )
             : ctx.placedTarget({ directory }, execution);
           const current = taskID ? tasks.get(taskID) : undefined;
           if (

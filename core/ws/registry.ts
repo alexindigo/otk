@@ -145,7 +145,12 @@ export class RpcRegistry {
       preparePlacedTarget: async (scope, execution) => {
         const activation = this.#sessions?.activation;
         if (!activation && scope.waitFor) {
-          throw new OperationFailure("rejected", "instance.unavailable", undefined, { reason: "The requested container is unavailable." });
+          throw new OperationFailure(
+            "rejected",
+            "instance.unavailable",
+            undefined,
+            { reason: "The requested container is unavailable." },
+          );
         }
         if (!activation) return this.context.placedTarget(scope, execution);
         const owner = activation.owner?.(scope);

@@ -559,7 +559,13 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             <OverflowRow
               class="otk-prompt-fitted-slots"
               splitAfter={SETTINGS_KEY}
-              afterLeading={() => <span class="otk-prompt-owner-slot"><Show when={props.owner}>{(owner) => <OwnerIndicator owner={owner()} />}</Show></span>}
+              afterLeading={() => (
+                <span class="otk-prompt-owner-slot">
+                  <Show when={props.owner}>
+                    {(owner) => <OwnerIndicator owner={owner()} />}
+                  </Show>
+                </span>
+              )}
               items={toolbarItems()}
               required={[SETTINGS_KEY]}
               singleLine

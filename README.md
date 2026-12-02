@@ -646,11 +646,11 @@ or Web Push is required.
 
 Settings > Programs selects Host or a container template for each program and
 for Other. Project settings > Execution can override its program, or follow it
-with Same as program. Changes apply to new sessions only; existing sessions
-keep their original owner even when the setting changes. Templates are read-only.
+with Same as program. Changes apply to new sessions only; existing sessions keep
+their original owner even when the setting changes. Templates are read-only.
 
-Containers start on demand or with Start. Stop is explicit; a settings change
-or an OTK restart does not stop a container. If a new session must wait for a
+Containers start on demand or with Start. Stop is explicit; a settings change or
+an OTK restart does not stop a container. If a new session must wait for a
 container, it opens in place when ready. On failure, Retry or Cancel; work never
 falls back to Host.
 

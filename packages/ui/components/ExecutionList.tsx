@@ -9,7 +9,12 @@ export default function ExecutionList(props: {
   children: Element;
 }) {
   return (
-    <div class="otk-execution-list" role="table" aria-label={props.label} data-status-column={props.showStatus || undefined}>
+    <div
+      class="otk-execution-list"
+      role="table"
+      aria-label={props.label}
+      data-status-column={props.showStatus || undefined}
+    >
       <div class="otk-execution-row otk-execution-columns" role="row">
         <span role="columnheader">{props.scopeLabel}</span>
         <span role="columnheader">New sessions run on</span>
@@ -30,8 +35,18 @@ export function ExecutionRow(props: {
   actions?: Element;
 }) {
   return (
-    <div class="otk-execution-row" role="row" data-subordinate={props.subordinate || undefined}>
-      <span class="otk-control-label otk-execution-name" role="rowheader" title={props.name}>{props.name}</span>
+    <div
+      class="otk-execution-row"
+      role="row"
+      data-subordinate={props.subordinate || undefined}
+    >
+      <span
+        class="otk-control-label otk-execution-name"
+        role="rowheader"
+        title={props.name}
+      >
+        {props.name}
+      </span>
       <div class="otk-execution-target" role="cell">{props.target}</div>
       <div class="otk-execution-state" role="cell">{props.status}</div>
       <div class="otk-execution-actions" role="cell">{props.actions}</div>

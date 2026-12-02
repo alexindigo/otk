@@ -140,7 +140,7 @@ export default function SessionView(props: {
   connected: boolean;
   dockHost?: ComposerDockHost;
   executionOwner?: import("@otk/client").ExecutionIndicator;
-  onStartOwner?(): void;
+  onStartOwner?: import("@otk/client").ActionControl;
   displayMenu?: Element;
   prefs: Preferences;
   permissions: PermissionRequest[];
@@ -1159,7 +1159,12 @@ export default function SessionView(props: {
               {(suspended) => (
                 <div class={["otk-composer-stack", {}]}>
                   <Show when={props.onStartOwner && props.executionOwner}>
-                    {(owner) => <StoppedExecutionNotice owner={owner()} start={() => props.onStartOwner?.()} />}
+                    {(owner) => (
+                      <StoppedExecutionNotice
+                        owner={owner()}
+                        start={props.onStartOwner!}
+                      />
+                    )}
                   </Show>
                   <div
                     class={["otk-composer-input", {}]}

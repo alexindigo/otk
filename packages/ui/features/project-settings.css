@@ -62,6 +62,16 @@
   padding-block-start: var(--space-4);
   border-block-start: 1px solid var(--otk-border);
 }
-.otk-project-execution :is(h2, p) { margin: 0; }
-.otk-project-execution header p { color: var(--otk-fg-3); }
-.otk-execution-unsaved { color: var(--otk-attention); }
+.otk-project-execution :is(h2, p) {
+  margin: 0;
+}
+.otk-project-execution header p {
+  color: var(--otk-fg-3);
+}
+.otk-execution-unsaved {
+  color: var(--otk-attention);
+}
+.otk-project-execution-feedback {
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
+}

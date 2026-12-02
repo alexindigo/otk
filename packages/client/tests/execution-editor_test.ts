@@ -6,14 +6,32 @@ import { createPrograms } from "../programs.ts";
 
 Deno.test("execution saves an explicit Host without updating a successor project", async () => {
   const programs = createPrograms();
-  programs.receive({ t: "programs", revision: 1, auto: false, programs: [], members: {}, execution: [{
-    scope: { kind: "project", id: "pinned" }, setting: { mode: "inherit" }, desired: { mode: "host" }, targetKind: "host-default",
-  }] });
+  programs.receive({
+    t: "programs",
+    revision: 1,
+    auto: false,
+    programs: [],
+    members: {},
+    execution: [{
+      scope: { kind: "project", id: "pinned" },
+      setting: { mode: "inherit" },
+      desired: { mode: "host" },
+      targetKind: "host-default",
+    }],
+  });
   let id = "pinned";
   const sent: ExecutionSet[] = [];
-  const editor = createExecutionEditor({ projectID: id, name: "Project", programs, liveID: () => id,
-    connected: () => true, showStatus: () => false,
-    save: (value) => { sent.push(value); return Promise.resolve(); },
+  const editor = createExecutionEditor({
+    projectID: id,
+    name: "Project",
+    programs,
+    liveID: () => id,
+    connected: () => true,
+    showStatus: () => false,
+    save: (value) => {
+      sent.push(value);
+      return Promise.resolve();
+    },
   });
   editor.edit({ mode: "host" });
   assertEquals(editor.dirty, true);
@@ -24,5 +42,8 @@ Deno.test("execution saves an explicit Host without updating a successor project
   assertEquals(sent, []);
   id = "pinned";
   await editor.save();
-  assertEquals(sent, [{ scope: { kind: "project", id: "pinned" }, mode: "host" }]);
+  assertEquals(sent, [{
+    scope: { kind: "project", id: "pinned" },
+    mode: "host",
+  }]);
 });
