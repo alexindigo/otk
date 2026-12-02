@@ -263,6 +263,87 @@ for (const duringRead of [false, true]) {
   });
 }
 
+Deno.test("moving a permission re-derives both covering scopes", async () => {
+  const owner = new RequestLifetimes();
+  const before = permission.sessionID;
+  const after = "new-session";
+  const entry = () => ({});
+  const budget = { replayops: 8, replaybytes: 8192 };
+  const existing = { ...permission, id: "other-permission", sessionID: after };
+  const updated = { ...permission, title: "Edited in place" };
+  assertEquals(
+    await owner.readPermissions(
+      before,
+      entry,
+      () => Promise.resolve([permission]),
+      budget,
+    ),
+    [permission],
+  );
+  assertEquals(
+    await owner.readPermissions(
+      after,
+      entry,
+      () => Promise.resolve([existing]),
+      budget,
+    ),
+    [existing],
+  );
+  const unexpected = () => Promise.reject(new Error("coverage was discarded"));
+  owner.receive({ op: "permission.upsert", request: updated });
+  assertEquals(await owner.readPermissions(before, entry, unexpected, budget), [
+    updated,
+  ]);
+
+  const moved = { ...updated, sessionID: after };
+  owner.receive({ op: "permission.upsert", request: moved });
+  assertEquals(owner.permissions(before, entry), []);
+  assertEquals(owner.permissions(after, entry), [moved, existing]);
+  let oldReads = 0;
+  assertEquals(
+    await owner.readPermissions(before, entry, () => {
+      oldReads++;
+      return Promise.resolve([]);
+    }, budget),
+    [],
+  );
+  assertEquals(oldReads, 1);
+  let newReads = 0;
+  assertEquals(
+    await owner.readPermissions(after, entry, () => {
+      newReads++;
+      return Promise.resolve([moved, existing]);
+    }, budget),
+    [moved, existing],
+  );
+  assertEquals(newReads, 1);
+});
+
+Deno.test("a stale scope read cannot move a live permission back to its old session", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const entry = () => ({});
+  const moved = { ...permission, sessionID: "new-session" };
+  owner.receive({ op: "permission.upsert", request: permission });
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const fresh = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const read = owner.readPermissions(scope, entry, (signal) => {
+    signals.push(signal);
+    return signals.length === 1 ? held.promise : fresh.promise;
+  }, { replayops: 8, replaybytes: 8192 });
+  owner.receive({ op: "permission.upsert", request: moved });
+  held.resolve([permission]);
+  await Promise.resolve();
+  assertEquals(owner.permissions(scope, entry), []);
+  assertEquals(owner.permissions(moved.sessionID, entry), [moved]);
+  assertEquals(signals.map((signal) => signal.aborted), [true, false]);
+  assertEquals(owner.permissionRecovery(scope)?.kind, "pending");
+  fresh.resolve([]);
+  assertEquals(await read, []);
+  assertEquals(owner.permissions(moved.sessionID, entry), [moved]);
+});
+
 function permissionEntry(id: string): import("@otk/protocol").IndexEntry {
   return {
     id,
