@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import type {
-  CatalogChunkKinds,
-  CatalogCodec,
-  CatalogCodecs,
-  CatalogDemand,
-  DirectoryCatalog,
-  DirectoryCatalogKinds,
-  HarnessState,
-  ServerFrame,
+import {
+  type CatalogChunkKinds,
+  type CatalogCodec,
+  type CatalogCodecs,
+  type CatalogDemand,
+  type CatalogPublication,
+  type DirectoryCatalog,
+  type DirectoryCatalogKinds,
+  type HarnessState,
+  LEGACY_CATALOG_INSTANCE,
+  type ServerFrame,
 } from "@otk/protocol";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
@@ -95,10 +97,8 @@ export function registerCatalogs(
       const port = capability(target, "catalogs");
       // Each instance port owns its path-keyed acquisition; publish the same
       // pair on metadata/chunks so equal paths cannot alias on the wire.
-      const instance = ctx.instanceTargets().length > 1
-        ? target.sessionAdmission?.instanceID
-        : undefined;
-      const route = instance === undefined ? {} : { instance };
+      const instance = target.sessionAdmission?.instanceID ??
+        LEGACY_CATALOG_INSTANCE;
       const publish = request.publish;
       let current: DirectoryCatalog | undefined;
       const versions = new Map<Kind, number>();
@@ -123,7 +123,7 @@ export function registerCatalogs(
             {
               t: "catalog.chunk",
               directory,
-              ...route,
+              instance,
               generation: catalog.generation,
               revision: catalog.revision,
               transfer,
@@ -137,9 +137,9 @@ export function registerCatalogs(
           chunk = next;
         }
       };
-      const metadata = (catalog: DirectoryCatalog): DirectoryCatalog => ({
+      const metadata = (catalog: DirectoryCatalog): CatalogPublication => ({
         ...catalog,
-        ...route,
+        instance,
         values: Object.fromEntries(
           Object.entries(catalog.values).map(([kind, value]) => {
             const before = current?.values[kind as Kind];

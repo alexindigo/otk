@@ -10,6 +10,7 @@ import type {
 import { usageCost } from "./usage.ts";
 import { exactCount } from "./format.ts";
 import { derivedValue } from "@otk/protocol";
+import type { CatalogState } from "./catalog-resource.ts";
 export function reportedTokens(
   tokens: ReportedTokens | undefined,
 ): number | undefined {
@@ -42,20 +43,33 @@ export function sessionResult(
 }
 export function summaryMeter(
   entry: IndexEntry | undefined,
-  catalog?: ModelCatalog,
-): { tokens?: number; limit?: number; fraction?: number } {
+  catalog?: CatalogState<ModelCatalog>,
+):
+  & { tokens?: number }
+  & (
+    | { phase: "known"; limit: number; fraction?: number }
+    | { phase: "pending" | "unknown"; limit?: undefined; fraction?: undefined }
+  ) {
   const last = derivedValue(entry?.digest.last),
     tokens = reportedTokens(last?.context);
-  if (!last) return {};
-  const limit = last?.model &&
-    catalog?.providers.find((p) => p.id === last.model!.provider)?.models.find((
-      m,
-    ) => m.id === last.model!.model)?.contextLimit;
+  const model = last?.model;
+  const limit = model && catalog?.value?.providers
+    .find((provider) => provider.id === model.provider)?.models
+    .find((item) => item.id === model.model)?.contextLimit;
+  if (limit !== undefined && Number.isFinite(limit) && limit > 0) {
+    return {
+      tokens,
+      phase: "known",
+      limit,
+      fraction: tokens === undefined ? undefined : Math.min(1, tokens / limit),
+    };
+  }
   return {
     tokens,
-    ...(tokens !== undefined && limit !== undefined && limit > 0
-      ? { limit, fraction: Math.min(1, tokens / limit) }
-      : {}),
+    phase: model &&
+        (catalog?.tag === "first-loading" || catalog?.tag === "refreshing")
+      ? "pending"
+      : "unknown",
   };
 }
 export function digestLabel(entry: IndexEntry | undefined): string {

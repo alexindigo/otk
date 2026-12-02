@@ -4,7 +4,7 @@ import type { IndexEntry, IndexOp } from "./index.ts";
 import type { Preferences } from "./prefs.ts";
 import type { ShellLayoutCommits } from "./preferences/layout.ts";
 import type { InboxBaseline, InboxOp } from "./inbox.ts";
-import type { CatalogChunk, DirectoryCatalog } from "./catalogs.ts";
+import type { CatalogChunk, CatalogPublication } from "./catalogs.ts";
 import type { AttachmentPolicy } from "./policies/attachments.ts";
 import type { ApprovalSnapshot } from "./approvals.ts";
 import type {
@@ -157,7 +157,7 @@ type ServerMessage =
      * lease; consumers treat them as baseline state, not new events. */
     admitted?: true;
   }
-  | { t: "catalog.snapshot"; catalog: DirectoryCatalog }
+  | { t: "catalog.snapshot"; catalog: CatalogPublication }
   | CatalogChunk
   | {
     t: "frecency.patch";

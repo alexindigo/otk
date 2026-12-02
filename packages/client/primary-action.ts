@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { randomID } from "@otk/protocol";
+import { type PromptPart, randomID } from "@otk/protocol";
 import { sendDiagnostic } from "./diagnostics.ts";
 import type {
   DeliveryComposerInput,
@@ -86,11 +86,6 @@ export interface SessionActivity {
 export function canStop(activity: SessionActivity): boolean {
   return activity.unstarted > 0 || activity.running;
 }
-function composerMode(
-  facts: SessionActivity & { blank: boolean },
-): ComposerMode {
-  return facts.blank && (canStop(facts) || facts.stopping) ? "stop" : "send";
-}
 export function composerLabel(mode: ComposerMode): string {
   return mode === "stop" ? "Stop" : "Send";
 }
@@ -109,6 +104,7 @@ export interface ComposerFacts extends SessionActivity {
   stopSupported: boolean;
   content: boolean;
   chips: readonly {
+    part?: PromptPart;
     pending?: boolean;
     error?: unknown;
     validation?: "upload-size";
@@ -130,10 +126,6 @@ export function composerAction(
   facts: ComposerFacts,
   source: Exclude<ComposerSource, "steer">,
 ): ComposerVerdict {
-  const mode = composerMode({
-    ...facts,
-    blank: !facts.content && !facts.chips.length,
-  });
   const verdict = (kind: ComposerVerdict["kind"], reason?: string) => ({
     kind,
     available: reason === undefined,
@@ -144,10 +136,7 @@ export function composerAction(
     : facts.suspended
     ? "Answer the pending request first"
     : undefined;
-  if (source === "interrupt" || mode === "stop") {
-    if (source === "enter" || source === "shortcut") {
-      return verdict("none", "Type a message to send");
-    }
+  if (source === "interrupt") {
     return verdict(
       "stop",
       blocked ??
@@ -185,9 +174,12 @@ export function composerAction(
 }
 
 export interface ComposerActionOwner {
-  readonly state: PrimaryActionState<ComposerMode> & {
+  readonly state: PrimaryActionState<"send"> & {
     sending: boolean;
     delivery?: DeliveryVerdict;
+    stop: PrimaryActionState<"stop">;
+    showStop: boolean;
+    sendHint?: string;
   };
   verdict(source: ComposerSource): ComposerVerdict;
   subscribe(listener: () => void): () => void;
@@ -210,7 +202,11 @@ export function createComposerAction<T>(options: {
   draft(): T;
   local?(draft: T): (() => Promise<void>) | undefined;
   prepare(): Promise<void>;
-  send(draft: T, activation: string, source: ComposerSource): Promise<void>;
+  send(
+    draft: T,
+    activation: string,
+    delivery: "queue" | "steer",
+  ): Promise<void>;
   stop(): Promise<void>;
   refuse(
     reason: string,
@@ -255,13 +251,33 @@ export function createComposerAction<T>(options: {
       local: !!local,
     }, source === "steer" ? "button" : source);
     const mode: ComposerMode = primary.kind === "stop" ? "stop" : "send";
-    const delivery = source === "steer" || source === "button"
-      ? options.delivery?.({
-        editable: facts.active && !facts.suspended,
-        normal: facts.normal ?? true,
-        primary: { ...primary, mode },
-      })
-      : undefined;
+    const sessionDelivery =
+      !local && (source === "steer" || source === "button")
+        ? options.delivery?.({
+          editable: facts.active && !facts.suspended,
+          normal: facts.normal ?? true,
+          primary: { ...primary, mode },
+        })
+        : undefined;
+    // Keep uploaded and recalled images out of the native running batch.
+    const delivery: DeliveryVerdict | undefined =
+      sessionDelivery?.steer.available &&
+        facts.chips.some(({ part }) =>
+          part?.kind === "file" &&
+          (part.source === "upload" || part.source === "history") &&
+          part.mime.startsWith("image/")
+        )
+        ? {
+          ...sessionDelivery,
+          steer: {
+            ...sessionDelivery.steer,
+            visible: false,
+            available: false,
+            hidden: true,
+            reason: "Image attachments are queued after the running reply",
+          },
+        }
+        : sessionDelivery;
     const steer = delivery?.steer;
     const verdict: ComposerVerdict = source !== "steer"
       ? primary
@@ -272,24 +288,39 @@ export function createComposerAction<T>(options: {
         available: false,
         reason: steer?.reason ?? "No active turn to steer",
       };
-    return { verdict, mode, facts, local, delivery };
+    const sendDelivery = steer?.available ? "steer" as const : "queue" as const;
+    return { verdict, facts, local, delivery, sendDelivery };
   };
   return {
     verdict: (source: ComposerSource) =>
       project(source, options.draft()).verdict,
     get state() {
-      const { verdict, mode, facts, local, delivery } = project(
+      const { verdict, facts, local, delivery, sendDelivery } = project(
         "button",
         options.draft(),
       );
+      const interrupt = composerAction({ ...facts, sending }, "interrupt");
       return {
         ...verdict,
-        mode,
-        label: composerLabel(mode),
+        mode: "send" as const,
+        label: composerLabel("send"),
         visible: true as const,
         sending,
         delivery,
-        pending: mode === "stop" ? !!facts.stopping : sending && !local,
+        pending: sending && !local,
+        showStop: canStop(facts) || !!facts.stopping,
+        stop: {
+          ...interrupt,
+          mode: "stop" as const,
+          label: composerLabel("stop"),
+          visible: true as const,
+          pending: !!facts.stopping,
+        },
+        sendHint: sendDelivery === "steer"
+          ? "Send - delivered to the running reply now"
+          : delivery?.queueHint
+          ? "Send - queued until the reply finishes"
+          : undefined,
       };
     },
     subscribe(listener: () => void) {
@@ -343,13 +374,17 @@ export function createComposerAction<T>(options: {
         await options.prepare();
         const draft = options.draft();
         // An attempt to send can never turn into Stop while preparing.
-        const prepared = project("enter", draft, true);
+        const prepared = project(source, draft, true);
         if (prepared.verdict.reason) {
-          return refuse(prepared.verdict.reason, "enter", true);
+          return refuse(
+            prepared.verdict.reason,
+            source === "steer" ? "steer" : "enter",
+            true,
+          );
         }
         if (prepared.local) return await prepared.local();
         sendDiagnostic("admitted", { activation });
-        await options.send(draft, activation, source);
+        await options.send(draft, activation, prepared.sendDelivery);
       } catch (cause) {
         sendDiagnostic("refused", { activation });
         throw cause;

@@ -3,6 +3,7 @@ import { expectPrompt, selectionOffsets } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
+  stop as composerStop,
 } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -132,13 +133,14 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   await expect(composerSend(page)).toHaveAccessibleDescription(
     /Running command/,
   );
-  await expect(composerSend(page)).toHaveAccessibleName("Stop");
-  await expect(composerSend(page)).toBeEnabled();
+  await expect(composerSend(page)).toHaveAccessibleName("Send");
+  await expect(composerStop(page)).toBeEnabled();
   await prompt(page).fill("next draft during command");
   await expect(prompt(page)).toBeEditable();
   await expect(page.locator(".otk-composer-dock [role=alert]")).toHaveCount(0);
-  // A new draft returns the control to Send without settling the shell RPC.
+  // A new draft does not settle the shell RPC or remove Stop.
   await expect(composerSend(page)).toHaveAccessibleName("Send");
+  await expect(composerStop(page)).toBeEnabled();
   await expectPrimaryBlocked(
     composerSend(page),
     "Previous message still sending",

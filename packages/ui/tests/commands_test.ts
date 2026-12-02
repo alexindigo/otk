@@ -10,15 +10,16 @@ import {
 import { type PromptContext, PromptRegistry } from "../registries/prompt.ts";
 import { registerSlashPrompt } from "../features/prompt/slash.ts";
 import {
+  type CatalogPublication,
   type CommandOption,
   createCatalogCodecs,
-  type DirectoryCatalog,
 } from "@otk/protocol";
 const commandCatalog = (
   commands: CommandOption[],
   generation = "fixture",
   revision = 0,
-): DirectoryCatalog => ({
+): CatalogPublication => ({
+  instance: "host",
   directory: "/p",
   generation,
   revision,

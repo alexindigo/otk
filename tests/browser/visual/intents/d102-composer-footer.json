@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "issue": "D102",
+  "reason": "Separate settings from the fixed composer controls.",
+  "changes": [
+    {
+      "scene": "composer-steer",
+      "width": 600,
+      "region": "composer-toolbar",
+      "expect": "Show shortened settings inline instead of folding them into a settings button."
+    },
+    {
+      "scene": "task-crumbs",
+      "width": 600,
+      "region": "composer-toolbar",
+      "expect": "Show shortened settings inline beside Terminal and Join the conversation."
+    }
+  ]
+}

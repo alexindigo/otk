@@ -9,6 +9,7 @@ import { completeUpload, holdUploads, upload } from "../../pages/composer.ts";
 import {
   primarySlot,
   send as composerPrimary,
+  stop as composerStop,
 } from "../../pages/primary-action.ts";
 
 for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
@@ -146,10 +147,16 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     );
     await input.fill("Start a running turn");
     await send.click();
-    const stop = page.getByRole("button", { name: "Stop", exact: true });
+    const stop = composerStop(page);
     await expect(stop).toBeEnabled();
-    await expect(stop).toBeFocused();
-    expect(await primarySlot(stop)).toEqual(emptyBox);
+    await expect(send).toBeFocused();
+    expect(await primarySlot(send)).toEqual(emptyBox);
+    const stopBox = await primarySlot(stop);
+    expect(stopBox.top + stopBox.height / 2).toBeCloseTo(
+      emptyBox.top + emptyBox.height / 2,
+      1,
+    );
+    expect(stopBox.left + stopBox.width).toBeLessThanOrEqual(emptyBox.left);
     const gaps = await stop.evaluate((node) => {
       const button = node.getBoundingClientRect();
       const icon = node.querySelector("rect")!.getBoundingClientRect();
@@ -169,12 +176,14 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await expect.poll(() => prompts().length).toBe(1);
     await input.press("Enter");
     await expect(page.locator(".otk-prompt-announcement")).toHaveText(
-      "Type a message to send",
+      "Write a message",
     );
     await capture("refusal-enter-cannot-stop");
     expect(prompts()).toHaveLength(1);
     await input.fill("Second message retained while sending");
-    await expect(send).toHaveAccessibleDescription(/Queues after current work/);
+    await expect(send).toHaveAccessibleDescription(
+      /Send - (?:queued until the reply finishes|delivered to the running reply now)/,
+    );
     await expect(send).toBeEnabled();
     await capture("queue-available");
     await input.fill("");

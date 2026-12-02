@@ -89,9 +89,6 @@
 }
 /* Reserve room for the trail by yielding usage items as complete values. */
 @container otk-session-header (inline-size < 32em) {
-  .otk-context-meter .otk-context-bar {
-    display: none;
-  }
   .otk-breadcrumb-row[data-trail-kind=discovered] > .otk-context-fit {
     display: none;
   }

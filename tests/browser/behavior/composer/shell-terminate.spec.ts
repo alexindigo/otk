@@ -2,7 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { send } from "../../pages/primary-action.ts";
+import { send, stop } from "../../pages/primary-action.ts";
 import { revealTool, shellRun } from "../../pages/transcript.ts";
 
 test.use({ profile: "messages-tools" });
@@ -46,8 +46,9 @@ test("composer.shells.terminate-one-native-job", {
     await expect(pill).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Terminate / }))
       .toHaveCount(0);
-    await expect(send(page)).toHaveAccessibleName("Stop");
-    await send(page).click();
+    await expect(stop(page)).toHaveAccessibleName("Stop");
+    await stop(page).click();
+    await expect(stop(page)).toHaveCount(0);
     await expect(send(page)).toHaveAccessibleName("Send");
     return;
   }

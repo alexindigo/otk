@@ -21,7 +21,11 @@ import type {
 } from "@otk/protocol";
 import type { V2Client } from "./client.ts";
 import type { V2Event } from "./stream.ts";
-import { catalogReaders, mergeCommands } from "./catalog-readers.ts";
+import {
+  catalogReaders,
+  mergeCommands,
+  modelCatalogLane,
+} from "./catalog-readers.ts";
 
 /** Standalone API readers use the existing scheduler. The application injects its worker port. */
 export class CatalogExecutor implements ProviderReadPort {
@@ -52,10 +56,7 @@ export class CatalogExecutor implements ProviderReadPort {
         }),
       wake: () => this.#kick(),
     });
-    this.admission = new ReadAdmission(
-      () => this.scheduler.interruptIO(),
-      concurrency,
-    );
+    this.admission = new ReadAdmission(undefined, concurrency);
   }
   #kick(): void {
     this.#wake = true;
@@ -87,7 +88,12 @@ export class CatalogExecutor implements ProviderReadPort {
       return await this.scheduler.execute(
         async (signal, turn) => {
           const release = await turn.wait(
-            this.admission.acquire(signal, options.priority === "user"),
+            this.admission.acquire(
+              signal,
+              options.priority === "user",
+              () => this.scheduler.interruptIO(signal),
+              kind === "catalog.models" ? modelCatalogLane : undefined,
+            ),
             "io",
           );
           let work: Promise<ProviderReadKinds[K]["result"]> | undefined;

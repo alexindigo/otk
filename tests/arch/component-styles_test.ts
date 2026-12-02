@@ -26,7 +26,7 @@ const boundaries = [
   ["components/ProjectSessions.css", ["otk-chrome-icon"]],
   ["components/RightPanel.css", ["otk-selection-content"]],
   ["components/Settings.css", ["otk-form"]],
-  ["features/prompt/pickers.css", [
+  ["components/prompt/footer/pickers.css", [
     "otk-popover-trigger",
     "otk-prompt-context",
     "otk-chrome-icon",

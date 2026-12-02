@@ -129,12 +129,14 @@ for (const picker of [false, true]) {
       );
       await expect(page.locator(".otk-context-meter > span").first())
         .toHaveText("1 token");
+      // D102: the plain ModeControl face has its own slot in settings.
       await expect(
-        page.locator(
-          picker
-            ? ".otk-agent-picker .otk-composer-agent"
-            : ".otk-prompt-context > span",
-        ).first(),
+        picker
+          ? page.locator(".otk-agent-picker .otk-composer-agent").first()
+          : page.getByRole("group", {
+            name: "Next message settings",
+            exact: true,
+          }).locator(".otk-composer-mode-slot > .otk-prompt-setting"),
       ).toHaveText("Default agent");
       await expect(page.locator(".otk-composer-model-name:not([inert] *)"))
         .toHaveText(
