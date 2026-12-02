@@ -131,8 +131,8 @@ Deno.test("release asks only when its disposition loses unsent draft content", a
   assertEquals(messages.length, 1);
   assertStrictEquals(drafts.get("one"), draft);
   assertEquals(
-    typeof await guard.release({ draft: "dropped", keys: ["empty"] }),
-    "function",
+    typeof await guard.release({ draft: "dropped", keys: () => ["empty"] }),
+    "object",
   );
   assertEquals(messages.length, 1);
   drafts.writer("attachment")({
@@ -144,13 +144,16 @@ Deno.test("release asks only when its disposition loses unsent draft content", a
     }],
   });
   assertEquals(
-    await guard.release({ draft: "dropped", keys: ["empty", "attachment"] }),
+    await guard.release({
+      draft: "dropped",
+      keys: () => ["empty", "attachment"],
+    }),
     false,
   );
   assertEquals(messages.length, 2);
   drafts.writer("attachment")((draft) => ({ ...draft, mode: "shell" }));
   assertEquals(
-    await guard.release({ draft: "dropped", keys: ["attachment"] }),
+    await guard.release({ draft: "dropped", keys: () => ["attachment"] }),
     false,
   );
   assertEquals(messages.length, 3);
