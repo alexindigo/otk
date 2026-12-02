@@ -40,6 +40,7 @@ import type { SectionObserver } from "../diagnostics.ts";
 import type { RequestCoordinator } from "../requests/coordinator.ts";
 import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
 import type { InstanceRuntime } from "../instances.ts";
+import { layoutCommits } from "../features/layout-commits.ts";
 
 interface Connection {
   ws: WebSocket;
@@ -144,7 +145,7 @@ export class Connections {
         }
       }));
       this.#stops.push(
-        prefs.listen((prefs) => this.broadcast({ t: "prefs", prefs })),
+        prefs.listen((prefs) => this.broadcast(this.#prefsFrame(prefs))),
       );
       // Coalesce committed changes to order and membership, but always flush
       // both together before sending a frame that might contain project rows.
@@ -243,6 +244,9 @@ export class Connections {
         connection.programsRevision = frame.revision;
       }
     }
+  }
+  #prefsFrame(prefs = this.prefs.get()): ServerFrame {
+    return { t: "prefs", prefs, layoutCommits: layoutCommits(this.prefs) };
   }
   broadcast(frame: ServerFrame): void {
     this.#fanout(frame, (c) => c.welcomed);
@@ -696,7 +700,7 @@ export class Connections {
           });
           this.#send(c, this.#harnessFrame());
           c.index.snapshot();
-          this.#send(c, { t: "prefs", prefs: this.prefs.get() });
+          this.#send(c, this.#prefsFrame());
           await snapshots();
           return;
         }

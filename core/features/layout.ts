@@ -4,6 +4,7 @@ import {
   isSessionTreeKind,
   type Preferences,
   projectLayoutKey,
+  SHELL_CHROME_FIELDS,
   treeLayoutKey,
 } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
@@ -15,6 +16,7 @@ import type { NavigationDefault } from "./navigation-default.ts";
 import { readExecution } from "../requests/policies.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
+import { markLayoutCommit } from "./layout-commits.ts";
 
 /** Field intents merge at the authoritative owner, never against view props. */
 export function register(
@@ -52,12 +54,19 @@ export function register(
     handler: (ctx, patch) =>
       localWrite(
         ctx,
-        (tx) =>
-          prefs.set(
+        (tx) => {
+          markLayoutCommit(
+            prefs,
+            tx,
+            SHELL_CHROME_FIELDS.filter((field) => Object.hasOwn(patch, field)),
+            ctx.execution?.key,
+          );
+          return prefs.set(
             "shellLayout",
             { ...prefs.get().shellLayout, ...patch },
             tx,
-          ),
+          );
+        },
         receipt,
       ),
   });

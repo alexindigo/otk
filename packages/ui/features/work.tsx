@@ -115,18 +115,22 @@ export function registerWorkCommands(ports: CommandPorts, input: {
       const messageID = selection?.reply?.lastID;
       if (!messageID) return;
       const { rightView, rightCollapsed } = input.layout();
+      let closing: Promise<unknown> | undefined;
       if (
         input.panelPresentation?.() === "sheet" && rightView === "work" &&
         !rightCollapsed
       ) {
-        await ports.commands.run("layout.panel.toggle");
+        closing = ports.commands.run("layout.panel.toggle");
         const selected = input.selection();
-        if (!selected || scopeOf(selected) !== selection.scope) return;
+        if (!selected || scopeOf(selected) !== selection.scope) {
+          await closing;
+          return;
+        }
       }
-      await ports.commands.run("transcript.reveal", {
-        messageID,
-        replyOnly: true,
-      });
+      await Promise.all([
+        closing,
+        ports.commands.run("transcript.reveal", { messageID, replyOnly: true }),
+      ]);
     },
   });
 }

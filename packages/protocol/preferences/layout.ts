@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestMetadata } from "../request-metadata.ts";
+import type { IntentIdentity } from "../requests.ts";
 export const layoutRequestMetadata: Readonly<Record<string, RequestMetadata>> =
   {
     "navigation.default": { kind: "read", pending: "Opening project" },
@@ -49,6 +50,24 @@ export interface ShellLayout {
   projectCollapsed?: Record<string, boolean>;
   treeCollapsed?: Record<string, true>;
   projectLocations?: ProjectLocation[];
+}
+/** Only rail disclosure and panel choice have synchronous local publication. */
+export const SHELL_CHROME_FIELDS = [
+  "leftCollapsed",
+  "rightCollapsed",
+  "rightView",
+] as const;
+export type ShellChromeField = typeof SHELL_CHROME_FIELDS[number];
+export interface ShellLayoutCommit {
+  readonly order: number;
+  readonly request: Readonly<Pick<IntentIdentity, "clientID" | "key">> | null;
+}
+/** Latest commit per field within one serving preference owner's lifetime. */
+export interface ShellLayoutCommits {
+  readonly epoch: string;
+  readonly fields: Readonly<
+    Partial<Record<ShellChromeField, ShellLayoutCommit>>
+  >;
 }
 export type SessionTreeKind = "task" | "ungrouped" | "session";
 export function isSessionTreeKind(value: unknown): value is SessionTreeKind {
