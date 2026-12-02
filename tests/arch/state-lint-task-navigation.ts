@@ -56,8 +56,20 @@ function taskChrome(
   };
   const value = (node: t.JSXOpeningElement, prop: string) =>
     source.jsxValue(node, prop);
+  const ownedMembers = (node: t.JSXOpeningElement) => {
+    const members = projection(value(node, "members"), "members");
+    return members && members ===
+        projection(value(node, "selected"), "selected");
+  };
   for (const node of elements) {
     const kind = component(node);
+    if (path === CHROME && kind === "TaskMembers" && !ownedMembers(node)) {
+      report(
+        node,
+        "S17",
+        "crumb membership must bind task navigation directly",
+      );
+    }
     if (path === CHROME && kind === "ActionButton") {
       const action = value(node, "action");
       const create = [...source.flow(action)].some((part) =>
@@ -65,12 +77,7 @@ function taskChrome(
         call(part) && method(part.callee) === "onCreateSession"
       );
       if (
-        create && !elements.some((other) => {
-          if (component(other) !== "TaskMembers") return false;
-          const members = projection(value(other, "members"), "members");
-          return members &&
-            members === projection(value(other, "selected"), "selected");
-        })
+        create && !elements.some((other) => component(other) === "TaskMembers")
       ) report(node, "S17", "create-in-task without its member outlet");
     }
     if (
