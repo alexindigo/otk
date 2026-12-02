@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { Capabilities, Harness } from "@otk/harness";
+import { discoverV2, serviceHeaders } from "@otk/harness-opencode-v2-server";
 import { OtkDb, SessionOwners, sessionOwnersMigrations } from "@otk/store";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { OwnershipMap } from "../../core/index/ownership.ts";
@@ -12,6 +13,7 @@ import { nativeKind } from "../support/native.ts";
 import {
   browserNativeID,
   browserSessionID,
+  BrowserV2Native,
 } from "../support/browser-native.ts";
 import { waitFor } from "../support/opencode.ts";
 import { WsClient } from "../support/ws-client.ts";
@@ -122,7 +124,8 @@ for (
     });
     const server = await f.sidecar({ digest: { idlems: 1 } });
     const nativeSession = (await f.oc.createSession("Native images")).id,
-      sessionID = browserSessionID(nativeSession);
+      sessionID = browserSessionID(nativeSession),
+      other = await f.oc.createSession("Unrelated image scope");
     const client = new WsClient(server.url);
     // This metadata-only consumer has no selected transcript/first-page lease.
     await client.connect(f.oc.directory);
@@ -174,7 +177,46 @@ for (
         assertEquals(response.status, 200);
         assertEquals(response.headers.get("Content-Type"), "image/png");
         assertEquals(await response.bytes(), bytes);
+
+        url.searchParams.set("session", browserSessionID(other.id));
+        const foreign = await fetch(url);
+        assertEquals(foreign.status, 404);
+        assertEquals(await foreign.text(), "Not found");
+
+        url.searchParams.set("session", page.id);
+        url.searchParams.set("part", item.partID.replace(/:\d+$/, ":999"));
+        const wrongPart = await fetch(url);
+        assertEquals(wrongPart.status, 404);
+        assertEquals(await wrongPart.text(), "Not found");
       }
+      // Pin the native ownership proof independently of OTK's SQL and API paths.
+      const oc = f.oc;
+      const v2 = oc instanceof BrowserV2Native
+        ? await discoverV2(oc.native.serviceFile)
+        : undefined;
+      const pointMessage = (id: string) => {
+        const path = `/session/${id}/message/${user[0].items[0].messageID}`;
+        const url = new URL((v2 ? "/api" : "") + path, oc.nativeURL);
+        if (!v2) url.searchParams.set("directory", oc.directory);
+        return fetch(url, {
+          headers: v2
+            ? {
+              ...serviceHeaders(v2.endpoint),
+              ...(blobs
+                ? { "X-OpenCode-Capabilities": "experimental-media-uri" }
+                : {}),
+            }
+            : {},
+        });
+      };
+      const owner = await pointMessage(browserNativeID(nativeSession));
+      assertEquals(owner.status, 200);
+      const body = await owner.json();
+      assertEquals((v2 ? body.data : body.info).id, user[0].items[0].messageID);
+      const foreign = await pointMessage(other.nativeID);
+      assertEquals(foreign.status, 404);
+      const error = await foreign.json();
+      if (v2) assertEquals(error._tag, "MessageNotFoundError");
       using digest = new DatabaseSync(join(server.statePath, "digest.db"), {
         readOnly: true,
       });
