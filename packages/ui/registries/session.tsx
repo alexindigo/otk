@@ -51,6 +51,9 @@ export interface SessionPorts {
   sessionID(): string;
   /** Name of the captured send destination, supplied by the selection owner. */
   composerTarget?(): { task?: string; session: string };
+  mountDraftImageComposer?(
+    composer: import("@otk/client").DraftImageComposer,
+  ): () => void;
   failureTarget?(): import("@otk/protocol").FailureTarget;
   directory(): Promise<string>;
   entry(id: string): IndexEntry | undefined;

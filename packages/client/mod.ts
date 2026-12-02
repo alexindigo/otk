@@ -131,6 +131,7 @@ export type {
 } from "./draft-revert.ts";
 export * from "./draft-content.ts";
 export * from "./draft-edits.ts";
+export * from "./draft-images.ts";
 export * from "./prompt-history.ts";
 export * from "./prompt-selection.ts";
 export * from "./composer-selection.ts";
