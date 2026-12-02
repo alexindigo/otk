@@ -237,7 +237,7 @@ export default function TaskImages(props: {
         >
           <ImageAction
             label="Your images"
-            on={model.state.source === "attached"}
+            selected={model.state.source === "attached"}
             description="Your images - show images you attached or pasted."
             run={() => model.source("attached")}
           >
@@ -245,7 +245,7 @@ export default function TaskImages(props: {
           </ImageAction>
           <ImageAction
             label="Agent images"
-            on={model.state.source === "tool"}
+            selected={model.state.source === "tool"}
             description="Agent images - show images agents read."
             run={() => model.source("tool")}
           >

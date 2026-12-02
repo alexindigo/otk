@@ -6,7 +6,9 @@ import {
   useOperationReporter,
 } from "../keyboard/context.tsx";
 import ActionButton from "./ActionButton.tsx";
-import { toggle } from "./selection.ts";
+import { selection } from "./selection.ts";
+import SelectionContent from "./SelectionContent.tsx";
+import { Show } from "solid-js";
 
 /** Image-local intents use the same action and feedback owner as other controls. */
 export default function ImageAction(props: {
@@ -14,7 +16,7 @@ export default function ImageAction(props: {
   description: string;
   class?: string;
   id?: string;
-  on?: boolean;
+  selected?: boolean;
   enabled?: boolean;
   run(): unknown;
   shown?(): boolean;
@@ -43,9 +45,19 @@ export default function ImageAction(props: {
       label={props.label}
       action={control}
       onFeedback={(outcome) => report(outcome.feedback)}
-      selection={toggle({ on: props.on, class: props.class })}
+      class={props.class}
+      attributes={props.selected !== undefined
+        ? { "data-otk-selection": "horizontal" }
+        : undefined}
+      selection={props.selected === undefined ? undefined : selection({
+        selected: props.selected,
+        kind: "pressed",
+        class: props.class,
+      })}
     >
-      {props.children}
+      <Show when={props.selected !== undefined} fallback={props.children}>
+        <SelectionContent>{props.children}</SelectionContent>
+      </Show>
     </ActionButton>
   );
 }
