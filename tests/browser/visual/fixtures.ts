@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { expect, type Page, test as base } from "@playwright/test";
+import type { ClientFrame, ServerFrame } from "@otk/protocol";
 import { finishState, TestState } from "../fixtures/test-state.ts";
 import { Controller } from "../fixtures/protocol.ts";
 import type { TestLease } from "../../support/fixture-control.ts";
@@ -59,6 +60,40 @@ export async function settle(page: Page) {
     return absent;
   });
   expect(missing, "bundled font fallback").toEqual([]);
+}
+
+export function viewConversation(page: Page) {
+  const saves: { sessionID: string; complete: boolean }[] = [];
+  page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith("/api/ws")) return;
+    const requests = new Map<string, (typeof saves)[number]>();
+    socket.on("framesent", ({ payload }) => {
+      const frame: ClientFrame = JSON.parse(payload.toString());
+      if (frame.t !== "request" || frame.method !== "sessions.seen") return;
+      const { sessionID } = frame.params as { sessionID: string };
+      const save = { sessionID, complete: false };
+      saves.push(save);
+      requests.set(frame.ref.id, save);
+    });
+    socket.on("framereceived", ({ payload }) => {
+      const frame: ServerFrame = JSON.parse(payload.toString());
+      if (frame.t !== "request.result") return;
+      const save = requests.get(frame.ref.id);
+      if (save) save.complete = frame.outcome.ok;
+    });
+  });
+  return async (sessionID: string, navigate: () => Promise<unknown>) => {
+    const from = saves.length;
+    await navigate();
+    // A ready transcript can precede even the start of the viewed save. Its
+    // pending feedback dims the primary icon without changing Send admission.
+    await expect.poll(
+      () =>
+        saves.slice(from).reverse().find((save) => save.sessionID === sessionID)
+          ?.complete,
+      { message: `Viewed save completed for ${sessionID}` },
+    ).toBe(true);
+  };
 }
 
 type VisualWorker = {

@@ -16,6 +16,7 @@ import {
 } from "../pages/terminal.ts";
 import type { Rect } from "./regions.ts";
 import { registry, type visualRun } from "./artifacts.ts";
+import { viewConversation } from "./fixtures.ts";
 const reviewImage = new URL(
   "../../support/visual-canon-review.png",
   import.meta.url,
@@ -91,8 +92,12 @@ export async function desktopScene(
   });
   const page = await context.newPage();
   await page.clock.setFixedTime(VISUAL_TIME);
+  const view = viewConversation(page);
   const openReview = async () => {
-    await page.goto(`${state.url}/#/local/${VISUAL_REVIEW}`);
+    await view(
+      VISUAL_REVIEW,
+      () => page.goto(`${state.url}/#/local/${VISUAL_REVIEW}`),
+    );
     await expect(reviewTranscript()).toHaveAttribute("aria-busy", "false");
     await expect(page.locator("html")).toHaveAttribute(
       "data-otk-theme",
@@ -552,7 +557,7 @@ export async function desktopScene(
           const transcript = reviewTranscript();
           await expect(transcript.locator(".otk-response-progress"))
             .toBeVisible();
-          await page.reload();
+          await view(VISUAL_REVIEW, () => page.reload());
           await expect(
             transcript.getByText("I am checking the latest report bundle."),
           ).toBeVisible();
