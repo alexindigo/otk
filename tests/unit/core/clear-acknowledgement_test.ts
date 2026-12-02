@@ -186,9 +186,14 @@ test("session and bulk acknowledgements retain their captured user over a held v
 test("restart retains an idle explicitly opened helper for keyed hydration", async () => {
   const path = await fixture();
   const first = open(path, [row(root), row(success, { parentID: root })]);
+  let recorded: number | undefined;
   try {
     first.seen.setOpened("alice", success, true);
     first.seen.setOpened("bob", failure, true);
+    recorded = first.seen.tokens().find(({ session }) => session === success)
+      ?.openedAt;
+    assertEquals(typeof recorded, "number");
+    assertEquals(first.state(success)?.openedAt, recorded);
   } finally {
     first.close();
   }
@@ -196,6 +201,8 @@ test("restart retains an idle explicitly opened helper for keyed hydration", asy
   try {
     assertEquals(restarted.feature.retained(), [success]);
     assertEquals(restarted.feature.retainedTerminals(), []);
+    restarted.index.reset([row(root), row(success, { parentID: root })]);
+    assertEquals(restarted.state(success)?.openedAt, recorded);
   } finally {
     restarted.close();
   }

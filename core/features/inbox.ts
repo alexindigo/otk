@@ -159,7 +159,7 @@ export class InboxFeature implements FrameSource {
     return [
       ...new Set([
         ...this.retainedTerminals(),
-        ...this.#opened.get(user) ?? [],
+        ...this.#opened.get(user)?.keys() ?? [],
         ...this.#terminalSource?.counts.sessions.keys() ?? [],
       ]),
     ];
@@ -311,7 +311,7 @@ export class InboxFeature implements FrameSource {
   #scanVersion = 0;
   #policies: ReturnType<Projects["policies"]> = [];
   #seen = new Map<string, Map<string, number>>();
-  #opened = new Map<string, Set<string>>();
+  #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
   readonly supervision: SessionSupervision;
   #terminalSource?: Pick<TerminalTracking, "counts" | "listen" | "owners">;
@@ -486,7 +486,7 @@ export class InboxFeature implements FrameSource {
         this.#observe(entry);
         this.summaries.mark(id);
       },
-      (id) => !!this.#opened.get(this.user)?.has(id),
+      (id) => this.#opened.get(this.user)?.get(id),
       (id) => this.index.hierarchy.node(id)?.membership,
       (id) => this.index.hierarchy.directory(id),
     );
@@ -548,11 +548,13 @@ export class InboxFeature implements FrameSource {
     this.#templates = stores.templates.list();
     this.#policies = stores.projects.policies();
     this.#finishes = new Map(Object.entries(stores.finishes.tokens()));
-    for (const { user, session, time, opened } of stores.seen.tokens()) {
+    for (
+      const { user, session, time, opened, openedAt } of stores.seen.tokens()
+    ) {
       const marks = this.#seen.get(user) ?? new Map<string, number>();
       marks.set(session, time);
       this.#seen.set(user, marks);
-      if (opened) this.#recordOpened(user, session, true);
+      if (opened) this.#recordOpened(user, session, true, openedAt);
     }
     this.summaries = new ProjectSummaries(
       (id) => ({
@@ -691,13 +693,17 @@ export class InboxFeature implements FrameSource {
           time,
         }, { sessionID: session });
       }),
-      stores.seen.listen(({ user, session, time, terminal, opened, runID }) => {
+      stores.seen.listen((change) => {
+        const { user, session, time, terminal, opened, openedAt, runID } =
+          change;
         if (terminal === undefined) return;
         this.#identity();
         const marks = this.#seen.get(user) ?? new Map<string, number>();
         if (!runID) marks.set(session, time);
         this.#seen.set(user, marks);
-        if (opened !== undefined) this.#recordOpened(user, session, opened);
+        if (opened !== undefined) {
+          this.#recordOpened(user, session, opened, openedAt);
+        }
         if (user === this.user) {
           this.summaries.mark(session);
           if (!runID) {
@@ -862,9 +868,14 @@ export class InboxFeature implements FrameSource {
       });
     }
   }
-  #recordOpened(user: string, session: string, opened: boolean): void {
-    const ids = this.#opened.get(user) ?? new Set<string>();
-    if (opened) ids.add(session);
+  #recordOpened(
+    user: string,
+    session: string,
+    opened: boolean,
+    at?: number,
+  ): void {
+    const ids = this.#opened.get(user) ?? new Map<string, number | null>();
+    if (opened) ids.set(session, at ?? null);
     else ids.delete(session);
     this.#opened.set(user, ids);
   }
