@@ -151,4 +151,8 @@ Deno.test("V1 image index upgrades without losing headers and resolves tool atta
     v1SqlImageAttachment(native, { ...input, sessionID: "opcv1-ses_other" }),
     [],
   );
+  assertEquals(
+    v1SqlImageAttachment(native, { ...input, partID: "tool:prt_2:1" }),
+    [],
+  );
 });

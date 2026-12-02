@@ -207,10 +207,6 @@ export class OpencodeV2DigestSink implements DigestSink {
       config.attachments,
       () => this.#wait(new Promise<void>((resolve) => setTimeout(resolve, 0))),
     );
-    const imageMessages = new Messages(() => {
-      if (!this.#client) throw new Error("V2 worker is not connected");
-      return this.#client;
-    });
     this.readers = {
       "supervision.delivered": ({ ids, targets }, signal) => {
         signal.throwIfAborted();
@@ -224,14 +220,18 @@ export class OpencodeV2DigestSink implements DigestSink {
         ...history.readers(),
         "images.attachment": (input, signal) => {
           signal.throwIfAborted();
-          return this.#native
-            ? Promise.resolve(sqlImageAttachment(this.#native.db, input))
-            : apiImageAttachment(
-              imageMessages,
-              input,
-              config.attachments.maxbytes,
-              signal,
-            );
+          if (this.#native) {
+            return Promise.resolve(sqlImageAttachment(this.#native.db, input));
+          }
+          const client = this.#client;
+          if (!client) throw new Error("V2 worker is not connected");
+          return apiImageAttachment(
+            new Messages(() => client),
+            client.service.version,
+            input,
+            config.attachments.maxbytes,
+            signal,
+          );
         },
       }),
       ...this.#transcripts.readers,
