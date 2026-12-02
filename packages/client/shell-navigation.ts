@@ -1236,6 +1236,26 @@ export function createShellNavigation(o: {
     input?: ProjectSelection,
   ): ProjectSelection | Selection | undefined =>
     input ?? session.state.selection ?? store.state.project;
+  const releaseFeedback = (
+    title: string,
+    reason: string,
+    target?: Selection | { sidecarId: string },
+    kind: "error" | "info" = "error",
+  ): false => {
+    if (o.reportOperation) {
+      o.reportOperation(operationNotice(kind, title, {
+        facts: { target, reason },
+      }));
+    } else if (kind === "error") {
+      store.update((draft) => {
+        draft.error = errorFeedback(reason) ?? "";
+      });
+    }
+    return false;
+  };
+  const changedRelease = "The view changed. Try again from the current view.";
+  const changedDrafts =
+    "The unsent input or affected sessions changed. Review them and try again.";
   /** Close and native deletion share captured view-release and routing policy.
    * The disposition tells the guard whether the stored draft survives. */
   const releaseSession = async (
@@ -1244,18 +1264,33 @@ export function createShellNavigation(o: {
     returnTo?: string,
   ): Promise<boolean> => {
     const selected = input ?? session.state.selection;
-    if (!selected || !resources.connected(selected.sidecarId)) return false;
-    const target = { ...selected }, intent = revision;
-    const directory = await actions.directory(target);
-    if (intent !== revision) return false;
+    const blocked = disposition === "kept"
+      ? "Session not closed"
+      : "Session not deleted";
+    if (!selected) return releaseFeedback(blocked, "No session is open.");
+    const target = { ...selected };
+    if (!resources.connected(target.sidecarId)) {
+      return releaseFeedback(
+        blocked,
+        "Reconnect to the server and try again.",
+        target,
+      );
+    }
+    const intent = revision;
     const entry = resources.entry(target.sidecarId, target.sessionID);
-    if (!entry) return false;
+    if (!entry) {
+      return releaseFeedback(
+        blocked,
+        "The session is no longer available.",
+        target,
+      );
+    }
     const membership = entry.hierarchy?.membership;
     const p = presentation({
       sidecarId: target.sidecarId,
       directory: membership?.kind === "assigned"
         ? membership.taskDirectory
-        : directory,
+        : entry.directory,
     });
     const deleted = () =>
       !!(resources.entry(target.sidecarId, target.sessionID) ?? entry).deleted;
@@ -1266,7 +1301,14 @@ export function createShellNavigation(o: {
       !await o.confirm(
         `Close "${entry.title}"? Its task will stay visible while it has known activity or an unseen finish. The session remains in Sessions and in the agent service.`,
       )
-    ) return false;
+    ) {
+      return releaseFeedback(
+        blocked,
+        "You cancelled the close.",
+        target,
+        "info",
+      );
+    }
     const affected = () =>
       disposition === "kept"
         ? [target.sessionID]
@@ -1282,8 +1324,24 @@ export function createShellNavigation(o: {
         keys: () => affected().map((id) => sessionKey(target.sidecarId, id)),
       })
       : undefined;
-    if (discard === false) return false;
-    if (intent !== revision) return false;
+    if (discard === false) {
+      return releaseFeedback(
+        blocked,
+        "Your unsent input was kept.",
+        target,
+        "info",
+      );
+    }
+    if (intent !== revision) {
+      return releaseFeedback(blocked, changedRelease, target);
+    }
+    if (!resources.connected(target.sidecarId)) {
+      return releaseFeedback(
+        blocked,
+        "Reconnect to the server and try again.",
+        target,
+      );
+    }
     const model = resources.tabs(p);
     model.update(resources.tabSnapshot(p));
     const taskTab = membership?.kind === "assigned"
@@ -1293,32 +1351,62 @@ export function createShellNavigation(o: {
       : undefined;
     const remaining = taskTab?.sessions.find((id) => !ids.includes(id));
     if (disposition === "dropped") {
-      if (!discard?.current()) return false;
+      if (!discard?.current()) {
+        return releaseFeedback(blocked, changedDrafts, target);
+      }
       await actions.remove(target);
       discard.discard();
       if (shown()) guard.clear();
     }
-    if (disposition === "kept" && !deleted()) {
-      await setOpened(target, false);
-    }
+    const wasShown = shown();
     if (ids.includes(lastLocation(p)?.sessionID ?? "")) remember(p);
     if (intent === revision && shown() && disposition === "kept" && deleted()) {
       guard.keepDeleted();
     }
+    let handoff: Promise<boolean> | undefined;
     if (intent === revision && shown()) {
-      // This captured release was already accepted, and its metadata mutation
-      // succeeded. Consume only that owner's marks before guarded routing.
+      // View release keeps drafts. Only clear marks from the departing view.
       guard.clear();
       const next = returnTo ?? entry.parentID ?? remaining;
       if (next) {
-        navigate({ sidecarId: target.sidecarId, sessionID: next }, "replace");
-        if (pendingRoute) await pendingRoute.completion.promise;
-      } else projectPage(p, "replace");
+        if (
+          !navigate({ sidecarId: target.sidecarId, sessionID: next }, "replace")
+        ) {
+          return releaseFeedback(blocked, changedRelease, target);
+        }
+        handoff = pendingRoute?.completion.promise;
+      } else if (!projectPage(p, "replace")) {
+        return releaseFeedback(blocked, changedRelease, target);
+      }
     }
     composers.update((state) => {
       state.opened = state.opened.filter((key) => !keys.includes(key));
     });
     for (const id of ids) model.close(id);
+    // A close changes the local view first. The separate D91 opened flag is
+    // durable; its receipt (or failure) must not hold or restore the old view.
+    if (disposition === "kept" && !deleted()) await setOpened(target, false);
+    if (
+      disposition === "kept" && membership?.kind === "assigned" &&
+      membership.rootID === target.sessionID
+    ) {
+      const task = findTask(p, membership.taskID);
+      if (task && !task.closed && task.sessions.includes(target.sessionID)) {
+        const title =
+          wasShown || states.get(entityKey("session", entry.id))?.opened
+            ? `Closed the view of "${entry.title}"`
+            : `The view of "${entry.title}" is closed`;
+        o.reportOperation?.(operationNotice("info", title, {
+          facts: {
+            target,
+            reason:
+              `The session is still in "${task.name}". Use Move to task... to move it.`,
+          },
+          taskID: task.id,
+        }));
+      }
+    }
+    await handoff;
     return true;
   };
   return {
@@ -1455,12 +1543,18 @@ export function createShellNavigation(o: {
           Number(a.id === active) - Number(b.id === active)
         )
       ) {
-        if (intent !== revision) return false;
+        if (intent !== revision) {
+          return releaseFeedback(
+            "Stopped closing nested sessions",
+            changedRelease,
+            { sidecarId, sessionID },
+          );
+        }
         const target = { sidecarId, sessionID: id };
-        if (
-          actions.eligibility(target).close &&
-          !await releaseSession(target, "kept", sessionID)
-        ) return false;
+        if (actions.eligibility(target).close) {
+          const released = await releaseSession(target, "kept", sessionID);
+          if (!released) return released;
+        }
       }
       return true;
     },
@@ -1511,6 +1605,7 @@ export function createShellNavigation(o: {
     },
     async removeServer(id) {
       const revisionAtInvocation = revision;
+      const target = { sidecarId: id }, blocked = "Server not removed";
       const keys = () => {
         const selected = session.state.selection;
         const keys = o.drafts.serverKeys(id);
@@ -1524,8 +1619,19 @@ export function createShellNavigation(o: {
         keys,
         message: "Discard your unsent input before removing this server?",
       });
-      if (!discard || revisionAtInvocation !== revision || !discard.current()) {
-        return false;
+      if (!discard) {
+        return releaseFeedback(
+          blocked,
+          "Your unsent input was kept.",
+          target,
+          "info",
+        );
+      }
+      if (revisionAtInvocation !== revision) {
+        return releaseFeedback(blocked, changedRelease, target);
+      }
+      if (!discard.current()) {
+        return releaseFeedback(blocked, changedDrafts, target);
       }
       // Settings can supersede the pending lookup without changing the URL.
       const hash = navigation.current()?.hash ?? "";
@@ -1536,7 +1642,7 @@ export function createShellNavigation(o: {
           store.state.project?.sidecarId === id) &&
         !navigation.open("", "replace")
       ) {
-        return false;
+        return releaseFeedback(blocked, changedRelease, target);
       }
       resources.remove(id);
       discard.discard();
