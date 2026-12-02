@@ -49,6 +49,7 @@ import {
   WorkPanel,
 } from "@otk/client";
 import {
+  disclosureLayoutField,
   projectLayoutKey,
   type SessionTreeKind,
   treeLayoutKey,
@@ -165,6 +166,10 @@ export function createShellState(
       ),
     save: ({ scope: sidecarId, id }, open) =>
       resources.treeCollapse({ sidecarId, kind, id }, !open),
+    status: ({ scope: sidecarId, id }) =>
+      resources.disclosureStatus(
+        disclosureLayoutField({ sidecarId, kind, id }),
+      ),
   });
   const programKey = ({ scope, id }: { scope: string; id: string }) =>
     `otk.disclosure.program:${JSON.stringify([scope, id])}`;
@@ -204,6 +209,10 @@ export function createShellState(
           ),
         save: ({ scope: sidecarId, id: directory }, open) =>
           resources.projectCollapse({ sidecarId, directory }, !open),
+        status: ({ scope: sidecarId, id: directory }) =>
+          resources.disclosureStatus(
+            disclosureLayoutField({ sidecarId, directory }),
+          ),
       },
       program: {
         read: (identity) => {
@@ -217,7 +226,8 @@ export function createShellState(
       },
       discovered: {
         read: () => expanded(layout().discoveredCollapsed),
-        save: (_, open) => resources.layout({ discoveredCollapsed: !open }),
+        save: (_, open) => resources.discoveredCollapse(!open),
+        status: () => resources.disclosureStatus("discoveredCollapsed"),
       },
     },
   });

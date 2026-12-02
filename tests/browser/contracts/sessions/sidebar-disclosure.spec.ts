@@ -411,6 +411,47 @@ test.describe("sidebar branch topology cases", () => {
 
 test.describe("discovered disclosure", () => {
   test.use({ profile: "contract-sessions-catalog" });
+  test("projects.discovered-reloads-latest-unconfirmed-choice", {
+    tag: ["@sessions", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    const frames = await wire(page);
+    await state.product("layout.patch", { discoveredCollapsed: true });
+    await page.goto(state.url);
+    const header = page.getByRole("button", { name: /Discovered projects/ });
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    let beforeReload = true;
+    frames.hold((frame, request) =>
+      beforeReload && (frame.t === "prefs" ||
+        (frame.t === "request.result" && request?.method === "layout.patch" &&
+          request.params?.discoveredCollapsed === false))
+    );
+    await header.click();
+    await expect(header).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(() =>
+      frames.held.some(({ request }) =>
+        request?.params?.discoveredCollapsed === false
+      )
+    ).toBe(true);
+    await header.click();
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    const closingSaves = () =>
+      frames.sent.filter(({ frame }) =>
+        frame.t === "request" && frame.method === "layout.patch" &&
+        frame.params?.discoveredCollapsed === true
+      ).length;
+    expect(closingSaves()).toBe(0);
+    expect(
+      (await state.product("prefs.get", {})).shellLayout.discoveredCollapsed,
+    ).toBe(false);
+    beforeReload = false;
+    await page.reload();
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    await expect.poll(closingSaves).toBe(1);
+    await expect.poll(async () =>
+      (await state.product("prefs.get", {})).shellLayout.discoveredCollapsed
+    ).toBe(true);
+  });
+
   test("projects.discovered-immediate-intent-and-shared-count-meta", {
     tag: ["@sessions", "@contracts"],
   }, async ({ isolatedState: state, page }) => {
