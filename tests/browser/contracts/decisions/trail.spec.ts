@@ -2,6 +2,7 @@
 import type { Locator } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { wire } from "../../fixtures/wire.ts";
 import { cssLength } from "../../pages/css-length.ts";
 import { subagents } from "../../pages/crumbs.ts";
 import { viewByUrl } from "../../pages/sessions.ts";
@@ -91,14 +92,32 @@ test("decisions.D67-D66-D3-ancestry-only-and-one-composer-subagent-inventory", {
     name: "Breadcrumb verification",
     sessions: [root],
   });
-  const trail = page.locator(".otk-task-crumbs"),
+  const taskRow = page.locator(".otk-task-crumbs"),
+    trail = taskRow.locator(".otk-trail"),
     fit = trail.locator("[data-fit-mode]");
   const breadcrumbRow = page.locator(".otk-breadcrumb-row");
   const crumb = (id: string) => trail.locator(`[data-crumb="${id}"]`);
-  const ids = () =>
-    trail.locator("[data-crumb]").evaluateAll((nodes) =>
+  const crumbIDs = (scope: Locator) =>
+    scope.locator("[data-crumb]").evaluateAll((nodes) =>
       nodes.map((node) => node.getAttribute("data-crumb"))
     );
+  const ids = () => crumbIDs(trail);
+  const openedIDs = [child, "tstv1-trail-blocked", "tstv1-trail-cont-1", deep];
+  const frames = await wire(page);
+  const wireCursor = () => ({
+    sent: frames.sent.length,
+    received: frames.received.length,
+  });
+  const expectOpenSaved = (id: string, since: ReturnType<typeof wireCursor>) =>
+    expect.poll(() =>
+      frames.sent.slice(since.sent).some(({ frame }) =>
+        frame.method === "sessions.opened" && frame.params?.sessionID === id &&
+        frame.params.opened === true &&
+        frames.received.slice(since.received).some((reply) =>
+          reply.t === "request.result" && reply.ref?.key === frame.ref?.key
+        )
+      )
+    ).toBe(true);
   const shot = (name: string, theme: string) =>
     page.screenshot({
       path: process.env.OTK_TRAIL_SCREENSHOTS
@@ -124,10 +143,11 @@ test("decisions.D67-D66-D3-ancestry-only-and-one-composer-subagent-inventory", {
     await page.setViewportSize({ width: 1920, height: 1000 });
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
     await expect.poll(ids).toEqual([root]);
+    await expect.poll(() => crumbIDs(taskRow)).toEqual([root]);
     await expect(trail.locator(`[data-crumb="${root}"]`)).toHaveText(
       "comm#ark | main",
     );
-    await expect(trail.locator(".otk-folded-crumbs,.otk-trail-menu"))
+    await expect(taskRow.locator(".otk-folded-crumbs,.otk-trail-menu"))
       .toHaveCount(0);
     await page.mouse.move(0, 999);
     await expectPlainTrail(breadcrumbRow);
@@ -153,9 +173,9 @@ test("decisions.D67-D66-D3-ancestry-only-and-one-composer-subagent-inventory", {
     await control.click();
     const menu = page.getByRole("menu", { name: "Subagents", exact: true });
     await expect(menu.locator("[data-subagent]")).toHaveCount(4);
-    for (
-      const id of [child, "tstv1-trail-blocked", "tstv1-trail-cont-1", deep]
-    ) await expect(menu.locator(`[data-subagent="${id}"]`)).toBeVisible();
+    for (const id of openedIDs) {
+      await expect(menu.locator(`[data-subagent="${id}"]`)).toBeVisible();
+    }
     for (let n = 0; n < 60; n++) {
       if (n !== 1) {
         await expect(menu.locator(`[data-subagent="tstv1-trail-cont-${n}"]`))
@@ -189,12 +209,12 @@ test("decisions.D67-D66-D3-ancestry-only-and-one-composer-subagent-inventory", {
       )
     ).toBe(true);
     await shot("subagents-open", name);
-    for (
-      const id of [child, "tstv1-trail-blocked", "tstv1-trail-cont-1", deep]
-    ) {
+    for (const id of openedIDs) {
+      const since = wireCursor();
       await menu.locator(`[data-subagent="${id}"] .otk-subagent-name`).click();
       await expect(page).toHaveURL(new RegExp(`${id}$`));
       await expect.poll(async () => (await ids()).at(-1)).toBe(id);
+      await expectOpenSaved(id, since);
       await expect(control).toHaveAccessibleName(
         id === child || id === "tstv1-trail-blocked"
           ? "Subagents: 1 needs you, 1 finished, 2 running"
@@ -209,12 +229,31 @@ test("decisions.D67-D66-D3-ancestry-only-and-one-composer-subagent-inventory", {
         await expect(menu.locator("[data-subagent]")).toHaveCount(4);
       }
     }
+    await page.setViewportSize({ width: 1920, height: 1000 });
+    await expect.poll(ids).toEqual([root, child, deep]);
+    await expect.poll(() => crumbIDs(taskRow)).toEqual([
+      root,
+      child,
+      deep,
+      "tstv1-trail-blocked",
+      "tstv1-trail-cont-1",
+    ]);
+    const since = wireCursor();
     await menu.locator(`[data-subagent="${child}"] .otk-subagent-name`).click();
     await expect(page).toHaveURL(new RegExp(`${child}$`));
+    await expectOpenSaved(child, since);
     await expect.poll(ids).toEqual([root, child]);
-    await trail.locator(`[data-crumb="${root}"]`).click();
+    await expect.poll(() => crumbIDs(taskRow)).toEqual([root, ...openedIDs]);
+    await crumb(root).click();
     await expect(page).toHaveURL(new RegExp(`${root}$`));
     await expect.poll(ids).toEqual([root]);
+    await expect.poll(() => crumbIDs(taskRow)).toEqual([root, ...openedIDs]);
+    // Restore the unopened fixture for the geometry probe and next theme.
+    for (const sessionID of openedIDs) {
+      await state.product("sessions.opened", { sessionID, opened: false });
+    }
+    await page.reload();
+    await expect.poll(() => crumbIDs(taskRow)).toEqual([root]);
     await viewByUrl(state, page, deep);
     await page.setViewportSize({ width: 1920, height: 1000 });
     await expect.poll(ids).toEqual([root, child, deep]);
@@ -235,7 +274,7 @@ test("decisions.D67-D66-D3-ancestry-only-and-one-composer-subagent-inventory", {
           (titleBox.y + titleBox.height / 2),
       )).toBeLessThanOrEqual(1);
     }
-    await expect(trail.locator("[data-crumb][aria-current]")).toHaveCount(1);
+    await expect(taskRow.locator("[data-crumb][aria-current]")).toHaveCount(1);
     await expect(crumb(deep)).toHaveAttribute("aria-current", "page");
     await expect(crumb(deep)).toHaveCSS("font-weight", "500");
     const ancestorColor = await crumb(root).evaluate((el) =>
@@ -283,8 +322,12 @@ test("decisions.D67-D66-D3-ancestry-only-and-one-composer-subagent-inventory", {
       )
     ).toBe(true);
     await shot("deep-narrow", name);
-    await trail.locator(`[data-crumb="${child}"]`).click();
+    const beforeClick = wireCursor();
+    await crumb(child).click();
     await expect.poll(ids).toEqual([root, child]);
+    // Clicking the ancestry link explicitly opens the child again.
+    await expectOpenSaved(child, beforeClick);
+    await state.product("sessions.opened", { sessionID: child, opened: false });
     await viewByUrl(state, page, deep);
     await page.reload();
     await expect.poll(ids).toEqual([root, child, deep]);

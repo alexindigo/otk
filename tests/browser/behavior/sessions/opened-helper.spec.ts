@@ -3,9 +3,10 @@ import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { seed } from "../../pages/attention.ts";
 import {
+  crumbRow,
   subagent,
   subagentLamp,
   subagentRows,
@@ -120,6 +121,192 @@ test("sessions.explicit-open-of-restored-helper-survives-finish", tags, async ({
   await expect(page.getByRole("region", { name: "Transcript", exact: true }))
     .toContainText("The helper finished its checks.");
   await expect(pill).toHaveAccessibleName("Subagents: 1 opened");
+});
+
+test("sessions.opened-helpers-are-ordered-crumbs-until-closed", tags, async ({
+  isolatedState: state,
+  browser,
+  page,
+}, info) => {
+  const firstDay = Date.now();
+  const parent = await seed(state, "Review plan");
+  // Open in the opposite order to creation, including a nested helper.
+  const second = await seed(state, "Check inputs", parent.nativeID);
+  const first = await seed(state, "Check outputs", second.nativeID);
+  await state.product("prefs.set", { key: "notify.toast", value: false });
+  await state.product("tasks.create", {
+    name: "Review",
+    directory: state.directory,
+    sessions: [parent.id],
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+  await state.product("prefs.set", { key: "animationsOff", value: true });
+  await page.clock.setFixedTime(firstDay);
+  const frames = await wire(page);
+  await openSession(state, page, parent.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+  const parentURL = page.url();
+  const holdOpenMarks = () =>
+    frames.hold((frame, request) =>
+      frame.t === "inbox.patch" || frame.t === "inbox.snapshot" ||
+      frame.t === "inbox.opened" ||
+      frame.t === "request.result" && request?.method === "sessions.opened"
+    );
+  const button = (p: Page, name: string) =>
+    crumbRow(p).getByRole("button", { name, exact: true });
+  const taskRow = (p: Page) =>
+    crumbRow(p).getByRole("navigation", { name: "Task sessions" });
+  const rowIDs = (p: Page) =>
+    taskRow(p).locator("[data-crumb]").evaluateAll((controls) =>
+      controls.map((control) => control.getAttribute("data-crumb"))
+    );
+  const expectOrder = async (p: Page) => {
+    await expect.poll(() => rowIDs(p))
+      .toEqual([parent.id, first.id, second.id]);
+    await expect.poll(() =>
+      taskRow(p).locator("button[aria-label], a[aria-label]").evaluateAll(
+        (els) => els.map((el) => el.getAttribute("aria-label")),
+      )
+    ).toEqual(["Review plan", "Check outputs", "Check inputs"]);
+  };
+
+  for (const helper of [first, second]) {
+    const work = await state.queue(["The review is complete."], "held");
+    try {
+      await prompt(
+        state,
+        helper.id,
+        helper === first ? "Review the outputs." : "Review the inputs.",
+      );
+      await subagents(page).click();
+      await expect(subagent(page, helper.id)).toBeVisible();
+      holdOpenMarks();
+      await subagent(page, helper.id).locator(".otk-subagent-name").click();
+      await expect(taskCrumb(page, helper.id)).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      await expect(taskCrumb(page, helper.id)).toHaveCount(1);
+      await taskCrumb(page, parent.id).click();
+      await expect(
+        button(page, helper === first ? "Check outputs" : "Check inputs"),
+      ).toBeVisible();
+      await expect.poll(() =>
+        frames.held.some(({ frame, request }) =>
+          frame.t === "request.result" &&
+          request?.method === "sessions.opened" &&
+          request.params?.sessionID === helper.id
+        )
+      ).toBe(true);
+    } finally {
+      frames.release();
+      await state.release(work.gate);
+    }
+  }
+
+  await expectOrder(page);
+  await page.reload();
+  await expectOrder(page);
+  await page.close();
+  await state.controller.call("restart", {
+    lease: state.lease.lease,
+    target: "sidecar",
+  });
+  const cold = await (await state.newContext(browser, {
+    viewport: { width: 1440, height: 900 },
+  })).newPage();
+  await cold.clock.setFixedTime(firstDay + 86_400_000);
+  const after = await wire(cold);
+  await cold.goto(parentURL);
+  await expectOrder(cold);
+  await expect(cold.locator("html")).toHaveAttribute(
+    "data-otk-theme",
+    "otk-dark",
+  );
+  await cold.mouse.move(0, 0);
+  await cold.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise<void>((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => done()))
+    );
+  });
+  await cold.screenshot({
+    path: info.outputPath("opened-helper-crumbs-dark.png"),
+    animations: "disabled",
+    caret: "hide",
+  });
+  await button(cold, "Check outputs").click();
+  await expect(taskCrumb(cold, first.id)).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(taskCrumb(cold, first.id)).toHaveCount(1);
+  // Both helpers are opened. D67 wins over their opposite Open order here.
+  const ancestry = taskRow(cold).locator(".otk-trail [data-crumb]");
+  await expect.poll(() =>
+    ancestry.evaluateAll((controls) =>
+      controls.map((control) => [
+        control.tagName,
+        control.getAttribute("data-crumb"),
+        control.getAttribute("data-depth"),
+      ])
+    )
+  ).toEqual([
+    ["A", parent.id, "0"],
+    ["A", second.id, "1"],
+    ["A", first.id, "2"],
+  ]);
+  await expect.poll(() => rowIDs(cold))
+    .toEqual([parent.id, second.id, first.id]);
+  for (const { id } of [parent, second, first]) {
+    await expect(taskCrumb(cold, id)).toHaveAttribute(
+      "href",
+      new RegExp(`${id}$`),
+    );
+  }
+  await taskCrumb(cold, parent.id).focus();
+  await cold.keyboard.press("Tab");
+  await expect(taskCrumb(cold, second.id)).toBeFocused();
+  await cold.keyboard.press("Tab");
+  await expect(taskCrumb(cold, first.id)).toBeFocused();
+  const transcript = cold.getByRole("region", { name: "Transcript" });
+  await expect(transcript).toContainText("Review the outputs.");
+  await expect(transcript).toContainText("The review is complete.");
+  await expect(taskCrumb(cold, first.id).locator(".otk-status-light"))
+    .toHaveAttribute("data-state", "none");
+  await taskCrumb(cold, parent.id).click();
+  await expect(taskCrumb(cold, parent.id)).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expectOrder(cold);
+  after.hold((frame, request) =>
+    frame.t === "inbox.patch" || frame.t === "inbox.snapshot" ||
+    frame.t === "inbox.opened" ||
+    frame.t === "request.result" && request?.method === "sessions.opened" &&
+      request.params?.sessionID === first.id && request.params.opened === false
+  );
+  try {
+    await button(cold, "Check outputs").click({ button: "right" });
+    await cold.getByRole("menuitem", { name: "Close session", exact: true })
+      .click();
+    await expect(taskCrumb(cold, parent.id)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(button(cold, "Check outputs")).toHaveCount(0);
+    await expect.poll(() =>
+      after.held.some(({ request }) => request?.params?.opened === false)
+    ).toBe(true);
+  } finally {
+    after.release();
+  }
+  await cold.reload();
+  await expect(button(cold, "Check inputs")).toBeVisible();
+  await expect(button(cold, "Check outputs")).toHaveCount(0);
 });
 
 test(
