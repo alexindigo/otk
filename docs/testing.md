@@ -131,6 +131,12 @@ are not permissions. An unused declaration, a single undeclared pixel, an
 undeclared PNG rewrite or a candidate PNG not matching its capture fails the
 gate. The frame remainder is always checked and cannot be declared.
 
+Each `scene@width` is its own Playwright test with the same 65 s timeout. The
+project runs with one worker at a time and no retries. Each worker reuses its
+profile's server and browser; each frame gets a fresh context. `outcomes.json`
+records per-test timings, and `visual.json` still accounts for the full frame
+inventory in one receipt. A missing, duplicate or failed frame blocks the run.
+
 In the assigned DigitalOcean guest, sync the draft with unchanged `ride` goldens
 and run
 `OTK_VISUAL_DRAFT_INTENT=tests/browser/visual/intents/<id>.json

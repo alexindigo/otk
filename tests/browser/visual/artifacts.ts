@@ -116,7 +116,6 @@ function encode(frame: Frame) {
 }
 
 export async function visualRun(
-  info: TestInfo,
   renderer: Record<string, string>,
 ) {
   if (!root) throw new Error("Visual captures need the test:visual runner");
@@ -210,19 +209,24 @@ export async function visualRun(
       );
     }
   }
-  const start = performance.now();
-  const entries: Record<string, unknown> = Object.create(null);
-  const failures: Record<string, string> = Object.create(null);
   const out = join(root, "visual");
   await mkdir(out, { recursive: true });
-  const artifact = async (name: string, bytes: Uint8Array) => {
-    const path = join(out, `${name}.png`);
-    await writeFile(path, bytes);
-    await info.attach(name, { path, contentType: "image/png" });
-    return relative(root, path);
+  const receipt = {
+    schema: 1,
+    stage: "visual-canonical",
+    mode: exportOnly ? "export-only" : input?.mode ?? "focused",
+    scope: input?.scope ?? null,
+    intent,
+    base: input?.base ?? null,
+    candidate: input?.candidate ?? null,
+    tracked: input?.tracked ?? null,
+    tree: process.env.OTK_TEST_TREE,
+    web: process.env.OTK_VISUAL_WEB,
+    renderer,
   };
   return {
     async capture(
+      info: TestInfo,
       scene: string,
       width: number,
       bytes: Buffer,
@@ -232,9 +236,16 @@ export async function visualRun(
     ) {
       const begin = performance.now();
       const key = frameKey(scene, width);
-      if (!frameKeys.includes(key) || Object.hasOwn(entries, key)) {
+      if (!frameKeys.includes(key) || info.title !== key) {
         throw new Error(`Unexpected capture ${key}`);
       }
+      const failures: Record<string, string> = Object.create(null);
+      const artifact = async (name: string, bytes: Uint8Array) => {
+        const path = join(out, `${name}.png`);
+        await writeFile(path, bytes);
+        await info.attach(name, { path, contentType: "image/png" });
+        return relative(root, path);
+      };
       const frame = decode(bytes, width, registry.height);
       const row = {
         expected: [...expected.get(key) ?? []],
@@ -246,13 +257,22 @@ export async function visualRun(
         renderMs,
         compareMs: 0,
       };
-      entries[key] = row;
       const error = (region: string, reason: string) =>
         failures[`visual:${key}:${region}`] = reason;
+      const finish = async () => {
+        await writeFile(
+          join(out, `${key}.json`),
+          JSON.stringify({ receipt, entry: row, failures }),
+          { flag: "wx" },
+        );
+        if (Object.keys(failures).length) {
+          throw new Error(`Visual check failed: ${JSON.stringify(failures)}`);
+        }
+      };
       if (readiness) {
         error("readiness", String(readiness));
         row.pngs.after = await artifact(`${key}-readiness`, bytes);
-        return;
+        return await finish();
       }
       const regions = registry.frames[key] ?? {};
       if (Object.hasOwn(registry.frames, key)) {
@@ -351,39 +371,7 @@ export async function visualRun(
         }
       }
       row.compareMs = performance.now() - begin;
-    },
-    async finish() {
-      const complete = exactKeys(Object.keys(entries), frameKeys);
-      const receipt = {
-        schema: 1,
-        stage: "visual-canonical",
-        mode: exportOnly ? "export-only" : input?.mode ?? "focused",
-        scope: input?.scope ?? null,
-        intent,
-        base: input?.base ?? null,
-        candidate: input?.candidate ?? null,
-        tracked: input?.tracked ?? null,
-        tree: process.env.OTK_TEST_TREE,
-        web: process.env.OTK_VISUAL_WEB,
-        renderer,
-        entries,
-        failures,
-        complete,
-        seconds: (performance.now() - start) / 1000,
-      };
-      const path = join(root, "visual.json");
-      await writeFile(path, JSON.stringify(receipt, null, 2));
-      await info.attach("visual-receipt", {
-        path,
-        contentType: "application/json",
-      });
-      if (!complete || Object.keys(failures).length) {
-        throw new Error(
-          `Visual check ${complete ? "failed" : "incomplete"}: ${
-            JSON.stringify(failures)
-          }`,
-        );
-      }
+      await finish();
     },
   };
 }
