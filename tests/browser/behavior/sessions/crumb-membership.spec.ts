@@ -2,7 +2,12 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
-import { subagent, subagents } from "../../pages/crumbs.ts";
+import {
+  crumbRow,
+  subagent,
+  subagents,
+  taskCrumb,
+} from "../../pages/crumbs.ts";
 import { activity, sessionContext } from "../../pages/sessions.ts";
 
 test.use({ profile: "contract-sessions-tabs" });
@@ -65,8 +70,9 @@ test(
       name: "Parent task refreshed",
     });
     await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+    const helper = taskCrumb(page, child);
+    await expect(helper).toHaveCount(0);
     for (let n = 0; n < 3; n++) {
-      await expect(page.locator(`[data-crumb="${child}"]`)).toHaveCount(0);
       await subagents(page).click();
       await subagent(page, child).locator(".otk-subagent-name").click();
       await expect(page.locator(`[data-crumb="${child}"]`)).toHaveAttribute(
@@ -76,6 +82,18 @@ test(
       await expect(page.locator(`[data-tab="${parentTask.id}"]`))
         .toHaveAttribute("aria-selected", "true");
       await page.locator(`[data-crumb="${root}"]`).click();
+      // D101 retains the explicit Open after returning to the root.
+      await expect(taskCrumb(page, root)).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      await expect(helper).toHaveCount(1);
+      await expect(helper).toBeVisible();
+      await expect.poll(() =>
+        crumbRow(page).locator("[data-crumb]").evaluateAll((crumbs) =>
+          crumbs.map((crumb) => crumb.getAttribute("data-crumb"))
+        )
+      ).toEqual([root, child]);
       await expect(page.locator(`[data-tab="${parentTask.id}"]`))
         .toHaveAttribute("aria-selected", "true");
       expect(await membership()).toEqual(before);

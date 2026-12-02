@@ -170,6 +170,9 @@ export default function TaskMembers(props: {
                       class="otk-task-member-control"
                       action={props.openAction(row().id)}
                       label={row().title}
+                      attributes={{
+                        "data-crumb": row().helper ? row().id : undefined,
+                      }}
                       tooltip={`Session ${row().title} - switch to this session in this task.`}
                       ref={contextTarget(() => props.target(row().id))}
                     >

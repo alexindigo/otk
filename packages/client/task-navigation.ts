@@ -7,9 +7,11 @@ import {
   type TaskRecord,
 } from "@otk/protocol";
 import type { EntityStateStore } from "./entity-state.ts";
+import type { OpenedMark } from "./inbox.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
 import { sessionTitle } from "./session-title.ts";
 import { createState, type StateFactory } from "./state.ts";
+import type { TrailModel } from "./task-breadcrumbs.ts";
 
 export type TaskLocation =
   & ProjectSelection
@@ -36,6 +38,7 @@ export function sessionCreationOffer(
 }
 export interface TaskMember {
   id: string;
+  helper?: true;
   title: string;
   lamp: EntityLamp;
   dependencies?: number;
@@ -64,7 +67,8 @@ export interface TaskNavigationView {
   pending?: PendingTaskMember;
 }
 export interface TaskNavigation {
-  current(): TaskNavigationView;
+  /** Task chrome supplies the D67 path owned by its tabs model. */
+  current(activePath?: TrailModel["path"]): TaskNavigationView;
   follow(): TaskLocation | undefined;
   accept(location?: TaskLocation): void;
   waiting(value?: PendingTaskMember): void;
@@ -78,13 +82,14 @@ export function createTaskNavigation(
       | { title: string; hierarchy?: Pick<SessionHierarchyNode, "rootID"> }
       | undefined;
     entities(project: ProjectSelection): EntityStateStore;
+    opened?(project: ProjectSelection): ReadonlyMap<string, OpenedMark>;
   },
 ): TaskNavigation {
   const route = factory<
     { location?: TaskLocation; waiting?: PendingTaskMember }
   >({});
   const follow = () => route.state.location;
-  const current = (): TaskNavigationView => {
+  const current = (activePath: TrailModel["path"] = []): TaskNavigationView => {
     const location = follow();
     const waiting = route.state.waiting;
     const pending =
@@ -122,25 +127,48 @@ export function createTaskNavigation(
       (task.sessions.includes(routeID)
         ? routeID
         : entry(routeID)?.hierarchy?.rootID);
+    const rooted = new Map<string, (OpenedMark & { id: string })[]>(
+      task.sessions.map((id) => [id, []]),
+    );
+    const opened = sources?.opened?.(location) ?? new Map(
+      [...entities?.values() ?? []].flatMap((value) =>
+        value.kind === "session" && value.opened
+          ? [[value.id, { openedAt: value.openedAt } satisfies OpenedMark]]
+          : []
+      ),
+    );
+    // The selected root's outlet already renders the entire D67 path.
+    const onPath = new Set(activePath.map(({ id }) => id));
+    for (const [id, mark] of opened) {
+      if (onPath.has(id)) continue;
+      const owner = entry(id)?.hierarchy?.rootID;
+      if (owner && id !== owner) rooted.get(owner)?.push({ id, ...mark });
+    }
+    const member = (id: string, helper = false): TaskMember => {
+      // Retain last-known attention for fitting across a disconnected gap;
+      // do not paint a live lamp while the replica is stale.
+      const entity = entities?.get(entityKey("session", id));
+      return {
+        id,
+        ...(helper ? { helper: true } : {}),
+        title: sessionTitle(id, entry(id)?.title),
+        lamp: { state: stale ? "none" : entity?.state ?? "none" },
+        dependencies: stale ? undefined : entity?.dependencies,
+        required: entityRequiresVisibility(entity),
+      };
+    };
+    const members = task.sessions.flatMap((id) => [
+      member(id),
+      ...rooted.get(id)!.sort((a, b) =>
+        (a.pendingOrder ?? 0) - (b.pendingOrder ?? 0) ||
+        (a.openedAt ?? -1) - (b.openedAt ?? -1) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      ).map(({ id }) => member(id, true)),
+    ]);
     return {
       task,
-      members: [
-        ...task.sessions.map((id) => {
-          // Retain last-known attention for fitting across a disconnected gap;
-          // do not paint a live lamp while the replica is stale.
-          const entity = entities?.get(entityKey("session", id));
-          return {
-            id,
-            title: sessionTitle(id, entry(id)?.title),
-            lamp: { state: stale ? "none" as const : entity?.state ?? "none" },
-            dependencies: stale ? undefined : entity?.dependencies,
-            required: entityRequiresVisibility(entity),
-          };
-        }),
-        ...pendingRow,
-      ],
-      selected: pending?.id ??
-        (root && task.sessions.includes(root) ? root : undefined),
+      members: [...members, ...pendingRow],
+      selected: pending?.id ?? (root && rooted.has(root) ? root : undefined),
       follow: location,
       pending,
     };
