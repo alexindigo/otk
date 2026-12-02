@@ -8,11 +8,14 @@ import {
   type WebSocketRoute,
 } from "@playwright/test";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
-import type { TestState } from "../fixtures/test-state.ts";
+import { finishState, TestState } from "../fixtures/test-state.ts";
+import { Controller } from "../fixtures/protocol.ts";
+import type { TestLease } from "../../support/fixture-control.ts";
 import { crumbRow, taskCrumb } from "../pages/crumbs.ts";
 import { promptBox } from "../support/prompt.ts";
 import { registry, visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
+import { desktopScenes } from "./desktop.ts";
 
 test.use({ profile: "contract-visual-canon" });
 const parent = "tstv1-otk", child = "tstv1-canonical-child";
@@ -22,8 +25,12 @@ const picker = (page: Page) => prompt(page).locator(".otk-model-picker");
 const toast = (page: Page) => page.locator('[data-note="server/local"]');
 const transcript = (page: Page) =>
   page.getByRole("region", { name: "Transcript", exact: true });
-const steer = (page: Page) =>
-  page.getByRole("button", { name: "Steer", exact: true });
+const stop = (page: Page) =>
+  prompt(page).getByRole("button").filter({
+    has: page.locator(".otk-stop-icon"),
+  });
+const runningReply = (page: Page) =>
+  page.locator('.otk-live-link[data-state="running"]');
 const settings = (page: Page) =>
   page.getByRole("region", { name: "Settings", exact: true });
 
@@ -111,7 +118,7 @@ async function settle(page: Page) {
 test(
   "visual.canonical",
   { tag: "@visual" },
-  async ({ browser, isolatedState: state }, info) => {
+  async ({ browser, context, isolatedState: state }, info) => {
     const run = await visualRun(info, renderer(browser.version()));
     for (const width of registry.widths) {
       await state.controller.call("scenario", {
@@ -261,7 +268,7 @@ test(
           (document.activeElement as HTMLElement | null)?.blur()
         );
         await shot("composer-idle", chrome, async () => {
-          await expect(steer(page)).toHaveCount(0);
+          await expect(runningReply(page)).toBeHidden();
           await expect(
             prompt(page).getByRole("button", { name: "Send", exact: true }),
           ).toBeVisible();
@@ -269,16 +276,18 @@ test(
         });
         await shot("composer-steer", chrome, async () => {
           await action(state, "hold");
+          await expect(stop(page)).toBeVisible();
+          await expect(runningReply(page)).toBeVisible();
           await promptBox(page).fill(
             "Keep the previous review and confirm the ordering.",
           );
-          await expect(steer(page)).toBeEnabled();
+          await expect(runningReply(page)).toBeVisible();
           await promptBox(page).blur();
         });
         await action(state, "release");
         await promptBox(page).fill("");
         await promptBox(page).blur();
-        await expect(steer(page)).toHaveCount(0);
+        await expect(runningReply(page)).toBeHidden();
         await shot(
           "task-crumbs",
           ["task-crumbs", "task-strip", "sidebar", "right-rail"],
@@ -430,6 +439,22 @@ test(
       } finally {
         await context.close();
       }
+    }
+    const controller = await new Controller("visual-desktop", "2.2.6").start(
+      "contract-visual-desktop",
+    );
+    try {
+      const lease = await controller.call<TestLease>("beginTest", {
+        identity: info.testId,
+      });
+      const desktop = new TestState(controller, lease, context);
+      try {
+        await desktopScenes(browser, desktop, run, settle);
+      } finally {
+        await finishState(desktop, info);
+      }
+    } finally {
+      await controller.stop();
     }
     await run.finish();
   },

@@ -1,7 +1,10 @@
 {
   "schema": 1,
   "height": 800,
-  "widths": [1280, 600],
+  "widths": [
+    1280,
+    600
+  ],
   "renderer": {
     "chromium": "156.0.8078.4",
     "platform": "linux",
@@ -19,109 +22,404 @@
     "sidebar",
     "toast-update",
     "question-dock",
-    "settings-rows"
+    "settings-rows",
+    "composer-model",
+    "composer-agent",
+    "composer-variant",
+    "composer-draft",
+    "transcript-reply",
+    "terminal-dock",
+    "panel-sessions",
+    "panel-timeline",
+    "panel-work-collapsed",
+    "panel-work-expanded",
+    "panel-images-yours",
+    "panel-images-agent",
+    "image-dialog",
+    "permission-dock",
+    "panel-activity",
+    "transcript-running",
+    "transcript-error",
+    "settings-programs",
+    "settings-execution",
+    "form-dock"
   ],
   "frames": {
     "composer-idle@1280": {
-      "composer-toolbar": [[380, 735, 720, 45]],
-      "composer-input": [[380, 679, 720, 56]],
-      "task-crumbs": [[248, 52, 984, 35]],
-      "sidebar": [[0, 0, 248, 800]],
-      "right-rail": [[1232, 0, 48, 800]]
+      "composer-toolbar": [
+        [380, 735, 720, 45]
+      ],
+      "composer-input": [
+        [380, 679, 720, 56]
+      ],
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ],
+      "sidebar": [
+        [0, 0, 248, 800]
+      ],
+      "right-rail": [
+        [1232, 0, 48, 800]
+      ]
     },
     "composer-steer@1280": {
-      "composer-toolbar": [[380, 735, 720, 45]],
-      "composer-input": [[380, 679, 720, 56]],
-      "task-crumbs": [[248, 52, 984, 35]],
-      "sidebar": [[0, 0, 248, 800]],
-      "right-rail": [[1232, 0, 48, 800]]
+      "composer-toolbar": [
+        [380, 735, 720, 45]
+      ],
+      "composer-input": [
+        [380, 679, 720, 56]
+      ],
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ],
+      "sidebar": [
+        [0, 0, 248, 800]
+      ],
+      "right-rail": [
+        [1232, 0, 48, 800]
+      ]
     },
     "model-picker@1280": {
-      "model-menu": [[477, 489, 388, 264]],
+      "model-menu": [
+        [477, 489, 388, 264]
+      ],
       "composer-toolbar": [
         [380, 735, 97, 45],
         [865, 735, 235, 45],
         [477, 753, 388, 27]
       ],
-      "task-crumbs": [[248, 52, 984, 35]],
-      "sidebar": [[0, 0, 248, 800]],
-      "right-rail": [[1232, 0, 48, 800]]
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ],
+      "sidebar": [
+        [0, 0, 248, 800]
+      ],
+      "right-rail": [
+        [1232, 0, 48, 800]
+      ]
     },
     "task-crumbs@1280": {
-      "task-crumbs": [[248, 52, 984, 35]],
-      "task-strip": [[248, 0, 984, 52]],
-      "sidebar": [[0, 0, 248, 800]],
-      "right-rail": [[1232, 0, 48, 800]]
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ],
+      "task-strip": [
+        [248, 0, 984, 52]
+      ],
+      "sidebar": [
+        [0, 0, 248, 800]
+      ],
+      "right-rail": [
+        [1232, 0, 48, 800]
+      ]
     },
     "sidebar@1280": {
-      "sidebar": [[0, 0, 248, 800]],
-      "sessions-panel": [[960, 0, 320, 800]],
-      "task-strip": [[248, 0, 712, 52]]
+      "sidebar": [
+        [0, 0, 248, 800]
+      ],
+      "sessions-panel": [
+        [960, 0, 320, 800]
+      ],
+      "task-strip": [
+        [248, 0, 712, 52]
+      ]
     },
     "toast-update@1280": {
-      "update-toast": [[888, 676, 392, 124]],
-      "composer-toolbar": [[380, 735, 508, 45]],
-      "sidebar": [[0, 0, 248, 800]],
-      "right-rail": [[1232, 0, 48, 676]]
+      "update-toast": [
+        [888, 676, 392, 124]
+      ],
+      "composer-toolbar": [
+        [380, 735, 508, 45]
+      ],
+      "sidebar": [
+        [0, 0, 248, 800]
+      ],
+      "right-rail": [
+        [1232, 0, 48, 676]
+      ]
     },
     "question-dock@1280": {
-      "question-dock": [[360, 508, 760, 284]],
-      "task-crumbs": [[248, 52, 984, 35]],
-      "right-rail": [[1232, 0, 48, 800]]
+      "question-dock": [
+        [360, 508, 760, 284]
+      ],
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ],
+      "right-rail": [
+        [1232, 0, 48, 800]
+      ]
     },
     "settings-rows@1280": {
-      "settings-header": [[248, 0, 984, 65]],
-      "settings-rows": [[260, 73, 960, 185]],
-      "sidebar": [[0, 0, 248, 800]],
-      "right-rail": [[1232, 0, 48, 800]]
+      "settings-header": [
+        [248, 0, 984, 65]
+      ],
+      "settings-rows": [
+        [260, 73, 960, 185]
+      ],
+      "sidebar": [
+        [0, 0, 248, 800]
+      ],
+      "right-rail": [
+        [1232, 0, 48, 800]
+      ]
     },
     "composer-idle@600": {
-      "composer-toolbar": [[80, 735, 440, 45]],
-      "composer-input": [[80, 679, 440, 56]],
-      "task-crumbs": [[48, 52, 504, 35]],
-      "sidebar": [[0, 0, 48, 800]],
-      "right-rail": [[552, 0, 48, 800]]
+      "composer-toolbar": [
+        [80, 735, 440, 45]
+      ],
+      "composer-input": [
+        [80, 679, 440, 56]
+      ],
+      "task-crumbs": [
+        [48, 52, 504, 35]
+      ],
+      "sidebar": [
+        [0, 0, 48, 800]
+      ],
+      "right-rail": [
+        [552, 0, 48, 800]
+      ]
     },
     "composer-steer@600": {
-      "composer-toolbar": [[80, 735, 440, 45]],
-      "composer-input": [[80, 679, 440, 56]],
-      "task-crumbs": [[48, 52, 504, 35]],
-      "sidebar": [[0, 0, 48, 800]],
-      "right-rail": [[552, 0, 48, 800]]
+      "composer-toolbar": [
+        [80, 735, 440, 45]
+      ],
+      "composer-input": [
+        [80, 679, 440, 56]
+      ],
+      "task-crumbs": [
+        [48, 52, 504, 35]
+      ],
+      "sidebar": [
+        [0, 0, 48, 800]
+      ],
+      "right-rail": [
+        [552, 0, 48, 800]
+      ]
     },
     "model-picker@600": {
-      "model-menu": [[177, 489, 388, 264]],
-      "composer-toolbar": [[80, 735, 97, 45], [177, 753, 343, 27]],
-      "task-crumbs": [[48, 52, 504, 35]],
-      "sidebar": [[0, 0, 48, 800]],
-      "right-rail": [[552, 0, 48, 489], [565, 489, 35, 264], [552, 753, 48, 47]]
+      "model-menu": [
+        [177, 489, 388, 264]
+      ],
+      "composer-toolbar": [
+        [80, 735, 97, 45],
+        [177, 753, 343, 27]
+      ],
+      "task-crumbs": [
+        [48, 52, 504, 35]
+      ],
+      "sidebar": [
+        [0, 0, 48, 800]
+      ],
+      "right-rail": [
+        [552, 0, 48, 489],
+        [565, 489, 35, 264],
+        [552, 753, 48, 47]
+      ]
     },
     "task-crumbs@600": {
-      "task-crumbs": [[200, 52, 352, 35]],
-      "task-strip": [[200, 0, 352, 52]],
-      "sidebar": [[0, 0, 200, 800]],
-      "right-rail": [[552, 0, 48, 800]]
+      "task-crumbs": [
+        [200, 52, 352, 35]
+      ],
+      "task-strip": [
+        [200, 0, 352, 52]
+      ],
+      "sidebar": [
+        [0, 0, 200, 800]
+      ],
+      "right-rail": [
+        [552, 0, 48, 800]
+      ]
     },
     "sidebar@600": {
-      "sidebar": [[0, 0, 48, 800]],
-      "sessions-panel": [[48, 0, 552, 800]]
+      "sidebar": [
+        [0, 0, 48, 800]
+      ],
+      "sessions-panel": [
+        [48, 0, 552, 800]
+      ]
     },
     "toast-update@600": {
-      "update-toast": [[208, 676, 392, 124]],
-      "composer-toolbar": [[80, 735, 128, 45]],
-      "sidebar": [[0, 0, 48, 800]],
-      "right-rail": [[552, 0, 48, 676]]
+      "update-toast": [
+        [208, 676, 392, 124]
+      ],
+      "composer-toolbar": [
+        [80, 735, 128, 45]
+      ],
+      "sidebar": [
+        [0, 0, 48, 800]
+      ],
+      "right-rail": [
+        [552, 0, 48, 676]
+      ]
     },
     "question-dock@600": {
-      "question-dock": [[60, 508, 480, 284]],
-      "task-crumbs": [[48, 52, 504, 35]],
-      "right-rail": [[552, 0, 48, 800]]
+      "question-dock": [
+        [60, 508, 480, 284]
+      ],
+      "task-crumbs": [
+        [48, 52, 504, 35]
+      ],
+      "right-rail": [
+        [552, 0, 48, 800]
+      ]
     },
     "settings-rows@600": {
-      "settings-header": [[48, 0, 504, 65]],
-      "settings-rows": [[60, 73, 480, 205]],
-      "sidebar": [[0, 0, 48, 800]],
-      "right-rail": [[552, 0, 48, 800]]
+      "settings-header": [
+        [48, 0, 504, 65]
+      ],
+      "settings-rows": [
+        [60, 73, 480, 205]
+      ],
+      "sidebar": [
+        [0, 0, 48, 800]
+      ],
+      "right-rail": [
+        [552, 0, 48, 800]
+      ]
+    },
+    "composer-model@1280": {
+      "composer-toolbar": [
+        [372, 753, 736, 28],
+        [372, 735, 105, 18],
+        [865, 735, 243, 18]
+      ],
+      "model-menu": [
+        [477, 413, 388, 340]
+      ],
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ]
+    },
+    "composer-agent@1280": {
+      "composer-toolbar": [
+        [372, 753, 736, 28],
+        [372, 735, 37, 18],
+        [797, 735, 311, 18]
+      ],
+      "agent-menu": [
+        [409, 467, 388, 286]
+      ],
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ]
+    },
+    "composer-variant@1280": {
+      "composer-toolbar": [
+        [372, 753, 736, 28],
+        [372, 735, 263, 18],
+        [1023, 735, 85, 18]
+      ],
+      "variant-menu": [
+        [635, 535, 388, 218]
+      ],
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ]
+    },
+    "composer-draft@1280": {
+      "composer-toolbar": [
+        [372, 735, 736, 46]
+      ],
+      "composer-input": [
+        [372, 633, 736, 102]
+      ],
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ]
+    },
+    "transcript-reply@1280": {
+      "transcript": [
+        [248, 110, 984, 480]
+      ],
+      "task-crumbs": [
+        [248, 52, 984, 35]
+      ],
+      "composer-toolbar": [
+        [372, 735, 736, 46]
+      ],
+      "composer-input": [
+        [372, 633, 736, 102]
+      ],
+      "sidebar": [
+        [0, 0, 248, 800]
+      ]
+    },
+    "terminal-dock@1280": {
+      "terminal-dock": [
+        [372, 350, 736, 240]
+      ],
+      "composer-toolbar": [
+        [372, 735, 736, 46]
+      ],
+      "composer-input": [
+        [372, 633, 736, 102]
+      ]
+    },
+    "panel-sessions@1280": {
+      "right-panel": [
+        [960, 0, 320, 800]
+      ]
+    },
+    "panel-timeline@1280": {
+      "right-panel": [
+        [960, 0, 320, 800]
+      ]
+    },
+    "panel-work-collapsed@1280": {
+      "right-panel": [
+        [960, 0, 320, 800]
+      ]
+    },
+    "panel-work-expanded@1280": {
+      "right-panel": [
+        [960, 0, 320, 800]
+      ]
+    },
+    "panel-images-yours@1280": {
+      "right-panel": [
+        [960, 0, 320, 800]
+      ]
+    },
+    "panel-images-agent@1280": {
+      "right-panel": [
+        [960, 0, 320, 800]
+      ]
+    },
+    "image-dialog@1280": {
+      "image-dialog": [
+        [329, 4, 622, 570]
+      ]
+    },
+    "permission-dock@1280": {
+      "permission-dock": [
+        [372, 500, 736, 280]
+      ]
+    },
+    "panel-activity@1280": {
+      "right-panel": [
+        [960, 0, 320, 800]
+      ]
+    },
+    "transcript-running@1280": {
+      "transcript": [
+        [248, 110, 984, 480]
+      ]
+    },
+    "transcript-error@1280": {
+      "transcript": [
+        [248, 110, 984, 480]
+      ]
+    },
+    "settings-programs@1280": {
+      "settings-body": [
+        [248, 0, 984, 800]
+      ]
+    },
+    "settings-execution@1280": { "settings-dialog": [[0, 0, 1280, 800]] },
+    "form-dock@1280": {
+      "form-dock": [
+        [372, 499, 736, 281]
+      ]
     }
   }
 }

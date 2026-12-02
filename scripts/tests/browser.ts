@@ -6,13 +6,21 @@ import { nativeLane } from "./lanes.ts";
 import { releasedPort } from "../../tests/support/listener-ownership.ts";
 import { visualWeb } from "./visual-web.ts";
 
-const tree = await sourceTree();
 const scale = Deno.args.includes("--scale");
 const themes = Deno.args.includes("--themes");
 const visual = Deno.args.includes("--visual");
 const exportOnly = visual && Deno.args.includes("--export-only");
+const perCommit = visual && Deno.args.includes("--per-commit");
+// The Podman hook starts from the verified staged archive, not a mutable
+// mixed source walk that may see materialized build tooling beside the source.
+const tracked = visual && Deno.env.get("OTK_VISUAL_HOOK") === "1" &&
+  Deno.env.get("OTK_TEST_TRACKED_SOURCE");
+const tree = tracked && /^[0-9a-f]{64}$/.test(tracked)
+  ? tracked
+  : await sourceTree();
 const args = Deno.args.filter((arg) =>
-  !["--scale", "--themes", "--visual", "--export-only"].includes(arg)
+  !["--scale", "--themes", "--visual", "--export-only", "--per-commit"]
+    .includes(arg)
 );
 if (visual && Deno.args.includes("--record-web")) {
   await visualWeb(tree, true);
@@ -39,7 +47,8 @@ if (
         arg,
       )
     ) ||
-    exportOnly && Deno.env.has("OTK_VISUAL_INPUT")
+    exportOnly && Deno.env.has("OTK_VISUAL_INPUT") ||
+    perCommit && (!Deno.env.has("OTK_VISUAL_INPUT") || exportOnly)
   )
 ) {
   throw new Error(
@@ -94,7 +103,11 @@ const env = {
   OTK_TEST_GUEST: guest,
   OTK_TEST_NATIVE_SHA256: receipt?.native.sha256 ?? "",
   ...(visual
-    ? { OTK_VISUAL_EXPORT: exportOnly ? "1" : "0", OTK_VISUAL_WEB: web }
+    ? {
+      OTK_VISUAL_EXPORT: exportOnly ? "1" : "0",
+      OTK_VISUAL_PER_COMMIT: perCommit ? "1" : "0",
+      OTK_VISUAL_WEB: web,
+    }
     : {}),
 };
 const start = performance.now();
