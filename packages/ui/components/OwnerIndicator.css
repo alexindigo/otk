@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-owner-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius-control);
+  color: var(--otk-fg-3);
+  flex: none;
+}
+.otk-owner-indicator:is([data-owner-kind="host-custom"], [data-owner-kind="container-custom"]) {
+  color: var(--otk-accent-text);
+}
+.otk-owner-indicator > svg { inline-size: 16px; block-size: 16px; }
+.otk-owner-indicator[data-small] > svg { inline-size: 14px; block-size: 14px; }

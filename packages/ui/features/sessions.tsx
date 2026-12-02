@@ -46,6 +46,7 @@ export function registerSessionsPanel(
                   shell.visibleRows(project, keys, query)}
                 progress={shell.projectProgress(project)}
                 entry={(id) => shell.entry(project.sidecarId, id)}
+                executionOwner={(entry) => shell.executionOwner?.(sidecarId, entry)}
                 interaction={shell.listInteraction(project)}
                 selected={shell.selection()}
                 rename={shell.rename}
