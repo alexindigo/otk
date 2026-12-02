@@ -890,6 +890,35 @@ Deno.test("Follow repairs leased native clamp/regrowth before wheel-away claims 
   }, { tail: false });
 });
 
+Deno.test("root resize compensates the committed Follow tail before the next frame", async () => {
+  await viewportFixture(async ({ pane, viewportHeight, resize, flush }) => {
+    const lease = acquireViewport(pane), { owner } = lease;
+    const transcript = bindTailFixture(owner, pane);
+    try {
+      owner.follow();
+      flush();
+      await Promise.resolve();
+      assertEquals(pane.scrollTop, 900);
+      const before = owner.snapshot(), release = owner.hold();
+
+      viewportHeight(97);
+      resize();
+      assertEquals(pane.scrollTop, 903);
+      await Promise.resolve();
+      assert(owner.snapshot() === before, "the lease still gates settlement");
+
+      release();
+      flush();
+      await Promise.resolve();
+      assertEquals(owner.snapshot().viewportHeight, 97);
+      assertEquals(owner.snapshot().distanceFromBottom, 0);
+    } finally {
+      transcript.dispose();
+      lease.release();
+    }
+  }, { tail: false });
+});
+
 for (
   const change of [
     "new key",
@@ -1102,6 +1131,7 @@ function viewportFixture(
   run: (f: {
     pane: HTMLElement;
     height(value: number): void;
+    viewportHeight(value: number): void;
     resize(): void;
     mutate(): void;
     flush(): void;
@@ -1133,16 +1163,16 @@ function viewportFixture(
     writes = 0;
     naturalHeight = 1000;
     heightReads = 0;
-    readonly #visibleHeight = 100;
+    visibleHeight = 100;
     get clientHeight() {
       this.heightReads++;
-      return this.#visibleHeight;
+      return this.visibleHeight;
     }
     track: FixtureTrack | undefined;
     #top = 0;
     get scrollHeight() {
       return Math.max(
-        this.#visibleHeight,
+        this.visibleHeight,
         this.naturalHeight +
           (parseFloat(this.track?.style.blockSize ?? "") || 0),
       );
@@ -1157,14 +1187,14 @@ function viewportFixture(
     get scrollTop() {
       // Native clamping changes the stored offset; it cannot resurrect when a
       // later layout grows the scroll range again.
-      this.#top = Math.min(this.#top, this.scrollHeight - this.#visibleHeight);
+      this.#top = Math.min(this.#top, this.scrollHeight - this.visibleHeight);
       return this.#top;
     }
     set scrollTop(value: number) {
       this.writes++;
       this.#top = Math.max(
         0,
-        Math.min(value, this.scrollHeight - this.#visibleHeight),
+        Math.min(value, this.scrollHeight - this.visibleHeight),
       );
     }
   }
@@ -1233,6 +1263,9 @@ function viewportFixture(
       pane,
       height: (value) => {
         (pane as unknown as Pane).naturalHeight = value;
+      },
+      viewportHeight: (value) => {
+        (pane as unknown as Pane).visibleHeight = value;
       },
       resize: () => resize(),
       mutate: () => mutate(),

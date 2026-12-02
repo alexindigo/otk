@@ -363,6 +363,9 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     const row = geometry?.trailingRow?.();
     if (row?.isConnected && flow.contains(row)) return row;
   };
+  const sameCommittedTail = (geometry?: ViewportGeometry, row?: HTMLElement) =>
+    committedTail && committedTail.geometry === geometry &&
+    committedTail.row === row;
   function capture(
     flow?: HTMLElement,
     sampled?: { top: number; height: number; content: number },
@@ -472,6 +475,16 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     if (facts.top === value) return false;
     viewport.scrollTop = value;
     return true;
+  }
+  function compensateViewportResize() {
+    if (
+      disposed || applying || changing || intent.kind !== "Follow" ||
+      intent.opening || !committedTail || bridge || track.present || insertion()
+    ) return;
+    const geometry = root();
+    if (!sameCommittedTail(geometry, trailingRow(geometry))) return;
+    const facts = capture();
+    if (facts.height) applyPosition(facts.maximum, facts);
   }
   const releaseBridge = () => {
     bridge = undefined;
@@ -675,8 +688,7 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
         sampledAt = revision;
       }
       const row = follow || committedTail ? trailingRow(geometry) : undefined;
-      const sameTail = committedTail && committedTail.geometry === geometry &&
-        committedTail.row === row;
+      const sameTail = sameCommittedTail(geometry, row);
       if (!sameTail) committedTail = undefined;
       // Leases still gate settlement. Only the same committed root row can
       // vouch for a new native tail offset before those leases finish.
@@ -926,6 +938,11 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       boxReaders.get(target)?.(contentRect.height);
     }
     if (entries.some(({ target }) => !boxReaders.has(target))) layout();
+    // The new root range is already observable. Repair the committed tail
+    // now, but leave materialization and settlement to the layout commit.
+    if (entries.some(({ target }) => target === viewport)) {
+      compensateViewportResize();
+    }
   });
   const mutations = new MutationObserver(() => {
     if (disposed || !flows.size || postDOM) return;
