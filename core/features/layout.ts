@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  disclosureLayoutField,
   isProjectLocation,
   isSessionTreeKind,
   type Preferences,
@@ -17,6 +18,7 @@ import { readExecution } from "../requests/policies.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
 import {
+  changedDisclosures,
   expectedLayout,
   markLayoutCommit,
   requireLayoutRevision,
@@ -54,9 +56,8 @@ export function register(
     ),
     params: ({ expectedLayout: raw, ...patch }) => {
       const revision = expectedLayout(raw);
-      const fields = SHELL_CHROME_FIELDS.filter((field) =>
-        Object.hasOwn(patch, field)
-      );
+      const fields = [...SHELL_CHROME_FIELDS, "discoveredCollapsed" as const]
+        .filter((field) => Object.hasOwn(patch, field));
       if (
         revision && (fields.length !== 1 || Object.keys(patch).length !== 1)
       ) {
@@ -70,16 +71,18 @@ export function register(
       localWrite(
         ctx,
         (tx) => {
+          const before = prefs.get().shellLayout;
+          const after = { ...before, ...patch };
           if (revision) requireLayoutRevision(prefs, fields[0], revision);
           markLayoutCommit(
             prefs,
             tx,
-            fields,
+            [...new Set([...fields, ...changedDisclosures(before, after)])],
             ctx.execution?.key,
           );
           return prefs.set(
             "shellLayout",
-            { ...prefs.get().shellLayout, ...patch },
+            after,
             tx,
           );
         },
@@ -97,11 +100,15 @@ export function register(
         sidecarId: text(value, "sidecarId")!,
         directory: text(value, "directory")!,
         collapsed: value.collapsed,
+        revision: expectedLayout(value.expectedLayout),
       };
     },
     handler: (ctx, value) =>
       localWrite(ctx, (tx) => {
         const layout = prefs.get().shellLayout;
+        const field = disclosureLayoutField(value);
+        requireLayoutRevision(prefs, field, value.revision);
+        markLayoutCommit(prefs, tx, [field], ctx.execution?.key);
         return prefs.set("shellLayout", {
           ...layout,
           projectCollapsed: {
@@ -124,11 +131,15 @@ export function register(
         kind: value.kind,
         id: text(value, "id")!,
         collapsed: value.collapsed,
+        revision: expectedLayout(value.expectedLayout),
       };
     },
     handler: (ctx, value) =>
       localWrite(ctx, (tx) => {
         const layout = prefs.get().shellLayout;
+        const field = disclosureLayoutField(value);
+        requireLayoutRevision(prefs, field, value.revision);
+        markLayoutCommit(prefs, tx, [field], ctx.execution?.key);
         const treeCollapsed = { ...layout.treeCollapsed };
         const key = treeLayoutKey(value);
         if (value.collapsed) treeCollapsed[key] = true;

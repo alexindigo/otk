@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type DisclosureLayoutField,
   type IntentIdentity,
   LAYOUT_SUPERSEDED,
   type LayoutRevision,
   type Preferences,
   randomID,
-  type ShellChromeField,
+  type ShellLayout,
   type ShellLayoutCommit,
   type ShellLayoutCommits,
+  type ShellLayoutField,
 } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 import type { Prefs, StoreWrite } from "@otk/store";
@@ -16,7 +18,7 @@ import { ExecutionFailure } from "../requests/failures.ts";
 const owners = new WeakMap<Prefs<Preferences>, {
   epoch: string;
   order: number;
-  fields: Partial<Record<ShellChromeField, ShellLayoutCommit>>;
+  fields: Partial<Record<ShellLayoutField, ShellLayoutCommit>>;
 }>();
 
 function owner(prefs: Prefs<Preferences>) {
@@ -49,7 +51,7 @@ export function expectedLayout(value: unknown): LayoutRevision | undefined {
 /** Called inside the same local write as the preference change. */
 export function requireLayoutRevision(
   prefs: Prefs<Preferences>,
-  field: ShellChromeField,
+  field: ShellLayoutField,
   expected?: LayoutRevision,
 ): void {
   if (!expected) return;
@@ -66,7 +68,7 @@ export function requireLayoutRevision(
 export function markLayoutCommit(
   prefs: Prefs<Preferences>,
   tx: StoreWrite,
-  fields: readonly ShellChromeField[],
+  fields: readonly ShellLayoutField[],
   intent?: Readonly<IntentIdentity>,
 ): void {
   if (!fields.length) return;
@@ -78,4 +80,33 @@ export function markLayoutCommit(
     const mark = { order: ++state.order, request };
     for (const field of fields) state.fields[field] = mark;
   });
+}
+
+/** Whole-layout writes can change or remove multiple keyed disclosures. */
+export function changedDisclosures(
+  before: ShellLayout,
+  after: ShellLayout,
+): DisclosureLayoutField[] {
+  const fields: DisclosureLayoutField[] = [];
+  if (before.discoveredCollapsed !== after.discoveredCollapsed) {
+    fields.push("discoveredCollapsed");
+  }
+  for (
+    const [name, kind] of [["projectCollapsed", "project"], [
+      "treeCollapsed",
+      "tree",
+    ]] as const
+  ) {
+    for (
+      const key of new Set([
+        ...Object.keys(before[name] ?? {}),
+        ...Object.keys(after[name] ?? {}),
+      ])
+    ) {
+      if (before[name]?.[key] !== after[name]?.[key]) {
+        fields.push(`${kind}:${key}`);
+      }
+    }
+  }
+  return fields;
 }

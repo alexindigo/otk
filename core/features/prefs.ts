@@ -17,7 +17,7 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { object } from "../ws/params.ts";
-import { markLayoutCommit } from "./layout-commits.ts";
+import { changedDisclosures, markLayoutCommit } from "./layout-commits.ts";
 
 export const preferencesReceipt = (
   options: PrefsOptions<Preferences>,
@@ -70,7 +70,13 @@ export function register(
             markLayoutCommit(
               prefs,
               tx,
-              SHELL_CHROME_FIELDS,
+              [
+                ...SHELL_CHROME_FIELDS,
+                ...changedDisclosures(
+                  prefs.get().shellLayout,
+                  p.value as Preferences["shellLayout"],
+                ),
+              ],
               ctx.execution?.key,
             );
           }

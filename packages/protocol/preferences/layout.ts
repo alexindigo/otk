@@ -58,6 +58,11 @@ export const SHELL_CHROME_FIELDS = [
   "rightView",
 ] as const;
 export type ShellChromeField = typeof SHELL_CHROME_FIELDS[number];
+export type DisclosureLayoutField =
+  | "discoveredCollapsed"
+  | `project:${string}`
+  | `tree:${string}`;
+export type ShellLayoutField = ShellChromeField | DisclosureLayoutField;
 export interface LayoutRevision {
   readonly epoch: string;
   readonly order: number;
@@ -82,7 +87,7 @@ export interface ShellLayoutCommit {
 export interface ShellLayoutCommits {
   readonly epoch: string;
   readonly fields: Readonly<
-    Partial<Record<ShellChromeField, ShellLayoutCommit>>
+    Partial<Record<ShellLayoutField, ShellLayoutCommit>>
   >;
 }
 export type SessionTreeKind = "task" | "ungrouped" | "session";
@@ -110,14 +115,30 @@ export interface LayoutRpcMethods {
     result: Preferences;
   };
   "layout.project": {
-    params: { sidecarId: string; directory: string; collapsed: boolean };
+    params: {
+      sidecarId: string;
+      directory: string;
+      collapsed: boolean;
+      expectedLayout?: LayoutRevision;
+    };
     result: Preferences;
   };
   "layout.location": { params: ProjectLocation; result: Preferences };
   "layout.tree": {
-    params: SessionTreeTarget & { collapsed: boolean };
+    params: SessionTreeTarget & {
+      collapsed: boolean;
+      expectedLayout?: LayoutRevision;
+    };
     result: Preferences;
   };
+}
+
+export function disclosureLayoutField(
+  target: SessionTreeTarget | { sidecarId?: string; directory: string },
+): `project:${string}` | `tree:${string}` {
+  return "kind" in target
+    ? `tree:${treeLayoutKey(target)}`
+    : `project:${projectLayoutKey(target)}`;
 }
 export function isProjectLocation(value: unknown): value is ProjectLocation {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
