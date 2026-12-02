@@ -34,6 +34,7 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
     uri: "data:image/png;base64,AAAA",
   };
   let media: Uint8Array<ArrayBuffer> = new Uint8Array(3), padding = "";
+  let sessionID: string | undefined, version = "2.2.6";
   const hash = Array.from(
     new Uint8Array(await crypto.subtle.digest("SHA-256", media)),
     (byte) => byte.toString(16).padStart(2, "0"),
@@ -45,7 +46,7 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
       const path = new URL(request.url).pathname;
       if (path === "/api/info") {
         return Response.json({
-          version: "2.2.6",
+          version,
           pid: 42,
         });
       }
@@ -76,6 +77,7 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
         return Response.json({
           data: {
             id: "msg_reply",
+            sessionID,
             type: "assistant",
             content: [{
               id: "tool_1",
@@ -113,14 +115,16 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
     },
   );
   try {
-    await Deno.writeTextFile(
-      serviceFile,
-      JSON.stringify({
-        url: `http://127.0.0.1:${server.addr.port}`,
-        pid: 42,
-        version: "2.2.6",
-      }),
-    );
+    const register = () =>
+      Deno.writeTextFile(
+        serviceFile,
+        JSON.stringify({
+          url: `http://127.0.0.1:${server.addr.port}`,
+          pid: 42,
+          version,
+        }),
+      );
+    await register();
     const signal = new AbortController().signal;
     const input = {
       sessionID: "opcv2-ses_one",
@@ -149,11 +153,45 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
     tool.uri = "https://example.test/tool.png";
     assertEquals(await read(toolInput), []);
     tool.uri = `media:${hash}`;
+    // Stock 2.2.6 returns 404 MessageNotFoundError for a cross-session point
+    // read and omits sessionID on success. If a session is sent, prove it here.
+    assertEquals((await read(toolInput))[0]?.part.dataBase64, "AAAA");
+    sessionID = "ses_other";
+    const beforeForeign = requests.length;
+    assertEquals(
+      await read(toolInput),
+      [],
+      "foreign message must return no bytes",
+    );
+    assertEquals(requests.slice(beforeForeign), [
+      "/api/session/ses_one/message/msg_reply",
+    ]);
+    sessionID = "ses_one";
+    const beforeWrongPart = requests.length;
+    assertEquals(await read({ ...toolInput, partID: "tool:tool_1:1" }), []);
+    assertEquals(requests.slice(beforeWrongPart), [
+      "/api/session/ses_one/message/msg_reply",
+    ]);
     assertEquals((await read(toolInput))[0]?.part.dataBase64, "AAAA");
     media = new Uint8Array([1, 2, 3]);
     assertEquals(await read(toolInput), []);
     padding = "x".repeat(2048);
     await assertRejects(() => read(input), OperationFailure);
+    media = new Uint8Array(3);
+    version = "2.2.7";
+    await register();
+    sessionID = undefined;
+    const beforeUnproven = requests.length;
+    assertEquals(
+      await read(toolInput),
+      [],
+      "unverified native version must prove ownership",
+    );
+    assertEquals(requests.slice(beforeUnproven), [
+      "/api/session/ses_one/message/msg_reply",
+    ]);
+    sessionID = "ses_one";
+    assertEquals((await read(toolInput))[0]?.part.dataBase64, "AAAA");
   } finally {
     await sink.close();
     await server.shutdown();
