@@ -3,6 +3,7 @@ import { expectPrompt } from "../../support/prompt.ts";
 import {
   expectPrimaryBlocked,
   send as composerSend,
+  stop as composerStop,
 } from "../../pages/primary-action.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -194,8 +195,8 @@ for (const origin of ["keyboard", "button"] as const) {
           frame.t === "request.result" && request?.method === "session.prompt"
         )
       ).toBe(true);
-      await expect(send).toHaveAccessibleName("Stop");
-      await expect(send).toBeEnabled();
+      await expect(send).toHaveAccessibleName("Send");
+      await expect(composerStop(page)).toBeEnabled();
       await expectPrompt(input, "");
       // Native execution can start before the browser receives the receipt.
       await expect.poll(async () =>
@@ -215,8 +216,8 @@ for (const origin of ["keyboard", "button"] as const) {
       await input.press("Enter");
       await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
       await expectPrompt(input, "");
-      await expect(send).toHaveAccessibleName("Stop");
-      await expect(send).toBeEnabled();
+      await expect(send).toHaveAccessibleName("Send");
+      await expect(composerStop(page)).toBeEnabled();
 
       await input.fill(newer);
       await expect(send).toHaveAccessibleName("Send");
@@ -302,8 +303,8 @@ test.describe("long command", () => {
       await expect(composerSend(page)).toHaveAccessibleDescription(
         /Running command/,
       );
-      await expect(composerSend(page)).toHaveAccessibleName("Stop");
-      await expect(composerSend(page)).toBeEnabled();
+      await expect(composerSend(page)).toHaveAccessibleName("Send");
+      await expect(composerStop(page)).toBeEnabled();
       await prompt(page).fill("keep the next draft");
       await expect(prompt(page)).toBeEditable();
       await expect(page.locator(".otk-composer-dock [role=alert]"))

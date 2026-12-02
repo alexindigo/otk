@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { PromptPart } from "@otk/protocol";
 import { assertEquals } from "@std/assert";
 import * as primary from "../primary-action.ts";
 import { createSessionDelivery } from "../session-delivery.ts";
@@ -45,6 +46,98 @@ Deno.test("an editable draft alone cannot invoke Steer", async () => {
   assertEquals(prepared, []);
   assertEquals(sent, []);
 });
+
+const uploadedImage = {
+  kind: "file",
+  source: "upload",
+  name: "image.png",
+  mime: "image/png",
+  dataBase64: "AA==",
+} as const;
+const restoredImage = {
+  kind: "file",
+  source: "history",
+  name: "image.png",
+  mime: "image/png",
+  size: 1,
+  messageID: "message",
+  partID: "part",
+} as const;
+
+function busyComposer(
+  initialParts: readonly PromptPart[],
+  prepare = () => Promise.resolve(),
+) {
+  let parts = initialParts;
+  const sent: string[] = [], refused: string[] = [];
+  const owner = primary.createComposerAction({
+    draft: () => parts,
+    facts: (parts) => ({
+      ...ready,
+      running: true,
+      chips: parts.map((part) => ({ part, pending: false })),
+    }),
+    delivery: () => ({
+      target: { sidecarId: "local", sessionID: "opcv2-ses_send" },
+      queueHint: "Queues after current work",
+      steer: {
+        visible: true,
+        available: true,
+        label: "Steer",
+        tooltip: "Steers at the next model step",
+      },
+    }),
+    prepare,
+    send: (_draft, _activation, delivery) => {
+      sent.push(delivery);
+      return Promise.resolve();
+    },
+    stop: () => Promise.resolve(),
+    refuse: (reason) => refused.push(reason),
+    begin: () => {},
+  });
+  return {
+    owner,
+    sent,
+    refused,
+    replace: (next: readonly PromptPart[]) => parts = next,
+  };
+}
+
+for (
+  const [draft, parts, expected, hint] of [
+    ["plain text", [], "steer", "delivered to the running reply now"],
+    ["upload", [uploadedImage], "queue", "queued until the reply finishes"],
+    ["history", [restoredImage], "queue", "queued until the reply finishes"],
+  ] as const
+) {
+  Deno.test(`busy pointer Send agrees with its help: ${draft}`, async () => {
+    const { owner, sent } = busyComposer(parts);
+    assertEquals(owner.state.available, true);
+    const help = owner.state.sendHint;
+    await owner.activate("button");
+    assertEquals(sent, [expected]);
+    assertEquals(help, `Send - ${hint}`);
+  });
+}
+
+for (const source of ["button", "steer"] as const) {
+  Deno.test(`busy ${source} rechecks image attachments after preparation`, async () => {
+    const preparation = Promise.withResolvers<void>();
+    const { owner, sent, refused, replace } = busyComposer(
+      [],
+      () => preparation.promise,
+    );
+    const attempt = owner.activate(source);
+    replace([uploadedImage]);
+    preparation.resolve();
+    await attempt;
+    assertEquals(sent, source === "button" ? ["queue"] : []);
+    const steer = owner.verdict("steer");
+    assertEquals(steer.available, false);
+    assertEquals(refused, source === "button" ? [] : [steer.reason]);
+  });
+}
 
 Deno.test("bare Enter prepares and sends only after 250 ms", async () => {
   const clock = new ManualClock();
@@ -124,23 +217,23 @@ for (
     [
       "blank during run",
       { content: false, running: true },
-      "stop",
       "none",
-      undefined,
+      "none",
+      "Write a message",
     ],
     [
       "blank while waiting",
       { content: false, unstarted: 1 },
-      "stop",
       "none",
-      undefined,
+      "none",
+      "Write a message",
     ],
     [
       "blank while stopping",
       { content: false, stopping: true },
-      "stop",
       "none",
-      "Stopping",
+      "none",
+      "Write a message",
     ],
     ["new draft after Stop", { stopping: true }, "send", "send", undefined],
     [
@@ -201,12 +294,7 @@ for (
     assertEquals(action("button").available, reason === undefined);
     assertEquals(action("button").reason, reason);
     assertEquals(action("enter").kind, enterKind);
-    if (buttonKind === "stop") {
-      assertEquals(action("enter").available, false);
-      assertEquals(action("enter").reason, "Type a message to send");
-    } else {
-      assertEquals(action("enter"), action("button"));
-    }
+    assertEquals(action("enter"), action("button"));
   });
 }
 
@@ -216,7 +304,7 @@ for (const source of ["enter", "button"] as const) {
       ["disconnect", { connected: false }, "Reconnecting - message kept"],
       ["switch", { active: false }, "Composer is no longer active"],
       ["takeover", { suspended: true }, "Answer the pending request first"],
-      ["empty", { content: false, running: true }, "Type a message to send"],
+      ["empty", { content: false, running: true }, "Write a message"],
     ] as const
   ) {
     Deno.test(`${source} revalidates after preparation: ${name}`, async () => {
@@ -315,10 +403,14 @@ for (const source of ["enter", "button"] as const) {
       assertEquals(owner.state.sending, true);
       assertEquals(payloads, ["first message"]);
       draft = "";
-      assertEquals(owner.state.mode, "stop");
+      assertEquals(owner.state.label, "Send");
+      assertEquals(owner.state.available, false);
+      assertEquals(owner.state.showStop, true);
+      assertEquals(owner.state.stop.available, true);
       await owner.activate("enter");
-      assertEquals(stops, 0);
       await owner.activate("button");
+      assertEquals(stops, 0);
+      await owner.activate("interrupt");
       assertEquals(stops, 1);
       ack.resolve();
       await first;
