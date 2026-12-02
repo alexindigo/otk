@@ -7,6 +7,7 @@ import type {
   EntityFacts,
   EntityIdentity,
   EntityStateStore,
+  Feedback,
   FeedbackOwner,
   FrecencyCatalogLease,
   InboxRpc,
@@ -66,6 +67,7 @@ export interface SessionPorts {
   stopHelper?(id: string): Promise<void>;
   clearFinished?(task: string): Promise<void>;
   permissions(): PermissionRequest[];
+  permissionRecovery?(): Feedback | undefined;
   permissionVisible?(request: PermissionRequest): boolean;
   questions(): QuestionRequest[];
   questionResponse?(id: string): QuestionResponse | undefined;

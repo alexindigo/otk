@@ -96,6 +96,7 @@ import VirtualList, {
 } from "./VirtualList.tsx";
 import TranscriptGap from "./TranscriptGap.tsx";
 import { activityRecord } from "./activity-record.ts";
+import FeedbackStatus from "./FeedbackStatus.tsx";
 /** Acquisition readout, never placed in the message flow. */
 export function transcriptStatus(input: {
   loading?: boolean;
@@ -415,6 +416,7 @@ export default function SessionView(props: {
     props.continuity === "loading" || props.continuity === "missing";
   const noticed = () =>
     !!failures().composerRecord ||
+    !!sessionPorts.permissionRecovery?.() ||
     !!props.draftRecoveries?.length ||
     rollbackPresentation().noticeRecovery ||
     !!props.branchHistory?.state.choice ||
@@ -422,6 +424,7 @@ export default function SessionView(props: {
   // The slot's identity is its mounted lifetime, not each feedback publication.
   const notice = (takeover = false) => (
     <ComposerNotice>
+      <FeedbackStatus feedback={sessionPorts.permissionRecovery?.()} />
       <Show when={props.branchHistory}>
         {(owner) => (
           <>
