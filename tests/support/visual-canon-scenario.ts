@@ -6,12 +6,30 @@ import { resources } from "./resources.ts";
 import { WsClient } from "./ws-client.ts";
 import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
 import type {
+  CatalogAgent,
   DirectoryCatalog,
+  FormRequest,
   ModelCatalog,
+  PermissionRequest,
   QuestionRequest,
+  TaskImageItem,
 } from "@otk/protocol";
+import { usageHeader, UsageLedger } from "@otk/protocol";
+import { encodeBase64 } from "@std/encoding/base64";
+import { publishUsage, turnDetail } from "./usage-summary.ts";
+import { PermissionStore, Projects } from "@otk/store";
+import { ProgramContainerRuntime } from "../../core/features/program-container-runtime.ts";
+import {
+  followUp,
+  reviewImage,
+  reviewModel,
+  reviewPrompt,
+  reviewReply,
+  runningReply,
+  VISUAL_REVIEW,
+  VISUAL_TIME,
+} from "./visual-canon-content.ts";
 
-export const VISUAL_TIME = 1_790_000_000_000;
 export const VISUAL_PARENT = "tstv1-otk";
 export const VISUAL_CHILD = "tstv1-canonical-child";
 const selection = { provider: "fixture", model: "studio" };
@@ -55,21 +73,118 @@ const question: QuestionRequest = {
 };
 
 /** An isolated deterministic harness behind the same shipped app and RPCs. */
-export async function visualCanonScenario() {
+export async function visualCanonScenario(rich = false) {
   const root = await fixture();
+  const now = () => VISUAL_TIME - 1_000;
+  if (rich) {
+    // This controller is a dedicated process for the desktop visual fixture.
+    // Fix the wall clock before constructing the real stores so a real
+    // projects.visit RPC uses the same time as the seeded visit. Keep actual
+    // timer scheduling and the monotonic clock intact.
+    const wallClock = Date.now;
+    resources().defer("desktop visual wall clock", () => {
+      Date.now = wallClock;
+    });
+    Date.now = now;
+  }
   let asking = false;
   let loaded = false;
+  let desktop = false;
+  let pendingPermission = false;
+  let pendingForm: FormRequest | undefined;
+  const formWatchers = new Set<() => void>();
+  const image = {
+    kind: "file" as const,
+    source: "upload" as const,
+    name: "panel-mockup.png",
+    mime: "image/png",
+    dataBase64: encodeBase64(await Deno.readFile(reviewImage)),
+  };
+  const usage = new UsageLedger(VISUAL_REVIEW, [usageHeader(reviewReply)])
+    .snapshot();
   const demands = new Set<string>();
   const watch = new Set<
     { directory: string; receive(value: DirectoryCatalog): void }
   >();
-  const agents = [{
+  const agents: CatalogAgent[] = [{
     name: "build",
     model: selection,
     variant: "high",
     primary: true,
     mention: false,
   }];
+  const desktopAgents: CatalogAgent[] = [
+    {
+      name: "build",
+      description: "Implement and verify changes",
+      model: reviewModel,
+      variant: "high",
+      primary: true,
+      mention: true,
+    },
+    {
+      name: "plan",
+      description: "Review the design before editing",
+      primary: true,
+      mention: true,
+    },
+    {
+      name: "review",
+      description: "Check coverage and release risks",
+      primary: true,
+      mention: true,
+    },
+  ];
+  const desktopCatalog: ModelCatalog = {
+    defaultState: "configured",
+    default: reviewModel,
+    providers: [{
+      id: "openai",
+      name: "OpenAI",
+      models: [
+        {
+          id: reviewModel.model,
+          name: "GPT-6.1 Sol",
+          variants: ["low", "medium", "high"],
+          status: "active",
+          free: false,
+          contextLimit: 128_000,
+        },
+        {
+          id: "gpt-6.1-mini",
+          name: "GPT-6.1 Mini",
+          variants: ["medium", "high"],
+          status: "active",
+          free: false,
+          contextLimit: 64_000,
+        },
+      ],
+    }, {
+      id: "anthropic",
+      name: "Anthropic",
+      models: [
+        {
+          id: "opus",
+          name: "Claude Opus",
+          variants: ["low", "high"],
+          status: "active",
+          free: false,
+          contextLimit: 200_000,
+        },
+      ],
+    }],
+  };
+  const permission: PermissionRequest = {
+    id: "review-permission",
+    sessionID: VISUAL_REVIEW,
+    kind: "bash",
+    title: "Run release checks",
+    patterns: ["deno task check:release"],
+    alwaysPatterns: ["deno task check:release"],
+    detail: { kind: "bash", command: "deno task check:release" },
+    time: VISUAL_TIME - 3000,
+  };
+  const richMessages = [reviewPrompt, reviewReply];
   const directoryCatalog = (directory: string): DirectoryCatalog => ({
     directory,
     generation: "visual-canon",
@@ -77,15 +192,32 @@ export async function visualCanonScenario() {
     paths: { style: "posix", separator: "/" },
     values: {
       models: loaded
-        ? { state: "ready", value: catalog, revision: 2 }
+        ? {
+          state: "ready",
+          value: desktop ? desktopCatalog : catalog,
+          revision: 2,
+        }
         : { state: "digesting", revision: 1 },
-      agents: { state: "ready", value: agents, revision: 1 },
+      agents: {
+        state: "ready",
+        value: desktop ? desktopAgents : agents,
+        revision: 1,
+      },
     },
   });
+  const publishCatalog = (directory?: string) => {
+    loaded = true;
+    for (const lease of watch) {
+      if (!directory || lease.directory === directory) {
+        lease.receive(directoryCatalog(lease.directory));
+      }
+    }
+  };
   const f = await inboxBrowserFixture(
     root,
     [],
     {
+      [VISUAL_REVIEW]: richMessages,
       [VISUAL_PARENT]: [{
         id: "visual-parent-message",
         sessionID: VISUAL_PARENT,
@@ -124,9 +256,40 @@ export async function visualCanonScenario() {
       }],
     },
     undefined,
-    undefined,
+    rich
+      ? (db, entries) => {
+        new Projects(db, now).add("local", entries[0].directory);
+        const journal = new PermissionStore(db, () => VISUAL_TIME - 45_000);
+        const request = { ...permission, id: "previous-review-permission" };
+        const id = journal.start({
+          session: VISUAL_REVIEW,
+          requestID: request.id,
+          request: JSON.stringify(request),
+          reply: "once",
+          source: "manual",
+        });
+        journal.finish(id, { outcome: "confirmed" });
+      }
+      : undefined,
     {
-      now: () => VISUAL_TIME - 1000,
+      now,
+      programContainers: rich
+        ? new ProgramContainerRuntime(
+          "debian",
+          [{
+            name: "debian",
+            label: "Code review (Debian)",
+            network: "host",
+            opencode: "2.2.6",
+            mounts: [],
+          }],
+          undefined,
+          () =>
+            Promise.reject(
+              new Error("Canonical scenes do not start execution containers"),
+            ),
+        )
+        : undefined,
       seed(entries) {
         const [parent, ...others] = entries;
         parent.title = "Approve the visual regression workflow";
@@ -155,11 +318,69 @@ export async function visualCanonScenario() {
       capabilities: {
         promptDelivery: true,
         permissions: {
-          listPermissions: () => Promise.resolve([]),
-          replyPermission: () => Promise.resolve(),
+          listPermissions: (sessionID) =>
+            Promise.resolve(
+              pendingPermission && sessionID === VISUAL_REVIEW
+                ? [permission]
+                : [],
+            ),
+          replyPermission: () => {
+            setPermission(false);
+            return Promise.resolve();
+          },
         },
-        agents: { listAgents: () => Promise.resolve(agents) },
-        models: { listModels: () => Promise.resolve(catalog) },
+        forms: {
+          list: () => Promise.resolve(pendingForm ? [pendingForm] : []),
+          watch: (notify) => {
+            formWatchers.add(notify);
+            return () => void formWatchers.delete(notify);
+          },
+          reply: () => Promise.resolve(),
+          cancel: () => Promise.resolve(),
+        },
+        images: {
+          list: ({ id, source, filter }) => {
+            const item: TaskImageItem = {
+              source,
+              name: source === "attached" ? image.name : "panel-review.png",
+              messageID: source === "attached"
+                ? reviewPrompt.id
+                : reviewReply.id,
+              partID: source === "attached" ? "file:0" : "tool:check-release:0",
+              mime: image.mime,
+              created: reviewPrompt.time.created,
+              text: "Release checklist and panel mockup",
+              ...(source === "tool" ? { tool: "read", agent: "build" } : {}),
+            };
+            const items =
+              id === VISUAL_REVIEW && item.name.includes(filter ?? "")
+                ? [item]
+                : [];
+            return Promise.resolve({
+              id,
+              items,
+              count: items.length,
+              complete: true,
+            });
+          },
+          attachment: ({ sessionID, partID }) =>
+            Promise.resolve(
+              sessionID === VISUAL_REVIEW &&
+                ["file:0", "tool:check-release:0"].includes(partID)
+                ? image
+                : null,
+            ),
+        },
+        usage: {
+          getUsage: (_sessionID, turnID) =>
+            Promise.resolve(turnDetail(usage, turnID)),
+        },
+        agents: {
+          listAgents: () => Promise.resolve(desktop ? desktopAgents : agents),
+        },
+        models: {
+          listModels: () => Promise.resolve(desktop ? desktopCatalog : catalog),
+        },
         catalogs: {
           watch(directory, receive, signal) {
             const lease = { directory, receive };
@@ -174,14 +395,7 @@ export async function visualCanonScenario() {
           demand(directory, { kinds, intent }) {
             if (intent === "consumer" && kinds.includes("models")) {
               demands.add(directory);
-              loaded = true;
-              for (const lease of watch) {
-                if (lease.directory === directory) {
-                  lease.receive(
-                    directoryCatalog(directory),
-                  );
-                }
-              }
+              if (!desktop) publishCatalog(directory);
             }
             return Promise.resolve();
           },
@@ -207,6 +421,21 @@ export async function visualCanonScenario() {
     },
   );
   const entry = f.entries[0];
+  function setPermission(on: boolean) {
+    pendingPermission = on;
+    f.update(VISUAL_REVIEW, {}, {
+      permissions: on ? [permission.id] : [],
+      inputs: [],
+    });
+    f.publish(
+      VISUAL_REVIEW,
+      on ? { op: "permission.upsert", request: permission } : {
+        op: "permission.remove",
+        requestID: permission.id,
+        sessionID: VISUAL_REVIEW,
+      },
+    );
+  }
   const client = new WsClient(f.url);
   await client.connect(entry.directory, VISUAL_PARENT);
   resources().defer("visual canon control client", () => client.close());
@@ -254,6 +483,159 @@ export async function visualCanonScenario() {
           return { demands: [...demands] };
         case "scenario": {
           const action = frame.params.action;
+          if (frame.params.sessionID === VISUAL_REVIEW) {
+            switch (action) {
+              case "hold": {
+                desktop = true;
+                loaded = false;
+                demands.clear();
+                f.add({
+                  ...entry,
+                  id: VISUAL_REVIEW,
+                  title: "Review release evidence",
+                });
+                f.add({
+                  ...entry,
+                  id: "tstv1-canonical-discovered",
+                  title: "Check the nightly build",
+                });
+                publishUsage(f.app.index, usage);
+                await client.rpc("tasks.create", {
+                  directory: entry.directory,
+                  name: "Release review",
+                  sessions: [VISUAL_REVIEW],
+                });
+                const { id } = await client.rpc<{ id: string }>(
+                  "programs.create",
+                  { name: "Release engineering" },
+                );
+                await client.rpc("programs.create", { name: "Design tools" });
+                const order = client.frames.findLast((frame) =>
+                  frame.t === "projects.order"
+                );
+                const project = order?.t === "projects.order" &&
+                  order.projects.find((p) =>
+                    p.directories.includes(entry.directory)
+                  );
+                if (!project) throw new Error("Missing review project");
+                await client.rpc("programs.assign", {
+                  project: project.id,
+                  program: id,
+                });
+                break;
+              }
+              case "release":
+                publishCatalog();
+                break;
+              case "freeze":
+                setPermission(true);
+                break;
+              case "stop":
+                setPermission(false);
+                break;
+              case "thaw":
+                pendingForm = {
+                  id: "review-form",
+                  owner: { kind: "session", sessionID: VISUAL_REVIEW },
+                  directory: "/workspace/otk",
+                  title: "Configure report export",
+                  fields: [{
+                    key: "name",
+                    type: "string",
+                    title: "Report name",
+                    required: true,
+                    default: "December release",
+                  }, {
+                    key: "format",
+                    type: "string",
+                    title: "Format",
+                    default: "html",
+                    options: [{ value: "html", label: "HTML report" }, {
+                      value: "md",
+                      label: "Markdown",
+                    }],
+                  }, {
+                    key: "checks",
+                    type: "boolean",
+                    title: "Include check results",
+                    default: true,
+                  }],
+                };
+                f.update(VISUAL_REVIEW, {}, {
+                  permissions: [],
+                  inputs: [pendingForm.id],
+                });
+                formWatchers.forEach((notify) => notify());
+                break;
+              case "disconnect": {
+                // Like the step 17 board, make the tracked project explicitly
+                // run on Host while its parent program selects a template.
+                await client.rpc("projects.add", {
+                  directory: entry.directory,
+                });
+                const order = client.frames.findLast((frame) =>
+                  frame.t === "projects.order"
+                );
+                const project = order?.t === "projects.order" &&
+                  order.projects.find((p) =>
+                    p.directories.includes(entry.directory)
+                  );
+                const programs = client.frames.findLast((frame) =>
+                  frame.t === "programs"
+                );
+                const program = programs?.t === "programs" &&
+                  programs.programs.find((p) =>
+                    p.name === "Release engineering"
+                  );
+                if (!project || !program) {
+                  throw new Error("Missing registered project or program");
+                }
+                await client.rpc("execution.set", {
+                  scope: { kind: "project", id: project.id },
+                  mode: "host",
+                });
+                await client.rpc("execution.set", {
+                  scope: { kind: "program", id: program.id },
+                  mode: "container",
+                  template: "debian",
+                });
+                break;
+              }
+              case "succeed":
+                f.update(VISUAL_REVIEW, { status: "busy" });
+                richMessages.push(followUp, runningReply);
+                f.publish(VISUAL_REVIEW, {
+                  op: "message.upsert",
+                  message: followUp,
+                });
+                f.publish(VISUAL_REVIEW, {
+                  op: "message.upsert",
+                  message: runningReply,
+                });
+                break;
+              case "fail": {
+                const failed = {
+                  ...runningReply,
+                  time: { ...runningReply.time, completed: VISUAL_TIME - 1000 },
+                  error: {
+                    kind: "provider",
+                    message:
+                      "The provider could not finish the report. Try again.",
+                  },
+                };
+                f.update(VISUAL_REVIEW, { status: "idle" });
+                richMessages[richMessages.length - 1] = failed;
+                f.publish(VISUAL_REVIEW, {
+                  op: "message.upsert",
+                  message: failed,
+                });
+                break;
+              }
+              default:
+                throw new Error("Unknown desktop scene action");
+            }
+            return null;
+          }
           if (frame.params.target === "model-catalog" && action === "hold") {
             loaded = false;
             demands.clear();

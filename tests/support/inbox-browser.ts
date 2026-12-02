@@ -21,6 +21,8 @@ export async function inboxBrowserFixture(
     capabilities: Capabilities;
     seed(entries: IndexEntry[]): void;
     now(): number;
+    programContainers?:
+      import("../../core/features/program-container-runtime.ts").ProgramContainerRuntime;
   },
 ) {
   const scope = resources();
@@ -239,6 +241,7 @@ export async function inboxBrowserFixture(
     ),
     staticRoot,
     {
+      programContainers: setup?.programContainers,
       upgrades: [{
         owner: id,
         kind,
