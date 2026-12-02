@@ -109,7 +109,10 @@ function ImageTile(
 }
 
 export default function TaskImages(props: {
-  members(): readonly TaskMember[];
+  members(): readonly Pick<
+    TaskMember,
+    "id" | "title" | "lamp" | "dependencies"
+  >[];
   now(): number;
   connection: SidecarConnection;
   watch(listener: Parameters<ServerResources["observeIndex"]>[1]): () => void;

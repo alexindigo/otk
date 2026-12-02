@@ -11,7 +11,8 @@ import type { TaskMember } from "./task-navigation.ts";
 import type { Rpc } from "./rpc.ts";
 
 type Input = RpcParams<"images.list">;
-export type ImageGroup = TaskImagePage & TaskMember & { loading?: boolean };
+type ImageMember = Pick<TaskMember, "id" | "title" | "lamp" | "dependencies">;
+export type ImageGroup = TaskImagePage & ImageMember & { loading?: boolean };
 export type ImagePosition = { group: ImageGroup; item: TaskImageItem };
 type State = {
   groups: ImageGroup[];
@@ -30,9 +31,9 @@ export interface TaskImages {
   sequence(): ImagePosition[];
   select(position: ImagePosition | undefined): void;
   index(position: ImagePosition): number;
-  load(members?: readonly TaskMember[], reset?: boolean): Promise<void>;
+  load(members?: readonly ImageMember[], reset?: boolean): Promise<void>;
   older(id: string): Promise<void>;
-  members(members: readonly TaskMember[]): void | Promise<void>;
+  members(members: readonly ImageMember[]): void | Promise<void>;
   source(source: ImageSource): void | Promise<void>;
   filter(filter: string): void | Promise<void>;
   position(): { index: number; total: number };
@@ -74,7 +75,7 @@ export function createTaskImages(
     return value;
   };
   let scope = new AbortController(),
-    members: readonly TaskMember[] = [],
+    members: readonly ImageMember[] = [],
     closed = false;
   let inflight: Promise<void> | undefined, refreshAgain = false;
   const order = (groups: ImageGroup[]) =>
@@ -212,7 +213,7 @@ export function createTaskImages(
     index,
     load,
     older,
-    members(next: readonly TaskMember[]) {
+    members(next: readonly ImageMember[]) {
       const changed = next.map((m) => m.id).join("\n") !==
         members.map((m) => m.id).join("\n");
       members = next;

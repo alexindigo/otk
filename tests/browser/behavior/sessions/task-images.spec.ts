@@ -2,11 +2,55 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { seed } from "../../pages/attention.ts";
+import { taskCrumb } from "../../pages/crumbs.ts";
+import { settledNativeReply } from "../../pages/transcript.ts";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Locator } from "@playwright/test";
 
 test.use({ profile: "sessions-tasks", timezoneId: "America/Los_Angeles" });
+
+test("sessions.D103-images-include-an-unopened-helper", {
+  tag: ["@sessions", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const root = await seed(state, "Image task root");
+  const helper = await seed(state, "Unopened image helper", root.nativeID);
+  await state.product("tasks.create", {
+    name: "Review images",
+    directory: state.directory,
+    sessions: [root.id],
+  });
+  await openSession(state, page, root.id, {
+    leftCollapsed: false,
+    rightCollapsed: false,
+  });
+  await page.getByRole("tab", { name: "Images", exact: true }).click();
+  const bytes = await page.screenshot({
+    animations: "disabled",
+    caret: "hide",
+  });
+  await state.queue(["Reviewed the helper image."]);
+  await state.product("session.prompt", {
+    sessionID: helper.id,
+    mode: "normal",
+    parts: [{
+      kind: "file",
+      source: "upload",
+      name: "helper-review.png",
+      mime: "image/png",
+      dataBase64: bytes.toString("base64"),
+    }],
+  });
+  await expect(
+    page.locator(".otk-task-images").getByRole("button", {
+      name: "Open image: helper-review.png",
+    }).locator("img"),
+  ).toBeVisible({ timeout: 60_000 });
+  await expect(taskCrumb(page, helper.id)).toHaveCount(0);
+  // The user attachment can index before V1 consumes the queued reply.
+  await settledNativeReply(state, helper.id, "Reviewed the helper image.");
+});
 
 async function expectSharedSelection(option: Locator) {
   await expect(option).toHaveAttribute("aria-pressed", "true");

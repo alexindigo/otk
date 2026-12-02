@@ -111,6 +111,10 @@ export interface ClientTabs {
   entities(): EntityStateStore;
   tabEntityKey(tab: Pick<InboxTab, "id" | "kind">): string | undefined;
   discovered(): DiscoveredTab | undefined;
+  taskMembers(id: string): readonly Pick<
+    import("./task-navigation.ts").TaskMember,
+    "id" | "title" | "lamp" | "dependencies"
+  >[];
   subscribe(listener: (state: TabState) => void): () => void;
   tabs(): InboxTab[];
   taskTabs(): TaskTab[];
@@ -505,6 +509,24 @@ export function createTabs(
     subscribe: (listener) => store.subscribe(() => listener(state)),
     tabs,
     taskTabs,
+    taskMembers(id) {
+      void store.state.revision;
+      const group = grouping().groups.find((group) =>
+        group.kind === "task" && group.id === id
+      );
+      const replica = entities();
+      return group?.members.map((id) => {
+        const value = replica.isStale
+          ? undefined
+          : replica.get(entityKey("session", id));
+        return {
+          id,
+          title: sessionTitle(id, byID.get(id)?.title),
+          lamp: { state: value?.state ?? "none" },
+          dependencies: value?.dependencies,
+        };
+      }) ?? [];
+    },
     selectedTitle() {
       void store.state.revision;
       prepare();
