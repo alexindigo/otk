@@ -73,6 +73,48 @@ Deno.test("choice state distinguishes capability, header, complete value and fai
   lease.release();
 });
 
+Deno.test("a rejected directory watch fails advertised choices and Retry renews the shared watch", async () => {
+  let watches = 0;
+  const value = [{ name: "Build", primary: true, mention: true }];
+  const owner = createDirectoryCatalogs({
+    watch(directory) {
+      watches++;
+      return {
+        result: watches === 1
+          ? Promise.reject(new Error("Watch unavailable"))
+          : Promise.resolve({
+            directory,
+            generation: "replacement",
+            revision: 1,
+            paths: { style: "posix" as const, separator: "/" as const },
+            values: { agents: { state: "ready" as const, revision: 1, value } },
+          }),
+        release() {},
+      };
+    },
+    refresh: () => Promise.reject(new Error("Cannot refresh a missing watch")),
+    demand: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+    supportsChoice: (kind) => kind === "agents",
+  });
+  const lease = owner.acquire("/p");
+  const agents = lease.view("agents");
+  assertEquals(agents.state.tag, "first-loading");
+  const one = await agents.settle();
+  const two = agents.state;
+  assertEquals(one.tag, "failed");
+  assertEquals(two.tag, "failed");
+  if (one.tag === "failed" && two.tag === "failed") {
+    assertEquals(two.cause.diagnosticID, one.cause.diagnosticID);
+  }
+  assertEquals(lease.view("models").state.tag, "unsupported");
+  await Promise.all([agents.refresh(), agents.refresh()]);
+  assertEquals(watches, 2);
+  assertEquals(agents.state, { tag: "ready", value });
+  lease.release();
+  owner.stop();
+});
+
 Deno.test("directory demand shares watch and publishes only complete contiguous chunks", async () => {
   let watches = 0, releases = 0;
   const initial: DirectoryCatalog = {

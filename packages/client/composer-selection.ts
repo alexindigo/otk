@@ -145,9 +145,10 @@ export function createComposerSelection(
   const store = (options.factory ?? createState)({ revision: 0 });
   const state: ComposerSelectionState = {
     get pending() {
+      const directory = options.directoryCatalog?.state;
       return catalogPending(state.agents) || catalogPending(state.models) ||
-        (state.connected && !!options.directoryCatalog &&
-          !options.directoryCatalog.state.catalog);
+        (state.connected && !!directory && !directory.catalog &&
+          !directory.watchFailure);
     },
     get connected() {
       void store.state.revision;
