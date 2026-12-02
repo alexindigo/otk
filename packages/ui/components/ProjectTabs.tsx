@@ -40,6 +40,7 @@ import {
   type SessionRename,
   summaryMeter,
   type TaskActions,
+  type TaskMember,
 } from "@otk/client";
 import StatusLight from "./StatusLight.tsx";
 import { entityKey, MAX_SESSION_TITLE } from "@otk/protocol";
@@ -386,6 +387,15 @@ export default function ProjectTabs(props: {
       unshown: "The requested session did not open. Your input was kept.",
       recovery: "Resolve unsaved input and open the session again",
     });
+  const openMember = (row: TaskMember) => {
+    if (row.waiting?.kind !== "pending") return openCrumb(row.id);
+    return commands.control("session.open-pending", row.waiting.creation, {
+      target: { label: row.title },
+      shown: () => true,
+      unshown: "The pending session did not open.",
+      recovery: "Return to the task or project with the pending session",
+    });
+  };
   const meter = createMemo(() => summaryMeter(props.entry, props.catalog));
   const cost = () => sessionSummary(props.entry)?.cost ?? undefined;
   const shownCost = () => props.showCost === false ? undefined : cost();
@@ -672,7 +682,7 @@ export default function ProjectTabs(props: {
                 task={task().name}
                 members={taskNavigation().members}
                 selected={taskNavigation().selected}
-                openAction={openCrumb}
+                openAction={openMember}
                 target={sessionTarget}
                 current={currentTrail}
                 nested={trail().crumbs.length > 1}

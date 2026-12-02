@@ -118,7 +118,7 @@ export default function Scene() {
             task="Editor"
             members={members.slice(0, count())}
             selected={selected()}
-            openAction={select}
+            openAction={(row) => select(row.id)}
             target={(sessionID) => ({
               kind: "session",
               data: {

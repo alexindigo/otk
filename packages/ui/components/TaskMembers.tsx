@@ -26,7 +26,7 @@ export default function TaskMembers(props: {
   members: readonly TaskMember[];
   selected?: string;
   task: string;
-  openAction(id: string): ActionControl;
+  openAction(member: TaskMember): ActionControl;
   target(id: string): ContextTarget<SessionContextTarget>;
   current(): Element;
   /** Reserve room for the nested fit only when there is real ancestry. */
@@ -37,9 +37,9 @@ export default function TaskMembers(props: {
     row.waiting
       ? (
         <ExecutionLed
-          state={row.waiting === "failed"
+          state={row.waiting.phase === "failed"
             ? "error"
-            : row.waiting === "ready"
+            : row.waiting.phase === "ready"
             ? "connected"
             : "connecting"}
         />
@@ -111,7 +111,7 @@ export default function TaskMembers(props: {
             {(row) => (
               <ActionButton
                 class="otk-task-member-menu-row"
-                action={props.openAction(row().id)}
+                action={props.openAction(row())}
                 label={row().title}
                 onShown={() => menu?.close()}
               >
@@ -148,6 +148,7 @@ export default function TaskMembers(props: {
           more={folded}
         >
           {(row, compact) => {
+            const bindTarget = contextTarget(() => props.target(row().id));
             const place = nativeAttributes(() =>
               location({
                 class: "otk-task-member",
@@ -161,20 +162,22 @@ export default function TaskMembers(props: {
                 ref={place.ref}
                 {...place.attributes}
                 data-task-member={row().id}
-                data-execution-waiting={row().waiting}
+                data-execution-waiting={row().waiting?.phase}
               >
                 <Show
                   when={row().id === props.selected}
                   fallback={
                     <ActionButton
                       class="otk-task-member-control"
-                      action={props.openAction(row().id)}
+                      action={props.openAction(row())}
                       label={row().title}
                       attributes={{
                         "data-crumb": row().helper ? row().id : undefined,
                       }}
                       tooltip={`Session ${row().title} - switch to this session in this task.`}
-                      ref={contextTarget(() => props.target(row().id))}
+                      ref={(element) => {
+                        if (!row().waiting) bindTarget(element);
+                      }}
                     >
                       {label(row, compact)}
                     </ActionButton>

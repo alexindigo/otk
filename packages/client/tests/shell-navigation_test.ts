@@ -9,6 +9,9 @@ import * as client from "@otk/client";
 import {
   DEFAULT_PREFS,
   projectSessionHierarchy,
+  type RpcMethod,
+  type RpcParams,
+  type RpcResult,
   type TaskDestination,
 } from "@otk/protocol";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
@@ -561,6 +564,7 @@ function fixture(
   });
   const presence = { focused: true, visible: true };
   const reports: client.OperationReport[] = [];
+  const dismissed: client.OperationReport[] = [];
   const navigation = client.createShellNavigation({
     ...f,
     actions,
@@ -569,6 +573,7 @@ function fixture(
     reportOperation: observeReports
       ? (value) => {
         reports.push(value);
+        return () => dismissed.push(value);
       }
       : undefined,
     environment,
@@ -588,6 +593,7 @@ function fixture(
     ...f,
     drafts,
     reports,
+    dismissed,
     actions,
     guard,
     navigation,
@@ -625,6 +631,57 @@ function fixture(
       assertEquals(listener, undefined);
     },
   };
+}
+
+for (const reopen of ["Open", "Retry"]) {
+  Deno.test(`session destination lookup: ${reopen} starts fresh after failure and active Opens share`, async () => {
+    const f = fixture("");
+    const target = { sidecarId: "remote", sessionID: "tstv1-reopen" };
+    const held = [
+      Promise.withResolvers<TaskDestination>(),
+      Promise.withResolvers<TaskDestination>(),
+    ];
+    const rpc = f.resources.sidecars.connection(target.sidecarId).rpc;
+    const call = rpc.call.bind(rpc);
+    let count = 0;
+    rpc.call = <M extends RpcMethod>(
+      method: M,
+      params: RpcParams<M>,
+      options?: client.RequestOptions,
+    ): Promise<RpcResult<M>> => {
+      if (method !== "tasks.destination") return call(method, params, options);
+      return held[count++].promise as Promise<RpcResult<M>>;
+    };
+    try {
+      const first = f.navigation.openSessionInTask(target);
+      const joined = f.navigation.openSessionInTask(target);
+      assertEquals(count, 1);
+      assertEquals(f.navigation.destinationLoad()?.phase, "loading");
+      held[0].reject(new Error("First destination failed"));
+      assertEquals(await Promise.all([first, joined]), [false, false]);
+      assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
+      const history = f.navigation.state.history.at;
+      if (reopen === "Retry") f.navigation.retryDestination();
+      const next = f.navigation.openSessionInTask(target);
+      assertEquals(count, 2);
+      assertEquals(f.navigation.destinationLoad()?.phase, "loading");
+      assertEquals(f.navigation.state.history.at, history);
+      const hierarchy = projectSessionHierarchy(
+        [shellEntry(target.sessionID)],
+        [],
+      );
+      held[1].resolve({
+        directory: "/p",
+        hierarchy: hierarchy.get(target.sessionID)!,
+        deleted: false,
+      });
+      assertEquals(await next, true);
+      assertEquals(f.session.state.selection?.sessionID, target.sessionID);
+      assertEquals(f.navigation.destinationLoad(), undefined);
+    } finally {
+      f.stop();
+    }
+  });
 }
 
 Deno.test("failed project default retries on welcome without a new navigation intent", async () => {
@@ -1943,6 +2000,143 @@ Deno.test("removing a background server protects and disposes all its draft cust
     assertEquals(f.drafts.current(neighbor).input, "Keep this");
     assertEquals(f.messages.length, 2);
   } finally {
+    f.stop();
+  }
+});
+
+function waitingFixture() {
+  const f = fixture("", undefined, true, true, true);
+  const scope = { kind: "other", id: "other" } as const;
+  const desired = {
+    mode: "container",
+    scope,
+    template: "opencode-debian",
+  } as const;
+  f.resources.projectExecutionTarget = () => ({
+    scope,
+    setting: { mode: "container", template: desired.template },
+    desired,
+  });
+  const requests: {
+    server: string;
+    params: RpcParams<"tasks.createSession">;
+    signal: AbortSignal;
+    reject(reason: Error): void;
+  }[] = [];
+  for (const id of ["local", "remote"]) {
+    const rpc = f.resources.sidecars.connection(id).rpc;
+    const call = rpc.call.bind(rpc);
+    rpc.call = <M extends RpcMethod>(
+      method: M,
+      params: RpcParams<M>,
+      options?: client.RequestOptions,
+    ): Promise<RpcResult<M>> => {
+      if (method !== "tasks.createSession") {
+        return call(method, params, options);
+      }
+      const signal = options?.signal;
+      assert(signal);
+      const held = Promise.withResolvers<RpcResult<M>>();
+      requests.push({
+        server: id,
+        params: params as RpcParams<"tasks.createSession">,
+        signal,
+        reject: held.reject,
+      });
+      signal.addEventListener("abort", () => held.reject(signal.reason), {
+        once: true,
+      });
+      return held.promise;
+    };
+  }
+  return { ...f, requests, desired };
+}
+
+Deno.test("pending creation: removing the failed server retires its notice and admits the next server", async () => {
+  const f = waitingFixture();
+  const a = { kind: "project", sidecarId: "remote", directory: "/p" } as const;
+  const b = { ...a, sidecarId: "local" };
+  try {
+    f.navigation.taskNavigation.accept(a);
+    const waiting = f.navigation.dispatchCreate(a);
+    f.requests[0].reject(new Error("A failed"));
+    await waiting;
+    const report = f.reports[0];
+    assert(report.pendingCreation);
+    assert(f.navigation.canOpenPendingCreation(report.pendingCreation));
+    assertEquals(await f.navigation.removeServer(a.sidecarId), true);
+    assertEquals(f.dismissed, [report]);
+    assertEquals(f.navigation.taskNavigation.current().pending, undefined);
+    assertEquals(
+      f.navigation.canOpenPendingCreation(report.pendingCreation),
+      false,
+    );
+    f.navigation.taskNavigation.accept(b);
+    const next = f.navigation.dispatchCreate(b);
+    assertEquals(f.requests.map(({ server }) => server), [
+      a.sidecarId,
+      b.sidecarId,
+    ]);
+    assertEquals(
+      f.navigation.taskNavigation.current().pending?.phase,
+      "pending",
+    );
+    f.navigation.cancelCreation();
+    await next;
+  } finally {
+    f.navigation.cancelCreation();
+    f.stop();
+  }
+});
+
+Deno.test("pending creation: removing a waiting server preserves the other server's Waiting, Retry and Cancel", async () => {
+  const f = waitingFixture();
+  const b = { kind: "project", sidecarId: "local", directory: "/p" } as const;
+  const a = { ...b, sidecarId: "remote" };
+  try {
+    f.navigation.taskNavigation.accept(b);
+    const onA = f.navigation.dispatchCreate(a);
+    const onB = f.navigation.dispatchCreate(b);
+    assertEquals(f.requests.map(({ server }) => server), [
+      a.sidecarId,
+      b.sidecarId,
+    ]);
+    const id = f.navigation.taskNavigation.current().pending?.id;
+    assert(id);
+    assertEquals(await f.navigation.removeServer(a.sidecarId), true);
+    await onA;
+    assert(f.requests[0].signal.aborted);
+    assertEquals(f.requests[1].signal.aborted, false);
+    assertEquals(f.navigation.taskNavigation.current().pending?.id, id);
+    assertEquals(
+      f.navigation.taskNavigation.current().pending?.phase,
+      "pending",
+    );
+    f.requests[1].reject(new Error("B failed"));
+    await onB;
+    assertEquals(f.reports.length, 1);
+    assertEquals(f.reports[0].pendingCreation?.pendingID, id);
+    assertEquals(
+      f.navigation.taskNavigation.current().pending?.phase,
+      "failed",
+    );
+    f.navigation.retryCreation();
+    assertEquals(
+      f.navigation.taskNavigation.current().pending?.phase,
+      "pending",
+    );
+    assertEquals(f.navigation.taskNavigation.current().pending?.id, id);
+    assertEquals(f.requests[2].server, b.sidecarId);
+    assertEquals(f.requests[2].params, {
+      directory: b.directory,
+      waitFor: f.desired,
+    });
+    assertEquals(f.dismissed, [f.reports[0]]);
+    f.navigation.cancelCreation();
+    assert(f.requests[2].signal.aborted);
+    assertEquals(f.navigation.taskNavigation.current().pending, undefined);
+  } finally {
+    f.navigation.cancelCreation();
     f.stop();
   }
 });
