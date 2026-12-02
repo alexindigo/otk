@@ -113,6 +113,7 @@ export default function ListPicker<T = string>(props: {
   replacement?: Element;
   onClose?(): void;
   onPick(value: T): void;
+  openIntent?: ComponentProps<typeof Popover>["openIntent"];
   onOpen?(): void;
   focusAfterPick?(): void;
   control?(control: ListPickerControl): void;
@@ -275,6 +276,7 @@ export default function ListPicker<T = string>(props: {
         search = undefined;
         props.onClose?.();
       }}
+      openIntent={props.openIntent}
     >
       <Show when={opened()}>
         <Show

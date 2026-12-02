@@ -122,27 +122,23 @@ test("composer.prompt-toolbar-keeps-controls-in-separate-tracks", {
         }
         return errors;
       }), { message: `${width}px at ${scale}%` }).toEqual([]);
-    const compact = toolbar.getByRole("button", {
+    const settings = toolbar.getByRole("group", {
       name: "Next message settings",
     });
+    await expect(settings).toBeVisible();
     if (width === 900) {
-      await compact.click();
-      const settings = page.getByRole("group", {
-        name: "Next message settings",
-      });
       const variant = settings.getByRole("button", {
         name: "Variant: Default",
       });
       await variant.click();
       await page.getByRole("option", { name: "Low" }).click();
       await expect(input).toBeFocused();
-      // An existing direct command works even when the folded settings are closed.
+      // The direct command still opens the same picker in the constrained row.
       await page.keyboard.press("Control+'");
       const search = page.getByPlaceholder("Search models...");
       await expect(search).toBeFocused();
       await page.keyboard.press("Escape");
     } else {
-      await expect(compact).toHaveCount(0);
       await expect(toolbar.getByRole("button", { name: "Variant: Low" }))
         .toBeVisible();
     }

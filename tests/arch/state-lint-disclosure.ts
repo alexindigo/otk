@@ -11,6 +11,7 @@ import { nodes, property, type t } from "./syntax.ts";
 const ui = "packages/ui/";
 const renderer = `${ui}components/Disclosure.tsx`;
 const popover = `${ui}components/surface/Popover.tsx`;
+const footer = `${ui}components/prompt/footer/`;
 const legacy = /^(?:DisclosureToggle|DisclosureLabel)$/;
 const glyphClass =
   /\botk-(?:disclosure-(?:icon|button|toggle|box)|tree-(?:toggle|box))\b/;
@@ -28,6 +29,147 @@ const buttonProps =
 
 type Field = { site: t.Node; value?: t.Node };
 type Fields = Map<string, Field>;
+
+function injectedTerminal(s: ViewSource, port: Fields): boolean {
+  const source = s.files.get(`${footer}ComposerFooter.tsx`);
+  const group = s.files.get(`${footer}ControlsGroup.tsx`);
+  if (s.path !== `${footer}TerminalControl.tsx` || !source || !group) {
+    return false;
+  }
+  const prop = (file: ViewSource, n: t.Node | undefined, name: string) => {
+    const ref = file.ref(n);
+    if (ref?.keys.join(".") !== name || ref.node.type !== "Identifier") {
+      return false;
+    }
+    const binding = file.origin(ref.node);
+    return !!binding &&
+      file.parent.get(binding.declaration) === binding.scope &&
+      "params" in binding.scope && Array.isArray(binding.scope.params) &&
+      (binding.scope.params as readonly t.Node[]).includes(binding.declaration);
+  };
+  const field = (file: ViewSource, n: t.JSXOpeningElement, name: string) => {
+    const value = file.attr(n, name);
+    return value?.type === "JSXExpressionContainer" ? value.expression : value;
+  };
+  const portRead = (name: string) => {
+    const value = port.get(name)?.value;
+    return value?.type === "ObjectMethod" ? s.output(value)[0] : value;
+  };
+  if (
+    !prop(s, portRead("expanded"), "expanded") ||
+    !prop(s, portRead("target"), "target") ||
+    !prop(s, portRead("setExpanded"), "onToggle")
+  ) return false;
+  const producer = source.all.find((n) =>
+    n.type === "ObjectProperty" &&
+    property(n.key) === "terminal" && n.value.type === "ConditionalExpression"
+  );
+  if (
+    producer?.type !== "ObjectProperty" ||
+    producer.value.type !== "ConditionalExpression" ||
+    producer.value.consequent.type !== "ObjectExpression"
+  ) return false;
+  const fields = producer.value.consequent.properties;
+  const expanded = fields.find((n) =>
+    n.type === "ObjectMethod" && property(n.key) === "expanded"
+  );
+  const activate = fields.find((n) =>
+    n.type === "ObjectProperty" && property(n.key) === "onToggle"
+  );
+  if (
+    expanded?.type !== "ObjectMethod" || activate?.type !== "ObjectProperty" ||
+    activate.value.type !== "ArrowFunctionExpression" ||
+    activate.value.body.type !== "BlockStatement"
+  ) return false;
+  const expression = source.output(expanded)[0];
+  if (
+    expression?.type !== "BinaryExpression" || expression.operator !== "!==" ||
+    source.staticKey(expression.right) !== "closed"
+  ) return false;
+  const mode = expression.left.type === "LogicalExpression" &&
+      expression.left.operator === "??" &&
+      source.staticKey(expression.left.right) === "closed"
+    ? expression.left.left
+    : undefined;
+  if (!member(mode) || source.key(mode) !== "mode" || !call(mode.object)) {
+    return false;
+  }
+  const box = source.localFunction(mode.object.callee);
+  const boxPort = box && source.output(box)[0];
+  if (
+    !call(boxPort) || !member(boxPort.callee) ||
+    !prop(source, boxPort.callee, "terminalBox")
+  ) return false;
+  const [guard, invoke] = activate.value.body.body;
+  if (
+    guard?.type !== "IfStatement" || guard.test.type !== "UnaryExpression" ||
+    guard.test.operator !== "!" ||
+    !call(guard.test.argument) || guard.consequent.type !== "ReturnStatement" ||
+    guard.alternate
+  ) return false;
+  const enabled = source.localFunction(guard.test.argument.callee);
+  const availability = enabled && source.output(enabled)[0];
+  if (
+    availability?.type !== "LogicalExpression" ||
+    availability.operator !== "&&" ||
+    availability.left.type !== "UnaryExpression" ||
+    availability.left.operator !== "!" ||
+    !prop(source, availability.left.argument, "props.suspended") ||
+    availability.right.type !== "UnaryExpression" ||
+    availability.right.operator !== "!" ||
+    availability.right.argument.type !== "UnaryExpression" ||
+    availability.right.argument.operator !== "!" ||
+    !call(availability.right.argument.argument) ||
+    source.localFunction(availability.right.argument.argument.callee) !== box
+  ) return false;
+  const dispatched = invoke?.type === "ExpressionStatement" &&
+      invoke.expression.type === "UnaryExpression" &&
+      invoke.expression.operator === "void"
+    ? invoke.expression.argument
+    : undefined;
+  const run = call(dispatched) && member(dispatched.callee) &&
+      source.key(dispatched.callee) === "then"
+    ? dispatched.callee.object
+    : undefined;
+  if (!call(run) || !member(run.callee) || source.key(run.callee) !== "run") {
+    return false;
+  }
+  const control = source.ref(run.callee.object)?.node;
+  if (
+    !call(control) || !member(control.callee) ||
+    !prop(source, control.callee, "commands.control") ||
+    !control.arguments[0] ||
+    source.staticKey(control.arguments[0]) !== "prompt.terminal"
+  ) return false;
+  // Verify the exact data hand-off through the group; the leaf cannot pick an independent state or callback.
+  const consumer = source.all.filter((n): n is t.JSXOpeningElement =>
+    n.type === "JSXOpeningElement" &&
+    source.importOrigin(n.name)?.module === `${footer}ControlsGroup.tsx`
+  );
+  if (
+    consumer.length !== 1 ||
+    !prop(source, field(source, consumer[0], "terminal"), "binding.terminal")
+  ) return false;
+  const leaf = group.all.filter((n): n is t.JSXOpeningElement =>
+    n.type === "JSXOpeningElement" &&
+    group.importOrigin(n.name)?.module === s.path
+  );
+  if (leaf.length !== 1 || leaf[0].attributes.length !== 1) return false;
+  const spread = leaf[0].attributes[0];
+  if (spread.type !== "JSXSpreadAttribute" || !call(spread.argument)) {
+    return false;
+  }
+  const render = group.function(leaf[0]);
+  const parent = render && group.parent.get(render);
+  const show = parent && group.parent.get(parent);
+  return render?.type === "ArrowFunctionExpression" &&
+    render.params[0]?.type === "Identifier" &&
+    spread.argument.callee.type === "Identifier" &&
+    render.params[0].name === spread.argument.callee.name &&
+    show?.type === "JSXElement" &&
+    group.importOrigin(show.openingElement.name)?.name === "Show" &&
+    prop(group, field(group, show.openingElement, "when"), "terminal");
+}
 
 export function disclosures(
   s: ViewSource,
@@ -359,7 +501,7 @@ export function disclosures(
       expanded?.type === "ObjectMethod" ? s.output(expanded)[0] : expanded,
     );
     const calls = [...effects(handler(intent))].filter(call);
-    if (!port.has("target") || !expanded || !calls.length) return false;
+    if (!port.has("target") || !expanded) return false;
     // The port may expose the adapter's own native settlement or read a
     // model, but cannot introduce a separately writable expansion choice.
     const mirror = publication.some((n) => {
@@ -379,6 +521,10 @@ export function disclosures(
           )
         );
     }
+    if (mode === "terminal" && s.path === `${footer}TerminalControl.tsx`) {
+      return !mirror && injectedTerminal(s, port);
+    }
+    if (!calls.length) return false;
     const terminal = (n: t.Node) => typed(n, "@otk/client", "TerminalBox");
     const terminalModes = mode === "terminal"
       ? publication.filter((n) =>
@@ -394,24 +540,6 @@ export function disclosures(
           refKey(read.object) === refKey(n.callee.object)
         )
       );
-    }
-    // The composer uses a guarded command, not a direct TerminalBox setter.
-    if (
-      mode === "terminal" &&
-      named(expanded, `${ui}features/prompt/terminal.tsx`, "create")
-    ) {
-      return publication.some((n) =>
-        call(n) &&
-        from(n.callee, `${ui}terminal/connections.ts`, "sessionTerminalTarget")
-      ) &&
-        calls.some((n) =>
-          member(n.callee) && s.key(n.callee) === "run" &&
-          stateFlow(n.callee.object).some((source) =>
-            call(source) && member(source.callee) &&
-            s.key(source.callee) === "control" &&
-            s.staticKey(source.arguments[0]) === "prompt.terminal"
-          )
-        );
     }
     if (
       mode === "pane" && named(expanded, `${ui}shell/Shell.tsx`, "panePort")

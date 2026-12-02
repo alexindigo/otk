@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 
-function check(prompt: string, actions: string): string[] {
+function check(prompt: string, submit: string, actions: string): string[] {
   return [
-    ...(prompt.match(/<PrimaryAction\b/g)?.length === 1
+    ...(submit.match(/<PrimaryAction\b/g)?.length === 1
       ? []
       : ["primary count"]),
     ...(prompt.includes("createComposerAction(") &&
@@ -21,13 +21,15 @@ function check(prompt: string, actions: string): string[] {
 }
 
 Deno.test("the composer borrows mode and session execution from their owners", async () => {
-  const [prompt, actions] = await Promise.all([
+  const [prompt, submit, actions] = await Promise.all([
     Deno.readTextFile("packages/ui/components/Prompt.tsx"),
+    Deno.readTextFile("packages/ui/components/prompt/footer/SubmitControl.tsx"),
     Deno.readTextFile("packages/client/session-actions.ts"),
   ]);
-  assertEquals(check(prompt, actions), []);
+  assertEquals(check(prompt, submit, actions), []);
   assertEquals(
     check(
+      "",
       "<PrimaryAction/><PrimaryAction/>",
       "const busy = resources.entry(id)?.status;",
     ),
