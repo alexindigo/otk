@@ -158,6 +158,10 @@ export function sessionPorts(o: {
         true,
       );
     },
+    permissionRecovery: () => {
+      void session.state.content;
+      return connection.attention.permissionRecovery(target.sessionID);
+    },
     permissionVisible: (request) =>
       permissionVisible(
         entities(),
