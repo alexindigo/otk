@@ -186,8 +186,20 @@ async function captureCanonical(
       await expect(picker(page).first()).toContainText("Studio AI");
     }
   };
-  const sidebarPose = async () => {
+  const openParent = async () => {
     await open(parent);
+    const crumb = taskCrumb(page, parent);
+    await crumb.click();
+    await expect.poll(async () => {
+      const { inbox } = await state.product("inbox.get", {});
+      return Object.values(inbox.entities ?? {}).find((entity) =>
+        entity.kind === "session" && entity.id === parent
+      )?.opened;
+    }).toBe(true);
+    await crumb.blur();
+  };
+  const sidebarPose = async (showParent: boolean) => {
+    await (showParent ? openParent() : open(parent));
     if (width === 600) {
       await state.product("layout.patch", {
         leftCollapsed: false,
@@ -263,7 +275,7 @@ async function captureCanonical(
           ...(width === 600 ? ["composer-toolbar" as const] : []),
         ],
         async () => {
-          await sidebarPose();
+          await sidebarPose(true);
           await expect(taskCrumb(page, child)).toHaveAttribute(
             "aria-current",
             "page",
@@ -287,7 +299,7 @@ async function captureCanonical(
           ? ["sidebar", "sessions-panel"]
           : ["sidebar", "sessions-panel", "task-strip"],
         async () => {
-          await sidebarPose();
+          await sidebarPose(width === 1280);
           await state.product("layout.patch", {
             leftCollapsed: width === 600,
             leftWidth: 248,
@@ -322,7 +334,7 @@ async function captureCanonical(
       await shot(
         ["question-dock", "task-crumbs", "right-rail"],
         async () => {
-          await open(parent);
+          await openParent();
           await open(child);
           await expect(regions["sessions-panel"]()).toBeHidden();
           await action(state, "freeze");
@@ -409,6 +421,7 @@ async function captureCanonical(
 
     case "task-crumbs-opened":
       await shot(["task-crumbs"], async () => {
+        await openParent();
         await open(child);
         await taskCrumb(page, child).click();
         await expect(subagents(page)).toHaveAccessibleName(
