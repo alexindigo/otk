@@ -158,6 +158,11 @@ test.describe("inbox ownership", () => {
         "relative",
       );
       // D74: switch projects with the conversation exposed, not via a sheet.
+      // D103: "I need to be able to close them, and open them." Project-name
+      // clicks resume only an open session; prepare both draft destinations.
+      for (const sessionID of ["tstv1-otk", "tstv1-atmosphera"]) {
+        await state.product("sessions.opened", { sessionID, opened: true });
+      }
       await state.product("layout.patch", { rightCollapsed: true });
       await expect(page.locator(".otk-right-rail")).toBeVisible();
       const project = page.locator(

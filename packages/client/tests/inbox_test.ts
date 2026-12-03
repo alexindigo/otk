@@ -9,7 +9,8 @@ import {
 } from "./supervision-fixture.ts";
 import { age } from "../format.ts";
 import { unread } from "../inbox.ts";
-import { DEFAULT_PREFS, isPreference } from "@otk/protocol";
+import { DEFAULT_PREFS, entityKey, isPreference } from "@otk/protocol";
+import { presentedEntity } from "../entity-state.ts";
 import type { InboxSnapshot, IndexEntry, TaskRecord } from "@otk/protocol";
 function entry(id: string, status: IndexEntry["status"] = "idle"): IndexEntry {
   return {
@@ -407,6 +408,11 @@ Deno.test("task selection remembers its session and publishes input invalidation
     order: 0,
     sessions: ["a", "b"],
   });
+  // D103: "I need to be able to close them, and open them."
+  inbox.entities = Object.fromEntries(["a", "b"].map((id) => [
+    entityKey("session", id),
+    { ...presentedEntity("session", id, "none"), opened: true as const },
+  ]));
   const input = {
     directory: "/p",
     entries: [entry("a"), entry("b"), entry("busy", "busy")],
@@ -445,7 +451,9 @@ Deno.test("helper URLs retain their exact view after detachment without manufact
   tabs.update(input);
   tabs.observeSelection("helper");
   assertEquals(tabs.state.selected, { kind: "task", id: "task" });
-  assertEquals(tabs.sessionFor("task"), "helper");
+  assertEquals(tabs.rememberedFor("task"), "helper");
+  // D103: "I need to be able to close them, and open them." A URL only views.
+  assertEquals(tabs.sessionFor("task"), undefined);
   task.sessions = [];
   tabs.update(input);
   assertEquals(tabs.state.sessionID, "helper");
@@ -523,7 +531,9 @@ Deno.test("selected helpers reconcile task ownership and remembered identity whe
     tabs.update(input);
     assertEquals(tabs.state.selected, { kind: "task", id: "root-task" });
     assertEquals(tabs.state.sessionID, "nested");
-    assertEquals(tabs.sessionFor("root-task"), "nested");
+    assertEquals(tabs.rememberedFor("root-task"), "nested");
+    // D103: "I need to be able to close them, and open them." No Open here.
+    assertEquals(tabs.sessionFor("root-task"), undefined);
     assertEquals(tabs.state.selected?.kind === "discovered", false);
     inbox.tasks.push({
       ...task,

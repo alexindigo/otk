@@ -235,6 +235,7 @@ export function createShellNavigation(o: {
   type RouteCause = "default" | "explicit" | "history" | "restore";
   let routeCause: RouteCause = "default";
   let capturedDestination: TaskDestination | undefined;
+  let closingToTaskHome = false;
   let attentionIntent: boolean | undefined;
   let behindSettings: { entry: NavigationEntry; cause: RouteCause } | undefined;
   let failedRoute: { target: Selection; cause: RouteCause } | undefined;
@@ -643,7 +644,7 @@ export function createShellNavigation(o: {
         project(projectTarget);
       }
       if (projectTarget) {
-        if (entry.taskID) {
+        if (entry.taskID && !closingToTaskHome) {
           const task = taskNavigation.current().task;
           pendingTask = {
             project: projectTarget,
@@ -655,7 +656,7 @@ export function createShellNavigation(o: {
           };
           loadDestination(task?.name ?? "Task");
           resolveTask(pendingTask);
-        } else if (!entry.page && !discovered) {
+        } else if (!entry.taskID && !entry.page && !discovered) {
           loadDestination(
             resources.checkoutLabel(
               projectTarget.sidecarId,
@@ -1322,7 +1323,6 @@ export function createShellNavigation(o: {
   const releaseSession = async (
     input: Selection | undefined,
     disposition: "kept" | "dropped",
-    returnTo?: string,
   ): Promise<boolean> => {
     const selected = input ?? session.state.selection;
     const blocked = disposition === "kept"
@@ -1410,7 +1410,11 @@ export function createShellNavigation(o: {
         tab.kind === "task" && tab.id === membership.taskID
       )
       : undefined;
-    const remaining = taskTab?.sessions.find((id) => !ids.includes(id));
+    const remaining = disposition === "kept"
+      ? membership?.kind === "assigned"
+        ? model.sessionFor(membership.taskID, ids)
+        : undefined
+      : taskTab?.sessions.find((id) => !ids.includes(id));
     if (disposition === "dropped") {
       if (!discard?.current()) {
         return releaseFeedback(blocked, changedDrafts, target);
@@ -1428,7 +1432,9 @@ export function createShellNavigation(o: {
     if (intent === revision && shown()) {
       // View release keeps drafts. Only clear marks from the departing view.
       guard.clear();
-      const next = returnTo ?? entry.parentID ?? remaining;
+      const next = disposition === "kept"
+        ? remaining
+        : entry.parentID ?? remaining;
       if (next) {
         if (
           !navigate({ sidecarId: target.sidecarId, sessionID: next }, "replace")
@@ -1436,6 +1442,18 @@ export function createShellNavigation(o: {
           return releaseFeedback(blocked, changedRelease, target);
         }
         handoff = pendingRoute?.completion.promise;
+      } else if (disposition === "kept" && membership?.kind === "assigned") {
+        closingToTaskHome = true;
+        try {
+          if (
+            !navigation.open(projectHash(p), "replace", {
+              page: true,
+              taskID: membership.taskID,
+            })
+          ) return releaseFeedback(blocked, changedRelease, target);
+        } finally {
+          closingToTaskHome = false;
+        }
       } else if (!projectPage(p, "replace")) {
         return releaseFeedback(blocked, changedRelease, target);
       }
@@ -1615,8 +1633,8 @@ export function createShellNavigation(o: {
         : undefined;
       const descendants = actions.familyEntries({ sidecarId, sessionID })
         .filter(({ id }) => id !== sessionID);
-      // Leave the active view until last, then return directly to the parent
-      // named in the menu, not to a descendant we just closed.
+      // Leave the active view until last so its handoff cannot pick a session
+      // that this same action is about to close.
       for (
         const { id } of descendants.toSorted((a, b) =>
           Number(a.id === active) - Number(b.id === active)
@@ -1631,7 +1649,7 @@ export function createShellNavigation(o: {
         }
         const target = { sidecarId, sessionID: id };
         if (actions.eligibility(target).close) {
-          const released = await releaseSession(target, "kept", sessionID);
+          const released = await releaseSession(target, "kept");
           if (!released) return released;
         }
       }

@@ -333,7 +333,7 @@ export async function startApplication(
         },
         entries: (directory) => index.catalog(directory),
         status: (id) => inbox.navigationStatus(id),
-        open: (id) => inbox.taskIsOpen(id),
+        open: (id) => inbox.sessionIsOpen(id),
       }),
     );
     sources.push(

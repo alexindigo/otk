@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  isAssignedTaskRoot,
   isSessionID,
   type TaskDestination,
   type TaskRecord,
@@ -152,21 +151,21 @@ export function registerInboxTasks(
       for (;;) {
         const task = o.tasks.get(id);
         if (!task || task.closed) return null;
+        const opened = o.opened.get(user());
         const keys = new Set([
           preferred,
           task.reopenSession,
           ...task.sessions,
+          ...o.index.hierarchy.members(id),
         ]);
         let pending: string | undefined;
         for (const key of keys) {
-          if (!key) continue;
+          if (!key || !opened?.has(key)) continue;
           const destination = publishedTaskDestination(key);
           const member = destination?.hierarchy.membership;
           if (
-            destination && member?.kind === "assigned" &&
-            member.taskID === id &&
-            (key === preferred || key === task.reopenSession ||
-              isAssignedTaskRoot(destination.hierarchy, key, id))
+            destination && !destination.deleted &&
+            member?.kind === "assigned" && member.taskID === id
           ) {
             return { task, sessionID: key, destination };
           }

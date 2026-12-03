@@ -2,6 +2,8 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { createInbox, type InboxRpc, type TabInput } from "@otk/client";
 import type { IndexEntry, TaskRecord } from "@otk/protocol";
+import { entityKey } from "@otk/protocol";
+import { presentedEntity } from "../entity-state.ts";
 import { createTabs } from "./supervision-fixture.ts";
 
 type Session = Pick<IndexEntry, "id" | "directory" | "title">;
@@ -89,7 +91,20 @@ Deno.test("tab readiness: preview and task selection read current sources before
   current = { ...current, entries: [entry("new"), entry("other")] };
   tabs.observeSelection("new");
   assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "new" });
-  current = { ...current, inbox: { ...current.inbox, tasks: [task("new")] } };
+  // D103: "I need to be able to close them, and open them."
+  current = {
+    ...current,
+    inbox: {
+      ...current.inbox,
+      tasks: [task("new")],
+      entities: {
+        [entityKey("session", "new")]: {
+          ...presentedEntity("session", "new", "none"),
+          opened: true,
+        },
+      },
+    },
+  };
   tabs.select({ kind: "task", id: "task-new" });
   assertEquals(tabs.state.selected, { kind: "task", id: "task-new" });
   assertEquals(tabs.state.sessionID, "new");

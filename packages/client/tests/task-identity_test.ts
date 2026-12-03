@@ -138,7 +138,7 @@ Deno.test("2.67 legacy helper task metadata cannot split a human group", () => {
       "helper-task",
       "discovered",
     ]);
-    assertEquals(tabs.sessionFor("helper-task"), "pending-metadata");
+    assertEquals(tabs.sessionFor("helper-task"), undefined); // D103: not open.
     assertEquals(tabs.taskFor("helper")?.id, "root-task");
     assertEquals(tabs.taskFor("nested")?.id, "root-task");
     assertEquals(tabs.state.sessionID, "helper");

@@ -136,7 +136,7 @@ export interface ClientTabs {
   /** The same session membership used by this tab's supervision lamp. */
   belongsToTab(tabID: string, sessionID: string): boolean;
   rememberedFor(taskID: string): string | undefined;
-  sessionFor(taskID: string): string | undefined;
+  sessionFor(taskID: string, excluding?: readonly string[]): string | undefined;
   update(input: TabInput): void;
   /** Join canonical publication; false if the owner or this borrower retires. */
   taskReady(id: string, signal?: AbortSignal): Promise<boolean>;
@@ -446,6 +446,12 @@ export function createTabs(
   };
   const contains = (task: TaskRecord, id: string) =>
     taskFor(id)?.id === task.id;
+  const isOpen = (id: string) => {
+    const marks = sources?.opened?.();
+    return marks
+      ? marks.has(id)
+      : entities().get(entityKey("session", id))?.opened === true;
+  };
   const remember = (task: TaskRecord, id: string) => {
     if (!task.closed) {
       remembered.set(task.id, { id, closeRevision: task.closeRevision });
@@ -463,18 +469,19 @@ export function createTabs(
     ) return;
     return contains(task, saved.id) ? saved.id : undefined;
   };
-  function sessionFor(taskID: string): string | undefined {
+  function sessionFor(taskID: string, excluding: readonly string[] = []) {
     const groups = grouping();
     const task = taskByID.get(taskID);
-    if (task?.closed) return undefined;
-    const saved = rememberedFor(taskID);
-    if (saved) return saved;
-    const group = groups.groups.find((group) =>
-      group.kind === "task" && group.id === taskID
+    if (!task || task.closed) return undefined;
+    return [
+      rememberedFor(taskID),
+      task.reopenSession,
+      ...task.sessions,
+      ...groups.owners.keys(),
+    ].find((id): id is string =>
+      !!id && !excluding.includes(id) && isOpen(id) && contains(task, id) &&
+      !byID.get(id)?.deleted
     );
-    return task?.reopenSession && contains(task, task.reopenSession)
-      ? task.reopenSession
-      : group?.roots[0];
   }
   function persist(
     sessionID: string,
