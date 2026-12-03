@@ -138,7 +138,6 @@ export default function WorkPanelView(props: {
   const target = () => ({ ...session(), label: entry()?.title });
   const child = (sessionID: string) =>
     sessionOpenControl(commands, sessionID, entry()?.title ?? "", undefined, {
-      shown: () => session()?.sessionID === sessionID,
       unshown: "The child session was not opened.",
       recovery: "Try opening the session again.",
     });
@@ -146,8 +145,9 @@ export default function WorkPanelView(props: {
     const destination = delta < 0 ? shown()?.previous : shown()?.next;
     const action = commands.control("work.step", { delta }, {
       target: target(),
-      active: () => destination !== undefined,
-      shown: () => shown()?.turn === destination,
+      active: () =>
+        destination !== undefined &&
+        destination === (delta < 0 ? shown()?.previous : shown()?.next),
       unshown: "No reply was shown.",
       recovery: "Try selecting the reply again.",
     });

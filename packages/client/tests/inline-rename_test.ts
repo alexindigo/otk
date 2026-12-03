@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
+import { CommandHub } from "../commands.ts";
 import { failureValue } from "../failure-features.ts";
 import { createInlineRename } from "../inline-rename.ts";
 
@@ -23,6 +24,42 @@ function fixture(options: {
   owner.start(target);
   return { owner, calls };
 }
+
+Deno.test("inline name entry publishes its seeded input before a later dismissal", async () => {
+  const { owner, calls } = fixture();
+  const hub = new CommandHub();
+  const newProgram = { id: "new", title: "" };
+  const seed = "New program";
+  hub.register({
+    id: "program.createInPicker",
+    title: "New program...",
+    category: "Programs",
+    scope: "control",
+    run({ published }) {
+      queueMicrotask(owner.cancel);
+      owner.start(newProgram, {
+        input: seed,
+        published() {
+          assertEquals(owner.state.editing, newProgram);
+          assertEquals(owner.state.input, seed);
+          published?.();
+        },
+      });
+    },
+  });
+  const action = hub.control("program.createInPicker", undefined, {
+    target: {},
+    unshown: "The name field did not open.",
+    recovery: "Open the program picker again.",
+  });
+  assertEquals(await action.run(), { kind: "shown" });
+  assertEquals(owner.state.editing, undefined);
+
+  // The seed is still a new value, not an unchanged existing title.
+  owner.start(newProgram, { input: seed });
+  await owner.commit(owner.state.input!);
+  assertEquals(calls, [seed]);
+});
 
 Deno.test("inline validation keeps editing and does not send; editing clears feedback", async () => {
   const { owner, calls } = fixture({

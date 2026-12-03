@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { Preferences } from "@otk/protocol";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { expectViewportEnd } from "../../pages/viewport-commit.ts";
 import {
   prompt,
@@ -250,6 +251,63 @@ test(
     await expect(strip).toBeFocused();
     await expectViewportEnd(page);
     expect(await transcript.evaluate((port) => port.scrollTop)).toBe(position);
+  },
+);
+
+test(
+  "messages.work-panel.close-before-open-publication",
+  tags,
+  async function closeBeforeOpenPublication({ isolatedState: state, page }) {
+    const frames = await wire(page);
+    const session = await start(state, page);
+    await state.product("layout.patch", {
+      leftCollapsed: true,
+      rightCollapsed: true,
+    });
+    await page.setViewportSize({ width: 600, height: 800 });
+    await expect(page.getByRole("button", { name: "Open right panel" }))
+      .toBeVisible();
+    await command(state, page, session, latestPrompt, latestAction);
+
+    const strip = strips(page).last();
+    const back = page.getByRole("button", {
+      name: "Back to conversation",
+      exact: true,
+    });
+    const conversation = page.locator(".otk-main");
+    const errors = page.locator('.otk-toast[data-kind="error"]');
+    await expect(errors).toHaveCount(0);
+    frames.hold(function isPrefs(frame) {
+      return frame.t === "prefs";
+    });
+    try {
+      await strip.click();
+      await expect(back).toBeVisible();
+      await expect(conversation).toHaveAttribute("inert", "");
+      await expect(identity(page)).toContainText(latestPrompt);
+      await expect(rows(page).filter({ hasText: latestAction })).toBeVisible();
+      // Join the real open commit while its publication is still withheld.
+      await expect.poll(function heldOpenPublication() {
+        return frames.held.some(function showsOpenWork({ frame }) {
+          const layout = (frame.prefs as Preferences).shellLayout;
+          return layout.rightView === "work" && !layout.rightCollapsed;
+        });
+      }).toBe(true);
+      await back.click();
+      await expect(back).toHaveCount(0);
+      await expect(conversation).not.toHaveAttribute("inert");
+    } finally {
+      frames.release();
+    }
+
+    await expect.poll(async function persistedLayout() {
+      return (await state.product("prefs.get", {})).shellLayout;
+    }).toMatchObject({ rightView: "work", rightCollapsed: true });
+    // The strip reports its outcome before clearing busy. A closed sheet
+    // alone says nothing about whether the opening action has settled.
+    await expect(strip).toHaveAttribute("aria-busy", "false");
+    await expect(errors, "Closing an already shown Work log is not a failure")
+      .toHaveCount(0);
   },
 );
 
