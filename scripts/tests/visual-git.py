@@ -6,6 +6,7 @@ import pathlib
 import re
 import subprocess
 import sys
+from urllib.parse import unquote, urlsplit
 
 ROOT = 'tests/browser/visual/'
 MAP = ROOT + 'scenes.json'
@@ -278,6 +279,52 @@ def receipt_errors(receipt, selected):
     return failures
 
 
+def capture_imports(directory, workspace):
+    files = sorted(directory.glob('*.json'))
+    if not files:
+        raise ValueError('Missing visual capture import graphs')
+    paths = set()
+    for graph in files:
+        data = checked_json(graph.read_text())
+        modules = {module['specifier']: module for module in data['modules']}
+        if not data['roots'] or any(root not in modules for root in data['roots']):
+            raise ValueError(f'Missing visual capture entry in {graph.name}')
+        for specifier, module in modules.items():
+            url = urlsplit(specifier)
+            if url.scheme != 'file':
+                continue
+            file = pathlib.Path(unquote(url.path))
+            if not file.is_relative_to(workspace):
+                continue
+            if 'error' in module:
+                raise ValueError(f'Cannot read visual capture import: {specifier}: {module["error"]}')
+            paths.add(file.relative_to(workspace).as_posix())
+    return paths
+
+
+def selftest_capture_imports(work, write_tree, base):
+    root = pathlib.Path(work)
+    source = pathlib.Path(__file__).resolve().parents[2]
+    graphs = root / '.git' / 'capture-graphs'
+    subprocess.run(['bash', '-ec', 'source scripts/tests/visual-hook.sh; visual_capture_graphs "$1" "$2" deno',
+                    'visual-graph-selftest', str(source), str(graphs)], cwd=source, check=True)
+    imported = capture_imports(graphs, source)
+    for path in ('tests/support/inbox-browser.ts', 'core/features/program-container-runtime.ts'):
+        original = (root / path).read_text()
+        candidate = write_tree({path: original + '\n// Change a capture dependency.\n'})
+        output = root / '.git' / pathlib.Path(path).stem
+        hook(work, base, candidate, output, imported)
+        assert (output / 'input.json').is_file(), f'Visual hook skipped capture for {path}'
+        manifest = checked_json((output / 'input.json').read_text())
+        assert manifest['mode'] == 'check' and manifest['scope'] == 'commit'
+        assert manifest['approved'] == manifest['proposed']
+        write_tree({path: original})
+    docs = write_tree({'README': 'unrelated docs'})
+    output = root / '.git' / 'docs'
+    hook(work, base, docs, output, imported)
+    assert not output.exists()
+
+
 def selftest():
     import tempfile
     with tempfile.TemporaryDirectory() as work:
@@ -328,19 +375,29 @@ def selftest():
         assert not touches(['docs/testing.md'])
         rejected(lambda: receipt_errors({'stage': 'visual-canonical'}, chosen))
         rejected(lambda: checked_json('{"changes": [], "changes": []}'))
-    print('visual selection selftest ok (old tree, bootstrap, docs, singleton, deleted project, missing receipt)')
+        scenario = 'tests/support/visual-canon-scenario.ts'
+        dependencies = write_tree({
+            SPEC: 'import "../../support/visual-canon-scenario.ts";\n',
+            scenario: ('import "./inbox-browser.ts";\n'
+                       'import "../../core/features/program-container-runtime.ts";\n'),
+            'tests/support/inbox-browser.ts': 'export const inbox = 1;\n',
+            'core/features/program-container-runtime.ts': 'export const runtime = 1;\n',
+        })
+        selftest_capture_imports(work, write_tree, dependencies)
+    print('visual selection selftest ok (old tree, bootstrap, docs, imports, singleton, deleted project, missing receipt)')
 
 
-def hook(source, base, candidate, directory):
+def hook(source, base, candidate, directory, imported):
     changed = changed_paths(source, base, candidate)
     product = any(map(product_path, changed))
-    if not product and not touches(changed):
-        print('skip')  # Git proves the frames and intents are identical to HEAD.
+    visual = touches(changed)
+    if not product and not visual and imported.isdisjoint(changed):
+        print('skip')
         return
     contract_only = not product and any(p in CONTRACT or p.startswith(ROOT) and
                         not p.startswith((ROOT + 'intents/', ROOT + 'baselines/', ATTACHMENTS))
                         for p in changed)
-    if not product and not contract_only:
+    if not product and not contract_only and visual:
         raise ValueError('Baseline, declaration or diff changed without a UI/client/theme change')
     selected = selection(source, base, candidate, changed,
                          scope=None if contract_only else 'commit',
@@ -354,7 +411,8 @@ if __name__ == '__main__':
         selftest()
     else:
         try:
-            source, base, candidate, directory = sys.argv[1:]
-            hook(source, base, candidate, pathlib.Path(directory))
+            source, base, candidate, directory, graphs, workspace = sys.argv[1:]
+            hook(source, base, candidate, pathlib.Path(directory),
+                 capture_imports(pathlib.Path(graphs), pathlib.Path(workspace)))
         except (ValueError, TypeError, KeyError) as error:
             sys.exit('visual-hook: ' + str(error))
