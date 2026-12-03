@@ -114,6 +114,7 @@
       ]
     },
     "sidebar@1280": {
+      "task-crumbs": [[248, 52, 712, 35]],
       "sidebar": [
         [0, 0, 248, 800]
       ],
@@ -125,6 +126,7 @@
       ]
     },
     "toast-update@1280": {
+      "task-crumbs": [[248, 52, 984, 35]],
       "update-toast": [
         [888, 676, 392, 124]
       ],
@@ -248,6 +250,7 @@
       ]
     },
     "toast-update@600": {
+      "task-crumbs": [[48, 52, 504, 35]],
       "update-toast": [
         [208, 676, 392, 124]
       ],
@@ -359,6 +362,7 @@
       ]
     },
     "terminal-dock@1280": {
+      "task-crumbs": [[248, 52, 984, 35]],
       "terminal-dock": [
         [372, 350, 736, 240]
       ],
@@ -370,36 +374,43 @@
       ]
     },
     "panel-sessions@1280": {
+      "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-timeline@1280": {
+      "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-work-collapsed@1280": {
+      "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-work-expanded@1280": {
+      "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-images-yours@1280": {
+      "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-images-agent@1280": {
+      "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "image-dialog@1280": {
+      "task-crumbs": [[248, 52, 81, 35], [951, 52, 9, 35]],
       "image-dialog": [
         [329, 4, 622, 570]
       ],
@@ -408,16 +419,19 @@
       ]
     },
     "permission-dock@1280": {
+      "task-crumbs": [[248, 52, 984, 35]],
       "permission-dock": [
         [372, 500, 736, 280]
       ]
     },
     "panel-activity@1280": {
+      "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "transcript-running@1280": {
+      "task-crumbs": [[248, 52, 984, 35]],
       "transcript": [
         [248, 110, 984, 480]
       ],
@@ -429,6 +443,7 @@
       ]
     },
     "transcript-error@1280": {
+      "task-crumbs": [[248, 52, 984, 35]],
       "transcript": [
         [248, 110, 984, 480]
       ],
@@ -443,6 +458,7 @@
     },
     "settings-execution@1280": { "settings-dialog": [[0, 0, 1280, 800]] },
     "form-dock@1280": {
+      "task-crumbs": [[248, 52, 984, 35]],
       "form-dock": [
         [372, 499, 736, 281]
       ]
