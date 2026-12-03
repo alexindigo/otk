@@ -12,7 +12,11 @@ import {
 } from "solid-js";
 import { nativeAttributes } from "./native-attributes.ts";
 import { acquireViewport, type ViewportPosition } from "./viewport.ts";
-import { scrollbarGeometry, scrollbarPosition } from "./scrollbar.ts";
+import {
+  revealScrollItem,
+  scrollbarGeometry,
+  scrollbarPosition,
+} from "./scrollbar.ts";
 
 export type ScrollAxis = "both" | "x" | "y";
 export type ScrollbarPaint = "otk" | "native" | "thin" | "hidden";
@@ -29,9 +33,13 @@ export interface ScrollRegionControl {
   scrollTo(left: number, top: number): void;
 }
 
+interface ScrollReveal {
+  selector: string;
+  key: string;
+}
 interface HorizontalPaging {
   item: string;
-  reveal: { selector: string; key: string };
+  reveal: ScrollReveal;
   previous(visible: () => boolean, page: () => void): Element;
   next(visible: () => boolean, page: () => void): Element;
 }
@@ -63,6 +71,7 @@ export default function ScrollRegion<
     /** For horizontal-only lanes: reveal the track in its own row on overflow. */
     horizontalTrack?: "in-flow";
     paging?: HorizontalPaging;
+    reveal?: ScrollReveal;
     onGeometry?(geometry: ScrollRegionGeometry): void;
     control?(control: ScrollRegionControl): void;
   },
@@ -82,6 +91,7 @@ export default function ScrollRegion<
       "inactive",
       "horizontalTrack",
       "paging",
+      "reveal",
       "onGeometry",
       "control",
     ],
@@ -107,14 +117,12 @@ export default function ScrollRegion<
     clearTimeout(idle);
     idle = setTimeout(() => setActive(false), 1200);
   };
+  const revealTarget = () => props.reveal ?? props.paging?.reveal;
   const reveal = () => {
-    if (!viewport?.isConnected || !props.paging) return;
-    viewport.querySelector(props.paging.reveal.selector)?.scrollIntoView({
-      inline: "nearest",
-      block: "nearest",
-    });
+    const target = revealTarget();
+    if (target) revealScrollItem(viewport, target.selector);
   };
-  createEffect(() => props.paging?.reveal.key, () => onSettled(reveal));
+  createEffect(() => revealTarget()?.key, () => onSettled(reveal));
   const apply = (direction: -1 | 1) => {
     if (!props.paging) return;
     const bounds = viewport.getBoundingClientRect();

@@ -18,6 +18,15 @@ export default function Autocomplete(
       class="otk-autocomplete"
       role="listbox"
       aria-label="Prompt completions"
+      reveal={{
+        selector: '[role="option"][aria-selected="true"]',
+        get key() {
+          return JSON.stringify([
+            props.selected,
+            props.options[props.selected]?.id,
+          ]);
+        },
+      }}
     >
       <For each={props.options} keyed={(option) => option.id}>
         {(option, index) => (
