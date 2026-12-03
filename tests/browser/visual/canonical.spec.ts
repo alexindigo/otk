@@ -430,7 +430,7 @@ async function captureCanonical(
         await expect(subagents(page)).toHaveAccessibleName(
           "Subagents: 1 opened",
         );
-        await taskCrumb(page, parent).click();
+        await view(parent, () => taskCrumb(page, parent).click());
         await expect(taskCrumb(page, parent)).toHaveAttribute(
           "aria-current",
           "page",
