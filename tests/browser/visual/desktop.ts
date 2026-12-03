@@ -160,6 +160,7 @@ export async function desktopScene(
   const composer = page.locator(".otk-composer:not([hidden])");
   const meter = page.getByRole("meter", { name: "Context window used" });
   const panel = page.locator(".otk-right-panel");
+  const panelCrumbs = { "right-panel": panel, "task-crumbs": crumbs };
   const opened = page.locator(
     ".otk-list-picker[popover]:popover-open, .otk-picker-panel[popover]:popover-open, .otk-prompt [popover]:popover-open",
   ).first();
@@ -368,6 +369,7 @@ export async function desktopScene(
       });
     case "terminal-dock": {
       await shot({
+        "task-crumbs": crumbs,
         "terminal-dock": page.getByRole("region", {
           name: "Terminal",
           exact: true,
@@ -423,7 +425,7 @@ export async function desktopScene(
       return;
     }
     case "panel-sessions":
-      return await shot({ "right-panel": panel }, async () => {
+      return await shot(panelCrumbs, async () => {
         await openPanel();
         const sessions = panel.getByRole("navigation", {
           name: "Project sessions",
@@ -454,7 +456,7 @@ export async function desktopScene(
         await blur();
       });
     case "panel-timeline":
-      return await shot({ "right-panel": panel }, async () => {
+      return await shot(panelCrumbs, async () => {
         await openPanel();
         await panelTab("Timeline");
         await expect(
@@ -462,7 +464,7 @@ export async function desktopScene(
         ).toBeVisible();
       });
     case "panel-work-collapsed":
-      return await shot({ "right-panel": panel }, async () => {
+      return await shot(panelCrumbs, async () => {
         await showWork();
         await expect(panel.locator('[data-tool="bash"]')).toBeVisible();
         await expect(
@@ -472,7 +474,7 @@ export async function desktopScene(
         await blur();
       });
     case "panel-work-expanded":
-      return await shot({ "right-panel": panel }, async () => {
+      return await shot(panelCrumbs, async () => {
         await showWork();
         await panel.locator('[data-tool="bash"]').getByRole("button", {
           expanded: false,
@@ -484,7 +486,7 @@ export async function desktopScene(
         await blur();
       });
     case "panel-images-yours":
-      return await shot({ "right-panel": panel }, async () => {
+      return await shot(panelCrumbs, async () => {
         await openPanel();
         await panelTab("Images");
         await expect(button("Your images")).toHaveAttribute(
@@ -494,10 +496,11 @@ export async function desktopScene(
         await imageReady(panel, "panel-mockup.png");
       });
     case "panel-images-agent":
-      return await shot({ "right-panel": panel }, selectAgentImages);
+      return await shot(panelCrumbs, selectAgentImages);
     case "image-dialog": {
       const imageDialog = page.getByRole("dialog");
       return await shot({
+        "task-crumbs": crumbs,
         "image-dialog": imageDialog,
         "right-panel": panel,
       }, async () => {
@@ -514,6 +517,7 @@ export async function desktopScene(
     }
     case "permission-dock":
       await shot({
+        "task-crumbs": crumbs,
         "permission-dock": page.locator(".otk-permission-dock"),
       }, async () => {
         await act("release");
@@ -529,16 +533,15 @@ export async function desktopScene(
       await expect(button("Allow once")).toBeHidden();
       return;
     case "panel-activity": {
-      const activity = page.locator(".otk-right-panel");
-      return await shot({ "right-panel": activity }, async () => {
+      return await shot(panelCrumbs, async () => {
         await act("release");
         await openReview();
-        if (!await activity.isVisible()) {
+        if (!await panel.isVisible()) {
           await button("Open right panel").click();
         }
         await panelTab("Activity");
         await expect(
-          activity.getByText("deno task check:release", { exact: false })
+          panel.getByText("deno task check:release", { exact: false })
             .first(),
         ).toBeVisible();
       });
@@ -546,6 +549,7 @@ export async function desktopScene(
     case "transcript-running":
       return await shot(
         {
+          "task-crumbs": crumbs,
           transcript: reviewTranscript(),
           "composer-toolbar": toolbar,
           "composer-frame": composer,
@@ -567,7 +571,11 @@ export async function desktopScene(
       );
     case "transcript-error":
       return await shot(
-        { transcript: reviewTranscript(), "composer-frame": composer },
+        {
+          "task-crumbs": crumbs,
+          transcript: reviewTranscript(),
+          "composer-frame": composer,
+        },
         async () => {
           await failedReview();
           const error = reviewTranscript().getByText(
@@ -634,6 +642,7 @@ export async function desktopScene(
     }
     case "form-dock":
       return await shot({
+        "task-crumbs": crumbs,
         "form-dock": page.getByRole("region", {
           name: "Pending form",
           exact: true,
