@@ -7,6 +7,8 @@ export type OutboxPrompt = PromptInput & {
   mode: "normal";
   branchScope?: { profile: string; boundaryID?: string };
   branchConsent?: string;
+  /** A fresh Send may replace only the tombstone that released its draft. */
+  afterRecall?: string;
 };
 
 /** Bind the choice to the staged tail and distinguish a later restage. */
@@ -51,4 +53,8 @@ export interface OutboxFrame {
 export interface OutboxWriteReceipt {
   messageID: string;
   state: PromptOutboxState;
+}
+export interface OutboxStatus {
+  state: PromptOutboxState;
+  afterRecall?: string;
 }

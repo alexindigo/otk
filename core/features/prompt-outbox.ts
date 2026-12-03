@@ -91,6 +91,10 @@ function prompt(p: Record<string, unknown>): OutboxPrompt {
   const agent = text(p, "agent", true), variant = text(p, "variant", true);
   const branchScope = parseBranchScope(p.branchScope);
   const branchConsent = text(p, "branchConsent", true);
+  const afterRecall = text(p, "afterRecall", true);
+  if (afterRecall !== undefined && !/^[a-f0-9]{64}$/.test(afterRecall)) {
+    throw new HarnessError("params", "Invalid recalled prompt version");
+  }
   return {
     ...identity(p),
     mode: "normal",
@@ -100,6 +104,7 @@ function prompt(p: Record<string, unknown>): OutboxPrompt {
     ...(variant === undefined ? {} : { variant }),
     ...(branchScope ? { branchScope } : {}),
     ...(branchConsent ? { branchConsent } : {}),
+    ...(afterRecall ? { afterRecall } : {}),
     ...(model
       ? {
         model: {
@@ -265,7 +270,7 @@ export class PromptDeliveryOutbox implements FrameSource {
             throw new HarnessError("session", "That session is not available.");
           }
         }
-        const { branchScope, branchConsent, ...body } = input;
+        const { branchScope, branchConsent, afterRecall, ...body } = input;
         const payload = canonicalRequest(body);
         const fingerprint = await requestFingerprint(canonicalRequest(input));
         const owner = branchScope && {
@@ -283,6 +288,7 @@ export class PromptDeliveryOutbox implements FrameSource {
             fingerprint,
             branchScope: owner,
             consentBoundary: branchConsent,
+            afterRecall,
           }, tx);
           if (!state) {
             throw new HarnessError(
@@ -321,6 +327,13 @@ export class PromptDeliveryOutbox implements FrameSource {
         const row = this.#entry(target);
         return row && this.#recallable(row) ? this.#unpack(row) : null;
       },
+    });
+    rpc.register("session.outbox.status", {
+      legacyCapability: "prompt",
+      params: identity,
+      execution: readExecution(scope),
+      handler: (_, { sessionID, messageID }) =>
+        this.#store.status(sessionID, messageID),
     });
     rpc.register("session.outbox.stopped", {
       legacyCapability: "prompt",

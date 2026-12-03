@@ -76,6 +76,52 @@ Deno.test("outbox keeps complete input outside SQLite and removes only unowned f
   }
 });
 
+Deno.test("by-ID status proves removal and only its tombstone can requeue that same message", () => {
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [promptOutboxMigrations], { busyms: 1000 });
+  const outbox = new PromptOutbox(db);
+  const input = {
+    sessionID: "s",
+    messageID: "a",
+    intent: "queue" as const,
+    createdAt: 1,
+    payload: "Before Edit",
+    fingerprint: "first",
+  };
+  try {
+    assertEquals(outbox.status("s", "a"), null);
+    assertEquals(outbox.enqueue(input), "queued");
+    assertEquals(outbox.status("other", "a"), null);
+    assertEquals(outbox.status("s", "a"), { state: "queued" });
+    assertEquals(outbox.recall("s", "a"), true);
+    assertEquals(outbox.status("s", "a"), {
+      state: "recalled",
+      afterRecall: "first",
+    });
+    assertEquals(outbox.enqueue(input), "recalled");
+    const edited = {
+      ...input,
+      payload: "After Edit",
+      fingerprint: "second",
+      afterRecall: "first",
+    };
+    assertEquals(outbox.enqueue(edited), "queued");
+    assertEquals(outbox.active("s").map((row) => outbox.readPayload(row)), [
+      "After Edit",
+    ]);
+    assertEquals(outbox.enqueue(input), undefined);
+    assertEquals(outbox.recall("s", "a"), true);
+    assertEquals(outbox.enqueue(edited), "recalled");
+    assertEquals(outbox.status("s", "a"), {
+      state: "recalled",
+      afterRecall: "second",
+    });
+  } finally {
+    db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
 Deno.test("outbox upgrade preserves existing claims and pending input across process replacement", () => {
   const path = Deno.makeTempDirSync();
   const open = (upgrade: boolean) => {
