@@ -13,6 +13,81 @@ const trailCrumb = (id: string, depth = 0): TrailCrumb => ({
   status: "none",
 });
 
+Deno.test("crumb snapshots preserve keys across reorder, shrink and empty rows and link only visible parents", () => {
+  const project = { sidecarId: "local", directory: "/project" };
+  let task: TaskRecord = {
+    id: "editor",
+    directory: project.directory,
+    name: "Editor",
+    order: 0,
+    sessions: ["root", "other"],
+  };
+  const replica = createEntityStateStore({ read: () => undefined });
+  try {
+    const navigation = createTaskNavigation(() => task, undefined, {
+      entry: (_, id) => ({
+        title: id,
+        ...(id === "helper" || id === "peer"
+          ? { hierarchy: { rootID: "root" }, parentID: "root" }
+          : {}),
+      }),
+      entities: () => replica,
+      opened: () =>
+        new Map([
+          ["root", {}],
+          ["peer", { openedAt: 1 }],
+          ["helper", { openedAt: 2 }],
+          ["other", {}],
+        ]),
+    });
+    navigation.accept({
+      ...project,
+      kind: "task",
+      taskID: task.id,
+      member: "other",
+    });
+    const view = navigation.current([trailCrumb("other")]);
+    const facts = (rows: typeof view.crumbs) =>
+      rows.map((item) => [item.key, item.childOfPrevious, item.current]);
+    assertEquals(facts(view.crumbs), [
+      ["root", false, false],
+      ["peer", true, false],
+      ["helper", false, false],
+      ["other", false, true],
+    ]);
+    assertEquals(facts(view.visibleCrumbs(["root", "helper", "other"])), [
+      ["root", false, false],
+      ["helper", true, false],
+      ["other", false, true],
+    ]);
+    assertEquals(facts(view.visibleCrumbs(["peer", "helper", "other"])), [
+      ["peer", false, false],
+      ["helper", false, false],
+      ["other", false, true],
+    ]);
+    const retained = view.crumbs[2];
+    assertEquals(facts(view.visibleCrumbs(["helper"])), [[
+      "helper",
+      false,
+      false,
+    ]]);
+    assertEquals(view.visibleCrumbs([]), []);
+    task = { ...task, sessions: ["other", "root"] };
+    assertEquals(facts(navigation.current([trailCrumb("other")]).crumbs), [
+      ["other", false, true],
+      ["root", false, false],
+      ["peer", true, false],
+      ["helper", false, false],
+    ]);
+    assertEquals(retained.key, "helper");
+    assertEquals("sessionID" in retained && retained.sessionID, "helper");
+    navigation.accept(undefined);
+    assertEquals(navigation.current().crumbs, []);
+  } finally {
+    replica.stop();
+  }
+});
+
 Deno.test("task navigation keeps both members after + and switching is selection only", () => {
   const project = { sidecarId: "local", directory: "/project" };
   let task: TaskRecord = {

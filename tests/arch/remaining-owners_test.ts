@@ -24,22 +24,24 @@ Deno.test("remaining UI owners keep native select arrows, form width and overflo
   const read = (path: string) =>
     Deno.readTextFile(new URL(`../../packages/ui/${path}`, import.meta.url));
   const form = await read("components/Form.css"),
-    rows = await read("components/list-presentation.ts"),
-    tabs = await read("components/TaskTrail.tsx"),
+    rows = await read("components/crumb-presentation.ts"),
+    tabs = await read("components/CrumbRow.tsx"),
     editor = await read("components/prompt/Editor.css");
   assert(
     !/max-width\s*:/.test(form),
     "Form delegates its width to its surface",
   );
   assert(
-    !/crumbs\.length\s*[<>=]|index\s*<\s*2|length\s*-\s*2/.test(rows),
+    !/\b(?:crumbs|items)\.length\s*[<>=]|index\s*<\s*2|length\s*-\s*2/
+      .test(rows + tabs),
     "No count folding",
   );
   assert(
-    tabs.includes("<OverflowRow") && tabs.includes("required={") &&
-      tabs.includes("required={rows().map((row) => row.id)}") &&
-      tabs.includes("editing(row.id)") && tabs.includes("compactMeasure=") &&
-      tabs.includes("uncompacted="),
+    tabs.includes("<OverflowRow") &&
+      tabs.includes("required={row().required}") &&
+      rows.includes("item.required || item.current || item.editing") &&
+      tabs.includes("compactMeasure=") &&
+      tabs.includes("uncompacted={row().editor ? [row().editor!] : undefined}"),
   );
   assert(
     !/\b(?:width|height)\s*:[^;]*\b\d+(?:vh|vw)\b/.test(editor),

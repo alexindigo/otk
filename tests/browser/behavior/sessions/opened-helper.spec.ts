@@ -18,6 +18,96 @@ import { activity, sessionContext } from "../../pages/sessions.ts";
 const tags = {
   tag: ["@sessions", "@composer", "@contracts", "@isolated"],
 };
+
+test("sessions.root-and-helper-share-one-crumb-template", tags, async ({
+  isolatedState: state,
+  page,
+}, info) => {
+  const rootTitle = "QML playground decisions resume";
+  const childTitle = "QML playground editor design";
+  const root = await seed(state, rootTitle);
+  const child = await seed(state, childTitle, root.nativeID);
+  await state.product("tasks.create", {
+    name: "QML playground",
+    directory: state.directory,
+    sessions: [root.id],
+  });
+  await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+  await state.product("prefs.set", { key: "animationsOff", value: true });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openSession(state, page, root.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+  await state.product("sessions.opened", { sessionID: root.id, opened: true });
+  await state.product("sessions.opened", { sessionID: child.id, opened: true });
+
+  const row = crumbRow(page).getByRole("navigation", { name: "Task sessions" });
+  const chips = [taskCrumb(page, root.id), taskCrumb(page, child.id)];
+  const inspect = async (current: number, stateName: string) => {
+    await expect(chips[current]).toHaveAttribute("aria-current", "page");
+    await expect(chips[1 - current]).not.toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(row.locator(".otk-trail-separator:visible")).toHaveCount(1);
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    const faces = await Promise.all(
+      chips.map((chip) =>
+        chip.evaluate((control) => {
+          const label = control.querySelector<HTMLElement>(".otk-crumb-title")!;
+          const face = control.getBoundingClientRect();
+          const style = getComputedStyle(label);
+          const range = document.createRange();
+          range.selectNodeContents(label);
+          const text = range.getBoundingClientRect();
+          return {
+            tag: control.tagName,
+            title: label.textContent,
+            font: [style.fontFamily, style.fontSize, style.lineHeight],
+            weight: style.fontWeight,
+            overflow: [style.overflow, style.textOverflow, style.whiteSpace],
+            clipped: text.width > label.getBoundingClientRect().width + 1,
+            inset: [text.left - face.left, face.right - text.right],
+            left: face.left,
+            right: face.right,
+            middle: face.top + face.height / 2,
+          };
+        })
+      ),
+    );
+    const [rootFace, childFace] = faces;
+    expect(faces.map(({ title }) => title)).toEqual([rootTitle, childTitle]);
+    expect(faces.map(({ clipped }) => clipped)).toEqual([false, false]);
+    expect(rootFace.tag).toBe(childFace.tag);
+    expect(rootFace.font).toEqual(childFace.font);
+    expect(rootFace.overflow).toEqual(childFace.overflow);
+    expect(Math.abs(rootFace.middle - childFace.middle)).toBeLessThanOrEqual(1);
+    const separator = (await row.locator(".otk-trail-separator:visible")
+      .boundingBox())!;
+    expect(rootFace.right).toBeLessThanOrEqual(separator.x + 1);
+    expect(separator.x + separator.width).toBeLessThanOrEqual(
+      childFace.left + 1,
+    );
+    expect(childFace.left - rootFace.right).toBeLessThanOrEqual(
+      separator.width + 2 * Math.max(rootFace.inset[1], childFace.inset[1]) + 1,
+    );
+    await chips[current].blur();
+    await page.mouse.move(0, 0);
+    await page.screenshot({
+      path: info.outputPath(`one-crumb-row-${stateName}-dark.png`),
+      animations: "disabled",
+      caret: "hide",
+    });
+    return faces.map(({ weight }) => weight);
+  };
+
+  const rootWeights = await inspect(0, "root");
+  await chips[1].click();
+  const childWeights = await inspect(1, "child");
+  expect(childWeights).toEqual([rootWeights[1], rootWeights[0]]);
+});
+
 test.describe("delivered helper", () => {
   test.use({ profile: "contract-sessions-default" });
   test(
@@ -165,8 +255,9 @@ test("sessions.opened-helpers-are-ordered-crumbs-until-closed", tags, async ({
       frame.t === "inbox.opened" ||
       frame.t === "request.result" && request?.method === "sessions.opened"
     );
+  // One crumb row: retained helpers and active ancestry use the same link.
   const button = (p: Page, name: string) =>
-    crumbRow(p).getByRole("button", { name, exact: true });
+    crumbRow(p).getByRole("link", { name, exact: true });
   const taskRow = (p: Page) =>
     crumbRow(p).getByRole("navigation", { name: "Task sessions" });
   const rowIDs = (p: Page) =>
@@ -255,7 +346,7 @@ test("sessions.opened-helpers-are-ordered-crumbs-until-closed", tags, async ({
   );
   await expect(taskCrumb(cold, first.id)).toHaveCount(1);
   // Both helpers are opened. D67 wins over their opposite Open order here.
-  const ancestry = taskRow(cold).locator(".otk-trail [data-crumb]");
+  const ancestry = taskRow(cold).locator('[data-crumb-path="true"]');
   await expect.poll(() =>
     ancestry.evaluateAll((controls) =>
       controls.map((control) => [

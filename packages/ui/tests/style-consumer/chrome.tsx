@@ -4,7 +4,7 @@ import {
   type ActionControl,
   createDisclosures,
   createTabs,
-  type TaskMember,
+  hashFor,
 } from "@otk/client";
 import { solidState } from "../../state/binding.ts";
 import { DEFAULT_PREFS } from "@otk/protocol";
@@ -12,23 +12,19 @@ import ProjectTabs from "../../components/ProjectTabs.tsx";
 import ProjectInbox from "../../components/ProjectInbox.tsx";
 import { PlusIcon } from "../../components/ChromeIcons.tsx";
 import Popover from "../../components/surface/Popover.tsx";
-import TaskMembers from "../../components/TaskMembers.tsx";
+import CrumbRow from "../../components/CrumbRow.tsx";
+import type { CrumbItem } from "../../components/Crumb.tsx";
 const tabs = createTabs(() =>
   Promise.reject(new Error("No promotion expected"))
 );
 const project = { sidecarId: "local", directory: "/workspace/project" };
-const members: TaskMember[] = [
+const titles = [
   "Original editor design",
   "Controller synchronization",
   "Integration coverage",
   "Performance review",
   "Playground documentation",
-].map((title, index) => ({
-  id: String(index),
-  title,
-  lamp: { state: index === 0 ? "working" : "none" },
-  required: index === 0,
-}));
+];
 export default function Scene() {
   const tree = createDisclosures({ factory: solidState });
   const [reserve, setReserve] = createSignal(false),
@@ -43,6 +39,27 @@ export default function Scene() {
       return Promise.resolve({ kind: "shown" });
     },
   });
+  const items = (): CrumbItem[] =>
+    titles.slice(0, count()).map((title, index) => {
+      const sessionID = String(index);
+      const light = index === 0 ? "working" : "none";
+      return {
+        key: sessionID,
+        sessionID,
+        title,
+        lamp: { state: light },
+        light,
+        href: hashFor({ sidecarId: project.sidecarId, sessionID }),
+        actions: project,
+        current: selected() === sessionID,
+        required: index === 0,
+        childOfPrevious: false,
+        kind: "member",
+        activePath: selected() === sessionID,
+        depth: 0,
+        helper: false,
+      };
+    });
   styleTest.taskMembers = (count) => {
     setSelected(String(count - 1));
     setCount(count);
@@ -114,21 +131,21 @@ export default function Scene() {
           }}
         />
         <Show when={count()}>
-          <TaskMembers
+          <CrumbRow
             task="Editor"
-            members={members.slice(0, count())}
-            selected={selected()}
-            openAction={(row) => select(row.id)}
-            target={(sessionID) => ({
-              kind: "session",
-              data: {
-                ...project,
-                sessionID,
-                origin: "chip",
-                title: members[Number(sessionID)].title,
+            items={items()}
+            actions={{
+              onOpen: (row) => select(row.key),
+              onVisible: (keys) =>
+                items().filter((row) => keys.includes(row.key)),
+              onMenu: () => undefined,
+              onFocus: () => undefined,
+              onRename: {
+                onEdit: () => {},
+                onCancel: () => {},
+                onCommit: () => {},
               },
-            })}
-            current={() => <span>{members[Number(selected())].title}</span>}
+            }}
           />
         </Show>
         <Popover
