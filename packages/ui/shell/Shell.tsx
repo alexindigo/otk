@@ -332,12 +332,9 @@ export default function Shell(
         if (movedToSheet) focusControl(panelToggle, { preventScroll: true });
       } else if (previous?.sheet) {
         if (movedToSheet || document.activeElement === document.body) {
-          if (
-            !focusControl(sheetOrigin, { preventScroll: true }) &&
-            commands.enabled("prompt.focus")
-          ) {
-            void commands.run("prompt.focus").catch(fail);
-          }
+          keyboard.focusOwner.surfaceClosed(sheetOrigin, true, {
+            preventScroll: true,
+          });
         }
         sheetOrigin = undefined;
         movedToSheet = false;
@@ -976,7 +973,7 @@ export default function Shell(
                   { kind: "text", text },
                 )
               );
-              void commands.run("prompt.focus").catch(fail);
+              keyboard.focusOwner.composer("terminal-add");
             },
             project,
             entries,

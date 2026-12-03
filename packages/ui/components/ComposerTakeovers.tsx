@@ -2,7 +2,7 @@
 import { META_SEPARATOR, sessionComposerLink, taskHelpers } from "@otk/client";
 import "./ComposerTakeovers.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
-import { createMemo, type Element, For, Show } from "solid-js";
+import { createEffect, createMemo, type Element, For, Show } from "solid-js";
 import { useUiRegistries } from "../registries/context.tsx";
 import { useSessionPorts } from "../registries/session.tsx";
 import ContentSlot from "./ContentSlot.tsx";
@@ -55,7 +55,7 @@ export default function ComposerTakeovers(
   },
 ): Element {
   const { takeovers } = useUiRegistries(), session = useSessionPorts();
-  const { commands } = useCommandPorts();
+  const { commands, keyboard } = useCommandPorts();
   let activity: HTMLDivElement | undefined;
   const focusHome = () => {
     focusControl(activity, { focusVisible: false });
@@ -77,6 +77,9 @@ export default function ComposerTakeovers(
   const active = () => activeTakeovers().length > 0;
   const suspended = () => active() || !!props.suspended;
   const first = () => activeTakeovers()[0]?.id;
+  createEffect(active, (open, previous) => {
+    if (!open && previous) keyboard?.focusOwner.composer("takeover-closed");
+  });
   const hasComposer = () => !!props.children;
   // Public layout state: the session pane may center its empty prompt, but
   // an active takeover is session content and occupies the docked slot.
@@ -191,6 +194,11 @@ export default function ComposerTakeovers(
                       : undefined;
                   },
                   focusNotice: () => props.focusNotice?.(),
+                  opened: (home) => {
+                    if (item().id === first()) {
+                      keyboard?.focusOwner.takeoverOpened(home);
+                    }
+                  },
                 })}
             </For>
           </div>

@@ -105,7 +105,7 @@ export function registerFormTakeover(
     id: "forms",
     capability: "forms",
     active: (session) => !!session.forms?.().length,
-    component: () => {
+    component: (props) => {
       const session = useSessionPorts();
       return (
         <For
@@ -128,6 +128,7 @@ export function registerFormTakeover(
             };
             return (
               <FormDock
+                opened={props?.opened}
                 entities={session.entities?.()}
                 connected={session.connected?.() ?? true}
                 request={request()}

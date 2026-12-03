@@ -48,18 +48,14 @@ export default function Dialog(props: {
       const origin = originID
         ? document.getElementById(originID) ?? prior
         : prior;
-      focusControl(origin, {
+      const options = {
         focusVisible: ports.keyboard?.focusOwner.modality() === "pointer"
           ? false
           : undefined,
-      });
-      if (
-        origin &&
-        (!origin.isConnected || document.activeElement === document.body) &&
-        ports.commands.enabled("prompt.focus")
-      ) {
-        void ports.commands.run("prompt.focus").catch(() => {});
-      }
+      };
+      if (ports.keyboard) {
+        ports.keyboard.focusOwner.surfaceClosed(origin, true, options);
+      } else focusControl(origin, options);
     };
   });
   return (

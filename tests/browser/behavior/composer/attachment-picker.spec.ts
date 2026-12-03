@@ -47,6 +47,7 @@ for (const phase of ["initial-load", "reload", "focused", "after-editor"]) {
       ),
     )
       .toBeVisible();
+    await expect(prompt(page)).toBeFocused();
   });
 }
 
@@ -103,6 +104,7 @@ test("composer.attachment-picker-first-click-through-toolbar-refit", {
     page.mouse.up(),
   ]);
   await chooser.setFiles([]);
+  await expect(prompt(page)).toBeFocused();
   await expect(page.getByRole("button", { name: "More actions", exact: true }))
     .toHaveCount(0);
   await expect(page.getByRole("button", { name: "Attach files", exact: true }))

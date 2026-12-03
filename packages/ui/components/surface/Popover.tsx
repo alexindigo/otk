@@ -237,6 +237,7 @@ export default function Popover(props: {
       : props.preview && previewFocus?.isConnected
       ? previewFocus
       : trigger;
+    const ownedFocus = panel?.contains(document.activeElement) ?? false;
     restoringFocus = true;
     try {
       panel?.hidePopover();
@@ -244,7 +245,17 @@ export default function Popover(props: {
       if (restore !== false) {
         const callback = restore ?? returnToInput;
         if (callback) callback();
-        else focusControl(origin, { focusVisible: reason === "keyboard" });
+        else {
+          const options = { focusVisible: reason === "keyboard" };
+          if (ports.keyboard) {
+            ports.keyboard.focusOwner.surfaceClosed(
+              origin,
+              false,
+              options,
+              ownedFocus,
+            );
+          } else focusControl(origin, options);
+        }
       }
     } finally {
       restoringFocus = false;
@@ -606,7 +617,11 @@ export default function Popover(props: {
                 if (props.restoreOnLightDismiss && active && !restoringFocus) {
                   const invoker = trigger;
                   afterFocusLayout(() => {
-                    if (!active && invoker.isConnected) focusControl(invoker);
+                    if (!active && invoker.isConnected) {
+                      if (ports.keyboard) {
+                        ports.keyboard.focusOwner.surfaceClosed(invoker, false);
+                      } else focusControl(invoker);
+                    }
                   });
                 }
                 release();

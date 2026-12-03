@@ -30,6 +30,7 @@ import { useSessionPorts } from "../registries/session.tsx";
 import type {
   SurfaceRegistry,
   TakeoverDefinition,
+  TakeoverPorts,
 } from "../registries/shell.ts";
 export function registerQuestionTakeover(
   registry: SurfaceRegistry<TakeoverDefinition>,
@@ -42,8 +43,7 @@ export function registerQuestionTakeover(
   });
 }
 function QuestionTakeover(
-  props: { notice?: () => import("solid-js").Element; focusNotice?(): void } =
-    {},
+  props: TakeoverPorts = {},
 ) {
   const session = useSessionPorts(), { commands } = useCommandPorts();
   const request = () => session.questions()[0];
@@ -51,6 +51,7 @@ function QuestionTakeover(
     <QuestionDock
       notice={props.notice}
       focusNotice={props.focusNotice}
+      opened={props.opened}
       request={request()}
       where={request()
         ? session.location?.(request()!.sessionID) ??
@@ -83,6 +84,7 @@ function Request(
     request: QuestionRequest;
     notice?: () => import("solid-js").Element;
     focusNotice?(): void;
+    opened?: TakeoverPorts["opened"];
     childTitle?: string;
     where?: string;
     onReply(id: string, answers?: string[][]): Promise<void>;
@@ -243,6 +245,7 @@ function Request(
     if (previous !== undefined && value !== previous) focusCurrent();
   });
   onSettled(() => {
+    props.opened?.(() => disclosureTrigger);
     const release = ports.keyboard?.layer(
       "question.close",
       () => card.contains(document.activeElement),
@@ -470,6 +473,7 @@ export default function QuestionDock(
     request?: QuestionRequest;
     notice?: () => import("solid-js").Element;
     focusNotice?(): void;
+    opened?: TakeoverPorts["opened"];
     childTitle?: string;
     where?: string;
     onReply(id: string, answers?: string[][]): Promise<void>;
@@ -483,6 +487,7 @@ export default function QuestionDock(
         <Request
           notice={props.notice}
           focusNotice={props.focusNotice}
+          opened={props.opened}
           request={q()}
           childTitle={props.childTitle}
           where={props.where}
