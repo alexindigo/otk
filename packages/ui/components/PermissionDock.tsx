@@ -34,7 +34,6 @@ import {
 } from "../keyboard/context.tsx";
 import { type SessionPorts, useSessionPorts } from "../registries/session.tsx";
 import { oldestPermission } from "@otk/client";
-import TakeoverHeader from "./TakeoverHeader.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import PermissionSummary from "./PermissionSummary.tsx";
@@ -305,23 +304,21 @@ function RequestDock(
       }}
     >
       <Takeover
+        request={props.request}
         notice={props.notice}
         responseFeedback={pending()
           ? feedbackPending
           : requestRefusal(response())}
         responseControl={(control) => pendingStatus = control}
-        title={() => (
-          <TakeoverHeader
-            request={props.request}
-            entityKey={`session:${props.request.sessionID}`}
-            title={props.request.detail.kind === "bash"
-              ? "Run this command?"
-              : "Allow this action?"}
-            detail={props.request.title}
-            where={props.where ?? props.request.kind}
-            childTitle={props.childTitle}
-          />
-        )}
+        heading={() => ({
+          entityKey: `session:${props.request.sessionID}`,
+          title: props.request.detail.kind === "bash"
+            ? "Run this command?"
+            : "Allow this action?",
+          detail: props.request.title,
+          where: props.where ?? props.request.kind,
+          childTitle: props.childTitle,
+        })}
         actions={() => (
           <div class="otk-permission-actions">
             <PrimaryAction

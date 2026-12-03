@@ -10,16 +10,19 @@ import {
   type EntityStateStore,
   lamp,
 } from "@otk/client";
+export interface TakeoverHeading {
+  title: string;
+  entityKey: string;
+  entities?: EntityStateStore;
+  where?: string;
+  childTitle?: string;
+  detail?: string;
+}
 export default function TakeoverHeader(
   props: {
     request: AttentionRequest;
-    title: string;
-    entityKey: string;
-    entities?: EntityStateStore;
-    where?: string;
+    heading: TakeoverHeading;
     topic?: Element;
-    childTitle?: string;
-    detail?: string;
     trigger?: Element;
   },
 ) {
@@ -30,20 +33,23 @@ export default function TakeoverHeader(
       <div class="otk-takeover-header">
         <StatusLight
           state={lamp(
-            props.entities ?? session?.entities?.(),
-            props.entityKey,
+            props.heading.entities ?? session?.entities?.(),
+            props.heading.entityKey,
           )}
         />
-        <h2 class="otk-control-label" title={props.detail ?? props.title}>
-          {props.title}
+        <h2
+          class="otk-control-label"
+          title={props.heading.detail ?? props.heading.title}
+        >
+          {props.heading.title}
         </h2>
         {props.topic}
-        <Show when={props.childTitle}>
+        <Show when={props.heading.childTitle}>
           <span
             class="otk-permission-child otk-control-label"
-            title={props.childTitle}
+            title={props.heading.childTitle}
           >
-            From {props.childTitle}
+            From {props.heading.childTitle}
           </span>
         </Show>
         <div class="otk-takeover-end">
@@ -52,12 +58,12 @@ export default function TakeoverHeader(
               Your draft is kept
             </span>
           </Show>
-          <Show when={props.where}>
+          <Show when={props.heading.where}>
             <span
               class="otk-takeover-where otk-control-label"
-              title={props.where}
+              title={props.heading.where}
             >
-              {props.where}
+              {props.heading.where}
             </span>
           </Show>
           {props.trigger}

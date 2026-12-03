@@ -20,7 +20,6 @@ import { bindPrimaryAction } from "../state/primary-action.ts";
 import type { FormAnswer, FormRequest } from "@otk/protocol";
 import { solidState } from "../state/binding.ts";
 import Takeover from "./surface/Takeover.tsx";
-import TakeoverHeader from "./TakeoverHeader.tsx";
 import Disclosure, { useDisclosure } from "./Disclosure.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
@@ -137,6 +136,7 @@ export default function FormDock(
         hasContent={() => !pending()}
         layout={(decline) => (
           <Takeover
+            request={props.request}
             responseFeedback={pending()
               ? feedbackPending
               : requestRefusal(response())}
@@ -147,18 +147,14 @@ export default function FormDock(
                 {derived().active.length} fields need a response
               </p>
             )}
-            title={(trigger) => (
-              <TakeoverHeader
-                request={props.request}
-                entities={props.entities}
-                entityKey={props.request.owner.kind === "session"
-                  ? `session:${props.request.owner.sessionID}`
-                  : `project:${props.request.owner.directory}`}
-                title={props.request.title}
-                where={props.request.directory}
-                trigger={trigger}
-              />
-            )}
+            heading={() => ({
+              entities: props.entities,
+              entityKey: props.request.owner.kind === "session"
+                ? `session:${props.request.owner.sessionID}`
+                : `project:${props.request.owner.directory}`,
+              title: props.request.title,
+              where: props.request.directory,
+            })}
             actions={() => (
               <div class="otk-question-actions">
                 <PrimaryAction
