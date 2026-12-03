@@ -32,6 +32,7 @@ import {
   VISUAL_TIME,
 } from "./visual-canon-content.ts";
 import { recoveredRetryMessages } from "./visual-recovered-retry.ts";
+import { failedRunMessages } from "./visual-run-failed.ts";
 
 export const VISUAL_PARENT = "tstv1-otk";
 export const VISUAL_CHILD = "tstv1-canonical-child";
@@ -587,6 +588,14 @@ export async function visualCanonScenario(rich = false) {
               0,
               childMessages.length,
               ...recoveredRetryMessages(VISUAL_CHILD),
+            );
+            return null;
+          }
+          if (frame.params.sessionID === VISUAL_CHILD && action === "fail") {
+            childMessages.splice(
+              0,
+              childMessages.length,
+              ...await failedRunMessages(VISUAL_CHILD),
             );
             return null;
           }
