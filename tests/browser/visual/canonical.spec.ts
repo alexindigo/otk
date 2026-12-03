@@ -298,7 +298,7 @@ async function captureCanonical(
       return await shot(
         width === 600
           ? ["sidebar", "sessions-panel"]
-          : ["sidebar", "sessions-panel", "task-strip"],
+          : ["sidebar", "sessions-panel", "task-strip", "task-crumbs"],
         async () => {
           await sidebarPose(width === 1280);
           await state.product("layout.patch", {
@@ -356,6 +356,7 @@ async function captureCanonical(
       return;
     case "toast-update":
       return await shot([
+        "task-crumbs",
         "update-toast",
         "composer-toolbar",
         "composer-frame",
