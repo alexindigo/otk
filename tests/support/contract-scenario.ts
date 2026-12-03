@@ -57,8 +57,11 @@ export async function contractScenario(profile: Profile) {
   }
   if (profile === "contract-visual-inbox") return await visualScenario();
   if (profile === "contract-visual-canon") return await visualCanonScenario();
+  if (profile === "contract-visual-completion") {
+    return await visualCanonScenario("completion");
+  }
   if (profile === "contract-visual-desktop") {
-    return await visualCanonScenario(true);
+    return await visualCanonScenario("desktop");
   }
   if (profile === "contract-visual-styles") {
     return await publicUiScenario("styles");

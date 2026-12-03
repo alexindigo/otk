@@ -18,7 +18,7 @@ import type {
 } from "@otk/protocol";
 import { usageHeader, UsageLedger } from "@otk/protocol";
 import { encodeBase64 } from "@std/encoding/base64";
-import { join } from "@std/path";
+import { basename, join } from "@std/path";
 import { publishUsage, turnDetail } from "./usage-summary.ts";
 import { PermissionStore, Projects } from "@otk/store";
 import { ProgramContainerRuntime } from "../../core/features/program-container-runtime.ts";
@@ -35,6 +35,10 @@ import {
 } from "./visual-canon-content.ts";
 import { seedRecoveredRetry } from "./visual-recovered-retry.ts";
 import { failedRunMessages } from "./visual-run-failed.ts";
+import {
+  visualCompletionCommands,
+  visualCompletionFiles,
+} from "./visual-completion-catalog.ts";
 
 export const VISUAL_PARENT = "tstv1-otk";
 export const VISUAL_CHILD = "tstv1-canonical-child";
@@ -79,8 +83,12 @@ const question = {
 } satisfies QuestionRequest;
 
 /** An isolated deterministic harness behind the same shipped app and RPCs. */
-export async function visualCanonScenario(rich = false) {
+export async function visualCanonScenario(
+  profile: "canonical" | "completion" | "desktop" = "canonical",
+) {
   const root = await fixture();
+  const rich = profile === "desktop";
+  const completionCatalog = profile === "completion";
   const now = () => VISUAL_TIME - 1_000;
   let environment: Readonly<Record<string, string>> | undefined;
   if (rich) {
@@ -225,6 +233,20 @@ export async function visualCanonScenario(rich = false) {
         value: desktop ? desktopAgents : agents,
         revision: 1,
       },
+      ...(completionCatalog
+        ? {
+          commands: {
+            state: "ready",
+            value: visualCompletionCommands,
+            revision: 1,
+          },
+          files: {
+            state: "ready",
+            value: visualCompletionFiles(directory),
+            revision: 1,
+          },
+        }
+        : {}),
     },
   });
   const publishCatalog = (directory?: string) => {
@@ -316,6 +338,16 @@ export async function visualCanonScenario(rich = false) {
         )
         : undefined,
       seed(entries) {
+        if (completionCatalog) {
+          // Slash currently exposes the project-path submenu's internal close
+          // command. Its adapter path must not depend on the controller's TMPDIR.
+          for (const entry of entries) {
+            entry.directory = join(
+              "/workspace/projects",
+              basename(entry.directory),
+            );
+          }
+        }
         const [parent, ...others] = entries;
         parent.title = "Approve the visual regression workflow";
         entries.push({
@@ -406,6 +438,15 @@ export async function visualCanonScenario(rich = false) {
         models: {
           listModels: () => Promise.resolve(desktop ? desktopCatalog : catalog),
         },
+        ...(completionCatalog
+          ? {
+            commands: {
+              listCommands: () => Promise.resolve(visualCompletionCommands),
+              command: () =>
+                Promise.reject(new Error("Visual scenes do not run commands")),
+            },
+          }
+          : {}),
         catalogs: {
           watch(directory, receive, signal) {
             const lease = { directory, receive };
