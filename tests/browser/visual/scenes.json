@@ -43,7 +43,11 @@
     "settings-programs",
     "settings-execution",
     "form-dock",
-    "task-crumbs-opened"
+    "task-crumbs-opened",
+    "question-hidden",
+    "permission-hidden",
+    "question-composer-answer",
+    "question-answered"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -470,6 +474,50 @@
     "task-crumbs-opened@600": {
       "task-crumbs": [[48, 52, 504, 35]],
       "composer-frame": [[72, 670, 456, 110]]
+    },
+    "question-hidden@1280": {
+      "collapsed-takeover": [[360, 590, 760, 80]],
+      "composer-toolbar": [[372, 735, 736, 45]],
+      "composer-input": [[372, 670, 736, 65]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "sidebar": [[0, 0, 248, 800]],
+      "right-rail": [[1232, 0, 48, 800]]
+    },
+    "question-hidden@600": {
+      "collapsed-takeover": [[60, 590, 480, 80]],
+      "composer-toolbar": [[72, 735, 456, 45]],
+      "composer-input": [[72, 670, 456, 65]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "sidebar": [[0, 0, 48, 800]],
+      "right-rail": [[552, 0, 48, 800]]
+    },
+    "permission-hidden@1280": {
+      "collapsed-takeover": [[360, 590, 760, 80]],
+      "composer-toolbar": [[372, 735, 736, 45]],
+      "composer-input": [[372, 670, 736, 65]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "sidebar": [[0, 0, 248, 800]],
+      "right-rail": [[1232, 0, 48, 800]]
+    },
+    "permission-hidden@600": {
+      "collapsed-takeover": [[60, 590, 480, 80]],
+      "composer-toolbar": [[72, 735, 456, 45]],
+      "composer-input": [[72, 670, 456, 65]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "sidebar": [[0, 0, 48, 800]],
+      "right-rail": [[552, 0, 48, 800]]
+    },
+    "question-composer-answer@1280": {
+      "question-composer": [[360, 508, 760, 284]]
+    },
+    "question-composer-answer@600": {
+      "question-composer": [[60, 508, 480, 284]]
+    },
+    "question-answered@1280": {
+      "transcript": [[248, 87, 984, 575]]
+    },
+    "question-answered@600": {
+      "transcript": [[48, 87, 504, 575]]
     }
   }
 }
