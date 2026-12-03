@@ -49,7 +49,7 @@ export {
   type SessionPresentation,
 } from "./state/session-presentation.ts";
 export { default as Shell } from "./shell/Shell.tsx";
-export { default as ProjectSessions } from "./components/ProjectSessions.tsx";
+export { SessionList as ProjectSessions } from "./features/sessions.tsx";
 export {
   default as VirtualList,
   LIST_OVERSCAN,

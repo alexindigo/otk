@@ -6,7 +6,7 @@ import {
   type SessionStructure,
   taskEntityID,
 } from "@otk/protocol";
-import { collectionState } from "./collection-state.ts";
+import type { ReadState } from "./collection-state.ts";
 import {
   discoveredMembership,
   discoveredScopes,
@@ -24,6 +24,8 @@ import {
 } from "./session-tree.ts";
 import type { Selection } from "./session.ts";
 import type { ClientTabs, TabInput } from "./tabs.ts";
+
+const noSessionRows: SessionListRow[] = [];
 
 export function createServerSessionRows(o: {
   listOwner(id: string): ReturnType<typeof createSessionLists>;
@@ -146,6 +148,18 @@ export function createServerSessionRows(o: {
     const tasksKnown =
       inbox(p.sidecarId).projectTasks(input.directory) !== undefined;
     const answered = tasksKnown && lists.every((page) => owner.confirmed(page));
+    const failed = lists.map((list) => list.readout).find((read) =>
+      read.tag === "failed"
+    );
+    const snapshot = (
+      value: SessionListRow[] | undefined,
+      count: number,
+    ): ReadState<SessionListRow[]> =>
+      failed
+        ? { tag: "failed", cause: failed.cause, value }
+        : !answered || !value
+        ? { tag: "loading", value }
+        : { tag: count ? "ready" : "empty", value };
     const entities = input.entities ?? model.entities();
     const scopes = discoveredScopes(input.directory, input.directories);
     const entries = new Map<string, SessionStructure>();
@@ -181,11 +195,15 @@ export function createServerSessionRows(o: {
       };
       rowFacts.set(rows, facts);
     }
-    const visible = answered ? rows : facts.beforeAnswer;
+    // Native pages on a cold route are not last-good grouped rows. The
+    // independent task answer must admit them before the sidebar paints them.
+    const visible = tasksKnown
+      ? answered ? rows : facts.beforeAnswer
+      : undefined;
     return {
-      state: collectionState(answered, tasksKnown ? facts.count : 0),
+      state: snapshot(visible, facts.count),
       // The synthetic heading is not evidence of an empty ungrouped list.
-      rows: visible,
+      rows: visible ?? noSessionRows,
       get discoveredLamp() {
         return combinedLamp(entities, scopes);
       },
@@ -220,7 +238,7 @@ export function createServerSessionRows(o: {
         }));
         return {
           rows,
-          state: collectionState(answered, rows.length),
+          state: snapshot(rows, rows.length),
         };
       },
       progress: owner.progress(lists.find((page) => page.loading) ?? lists[0]),

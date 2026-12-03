@@ -27,3 +27,9 @@
 .otk-pane-state-content > p {
   max-inline-size: 76ch;
 }
+.otk-pane-state:where(.is-in-flow) {
+  display: block;
+  grid-area: auto;
+  align-self: auto;
+  justify-self: auto;
+}
