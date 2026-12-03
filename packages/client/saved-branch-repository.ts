@@ -27,6 +27,7 @@ type LegacyMetadata =
   & { session: { id: string } };
 type Record = { type: string; value: unknown };
 export interface SavedBranchRepository {
+  profileID?(): string;
   list(sessionID: string, signal?: AbortSignal): Promise<SavedBranchSummary[]>;
   read(branch: SavedBranchSummary, signal?: AbortSignal): Promise<Record[]>;
   capture(
@@ -98,6 +99,9 @@ export function createSavedBranchRepository(
   };
   const encoder = new TextEncoder();
   return (server: string, rpc: Rpc) => ({
+    profileID() {
+      return profile(server);
+    },
     async list(sessionID: string, signal?: AbortSignal) {
       const ref = { profile: profile(server), sessionID };
       const result: SavedBranchSummary[] = [];

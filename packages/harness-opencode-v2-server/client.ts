@@ -302,7 +302,11 @@ export class V2Client {
     try {
       const value = await this.#own(this.readiness.run(
         AbortSignal.any([this.signal, ...(signal ? [signal] : [])]),
-        () => this.#reads.run(context, () => run(this.#api)),
+        // A read issued by an effect fence is not part of that effect's POST.
+        () =>
+          this.#effects.exit(() =>
+            this.#reads.run(context, () => run(this.#api))
+          ),
         true,
         lane,
       ));

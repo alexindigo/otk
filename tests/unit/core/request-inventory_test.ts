@@ -440,6 +440,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "session.restore",
     "session.prompt",
     "session.outbox.enqueue",
+    "session.outbox.consent",
     "session.outbox.input",
     "session.outbox.recall",
     "session.outbox.retry",
@@ -567,7 +568,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     assertEquals(counts, {
       read: 48,
       native: 31,
-      local: 31,
+      local: 32,
       "prepared-local": 13,
       lease: 3,
     });

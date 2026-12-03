@@ -159,7 +159,7 @@ export function createSessionActions(o: {
   revertReady?(target: Selection): Promise<void> | undefined;
   branchHistory?:
     & Pick<BranchHistory, "prepare" | "beforeCommit" | "restored">
-    & Partial<Pick<BranchHistory, "beforeSend">>;
+    & Partial<Pick<BranchHistory, "beforeSend" | "outboxScope">>;
   /** Wrap the common submission lifetime, including shell/native commands. */
   submitted?<T>(target: Selection, action: () => Promise<T>): Promise<T>;
 }): SessionActions {
@@ -280,6 +280,13 @@ export function createSessionActions(o: {
           ),
         committed: o.promptCommitted,
         recallOutbox: (messageID) => recoverOutbox(target, [messageID]),
+        async consentOutbox(messageID, boundary) {
+          return (await resources.sidecars.connection(target.sidecarId).rpc
+            .call(
+              "session.outbox.consent",
+              { sessionID: target.sessionID, messageID, boundary },
+            )).queued;
+        },
         retryOutbox: async (messageID) =>
           (await resources.sidecars.connection(target.sidecarId).rpc.call(
             "session.outbox.retry",
@@ -418,7 +425,7 @@ export function createSessionActions(o: {
   const submission = (
     target: Selection,
     captured?: IntentGroup,
-    permit?: BranchSendPermit,
+    onPermit?: (permit: BranchSendPermit | undefined) => void,
   ): SessionSubmission =>
     createSessionSubmission({
       sessionID: target.sessionID,
@@ -440,16 +447,17 @@ export function createSessionActions(o: {
             await o.branchHistory?.beforeCommit(target);
             return await action();
           }
-          const allowed = permit ??
-            await o.branchHistory?.beforeSend?.(target, capture?.draft);
-          if (!permit) {
-            await o.branchHistory?.beforeCommit(
-              target,
-              undefined,
-              allowed,
-              capture?.draft,
-            );
-          }
+          const allowed = await o.branchHistory?.beforeSend?.(
+            target,
+            capture?.draft,
+          );
+          await o.branchHistory?.beforeCommit(
+            target,
+            undefined,
+            allowed,
+            capture?.draft,
+          );
+          onPermit?.(allowed);
           return await action();
         };
         return o.submitted ? o.submitted(target, admit) : admit();
@@ -573,7 +581,11 @@ export function createSessionActions(o: {
     rpc = resources.sidecars.connection(target.sidecarId).rpc,
   ) => {
     const fresh = "group" in source ? source : undefined;
-    return submission(target, fresh?.group)(
+    let permit: BranchSendPermit | undefined;
+    function acceptPermit(value: BranchSendPermit | undefined): void {
+      permit = value;
+    }
+    return submission(target, fresh?.group, acceptPermit)(
       async (options, dispatch, messageID) => {
         for (const part of request.parts) {
           if (
@@ -596,12 +608,17 @@ export function createSessionActions(o: {
           });
         }
         dispatch();
+        const branchScope = o.branchHistory?.outboxScope?.(target);
         const outbox = await rpc.call("session.outbox.enqueue", {
           ...request,
           parts,
           mode: "normal",
           messageID,
           delivery: request.delivery === "steer" ? "steer" : "idle",
+          ...(branchScope ? { branchScope } : {}),
+          ...(permit?.consentBoundary
+            ? { branchConsent: permit.consentBoundary }
+            : {}),
         }, {
           ...options,
           presentation: "delivery",

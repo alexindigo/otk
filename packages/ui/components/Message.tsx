@@ -12,6 +12,8 @@ import {
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ReplyRunStatus from "./ReplyRunStatus.tsx";
+import ComposerNotice, { ComposerNoticeRow } from "./ComposerNotice.tsx";
+import { ActivityIcon } from "./ChromeIcons.tsx";
 import { createMemo, For, onSettled, Show } from "solid-js";
 import {
   type MessagePresentation,
@@ -394,7 +396,8 @@ export default function Message(
           <MessageFooter
             class="otk-user-meta"
             at={props.message.time.created}
-            actions={!props.readOnly && (!sendLabel() || props.delivery?.recall)
+            actions={!props.readOnly && !props.delivery?.consent &&
+                (!sendLabel() || props.delivery?.recall)
               ? { kind: "prompt", target: target() }
               : undefined}
           >
@@ -411,6 +414,19 @@ export default function Message(
               </ChromeMeta>
             </Show>
           </MessageFooter>
+        </Show>
+        <Show when={!props.readOnly && props.delivery?.consent}>
+          {(notice) => (
+            <ComposerNotice>
+              <ComposerNoticeRow
+                icon={ActivityIcon}
+                role="status"
+                actions={notice().actions}
+              >
+                {notice().text}
+              </ComposerNoticeRow>
+            </ComposerNotice>
+          )}
         </Show>
         <Show
           when={assistant()}

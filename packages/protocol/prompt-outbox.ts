@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { PromptInput, PromptPart } from "./rpc.ts";
+import type { ContentSession } from "./content.ts";
 
 export type OutboxPrompt = PromptInput & {
   messageID: string;
   mode: "normal";
+  branchScope?: { profile: string; boundaryID?: string };
+  branchConsent?: string;
 };
+
+/** Bind the choice to the staged tail and distinguish a later restage. */
+export function promptBranchBoundary(session: ContentSession): string | null {
+  if (!session.revert) return null;
+  return JSON.stringify([
+    session.revert.boundaryID,
+    session.revert.messageIDs,
+    session.time.updated,
+  ]);
+}
 export type OutboxID = Pick<OutboxPrompt, "sessionID" | "messageID">;
 export type PromptOutboxState =
   | "queued"
@@ -12,6 +25,7 @@ export type PromptOutboxState =
   | "forwarded"
   | "uncertain"
   | "rejected"
+  | "needs-consent"
   | "recalled";
 export interface OutboxItem {
   messageID: string;
@@ -26,6 +40,7 @@ export interface OutboxItem {
   intent: "queue" | "steer";
   reason?: string;
   notConfirmed?: true;
+  consentBoundary?: string;
 }
 export interface OutboxFrame {
   t: "session.outbox";

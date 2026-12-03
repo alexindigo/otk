@@ -357,6 +357,11 @@ export async function startApplication(
       undefined,
       inbox.taskCreation.prepareFork,
     );
+    const preservePromptBranch = registerSavedBranches(
+      rpc,
+      backend,
+      new SavedBranches(store),
+    );
     const promptOutbox = new PromptDeliveryOutbox(
       rpc,
       index,
@@ -367,6 +372,7 @@ export async function startApplication(
           crypto.randomUUID(),
           cause,
         ),
+      preservePromptBranch,
     );
     registerPrompt(rpc, undefined, (id) => promptOutbox.stopPending(id));
     sources.push(promptOutbox);
@@ -376,7 +382,6 @@ export async function startApplication(
     registerCommands(rpc);
     registerHistory(rpc);
     registerTaskImages(rpc);
-    registerSavedBranches(rpc, backend, new SavedBranches(store));
     registerFiles(rpc);
     registerAgents(rpc);
     registerModels(rpc);
