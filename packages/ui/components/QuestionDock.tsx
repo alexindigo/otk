@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import OperationFeedback from "./OperationFeedback.tsx";
-import ComposerNotice from "./ComposerNotice.tsx";
 import { createPrimaryAction } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
@@ -67,10 +65,11 @@ function QuestionTakeover(
         session.requests!.dismiss("question", current.id);
       })}
       onReply={(requestID, answers) =>
-        commands.run("question.reply", {
-          requestID,
-          ...(answers ? { answers } : {}),
-        })}
+        session.replyQuestion?.({ requestID, answers }) ??
+          commands.run("question.reply", {
+            requestID,
+            ...(answers ? { answers } : {}),
+          })}
     />
   );
 }
@@ -124,15 +123,16 @@ function Request(
   const feedback = () => {
     const state = response();
     if (!state) return;
-    return state.state === "failed" && state.canResend
+    return state.state === "failed"
       ? {
-        kind: "info" as const,
-        text: "Answer kept",
-        action: {
-          label: "Retry response",
-          description: "Question response - send these answers again.",
-          run: () => void reply(state.answers?.map((answer) => [...answer])),
-        },
+        ...state.feedback ?? { kind: "info" as const, text: "Answer kept" },
+        action: state.canResend
+          ? {
+            label: "Retry response",
+            description: "Question response - send these answers again.",
+            run: () => void reply(state.answers?.map((answer) => [...answer])),
+          }
+          : state.feedback?.action,
       }
       : state.state === "sending"
       ? { kind: "pending" as const, text: "Sending answer..." }
@@ -352,20 +352,9 @@ function Request(
       onKeyDown={onKey}
     >
       <Takeover
-        notice={feedback()
-          ? () => (
-            <ComposerNotice>
-              <Show when={feedback()}>
-                {(value) => (
-                  <OperationFeedback
-                    feedback={value()}
-                    control={(control) => noticeControl = control}
-                  />
-                )}
-              </Show>
-            </ComposerNotice>
-          )
-          : props.notice}
+        notice={props.notice}
+        responseFeedback={feedback()}
+        responseControl={(control) => noticeControl = control}
         fold={{ binding: fold, name: "question" }}
         triggerRef={(element) => disclosureTrigger = element}
         focusHome={props.focusNotice}

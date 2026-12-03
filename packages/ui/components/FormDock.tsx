@@ -13,6 +13,7 @@ import {
   createPrimaryAction,
   forgetForm,
   requestDisclosureIdentity,
+  requestRefusal,
 } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
@@ -24,6 +25,7 @@ import Disclosure, { useDisclosure } from "./Disclosure.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
+import { bindRequestResponse } from "./request-response.ts";
 import FormField from "./FormField.tsx";
 import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
 import type { TakeoverPorts } from "../registries/shell.ts";
@@ -47,8 +49,16 @@ export default function FormDock(
   const identity = () =>
     requestDisclosureIdentity(props.retention?.server, "form", props.request);
   const fold = useDisclosure("takeover", identity);
-  const [pending, setPending] = createSignal(false),
-    [attempted, attempt] = createSignal(false);
+  const [attempted, attempt] = createSignal(false);
+  const response = bindRequestResponse(
+    () => props.retention?.get("form", props.request.id)?.response,
+    (listener) => props.retention?.subscribe(listener) ?? (() => {}),
+  );
+  const pending = () => response()?.state === "sending";
+  const feedbackPending = {
+    kind: "pending",
+    text: "Sending response...",
+  } as const;
   const message = () => form.state.declineFeedback ?? "";
   let alive = true;
   let trigger: HTMLButtonElement | undefined;
@@ -72,21 +82,17 @@ export default function FormDock(
       form.review(false);
       return;
     }
-    setPending(true);
-    const settled = props.retention?.settlement("form", props.request.id);
     try {
       if (cancel) await props.onCancel(feedback);
       else await props.onReply(derived().answer);
-      settled?.();
       forgetForm(props.request.id);
       if (alive) props.onDirty?.(false);
     } catch (cause) {
+      if (response()?.state === "refused") return;
       report(cause, {
         actionLabel: "Sending form response",
         target: props.failureTarget,
       });
-    } finally {
-      if (alive) setPending(false);
     }
   };
   const primary = createPrimaryAction({
@@ -131,6 +137,9 @@ export default function FormDock(
         hasContent={() => !pending()}
         layout={(decline) => (
           <Takeover
+            responseFeedback={pending()
+              ? feedbackPending
+              : requestRefusal(response())}
             triggerRef={(button) => trigger = button}
             fold={{ binding: fold, name: "form" }}
             peek={() => (
@@ -160,17 +169,7 @@ export default function FormDock(
                   class="otk-pill"
                   onInvoke={() => void answer()}
                 />
-                <Show
-                  when={!pending()}
-                  fallback={
-                    <FeedbackStatus
-                      feedback={{
-                        kind: "pending",
-                        text: "Sending response...",
-                      }}
-                    />
-                  }
-                >
+                <Show when={!pending()}>
                   <Show when={form.state.review}>
                     <button
                       {...tooltip(

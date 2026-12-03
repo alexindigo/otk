@@ -11,6 +11,9 @@ for (const kind of ["question", "permission"] as const) {
     tag: ["@attention", "@composer", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
     const target = await seed(state, "Primary takeover action");
+    const other = kind === "permission"
+      ? await seed(state, "Other session")
+      : undefined;
     const frames = await wire(page);
     await openSession(state, page, target.id);
     const input = promptBox(page);
@@ -117,6 +120,15 @@ for (const kind of ["question", "permission"] as const) {
       .toHaveLength(0);
     expect(before.same).toBe(true);
     expect(afterClick.same).toBe(true);
+    if (other) {
+      await openSession(state, page, other.id);
+      await expect(dock).toHaveCount(0);
+      await openSession(state, page, target.id);
+      await expect(primary).toBeVisible();
+      await expect(primary).toBeDisabled();
+      await expect(primary).toHaveAccessibleDescription(/Sending response$/);
+      expect(replies()).toHaveLength(1);
+    }
     frames.release();
     if (kind === "permission") {
       await state.controller.call("scenario", {
