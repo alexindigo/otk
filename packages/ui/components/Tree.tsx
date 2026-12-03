@@ -19,7 +19,7 @@ export { treeTriggerClass } from "./Disclosure.tsx";
 type LaneTopology = { path: readonly boolean[]; outgoing: boolean };
 const TreeLanesContext = createContext<LaneTopology | null>(null);
 type Trigger = {
-  variant: "cell" | "span";
+  variant: "cell" | "span" | "full";
   element: () => Element;
   /** A static label can borrow the same tracks without cutting the rail. */
   hasBox?: () => boolean;
@@ -195,7 +195,8 @@ export function TreeNode(props: {
       return outgoing();
     },
   };
-  const spanning = () => props.trigger?.variant === "span";
+  const spanning = () =>
+    props.trigger?.variant === "span" || props.trigger?.variant === "full";
   const hasBox = () => !!props.trigger && (props.trigger.hasBox?.() ?? true);
   const branch = () =>
     props.branch ??
@@ -287,6 +288,7 @@ export function TreeNode(props: {
           "is-compact": props.compact,
           "align-label": props.alignLabel,
           "has-span-trigger": spanning(),
+          "has-full-trigger": props.trigger?.variant === "full",
           "has-feedback-gutter": props.feedbackGutter,
         }]}
         data-tree-depth={path().length}

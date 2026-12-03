@@ -290,7 +290,7 @@ function deriveMessage(
         kind: "external",
         id: `${raw.id}:retry`,
         name: "opencode-v2/active-retry",
-        runAttempt: true,
+        runAttempt: retryAttempt(raw.retry),
         source: nativeSource("active-retry", raw.retry),
         activity: retryActivity(raw.retry, true),
       });
@@ -841,6 +841,14 @@ function parameters(value: Record<string, unknown>): ActivityParameter[] {
     }]
   );
 }
+function retryAttempt(retry: Record<string, unknown>) {
+  return typeof retry.attempt === "number" &&
+      Number.isSafeInteger(retry.attempt) &&
+      retry.attempt > 1
+    ? { number: retry.attempt - 1, cause: errorText(retry.error) }
+    : true as const;
+}
+
 function retryActivity(
   retry: Record<string, unknown>,
   active: boolean,
@@ -897,7 +905,7 @@ export function lifecycleRecord(
       kind: "external",
       id: `${id}:record`,
       name: retry ? "opencode-v2/retry" : `opencode-v2/${event.type}`,
-      ...(retry ? { runAttempt: true as const } : {}),
+      ...(retry ? { runAttempt: retryAttempt(event.data) } : {}),
       source,
       activity: retry ? retryActivity(event.data, false) : {
         kindLabel: event.type,

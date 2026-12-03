@@ -12,7 +12,7 @@ export interface RecordKindFold {
 /** The part owner marks attempt evidence. Older captures keep their original
  * wire identities, which have the same placement contract. */
 export function isRunAttemptRecord(part: Part): boolean {
-  return part.kind === "external" && (part.runAttempt === true ||
+  return part.kind === "external" && (!!part.runAttempt ||
     /^(?:opencode-v1\/(?:session\.)?retry|opencode-v2\/(?:active-)?retry)$/
       .test(part.name));
 }

@@ -202,6 +202,7 @@ export async function noticesScenario() {
     type: "session.retry.scheduled",
     id: "evt_retry",
     created: 2790,
+    metadata: { parentID: "msg_retry" },
     data: {
       sessionID: "ses_fixture",
       assistantMessageID: "msg_retry",

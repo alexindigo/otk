@@ -4,17 +4,72 @@ import {
   assertNotStrictEquals,
   assertStrictEquals,
 } from "@std/assert";
-import { toolFailureEvidence, type TranscriptReply } from "@otk/client";
+import {
+  type RetryEvidence,
+  toolFailureEvidence,
+  type TranscriptReply,
+} from "@otk/client";
 import type { ExternalCall, Part } from "@otk/protocol";
 import type { PartPresentation } from "../registries/renderers.ts";
 import {
   createWorkModel,
   WORK_STRIP_MAX_SEGMENTS,
+  workAttempts,
   workRuns,
 } from "../components/work-log.ts";
 import { relativeTarget } from "../components/tools/paths.ts";
 import { blocksText } from "../components/parts/text.ts";
 import { unknownPartPresentation } from "../components/parts/unknown-part.ts";
+
+Deno.test("Work log orders attempts and retains the scheduled Source instead of duplicating an assistant retry", () => {
+  const evidence = (number: number, scheduled: boolean): RetryEvidence => {
+    const messageID = `${scheduled ? "event" : "assistant"}-${number}`;
+    return {
+      number,
+      cause: `Cause ${number}`,
+      scheduled,
+      messageID,
+      part: {
+        id: `${messageID}:part`,
+        kind: "external",
+        name: "retry",
+        source: { kind: "native/retry", ref: messageID },
+      },
+    };
+  };
+  const rows = workAttempts([
+    evidence(2, true),
+    evidence(1, true),
+    evidence(1, false),
+  ], {
+    state: "failed",
+    at: 3,
+    turnID: "prompt",
+    cause: "Final cause",
+  });
+  assertEquals(
+    rows.map(({ part }) => [part.activity.title, part.activity.detail]),
+    [
+      ["Attempt 1", "Cause 1"],
+      ["Attempt 2", "Cause 2"],
+      ["Attempt 3", "Final cause"],
+    ],
+  );
+  assertEquals(rows[0].messageID, "event-1");
+  assertEquals(rows[0].part.source?.ref, "event-1");
+  const recovered = workRuns({
+    ...workFixture(),
+    terminal: true,
+    now: 3,
+    retryEvidence: [evidence(1, true)],
+    runStatus: { state: "done", at: 3, turnID: "prompt" },
+  });
+  assertEquals(recovered.showStrip, true);
+  assertEquals(recovered.selectable, true);
+  assertEquals(recovered.segments, []);
+  assertEquals(recovered.failed, []);
+  assertEquals(recovered.virtualKeys, ["run-attempts"]);
+});
 
 function workFixture() {
   const parts: Part[] = [];

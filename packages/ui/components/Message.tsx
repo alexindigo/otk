@@ -434,7 +434,7 @@ export default function Message(
                   <div class="otk-reply-end">
                     {runLine()}
                     <Show
-                      when={props.work && props.work.runs.segments.length > 0 &&
+                      when={props.work?.runs.showStrip &&
                         props.work}
                     >
                       {(work) => (

@@ -54,6 +54,8 @@ export interface FailureTarget {
 }
 /** Producer-selected public facts, never request bodies or raw exception data. */
 export interface FailureFacts {
+  /** This diagnostic belongs to the harness's terminal run verdict, not a request or read. */
+  runVerdict?: true;
   /** Opaque action identity, resolved through the selected description registry. */
   action?: string;
   /** Feature-authored public wording when no registered action description exists. */

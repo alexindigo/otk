@@ -43,55 +43,57 @@ export default function WorkStrip(props: {
     >
       <WorkLogIcon />
       <span class="otk-control-label">Work log</span>
-      <span
-        class="otk-work-strip-track"
-        aria-hidden="true"
-        style={{ "--work-segments": props.runs.segments.length }}
-      >
-        <For each={props.runs.segments}>
-          {(segment) => (
-            <span
-              class={[
-                "otk-work-strip-segment",
-                `is-${segment.lane}`,
-                segment.paint,
-              ]}
-              data-run={segment.run}
-              title={segment.title}
-              style={{
-                "--work-weight": segment.weightMs,
-                "--work-agent-color": segment.swatch,
-              }}
-            />
-          )}
-        </For>
-      </span>
-      <MetaRow class="otk-work-strip-summary">
-        <Show
-          when={props.runs.live}
-          fallback={
-            <MetaItem rank={1}>
-              {props.runs.actionText}
-              <Show when={props.runs.failedText}>
-                <span class="otk-work-strip-failed">
-                  {props.runs.failedText}
-                </span>
-              </Show>
-            </MetaItem>
-          }
+      <Show when={props.runs.segments.length}>
+        <span
+          class="otk-work-strip-track"
+          aria-hidden="true"
+          style={{ "--work-segments": props.runs.segments.length }}
         >
-          {(run) => (
-            <>
-              <span class="otk-control-label" title={run().label}>
-                {run().label}
-              </span>
+          <For each={props.runs.segments}>
+            {(segment) => (
+              <span
+                class={[
+                  "otk-work-strip-segment",
+                  `is-${segment.lane}`,
+                  segment.paint,
+                ]}
+                data-run={segment.run}
+                title={segment.title}
+                style={{
+                  "--work-weight": segment.weightMs,
+                  "--work-agent-color": segment.swatch,
+                }}
+              />
+            )}
+          </For>
+        </span>
+        <MetaRow class="otk-work-strip-summary">
+          <Show
+            when={props.runs.live}
+            fallback={
               <MetaItem rank={1}>
-                <TimeText time={props.runs.liveElapsed()!} />
+                {props.runs.actionText}
+                <Show when={props.runs.failedText}>
+                  <span class="otk-work-strip-failed">
+                    {props.runs.failedText}
+                  </span>
+                </Show>
               </MetaItem>
-            </>
-          )}
-        </Show>
-      </MetaRow>
+            }
+          >
+            {(run) => (
+              <>
+                <span class="otk-control-label" title={run().label}>
+                  {run().label}
+                </span>
+                <MetaItem rank={1}>
+                  <TimeText time={props.runs.liveElapsed()!} />
+                </MetaItem>
+              </>
+            )}
+          </Show>
+        </MetaRow>
+      </Show>
     </ActionButton>
   );
 }

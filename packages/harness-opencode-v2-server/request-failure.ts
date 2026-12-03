@@ -130,10 +130,12 @@ export function requestFailureRecord(
   replyTo?: string,
 ): ContextMessage {
   const id = `request:failure:${failure.diagnosticID}`;
+  const terminal = failure.code === "native.execution";
   failure = {
     ...failure,
     facts: {
       ...failure.facts,
+      ...(terminal ? { runVerdict: true as const } : {}),
       record: {
         messageID: id,
         label: failure.facts?.action === "session.prompt" &&
@@ -149,7 +151,7 @@ export function requestFailureRecord(
     role: "context",
     outcomeTime: outcomeTime({ error: created }),
     ...(replyTo ? { replyTo } : {}),
-    ...(failure.code === "native.execution"
+    ...(terminal
       ? {
         runStatus: {
           state: "failed",

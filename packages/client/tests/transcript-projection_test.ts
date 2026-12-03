@@ -42,7 +42,12 @@ Deno.test("run observations follow the causal turn across live events and acquir
     sessionID: broken.sessionID,
     role: "context",
     time: { created: 3 },
-    parts: [],
+    parts: [{
+      id: "retry-part",
+      kind: "external",
+      name: "retry-evidence",
+      runAttempt: { number: 1, cause: "Step failed" },
+    }],
     runStatus: {
       turnID: "prompt",
       state: "retrying",
@@ -60,13 +65,25 @@ Deno.test("run observations follow the causal turn across live events and acquir
   assertEquals(p.entry(broken.id)?.runStatus?.state, "running");
   p.apply({ op: "message.upsert", message: attempt });
   assertEquals(p.entry(broken.id)?.runStatus, attempt.runStatus);
+  assertEquals(p.entry(broken.id)?.retryEvidence, [{
+    messageID: attempt.id,
+    part: attempt.parts[0],
+    number: 1,
+    cause: "Step failed",
+    scheduled: true,
+  }]);
+  assertEquals(p.entry(broken.id)?.messageIDs, [broken.id]);
   p.apply({ op: "message.upsert", message: recovered });
   assertEquals(p.entry(broken.id)?.runStatus, recovered.runStatus);
+  assertEquals(p.entry(broken.id)?.retryEvidence?.length, 1);
   assertStrictEquals(p.entry("other"), unrelated);
   p.reset([attempt, recovered, broken]);
   assertEquals(p.entry(recovered.id)?.runStatus, recovered.runStatus);
+  assertEquals(p.entry(recovered.id)?.retryEvidence?.[0].messageID, attempt.id);
   p.apply({ op: "message.remove", messageID: recovered.id });
   assertEquals(p.entry(broken.id)?.runStatus, attempt.runStatus);
+  p.apply({ op: "message.remove", messageID: attempt.id });
+  assertEquals(p.entry(broken.id)?.retryEvidence, []);
 });
 
 Deno.test("cold local input keeps FIFO order after native history arrives", () => {

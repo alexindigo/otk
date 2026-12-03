@@ -99,10 +99,12 @@ export default function WorkRunList(props: {
     items: () => Part[],
     row?: PartRowSlots,
     focusHome?: (part: Part) => (() => void) | undefined,
+    rowFor?: (part: Part) => PartRowSlots | undefined,
   ) => (
     <PartsView
       parts={items()}
       row={row}
+      rowFor={rowFor}
       focusHome={focusHome}
       tree
       user={false}
@@ -285,6 +287,32 @@ export default function WorkRunList(props: {
       pinned={props.selected ? [workRunKey(props.selected)] : []}
       revision={props.work}
       render={(key) => {
+        if (key === "run-attempts") {
+          return (
+            <div
+              class="otk-work-recorded"
+              role="group"
+              aria-label="Run attempts"
+            >
+              <div class="otk-work-recorded-meta">
+                <ChromeMeta>Run attempts</ChromeMeta>
+              </div>
+              {partView(
+                () => props.work.attempts.map(({ part }) => part),
+                undefined,
+                undefined,
+                (part) => {
+                  const attempt = props.work.attempt(part.id);
+                  return attempt && {
+                    label: attempt.label,
+                    fullLabel: true,
+                    detail: () => <ChromeMeta>{attempt.cause}</ChromeMeta>,
+                  };
+                },
+              )}
+            </div>
+          );
+        }
         if (key === "thoughts") {
           return partView(() => props.work.trailingRecords);
         }

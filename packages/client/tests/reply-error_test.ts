@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import type { AssistantMessage, PublicFailure } from "@otk/protocol";
-import { runStatusFeedback } from "../failure-features.ts";
+import { isRunFailureRecord, runStatusFeedback } from "../failure-features.ts";
 
 const message: AssistantMessage = {
   id: "reply",
@@ -65,5 +65,19 @@ Deno.test("only a scheduled retry gets neutral transient feedback", () => {
   assertEquals(
     runStatusFeedback({ turnID: message.id, at: 2, state: "done" }),
     undefined,
+  );
+});
+
+Deno.test("a run verdict's retained diagnostic does not turn into a record in reverted history", () => {
+  const part = {
+    kind: "external",
+    id: "record",
+    name: "diagnostic",
+    failure: { ...retained, facts: { ...retained.facts, runVerdict: true } },
+  } as const;
+  assertEquals(isRunFailureRecord(undefined, part), true);
+  assertEquals(
+    isRunFailureRecord(undefined, { ...part, failure: retained }),
+    false,
   );
 });
