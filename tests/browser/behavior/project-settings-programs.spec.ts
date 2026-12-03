@@ -55,6 +55,9 @@ test("sessions.settings-auto-programs", { tag: ["@sessions"] }, async (
   const settings = page.getByRole("region", { name: "Settings", exact: true });
   const label = "Auto group programs by owner";
   const toggle = settings.getByRole("switch", { name: label });
+  const toggleRow = settings.locator("label").filter({
+    has: page.getByRole("switch", { name: label }),
+  });
   await expect(toggle).toBeEnabled();
   await expect(toggle).toHaveAccessibleDescription(
     /same owner or organization.*always wins/,
@@ -64,9 +67,11 @@ test("sessions.settings-auto-programs", { tag: ["@sessions"] }, async (
   stream.hold((item) => item.t === "programs" && item.auto === true);
   await toggle.click();
   await expect.poll(listed).toEqual(["Manual", "fixture-org"]);
-  await expect(toggle).not.toBeChecked();
+  await expect(toggle).toBeChecked();
+  await expect(toggleRow).toHaveAttribute("aria-busy", "true");
   stream.release();
   await expect(toggle).toBeChecked();
+  await expect(toggleRow).not.toHaveAttribute("aria-busy", "true");
   const auto = frame()!.programs[1];
   const autoLabel = program(auto.id);
   await expect(autoLabel).toBeVisible();

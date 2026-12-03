@@ -84,6 +84,10 @@ export * from "./harness-commands.ts";
 export * from "./attachment-batches.ts";
 export * from "./frecency-catalogs.ts";
 export { registerPreferenceCommands } from "./preference-commands.ts";
+export {
+  createPreferenceChoices,
+  type PreferenceChoices,
+} from "./preference-choices.ts";
 export { countLabel } from "./count.ts";
 export * from "./format.ts";
 export * from "./progress.ts";

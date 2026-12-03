@@ -43,12 +43,6 @@
   },
   {
     "rule": "C",
-    "line": 23,
-    "site": "pending",
-    "path": "packages/ui/components/KeysHelp.tsx"
-  },
-  {
-    "rule": "C",
     "line": 33,
     "site": "pending",
     "path": "packages/ui/components/MessageActions.tsx"
@@ -90,12 +84,6 @@
     "path": "packages/ui/components/RightPanel.tsx"
   },
   {
-    "rule": "C",
-    "line": 26,
-    "site": "pending",
-    "path": "packages/ui/components/ThemePicker.tsx"
-  },
-  {
     "rule": "B",
     "line": 122,
     "site": "onClick:action",
@@ -124,23 +112,5 @@
     "line": 22,
     "site": "loading",
     "path": "packages/ui/features/project-chip.tsx"
-  },
-  {
-    "rule": "C",
-    "line": 171,
-    "site": "saving",
-    "path": "packages/ui/features/projects.tsx"
-  },
-  {
-    "rule": "B",
-    "line": 182,
-    "site": "onChange:shell.connection(id).rpc.call",
-    "path": "packages/ui/features/projects.tsx"
-  },
-  {
-    "rule": "B",
-    "line": 182,
-    "site": "onChange:programs.settled",
-    "path": "packages/ui/features/projects.tsx"
   }
 ]

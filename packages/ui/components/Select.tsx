@@ -3,6 +3,7 @@ import { type Element, Show } from "solid-js";
 import ListPicker from "./ListPicker.tsx";
 import PickerTrigger from "./PickerTrigger.tsx";
 import "./Select.css" with { type: "text" };
+import { choicePaint, unsettled } from "./Unsettled.tsx";
 
 export interface SelectProps {
   label: string;
@@ -17,6 +18,7 @@ export interface SelectProps {
   }[];
   onValue(value: string): void;
   readonly?: boolean;
+  unsettled?: boolean;
   containerClass?: string;
   "aria-describedby"?: string;
   "aria-invalid"?: "true";
@@ -29,8 +31,13 @@ export default function Select(props: SelectProps): Element {
   const label = () => selected()?.label ?? value();
   const detail = () => selected()?.detail;
   const fullLabel = () => [label(), detail()].filter(Boolean).join(": ");
+  const paint = () => unsettled(choicePaint(!!props.unsettled));
   return (
-    <span class={["otk-select", props.containerClass]}>
+    <span
+      class={["otk-select", props.containerClass, paint()?.class]}
+      aria-busy={paint()?.["aria-busy"]}
+      style={paint()?.style}
+    >
       <input type="hidden" name={props.name} value={value()} />
       <Show
         when={!props.readonly}

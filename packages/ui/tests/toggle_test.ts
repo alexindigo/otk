@@ -24,7 +24,7 @@ Deno.test("toggle consumers cannot acquire selection marks; shared checkboxes an
   assertEquals(toggle({ class: "disclosure" }), { class: "disclosure" });
   const controls = await read("components/PreferenceControls.tsx");
   const binary = controls.match(
-    /<label class="otk-preference-toggle">[\s\S]*?<\/label>/,
+    /<label\s+class=\{\["otk-preference-toggle",[^\]]+\]\}[\s\S]*?<\/label>/,
   )?.[0];
   assert(binary);
   assert(binary.includes("<Checkbox"));

@@ -37,6 +37,7 @@ export function bindComposerSelection(
         ctx.rpc("models.list", { sessionID: ctx.sessionID() }, signal),
     },
     prefs: {
+      publishFirst: true,
       get: ctx.prefs,
       set: (key, value) => ctx.commands.run("prefs.set", { key, value }),
     },
