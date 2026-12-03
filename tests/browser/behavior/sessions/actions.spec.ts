@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   compactionBoundary,
   expectCompactionSummary,
@@ -13,10 +13,136 @@ import {
   settledNativeReply,
   toolScript,
 } from "../../pages/transcript.ts";
-import { contextMenu, sessionContext } from "../../pages/sessions.ts";
+import {
+  contextMenu,
+  sessionContext,
+  viewByUrl,
+} from "../../pages/sessions.ts";
 import { nativeHistoryCount } from "../../pages/history.ts";
+import { taskCrumb } from "../../pages/crumbs.ts";
 
 test.use({ profile: "revert-native" });
+
+for (const placement of ["discovered", "assigned", "closed"] as const) {
+  test(`sessions.D103-fork-${placement}-places-and-opens`, {
+    tag: ["@sessions", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    const source = await state.native<{ id: string }>("/session", "POST", {
+      title: "Fork source",
+    });
+    const task = placement === "discovered"
+      ? undefined
+      : await state.product("tasks.create", {
+        directory: state.directory,
+        name: "Source task",
+        sessions: [source.id],
+      });
+    const frames = await wire(page);
+    await openSession(state, page, source.id);
+    if (placement === "closed") {
+      await state.product("tasks.close", { id: task!.id });
+      await expect(page.locator(`[data-tab="${task!.id}"]`)).toHaveCount(0);
+    }
+    await sessionContext(page, `[data-session="${source.id}"]`, "session.fork");
+    await expect(page).toHaveURL(/#\/local\//);
+    await expect(page).not.toHaveURL(new RegExp(`${source.id}$`));
+    const forkID = new URL(page.url()).hash.split("/").at(-1)!;
+    const fork = await state.product("session.get", { sessionID: forkID });
+    const records = await state.product("tasks.list", {
+      directory: state.directory,
+    });
+    const saved = records.find(({ sessions }) => sessions.includes(forkID));
+    expect(saved?.sessions).toEqual(task ? [source.id, forkID] : [forkID]);
+    expect(saved?.closed).not.toBe(true);
+    if (task) expect(saved?.id).toBe(task.id);
+    else {
+      expect(saved?.name).toBe(fork.title);
+      expect(records.some(({ sessions }) => sessions.includes(source.id))).toBe(
+        false,
+      );
+    }
+    await expect(taskCrumb(page, forkID)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(page.locator(`[data-tab="${saved!.id}"]`)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // The fixture's inbox uses a separate view lease. Task selection checks
+    // the saved open marks directly, not just the current session's crumb.
+    expect(
+      (await state.product("tasks.select", {
+        id: saved!.id,
+        preferred: forkID,
+      }))?.sessionID,
+    )
+      .toBe(forkID);
+    if (task) {
+      await viewByUrl(state, page, source.id);
+      await expect(taskCrumb(page, source.id)).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      await expect(taskCrumb(page, forkID)).toBeVisible();
+      await page.reload();
+      await expect(taskCrumb(page, forkID)).toBeVisible();
+    } else {
+      await viewByUrl(state, page, source.id);
+      expect(
+        (await state.product("tasks.destination", { sessionID: source.id }))
+          ?.hierarchy?.membership?.kind,
+      )
+        .toBe("unassigned");
+      await page.reload();
+      await page.locator(`[data-tab="${saved!.id}"]`).click();
+      await expect(taskCrumb(page, forkID)).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+    }
+    expect(frames.sent.some(({ frame }) =>
+      frame.method === "sessions.opened" &&
+      frame.params?.sessionID === forkID && frame.params.opened === true
+    )).toBe(false);
+  });
+}
+
+test("sessions.D103-fork-reopens-without-stealing-focus", {
+  tag: ["@sessions", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const source = await state.native<{ id: string }>("/session", "POST", {
+    title: "Closed source",
+  });
+  const other = await state.native<{ id: string }>("/session", "POST", {
+    title: "Other session",
+  });
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Closed task",
+    sessions: [source.id],
+  });
+  const frames = await wire(page);
+  await openSession(state, page, source.id);
+  await state.product("tasks.close", { id: task.id });
+  await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveCount(0);
+  frames.hold((frame, request) =>
+    frame.t === "request.result" && request?.method === "session.fork"
+  );
+  try {
+    await sessionContext(page, `[data-session="${source.id}"]`, "session.fork");
+    await expect.poll(() => frames.held.length).toBe(1);
+    await viewByUrl(state, page, other.id);
+    const result = await state.product("tasks.select", { id: task.id });
+    expect(result?.task.closed).not.toBe(true);
+    expect(result?.task.sessions).toEqual([source.id, expect.any(String)]);
+    expect(result?.sessionID).toBe(result?.task.sessions[1]);
+  } finally {
+    frames.release();
+  }
+  await expect(page.getByText(/Forked from "Closed source"/)).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`${other.id}$`));
+});
 interface Message {
   info: {
     id: string;
