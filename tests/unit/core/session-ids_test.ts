@@ -128,6 +128,7 @@ Deno.test("beta.1 references migrate atomically, merge only permitted collisions
         terminal: 0,
         opened: 1,
         open_generation: 0,
+        opened_at: null,
       }, {
         user: "bob",
         session: "opcv1-ses_one",
@@ -135,6 +136,7 @@ Deno.test("beta.1 references migrate atomically, merge only permitted collisions
         terminal: 0,
         opened: 0,
         open_generation: 0,
+        opened_at: null,
       }],
     );
     assertEquals(

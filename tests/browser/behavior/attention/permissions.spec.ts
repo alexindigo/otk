@@ -4,6 +4,7 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { file, prompt, reply, seed, tool } from "../../pages/attention.ts";
 import {
+  crumbRow,
   openBlockedSubagents,
   restorePermissionDock,
   subagent,
@@ -273,7 +274,13 @@ test.describe("native helper lifecycle", () => {
     await expect(tab).toHaveAttribute("aria-selected", "true");
     await expect(page.locator(`[data-tab="${child.id}"]`)).toHaveCount(0);
     await page.locator(`[data-crumb="${parent.id}"]`).click();
-    await expect(crumb).toHaveCount(0);
+    // D101: the explicit Open keeps one helper crumb after its root.
+    await expect(crumb).toHaveCount(1);
+    await expect.poll(() =>
+      crumbRow(page).locator("[data-crumb]").evaluateAll((crumbs) =>
+        crumbs.map((node) => node.getAttribute("data-crumb"))
+      )
+    ).toEqual([parent.id, child.id]);
   });
 });
 test(

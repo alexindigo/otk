@@ -121,10 +121,12 @@ export function createSessionReferenceUpgrade(
       options.checkpoint?.("task_sessions");
 
       db.exec(
-        "CREATE TABLE session_ref_seen (user TEXT NOT NULL, session TEXT NOT NULL, time INTEGER NOT NULL, terminal INTEGER NOT NULL, opened INTEGER NOT NULL, open_generation INTEGER NOT NULL, PRIMARY KEY(user,session))",
+        "CREATE TABLE session_ref_seen (user TEXT NOT NULL, session TEXT NOT NULL, time INTEGER NOT NULL, terminal INTEGER NOT NULL, opened INTEGER NOT NULL, open_generation INTEGER NOT NULL, opened_at INTEGER, PRIMARY KEY(user,session))",
       );
       const seen = db.prepare(
-        "INSERT INTO session_ref_seen VALUES(?,?,?,?,?,?) ON CONFLICT(user,session) DO UPDATE SET time=MAX(time,excluded.time),terminal=MAX(terminal,excluded.terminal),opened=MAX(opened,excluded.opened),open_generation=MAX(open_generation,excluded.open_generation)",
+        `INSERT INTO session_ref_seen VALUES(?,?,?,?,?,?,?) ON CONFLICT(user,session) DO UPDATE SET
+         time=MAX(time,excluded.time),terminal=MAX(terminal,excluded.terminal),opened=MAX(opened,excluded.opened),open_generation=MAX(open_generation,excluded.open_generation),
+         opened_at=COALESCE(MAX(opened_at,excluded.opened_at),opened_at,excluded.opened_at)`,
       );
       for (const row of db.prepare("SELECT * FROM session_seen").all()) {
         seen.run(
@@ -134,10 +136,11 @@ export function createSessionReferenceUpgrade(
           row.terminal,
           row.opened,
           row.open_generation,
+          row.opened_at,
         );
       }
       db.exec(
-        "DELETE FROM session_seen; INSERT INTO session_seen(user,session,time,terminal,opened,open_generation) SELECT user,session,time,terminal,opened,open_generation FROM session_ref_seen; DROP TABLE session_ref_seen",
+        "DELETE FROM session_seen; INSERT INTO session_seen(user,session,time,terminal,opened,open_generation,opened_at) SELECT user,session,time,terminal,opened,open_generation,opened_at FROM session_ref_seen; DROP TABLE session_ref_seen",
       );
       options.checkpoint?.("session_seen");
 

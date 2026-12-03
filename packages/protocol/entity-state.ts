@@ -110,6 +110,8 @@ export interface EntityState {
   };
   /** D76: explicit open retains the view without affecting the attention lamp. */
   opened?: true;
+  /** D101: time this view was opened; absent for marks without a recorded time. */
+  openedAt?: number;
   /** Running PTYs; separate from the session's own native activity. */
   dependencies?: number;
   /** Aggregate work evidence, even when another state wins the lamp (D78). */

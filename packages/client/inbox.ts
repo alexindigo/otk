@@ -32,7 +32,7 @@ import {
   projectBranchPlacement,
   type ProjectPlacement,
 } from "./project-placement.ts";
-import type { IntentGroups, RequestOptions } from "./requests.ts";
+import type { ClientIntent, IntentGroups, RequestOptions } from "./requests.ts";
 
 /** Wait for the consumer's authoritative replica, not merely the write receipt. */
 export function awaitAcknowledged(
@@ -337,6 +337,7 @@ export interface InboxRpc {
     signal?: AbortSignal | RequestOptions,
   ): Promise<RpcResult<M>>;
   readonly intents?: IntentGroups;
+  intent?(): ClientIntent;
 }
 export interface InboxState {
   /** The initial snapshot is unknown until its first accepted metadata frame. */
@@ -345,6 +346,7 @@ export interface InboxState {
 }
 export interface InboxChanges {
   settlements?: readonly import("@otk/protocol").SettlementChange[];
+  openedEchoes?: readonly import("@otk/protocol").OpenedEcho[];
   baseline: boolean;
   /** Changed single-state keys; no client re-aggregation. */
   entities?: readonly string[];
@@ -366,6 +368,12 @@ export interface InboxModel {
   subscribe(listener: (state: InboxState) => void): () => void;
   observeChanges(listener: (changes: InboxChanges) => void): () => void;
   receive(frame: ServerFrame): void;
+  openedMarks(): ReadonlyMap<string, OpenedMark>;
+  setOpened(
+    sessionID: string,
+    opened: boolean,
+    title?: string,
+  ): Promise<boolean>;
   promote(session: TabSession, options?: RequestOptions): Promise<TaskRecord>;
   openProject(directory: string): Promise<void>;
   openSession(
@@ -384,6 +392,10 @@ export interface InboxModel {
     action: () => Promise<T>,
     options?: RequestOptions,
   ): Promise<T>;
+}
+export interface OpenedMark {
+  openedAt?: number;
+  pendingOrder?: number;
 }
 /** Connection-local model; the caller owns routing, clock scheduling and errors. */
 export function createInbox(
@@ -437,6 +449,42 @@ export function createInbox(
     factory,
     connected,
   });
+  type Choice = {
+    intent: ClientIntent;
+    opened: boolean;
+    order: number;
+    failed?: true;
+  };
+  const choices = new Map<string, Choice[]>();
+  let openOrder = 0;
+  let openQueue: Promise<unknown> = Promise.resolve();
+  const openedMarks = (): ReadonlyMap<string, OpenedMark> => {
+    void clock.state.revision;
+    const marks = new Map<string, OpenedMark>();
+    for (const entity of entityStates.values()) {
+      if (entity.kind === "session" && entity.opened) {
+        marks.set(entity.id, { openedAt: entity.openedAt });
+      }
+    }
+    for (const [id, changes] of choices) {
+      for (const change of changes) {
+        if (!change.opened) marks.delete(id);
+        else if (!marks.has(id)) marks.set(id, { pendingOrder: change.order });
+      }
+    }
+    return marks;
+  };
+  const settle = (id: string, tag: Pick<ClientIntent, "clientID" | "key">) => {
+    const changes = choices.get(id);
+    if (!changes) return false;
+    const at = changes.findIndex(({ intent }) =>
+      intent.clientID === tag.clientID && intent.key === tag.key
+    );
+    if (at < 0) return false;
+    changes.splice(at, 1);
+    if (!changes.length) choices.delete(id);
+    return true;
+  };
   const acknowledge = (scope: AcknowledgeScope, options?: RequestOptions) =>
     rpc.call("sessions.acknowledge", scope, options);
   const state: InboxState = {
@@ -620,6 +668,38 @@ export function createInbox(
     },
     state,
     entities: entityStates,
+    openedMarks,
+    setOpened(sessionID, opened, title) {
+      const intent = rpc.intent?.();
+      const params = { sessionID, opened };
+      if (!intent) return rpc.call("sessions.opened", params);
+      const choice: Choice = { intent, opened, order: ++openOrder };
+      const saved = openQueue.then(async () => {
+        try {
+          return await rpc.call("sessions.opened", params, {
+            intent,
+            facts: {
+              actionLabel: opened ? "Opening session" : "Closing session",
+              target: { sessionID, ...(title ? { label: title } : {}) },
+            },
+          });
+        } catch (error) {
+          choice.failed = true;
+          if (choices.get(sessionID)?.at(-1) !== choice) {
+            settle(sessionID, intent);
+          }
+          throw error;
+        }
+      });
+      openQueue = saved.then(() => {}, () => {});
+      const existing = choices.get(sessionID) ?? [];
+      choices.set(sessionID, [
+        ...existing.filter(({ failed }) => !failed),
+        choice,
+      ]);
+      advance();
+      return saved;
+    },
     subscribe: (listener) => clock.subscribe(() => listener(state)),
     observeChanges(listener) {
       listeners.add(listener);
@@ -659,6 +739,21 @@ export function createInbox(
           observed = undefined;
           recoveryController?.abort();
         }
+      } else if (frame.t === "inbox.opened") {
+        if (frame.generation !== generation) return;
+        let changed = false;
+        for (const { sessionID, request } of frame.echoes) {
+          changed = settle(sessionID, request) || changed;
+        }
+        if (changed) advance();
+        publish({
+          baseline: false,
+          openedEchoes: frame.echoes,
+          projects: [],
+          sessions: [],
+          tasks: false,
+          discovery: false,
+        });
       } else if (frame.t === "inbox.settlement") {
         if (
           frame.generation !== generation ||

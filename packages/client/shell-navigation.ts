@@ -231,6 +231,7 @@ export function createShellNavigation(o: {
     at: number;
     connection?: number;
     failed?: boolean;
+    helperOpenPublished?: true;
     destination?: TaskDestination;
     completion: PromiseWithResolvers<boolean>;
   } | undefined;
@@ -268,6 +269,7 @@ export function createShellNavigation(o: {
     {
       entry: (p, id) => resources.entry(p.sidecarId, id),
       entities: (p) => resources.entities(p.sidecarId),
+      opened: (p) => resources.inbox(p.sidecarId).openedMarks(),
     },
   );
   resources.bindTaskNavigation?.(taskNavigation);
@@ -517,7 +519,7 @@ export function createShellNavigation(o: {
     cause: RouteCause,
     destination?: TaskDestination,
   ): Promise<boolean> {
-    const attempt = {
+    const attempt: NonNullable<typeof pendingRoute> = {
       target,
       cause,
       at: revision,
@@ -534,11 +536,18 @@ export function createShellNavigation(o: {
     const previous = session.state.selection;
     const alreadyShown = previous?.sidecarId === target.sidecarId &&
       previous.sessionID === target.sessionID;
+    const openHelperLocally = cause === "explicit" && !entry?.deleted &&
+      !!entry?.parentID && entry.hierarchy?.ancestry === "complete" &&
+      entry.hierarchy.membership?.kind === "assigned" && !!task && !task.closed;
     if (
       destination || cause !== "restore" &&
         entry?.hierarchy?.ancestry === "complete" && !task?.closed
     ) {
       publishSession(target, destination, false);
+      if (openHelperLocally) {
+        attempt.helperOpenPublished = true;
+        void setOpened(target, true).catch(fail);
+      }
     } else if (!alreadyShown) {
       if (previous) session.open();
       loadDestination(entry?.title ?? target.sessionID);
@@ -660,12 +669,10 @@ export function createShellNavigation(o: {
     });
   });
   const setOpened = (target: Selection, opened: boolean) =>
-    resources.sidecars.connection(target.sidecarId).rpc.call(
-      "sessions.opened",
-      {
-        sessionID: target.sessionID,
-        opened,
-      },
+    resources.inbox(target.sidecarId).setOpened(
+      target.sessionID,
+      opened,
+      resources.metadataEntry(target.sidecarId, target.sessionID)?.title,
     );
   const composer: ShellNavigation["composer"] = (target) => {
     const { sidecarId, sessionID } = target;
@@ -827,7 +834,8 @@ export function createShellNavigation(o: {
       store.update((draft) => delete draft.pendingSelection);
       finishDestination();
       if (
-        cause === "explicit" && !deleted && !task?.closed &&
+        cause === "explicit" && !attempt.helperOpenPublished && !deleted &&
+        !task?.closed &&
         destination?.hierarchy.membership?.kind !== "pending"
       ) {
         void setOpened(target, true).catch(fail);

@@ -60,6 +60,7 @@ test("terminal acknowledgements are per-user, monotone, transactional and indepe
       session: "s",
       time: 100,
       opened: true,
+      openedAt: 999999,
     }]);
     restored.setOpened("alice", "s", false);
     assertEquals(restored.tokens(), [{
@@ -94,6 +95,57 @@ test("v1 seen/finish upgrades preserve observation clocks without inventing ackn
     assertEquals(new Finishes(db).list(), { s: 1000 });
     assertEquals(new Seen(db).tokens().map((row) => row.time), [0]);
     assertEquals(new Finishes(db).tokens(), {});
+  } finally {
+    db.close();
+  }
+});
+
+test("seen v5 upgrade retains untimed Open marks and persists distinct Open clocks", async () => {
+  const path = await tempDir("seen-open-upgrade-");
+  const old = new OtkDb(path, [{
+    ...seenMigrations,
+    migrations: seenMigrations.migrations.slice(0, 5),
+  }], { busyms: 5000 });
+  old.connection.exec(
+    "INSERT INTO session_seen(user,session,time,opened,open_generation) VALUES('alice','legacy',37,1,1)",
+  );
+  old.close();
+
+  const openDb = () => new OtkDb(path, [seenMigrations], { busyms: 5000 });
+  let now = 100;
+  let db = openDb();
+  try {
+    let seen = new Seen(db, () => now);
+    assertEquals(seen.tokens(), [{
+      user: "alice",
+      session: "legacy",
+      time: 0,
+      opened: true,
+    }]);
+    seen.setOpened("alice", "new", true);
+    seen.acknowledge("alice", "new", 900);
+    db.close();
+
+    db = openDb();
+    seen = new Seen(db, () => now);
+    const current = () => seen.tokens().find((row) => row.session === "new");
+    const firstOpen = {
+      user: "alice",
+      session: "new",
+      time: 900,
+      opened: true,
+      openedAt: 100,
+    };
+    assertEquals(current(), firstOpen);
+    now = 150;
+    seen.setOpened("alice", "new", true);
+    assertEquals(current(), firstOpen);
+    now = 200;
+    seen.setOpened("alice", "new", false);
+    assertEquals(current(), { user: "alice", session: "new", time: 900 });
+    seen.setOpened("alice", "new", true);
+    const reopened = { ...firstOpen, openedAt: 200 };
+    assertEquals(current(), reopened);
   } finally {
     db.close();
   }

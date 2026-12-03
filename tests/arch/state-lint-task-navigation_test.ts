@@ -76,6 +76,19 @@ Deno.test("S19 rejects 2.195 chrome that reconstructs a crumb's subject verdict"
   );
 });
 
+Deno.test("S17 rejects view-side crumb membership even without a create action", () => {
+  const chrome = (members: string) =>
+    checks(
+      "packages/ui/components/ProjectTabs.tsx",
+      `const navigation = () => props.model.taskNavigation();
+       return <TaskMembers members={${members}} selected={navigation().selected} />;`,
+    );
+  assertEquals(chrome("navigation().members"), []);
+  const diagnosis = chrome("navigation().members.filter(row => row.opened)");
+  assertEquals(diagnosis.map(({ rule }) => rule), ["S17"]);
+  assertEquals(verdict(diagnosis, "report"), 1);
+});
+
 Deno.test("S17 rejects the independent selection and the page-only Discovered tree", () => {
   const copied = checks(
     "packages/client/tabs.ts",

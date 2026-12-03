@@ -127,6 +127,11 @@ type ServerMessage =
   | { t: "transcript.resume"; sessionID: string; delta?: TranscriptDelta }
   | { t: "prefs"; prefs: Preferences; layoutCommits?: ShellLayoutCommits }
   | ({ t: "inbox.snapshot" } & InboxBaseline)
+  | {
+    t: "inbox.opened";
+    generation: string;
+    echoes: OpenedEcho[];
+  }
   /** Live, body-free entity verdicts independent of the socket's row lease. */
   | {
     t: "inbox.settlement";
@@ -183,6 +188,11 @@ type ServerMessage =
     protocol?: number;
     build?: string;
   };
+
+export interface OpenedEcho {
+  sessionID: string;
+  request: Pick<import("./requests.ts").IntentIdentity, "clientID" | "key">;
+}
 
 // A missing advertisement uses the compatibility families; an explicit []
 // advertises none.

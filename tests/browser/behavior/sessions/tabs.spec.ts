@@ -172,9 +172,16 @@ test.describe("task tabs", () => {
       );
       await expect(helpers.locator(".otk-status-light[data-state=finished]"))
         .toHaveCount(2);
+      // D67: neither helper is on the selected root's ancestry path.
       await expect(page.locator(
-        "[data-crumb=tstv1-helper], [data-crumb=tstv1-nested]",
+        `.otk-trail [data-crumb=${helper}], .otk-trail [data-crumb=${nested}]`,
       )).toHaveCount(0);
+      // D101: both were explicitly opened above, so each is retained once
+      // in the task row, independently of the selected ancestry path.
+      const retained = page.locator(
+        `[data-crumb=${helper}], [data-crumb=${nested}]`,
+      );
+      await expect(retained).toHaveCount(2);
       const pill = page.getByRole("button", { name: /^Subagents:/ });
       await expect(pill).toHaveAccessibleName("Subagents: 2 finished");
       await pill.click();
@@ -202,6 +209,7 @@ test.describe("task tabs", () => {
         .toHaveCount(0);
       await expect(pill).toHaveAccessibleName("Subagents: 2 opened");
       await expect(agent(nested)).toBeVisible();
+      await expect(retained).toHaveCount(2);
       // D91: neither parent delivery nor Clear closes an explicitly opened helper.
       await expect(page.getByRole("button", { name: "Clear finished" }))
         .toHaveCount(0);
@@ -212,7 +220,8 @@ test.describe("task tabs", () => {
       )
         .toHaveCount(0);
       await newSessionInTask(page).click();
-      await expect(page.locator("[data-crumb]")).toHaveCount(1);
+      await expect(page.locator(".otk-trail [data-crumb]")).toHaveCount(1);
+      await expect(retained).toHaveCount(2);
       await expect.poll(async () =>
         (await state.product("tasks.list", { directory: state.directory }))
           .find((t) => t.id === exec.id)!.sessions

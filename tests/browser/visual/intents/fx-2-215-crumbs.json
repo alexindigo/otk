@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "issue": "2.215 / D101",
+  "reason": "D101: show the settled opened helper crumb immediately after its root member.",
+  "changes": [
+    {
+      "scene": "task-crumbs-opened",
+      "width": 1280,
+      "region": "task-crumbs",
+      "expect": "The opened helper's crumb appears immediately after its root member."
+    },
+    {
+      "scene": "task-crumbs-opened",
+      "width": 600,
+      "region": "task-crumbs",
+      "expect": "The opened helper's crumb appears immediately after its root member, with narrow-width title compaction."
+    }
+  ]
+}
