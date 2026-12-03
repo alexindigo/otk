@@ -102,6 +102,7 @@ async function captureCanonical(
   const regions = {
     "composer-toolbar": () => prompt(page).locator(".otk-prompt-actions"),
     "composer-input": () => prompt(page).locator(".otk-prompt-field"),
+    "composer-frame": () => page.locator(".otk-composer:not([hidden])"),
     "task-crumbs": () => crumbRow(page),
     "task-strip": () => page.locator(".otk-task-strip"),
     sidebar: () => page.locator(".otk-project-inbox"),
@@ -357,6 +358,7 @@ async function captureCanonical(
       return await shot([
         "update-toast",
         "composer-toolbar",
+        "composer-frame",
         "sidebar",
         "right-rail",
       ], async () => {
@@ -420,7 +422,7 @@ async function captureCanonical(
       });
 
     case "task-crumbs-opened":
-      await shot(["task-crumbs"], async () => {
+      await shot(["task-crumbs", "composer-frame"], async () => {
         await openParent();
         await open(child);
         await taskCrumb(page, child).click();
