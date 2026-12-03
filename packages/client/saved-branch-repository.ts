@@ -13,6 +13,7 @@ import {
   sha256,
 } from "@otk/protocol";
 import type { Rpc } from "./rpc.ts";
+import type { RequestOptions } from "./requests.ts";
 
 type StorageOwner = Pick<
   Storage,
@@ -39,7 +40,7 @@ export interface SavedBranchRepository {
   ): Promise<SavedBranchSummary>;
   addDraft(id: string, draft: unknown): Promise<boolean>;
   summary(id: string): Promise<SavedBranchSummary | null>;
-  remove(id: string): Promise<null>;
+  remove(id: string, options?: RequestOptions): Promise<null>;
   settle(id: string): Promise<null>;
   importLegacy(
     decode: (raw: string) => LegacyMetadata,
@@ -200,8 +201,8 @@ export function createSavedBranchRepository(
     },
     summary: (id: string) =>
       rpc.call("savedBranches.summary", { profile: profile(server), id }),
-    remove: (id: string) =>
-      rpc.call("savedBranches.delete", { profile: profile(server), id }),
+    remove: (id: string, options?: RequestOptions) =>
+      rpc.call("savedBranches.delete", { profile: profile(server), id }, options),
     settle: (id: string) =>
       rpc.call("savedBranches.settle", { profile: profile(server), id }),
     async importLegacy(

@@ -2,7 +2,7 @@
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   prompt,
   scrollTranscript,
@@ -99,6 +99,7 @@ test.use({
 test("revert.saved-branch-survives-send-and-reload", {
   tag: ["@revert", "@messages", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
+  const frames = await wire(page);
   const source = await state.native<{ id: string }>("/session", "POST", {
     title: "Earlier branch",
   });
@@ -262,8 +263,17 @@ test("revert.saved-branch-survives-send-and-reload", {
     .click();
   await expectPrompt(input, exact);
   await expect(chips(page)).toHaveCount(1);
-  await saved.getByRole("button", { name: "Delete saved branch", exact: true })
-    .click();
+  const remove = saved.getByRole("button", { name: "Delete saved branch", exact: true });
+  frames.hold((frame, request) => frame.t === "request.result" && request?.method === "savedBranches.delete");
+  try {
+    await remove.click();
+    await expect(remove).toHaveAttribute("aria-busy", "true");
+    await expect(remove).toBeDisabled();
+    await expect(saved).toBeVisible();
+    await expect.poll(() => frames.held.length).toBe(1);
+  } finally {
+    frames.release();
+  }
   await expect(saved).toHaveCount(0);
   await rightClick(page, ".otk-messages");
   await expect(

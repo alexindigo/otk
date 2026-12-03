@@ -22,6 +22,7 @@ import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import FittedActions, { type FittedAction } from "./FittedActions.tsx";
 import TimeText from "./TimeText.tsx";
+import { unsettled } from "./Unsettled.tsx";
 import { TranscriptSnapshot } from "../features/transcript-context.tsx";
 export function RevertSendChoice(
   props: { owner: BranchHistory; feedback?: Feedback },
@@ -175,6 +176,11 @@ export default function SavedBranches(
 ) {
   const branch = () =>
     props.owner.state.branches.find((b) => b.id === props.owner.state.opened);
+  const deleting = () => props.owner.state.deleting?.includes(branch()?.id ?? "") ?? false;
+  const deletePaint = () => unsettled(deleting() ? {
+    settled: "var(--otk-muted, currentColor)",
+    requested: "currentColor",
+  } : undefined);
   const committed = createMemo(() => {
     const saved = branch();
     return saved && isReplaced(saved)
@@ -221,7 +227,10 @@ export default function SavedBranches(
                     "Saved branch - start the review to delete this copy.",
                   )}
                   type="button"
-                  class="otk-pill"
+                  class={["otk-pill", deletePaint()?.class]}
+                  aria-busy={deletePaint()?.["aria-busy"]}
+                  style={deletePaint()?.style}
+                  disabled={deleting()}
                   onClick={() => perform(() => props.owner.delete(saved().id))}
                 >
                   Delete saved branch
