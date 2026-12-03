@@ -69,7 +69,7 @@ export {
   registerTerminalDock,
 } from "./features/terminal/Terminal.tsx";
 export { registerTerminalPrompt } from "./features/prompt/terminal.tsx";
-export { registerAutoApprovePrompt } from "./features/prompt/approvals.tsx";
+export { registerAutoApprovePrompt } from "./features/prompt/register-approvals.ts";
 export { default as ProjectTabs } from "./components/ProjectTabs.tsx";
 export {
   default as ProjectChip,

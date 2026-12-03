@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { attachmentFailure, RequestFailure } from "@otk/client";
-import { onSettled } from "solid-js";
 import type { PromptRegistry } from "../../registries/prompt.ts";
 import {
   attachChip,
@@ -8,25 +7,13 @@ import {
   insertChip,
 } from "../../components/prompt/model.ts";
 import { upload } from "../../components/prompt/attachments.ts";
-import { AttachIcon } from "../../components/ChromeIcons.tsx";
-import { ownedCommand } from "../../keyboard/context.tsx";
 export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
+  prompt.enableComposer("attach");
   prompt.register({
     id: "attachments",
     create: (ctx) => {
-      let picker!: HTMLInputElement;
-      const command = "prompt.attach";
-      ownedCommand(ctx, {
-        id: command,
-        title: "Attach files",
-        description: "Attach files - choose files to add to this draft.",
-        category: "Prompt",
-        context: { kind: "composer", order: 30 },
-        enabled: () => !ctx.collapsed() && !ctx.props.suspended,
-        run: () => picker.click(),
-      });
-      onSettled(() => {
-        const unmount = ctx.mountDraftImageComposer?.({
+      ctx.mount(() =>
+        ctx.mountDraftImageComposer?.({
           title: () => ctx.composerTarget?.().session ?? ctx.sessionID(),
           draft: () => ctx.props.value,
           collapsed: ctx.collapsed,
@@ -37,41 +24,9 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
             ctx.focus();
             ctx.change((draft) => draft, (draft) => draft.input.length);
           },
-        });
-        return () => {
-          unmount?.();
-          if (picker) picker.value = "";
-        };
-      });
+        })
+      );
       return {
-        action: () => ({
-          key: "attach",
-          needsInput: true,
-          label: () => "Attach files",
-          icon: () => <AttachIcon />,
-          control: ctx.commands.control(command, undefined, {
-            target: { label: "Attachments" },
-            shown: () => true,
-            unshown: "The file picker did not open.",
-            recovery: "Try opening the file picker again",
-          }),
-        }),
-        overlay: () => (
-          <input
-            ref={(element) => {
-              picker = element;
-            }}
-            type="file"
-            multiple
-            hidden
-            aria-label="Attachments"
-            onChange={(event) => {
-              const files = Array.from(event.currentTarget.files ?? []);
-              event.currentTarget.value = "";
-              void ctx.acceptFiles(files).catch(ctx.fail);
-            }}
-          />
-        ),
         openChip: (chip) => {
           if (chip.part.kind === "text") {
             ctx.change((current) => {
