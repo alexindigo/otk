@@ -1,0 +1,7 @@
+{
+  "issue": "Snow Leopard P2 row 7 fixture / D111",
+  "frames": {
+    "question-answered-native@1280": "The native transcript shows one assistant reply with a Work log link and the fixed 2:13 PM completion timestamp in its footer.",
+    "question-answered-native@600": "The narrow native transcript shows the same combined reply and Work log link, with the fixed completion timestamp in the footer."
+  }
+}

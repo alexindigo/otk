@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
-import { recoveredRetryMessages } from "../support/visual-recovered-retry.ts";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import type { Message, RpcResult } from "@otk/protocol";
+import {
+  recoveredRetryMessages,
+  seedRecoveredRetry,
+} from "../support/visual-recovered-retry.ts";
 
 Deno.test("recovered retry scene retains one prompt, its two attempts and successful idle", () => {
   const sessionID = "opcv2-ses_visual_retry";
@@ -18,4 +22,44 @@ Deno.test("recovered retry scene retains one prompt, its two attempts and succes
   assertEquals(attempts[1].error, undefined);
   assertEquals(rows[2].source?.kind, "opencode-v2/session.retry.scheduled");
   assertEquals(rows[5].source?.kind, "opencode-v2/idle");
+});
+
+Deno.test("recovered retry seeds an active visit before replacing the transcript", async () => {
+  const directory = "/projects/otk", sessionID = "tstv1-canonical-child";
+  const previous = recoveredRetryMessages(sessionID).slice(0, 1);
+  const messages: Message[] = [...previous];
+  const visit = Promise.withResolvers<RpcResult<"projects.visit">>();
+  const calls: unknown[] = [];
+  const seeded = seedRecoveredRetry(
+    {
+      rpc(method, params) {
+        calls.push([method, params]);
+        return visit.promise;
+      },
+    },
+    directory,
+    sessionID,
+    messages,
+  );
+  assertEquals(calls, [["projects.visit", { directory, active: true }]]);
+  assertEquals(messages, previous);
+  visit.resolve({ directory, added: true, inactive: false, lastVisit: 1 });
+  await seeded;
+  assertEquals(messages, recoveredRetryMessages(sessionID));
+});
+
+Deno.test("recovered retry does not seed the transcript without a project visit", async () => {
+  const messages: Message[] = [];
+  await assertRejects(
+    () =>
+      seedRecoveredRetry(
+        { rpc: () => Promise.resolve(null) },
+        "/projects/otk",
+        "tstv1-canonical-child",
+        messages,
+      ),
+    Error,
+    "Missing recovered retry project",
+  );
+  assertEquals(messages, []);
 });
