@@ -9,6 +9,14 @@ export interface RecordKindFold {
   count: number;
 }
 
+/** The part owner marks attempt evidence. Older captures keep their original
+ * wire identities, which have the same placement contract. */
+export function isRunAttemptRecord(part: Part): boolean {
+  return part.kind === "external" && (part.runAttempt === true ||
+    /^(?:opencode-v1\/(?:session\.)?retry|opencode-v2\/(?:active-)?retry)$/
+      .test(part.name));
+}
+
 /** These records carry step or outcome facts, not Work log rows. */
 export function workLogBookkeeping(
   part: Part,

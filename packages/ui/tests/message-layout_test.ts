@@ -9,6 +9,38 @@ import {
   partFrames,
 } from "../components/message-layout.ts";
 import { workRuns } from "../components/work-log.ts";
+import { createTranscriptProjection } from "@otk/client";
+import { recoveredRetryMessages } from "../../../tests/support/visual-recovered-retry.ts";
+
+Deno.test("retry evidence stays acquired without becoming transcript records or failed Work strip segments", () => {
+  const projection = createTranscriptProjection();
+  const messages = recoveredRetryMessages("opcv2-ses_2_229");
+  projection.reset(messages);
+  const retry = messages.find((message) =>
+    message.id === "record:evt_visual_retry"
+  )!;
+  const turn = projection.state.repliesByID["reply:msg_visual_retry_prompt"];
+  assertEquals(projection.state.messagesByID[retry.id], retry);
+  assertEquals(projection.state.records.owners[retry.id], undefined);
+  const present = (part: Part) =>
+    part.kind === "external" && part.activity?.tone === "error"
+      ? { activity: part.activity, work: { start: 1, end: 2 }, required: true }
+      : {};
+  const frames = partFrames(turn.message.parts, present);
+  assertEquals(
+    frames.flatMap(({ parts }) => parts).some((part) =>
+      part.id.endsWith(":retry")
+    ),
+    false,
+  );
+  const work = workRuns({
+    parts: turn.message.parts,
+    presentation: present,
+    terminal: true,
+    now: 3,
+  });
+  assertEquals(work.failed, []);
+});
 
 Deno.test("work revisions do not remount the prose segment", () => {
   const owner = createMessageLayout();

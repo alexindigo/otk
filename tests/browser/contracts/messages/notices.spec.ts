@@ -237,7 +237,7 @@ test.describe("V2 records", () => {
     await compaction.locator(".otk-boundary-plate").click();
     await expect(compaction.locator("strong")).toHaveText("Compaction summary");
     await expect(page.locator('[data-native-record="opencode-v2/retry"]'))
-      .toContainText("Retry scheduled - attempt 2");
+      .toHaveCount(0);
     await openLatestWork(page);
     await expect(
       page.locator('[data-native-record="opencode-v2/active-retry"]'),

@@ -290,6 +290,7 @@ function deriveMessage(
         kind: "external",
         id: `${raw.id}:retry`,
         name: "opencode-v2/active-retry",
+        runAttempt: true,
         source: nativeSource("active-retry", raw.retry),
         activity: retryActivity(raw.retry, true),
       });
@@ -896,6 +897,7 @@ export function lifecycleRecord(
       kind: "external",
       id: `${id}:record`,
       name: retry ? "opencode-v2/retry" : `opencode-v2/${event.type}`,
+      ...(retry ? { runAttempt: true as const } : {}),
       source,
       activity: retry ? retryActivity(event.data, false) : {
         kindLabel: event.type,

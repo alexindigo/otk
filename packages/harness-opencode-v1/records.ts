@@ -116,6 +116,7 @@ export function recordPart(part: RawPart): ExternalPart {
     kind: "external" as const,
     id: part.id,
     name: `opencode-v1/${part.type}`,
+    ...(part.type === "retry" ? { runAttempt: true as const } : {}),
     data: source.preview,
     source,
     // Native text is the record's message content; other kinds are bookkeeping.
@@ -373,6 +374,7 @@ export function eventRecord(
       kind: "external",
       id: `${id}:record`,
       name: `opencode-v1/${type}`,
+      ...(retry ? { runAttempt: true as const } : {}),
       source,
       activity: {
         kindLabel: retry ? "retry" : permission ? "permission" : "question",
