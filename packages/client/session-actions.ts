@@ -42,6 +42,12 @@ import {
 } from "./session-delivery.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { DraftSendCapture } from "./drafts.ts";
+import { serialize } from "./draft-content.ts";
+import type {
+  createPromptRecords,
+  LocalPromptRecord,
+  RecallVerdict,
+} from "./prompt-record.ts";
 import {
   pendingMessage,
   pendingMessageID,
@@ -67,6 +73,7 @@ export interface DeliveryVerdict {
 
 export interface SessionActions {
   delivery(target: Selection): SessionDelivery;
+  restorePrompt(target: Selection, record: LocalPromptRecord): Promise<void>;
   dispose(): void;
   stop(target?: Selection): Promise<void>;
   activity(target?: Selection): SessionActivity;
@@ -148,6 +155,8 @@ export function createSessionActions(o: {
     feedback?: import("./session-delivery.ts").SendNotice,
   ): void;
   current: CurrentClient;
+  prompts?: ReturnType<typeof createPromptRecords>;
+  recallRecords?: NonNullable<import("./drafts.ts").Drafts["recallRecords"]>;
   takeRecalledPrompt?(
     target: Selection,
     prompts: readonly import("@otk/protocol").OutboxPrompt[],
@@ -199,7 +208,9 @@ export function createSessionActions(o: {
     stop = false,
   ) => {
     const rpc = resources.sidecars.connection(target.sidecarId).rpc;
-    if (!o.takeRecalledPrompt || !messageIDs.length) return false;
+    if ((!o.recallRecords && !o.takeRecalledPrompt) || !messageIDs.length) {
+      return false;
+    }
     const prompts: import("@otk/protocol").OutboxPrompt[] = [];
     for (const messageID of messageIDs) {
       const prompt = await rpc.call("session.outbox.input", {
@@ -210,19 +221,48 @@ export function createSessionActions(o: {
     }
     const messageID = prompts[0]?.messageID;
     if (!messageID) return false;
-    const { accepted, recovery } = await o.takeRecalledPrompt(
-      target,
-      prompts,
-      async () =>
-        (await rpc.call("session.outbox.recall", {
-          sessionID: target.sessionID,
-          messageID,
-          ...(prompts.length > 1
-            ? { additional: prompts.slice(1).map(({ messageID }) => messageID) }
-            : {}),
-        })).recalled,
-      stop,
-    );
+    async function remove(): Promise<boolean> {
+      return (await rpc.call("session.outbox.recall", {
+        sessionID: target.sessionID,
+        messageID: messageID!,
+        ...(prompts.length > 1
+          ? { additional: prompts.slice(1).map(({ messageID }) => messageID) }
+          : {}),
+      })).recalled;
+    }
+    let accepted: boolean;
+    let recovery: import("./drafts.ts").DraftRecovery | undefined;
+    if (o.recallRecords && o.prompts) {
+      let confirmed = false;
+      async function removeAndVerify(): Promise<RecallVerdict> {
+        confirmed = await remove();
+        if (!confirmed) return "forwarded";
+        const removed = new Map<string, string>();
+        for (const { messageID } of prompts) {
+          const status = await promptStatus(target, messageID);
+          if (status?.state !== "recalled" || !status.afterRecall) {
+            throw new Error(
+              "Could not verify the recalled prompt's new custody.",
+            );
+          }
+          removed.set(messageID, status.afterRecall);
+        }
+        return { removed };
+      }
+      await o.recallRecords(
+        sessionKey(target.sidecarId, target.sessionID),
+        prompts,
+        removeAndVerify,
+      );
+      accepted = confirmed;
+    } else {
+      ({ accepted, recovery } = await o.takeRecalledPrompt!(
+        target,
+        prompts,
+        remove,
+        stop,
+      ));
+    }
     if (accepted && stop) {
       const finish = (run: () => void) => () => {
         run();
@@ -241,6 +281,58 @@ export function createSessionActions(o: {
     }
     return accepted;
   };
+  function promptStatus(target: Selection, messageID: string) {
+    return resources.sidecars.connection(target.sidecarId).rpc.call(
+      "session.outbox.status",
+      { sessionID: target.sessionID, messageID },
+    );
+  }
+  async function restorePrompt(
+    target: Selection,
+    record: LocalPromptRecord,
+  ): Promise<void> {
+    const owner = o.prompts;
+    if (!owner || record.phase === "draft") return;
+    session.transcripts?.restoreTarget(target);
+    const messages = delivery(target);
+    messages.localPrompt(record);
+    if (record.phase === "sending") {
+      await owner.reconcile(record.messageID, async () => {
+        const status = await promptStatus(target, record.messageID);
+        return !!status && status.state !== "recalled";
+      });
+      const settled = owner.get(record.messageID);
+      if (settled?.phase === "not-sent") messages.localPrompt(settled);
+      else if (!settled) messages.clearLocalPrompt(record.messageID);
+    } else if (record.phase === "recalling") {
+      await owner.resumeRecall(record.messageID, checkRemoval, resumeRemoval);
+      messages.clearLocalPrompt(record.messageID);
+    }
+    async function checkRemoval() {
+      const status = await promptStatus(target, record.messageID);
+      if (status?.state === "recalled" && status.afterRecall) {
+        return { removed: new Map([[record.messageID, status.afterRecall]]) };
+      }
+      return status?.state === "queued" || status?.state === "rejected" ||
+          status?.state === "needs-consent"
+        ? "queued" as const
+        : "forwarded" as const;
+    }
+    async function resumeRemoval(): Promise<RecallVerdict> {
+      await resources.sidecars.connection(target.sidecarId).rpc.call(
+        "session.outbox.recall",
+        {
+          sessionID: target.sessionID,
+          messageID: record.messageID,
+        },
+      );
+      const status = await checkRemoval();
+      if (status === "queued") {
+        throw new Error("Still waiting to recall this prompt.");
+      }
+      return status;
+    }
+  }
   const delivery = (target: Selection) => {
     const key = sessionKey(target.sidecarId, target.sessionID);
     let value = deliveries.get(key)?.owner;
@@ -280,6 +372,27 @@ export function createSessionActions(o: {
           ),
         committed: o.promptCommitted,
         recallOutbox: (messageID) => recoverOutbox(target, [messageID]),
+        localRecord(messageID) {
+          const row = o.prompts?.get(messageID);
+          return row?.phase === "merged" ? undefined : row;
+        },
+        editPrompt(messageID) {
+          if (o.prompts?.edit(messageID)) {
+            delivery(target).clearLocalPrompt(messageID);
+          }
+        },
+        retryPrompt(messageID) {
+          const row = o.prompts?.get(messageID);
+          if (row?.phase !== "not-sent" || row.reason) return;
+          return sendPromptRecord(
+            target,
+            serialize(row.content),
+            row.content,
+            undefined,
+            "queue",
+            row,
+          );
+        },
         async consentOutbox(messageID, boundary) {
           return (await resources.sidecars.connection(target.sidecarId).rpc
             .call(
@@ -574,7 +687,7 @@ export function createSessionActions(o: {
     );
   const submitPrompt = (
     target: Selection,
-    request: PromptInput,
+    request: PromptInput & { afterRecall?: string },
     source:
       | { group: IntentGroup; entry: PendingSend; capture?: DraftSendCapture }
       | RestoredSubmission,
@@ -639,11 +752,75 @@ export function createSessionActions(o: {
       queuePolicy(target, request),
     );
   };
+  async function sendPromptRecord(
+    target: Selection,
+    parts: PromptPart[],
+    selection: PromptChoices,
+    capture: DraftSendCapture | undefined,
+    deliveryMode: PromptDelivery,
+    retry?: LocalPromptRecord,
+  ): Promise<SendOutcome> {
+    try {
+      const { rpc } = resources.sidecars.connection(target.sidecarId);
+      const group = new IntentGroup(rpc.intent());
+      const intent = group.options("send", target.sessionID).intent!;
+      const records = o.prompts;
+      const local = capture?.promptID && records?.get(capture.promptID);
+      const tracked = retry ??
+        (local && local.phase === "draft" ? local : undefined);
+      const messageID = tracked?.messageID ?? pendingMessageID(intent);
+      const message = pendingMessage(messageID, target.sessionID, parts);
+      const request: PromptInput & { afterRecall?: string } = {
+        sessionID: target.sessionID,
+        messageID,
+        mode: "normal",
+        parts: parts.map((part) => ({
+          ...part,
+          ...(part.mention ? { mention: { ...part.mention } } : {}),
+        })),
+        agent: selection.agent,
+        model: selection.model && { ...selection.model },
+        variant: selection.variant,
+        delivery: deliveryMode,
+        ...(tracked?.afterRecall ? { afterRecall: tracked.afterRecall } : {}),
+      };
+      const source = {
+        group,
+        entry: { intent, message, phase: "pending" as const },
+        capture: tracked ? undefined : capture,
+      };
+      if (tracked && records && !records.send(messageID)) {
+        throw new Error("This prompt is no longer available to send.");
+      }
+      const outcome = await submitPrompt(target, request, source, rpc);
+      if (!tracked || !records) return outcome;
+      const owner = delivery(target);
+      if (["accepted", "committed", "started"].includes(outcome.kind)) {
+        records.receipt(messageID);
+      } else if (
+        outcome.kind === "refused" &&
+        outcome.failure?.code === "attachment.unavailable"
+      ) {
+        records.failSend(messageID, outcome.reason);
+      } else {
+        await records.reconcile(messageID, async () => {
+          const status = await promptStatus(target, messageID);
+          return !!status && status.state !== "recalled";
+        });
+      }
+      const settled = records.get(messageID);
+      if (settled?.phase === "not-sent") owner.localPrompt(settled);
+      return outcome;
+    } catch (cause) {
+      return refusedSend(cause);
+    }
+  }
   const stopping = new Map<string, Promise<void>>();
   const stopChanges = (o.factory ?? createState)({ revision: 0 });
   const publishStop = () => stopChanges.update((state) => state.revision++);
   const actions: SessionActions = {
     delivery,
+    restorePrompt,
     deliveryVerdict(target, { editable, normal, primary }) {
       const { run, supportsSteer } = deliveryFacts(target);
       // An offer needs a visible active turn; dispatch may also join its
@@ -677,7 +854,9 @@ export function createSessionActions(o: {
     },
     snapshotSends: () =>
       [...deliveries.values()].flatMap(({ target, owner }) => {
-        const sends = owner.snapshot();
+        const sends = owner.snapshot().filter(({ messageID }) =>
+          !messageID || !o.prompts?.get(messageID)
+        );
         return sends.length ? [{ target, sends }] : [];
       }),
     restoreSend(target, saved, custody) {
@@ -913,43 +1092,14 @@ export function createSessionActions(o: {
           },
         ));
     },
-    async prompt(parts, selection, capture, deliveryMode = "queue", selected) {
-      try {
-        const target = selected ?? current.context().selection;
-        const { rpc } = resources.sidecars.connection(target.sidecarId);
-        const group = new IntentGroup(rpc.intent());
-        const intent = group.options("send", target.sessionID).intent!;
-        const messageID = pendingMessageID(intent);
-        const message = pendingMessage(
-          messageID,
-          target.sessionID,
-          parts,
-        );
-        const request: PromptInput = {
-          sessionID: target.sessionID,
-          messageID,
-          mode: "normal",
-          parts: parts.map((part) => ({
-            ...part,
-            ...(part.mention ? { mention: { ...part.mention } } : {}),
-          })),
-          agent: selection.agent,
-          model: selection.model && { ...selection.model },
-          variant: selection.variant,
-          delivery: deliveryMode,
-        };
-        return await submitPrompt(target, request, {
-          group,
-          entry: {
-            intent,
-            message,
-            phase: "pending",
-          },
-          capture,
-        }, rpc);
-      } catch (cause) {
-        return refusedSend(cause);
-      }
+    prompt(parts, selection, capture, deliveryMode = "queue", selected) {
+      return sendPromptRecord(
+        selected ?? current.context().selection,
+        parts,
+        selection,
+        capture,
+        deliveryMode,
+      );
     },
     async abort(target = current.context().selection, options) {
       const rpc = resources.sidecars.connection(target.sidecarId).rpc;

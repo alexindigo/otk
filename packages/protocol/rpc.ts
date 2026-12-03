@@ -41,6 +41,7 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     kind: "mutation",
     pending: "Sending prompt",
     presentation: "feature-owned",
+    reloadCustody: "feature",
   },
   "session.outbox.recall": {
     kind: "mutation",

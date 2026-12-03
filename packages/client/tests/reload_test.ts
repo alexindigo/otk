@@ -53,6 +53,42 @@ Deno.test("Reload checkpoints before probing and stays put when unreachable", as
   assertEquals(steps, ["checkpoint", "probe"]);
 });
 
+Deno.test("input writes through before unload and its owner can retry an interrupted write", async () => {
+  const values = new Map<string, string>();
+  let denied = false;
+  let writes = 0;
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem(key: string, value: string) {
+      if (denied) throw new DOMException("No space", "QuotaExceededError");
+      writes++;
+      values.set(key, value);
+    },
+  };
+  const drafts = createDrafts();
+  const reload = createReload({ storage, navigate() {}, owners: { drafts } });
+  await reload.ready;
+  const release = reload.observeInput("drafts", drafts.subscribe);
+  const write = drafts.writer("local/session");
+  write((draft) => ({ ...draft, input: "one" }));
+  write((draft) => ({ ...draft, input: "two" }));
+  await Promise.resolve();
+  assertEquals(writes, 1);
+  denied = true;
+  write((draft) => ({ ...draft, input: "kept in memory" }));
+  await Promise.resolve();
+  assertEquals(reload.failure()?.reason.includes("No space"), true);
+  denied = false;
+  reload.failure()?.retry();
+  assertEquals(reload.failure(), undefined);
+  denied = true;
+  const restored = createDrafts();
+  await createReload({ storage, navigate() {}, owners: { drafts: restored } })
+    .ready;
+  assertEquals(restored.current("local/session").input, "kept in memory");
+  release();
+});
+
 Deno.test("reload restores a definitive rejection as the same settled receipt", async () => {
   const requests = new RequestTracker({ clientID: "tab", send() {} });
   requests.connect(fixtureRequests().window, 10);

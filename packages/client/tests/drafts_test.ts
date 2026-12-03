@@ -290,3 +290,17 @@ Deno.test("prompt serialization rebases mention offsets after expanded paste tex
     mention: expected,
   });
 });
+Deno.test("the prompt-backed writer does not replace its empty draft during a read", async () => {
+  const drafts = createDrafts(undefined, {
+    scope: "prompt-owner-test",
+    savePrompts() {},
+    unavailable() {},
+  });
+  const key = "local/history", write = drafts.writer(key);
+  const read = () => write((draft) => draft);
+  const before = read();
+  await Promise.resolve();
+  if (read() !== before) {
+    throw new Error("Draft identity changed without editing");
+  }
+});

@@ -190,23 +190,16 @@ for (const surface of ["bubble", "menu"] as const) {
           }
           const parentInCustody = () =>
             page.evaluate((id) => {
-              // Take the real reload checkpoint without navigating away.
-              globalThis.dispatchEvent(new Event("beforeunload"));
-              const checkpoint = Object.entries(sessionStorage).find(([key]) =>
-                key.startsWith("otk.reload.v1:")
-              )?.[1];
-              if (!checkpoint) throw new Error("Missing reload checkpoint");
-              // The reload format tags every array, object and scalar.
-              const entries = JSON.parse(checkpoint)[1] as [
-                string,
-                [[string, string], [string, [string, unknown][]]],
-              ][];
-              const drafts = entries.find(([, [key]]) => key[1] === "drafts");
-              const sends = drafts?.[1][1][1].find(([key]) => key === "sends");
-              if (!sends) throw new Error("Missing Draft custody checkpoint");
-              return JSON.stringify(sends[1]).includes(
-                JSON.stringify(["value", id]),
-              );
+              // D117: inspect the write-through records, not the old drafts.sends
+              // list, without asking the page to checkpoint first.
+              return [
+                ...Object.entries(sessionStorage),
+                ...Object.entries(localStorage),
+              ]
+                .some(([key, value]) =>
+                  key.startsWith("otk.reload.v1:") &&
+                  value.includes(JSON.stringify(["value", id]))
+                );
             }, parentID);
           await input(page).fill(text);
           const time = new Date();
@@ -277,7 +270,7 @@ for (const surface of ["bubble", "menu"] as const) {
         await expectPrompt(
           input(page),
           surface === "menu"
-            ? `${text}\n\nAlso check the rollback instructions.`
+            ? `Also check the rollback instructions.\n\n${text}` // D116/addendum 5: append to the open draft.
             : text,
         );
         if (surface === "menu") {
@@ -493,7 +486,8 @@ test(
     expect(saved.storage).not.toContain(bytes);
     await input(page).fill("Draft typed after reload");
     await recall.click();
-    await expectPrompt(input(page), `${text}\n\nDraft typed after reload`);
+    // D116/addendum 5: Recall appends to the open draft, preserving its identity.
+    await expectPrompt(input(page), `Draft typed after reload\n\n${text}`);
     await expect(readyChips(page)).toHaveCount(1);
     await expect(readyChips(page).locator("img")).toHaveAttribute("src", image);
     await expect(status).toHaveAttribute("data-status", "busy");
@@ -609,10 +603,11 @@ test("composer.unavailable-send-reload-notice-once", tags, async ({
   await expect(input(page)).toBeAttached();
   // Leaving the other notice open is not permission to publish it again.
   await expect(notices).toHaveCount(0);
+  // D117: preserve the legacy recovery witness in the new write-through owner.
   const checkpoint = await page.evaluate(() =>
-    Object.entries(sessionStorage).find(([key]) =>
-      key.startsWith("otk.reload.v1:")
-    )?.[1]
+    [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
+      .filter(([key]) => key.startsWith("otk.reload.v1:"))
+      .map(([, value]) => value).join("\n")
   );
   expect(checkpoint).toContain(text);
   expect(checkpoint).not.toContain("stale-unavailable-send");
@@ -809,6 +804,20 @@ test(
         await expect(row.getByText("Steering", { exact: true })).toBeVisible();
         await expect(row.getByRole("button", { name: "Recall", exact: true }))
           .toHaveCount(0);
+        // The outbox publishes Steering before the final native POST fence.
+        // Release the helper only after native has admitted the steer.
+        const messageID = await row.getAttribute("data-message");
+        await expect.poll(() =>
+          frames.received.some((frame) =>
+            frame.t === "session.outbox" && frame.sessionID === id &&
+            (frame.settled as
+              | { messageID: string; state: string }[]
+              | undefined)
+              ?.some((item) =>
+                item.messageID === messageID && item.state === "forwarded"
+              )
+          )
+        ).toBe(true);
         expect(
           frames.sent.filter(({ frame }) =>
             frame.method === "session.outbox.enqueue" &&
@@ -968,7 +977,7 @@ for (const reconnect of [false, true]) {
   test(
     reconnect
       ? "composer.enqueue-receipt-recovers-after-socket-loss"
-      : "composer.held-enqueue-receipt-keeps-composer-input",
+      : "composer.held-enqueue-receipt-keeps-the-sending-bubble",
     tags,
     async ({ isolatedState: state, page }, info) => {
       const { id } = await state.native<{ id: string }>("/session", "POST", {
@@ -988,9 +997,24 @@ for (const reconnect of [false, true]) {
       await settledNativeReply(state, id, answer);
       const row = page.locator("[data-role=user]").filter({ hasText: text });
       await expect(row.getByText("Sending", { exact: true })).toBeVisible();
-      await expectPrompt(input(page), text);
-      await captureStates(state, page, info, "enqueue-receipt-pending");
+      // D116 supersedes the old before-receipt composer assertion. The same
+      // unsettled message renders only in its bubble after the synchronous write.
+      await expectPrompt(input(page), "");
+      await expect(row).toHaveCount(1);
       const messageID = await row.getAttribute("data-message");
+      const retained = await page.evaluate(
+        ({ id, text }) =>
+          [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
+            .some(([key, value]) =>
+              key.includes('/input/["prompts",') &&
+              value.includes(JSON.stringify(["value", id])) &&
+              value.includes(JSON.stringify(["value", "sending"])) &&
+              value.includes(JSON.stringify(["value", text]))
+            ),
+        { id: messageID, text },
+      );
+      expect(retained).toBe(true);
+      await captureStates(state, page, info, "enqueue-receipt-pending");
       if (reconnect) {
         frames.held.splice(0);
         frames.close();

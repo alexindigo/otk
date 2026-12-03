@@ -15,6 +15,8 @@ import type { TranscriptOwner } from "./transcript.ts";
 import type { Selection } from "./session.ts";
 import { RequestFailure } from "./failures.ts";
 import { pendingMessage, type PendingSend } from "./pending-send.ts";
+import { serialize } from "./draft-content.ts";
+import type { LocalPromptRecord } from "./prompt-record.ts";
 import { refusedSend, type SendOutcome } from "./send-outcome.ts";
 import type { ClientIntent, Operation } from "./requests.ts";
 import type { DraftRecovery } from "./drafts.ts";
@@ -121,6 +123,8 @@ type Withdrawal = {
   restored?: true;
 };
 export interface SessionDelivery {
+  localPrompt(row: LocalPromptRecord): void;
+  clearLocalPrompt(messageID: string): void;
   outbox(
     items: readonly OutboxItem[],
     settled?: import("@otk/protocol").OutboxFrame["settled"],
@@ -168,6 +172,9 @@ export function createSessionDelivery(input: {
   recallOutbox?(messageID: string): Promise<boolean>;
   retryOutbox?(messageID: string): Promise<boolean>;
   consentOutbox?(messageID: string, boundary: string): Promise<boolean>;
+  localRecord?(messageID: string): LocalPromptRecord | undefined;
+  editPrompt?(id: string): void;
+  retryPrompt?(id: string): Promise<SendOutcome> | undefined;
   interruptLateStart?(): void;
   committed?(message: UserMessage): void;
   notice?: Notice;
@@ -208,6 +215,28 @@ export function createSessionDelivery(input: {
       time: { created: row.createdAt },
     },
   });
+  function localPrompt(row: LocalPromptRecord): void {
+    bind();
+    const id = row.messageID;
+    if (serverRows.has(id) || transcript?.projection.committed(id)) return;
+    // This entry is a view projection; only the prompt owner checkpoints it.
+    transcript?.send?.({
+      intent: { key: id, clientID: "local-prompt" },
+      phase: row.phase === "not-sent" ? "failed" : "pending",
+      message: pendingMessage(
+        id,
+        input.target.sessionID,
+        serialize(row.content),
+      ),
+    });
+    changed();
+  }
+  function clearLocalPrompt(id: string): void {
+    if (!serverRows.has(id) && !transcript?.projection.committed(id)) {
+      transcript?.cancelSend?.(id);
+    }
+    changed();
+  }
   const disconnectObservation = (record: Record) => {
     if (record.timer !== undefined) clock.clear(record.timer);
     record.timer = undefined;
@@ -979,6 +1008,35 @@ export function createSessionDelivery(input: {
         r.messageID === messageID
       );
       const row = serverRows.get(messageID);
+      const local = input.localRecord?.(messageID);
+      if (local?.phase === "recalling") {
+        return { phase: "queued", label: "Recalling", recalling: true };
+      }
+      if (!row && local?.phase === "not-sent") {
+        function edit() {
+          input.editPrompt?.(messageID);
+        }
+        function sendAgain() {
+          void input.retryPrompt?.(messageID)?.then((outcome) => {
+            if (outcome.kind === "refused" && outcome.failure) {
+              input.reportOperation?.(operationFailure(outcome.failure));
+            }
+          });
+        }
+        return {
+          phase: "failed",
+          label: local.reason ? `Not sent: ${local.reason}` : "Not sent",
+          consent: {
+            text: local.reason ?? "This prompt did not reach the server",
+            actions: [
+              ...(!local.reason && input.retryPrompt
+                ? [{ key: "send-again", label: "Send again", run: sendAgain }]
+                : []),
+              { key: "edit", label: "Edit", run: edit },
+            ],
+          },
+        };
+      }
       if (row && !record?.awaitingOutbox) {
         const recallable = row.state === "queued" || row.state === "rejected" ||
           row.notConfirmed;
@@ -1068,6 +1126,8 @@ export function createSessionDelivery(input: {
           : {}),
       };
     },
+    localPrompt,
+    clearLocalPrompt,
     outbox(items, settled) {
       bind();
       const ids = new Set(items.map((item) => item.messageID));

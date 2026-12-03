@@ -18,11 +18,17 @@ import type { ReloadFile, ReloadFiles } from "./reload.ts";
 import { failureValue } from "./failure-features.ts";
 import { RequestFailure } from "./failures.ts";
 import { sessionKey } from "./index.ts";
+import {
+  createPromptRecords,
+  type PromptRecord,
+  promptRecordInputs,
+} from "./prompt-record.ts";
 
 export interface DraftSendCapture {
   readonly draft: Draft;
   accept?(): void;
   readonly activation?: string;
+  readonly promptID?: string;
   recovery?(messageID: string): DraftRecovery | undefined;
   take(
     messageID: string,
@@ -185,6 +191,8 @@ export interface Drafts {
   restore(value: unknown): void;
   readonly reverts: DraftReverts;
   readonly reloadFiles?: ReloadFiles;
+  readonly prompts?: ReturnType<typeof createPromptRecords>;
+  readonly promptReload?: import("./reload.ts").ReloadOwner;
   get(key: string): Draft;
   /** Invocation-current, non-creating read without framework publication tracking. */
   current(key: string): Draft;
@@ -204,6 +212,11 @@ export interface Drafts {
     remove: () => Promise<boolean>,
     stop?: boolean,
   ): Promise<{ accepted: boolean; recovery?: DraftRecovery }>;
+  recallRecords?(
+    key: string,
+    prompts: readonly OutboxPrompt[],
+    remove: () => Promise<import("./prompt-record.ts").RecallVerdict>,
+  ): Promise<void>;
   pendingSends(): { key: string; messageID: string; intent?: ClientIntent }[];
   resumeSend(key: string, messageID: string, check: () => void):
     | ((outcome: SendOutcome) => boolean | void)
@@ -220,6 +233,7 @@ export function createDrafts(
   attachments?: {
     scope: string | DraftAttachmentDB;
     unavailable(file: ReloadFile): void;
+    savePrompts?(records: readonly PromptRecord[]): void;
   },
 ): Drafts {
   const values = new Map<string, DraftOwner>();
@@ -240,14 +254,46 @@ export function createDrafts(
     operations.add(work);
     void work.finally(() => operations.delete(work));
   };
-  const newOwner = (draft: Draft): DraftOwner => ({
-    draft,
-    revision: 0,
-    captures: new Map(),
-    writer: {},
-  });
   const store = factory({ revision: 0 });
-  const current = (key: string) => values.get(key)?.draft ?? emptyDraft();
+  const prompts = attachments?.savePrompts && createPromptRecords({
+    save(records) {
+      syncFiles(records);
+      attachments.savePrompts!(records);
+    },
+    publish: publishPrompts,
+  });
+  function publishPrompts() {
+    changed();
+  }
+  function newOwner(draft: Draft, key = ""): DraftOwner {
+    let fallback = draft;
+    if (
+      prompts && draft.mode === "normal" && draftHasInput(draft) &&
+      !prompts.draft(key)
+    ) {
+      prompts.updateDraft(key, draft, true);
+      fallback = clearDraft(draft);
+    }
+    return {
+      get draft() {
+        return prompts?.draft(key)?.content ?? fallback;
+      },
+      set draft(next) {
+        if (prompts && next.mode === "normal") {
+          fallback = clearDraft(next);
+          prompts.updateDraft(key, next, draftHasInput(next) || !!next.editor);
+        } else {
+          fallback = next;
+          prompts?.updateDraft(key, next, false);
+        }
+      },
+      revision: 0,
+      captures: new Map(),
+      writer: {},
+    };
+  }
+  const current = (key: string) =>
+    prompts?.draft(key)?.content ?? values.get(key)?.draft ?? emptyDraft();
   const get = (key: string): Draft => {
     void store.state.revision;
     return current(key);
@@ -274,7 +320,7 @@ export function createDrafts(
   const writer = (key: string, transaction = false) => {
     let owner = values.get(key);
     if (!owner) {
-      owner = newOwner(emptyDraft());
+      owner = newOwner(emptyDraft(), key);
       values.set(key, owner);
     }
     const captured = owner, identity = owner.writer;
@@ -304,8 +350,8 @@ export function createDrafts(
       }
       const previous = captured.draft;
       const next = typeof change === "function" ? change(previous) : change;
-      captured.draft = next;
       if (next !== previous) {
+        captured.draft = next;
         captured.revision++;
         if (!transaction) reverts.changed(key);
         changed();
@@ -317,7 +363,9 @@ export function createDrafts(
     current,
     writer: (key) => writer(key, true),
   });
-  function syncFiles() {
+  function syncFiles(
+    next = prompts?.snapshot() as readonly PromptRecord[] | undefined,
+  ) {
     if (!database) return;
     const live = new Set<string>();
     const retain = (key: string, draft?: Draft) => {
@@ -360,6 +408,9 @@ export function createDrafts(
       retain(key, owner.draft);
       for (const { saved } of owner.captures.values()) retain(key, saved.draft);
       retain(key, reverts.before(key));
+    }
+    for (const row of next ?? []) {
+      if (row.phase !== "merged") retain(row.session, row.content);
     }
     for (const [id, file] of files) {
       if (live.has(id)) continue;
@@ -531,10 +582,31 @@ export function createDrafts(
   };
   const drop = (key: string) => {
     reverts.drop(key);
+    prompts?.updateDraft(key, emptyDraft(), false);
     if (values.delete(key)) changed();
   };
   return {
     reloadFiles,
+    prompts,
+    promptReload: prompts && {
+      snapshot: prompts.snapshot,
+      restore(value) {
+        prompts.restore(value as PromptRecord[]);
+      },
+      inputs: promptRecordInputs,
+    },
+    async recallRecords(key, inputs, remove) {
+      if (!prompts) return;
+      await prompts.recall(
+        inputs.map((input) => ({
+          messageID: input.messageID,
+          session: key,
+          phase: "draft",
+          content: recalledPromptDraft([input], new Set()),
+        })),
+        remove,
+      );
+    },
     snapshot: () => {
       if (
         [...values.values()].some(({ draft, captures }) =>
@@ -547,7 +619,12 @@ export function createDrafts(
         );
       }
       return {
-        drafts: [...values].map(([key, value]) => [key, value.draft]),
+        drafts: [...values].map((
+          [key, value],
+        ) => [
+          key,
+          prompts?.draft(key) ? clearDraft(value.draft) : value.draft,
+        ]),
         // Keep the existing reload wire shape for these recovery entries.
         sends: [...values].flatMap(([key, owner]) =>
           owner.captures.size
@@ -597,7 +674,7 @@ export function createDrafts(
         reverts: unknown;
       };
       for (const [key, draft] of snapshot.drafts) {
-        values.set(key, newOwner(recover(draft)));
+        values.set(key, newOwner(recover(draft), key));
       }
       for (const { key, revision, items } of snapshot.sends ?? []) {
         const owner = values.get(key);
@@ -634,7 +711,7 @@ export function createDrafts(
         release?.();
         return;
       }
-      const owner = current ?? newOwner(emptyDraft());
+      const owner = current ?? newOwner(emptyDraft(), key);
       values.set(key, owner);
       const park = (draft: Draft, reading?: object) => {
         const id = randomID();
@@ -661,6 +738,7 @@ export function createDrafts(
       let taken = false;
       return {
         draft: captured,
+        promptID: prompts?.draft(key)?.messageID,
         accept() {
           if (
             taken || !owner || values.get(key) !== owner ||
@@ -690,56 +768,10 @@ export function createDrafts(
     async recall(key, prompts, missing, persist, remove, stop) {
       const first = prompts[0];
       if (!first) return { accepted: false };
-      const owner = values.get(key) ?? newOwner(emptyDraft());
+      const owner = values.get(key) ?? newOwner(emptyDraft(), key);
       values.set(key, owner);
       const id = `recall:${first.messageID}`;
-      const draft: Draft = {
-        ...emptyDraft(),
-        agent: first.agent,
-        model: first.model,
-        variant: first.variant,
-      };
-      for (const [index, prompt] of prompts.entries()) {
-        if (
-          index && draft.input &&
-          prompt.parts.some((part) =>
-            part.kind === "text" && !!part.text || part.mention
-          )
-        ) draft.input += "\n\n";
-        for (const part of prompt.parts) {
-          if (part.kind === "text") draft.input += part.text;
-          else {
-            const start = part.mention ? draft.input.length : undefined;
-            if (part.mention) draft.input += part.mention.text;
-            const label = part.kind === "file" && part.source === "path"
-              ? part.label ?? part.path
-              : part.name;
-            draft.chips.push({
-              id: randomID(),
-              label,
-              part,
-              ...(start !== undefined
-                ? { start, end: draft.input.length }
-                : {}),
-              ...(part.kind === "file" && part.source === "path" &&
-                  missing.has(part.path)
-                ? {
-                  error: failureValue(
-                    new RequestFailure({
-                      code: "attachment.unavailable",
-                      diagnosticID: randomID(),
-                      retry: "new-intent",
-                      facts: {
-                        reason: `Attach ${label} again before sending.`,
-                      },
-                    }),
-                  ),
-                }
-                : {}),
-            });
-          }
-        }
-      }
+      const draft = recalledPromptDraft(prompts, missing);
       // The recovery record is written and read back before the server is
       // permitted to erase its copy. A lost response still leaves this copy.
       const recovery: Capture = { saved: { draft, waiting: false } };
@@ -808,4 +840,55 @@ export function createDrafts(
     drop,
     subscribe: store.subscribe,
   };
+}
+
+function recalledPromptDraft(
+  prompts: readonly OutboxPrompt[],
+  missing: ReadonlySet<string>,
+): Draft {
+  const first = prompts[0];
+  const draft: Draft = {
+    ...emptyDraft(),
+    agent: first.agent,
+    model: first.model,
+    variant: first.variant,
+  };
+  for (const [index, prompt] of prompts.entries()) {
+    if (
+      index && draft.input &&
+      prompt.parts.some((part) =>
+        part.kind === "text" && !!part.text || part.mention
+      )
+    ) draft.input += "\n\n";
+    for (const part of prompt.parts) {
+      if (part.kind === "text") draft.input += part.text;
+      else {
+        const start = part.mention ? draft.input.length : undefined;
+        if (part.mention) draft.input += part.mention.text;
+        const label = part.kind === "file" && part.source === "path"
+          ? part.label ?? part.path
+          : part.name;
+        draft.chips.push({
+          id: randomID(),
+          label,
+          part,
+          ...(start !== undefined ? { start, end: draft.input.length } : {}),
+          ...(part.kind === "file" && part.source === "path" &&
+              missing.has(part.path)
+            ? {
+              error: failureValue(
+                new RequestFailure({
+                  code: "attachment.unavailable",
+                  diagnosticID: randomID(),
+                  retry: "new-intent",
+                  facts: { reason: `Attach ${label} again before sending.` },
+                }),
+              ),
+            }
+            : {}),
+        });
+      }
+    }
+  }
+  return draft;
 }
