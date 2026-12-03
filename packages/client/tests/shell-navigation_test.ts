@@ -1525,7 +1525,8 @@ Deno.test("an accepted helper route selects the owning task without changing its
     const tabs = f.resources.tabs(project);
     assertEquals(tabs.state.selected, { kind: "task", id: task.id });
     assertEquals(tabs.rememberedFor(task.id), helper.id);
-    assertEquals(tabs.crumbs().map(({ id, external }) => [id, !!external]), [
+    assertEquals(tabs.crumbs().map(({ id }) => id), [helper.id]); // D103
+    assertEquals(tabs.path().map(({ id, external }) => [id, !!external]), [
       [root.id, true],
       [helper.id, false],
     ]);

@@ -141,7 +141,9 @@ Deno.test("tab groups row 2: legacy child tasks cannot split human membership", 
     tabs.select({ kind: "task", id: "T1" });
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["X"]);
     tabs.observeSelection("Y");
-    assertEquals(tabs.crumbs().map((crumb) => [crumb.id, !!crumb.external]), [[
+    // D103: closed ancestors remain part of the path, not the row.
+    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["Y"]);
+    assertEquals(tabs.path().map((crumb) => [crumb.id, !!crumb.external]), [[
       "X",
       false,
     ], ["Y", false]]);
@@ -273,7 +275,7 @@ Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout tog
           id: "foreign",
         });
         assertEquals(
-          tabs.crumbs().map((crumb) => [crumb.id, !!crumb.external]),
+          tabs.path().map((crumb) => [crumb.id, !!crumb.external]),
           sparse ? [["L", false]] : [["P", true], ["L", false]],
         );
         assertEquals(
@@ -356,7 +358,7 @@ Deno.test("task records and independently arriving wire verdicts never override 
       assertEquals(tabs.belongsToTab("T", "C"), true);
       assertEquals(tabs.tabs().map((tab) => tab.id), ["T"]);
       assertEquals(tabs.state.sessionID, "A");
-      assertEquals(tabs.crumbs().map((crumb) => [crumb.id, crumb.kind]), [
+      assertEquals(tabs.path().map((crumb) => [crumb.id, crumb.kind]), [
         ["R", "member"],
         ["A", "member"],
       ]);
@@ -648,7 +650,7 @@ Deno.test("review: hierarchy-only mandatory membership cannot invent trail activ
     assertEquals(tabs.taskFor("R"), undefined);
     tabs.observeSelection("C");
     assertEquals(
-      tabs.crumbs().map((crumb) => [crumb.id, crumb.kind, crumb.status]),
+      tabs.path().map((crumb) => [crumb.id, crumb.kind, crumb.status]),
       [["R", "ancestor", "none"], ["C", "member", "none"]],
     );
     assertEquals(tabs.tabs().map((tab) => tab.status), ["none"]);
@@ -668,7 +670,7 @@ Deno.test("review: hierarchy-only mandatory membership cannot invent trail activ
         },
       },
     });
-    assertEquals(tabs.crumbs().map((crumb) => [crumb.id, crumb.status]), [
+    assertEquals(tabs.path().map((crumb) => [crumb.id, crumb.status]), [
       ["R", "none"],
       ["C", "working"],
     ]);

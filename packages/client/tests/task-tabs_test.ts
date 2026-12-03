@@ -670,9 +670,10 @@ for (const followParent of [true, false]) {
         inbox: meta,
       });
       tabs.observeSelection(c.id);
-      assertEquals(tabs.crumbs().map((crumb) => crumb.id), [a.id, b.id, c.id]);
+      // D103: quiet, unopened ancestors retain their structural facts.
+      assertEquals(tabs.crumbs().map((crumb) => crumb.id), [c.id]);
       assertEquals(
-        tabs.crumbs().find((crumb) => crumb.id === b.id)?.external,
+        tabs.path().find((crumb) => crumb.id === b.id)?.external,
         true,
       );
       assertEquals(tabs.path().map((crumb) => crumb.id), [a.id, b.id, c.id]);
