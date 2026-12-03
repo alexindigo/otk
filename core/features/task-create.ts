@@ -6,7 +6,7 @@ import type {
   RpcParams,
   TaskCreateCorrelation,
 } from "@otk/protocol";
-import type { Requests, StoreWrite, Tasks } from "@otk/store";
+import type { Requests, Seen, StoreWrite, Tasks } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { localWrite, nativeExecution } from "../requests/policies.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
@@ -23,7 +23,10 @@ import {
 /** The receipt owns the reservation; neither the browser nor native metadata owns membership. */
 export function taskCreate(
   tasks: Tasks,
+  seen: Seen,
   index: IndexStore,
+  principal: () => string,
+  activate: (directory: string, tx: StoreWrite) => void,
   requests?: Requests,
 ) {
   const reservations = new Set(requests?.taskCreateReservations());
@@ -37,37 +40,87 @@ export function taskCreate(
       key,
     );
   };
+  const placeSession = (
+    ctx: RpcContext,
+    session: ContentSession,
+    destination: {
+      directory: string;
+      taskID?: string;
+      name?: string;
+      reopen?: true;
+    },
+    tx: StoreWrite,
+  ) => {
+    const { directory, taskID, name, reopen } = destination;
+    const before = taskID ? tasks.get(taskID) : undefined;
+    const matches = reopen
+      ? index.hierarchy.repository(session.directory) ===
+        index.hierarchy.repository(directory)
+      : session.directory === directory;
+    if (
+      session.parentID || !matches || before && before.directory !== directory
+    ) {
+      throw new HarnessError(
+        "params",
+        "Created session does not match the captured task",
+      );
+    }
+    let task = before
+      ? tasks.addSession(before.id, session.id, tx)
+      : tasks.create(directory, name ?? (session.title || "New task"), [
+        session.id,
+      ], tx);
+    if (task.closed && reopen) {
+      task = tasks.reopen(task.id, task.closeRevision ?? 0, session.id, tx);
+    }
+    seen.setOpened(
+      ctx.execution?.principal ?? principal(),
+      session.id,
+      true,
+      tx,
+    );
+    activate(session.directory, tx);
+    return { task, session };
+  };
   return {
     pending,
-    register(
-      rpc: RpcRegistry,
-      activate: (directory: string, tx: StoreWrite) => void,
-    ) {
-      const finish = (
-        ctx: RpcContext,
-        id: string | undefined,
-        directory: string,
-        session: ContentSession,
-        name?: string,
-      ) =>
-        localWrite(ctx, (tx) => {
-          if (
-            session.parentID || session.directory !== directory ||
-            id && tasks.get(id).directory !== directory
-          ) {
-            throw new HarnessError(
-              "params",
-              "Created session does not match the captured task",
-            );
-          }
-          const task = id
-            ? tasks.addSession(id, session.id, tx)
-            : tasks.create(directory, name ?? (session.title || "New task"), [
-              session.id,
-            ], tx);
-          activate(directory, tx);
-          return { task, session };
-        }, placedTaskCreate);
+    placeSession,
+    async prepareFork(ctx: RpcContext, sourceID: string) {
+      const { hierarchy } = index;
+      if (hierarchy.node(sourceID)?.ancestry !== "complete") {
+        const { identities } = ctx.sessionReads;
+        const signal = ctx.execution?.signal ?? ctx.request?.signal;
+        const ready = identities([sourceID], signal).then((rows) =>
+          hierarchy.prepare(rows, identities, signal)
+        );
+        await (ctx.execution?.wait?.(ready) ?? ready);
+      }
+      const destination = (session: ContentSession) => {
+        const membership = hierarchy.node(sourceID)?.membership;
+        if (!membership || membership.kind === "pending") {
+          throw new HarnessError(
+            "params",
+            "Fork source ancestry is unavailable",
+          );
+        }
+        if (membership.kind === "unassigned") {
+          return { directory: session.directory };
+        }
+        const task = tasks.get(membership.taskID);
+        return {
+          directory: task.directory,
+          taskID: task.id,
+          reopen: true as const,
+        };
+      };
+      // Do not dispatch a native fork before the source's task is known.
+      if (hierarchy.node(sourceID)?.ancestry !== "complete") {
+        throw new HarnessError("params", "Fork source ancestry is unavailable");
+      }
+      return (session: ContentSession, tx: StoreWrite) =>
+        placeSession(ctx, session, destination(session), tx).session;
+    },
+    register(rpc: RpcRegistry) {
       rpc.register("tasks.createSession", {
         execution: {
           ...nativeExecution(
@@ -231,7 +284,11 @@ export function taskCreate(
         name: string | undefined,
         key: string,
       ) {
-        const result = finish(ctx, taskID, directory, session, name);
+        const result = localWrite(
+          ctx,
+          (tx) => placeSession(ctx, session, { taskID, directory, name }, tx),
+          placedTaskCreate,
+        );
         reservations.delete(key);
         return result;
       }

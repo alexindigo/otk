@@ -127,6 +127,12 @@ test.describe("inbox ownership", () => {
         { entries: { id: string; directory: string }[] }
       >()).entries.find((e) => e.directory === empty)!;
       expect(created).toBeTruthy();
+      const [task] = await state.product("tasks.list", { directory: empty });
+      expect(task?.sessions).toEqual([created.id]);
+      await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
       const separator = page.locator(".otk-inbox-resizer");
       await separator.click();
       await separator.press("End");
@@ -147,6 +153,8 @@ test.describe("inbox ownership", () => {
       ).toBe(200);
       await page.reload();
       await expect(page).toHaveURL(new RegExp(`${created.id}$`));
+      expect((await state.product("tasks.select", { id: task.id }))?.sessionID)
+        .toBe(created.id);
       await expect.poll(() =>
         page.locator(".otk-project-inbox").evaluate((e) =>
           e.getBoundingClientRect().width

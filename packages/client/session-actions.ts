@@ -71,7 +71,7 @@ export interface SessionActions {
   rpc(target: Selection): InboxRpc["call"];
   eligibility(
     target: Selection,
-  ): { live: boolean; member: boolean; close: boolean };
+  ): { live: boolean; close: boolean };
   removeFromTask(target: Selection): Promise<void>;
   taskEdit(
     target: Selection,
@@ -605,18 +605,12 @@ export function createSessionActions(o: {
       ),
     eligibility(target) {
       const entry = resources.entry(target.sidecarId, target.sessionID);
-      const membership = entry?.hierarchy?.membership;
-      const member = membership?.kind === "assigned" &&
-        membership.rootID === target.sessionID;
       const shown = session.state.selection?.sidecarId === target.sidecarId &&
         session.state.selection.sessionID === target.sessionID;
-      const state = resources.entities(target.sidecarId).get(
-        entityKey("session", target.sessionID),
-      );
       return {
         live: !entry?.deleted,
-        member,
-        close: shown || state?.opened === true || member,
+        close: shown ||
+          resources.inbox(target.sidecarId).openedMarks().has(target.sessionID),
       };
     },
     async removeFromTask(target) {
