@@ -101,6 +101,7 @@ export function registerSessionCommands(commands: CommandHub, actions: {
         type: "object",
         properties: {
           sidecarId: { type: "string" },
+          creationKey: { type: "string" },
           pendingID: { type: "string" },
         },
       },

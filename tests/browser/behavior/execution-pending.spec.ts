@@ -130,3 +130,86 @@ test("sessions.execution-waits-and-retries-without-falling-back", {
   await expect(pane).toHaveCount(0);
   await expect(toast).toHaveCount(0);
 });
+
+test("sessions.execution-pending-does-not-hide-an-explicit-selection", {
+  tag: ["@sessions"],
+}, async ({ isolatedState: state, page }) => {
+  await state.controller.call("writeHomeFiles", {
+    lease: state.lease.lease,
+    files: { "Projects/.keep": "Cg==", ".config/opencode/.keep": "Cg==" },
+  });
+  await state.controller.call("restart", {
+    lease: state.lease.lease,
+    target: "sidecar",
+  });
+  const { session, task } = await state.product("tasks.createSession", {
+    directory: state.directory,
+    name: "Pending and selected sessions",
+  });
+  const { session: other } = await state.product("tasks.createSession", {
+    taskID: task.id,
+  });
+  const scope = { kind: "other", id: "other" } as const;
+  const waitFor = {
+    mode: "container",
+    scope,
+    template: "opencode-debian",
+  } as const;
+  await state.product("execution.set", waitFor);
+  const stream = await wire(page);
+  await openSession(state, page, session.id);
+  await expect.poll(() => {
+    const frame = stream.received.filter(({ t }) => t === "programs").at(-1) as
+      | ProgramsFrame
+      | undefined;
+    return frame?.execution?.find((row) => row.scope.kind === "project")
+      ?.desired;
+  }).toEqual(waitFor);
+  stream.hold((frame, request) =>
+    frame.t === "programs" || request?.method === "tasks.createSession"
+  );
+  await state.product("execution.set", { scope, mode: "host" });
+  await newSessionInTask(page).click();
+
+  const waiting = page.getByRole("region", {
+    name: "New session",
+    exact: true,
+  });
+  const pending = page.locator("[data-task-member][data-execution-waiting]");
+  const selected = page.locator(`[data-task-member="${other.id}"]`);
+  const realPane = page.getByRole("region", { name: "Session", exact: true });
+  await expect(waiting.getByText(/^Starting the .* container/)).toBeVisible();
+  await expect(pending).toHaveAttribute("aria-current", "true");
+  await selected.getByRole("button").click();
+  await expect(selected).toHaveAttribute("aria-current", "true");
+  await expect(realPane).toBeVisible();
+  await expect(waiting).toHaveCount(0);
+  await expect(pending).toBeVisible();
+  await expect(pending).toHaveAttribute("data-execution-waiting", "pending");
+
+  await pending.getByRole("button", { name: "New session", exact: true })
+    .click();
+  await expect(waiting.getByRole("button", { name: "Cancel", exact: true }))
+    .toBeVisible();
+  await expect(pending).toHaveAttribute("aria-current", "true");
+  await selected.getByRole("button").click();
+  await expect(selected).toHaveAttribute("aria-current", "true");
+  const replies = () =>
+    stream.held.filter(({ request }) =>
+      request?.method === "tasks.createSession"
+    );
+  await expect.poll(() => replies().length).toBeGreaterThan(0);
+  for (const reply of replies()) reply.deliver();
+  await expect(pending).toHaveAttribute("data-execution-waiting", "failed");
+  await expect(selected).toHaveAttribute("aria-current", "true");
+  await expect(realPane).toBeVisible();
+
+  await pending.getByRole("button", { name: "New session", exact: true })
+    .click();
+  await expect(waiting.getByRole("button", { name: "Retry", exact: true }))
+    .toBeVisible();
+  await waiting.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(pending).toHaveCount(0);
+  await expect(selected).toHaveAttribute("aria-current", "true");
+  await expect(realPane).toBeVisible();
+});
