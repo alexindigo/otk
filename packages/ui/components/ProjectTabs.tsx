@@ -167,7 +167,8 @@ export default function ProjectTabs(props: {
     project: () => props.project,
     tasks,
     onEmpty: () => props.onEmpty(),
-    onOpen: (id) => props.onOpen(id),
+    onOpen: (id) =>
+      props.onFollow?.({ sidecarId: props.project.sidecarId, sessionID: id }),
   });
   const run = controls.run;
   const taskAvailable = (target: TaskContextTarget) =>

@@ -60,15 +60,14 @@ for (const grouped of [true, false]) {
     };
     update();
     tabs.observeSelection("open");
-    assertEquals(tabs.crumbs().map((c) => c.id), [
-      "root",
-      "open",
-    ]);
+    // D103: the current session is visible; a closed parent is not a task crumb.
+    const visible = grouped ? ["open"] : ["root", "open"];
+    assertEquals(tabs.crumbs().map((c) => c.id), visible);
     assertEquals(tabs.path().map((c) => c.id), ["root", "open"]);
     inbox.supervision!.unseen = { state: "none", terminal: 2 };
     inbox.supervision!.blocked = { state: "none", terminal: 0 };
     update();
-    assertEquals(tabs.crumbs().map((c) => c.id), ["root", "open"]);
+    assertEquals(tabs.crumbs().map((c) => c.id), visible);
     assertEquals(tabs.trail().path.map((c) => c.id), ["root", "open"]);
     tabs.stop();
   });

@@ -125,8 +125,10 @@ export default function TaskMembers(props: {
   };
   return (
     <Show
-      when={(props.members.length >= 2 ||
-        props.members.some((member) => member.waiting)) && props.selected}
+      when={props.members.length >= 2 ||
+        props.members.some((member) =>
+          member.waiting || member.id !== props.selected
+        )}
       fallback={props.current()}
     >
       <div
@@ -172,7 +174,7 @@ export default function TaskMembers(props: {
                       action={props.openAction(row())}
                       label={row().title}
                       attributes={{
-                        "data-crumb": row().helper ? row().id : undefined,
+                        "data-crumb": row().id,
                       }}
                       tooltip={`Session ${row().title} - switch to this session in this task.`}
                       ref={(element) => {

@@ -27,7 +27,7 @@ export class NavigationDefault {
     const { hierarchy } = this.source;
     const directory = hierarchy.project(input.directory);
     const checkout = hierarchy.repository(directory) !== directory;
-    const exact = checkout || input.attention === true;
+    const reveal = input.attention === true;
     const scopes = [...new Set(this.source.scopes(directory, input.attention))];
     const entries = () => scopes.flatMap((scope) => this.source.entries(scope));
     const belongs = (row: { id: string }) =>
@@ -35,7 +35,7 @@ export class NavigationDefault {
     const current = <T extends { id: string }>(row: T) =>
       entries().find((entry) => entry.id === row.id) ?? row;
     const available = (id: string) =>
-      input.attention === true || this.source.open?.(id) !== false;
+      reveal || this.source.open?.(id) !== false;
     const eligible = (row: { id: string; deleted?: unknown }) =>
       belongs(row) && available(row.id) && !current(row).deleted;
     const recent = (
@@ -56,14 +56,16 @@ export class NavigationDefault {
       signal?.throwIfAborted();
       const node = hierarchy.node(id);
       if (
-        !node || !scopes.includes(node.projectDirectory) ||
+        !node || !scopes.includes(node.projectDirectory) || !available(id) ||
         entries().find((entry) => entry.id === id)?.deleted
       ) return null;
-      if (exact) return id;
+      if (reveal || checkout) return id;
       const root = node?.ancestry === "complete" ? node.rootID : undefined;
-      return root && !entries().find((entry) => entry.id === root)?.deleted
+      if (!root) return null;
+      return available(root) &&
+          !entries().find((entry) => entry.id === root)?.deleted
         ? root
-        : null;
+        : id;
     };
     const human = async (id: string) => {
       const root = proven(id);
@@ -77,8 +79,7 @@ export class NavigationDefault {
       return proven(id);
     };
     signal?.throwIfAborted();
-    // Remembered selection is an explicit destination, not a default candidate.
-    // Attention, new helpers and recency must never replace it on project return.
+    // Remember the exact selection only while it is still open.
     if (input.preferred && !input.attention) {
       const rows = await sessions.identities([input.preferred], signal);
       await hierarchy.prepare(
@@ -95,6 +96,16 @@ export class NavigationDefault {
     if (urgent) {
       const root = await human(urgent);
       if (root && proven(urgent) === root) return root;
+    }
+    if (this.source.open) {
+      // The catalog includes the retained identities of persisted opens. A
+      // paged native recency query can miss the open session behind closed rows.
+      // The lamp is a D7 reveal, not a project-default fallback.
+      return reveal
+        ? null
+        : entries().filter((row) =>
+          eligible(row) && hierarchy.node(row.id)?.ancestry === "complete"
+        ).sort(recent)[0]?.id ?? null;
     }
     const candidates: SessionMetadata[] = [];
     for (const scope of scopes) {

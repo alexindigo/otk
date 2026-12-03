@@ -906,6 +906,7 @@ export function createServerResources(o: {
       };
       model = createTabs(inbox(p.sidecarId).promote, factory, {
         input: () => tabInput(p),
+        opened: inbox(p.sidecarId).openedMarks,
         ...(taskNavigation && {
           navigation: route,
           taskNavigation: (path) => route() && taskNavigation?.current(path),

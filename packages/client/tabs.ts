@@ -12,7 +12,7 @@ import {
   type SessionHierarchyNode,
   taskEntityID,
 } from "@otk/protocol";
-import type { InboxStatus, OperationAttention } from "./inbox.ts";
+import type { InboxStatus, OpenedMark, OperationAttention } from "./inbox.ts";
 import {
   combinedLamp,
   createEntityStateStore,
@@ -96,6 +96,7 @@ export interface TabSources {
   session(sessionID: string): Promise<TabSession>;
   /** Production tabs only borrow the accepted location. */
   navigation?(): TaskLocation | undefined;
+  opened?(): ReadonlyMap<string, OpenedMark>;
   taskNavigation?(path: TrailModel["path"]): TaskNavigationView | undefined;
 }
 export interface TabState {
@@ -111,6 +112,10 @@ export interface ClientTabs {
   entities(): EntityStateStore;
   tabEntityKey(tab: Pick<InboxTab, "id" | "kind">): string | undefined;
   discovered(): DiscoveredTab | undefined;
+  taskMembers(id: string): readonly Pick<
+    import("./task-navigation.ts").TaskMember,
+    "id" | "title" | "lamp" | "dependencies"
+  >[];
   subscribe(listener: (state: TabState) => void): () => void;
   tabs(): InboxTab[];
   taskTabs(): TaskTab[];
@@ -131,7 +136,7 @@ export interface ClientTabs {
   /** The same session membership used by this tab's supervision lamp. */
   belongsToTab(tabID: string, sessionID: string): boolean;
   rememberedFor(taskID: string): string | undefined;
-  sessionFor(taskID: string): string | undefined;
+  sessionFor(taskID: string, excluding?: readonly string[]): string | undefined;
   update(input: TabInput): void;
   /** Join canonical publication; false if the owner or this borrower retires. */
   taskReady(id: string, signal?: AbortSignal): Promise<boolean>;
@@ -392,7 +397,7 @@ export function createTabs(
       dependencies,
     };
   }
-  const trail = () => {
+  const ancestry = () => {
     void store.state.revision;
     return publishTrail(
       grouping().owners,
@@ -401,8 +406,25 @@ export function createTabs(
       state.sessionID,
     );
   };
+  let previousAncestry: TrailModel | undefined;
+  let visibleTrail: TrailModel | undefined;
+  const trail = () => {
+    const full = ancestry();
+    if (route()?.kind !== "task") return full;
+    const marks = sources?.opened?.();
+    const crumbs = full.path.filter(({ id }) =>
+      id === state.sessionID ||
+      (marks ? marks.has(id) : entities().get(entityKey("session", id))?.opened)
+    );
+    if (
+      previousAncestry === full && visibleTrail &&
+      sameItems(visibleTrail.crumbs, crumbs)
+    ) return visibleTrail;
+    previousAncestry = full;
+    return visibleTrail = { ...full, crumbs };
+  };
   const taskNavigation = (): TaskNavigationView => {
-    const path = trail().path;
+    const path = trail().crumbs;
     return sources?.taskNavigation?.(path) ?? standaloneRoute?.current(path) ??
       { members: [] };
   };
@@ -424,6 +446,12 @@ export function createTabs(
   };
   const contains = (task: TaskRecord, id: string) =>
     taskFor(id)?.id === task.id;
+  const isOpen = (id: string) => {
+    const marks = sources?.opened?.();
+    return marks
+      ? marks.has(id)
+      : entities().get(entityKey("session", id))?.opened === true;
+  };
   const remember = (task: TaskRecord, id: string) => {
     if (!task.closed) {
       remembered.set(task.id, { id, closeRevision: task.closeRevision });
@@ -441,18 +469,19 @@ export function createTabs(
     ) return;
     return contains(task, saved.id) ? saved.id : undefined;
   };
-  function sessionFor(taskID: string): string | undefined {
+  function sessionFor(taskID: string, excluding: readonly string[] = []) {
     const groups = grouping();
     const task = taskByID.get(taskID);
-    if (task?.closed) return undefined;
-    const saved = rememberedFor(taskID);
-    if (saved) return saved;
-    const group = groups.groups.find((group) =>
-      group.kind === "task" && group.id === taskID
+    if (!task || task.closed) return undefined;
+    return [
+      rememberedFor(taskID),
+      task.reopenSession,
+      ...task.sessions,
+      ...groups.owners.keys(),
+    ].find((id): id is string =>
+      !!id && !excluding.includes(id) && isOpen(id) && contains(task, id) &&
+      !byID.get(id)?.deleted
     );
-    return task?.reopenSession && contains(task, task.reopenSession)
-      ? task.reopenSession
-      : group?.roots[0];
   }
   function persist(
     sessionID: string,
@@ -505,6 +534,24 @@ export function createTabs(
     subscribe: (listener) => store.subscribe(() => listener(state)),
     tabs,
     taskTabs,
+    taskMembers(id) {
+      void store.state.revision;
+      const group = grouping().groups.find((group) =>
+        group.kind === "task" && group.id === id
+      );
+      const replica = entities();
+      return group?.members.map((id) => {
+        const value = replica.isStale
+          ? undefined
+          : replica.get(entityKey("session", id));
+        return {
+          id,
+          title: sessionTitle(id, byID.get(id)?.title),
+          lamp: { state: value?.state ?? "none" },
+          dependencies: value?.dependencies,
+        };
+      }) ?? [];
+    },
     selectedTitle() {
       void store.state.revision;
       prepare();
@@ -557,7 +604,7 @@ export function createTabs(
     },
     crumbs: () => trail().crumbs,
     trail,
-    path: () => trail().path,
+    path: () => ancestry().path,
     rememberedFor,
     sessionFor,
     update(next: TabInput): void {

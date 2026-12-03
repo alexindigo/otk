@@ -6,7 +6,8 @@ import type {
   SessionHierarchyNode,
   TaskRecord,
 } from "@otk/protocol";
-import { projectSessionHierarchy } from "@otk/protocol";
+import { entityKey, projectSessionHierarchy } from "@otk/protocol";
+import { presentedEntity } from "../entity-state.ts";
 import {
   createTabs as canonicalTabs,
   publishedTaskGroups,
@@ -138,10 +139,12 @@ Deno.test("tab groups row 2: legacy child tasks cannot split human membership", 
   try {
     tabs.update({ directory: "/p", entries: rows, inbox: inbox(tasks) });
     assertEquals(owned(tabs, ["X", "Y"]), { T1: ["X", "Y"] });
-    tabs.select({ kind: "task", id: "T1" });
+    tabs.observeSelection("X");
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["X"]);
     tabs.observeSelection("Y");
-    assertEquals(tabs.crumbs().map((crumb) => [crumb.id, !!crumb.external]), [[
+    // D103: closed ancestors remain part of the path, not the row.
+    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["Y"]);
+    assertEquals(tabs.path().map((crumb) => [crumb.id, !!crumb.external]), [[
       "X",
       false,
     ], ["Y", false]]);
@@ -246,7 +249,7 @@ Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout tog
     reloaded.update({ directory: "/p", entries: rows, inbox: meta });
     assertEquals(reloaded.rememberedFor(persisted.id), undefined);
     reloaded.select({ kind: "task", id: persisted.id });
-    assertEquals(reloaded.state.sessionID, "A");
+    assertEquals(reloaded.state.sessionID, undefined); // D103: reopen hint isn't Open.
     assertEquals(reloaded.tabs().map((row) => row.id), [persisted.id]);
     reloaded.stop();
     const parent = entry("P", undefined, "/other"), child = entry("L", "P");
@@ -273,7 +276,7 @@ Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout tog
           id: "foreign",
         });
         assertEquals(
-          tabs.crumbs().map((crumb) => [crumb.id, !!crumb.external]),
+          tabs.path().map((crumb) => [crumb.id, !!crumb.external]),
           sparse ? [["L", false]] : [["P", true], ["L", false]],
         );
         assertEquals(
@@ -356,7 +359,7 @@ Deno.test("task records and independently arriving wire verdicts never override 
       assertEquals(tabs.belongsToTab("T", "C"), true);
       assertEquals(tabs.tabs().map((tab) => tab.id), ["T"]);
       assertEquals(tabs.state.sessionID, "A");
-      assertEquals(tabs.crumbs().map((crumb) => [crumb.id, crumb.kind]), [
+      assertEquals(tabs.path().map((crumb) => [crumb.id, crumb.kind]), [
         ["R", "member"],
         ["A", "member"],
       ]);
@@ -444,7 +447,7 @@ for (
   });
 }
 
-Deno.test("review: task defaults in the owning checkout prefer remembered, reopened, then proven roots", () => {
+Deno.test("D103: task defaults in the owning checkout prefer only open destinations", () => {
   const rows = [
     entry("P", undefined, "/other"),
     entry("L1", "P"),
@@ -455,6 +458,11 @@ Deno.test("review: task defaults in the owning checkout prefer remembered, reope
     for (const followParent of [false, true]) {
       const context = fixtureEntries(rows, saved);
       const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
+      const open = (...ids: string[]) =>
+        Object.fromEntries(ids.map((id) => [
+          entityKey("session", id),
+          { ...presentedEntity("session", id, "none"), opened: true as const },
+        ]));
       const update = (
         directory: string,
         remaining = context.slice(1),
@@ -465,7 +473,7 @@ Deno.test("review: task defaults in the owning checkout prefer remembered, reope
           entries: remaining,
           context: [context[0], ...remaining],
           followParent,
-          inbox: inbox(records),
+          inbox: { ...inbox(records), entities: open("P", "L1", "L2") },
         });
       try {
         update("/p");
@@ -602,7 +610,7 @@ Deno.test("review: hierarchy-only mandatory membership cannot invent trail activ
   const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
   try {
     tabs.update({ directory: "/p", entries: context, inbox: meta });
-    tabs.select({ kind: "task", id: "T" });
+    tabs.observeSelection("R");
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R"]);
     for (
       const [entries, projection] of [[context, undefined], [
@@ -648,7 +656,7 @@ Deno.test("review: hierarchy-only mandatory membership cannot invent trail activ
     assertEquals(tabs.taskFor("R"), undefined);
     tabs.observeSelection("C");
     assertEquals(
-      tabs.crumbs().map((crumb) => [crumb.id, crumb.kind, crumb.status]),
+      tabs.path().map((crumb) => [crumb.id, crumb.kind, crumb.status]),
       [["R", "ancestor", "none"], ["C", "member", "none"]],
     );
     assertEquals(tabs.tabs().map((tab) => tab.status), ["none"]);
@@ -668,7 +676,7 @@ Deno.test("review: hierarchy-only mandatory membership cannot invent trail activ
         },
       },
     });
-    assertEquals(tabs.crumbs().map((crumb) => [crumb.id, crumb.status]), [
+    assertEquals(tabs.path().map((crumb) => [crumb.id, crumb.status]), [
       ["R", "none"],
       ["C", "working"],
     ]);
