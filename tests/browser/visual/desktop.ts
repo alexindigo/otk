@@ -590,6 +590,7 @@ export async function desktopScene(
         {
           "task-crumbs": crumbs,
           transcript: reviewTranscript(),
+          "reply-footer": transcript.locator(".otk-reply-end").last(),
           "composer-frame": composer,
         },
         async () => {
