@@ -125,7 +125,7 @@ export function toolProgress(
     startedAt: millis(created),
   };
 }
-export function mapTool(tool: Tool): ToolCall {
+export function mapTool(tool: Tool, messageID?: string): ToolCall {
   const state = tool.state;
   const { name, input, metadata: meta, child, title } = interpretTool(
     tool.name,
@@ -215,6 +215,7 @@ export function mapTool(tool: Tool): ToolCall {
       "content" in state ? state.content : undefined,
       input,
       meta,
+      messageID === undefined ? undefined : { messageID, toolID: tool.id },
     ),
     ...(childSessionID ? { childSessionID } : {}),
   };

@@ -10,7 +10,8 @@ import "./PermissionActivity.css" with { type: "text" };
 import Clock from "./Clock.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import FeedbackStatus from "./FeedbackStatus.tsx";
-import { errorFeedback, type FailureValue, presentFailure } from "@otk/client";
+import PaneState from "./PaneState.tsx";
+import { errorFeedback, presentFailure, type ReadState } from "@otk/client";
 
 const action = (entry: Activity) =>
   entry.reply === "reject"
@@ -20,41 +21,33 @@ const action = (entry: Activity) =>
     : "Allow once";
 export default function PermissionActivity(props: {
   server?: string;
-  value: PermissionActivityPage & { loading: boolean; error?: FailureValue };
+  value: ReadState<PermissionActivityPage>;
   title(sessionID: string): string;
   onMore(): Promise<void>;
-  onRetry(): Promise<void>;
 }) {
+  const status = () => {
+    const read = props.value;
+    return read.tag === "failed"
+      ? read.cause
+      : read.tag === "loading"
+      ? { kind: "pending" as const, text: "Loading activity..." }
+      : undefined;
+  };
   return (
     <ScrollRegion
       as="section"
       class="otk-permission-activity"
       aria-label="Permission activity"
     >
-      <FeedbackStatus
-        feedback={props.value.error
-          ? {
-            kind: "info",
-            text: "Activity unavailable",
-            action: {
-              label: "Retry activity",
-              description: "Permission activity - retry loading these events.",
-              run: () => void props.onRetry(),
-            },
-          }
-          : props.value.loading
-          ? { kind: "pending", text: "Loading activity..." }
-          : undefined}
-      />
-      <Show
-        when={!props.value.loading && !props.value.entries.length &&
-          !props.value.error}
-      >
-        <p class="otk-muted">Permission replies will appear here.</p>
+      <PaneState placement="flow">
+        <FeedbackStatus feedback={status()} />
+      </PaneState>
+      <Show when={props.value.tag === "empty"}>
+        <PaneState message="Permission replies will appear here." />
       </Show>
       <ol class="otk-activity-list">
         <For
-          each={props.value.entries}
+          each={props.value.value?.entries ?? []}
           keyed={(entry) => entry.id}
         >
           {(entry) => (
@@ -124,7 +117,10 @@ export default function PermissionActivity(props: {
           )}
         </For>
       </ol>
-      <Show when={props.value.before && !props.value.loading}>
+      <Show
+        when={props.value.tag === "ready" &&
+          props.value.value.before !== undefined}
+      >
         <button
           {...tooltip(
             "Earlier activity - load the previous page of permission events.",

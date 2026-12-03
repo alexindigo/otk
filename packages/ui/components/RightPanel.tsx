@@ -16,6 +16,7 @@ import { createResize } from "./resize.ts";
 import { nativeAttributes } from "./native-attributes.ts";
 import SidebarRail from "./SidebarRail.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
+import PaneState from "./PaneState.tsx";
 import { contextTarget } from "./context-target.ts";
 import type { PanelPresentation } from "../state/panel-presentation.ts";
 
@@ -137,7 +138,7 @@ export default function RightPanel(props: {
             <Show
               when={!props.layout.rightCollapsed && active()}
               keyed
-              fallback={<p class="otk-muted">No available views.</p>}
+              fallback={<PaneState message="No available views." />}
             >
               {(view) => (
                 <section

@@ -58,7 +58,7 @@ import type { DirectoryCatalogLease } from "./directory-catalogs.ts";
 import type { FrecencyCatalogLease } from "./frecency-catalogs.ts";
 import { createServerCatalogs } from "./server-catalogs.ts";
 import { createSessionLists } from "./session-lists.ts";
-import type { CollectionState } from "./collection-state.ts";
+import type { CollectionState, ReadState } from "./collection-state.ts";
 import { createProjectOrder, orderProjectRows } from "./project-order.ts";
 import { createPrograms, type ProjectProgram } from "./programs.ts";
 import { createFileFacts, type FileFacts } from "./file-facts.ts";
@@ -246,11 +246,11 @@ export interface ServerResources {
   sessionRows(project: ProjectSelection, query?: string): SessionListRow[];
   projectContents(project: ProjectSelection): CollectionState;
   sessionCollection(project: ProjectSelection, query?: string): {
-    state: CollectionState;
+    state: ReadState<SessionListRow[]>;
     rows: SessionListRow[];
     discoveredLamp: import("@otk/protocol").EntityLamp;
     discovered: {
-      state: CollectionState;
+      state: ReadState<SessionListRow[]>;
       rows: SessionListRow[];
     };
     progress: ProgressDisplay;
@@ -664,7 +664,7 @@ export function createServerResources(o: {
         sidecars.connection(id).rpc,
         (sessionID) => entry(id, sessionID),
         factory,
-        (sessionID, cause, more) =>
+        (sessionID, cause, retry) =>
           o.reportOperation?.(operationFailure(cause, {
             facts: {
               action: "permission.activity",
@@ -673,7 +673,7 @@ export function createServerResources(o: {
             },
             recover: {
               label: "Retry",
-              run: () => model!.loadActivity(sessionID, more),
+              run: retry,
             },
           })),
       );
@@ -1448,7 +1448,17 @@ export function createServerResources(o: {
     entities: (server) => inbox(server).entities,
     projectMetadata: (p) => tabInput(p).entries as readonly MergedMetadata[],
     metadataEntry: (id, sessionID) => projectOwner(id).entry(sessionID),
-    projectContents: (p) => sessionCollection(p).state,
+    projectContents: (p) => {
+      const { state } = sessionCollection(p);
+      if (inbox(p.sidecarId).projectTasks(p.directory) === undefined) {
+        return "loading";
+      }
+      return state.value?.some((row) => row.kind === "session" || !!row.group)
+        ? "items"
+        : state.tag === "empty"
+        ? "empty"
+        : "loading";
+    },
     sessionCollection,
     sessionRows: (p, query) => sessionCollection(p, query).rows,
     projectsReady: () =>

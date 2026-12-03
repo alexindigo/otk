@@ -169,7 +169,13 @@ function LinkInline(props: InlineProps<"link">) {
   );
 }
 function ImageInline(props: InlineProps<"image">) {
-  return <InlineImage src={props.item.src} alt={props.item.alt} />;
+  return (
+    <InlineImage
+      src={props.item.src}
+      alt={props.item.alt}
+      picture={props.item.picture}
+    />
+  );
 }
 function BreakInline() {
   return <br />;

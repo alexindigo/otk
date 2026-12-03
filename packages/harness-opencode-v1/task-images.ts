@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
+import { fileImagePartID, toolImagePartID } from "@otk/protocol";
 import {
   type DigestImageFact,
   type HistoryAttachment,
@@ -30,7 +31,7 @@ function fact(
   ) return [];
   const path = tool ? imagePath(item.url) : undefined;
   return [{
-    partID: tool ? `tool:${id}:${ordinal}` : `file:${ordinal}`,
+    partID: tool ? toolImagePartID(id, ordinal) : fileImagePartID(ordinal),
     source: tool ? "tool" : "attached",
     name: imageName(item.filename ?? path, tool ? "Image" : "attachment"),
     mime: item.mime,

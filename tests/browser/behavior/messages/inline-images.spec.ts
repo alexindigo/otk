@@ -152,6 +152,55 @@ test(
 );
 
 test(
+  "messages.image-preview-retries-the-inline-source",
+  { tag: "@messages" },
+  async ({ isolatedState: state, page }) => {
+    const f = await openImages(state, page);
+    const requests: string[] = [];
+    let release!: () => void;
+    const response = new Promise<void>((resolve) => release = resolve);
+    let rejectSource = true;
+    await page.route(
+      (url) =>
+        url.pathname.endsWith("/inline-image") &&
+        url.searchParams.get("path")?.endsWith("a.png") === true,
+      async (route) => {
+        requests.push(route.request().url());
+        await response;
+        if (rejectSource) await route.abort("failed");
+        else await route.continue();
+      },
+    );
+    try {
+      await showReply(state, page, f.reply);
+      await first(page).click();
+      const dialog = page.getByRole("dialog", { name: "a.png" });
+      await expect(dialog.getByText("Loading image...", { exact: true }))
+        .toBeVisible();
+      await expect.poll(() => requests.length).toBeGreaterThan(0);
+      release();
+      await expect(dialog.getByText("Image unavailable", { exact: true }))
+        .toBeVisible();
+      await expect(page.getByText("Image unavailable", { exact: true }))
+        .toHaveCount(2);
+      rejectSource = false;
+      await dialog.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(dialog.getByRole("img", { name: "a.png" }))
+        .toHaveJSProperty("naturalWidth", 320);
+      await expect(dialog.getByText("Image unavailable")).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(first(page).locator("img")).toHaveJSProperty(
+        "naturalWidth",
+        320,
+      );
+      expect(new Set(requests).size).toBe(1);
+    } finally {
+      release();
+    }
+  },
+);
+
+test(
   "messages.inline-image-outside-reason",
   { tag: "@messages" },
   async ({ isolatedState: state, page }) => {

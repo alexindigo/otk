@@ -14,7 +14,7 @@ import {
   imageTooLarge,
   inlineImageAttachment,
 } from "@otk/harness";
-import { uploadSize } from "@otk/protocol";
+import { fileImagePartID, toolImagePartID, uploadSize } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { record, text } from "./map.ts";
 import type { Messages, NativeMessage } from "./messages.ts";
@@ -39,7 +39,7 @@ function toolFact(
   ) return [];
   const path = imagePath(uri);
   return [{
-    partID: `tool:${id}:${ordinal}`,
+    partID: toolImagePartID(id, ordinal),
     source: "tool",
     name: imageName(filename ?? path, "Image"),
     mime,
@@ -55,7 +55,7 @@ export function nativeImageFacts(message: NativeMessage): DigestImageFact[] {
       const { name, mime, data } = record(file);
       return mimeImage(mime)
         ? [{
-          partID: `file:${ordinal}`,
+          partID: fileImagePartID(ordinal),
           source: "attached",
           name: imageName(name, "attachment"),
           mime,
@@ -128,7 +128,7 @@ export function sqlImageFacts(
       .all(args[1], args[0])
   ) {
     append(row.id, {
-      partID: `file:${row.ordinal}`,
+      partID: fileImagePartID(Number(row.ordinal)),
       source: "attached",
       name: imageName(row.name, "attachment"),
       mime: String(row.mime),

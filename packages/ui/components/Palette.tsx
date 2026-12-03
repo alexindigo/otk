@@ -3,6 +3,7 @@ import { commandHints } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
 import "./Palette.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
+import PaneState from "./PaneState.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
@@ -94,7 +95,7 @@ export default function Palette(
         </For>
       </ScrollRegion>
       <Show when={!rows().length}>
-        <p class="otk-muted">No matching commands.</p>
+        <PaneState message="No matching commands." />
       </Show>
     </>
   );

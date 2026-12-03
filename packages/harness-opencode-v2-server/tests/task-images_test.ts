@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import {
@@ -19,6 +19,60 @@ import { cfg } from "../../../tests/support/config.ts";
 import { OperationFailure } from "@otk/protocol";
 import { join } from "@std/path";
 import { tempDir, test } from "../../../tests/support/resources.ts";
+import { mapMessage } from "../classify.ts";
+import { toolContent } from "../tool-results.ts";
+import type { NativeMessage } from "../messages.ts";
+
+Deno.test("V2 upload and inline tool projections share exact native image references", () => {
+  const upload = {
+    id: "msg_upload",
+    type: "user",
+    text: "Inspect this",
+    time: { created: 1 },
+    files: [{
+      name: "sample.png",
+      mime: "image/png",
+      data: "AAAA",
+      source: { type: "uri", uri: `media:${"a".repeat(64)}` },
+    }],
+  } as NativeMessage;
+  const file = mapMessage(upload, "opcv2-ses_image", { order: 1 }).parts.find((
+    p,
+  ) => p.kind === "file")!;
+  assertEquals(file.picture, {
+    messageID: upload.id,
+    partID: nativeImageFacts(upload)[0].partID,
+  });
+
+  const content = [{ type: "text", text: "Before the image" }, {
+    type: "file",
+    mime: "image/png",
+    name: "Image",
+    uri: "data:image/png;base64,AAAA",
+  }];
+  const native = {
+    type: "assistant",
+    content: [{
+      type: "tool",
+      id: "tool_img",
+      name: "read",
+      state: { content },
+    }],
+  } as NativeMessage;
+  const result = toolContent("read", content, {}, {}, {
+    messageID: "msg_tool",
+    toolID: "tool_img",
+  });
+  assert(result?.kind === "blocks");
+  const paragraph = result.blocks.at(-1);
+  assert(paragraph?.b === "paragraph");
+  const image = paragraph.inline[0];
+  assert(image.i === "image");
+  assertEquals(image.picture, {
+    messageID: "msg_tool",
+    partID: nativeImageFacts(native)[0].partID,
+  });
+});
 
 test("V2 API image reads use a scoped point request without SQL", async () => {
   using sql = new DatabaseSync(":memory:");

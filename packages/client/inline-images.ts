@@ -4,9 +4,110 @@ import {
   INLINE_IMAGE_ROUTE,
   type InlineImageFact,
   type PathSemantics,
+  type TaskImageRef,
 } from "@otk/protocol";
 import { hrefPath, type PathMention } from "./file-paths.ts";
 import { formatBytes, metaList } from "./format.ts";
+import type { ReadState } from "./collection-state.ts";
+import { createState, type StateFactory } from "./state.ts";
+
+export type ImageReadSource = {
+  src: string;
+  credentialed?: boolean;
+  key?: string;
+};
+export type ImageReadAttempt = ImageReadSource & { revision: number };
+export type ImageRead = {
+  state: ReadState<ImageReadAttempt>;
+  start(): void;
+  loaded(attempt: ImageReadAttempt): void;
+  failed(attempt: ImageReadAttempt): void;
+};
+
+/** Track browser image results without fetching the URL through a different policy. */
+export function createImageReads(
+  acquire: (source: ImageReadSource) => Promise<string>,
+  factory: StateFactory = createState,
+): (source: ImageReadSource) => ImageRead {
+  const cells = new Map<string, ImageRead>();
+  return (source: ImageReadSource): ImageRead => {
+    const key = source.key ??
+      JSON.stringify([source.src, !!source.credentialed]);
+    const found = cells.get(key);
+    if (found) {
+      cells.delete(key);
+      cells.set(key, found);
+      return found;
+    }
+    let attempt: ImageReadAttempt = { ...source, revision: 0 };
+    let current: ImageRead["state"] = { tag: "loading" };
+    let started = false;
+    const binding = factory({ revision: 0 });
+    const publish = (next: ImageRead["state"]) => {
+      current = next;
+      binding.update((s) => s.revision++);
+    };
+    const read: ImageRead = {
+      get state() {
+        void binding.state.revision;
+        return current;
+      },
+      start() {
+        if (started || current.tag !== "loading") return;
+        started = true;
+        if (!source.key) {
+          publish({ tag: "loading", value: attempt });
+          return;
+        }
+        const captured = attempt;
+        void acquire(source).then((src) => {
+          if (captured !== attempt) return;
+          attempt = { src, revision: captured.revision };
+          publish({ tag: "ready", value: attempt });
+        }, () => read.failed(captured));
+      },
+      loaded(value) {
+        if (attempt === value && current.tag === "loading") {
+          publish({ tag: "ready", value });
+        }
+      },
+      failed(value) {
+        if (attempt !== value || current.tag === "failed") return;
+        publish({
+          tag: "failed",
+          cause: {
+            kind: "info",
+            text: "Image unavailable",
+            action: {
+              label: "Retry",
+              run: () => {
+                if (current.tag !== "failed" || attempt !== value) return;
+                attempt = { ...source, revision: attempt.revision + 1 };
+                started = false;
+                publish({ tag: "loading" });
+                read.start();
+              },
+            },
+          },
+        });
+      },
+    };
+    cells.set(key, read);
+    return read;
+  };
+}
+
+export function pictureSource(
+  api: URL,
+  sessionID: string,
+  ref: TaskImageRef,
+): ImageReadSource {
+  return {
+    key: JSON.stringify([api.href, sessionID, ref.messageID, ref.partID]),
+    src: attachmentImageUrl(api, sessionID, ref.messageID, ref.partID),
+    credentialed: true,
+  };
+}
 
 export type ImageSource =
   | { kind: "local"; mention: PathMention }
