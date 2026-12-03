@@ -2,6 +2,7 @@
 import type { Element } from "solid-js";
 import type { PrimaryActionState } from "@otk/client";
 import { tooltip } from "./tooltip.ts";
+import { primaryIsBusy } from "./prompt/composer-rules.ts";
 
 /** Persistent primary control. Callers supply state and an owner-bound intent. */
 export default function PrimaryAction(props: {
@@ -30,7 +31,7 @@ export default function PrimaryAction(props: {
       data-interrupt-confirmation={props.armed || undefined}
       aria-label={props.state.label}
       aria-disabled={props.state.available ? "false" : "true"}
-      aria-busy={props.state.pending ? "true" : "false"}
+      aria-busy={primaryIsBusy(props.state)}
       {...tooltip(
         [
           props.tooltip ?? props.title,

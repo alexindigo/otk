@@ -47,6 +47,21 @@ Deno.test("an editable draft alone cannot invoke Steer", async () => {
   assertEquals(sent, []);
 });
 
+Deno.test("composerSubmitMode follows the D68 Stop lifetime", () => {
+  const idle = { unstarted: 0, running: false };
+  assertEquals(primary.composerSubmitMode(idle, false), "send");
+  for (
+    const active of [{ ...idle, unstarted: 1 }, { ...idle, running: true }]
+  ) {
+    assertEquals(primary.composerSubmitMode(active, false), "stop");
+    assertEquals(primary.composerSubmitMode(active, true), "send");
+  }
+  assertEquals(
+    primary.composerSubmitMode({ ...idle, stopping: true }, true),
+    "stop",
+  );
+});
+
 const uploadedImage = {
   kind: "file",
   source: "upload",

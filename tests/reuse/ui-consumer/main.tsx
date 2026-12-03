@@ -447,6 +447,7 @@ function Consumer(): Element {
   });
   ui.prompt.register({
     id: "external-transform",
+    ports: ["change", "commands", "onSubmit"],
     create: (ctx) => {
       const command = "consumer.inject-draft";
       ownedCommand(ctx, {
@@ -478,7 +479,7 @@ function Consumer(): Element {
           }),
         }),
         async submit(_draft, parts, selection, capture) {
-          await ctx.props.onSubmit(
+          await ctx.onSubmit(
             [...parts, {
               kind: "text",
               text: "external transform",
