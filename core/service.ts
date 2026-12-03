@@ -42,6 +42,7 @@ export interface CoreOptions {
   sources?: readonly FrameSource[];
   requestHandles?: RequestHandles;
   bindRequestEffects?(coordinator: RequestCoordinator, principal: string): void;
+  wakeRequestEffects?(harnessID: string, generation: string): void;
   requestStorageRecovered?(): void;
   projectOrder?: ConnectionRequests["projectOrder"];
   programs?: ConnectionRequests["programs"];
@@ -96,9 +97,9 @@ export function startInstance(
   let authoritySupplied = false;
   return instance.start({
     index: view,
-    retainedSessions: retained(
-      sources.flatMap((source) => source.retained?.() ?? []),
-    ),
+    get retainedSessions() {
+      return retained(sources.flatMap((source) => source.retained?.() ?? []));
+    },
     retainedTerminalSessions: retained(
       sources.flatMap((source) => source.retainedTerminals?.() ?? []),
     ),
@@ -278,6 +279,12 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       sources,
       options.diagnostics,
     );
+    const readiness: Pick<RequestCoordinator, "wake"> = {
+      wake(harnessID, generation) {
+        coordinator.wake(harnessID, generation);
+        options.wakeRequestEffects?.(harnessID, generation);
+      },
+    };
     await startInstance(
       instance,
       index,
@@ -286,7 +293,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       sources,
       instances.size === 1,
       options.requestHandles,
-      coordinator,
+      readiness,
     );
     check();
     const starts = new Map<InstanceRuntime, Promise<void>>();
@@ -308,7 +315,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           sources,
           false,
           options.requestHandles,
-          coordinator,
+          readiness,
         );
       }).catch(async (cause) => {
         if (stopping) return;

@@ -107,14 +107,16 @@ test("selected directory catalog operations stay on the selected session owner",
   }
 });
 
-test("native retained identities are partitioned before startup", async () => {
+test("native retained identities are partitioned at startup and refreshed for the next generation", async () => {
   const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
     busyms: 5000,
   });
   const ownership = new OwnershipMap(new SessionOwners(db), () => {});
   const calls: unknown[] = [];
   const host = stub(), other = stub();
+  let readHostDemand: (() => readonly string[] | undefined) | undefined;
   host.core.start = (sink) => {
+    readHostDemand = () => sink.retainedSessions;
     calls.push(["host", sink.retainedSessions]);
     return Promise.resolve();
   };
@@ -133,9 +135,10 @@ test("native retained identities are partitioned before startup", async () => {
     publishHarness() {},
     connection() {},
   };
+  const retained = ["tstv1-host", "tstv1-other", "tstv1-unproved"];
   const sources = [{
     listen: () => () => {},
-    retained: () => ["tstv1-host", "tstv1-other", "tstv1-unproved"],
+    retained: () => retained,
   }];
   try {
     await startInstance(
@@ -147,6 +150,9 @@ test("native retained identities are partitioned before startup", async () => {
     );
     await startInstance(runtime, index, ownership, transport, sources);
     assertEquals(calls, [["host", ["tstv1-host"]], ["other", ["tstv1-other"]]]);
+    assert(ownership.scope(instances.default.publication()).claim("tstv1-queued-later"));
+    retained.push("tstv1-queued-later");
+    assertEquals(readHostDemand?.(), ["tstv1-host", "tstv1-queued-later"]);
   } finally {
     await instances.default.stop();
     await runtime.stop();

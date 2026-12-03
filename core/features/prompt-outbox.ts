@@ -2,7 +2,6 @@
 import { HarnessError } from "@otk/harness";
 import {
   canonicalRequest,
-  type HarnessState,
   type IndexMetadata,
   type MessageCursor,
   OperationFailure,
@@ -140,7 +139,8 @@ export class PromptDeliveryOutbox implements FrameSource {
   >();
   readonly #runs = new Map<string, boolean>();
   readonly #absent = new Set<string>();
-  readonly #connections = new Map<string, HarnessState>();
+  readonly #generations = new Map<string, string>();
+  readonly #hydrated = new Map<string, string>();
   readonly #unlisten: (() => void)[] = [];
   #lane?: RequestCoordinator;
   #principal = "local";
@@ -165,8 +165,9 @@ export class PromptDeliveryOutbox implements FrameSource {
   retained(): string[] {
     return [...this.#sessions];
   }
-  instanceConnection(instance: string, state: HarnessState): void {
-    this.#connections.set(instance, state);
+  wake(instance: string, generation: string): void {
+    if (this.#generations.get(instance) === generation) return;
+    this.#generations.set(instance, generation);
     for (const id of this.#sessions) {
       if (this.index.projectInstance(id) === instance) this.#pulse(id);
     }
@@ -421,8 +422,7 @@ export class PromptDeliveryOutbox implements FrameSource {
         this.#idle(row.sessionID) && this.#absent.has(row.messageID);
   }
   #idle(id: string): boolean {
-    return this.#connections.get(this.index.projectInstance(id)) ===
-        "connected" &&
+    return this.rpc.harnessConnected(this.index.projectInstance(id)) &&
       idle(this.index.getMetadata(id));
   }
   #after(tx: StoreWrite, id: string, settled?: OutboxFrame["settled"]): void {
@@ -434,7 +434,10 @@ export class PromptDeliveryOutbox implements FrameSource {
   #publish(id: string, settled?: OutboxFrame["settled"]): void {
     if (this.#stop.signal.aborted) return;
     if (this.#store.active(id).length) this.#sessions.add(id);
-    else this.#sessions.delete(id);
+    else {
+      this.#sessions.delete(id);
+      this.#hydrated.delete(id);
+    }
     for (const listener of this.#listeners) listener(id, settled);
   }
   #change(
@@ -527,16 +530,38 @@ export class PromptDeliveryOutbox implements FrameSource {
     });
   }
 
+  async #hydrateForGeneration(
+    id: string,
+    instance: string,
+    target: SessionTarget,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const row = this.index.getMetadata(id);
+    const generation = this.#generations.get(instance);
+    const core = target.harness.core;
+    if (
+      !generation || !core.hydrate || this.#hydrated.get(id) === generation ||
+      row && row.activityAuthority !== "stale" &&
+        row.activityAuthority !== "unknown"
+    ) return;
+    // An idle session outside the reconnect inventory can still have an old
+    // activity snapshot. Request only the queued session, once per generation.
+    this.#hydrated.set(id, generation);
+    await core.hydrate([id], signal);
+  }
+
   async #advance(id: string): Promise<void> {
     const signal = this.#stop.signal;
     signal.throwIfAborted();
-    if (this.#connections.get(this.index.projectInstance(id)) !== "connected") {
-      return;
-    }
-    const rows = this.#store.active(id);
-    if (!rows.length) return;
+    const instance = this.index.projectInstance(id);
+    if (!this.rpc.harnessConnected(instance)) return;
+    if (!this.#store.active(id).length) return;
     const target = this.rpc.context.sessionTarget(id);
     if (target.available === false) return;
+    await this.#hydrateForGeneration(id, instance, target, signal);
+    signal.throwIfAborted();
+    if (!this.rpc.harnessConnected(instance)) return;
+    const rows = this.#store.active(id);
     for (const row of rows) {
       if (row.state !== "uncertain" && row.state !== "forwarding") continue;
       const wasIdle = this.#idle(id);

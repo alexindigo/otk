@@ -97,8 +97,10 @@ test("transport.reconnect-settles-a-send-with-parked-preflight", {
     page.locator(".otk-send-meta").getByText("Sending", { exact: true }),
   ).toHaveCount(0);
   await expectPrompt(page, "");
-  expect(sent("session.prompt")).toHaveLength(1);
-  const promptKey = sent("session.prompt")[0].ref!.key;
+  // Packet 1 keeps the parked legacy preflight here, then enqueues the prompt.
+  expect(sent("session.prompt")).toHaveLength(0);
+  expect(sent("session.outbox.enqueue")).toHaveLength(1);
+  const promptKey = sent("session.outbox.enqueue")[0].ref!.key;
   expect(
     frames.received.filter((frame) =>
       frame.t === "request.result" && frame.ref?.key === promptKey &&
