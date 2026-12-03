@@ -6,7 +6,7 @@ import {
   ToolRegistry,
 } from "../registries/renderers.ts";
 import { PromptRegistry } from "../registries/prompt.ts";
-import type { PromptContext } from "../registries/prompt.ts";
+import type { ComposerBindings as PromptContext } from "../registries/prompt.ts";
 import type { ExternalCall, Part, ToolBase, ToolCall } from "@otk/protocol";
 import {
   DialogRegistry,
@@ -152,9 +152,10 @@ Deno.test("dock selection gates capabilities in registration order and renders i
 });
 Deno.test("prompt factories create independent feature lifetimes with caller-injected context", () => {
   const prompt = new PromptRegistry();
-  const contexts: PromptContext[] = [];
+  const contexts: Pick<PromptContext, "active">[] = [];
   prompt.register({
     id: "custom",
+    ports: ["active"],
     create(ctx) {
       contexts.push(ctx);
       let count = 0;
@@ -165,15 +166,19 @@ Deno.test("prompt factories create independent feature lifetimes with caller-inj
       };
     },
   });
-  const one = {} as PromptContext, two = {} as PromptContext;
+  const one = { active: () => true, own: () => {} } as unknown as PromptContext;
+  const two = {
+    active: () => false,
+    own: () => {},
+  } as unknown as PromptContext;
   const first = prompt.create(one)[0], second = prompt.create(two)[0];
   const draft = { input: "", chips: [], mode: "normal" as const };
   assertEquals(first.localCommand?.(draft), undefined);
   assertEquals(typeof first.localCommand?.(draft), "function");
   assertEquals(second.localCommand?.(draft), undefined);
-  assertEquals(contexts, [one, two]);
+  assertEquals(contexts, [{ active: one.active }, { active: two.active }]);
   assertThrows(
-    () => prompt.register({ id: "custom", create: () => ({}) }),
+    () => prompt.register({ id: "custom", ports: [], create: () => ({}) }),
     Error,
     "Duplicate prompt feature",
   );

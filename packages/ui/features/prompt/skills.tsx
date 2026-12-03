@@ -13,9 +13,28 @@ import { ownedCommand } from "../../keyboard/context.tsx";
 import type { PromptContext, PromptRegistry } from "../../registries/prompt.ts";
 import { submitPromptCommand } from "./slash.ts";
 
+const skillPorts = [
+  "directoryCatalog",
+  "active",
+  "props",
+  "supports",
+  "focus",
+  "mount",
+  "fail",
+  "commands",
+  "submit",
+  "ready",
+  "nextSelection",
+  "change",
+  "attachments",
+  "rpc",
+  "sessionID",
+] as const;
+
 export function registerSkillsPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "skills",
+    ports: skillPorts,
     create(ctx) {
       const picker = createSkillPicker(
         ctx,
@@ -35,7 +54,7 @@ export function registerSkillsPrompt(prompt: PromptRegistry): void {
 
 /** One picker command, one activation command; skill identities never become slash rows. */
 export function createSkillPicker(
-  ctx: PromptContext,
+  ctx: PromptContext<typeof skillPorts[number]>,
   activate: (skill: SkillOption) => Promise<void>,
 ) {
   const [revision, setRevision] = createSignal(0);

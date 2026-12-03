@@ -59,9 +59,19 @@ test.describe("composer notice inset", () => {
       ".otk-composer",
       ".otk-send-button",
     ]);
+    const field = page.locator(".otk-prompt-field"),
+      footer = page.locator(".otk-prompt-actions");
+    const mountedField = await field.elementHandle(),
+      mountedFooter = await footer.elementHandle();
     await toast.locator(".otk-toast-close").click();
     await expect(toast).toHaveCount(0);
     await expectNoticeGeometry(page, before);
+    expect(
+      await field.evaluate((node, mounted) => node === mounted, mountedField),
+    ).toBe(true);
+    expect(
+      await footer.evaluate((node, mounted) => node === mounted, mountedFooter),
+    ).toBe(true);
   });
 });
 
@@ -72,6 +82,10 @@ test.describe("composer takeover inset", () => {
   }, async ({ isolatedState: state, page }, info) => {
     const session = await seed(state, "Composer inset");
     await openSession(state, page, session.id);
+    const field = page.locator(".otk-prompt-field"),
+      footer = page.locator(".otk-prompt-actions");
+    const mountedField = await field.elementHandle(),
+      mountedFooter = await footer.elementHandle();
     await tool(state, "read", { filePath: `${state.directory}/README.md` });
     await prompt(page, "Read the fixture");
     await expect(page.locator(".otk-permission-dock")).toBeVisible();
@@ -143,6 +157,12 @@ test.describe("composer takeover inset", () => {
     await tool(state, "question", { questions: [questions[0]] });
     await prompt(page, "Ask the fixture question");
     await expect(page.locator(".otk-question-dock")).toBeVisible();
+    expect(
+      await field.evaluate((node, mounted) => node === mounted, mountedField),
+    ).toBe(true);
+    expect(
+      await footer.evaluate((node, mounted) => node === mounted, mountedFooter),
+    ).toBe(true);
     await check();
     await page.screenshot({
       path: info.outputPath("composer-inset-question.png"),

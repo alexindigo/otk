@@ -6,7 +6,7 @@ import {
   emptyDraft,
   legacyCompactionView,
 } from "@otk/client";
-import type { PromptContext } from "../registries/prompt.ts";
+import type { ComposerBindings as PromptContext } from "../registries/prompt.ts";
 
 Deno.test("compaction renders its provider lifecycle independently of prompt pending", () => {
   const part = { kind: "compaction" as const, id: "compact" };

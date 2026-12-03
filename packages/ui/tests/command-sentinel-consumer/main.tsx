@@ -6,7 +6,10 @@ import { CommandProvider } from "../../keyboard/context.tsx";
 import Palette from "../../components/Palette.tsx";
 import CommandMenu from "../../components/CommandMenu.tsx";
 import { registerSlashPrompt } from "../../features/prompt/slash.ts";
-import { type PromptContext, PromptRegistry } from "../../registries/prompt.ts";
+import {
+  type ComposerBindings as PromptContext,
+  PromptRegistry,
+} from "../../registries/prompt.ts";
 
 const commands = new CommandHub();
 const prompt = new PromptRegistry();

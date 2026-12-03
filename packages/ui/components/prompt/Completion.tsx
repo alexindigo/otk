@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createEffect, type Element, Show } from "solid-js";
 import { createPromptCompletion } from "@otk/client";
-import type { PromptContext, PromptFeature } from "../../registries/prompt.ts";
+import type {
+  ComposerBindings,
+  PromptFeature,
+} from "../../registries/prompt.ts";
 import Autocomplete from "./Autocomplete.tsx";
 import { ownedCommand } from "../../keyboard/context.tsx";
 import { solidState } from "../../state/binding.ts";
 
 /** Coordinate injected sources without knowing any concrete trigger or feature. */
 export function createCompletion(
-  ctx: PromptContext,
+  ctx: ComposerBindings,
   features: PromptFeature[],
 ): PromptFeature {
   const owner = createPromptCompletion({

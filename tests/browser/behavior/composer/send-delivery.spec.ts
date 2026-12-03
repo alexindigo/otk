@@ -9,6 +9,39 @@ import {
   paragraphTop,
 } from "../../pages/paragraph-source.ts";
 
+test("composer.send-is-independent-of-view-receipt", {
+  tag: ["@composer", "@messages"],
+}, async ({ state, page }) => {
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Send independently of viewing",
+  });
+  const frames = await wire(page);
+  frames.hold((frame, request) =>
+    request?.method === "sessions.seen" && frame.t === "request.result"
+  );
+  const viewHeld = () =>
+    frames.held.some(({ request }) => request?.method === "sessions.seen");
+  try {
+    await openSession(state, page, session.id);
+    await expect.poll(viewHeld).toBe(true);
+    await expect(page.locator(".otk-prompt-announcement")).toHaveText(
+      "Saving viewed conversation",
+    );
+    await prompt(page).fill("Send without waiting for the view receipt.");
+    await expect(send(page)).toHaveAccessibleName("Send");
+    await expect(send(page)).toHaveAttribute("aria-busy", "false");
+    await expect(send(page).locator("svg")).toHaveCSS("opacity", "1");
+    await state.queue(["The independent send reached native."]);
+    await send(page).click();
+    await expect(page.locator(".otk-messages")).toContainText(
+      "The independent send reached native.",
+    );
+    expect(viewHeld()).toBe(true);
+  } finally {
+    frames.release();
+  }
+});
+
 test("composer.plain-send-does-not-await-unreferenced-catalogs", {
   tag: ["@composer", "@messages", "@readiness"],
 }, async ({ state, page }) => {

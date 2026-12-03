@@ -2,7 +2,7 @@
 import { META_SEPARATOR, sessionComposerLink, taskHelpers } from "@otk/client";
 import "./ComposerTakeovers.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
-import { createEffect, createMemo, type Element, For, Show } from "solid-js";
+import { createEffect, createMemo, type Element, Show } from "solid-js";
 import { useUiRegistries } from "../registries/context.tsx";
 import { useSessionPorts } from "../registries/session.tsx";
 import ContentSlot from "./ContentSlot.tsx";
@@ -16,6 +16,7 @@ import { sessionSelectionControl } from "./session-open.ts";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { RequestReopen } from "./RequestDismiss.tsx";
 import { POPOVER_BOUNDS } from "./surface/Popover.tsx";
+import ComposerTakeover from "./prompt/ComposerTakeover.tsx";
 
 /** The prompt frame can join a notice above its input without adding a dock. */
 export function ComposerFrame(props: {
@@ -77,6 +78,23 @@ export default function ComposerTakeovers(
   const active = () => activeTakeovers().length > 0;
   const suspended = () => active() || !!props.suspended;
   const first = () => activeTakeovers()[0]?.id;
+  const docks = createMemo(() =>
+    available().map((item) => ({
+      id: item.id,
+      render: () =>
+        item.component({
+          get notice() {
+            return item.id === first()
+              ? props.takeoverNotice ?? props.notice
+              : undefined;
+          },
+          focusNotice: () => props.focusNotice?.(),
+          opened: (home) => {
+            if (item.id === first()) keyboard?.focusOwner.takeoverOpened(home);
+          },
+        }),
+    }))
+  );
   createEffect(active, (open, previous) => {
     if (!open && previous) keyboard?.focusOwner.composer("takeover-closed");
   });
@@ -176,32 +194,19 @@ export default function ComposerTakeovers(
           <div class="otk-composer-reopen">
             <RequestReopen />
           </div>
-          <div class="otk-composer-slot">
-            <ComposerFrame
-              hidden={layout() !== "prompt"}
-              contentHidden={!hasComposer()}
-              takeover={active()}
-              inert={suspended()}
-            >
-              {hasComposer() && props.children?.(suspended)}
-            </ComposerFrame>
-            <For each={available()} keyed={(item) => item.id}>
-              {(item) =>
-                item().component({
-                  get notice() {
-                    return item().id === first()
-                      ? props.takeoverNotice ?? props.notice
-                      : undefined;
-                  },
-                  focusNotice: () => props.focusNotice?.(),
-                  opened: (home) => {
-                    if (item().id === first()) {
-                      keyboard?.focusOwner.takeoverOpened(home);
-                    }
-                  },
-                })}
-            </For>
-          </div>
+          <ComposerTakeover
+            docks={docks()}
+            composer={
+              <ComposerFrame
+                hidden={layout() !== "prompt"}
+                contentHidden={!hasComposer()}
+                takeover={active()}
+                inert={suspended()}
+              >
+                {hasComposer() && props.children?.(suspended)}
+              </ComposerFrame>
+            }
+          />
         </div>
       </Show>
     </ComposerProvider>

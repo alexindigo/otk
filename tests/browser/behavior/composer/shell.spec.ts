@@ -133,14 +133,18 @@ test("composer.shell-native-output-local-mode-exit-and-real-long-command", {
   await expect(composerSend(page)).toHaveAccessibleDescription(
     /Running command/,
   );
-  await expect(composerSend(page)).toHaveAccessibleName("Send");
+  // D106: the same submit control shows Stop until there is a new draft.
+  await expect(composerSend(page)).toHaveCount(1);
+  await expect(composerSend(page)).toHaveAccessibleName("Stop");
   await expect(composerStop(page)).toBeEnabled();
   await prompt(page).fill("next draft during command");
   await expect(prompt(page)).toBeEditable();
   await expect(page.locator(".otk-composer-dock [role=alert]")).toHaveCount(0);
-  // A new draft does not settle the shell RPC or remove Stop.
+  // D106: the draft swaps the only control back to Send; the shell is still running.
+  await expect(composerSend(page)).toHaveCount(1);
   await expect(composerSend(page)).toHaveAccessibleName("Send");
-  await expect(composerStop(page)).toBeEnabled();
+  await expect(composerStop(page)).toHaveCount(0);
+  await expect(page.locator(shellRun(state, "running"))).toBeVisible();
   await expectPrimaryBlocked(
     composerSend(page),
     "Previous message still sending",

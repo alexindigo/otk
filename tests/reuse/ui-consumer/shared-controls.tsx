@@ -808,6 +808,7 @@ export function InteractionFailures(
   };
   ui.prompt.register({
     id: "refusing-port",
+    ports: [],
     create: () => ({
       paste(event) {
         event.preventDefault();
@@ -1250,6 +1251,7 @@ export default function SharedControls(
   });
   ui.prompt.register({
     id: "completion-probe",
+    ports: ["change"],
     create: (ctx) => ({
       source: {
         trigger: (input) =>

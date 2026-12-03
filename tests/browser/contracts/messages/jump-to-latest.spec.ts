@@ -64,15 +64,13 @@ test(
       )
     ).toBe(true);
     const primary = page.locator(".otk-prompt [data-primary-action]");
-    await expect(primary).toHaveAccessibleDescription(
-      /Saving viewed conversation/,
-    );
-    // Opening a session also saves its viewed terminal. A held receipt keeps
-    // that progress on the primary control after transcript readiness. Compare
-    // jump visibility only after that operation and the composer have settled.
+    const announcement = page.locator(".otk-prompt-announcement");
+    await expect(announcement).toHaveText("Saving viewed conversation");
+    await expect(primary).toHaveAttribute("aria-busy", "false");
+    // The viewed acknowledgement is session feedback, not Send progress.
     frames.release();
-    await expect(primary).not.toHaveAccessibleDescription(
-      /Saving viewed conversation/,
+    await expect(announcement).not.toHaveText(
+      "Saving viewed conversation",
     );
     await expect(page.getByRole("form", { name: "Composer", exact: true }))
       .toHaveAttribute("aria-busy", "false");
