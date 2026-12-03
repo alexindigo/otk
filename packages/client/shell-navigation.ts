@@ -157,7 +157,7 @@ export interface ShellNavigation {
     project?: ProjectSelection;
     welcome?: true;
   };
-  retryDestination(): void;
+  retryDestination(published?: () => void): void;
   subscribe(listener: (state: ShellNavigationState) => void): () => void;
   navigate(selection: Selection): boolean;
   requestOpen(selection: Selection): boolean;
@@ -168,11 +168,14 @@ export interface ShellNavigation {
   openProject(project: ProjectSelection): void;
   openAttention(project: ProjectSelection): void;
   /** False when the guarded navigation refused the transition. */
-  openChild(id: string): Promise<boolean>;
+  openChild(id: string, published?: () => void): Promise<boolean>;
   projectHome(): boolean;
   selectTask(project: ProjectSelection, id: TaskRecord["id"]): Promise<void>;
   selectDiscovered(project: ProjectSelection, page?: boolean): Promise<boolean>;
-  openSessionInTask(target: Selection): Promise<boolean>;
+  openSessionInTask(
+    target: Selection,
+    published?: () => void,
+  ): Promise<boolean>;
   followMembership(target: Selection): Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
   closeNested(target: Selection): Promise<boolean>;
@@ -234,6 +237,7 @@ export function createShellNavigation(o: {
   // History can reopen a task without recording a new explicit D76 open.
   type RouteCause = "default" | "explicit" | "history" | "restore";
   let routeCause: RouteCause = "default";
+  let routePublication: { hash: string; published(): void } | undefined;
   let capturedDestination: TaskDestination | undefined;
   let closingToTaskHome = false;
   let attentionIntent: boolean | undefined;
@@ -245,6 +249,8 @@ export function createShellNavigation(o: {
     at: number;
     connection?: number;
     openPublished?: true;
+    presented?: true;
+    publications?: (() => void)[];
     destination?: TaskDestination;
     completion: PromiseWithResolvers<boolean>;
   } | undefined;
@@ -337,12 +343,16 @@ export function createShellNavigation(o: {
       };
     });
   };
-  const resumeDestination = (): void => {
-    if (store.state.destinationLoad?.phase === "unavailable") {
-      store.update((draft) => {
-        if (draft.destinationLoad) draft.destinationLoad.phase = "loading";
-      });
-    }
+  const resumeDestination = (published?: () => void): void => {
+    if (store.state.destinationLoad?.phase !== "unavailable") return;
+    const at = revision;
+    store.update((draft) => {
+      if (draft.destinationLoad) draft.destinationLoad.phase = "loading";
+    });
+    if (
+      published && at === revision && !store.state.settings &&
+      destinationLoad()?.phase === "loading"
+    ) published();
   };
   const finishDestination = (unavailable = false): void => {
     if (!store.state.destinationLoad) return;
@@ -533,12 +543,14 @@ export function createShellNavigation(o: {
     target: Selection,
     cause: RouteCause,
     destination?: TaskDestination,
+    published?: () => void,
   ): Promise<boolean> {
     const attempt: NonNullable<typeof pendingRoute> = {
       target,
       cause,
       at: revision,
       destination,
+      publications: published && [published],
       completion: Promise.withResolvers<boolean>(),
     };
     pendingRoute = attempt;
@@ -561,6 +573,7 @@ export function createShellNavigation(o: {
         entry?.hierarchy?.ancestry === "complete" && !task?.closed
     ) {
       publishSession(target, destination, false);
+      notifySessionPresentation(attempt);
       if (openLocally) {
         attempt.openPublished = true;
         void setOpened(target, true).catch(fail);
@@ -577,6 +590,10 @@ export function createShellNavigation(o: {
     entry: NavigationEntry,
     source: "command" | "history" | "start",
   ) {
+    const publication = source === "command" && routePublication?.hash === hash
+      ? routePublication
+      : undefined;
+    if (publication) routePublication = undefined;
     const discovered = isDiscoveredPage(hash);
     store.update((draft) => {
       draft.discoveredPage = discovered ? true : undefined;
@@ -628,6 +645,7 @@ export function createShellNavigation(o: {
             ? "history" as const
             : routeCause,
           capturedDestination,
+          publication?.published,
         );
       } else {
         pendingRoute = undefined;
@@ -798,6 +816,22 @@ export function createShellNavigation(o: {
     ) session.open(selection);
     if (verified && location) remember(location, sessionID);
   }
+  /** The exact pane can be published before the destination read settles. */
+  function notifySessionPresentation(
+    attempt: NonNullable<typeof pendingRoute>,
+  ): void {
+    if (
+      attempt.presented || pendingRoute !== attempt ||
+      attempt.at !== revision ||
+      store.state.settings
+    ) return;
+    const shown = pane().session;
+    if (!shown || hashFor(shown) !== hashFor(attempt.target)) return;
+    attempt.presented = true;
+    const publications = attempt.publications;
+    delete attempt.publications;
+    for (const published of publications ?? []) published();
+  }
   function resolveSessionRoute(
     attempt: NonNullable<typeof pendingRoute>,
   ): void {
@@ -847,9 +881,13 @@ export function createShellNavigation(o: {
       }
       publishSession(target, destination, true);
       if (!current()) return;
-      pendingRoute = undefined;
       store.update((draft) => delete draft.pendingSelection);
+      if (!current()) return;
       finishDestination();
+      if (!current()) return;
+      notifySessionPresentation(attempt);
+      if (!current()) return;
+      pendingRoute = undefined;
       if (
         cause === "explicit" && !attempt.openPublished && !deleted &&
         !task?.closed &&
@@ -868,12 +906,20 @@ export function createShellNavigation(o: {
     input: Selection,
     mode?: "push" | "replace",
     explicit = false,
+    published?: () => void,
   ): boolean => {
     const selection = actions.family(input), previous = session.state.selection;
+    const hash = hashFor(selection);
     const at = revision;
     routeCause = explicit ? "explicit" : "default";
-    const accepted = navigation.open(hashFor(selection), mode);
-    routeCause = "default";
+    routePublication = published ? { hash, published } : undefined;
+    let accepted: boolean;
+    try {
+      accepted = navigation.open(hash, mode);
+    } finally {
+      routeCause = "default";
+      routePublication = undefined;
+    }
     if (!accepted) return false;
     closeSettings();
     // The URL can already name this session after a restore or history move.
@@ -881,14 +927,26 @@ export function createShellNavigation(o: {
     // Join a pending explicit open of this same URL instead of restarting it.
     const active = pendingRoute;
     const joined = active?.cause === "explicit" && active.at === revision &&
-      hashFor(active.target) === hashFor(selection);
-    if (explicit && at === revision && !joined) {
-      advanceIntent();
-      clearError();
-      store.update((draft) => {
-        draft.pendingSelection = selection;
-      });
-      void admitSessionRoute(selection, "explicit", capturedDestination);
+      hashFor(active.target) === hash;
+    if (explicit && at === revision) {
+      if (joined) {
+        if (published) {
+          if (active.presented) published();
+          else (active.publications ??= []).push(published);
+        }
+      } else {
+        advanceIntent();
+        clearError();
+        store.update((draft) => {
+          draft.pendingSelection = selection;
+        });
+        void admitSessionRoute(
+          selection,
+          "explicit",
+          capturedDestination,
+          published,
+        );
+      }
     }
     if (
       previous?.sidecarId === selection.sidecarId &&
@@ -907,8 +965,9 @@ export function createShellNavigation(o: {
   const selectSession = async (
     target: Selection,
     explicit = false,
+    published?: () => void,
   ): Promise<boolean> => {
-    if (!navigate(target, undefined, explicit)) return false;
+    if (!navigate(target, undefined, explicit, published)) return false;
     const attempt = pendingRoute;
     if (
       attempt?.at === revision &&
@@ -920,7 +979,10 @@ export function createShellNavigation(o: {
     return selected?.sidecarId === target.sidecarId &&
       selected.sessionID === target.sessionID;
   };
-  function resolveTask(attempt: NonNullable<typeof pendingTask>): void {
+  function resolveTask(
+    attempt: NonNullable<typeof pendingTask>,
+    published?: () => void,
+  ): void {
     const { project: target, id, preferred, at } = attempt;
     const { sidecarId } = target;
     if (!resources.connected(sidecarId) || revision !== at) return;
@@ -928,7 +990,7 @@ export function createShellNavigation(o: {
     if (attempt.connection === connection) return;
     attempt.connection = connection;
     if (store.state.destinationLoad) {
-      resumeDestination();
+      resumeDestination(published);
     }
     const current = () =>
       pendingTask === attempt && revision === at &&
@@ -961,6 +1023,7 @@ export function createShellNavigation(o: {
   const resolveProject = (
     input?: ProjectSelection,
     attention?: boolean,
+    published?: () => void,
   ): void => {
     if (input) {
       projectIntent = { at: revision, target: { ...input }, attention };
@@ -989,7 +1052,7 @@ export function createShellNavigation(o: {
     };
     resolution = attempt;
     if (store.state.destinationLoad) {
-      resumeDestination();
+      resumeDestination(published);
     }
     if (pendingProject()) {
       store.update((draft) => {
@@ -1475,6 +1538,14 @@ export function createShellNavigation(o: {
     ) return;
     return load;
   };
+  function pane(): ReturnType<ShellNavigation["pane"]> {
+    if (destinationLoad()) return {};
+    const waiting = taskNavigation.selectedWaiting();
+    if (waiting) return { waiting };
+    if (session.state.selection) return { session: session.state.selection };
+    if (store.state.project) return { project: store.state.project };
+    return { welcome: true };
+  }
   return {
     taskNavigation,
     canOpenPendingCreation: (target) => !!pendingLocation(target),
@@ -1511,35 +1582,29 @@ export function createShellNavigation(o: {
         : "loading";
     },
     destinationLoad,
-    pane() {
-      if (destinationLoad()) return {};
-      const waiting = taskNavigation.selectedWaiting();
-      if (waiting) return { waiting };
-      if (session.state.selection) return { session: session.state.selection };
-      if (store.state.project) return { project: store.state.project };
-      return { welcome: true };
-    },
+    pane,
     state: store.state,
     subscribe: store.subscribe,
-    retryDestination() {
+    retryDestination(published) {
       if (pendingTask) {
         delete pendingTask.connection;
-        resolveTask(pendingTask);
+        resolveTask(pendingTask, published);
       } else if (failedRoute) {
         const { target, cause } = failedRoute;
         failedRoute = undefined;
         clearError();
-        resumeDestination();
+        resumeDestination(published);
         void admitSessionRoute(target, cause);
       } else if (resolution?.outcome === "failed") {
         resolution = undefined;
-        resolveProject();
+        resolveProject(undefined, undefined, published);
       }
     },
     navigate: (target) => navigate(target),
     requestOpen: (target) => navigate(target, undefined, true),
     viewSession: (target) => selectSession(target),
-    openSessionInTask: (target) => selectSession(target, true),
+    openSessionInTask: (target, published) =>
+      selectSession(target, true, published),
     async followMembership(target) {
       const current = session.state.selection;
       if (
@@ -1600,7 +1665,8 @@ export function createShellNavigation(o: {
     },
     openAttention: (target) => openProject(target, true),
     openProject,
-    openChild: (id) => selectSession(actions.child(id), true),
+    openChild: (id, published) =>
+      selectSession(actions.child(id), true, published),
     projectHome: () =>
       !!store.state.project &&
       projectPage(store.state.project),

@@ -64,10 +64,12 @@ export class WorkPanel {
     delta: -1 | 1,
     turns: readonly string[],
     shown: WorkShown = this.shown(scope, turns),
-  ): void {
+  ): boolean {
     const { previous, next } = shown;
     const turn = delta === -1 ? previous : next;
-    if (turn !== undefined) this.show(scope, { turn }, turns);
+    if (turn === undefined) return false;
+    this.show(scope, { turn }, turns);
+    return true;
   }
 
   #retire(scopes: readonly string[]): void {

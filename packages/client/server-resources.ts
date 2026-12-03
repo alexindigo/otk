@@ -293,7 +293,7 @@ export interface ServerResources {
   shellLayout(): ShellLayout;
   disclosureStatus: ReturnType<typeof createShellLayout>["disclosureStatus"];
   discoveredCollapse(collapsed: boolean): Promise<void>;
-  layout(patch: Partial<ShellLayout>): Promise<void>;
+  layout(patch: Partial<ShellLayout>, published?: () => void): Promise<void>;
   projectCollapse(project: ProjectSelection, collapsed: boolean): Promise<void>;
   treeCollapse(target: SessionTreeTarget, collapsed: boolean): Promise<void>;
   rememberLocation(location: ProjectLocation): Promise<void>;

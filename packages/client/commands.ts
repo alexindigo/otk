@@ -29,6 +29,8 @@ export interface CommandContext {
   shortcut?: string;
   /** An explicit action offer must change its target, unlike ordinary re-selection. */
   transition?: true;
+  /** Record this invocation's result at the owning state publication. */
+  published?(): void;
   /** Prevent reentrant text commands from invoking their own input owner. */
   command?: string;
   /** Invocation-local Send custody; not a command argument or RPC field. */
@@ -309,14 +311,13 @@ export class CommandHub {
       throw cause;
     }
   }
-  /** Bind a control to the command owner and its consumer-observed result.
-   * Legacy run() ports remain for M6 migration; controls cannot infer success
-   * merely from an effect returning without throwing. */
+  /** Bind a control to the command owner and its published result. Effects
+   * without a publication boundary retain their settlement observation. */
   control(id: string, args: unknown, options: {
     target: FailureTarget;
     /** A borrowed presentation lifetime, not another command registration. */
     active?(): boolean;
-    shown(): boolean | Promise<boolean>;
+    shown?(): boolean | Promise<boolean>;
     unshown: string;
     recovery: string;
   }): ActionControl {
@@ -340,33 +341,46 @@ export class CommandHub {
           kind: "refused",
           feedback: errorFeedback(reason, facts)!,
         });
+        const outcome = Promise.withResolvers<ActionOutcome>();
+        const activation = outcome.promise;
+        let finished = false;
+        function finish(result: ActionOutcome) {
+          if (finished) return;
+          finished = true;
+          if (pending === activation) pending = undefined;
+          outcome.resolve(result);
+        }
+        function published() {
+          finish({ kind: "shown" });
+        }
         // Reserve before any user code or availability callback can reenter.
-        pending = Promise.resolve().then(async (): Promise<ActionOutcome> => {
+        pending = activation;
+        void Promise.resolve().then(async () => {
           try {
             const allowed = availability();
-            if (!allowed.available) return refuse(allowed.reason);
+            if (!allowed.available) return finish(refuse(allowed.reason));
             const result = await this.run<unknown>(id, args, {
               ...this.context(),
               transition: true,
+              published,
             });
-            if (result === false || !await options.shown()) {
-              return refuse(options.unshown);
-            }
-            return { kind: "shown" };
+            if (finished) return;
+            if (result !== false && await options.shown?.()) published();
+            else finish(refuse(options.unshown));
           } catch (cause) {
-            return {
+            // The command's operation/feature owner reports failed follow-up.
+            if (finished) return;
+            finish({
               kind: "failed",
               feedback: failureValue(cause, facts) ||
                 errorFeedback(
                   "The action was cancelled before its result was shown.",
                   facts,
                 )!,
-            };
+            });
           }
-        }).finally(() => {
-          pending = undefined;
         });
-        return pending;
+        return activation;
       },
     };
   }

@@ -9,7 +9,6 @@ import type { ShellLayout } from "@otk/protocol";
 import { type CommandPorts, ownedCommand } from "../keyboard/context.tsx";
 import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
 import type { ShellWork } from "../state/shell.ts";
-import type { WorkSessionActions } from "./work-ports.ts";
 
 export type WorkOpenTarget = Selection & { turn: string; run?: string };
 export const workOpenTarget = (
@@ -21,13 +20,11 @@ export const workOpenTarget = (
 /** Only explicit reading intent pauses following; virtual reveal owns its own intent. */
 export function workOpenAction(
   commands: CommandHub,
-  work: Pick<WorkSessionActions, "shows"> | undefined,
   target: WorkOpenTarget,
   onReveal: () => void,
 ): ActionControl {
   const control = commands.control("work.show", target, {
     target,
-    shown: () => work?.shows(target, target.turn) ?? false,
     unshown: "The Work log did not open.",
     recovery: "Try opening the Work log again.",
   });
@@ -48,7 +45,10 @@ export function registerWorkCommands(ports: CommandPorts, input: {
   selection(): Selection | undefined;
   ready(): boolean;
   layout(): ShellLayout;
-  saveLayout(value: Partial<ShellLayout>): Promise<unknown>;
+  saveLayout(
+    value: Partial<ShellLayout>,
+    published?: () => void,
+  ): Promise<unknown>;
   panelPresentation?(): "inline" | "sheet";
 }): void {
   const current = (target?: Selection) => {
@@ -76,14 +76,17 @@ export function registerWorkCommands(ports: CommandPorts, input: {
     },
     enabled: (_, target: WorkOpenTarget) =>
       !!current(target)?.turns.includes(target.turn),
-    run: async (_, target: WorkOpenTarget) => {
-      const selection = current(target);
-      if (!selection) return;
-      input.work.show(target);
+    async run(context, target: WorkOpenTarget) {
+      if (!current(target) || !input.work.show(target)) return;
       const { rightView, rightCollapsed } = input.layout();
-      if (rightView !== "work" || rightCollapsed) {
-        await input.saveLayout({ rightView: "work", rightCollapsed: false });
+      if (rightView === "work" && !rightCollapsed) {
+        context.published?.();
+        return;
       }
+      await input.saveLayout(
+        { rightView: "work", rightCollapsed: false },
+        context.published,
+      );
     },
   });
   ownedCommand(ports, {
@@ -96,9 +99,8 @@ export function registerWorkCommands(ports: CommandPorts, input: {
       properties: { delta: { type: "number", enum: [-1, 1] } },
     },
     enabled: () => !!current()?.turns.length,
-    run: (_, { delta }: { delta: -1 | 1 }) => {
-      const selection = current();
-      if (selection) input.work.step(delta);
+    run(context, { delta }: { delta: -1 | 1 }) {
+      if (current() && input.work.step(delta)) context.published?.();
     },
   });
   ownedCommand(ports, {
