@@ -39,6 +39,13 @@ for (
       directory: state.directory,
       sessions: [parent.id],
     });
+    if (event === "return-from-parent" || event === "reload-after-send") {
+      // D103/D104: both the return link and Close handoff need an Open parent.
+      await state.product("sessions.opened", {
+        sessionID: parent.id,
+        opened: true,
+      });
+    }
     await openSession(state, page, parent.id);
 
     const pill = subagents(page);

@@ -31,6 +31,17 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
     );
   };
   await state.product("layout.patch", { rightCollapsed: true });
+  // D103: keep both competing destinations eligible, not just the remembered
+  // one. The later cold fallback also needs an eligible newest session.
+  for (
+    const sessionID of [
+      "tstv1-remembered-child",
+      "tstv1-urgent-child",
+      "tstv1-newest-root",
+    ]
+  ) {
+    await state.product("sessions.opened", { sessionID, opened: true });
+  }
   await remember("tstv1-remembered-child");
   await activity(state, "tstv1-urgent-child", "freeze");
   // A cold project route and reload use the same default as a click.
@@ -128,6 +139,12 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
   }
   await page.goto(`${state.url}/#/local/tstv1-atmosphera`);
   await selected("tstv1-atmosphera");
+  // D103: the competing helper should not win fallback by retaining Open
+  // after its attention phase. The fallback still selects the newest Open.
+  await state.product("sessions.opened", {
+    sessionID: "tstv1-urgent-child",
+    opened: false,
+  });
   await remember();
   // Seed persisted state for a fresh owner. A bookkeeping broadcast must not
   // replace this tab's own accepted destination while it is still alive.

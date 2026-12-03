@@ -83,6 +83,8 @@ test(
       name: "Another human task",
       sessions: [b],
     });
+    // D103: a native session assigned to the second task is not already Open.
+    await state.product("sessions.opened", { sessionID: b, opened: true });
     await openSession(state, page, root);
     await page.locator(`[data-session="${a}"]`).click();
     expect(

@@ -30,6 +30,11 @@ test("messages.warm-trim-keeps-an-in-flight-older-page", {
       name,
       sessions: [session.id],
     });
+    // D103: tab switches select Open members, not just assigned sessions.
+    await state.product("sessions.opened", {
+      sessionID: session.id,
+      opened: true,
+    });
   }
   const socket = await wire(page);
   await openSession(state, page, a.id);
@@ -120,6 +125,11 @@ test("messages.retained-session-first-frame", {
       directory: state.directory,
       name,
       sessions: [session.id],
+    });
+    // D103: tab switches select Open members, not just assigned sessions.
+    await state.product("sessions.opened", {
+      sessionID: session.id,
+      opened: true,
     });
   }
   await state.product("prefs.set", { key: "notify.toast", value: false });
