@@ -77,6 +77,11 @@ test.describe("project catalog", () => {
     const { directory } = await state.product("session.get", {
       sessionID: session,
     });
+    // D103: an ordinary project click goes to an Open session, not any visit.
+    await state.product("sessions.opened", {
+      sessionID: session,
+      opened: true,
+    });
     await openSession(state, page, "tstv1-otk");
     const project = page.locator(
       `[data-project=${JSON.stringify(directory)}] .otk-project-open`,

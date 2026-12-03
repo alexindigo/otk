@@ -21,6 +21,8 @@ test(
       name: "Family trail",
       sessions: [root],
     });
+    // D104: give the URL-visited nested session an Open root to return to.
+    await state.product("sessions.opened", { sessionID: root, opened: true });
     await state.product("layout.patch", {
       leftCollapsed: true,
       rightCollapsed: true,

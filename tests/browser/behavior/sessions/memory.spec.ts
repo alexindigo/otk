@@ -24,6 +24,12 @@ test(
       name: "Remember this task",
       sessions: ["tstv1-remembered"],
     });
+    // D103: both remembered destinations and fallbacks must be Open.
+    for (
+      const sessionID of ["tstv1-remembered", "tstv1-atmosphera", "tstv1-otk"]
+    ) {
+      await state.product("sessions.opened", { sessionID, opened: true });
+    }
     const restored = async () => {
       await expect(page).toHaveURL(/tstv1-remembered$/);
       await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
