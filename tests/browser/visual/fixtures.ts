@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { expect, type Page, test as base } from "@playwright/test";
+import {
+  expect,
+  type Locator,
+  type Page,
+  test as base,
+} from "@playwright/test";
 import type { ClientFrame, ServerFrame } from "@otk/protocol";
 import { finishState, TestState } from "../fixtures/test-state.ts";
 import { Controller } from "../fixtures/protocol.ts";
@@ -60,6 +65,22 @@ export async function settle(page: Page) {
     return absent;
   });
   expect(missing, "bundled font fallback").toEqual([]);
+}
+
+export function hiddenRequest(page: Page, kind: "permission" | "question") {
+  return page.getByRole("button", {
+    name: `Pending ${kind}: reopen`,
+    exact: true,
+  });
+}
+
+export async function hideRequest(dock: Locator, reopen: Locator) {
+  // D109: this captures the shipped Hide behavior before the collapsed frame
+  // replaces the legacy local-dismiss and reopen controls.
+  await dock.getByRole("button", { name: "Dismiss locally", exact: true })
+    .click();
+  await expect(dock).toBeHidden();
+  await expect(reopen).toBeVisible();
 }
 
 export function viewConversation(page: Page) {
