@@ -956,6 +956,10 @@ export default function Shell(
             approvals,
             reportFailure: fail,
             taskNavigation: navigation.taskNavigation.current,
+            taskMembers: (id) => {
+              const project = navigation.taskNavigation.follow();
+              return project ? resources.tabs(project).taskMembers(id) : [];
+            },
             revealMessage,
             observeIndex: resources.observeIndex,
             openProject,
