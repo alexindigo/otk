@@ -46,7 +46,7 @@ test("composer.reopen-text-clears-toolbar", {
   const reopen = dock.getByRole("button", {
     name: "Pending permission: reopen",
   });
-  await permission.getByRole("button", { name: "Dismiss locally" }).click();
+  await permission.getByRole("button", { name: "Hide", exact: true }).click();
   await expect(reopen).toBeVisible();
   const sidebar = page.locator(".otk-right-panel");
   // The reported frame is narrower than the persisted resize minimum.

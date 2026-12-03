@@ -1276,7 +1276,7 @@ export async function collections456(input: Inputs) {
         )
           .toHaveCount(1);
         await expect(
-          dock.getByRole("button", { name: "Dismiss locally", exact: true }),
+          dock.getByRole("button", { name: "Hide", exact: true }),
         )
           .toBeEnabled();
         await expectPrimaryBlocked(

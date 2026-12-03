@@ -91,7 +91,8 @@ function Request(
   },
 ) {
   const session = useSessionPorts();
-  const form = createQuestionForm(props.request, solidState, session?.requests);
+  const form = session.requests?.questionForm(props.request, solidState) ??
+    createQuestionForm(props.request, solidState);
   bindDirtyInput(() => ({
     dirty: form.state.drafts.some((draft) =>
       !!draft.own || draft.ownChosen || draft.picked.length > 0
@@ -172,12 +173,12 @@ function Request(
   const ports = useCommandPorts();
   const reject = ownedCommand(ports, {
     id: "question.reject",
-    title: "Reject question",
+    title: "Dismiss question",
     category: "Attention",
     enabled: () => !pending(),
     run: () => reply(undefined),
   });
-  // Escape leaves the answer field, then dismisses locally without replying.
+  // Escape leaves the answer field, then hides without replying.
   const close = ownedCommand(ports, {
     id: "question.close",
     title: "Close question layer",
@@ -189,7 +190,7 @@ function Request(
       ) {
         focusCurrent(true);
       } else if (props.onDismiss) props.onDismiss();
-      else return reject();
+      else return fold.set(false);
     },
   });
   const primary = createPrimaryAction<"answer" | "submit">({
@@ -408,9 +409,9 @@ function Request(
               class="otk-pill"
               hidden={pending()}
               onClick={() => void reject()}
-              {...tooltip("Question - skip it without answering.")}
+              {...tooltip("Dismiss - ends the agent's run")}
             >
-              Skip
+              Dismiss
             </button>
             <RequestDismiss onDismiss={props.onDismiss} />
             <div class="otk-question-send">

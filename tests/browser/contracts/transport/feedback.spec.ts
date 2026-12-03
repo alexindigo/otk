@@ -54,7 +54,7 @@ for (const kind of ["permission", "question"] as const) {
         ),
       ).toBe(0);
       await expect(
-        dock.getByRole("button", { name: "Dismiss locally", exact: true }),
+        dock.getByRole("button", { name: "Hide", exact: true }),
       ).toBeVisible();
       await expect(
         dock.getByRole("status").filter({

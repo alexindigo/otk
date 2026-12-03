@@ -49,7 +49,7 @@ export default function RequestDismiss(props: { onDismiss?: () => void }) {
         data-request-dismiss
         onClick={() => props.onDismiss?.()}
       >
-        Dismiss locally
+        Hide
       </button>
     </Show>
   );
