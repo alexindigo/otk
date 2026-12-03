@@ -22,6 +22,7 @@ import type {
   HistoryEntry,
   IndexEntry,
   ModelRef,
+  PermissionReply,
   PermissionRequest,
   Preferences,
   PromptPart,
@@ -74,6 +75,10 @@ export interface SessionPorts {
   permissionRecovery?(): Feedback | undefined;
   permissionVisible?(request: PermissionRequest): boolean;
   questions(): QuestionRequest[];
+  replyPermission?(input: PermissionReply): Promise<void>;
+  replyQuestion?(
+    input: { requestID: string; answers?: string[][] },
+  ): Promise<void>;
   questionResponse?(id: string): QuestionResponse | undefined;
   observeQuestionResponse?(listener: () => void): () => void;
   forms?(): readonly import("@otk/protocol").FormRequest[];

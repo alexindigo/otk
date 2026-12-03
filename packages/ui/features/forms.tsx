@@ -77,16 +77,30 @@ export function registerGlobalForms(
                           }
                           : {}),
                       }}
-                      onReply={(answer) =>
-                        shell.connection(server().id).rpc.call("form.reply", {
-                          requestID: request().id,
-                          answer,
-                        }).then(() => {})}
-                      onCancel={(message) =>
-                        shell.connection(server().id).rpc.call("form.cancel", {
-                          requestID: request().id,
-                          ...(message === undefined ? {} : { message }),
-                        }).then(() => {})}
+                      onReply={(answer) => {
+                        const { attention, rpc } = shell.connection(
+                          server().id,
+                        );
+                        return attention.dispatch(
+                          { kind: "form", requestID: request().id, answer },
+                          rpc,
+                          {
+                            presentation: "feature-owned",
+                          },
+                        );
+                      }}
+                      onCancel={(message) => {
+                        const { attention, rpc } = shell.connection(
+                          server().id,
+                        );
+                        return attention.dispatch(
+                          { kind: "form", requestID: request().id, message },
+                          rpc,
+                          {
+                            presentation: "feature-owned",
+                          },
+                        );
+                      }}
                     />
                   )}
                 </For>
@@ -139,19 +153,23 @@ export function registerFormTakeover(
                 failureTarget={target()}
                 onDirty={(value, text) => session.dirty("forms", value, text)}
                 onReply={(answer) =>
-                  session.rpc(
-                    "form.reply",
-                    { requestID: request().id, answer },
+                  session.requests!.dispatch(
+                    { kind: "form", requestID: request().id, answer },
+                    { call: session.rpc },
                     {
                       facts: { target: target() },
+                      presentation: "feature-owned",
                     },
-                  )
-                    .then(() => {})}
+                  )}
                 onCancel={(message) =>
-                  session.rpc("form.cancel", {
-                    requestID: request().id,
-                    ...(message !== undefined ? { message } : {}),
-                  }, { facts: { target: target() } }).then(() => {})}
+                  session.requests!.dispatch(
+                    { kind: "form", requestID: request().id, message },
+                    { call: session.rpc },
+                    {
+                      facts: { target: target() },
+                      presentation: "feature-owned",
+                    },
+                  )}
               />
             );
           }}

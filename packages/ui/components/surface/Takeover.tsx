@@ -4,7 +4,9 @@ import { type Element, Show } from "solid-js";
 import Surface, { SurfaceResponse } from "./Surface.tsx";
 import ContentSlot from "../ContentSlot.tsx";
 import { BoundDisclosure } from "../Disclosure.tsx";
-import type { DisclosureState } from "@otk/client";
+import type { DisclosureState, Feedback } from "@otk/client";
+import ComposerNotice from "../ComposerNotice.tsx";
+import OperationFeedback from "../OperationFeedback.tsx";
 
 /**
  * The composer-area surface for approvals and questions: same box as the
@@ -19,6 +21,8 @@ export default function Takeover(props: {
   triggerRef?(element: HTMLButtonElement): void;
   focusHome?(): void;
   notice?: () => Element;
+  responseFeedback?: Feedback;
+  responseControl?(control: { focus(): void }): void;
   children: Element;
 }): Element {
   const response = () => (
@@ -41,13 +45,27 @@ export default function Takeover(props: {
     return (
       <div
         ref={ref}
-        class={["otk-takeover", { "is-noticed": !!props.notice }]}
+        class={["otk-takeover", {
+          "is-noticed": !!(props.responseFeedback || props.notice),
+        }]}
         data-collapsed={open() ? "false" : "true"}
       >
-        <Show when={!!props.notice}>
+        <Show when={!!(props.responseFeedback || props.notice)}>
           {(_present) => (
             <div class="otk-takeover-notice">
-              <ContentSlot content={props.notice} />
+              <Show
+                when={props.responseFeedback}
+                fallback={<ContentSlot content={props.notice} />}
+              >
+                {(feedback) => (
+                  <ComposerNotice>
+                    <OperationFeedback
+                      feedback={feedback()}
+                      control={props.responseControl}
+                    />
+                  </ComposerNotice>
+                )}
+              </Show>
             </div>
           )}
         </Show>

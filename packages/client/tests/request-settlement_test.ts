@@ -11,7 +11,7 @@ import {
   RequestTracker,
   Rpc,
 } from "../mod.ts";
-import type { RequestControl } from "@otk/protocol";
+import type { FormRequest, RequestControl } from "@otk/protocol";
 
 function connection(terminal?: "succeeded" | "failed") {
   const sent: RequestControl[] = [];
@@ -52,6 +52,49 @@ const permission = {
   sessionID: "s",
   reply: "once",
 } as const;
+
+Deno.test("request owner dispatches both form actions and settles each captured draft", async function dispatchFormActions() {
+  const { rpc, tracker, requests } = connection("succeeded");
+  const owner = new RequestLifetimes();
+  const answer: FormRequest = {
+    id: "answer-form",
+    owner: { kind: "session", sessionID: "s" },
+    title: "Answer",
+    directory: "/fixture",
+    fields: [],
+  };
+  const decline: FormRequest = {
+    ...answer,
+    id: "decline-form",
+    owner: { kind: "location", directory: "/fixture" },
+  };
+  try {
+    for (const request of [answer, decline]) {
+      owner.receive({ op: "form.upsert", request });
+      owner.draft("form", request.id, "Retained draft");
+    }
+    await owner.dispatch({
+      kind: "form",
+      requestID: answer.id,
+      answer: { choice: "A" },
+    }, rpc);
+    await owner.dispatch({
+      kind: "form",
+      requestID: decline.id,
+      message: "Not now",
+    }, rpc);
+    assertEquals(requests().map(({ method, params }) => [method, params]), [
+      ["form.reply", { requestID: answer.id, answer: { choice: "A" } }],
+      ["form.cancel", { requestID: decline.id, message: "Not now" }],
+    ]);
+    for (const request of [answer, decline]) {
+      assertEquals(owner.get("form", request.id)?.state, "settled-locally");
+      assertEquals(owner.draft("form", request.id), undefined);
+    }
+  } finally {
+    tracker.stop();
+  }
+});
 
 Deno.test("conflict feedback during reserved cleanup observes the captured target without admitting native work", async () => {
   const { rpc, tracker, requests } = connection();

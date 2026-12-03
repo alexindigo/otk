@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { commandHints } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 import { bindFeedback } from "../state/feedback.ts";
-import { createPrimaryAction, requestIdle } from "@otk/client";
+import { createPrimaryAction, requestIdle, requestRefusal } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import "./PermissionDock.css" with { type: "text" };
@@ -40,6 +39,7 @@ import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import PermissionSummary from "./PermissionSummary.tsx";
 import RequestAge from "./RequestAge.tsx";
+import { bindRequestResponse } from "./request-response.ts";
 import type {
   SurfaceRegistry,
   TakeoverDefinition,
@@ -102,7 +102,9 @@ function PermissionTakeover(
           if (!current) return;
           session.requests!.dismiss("permission", current.id);
         })}
-        onReply={(input) => commands.run("permission.reply", input)}
+        onReply={(input) =>
+          session.replyPermission?.(input) ??
+            commands.run("permission.reply", input)}
       />
     </>
   );
@@ -132,11 +134,19 @@ function RequestDock(
         | string
         | undefined) ?? "",
     ),
-    [pending, setPending] = createSignal(false);
+    response = bindRequestResponse(
+      () => session.requests?.get("permission", props.request.id)?.response,
+      (listener) => session.requests?.subscribe(listener) ?? (() => {}),
+    );
+  const pending = () => response()?.state === "sending";
+  const feedbackPending = {
+    kind: "pending",
+    text: "Sending response...",
+  } as const;
   const report = useOperationReporter();
   let active = true,
     card!: HTMLElement,
-    pendingStatus!: HTMLDivElement,
+    pendingStatus: { focus(): void } | undefined,
     first: HTMLButtonElement | undefined;
   bindDirtyInput(
     () => ({ dirty: !!message(), text: message() }),
@@ -151,8 +161,8 @@ function RequestDock(
     (value) => {
       if (value.pending) {
         onSettled(() => {
-          if (props.focusNotice && value.feedback) props.focusNotice();
-          else pendingStatus?.focus();
+          if (pendingStatus) pendingStatus.focus();
+          else if (props.focusNotice && value.feedback) props.focusNotice();
         });
       }
     },
@@ -175,24 +185,17 @@ function RequestDock(
       reply,
       message: reply === "reject" ? message().trim() || undefined : undefined,
     };
-    setPending(true);
     feedback?.clear();
-    const settled = session?.requests?.settlement(
-      "permission",
-      props.request.id,
-    );
     try {
       await props.onReply(input);
-      settled?.();
       if (active) props.onDirty(false);
     } catch (error) {
+      if (response()?.state === "refused") return;
       if (feedback) feedback.fail(error);
       report(error, {
         actionLabel: "Sending permission response",
         target: session?.failureTarget?.(),
       });
-    } finally {
-      if (active) setPending(false);
     }
   };
   const primary = createPrimaryAction<PermissionReply["reply"]>({
@@ -303,6 +306,10 @@ function RequestDock(
     >
       <Takeover
         notice={props.notice}
+        responseFeedback={pending()
+          ? feedbackPending
+          : requestRefusal(response())}
+        responseControl={(control) => pendingStatus = control}
         title={() => (
           <TakeoverHeader
             request={props.request}
@@ -340,13 +347,6 @@ function RequestDock(
                 : hints.tooltip(answerCommand.commandId)}
               description={props.activity?.resume}
             />
-            <Show when={pending() && !(props.focusNotice && operation())}>
-              <FeedbackStatus
-                ref={(element) => pendingStatus = element}
-                focusable
-                feedback={{ kind: "pending", text: "Sending response..." }}
-              />
-            </Show>
             <Switch>
               <Match when={mode() === "normal"}>
                 <button
