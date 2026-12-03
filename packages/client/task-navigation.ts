@@ -3,15 +3,16 @@ import {
   entityKey,
   type EntityLamp,
   entityRequiresVisibility,
+  sessionAncestors,
   type SessionHierarchyNode,
   type TaskRecord,
 } from "@otk/protocol";
-import type { EntityStateStore } from "./entity-state.ts";
+import { type EntityStateStore, sessionEvidence } from "./entity-state.ts";
 import type { OpenedMark } from "./inbox.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
 import { sessionTitle } from "./session-title.ts";
 import { createState, type StateFactory } from "./state.ts";
-import type { TrailModel } from "./task-breadcrumbs.ts";
+import type { TrailCrumb, TrailModel } from "./task-breadcrumbs.ts";
 
 export type TaskLocation =
   & ProjectSelection
@@ -69,14 +70,70 @@ export interface PendingCreationTarget {
   readonly creationKey: string;
   readonly pendingID: PendingTaskMember["id"];
 }
+
+interface CrumbFace {
+  readonly title: string;
+  readonly lamp: EntityLamp;
+  readonly dependencies?: number;
+  readonly current: boolean;
+  readonly required: boolean;
+  readonly childOfPrevious: boolean;
+}
+
+export interface SessionCrumb extends CrumbFace {
+  readonly key: string;
+  readonly sessionID: string;
+  readonly depth: number;
+  readonly helper: boolean;
+  readonly activePath: boolean;
+  readonly kind: "member" | "ancestor" | "helper";
+  readonly actions: {
+    readonly sidecarId: string;
+    readonly directory: string;
+    readonly retry?: { attempt: number; message?: string; next?: number };
+  };
+}
+
+export interface WaitingCrumb extends CrumbFace {
+  readonly key: string;
+  readonly waiting: NonNullable<TaskMember["waiting"]>;
+}
+
+export type CrumbRowItem = SessionCrumb | WaitingCrumb;
+type UnlinkedCrumb = Omit<SessionCrumb, "childOfPrevious"> | WaitingCrumb;
+
+/** Link adjacent projected sessions, not the component or the selected path. */
+function linkCrumbRow(
+  items: readonly UnlinkedCrumb[],
+  parentOf: (id: string) => string | undefined,
+): CrumbRowItem[] {
+  return items.map((item, at) => {
+    if ("waiting" in item) return item;
+    const previous = items[at - 1];
+    return {
+      ...item,
+      childOfPrevious: !!previous && "sessionID" in previous &&
+        parentOf(item.sessionID) === previous.sessionID,
+    };
+  });
+}
+
 export interface TaskNavigationView {
   task?: TaskRecord;
+  crumbs: readonly CrumbRowItem[];
+  visibleCrumbs(keys: readonly string[]): readonly CrumbRowItem[];
   members: readonly TaskMember[];
   /** The position at which to render the active ancestry or creation. */
   selected?: string;
   follow?: TaskLocation;
   pending?: PendingTaskMember;
 }
+
+export const emptyTaskNavigation: TaskNavigationView = {
+  members: [],
+  crumbs: [],
+  visibleCrumbs: () => [],
+};
 export interface TaskNavigation {
   /** Task chrome supplies the D67 path owned by its tabs model. */
   current(activePath?: TrailModel["path"]): TaskNavigationView;
@@ -96,7 +153,12 @@ export function createTaskNavigation(
   factory: StateFactory = createState,
   sources?: {
     entry(project: ProjectSelection, id: string):
-      | { title: string; hierarchy?: Pick<SessionHierarchyNode, "rootID"> }
+      | {
+        title: string;
+        parentID?: string;
+        directory?: string;
+        hierarchy?: Pick<SessionHierarchyNode, "rootID">;
+      }
       | undefined;
     entities(project: ProjectSelection): EntityStateStore;
     opened?(project: ProjectSelection): ReadonlyMap<string, OpenedMark>;
@@ -145,25 +207,19 @@ export function createTaskNavigation(
         },
       }]
       : [];
-    if (location?.kind !== "task") {
-      return {
-        members: pendingRow,
-        selected: selected?.id,
-        follow: location,
-        pending,
-      };
+    if (!location || location.kind === "task" && !task) {
+      return { ...emptyTaskNavigation, follow: location };
     }
-    if (!task) return { members: [], follow: location };
     const entry = (id: string) => sources?.entry(location, id);
     const entities = sources?.entities(location);
     const stale = entities?.isStale;
     const routeID = location.member;
     const activeRoot = routeID &&
-      (task.sessions.includes(routeID)
+      (task?.sessions.includes(routeID)
         ? routeID
         : entry(routeID)?.hierarchy?.rootID);
     const rooted = new Map<string, (OpenedMark & { id: string })[]>(
-      task.sessions.map((id) => [id, []]),
+      task?.sessions.map((id) => [id, []]),
     );
     const opened = sources?.opened?.(location) ?? new Map(
       [...entities?.values() ?? []].flatMap((value) =>
@@ -172,9 +228,11 @@ export function createTaskNavigation(
           : []
       ),
     );
-    const pathSlot = activePath[0]?.id;
-    // Reserve one slot in the active family for the visible D67 path.
-    const onPath = new Set(activePath.map(({ id }) => id));
+    const path = task
+      ? activePath.filter(({ id }) => id === routeID || opened.has(id))
+      : activePath;
+    const pathSlot = path[0]?.id;
+    const onPath = new Set(path.map(({ id }) => id));
     for (const [id, mark] of opened) {
       if (onPath.has(id)) continue;
       const owner = rooted.has(id) ? id : entry(id)?.hierarchy?.rootID;
@@ -192,8 +250,34 @@ export function createTaskNavigation(
         required: entityRequiresVisibility(entity),
       };
     };
-    const members = task.sessions.flatMap((anchor) => {
-      const slot = anchor === activeRoot ? pathSlot : undefined;
+    const parents = new Map<string, string | undefined>();
+    const session = (id: string, pathItem?: TrailCrumb): UnlinkedCrumb => {
+      const metadata = entry(id);
+      const key = entityKey("session", id);
+      const { title, lamp, dependencies, required } = member(id);
+      parents.set(id, metadata?.parentID);
+      return {
+        key: id,
+        sessionID: id,
+        title,
+        lamp,
+        dependencies,
+        required: !!pathItem || required,
+        current: id === routeID && !selected,
+        depth: pathItem?.depth ??
+          sessionAncestors(id, (key) => ({ parentID: entry(key)?.parentID }))
+            .length,
+        helper: pathItem?.helper ?? !!metadata?.parentID,
+        kind: pathItem?.kind ?? (metadata?.parentID ? "helper" : "member"),
+        activePath: !!pathItem,
+        actions: {
+          sidecarId: location.sidecarId,
+          directory: metadata?.directory ?? location.directory,
+          retry: entities && sessionEvidence(entities, key)?.retry,
+        },
+      };
+    };
+    const sessions = task?.sessions.flatMap((anchor) => {
       const rest = rooted.get(anchor)!.sort((a, b) =>
         Number(b.id === anchor) - Number(a.id === anchor) ||
         (a.pendingOrder ?? 0) - (b.pendingOrder ?? 0) ||
@@ -201,12 +285,54 @@ export function createTaskNavigation(
         (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
       );
       return [
-        ...(slot ? [member(slot)] : []),
-        ...rest.map(({ id }) => member(id)),
+        ...(anchor === activeRoot
+          ? path.map((item) => session(item.id, item))
+          : []),
+        ...rest.map(({ id }) => session(id)),
       ];
-    });
+    }) ?? path.map((item) => session(item.id, item));
+    const rows = [
+      ...sessions,
+      ...pendingRow.map(({ id, waiting, title, lamp }): WaitingCrumb => ({
+        key: id,
+        title,
+        lamp,
+        required: true,
+        current: id === selected?.id,
+        childOfPrevious: false,
+        waiting: waiting!,
+      })),
+    ];
+    const parentOf = (id: string) => parents.get(id);
+    const crumbs = linkCrumbRow(rows, parentOf);
+    // Compatibility for the old renderer until it switches to the flat list.
+    const members = task
+      ? sessions.flatMap((row): TaskMember[] => {
+        if (
+          !("sessionID" in row) || row.activePath && row.sessionID !== pathSlot
+        ) {
+          return [];
+        }
+        const { sessionID: id, title, lamp, dependencies } = row;
+        return [{
+          id,
+          title,
+          lamp,
+          dependencies,
+          required: member(id).required,
+        }];
+      })
+      : [];
     return {
       task,
+      crumbs,
+      visibleCrumbs(keys) {
+        const visible = new Set(keys);
+        return linkCrumbRow(
+          rows.filter((row) => visible.has(row.key)),
+          parentOf,
+        );
+      },
       members: [...members, ...pendingRow],
       selected: selected?.id ??
         (activeRoot && rooted.has(activeRoot) ? pathSlot : undefined),

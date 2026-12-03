@@ -258,19 +258,21 @@ Deno.test("D85/D103: Open, Close and visible ancestry ignore session kind", asyn
     taskNavigation,
   );
   const current = named(source, "current");
-  // Roots order and group the already-visible members; never seed the row.
-  const members = [...nodes(current)].find((node) =>
-    node.type === "VariableDeclarator" && property(node.id) === "members"
+  // Roots order the publication, never seed it. Only the filtered ancestry
+  // and the opened inventory can feed the session row builder.
+  const sessions = [...nodes(current)].find((node) =>
+    node.type === "VariableDeclarator" && property(node.id) === "sessions"
   );
-  assert(members);
-  const emitted = [...nodes(members)].filter((node) =>
-    node.type === "CallExpression" && property(node.callee) === "member"
+  assert(sessions);
+  const emitted = [...nodes(sessions)].filter((node) =>
+    node.type === "CallExpression" && property(node.callee) === "session"
   );
   assertEquals(
     emitted.map((call) =>
-      call.type === "CallExpression" && property(call.arguments[0])
+      call.type === "CallExpression" &&
+      source.text.slice(call.arguments[0].start!, call.arguments[0].end!)
     ),
-    ["slot", "id"],
+    ["item.id", "id", "item.id"],
   );
 });
 
