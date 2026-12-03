@@ -136,6 +136,14 @@ test("attention.question-keyboard-multi-custom-confirm-and-real-rejection", {
   );
   await expect(page.locator(".otk-prompt")).toBeHidden();
   await tabs.first().click();
+  // A native session update changes the header text without leaving the question.
+  await state.product("session.rename", {
+    sessionID: session.id,
+    title: "Questions updated",
+  });
+  await expect(page.locator(".otk-question-dock .otk-takeover-where"))
+    .toContainText("Questions updated");
+  await expect(tabs.first()).toBeFocused();
   await page.keyboard.press("1");
   await expect(active.locator("button").first()).toHaveAttribute(
     "aria-pressed",

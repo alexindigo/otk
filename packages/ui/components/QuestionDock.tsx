@@ -21,7 +21,6 @@ import type { QuestionRequest } from "@otk/protocol";
 import { createQuestionForm, requestDisclosureIdentity } from "@otk/client";
 import { useDisclosure } from "./Disclosure.tsx";
 import { solidState } from "../state/binding.ts";
-import TakeoverHeader from "./TakeoverHeader.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import { useSessionPorts } from "../registries/session.tsx";
@@ -352,6 +351,7 @@ function Request(
       onKeyDown={onKey}
     >
       <Takeover
+        request={props.request}
         notice={props.notice}
         responseFeedback={feedback()}
         responseControl={(control) => noticeControl = control}
@@ -369,42 +369,38 @@ function Request(
             </Show>
           </p>
         )}
-        title={(trigger) => (
-          <TakeoverHeader
-            request={props.request}
-            entityKey={`session:${props.request.sessionID}`}
-            title="The agent asks"
-            where={props.where}
-            topic={
-              <Show
-                when={form.hasReview && !pending()}
-                fallback={
-                  <span
-                    class="otk-question-topic otk-control-label"
-                    title={topic()}
-                  >
-                    {topic()}
-                  </span>
-                }
+        heading={() => ({
+          entityKey: `session:${props.request.sessionID}`,
+          title: "The agent asks",
+          where: props.where,
+          childTitle: props.childTitle,
+        })}
+        topic={
+          <Show
+            when={form.hasReview && !pending()}
+            fallback={
+              <span
+                class="otk-question-topic otk-control-label"
+                title={topic()}
               >
-                <TabStrip
-                  variant="steps"
-                  compact
-                  label="Questions"
-                  tooltip={(tab) =>
-                    tab.label === "Review"
-                      ? "Answer review - show your answers before sending them."
-                      : `Question ${tab.label} - show this question and its answer choices.`}
-                  tabs={tabs}
-                  selected={step()}
-                  onSelect={goTo}
-                />
-              </Show>
+                {topic()}
+              </span>
             }
-            childTitle={props.childTitle}
-            trigger={trigger}
-          />
-        )}
+          >
+            <TabStrip
+              variant="steps"
+              compact
+              label="Questions"
+              tooltip={(tab) =>
+                tab.label === "Review"
+                  ? "Answer review - show your answers before sending them."
+                  : `Question ${tab.label} - show this question and its answer choices.`}
+              tabs={tabs}
+              selected={step()}
+              onSelect={goTo}
+            />
+          </Show>
+        }
         actions={() => (
           <div class="otk-question-actions">
             <button

@@ -4,16 +4,20 @@ import { type Element, Show } from "solid-js";
 import Surface, { SurfaceResponse } from "./Surface.tsx";
 import ContentSlot from "../ContentSlot.tsx";
 import { BoundDisclosure } from "../Disclosure.tsx";
-import type { DisclosureState, Feedback } from "@otk/client";
+import type { AttentionRequest, DisclosureState, Feedback } from "@otk/client";
 import ComposerNotice from "../ComposerNotice.tsx";
 import OperationFeedback from "../OperationFeedback.tsx";
+import TakeoverHeader, { type TakeoverHeading } from "../TakeoverHeader.tsx";
 
 /**
  * The composer-area surface for approvals and questions: same box as the
  * composer. Collapsed, it keeps only its title and a one-line body.
  */
 export default function Takeover(props: {
-  title(trigger?: Element): Element;
+  request: AttentionRequest;
+  heading: () => TakeoverHeading;
+  /** Interactive heading content has a lifetime independent of heading text. */
+  topic?: Element;
   description?(open: () => boolean): Element;
   peek?: () => Element;
   actions?: () => Element;
@@ -40,7 +44,14 @@ export default function Takeover(props: {
     trigger?: () => Element,
     ref?: (element: HTMLElement) => void,
   ) => {
-    const heading = props.title(trigger?.());
+    const heading = (
+      <TakeoverHeader
+        request={props.request}
+        heading={props.heading()}
+        topic={props.topic}
+        trigger={trigger?.()}
+      />
+    );
     const description = props.description?.(open);
     return (
       <div
