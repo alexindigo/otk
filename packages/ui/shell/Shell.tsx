@@ -937,6 +937,7 @@ export default function Shell(
               fail,
             },
             inbox,
+            visibleCommands: resources.visibleCommands,
             approvals,
             reportFailure: fail,
             taskNavigation: navigation.taskNavigation.current,

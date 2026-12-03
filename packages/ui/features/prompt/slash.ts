@@ -6,6 +6,7 @@ import type {
 } from "../../registries/prompt.ts";
 import { createSignal } from "solid-js";
 import {
+  catalogReadFeedback,
   createHarnessCommands,
   type DraftSendCapture,
   type SendOutcome,
@@ -91,6 +92,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
       "sessionID",
     ],
     create: (ctx) => {
+      const catalog = ctx.directoryCatalog?.view("commands");
       const [revision, setRevision] = createSignal(0);
       ctx.mount(() =>
         ctx.commands.subscribe(() => setRevision((value) => value + 1))
@@ -138,6 +140,10 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
           refresh();
         },
         source: {
+          feedback: () => {
+            const feedback = catalogReadFeedback(catalog, "commands", ctx.fail);
+            return feedback ? [feedback] : [];
+          },
           revision: () =>
             `${revision()}:${
               ctx.directoryCatalog?.state.catalog?.revision ?? ""
@@ -146,9 +152,9 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
             const token = trigger(input, caret);
             return token?.kind === "slash" ? token : undefined;
           },
-          async options(token, signal) {
-            await ctx.directoryCatalog?.ready("commands");
-            if (signal?.aborted || !ctx.active()) return [];
+          options(token, signal) {
+            if (signal?.aborted || !ctx.active()) return Promise.resolve([]);
+            void catalog?.settle().catch(ctx.fail);
             refresh();
             // A registered spelling owns its token even when it cannot run.
             // No completion leaves refusal and draft custody to typed submit.
@@ -156,7 +162,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
             try {
               exact = ctx.commands.resolveSlash(token.query);
             } catch {
-              return []; // Typed submit reports ambiguity through the hub.
+              return Promise.resolve([]); // Typed submit reports ambiguity through the hub.
             }
             const available = ctx.commands.availableCommands().filter((cmd) =>
               exact === undefined || cmd.id === exact
@@ -166,10 +172,10 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
               aliases: [...cmd.aliases ?? [], cmd.id],
               source: cmd.source ?? "builtin" as const,
             }));
-            return commandOptions(
+            return Promise.resolve(commandOptions(
               available,
               exact === undefined ? token.query : "",
-            );
+            ));
           },
           select(token, option) {
             const command = option.command;
