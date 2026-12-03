@@ -41,10 +41,15 @@ export interface PanelDefinition {
   capability?: CapabilityName;
   component(): Element;
 }
+export interface TakeoverPorts {
+  notice?: () => Element;
+  focusNotice?(): void;
+  opened?(home: () => HTMLElement | undefined): void;
+}
 export interface TakeoverDefinition {
   id: string;
   capability: CapabilityName;
-  component(props?: { notice?: () => Element; focusNotice?(): void }): Element;
+  component(props?: TakeoverPorts): Element;
   active?(session: SessionPorts): boolean;
 }
 export interface GlobalSurfaceDefinition {

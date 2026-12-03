@@ -5,6 +5,16 @@ export type FocusOptions = globalThis.FocusOptions & { focusVisible?: boolean };
 export type FocusModality = "pointer" | "keyboard";
 export type SelectionFocusGroup = "project" | "tab" | "session" | "crumb";
 type FocusHome = () => { element: HTMLElement; toEnd(): void } | undefined;
+export type ComposerFocusEvent =
+  | "ready"
+  | "pick"
+  | "send"
+  | "attach-closed"
+  | "join"
+  | "takeover-closed"
+  | "terminal-add"
+  | "draft-edit"
+  | "explicit";
 
 export function canFocus(
   node: HTMLElement | null | undefined,
@@ -49,6 +59,15 @@ type SelectionItem = {
 export interface FocusOwner {
   modality(): FocusModality | undefined;
   home(target: FocusHome): () => void;
+  composer(event: ComposerFocusEvent, home?: FocusHome): void;
+  repaint(previous: HTMLElement, apply: () => void): void;
+  surfaceClosed(
+    origin: HTMLElement | null | undefined,
+    fallback: boolean,
+    options?: FocusOptions,
+    releasedFocus?: boolean,
+  ): void;
+  takeoverOpened(home: () => HTMLElement | undefined): void;
   item(root: HTMLElement, item: SelectionItem): () => void;
   returnLease(focusVisible?: boolean): (
     target: HTMLElement | undefined,
@@ -65,6 +84,14 @@ export function createFocusOwner(): FocusOwner {
   let modality: FocusModality | undefined;
   let home: FocusHome | undefined;
   let revision = 0;
+  let interaction = 0;
+  let pending: {
+    event: ComposerFocusEvent | "navigation" | "window" | "surface";
+    home?: FocusHome;
+    revision: number;
+    interaction: number;
+    from: Element | null | undefined;
+  } | undefined;
   let previous: {
     control: WeakRef<HTMLElement>;
     root?: WeakRef<HTMLElement>;
@@ -97,9 +124,55 @@ export function createFocusOwner(): FocusOwner {
     doc?.getSelection()?.isCollapsed === false;
   const focusComposer = () => {
     const composer = home?.();
-    if (composer && focusControl(composer.element, { preventScroll: true })) {
-      composer.toEnd();
+    if (!composer) return false;
+    if (doc?.activeElement === composer.element) return true;
+    if (!focusControl(composer.element, { preventScroll: true })) return false;
+    composer.toEnd();
+    return true;
+  };
+  const foreground = () => doc?.hasFocus() && doc.visibilityState === "visible";
+  const tryComposer = () => {
+    const intent = pending;
+    if (!intent || !doc) return;
+    if (
+      intent.revision !== revision || intent.interaction !== interaction ||
+      (intent.home && intent.home !== home)
+    ) {
+      pending = undefined;
+      return;
     }
+    if (!foreground() || protectedFocus()) return;
+    const active = doc.activeElement;
+    if (active !== home?.()?.element && nativeTextField(active)) {
+      pending = undefined;
+      return;
+    }
+    const allowed = empty(active) || active === home?.()?.element ||
+      (intent.event === "navigation"
+        ? modality === "pointer" && !!find(active as HTMLElement)
+        : !["ready", "window"].includes(intent.event) &&
+          active === intent.from);
+    if (!allowed) {
+      pending = undefined;
+      return;
+    }
+    if (focusComposer()) pending = undefined;
+  };
+  const request = (
+    event: NonNullable<typeof pending>["event"],
+    target?: FocusHome,
+  ) => {
+    if (target && target !== home) return;
+    if (event !== "ready" || !pending) {
+      pending = {
+        event,
+        home: target,
+        revision,
+        interaction,
+        from: doc?.activeElement,
+      };
+    }
+    afterFocusLayout(tryComposer);
   };
   return {
     modality: () => modality,
@@ -107,7 +180,50 @@ export function createFocusOwner(): FocusOwner {
       home = target;
       return () => {
         if (home === target) home = undefined;
+        if (pending?.home === target) pending = undefined;
       };
+    },
+    composer: request,
+    repaint(prior, apply) {
+      if (doc?.activeElement !== prior) return;
+      const current = interaction, view = revision;
+      afterFocusLayout(() => {
+        const target = home?.();
+        if (
+          current !== interaction || view !== revision || !foreground() ||
+          protectedFocus() || !target || (!empty(doc?.activeElement) &&
+            doc?.activeElement !== target.element)
+        ) return;
+        if (focusControl(target.element, { preventScroll: true })) apply();
+      });
+    },
+    surfaceClosed(origin, fallback, options, releasedFocus) {
+      // Hiding a native popover can synchronously restore its own previously
+      // focused field. That is still the closing surface's handoff, not a
+      // newer independent text target.
+      // A palette-opened picker can also be open while the composer retains
+      // focus after the palette closes. Dismissing the picker still returns
+      // to its trigger; only independent editors veto the handoff.
+      const active = doc?.activeElement ?? null;
+      if (
+        !releasedFocus && nativeTextField(active) && active !== origin &&
+        active !== home?.()?.element
+      ) return;
+      if (!focusControl(origin, options) && fallback) request("surface");
+    },
+    takeoverOpened(target) {
+      const current = interaction, view = revision;
+      afterFocusLayout(() => {
+        if (
+          current !== interaction || view !== revision || !foreground() ||
+          protectedFocus()
+        ) return;
+        const active = doc?.activeElement;
+        if (
+          nativeTextField(active ?? null) && canFocus(active as HTMLElement)
+        ) return;
+        focusControl(target(), { preventScroll: true, focusVisible: false });
+      });
     },
     item(root: HTMLElement, item: SelectionItem) {
       items.set(root, item);
@@ -137,6 +253,7 @@ export function createFocusOwner(): FocusOwner {
     },
     navigationChanged() {
       const current = ++revision;
+      pending = undefined;
       // Resolve the live controls after the accepted selection has rendered.
       if (!doc) return;
       afterFocusChange(doc, (active) => {
@@ -148,9 +265,12 @@ export function createFocusOwner(): FocusOwner {
           : retired
           ? previous?.item
           : undefined;
-        if (
-          !item || (!retired && item.selected()) || nativeTextField(active)
-        ) return;
+        if (nativeTextField(active)) return;
+        if (!item || (modality !== "keyboard" && item.group !== "project")) {
+          request("navigation");
+          return;
+        }
+        if (!retired && item.selected()) return;
         const focusVisible = previous?.visible && modality !== "pointer";
         for (const candidate of items.values()) {
           if (
@@ -158,7 +278,7 @@ export function createFocusOwner(): FocusOwner {
             focusControl(candidate.home(), { focusVisible })
           ) return;
         }
-        focusComposer();
+        request("navigation");
       });
     },
     start(target: Document, hasSession?: () => boolean) {
@@ -172,6 +292,7 @@ export function createFocusOwner(): FocusOwner {
         frame = task = undefined;
       };
       const pointer = (event: PointerEvent) => {
+        interaction++;
         modality = "pointer";
         pressed = event.pointerId;
         cancelRestore();
@@ -183,7 +304,10 @@ export function createFocusOwner(): FocusOwner {
         if (
           !event.isComposing &&
           !["Alt", "Control", "Meta", "Shift"].includes(event.key)
-        ) modality = "keyboard";
+        ) {
+          interaction++;
+          modality = "keyboard";
+        }
       };
       const focusin = (event: FocusEvent) => {
         if (event.target instanceof HTMLElement && !empty(event.target)) {
@@ -211,7 +335,7 @@ export function createFocusOwner(): FocusOwner {
             return;
           }
         }
-        focusComposer();
+        request("window");
       };
       const reactivate = () => {
         cancelRestore();
@@ -244,6 +368,7 @@ export function createFocusOwner(): FocusOwner {
         window?.addEventListener("focus", reactivate);
         window?.addEventListener("blur", deactivate);
       }
+      if (pending) afterFocusLayout(tryComposer);
       return () => {
         target.removeEventListener("pointerdown", pointer, true);
         target.removeEventListener("keydown", keyboard, true);
@@ -256,6 +381,7 @@ export function createFocusOwner(): FocusOwner {
         deactivate();
         doc = undefined;
         previous = undefined;
+        pending = undefined;
         modality = undefined;
         revision++;
       };

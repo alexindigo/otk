@@ -316,7 +316,7 @@ isolatedTest.describe("native sends with held receipts", () => {
       );
       await send.click();
       await expect(stop).toBeEnabled();
-      await expect(send).toBeFocused();
+      await expect(input).toBeFocused();
       expect(await primarySlot(send)).toEqual(box);
       const stopBox = await primarySlot(stop);
       expect(stopBox.left + stopBox.width).toBeLessThan(box.left);
@@ -344,7 +344,7 @@ isolatedTest.describe("native sends with held receipts", () => {
         ).toBe(true);
       }
       await expect(stop).toBeEnabled();
-      await expect(send).toBeFocused();
+      await expect(input).toBeFocused();
       if (mode === "shell") await stop.click();
       frames.release();
       if (!held) {

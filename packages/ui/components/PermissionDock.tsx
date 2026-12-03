@@ -43,6 +43,7 @@ import RequestAge from "./RequestAge.tsx";
 import type {
   SurfaceRegistry,
   TakeoverDefinition,
+  TakeoverPorts,
 } from "../registries/shell.ts";
 export function registerPermissionTakeover(
   registry: SurfaceRegistry<TakeoverDefinition>,
@@ -65,8 +66,7 @@ function visiblePermissions(session: SessionPorts) {
   );
 }
 function PermissionTakeover(
-  props: { notice?: () => import("solid-js").Element; focusNotice?(): void } =
-    {},
+  props: TakeoverPorts = {},
 ) {
   const session = useSessionPorts(), { commands } = useCommandPorts();
   const request = () =>
@@ -80,6 +80,7 @@ function PermissionTakeover(
       <PermissionDock
         notice={props.notice}
         focusNotice={props.focusNotice}
+        opened={props.opened}
         request={request()}
         activity={requestIdle(
           session.entry(request()?.sessionID ?? "")?.timeUpdated,
@@ -112,6 +113,7 @@ function RequestDock(
     activity?: ReturnType<typeof requestIdle>;
     notice?: () => import("solid-js").Element;
     focusNotice?(): void;
+    opened?: TakeoverPorts["opened"];
     childTitle?: string;
     where?: string;
     onReply(input: PermissionReply): Promise<void>;
@@ -132,7 +134,10 @@ function RequestDock(
     ),
     [pending, setPending] = createSignal(false);
   const report = useOperationReporter();
-  let active = true, card!: HTMLElement, pendingStatus!: HTMLDivElement;
+  let active = true,
+    card!: HTMLElement,
+    pendingStatus!: HTMLDivElement,
+    first: HTMLButtonElement | undefined;
   bindDirtyInput(
     () => ({ dirty: !!message(), text: message() }),
     (dirty, text) => props.onDirty(dirty, text),
@@ -161,6 +166,7 @@ function RequestDock(
   onSettled(() => () => {
     active = false;
   });
+  onSettled(() => props.opened?.(() => first));
   const answer = async (reply: PermissionReply["reply"]) => {
     if (pending() || !primary.permitted()) return;
     const input: PermissionReply = {
@@ -312,6 +318,7 @@ function RequestDock(
         actions={() => (
           <div class="otk-permission-actions">
             <PrimaryAction
+              ref={(button) => first = button}
               state={primaryState()}
               // Rejection keeps its native form: the primary submits the
               // rejection message form; the form's submit handler answers.
@@ -453,6 +460,7 @@ export default function PermissionDock(
     activity?: ReturnType<typeof requestIdle>;
     notice?: () => import("solid-js").Element;
     focusNotice?(): void;
+    opened?: TakeoverPorts["opened"];
     childTitle?: string;
     where?: string;
     onReply(input: PermissionReply): Promise<void>;
@@ -469,6 +477,7 @@ export default function PermissionDock(
         <RequestDock
           notice={props.notice}
           focusNotice={props.focusNotice}
+          opened={props.opened}
           request={request()}
           activity={props.activity}
           childTitle={props.childTitle}

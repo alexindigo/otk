@@ -149,7 +149,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await send.click();
     const stop = composerStop(page);
     await expect(stop).toBeEnabled();
-    await expect(send).toBeFocused();
+    await expect(input).toBeFocused();
     expect(await primarySlot(send)).toEqual(emptyBox);
     const stopBox = await primarySlot(stop);
     expect(stopBox.top + stopBox.height / 2).toBeCloseTo(
