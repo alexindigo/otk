@@ -598,8 +598,16 @@ export async function visualCanonScenario(rich = false) {
                 if (executionConfigured) break;
                 // Like the step 17 board, make the tracked project explicitly
                 // run on Host while its parent program selects a template.
-                await client.rpc("projects.add", {
+                await client.rpc("projects.visit", {
                   directory: entry.directory,
+                  active: true,
+                });
+                // These scenes show a second native Discovered session, not
+                // the task created by the Add project workflow.
+                f.add({
+                  ...entry,
+                  id: "tstv1-canonical-discovered-second",
+                  title: "New session",
                 });
                 const order = client.frames.findLast((frame) =>
                   frame.t === "projects.order"
