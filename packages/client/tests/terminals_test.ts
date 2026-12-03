@@ -485,6 +485,34 @@ Deno.test("unexpected close backs off 1/2/4/8/10 seconds, reattaches every retai
   }
 });
 
+Deno.test("terminal list Retry preserves retained rows and reads only the same list", async () => {
+  const f = fixture(),
+    owner = new SessionTerminals(f.socket, f.conn, "tstv1-a");
+  try {
+    f.setList([info("1")]);
+    await owner.refresh();
+    f.setRead(() => Promise.reject(new Error("List refused")));
+    await owner.refresh();
+    const verdict = owner.state.read;
+    assert(verdict.tag === "failed" && verdict.cause.action);
+    assertEquals(verdict.value?.map((item) => item.id), ["1"]);
+    f.setRead(undefined);
+    f.setList([]);
+    await verdict.cause.action.run();
+    assertEquals(
+      f.calls.map(({ method, params }) => [method, params]),
+      Array.from(
+        { length: 3 },
+        () => ["terminal.list", { sessionID: "tstv1-a" }],
+      ),
+    );
+    assertEquals(owner.state.read.tag, "empty");
+  } finally {
+    owner.dispose();
+    f.socket.stop();
+  }
+});
+
 Deno.test("terminated and natural exit refresh lists without reattach; gone refreshes all sessions", async () => {
   const f = fixture(),
     owner = new SessionTerminals(f.socket, f.conn, "tstv1-a"),
@@ -710,7 +738,7 @@ Deno.test("list reads fence stale results, preserve last-good state on failure, 
     assertEquals(owner.state.list.map((v) => v.id), ["2"]);
     f.setRead(() => Promise.reject(new Error("offline")));
     await owner.refresh();
-    assert(owner.state.error);
+    assertEquals(owner.state.read.tag, "failed");
     assertEquals(owner.state.list.map((v) => v.id), ["2"]);
     f.setRead(undefined);
     const created = await owner.create(120, 40);

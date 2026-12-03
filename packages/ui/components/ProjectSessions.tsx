@@ -3,23 +3,16 @@ import { tooltip } from "./tooltip.ts";
 import { TreeNode } from "./Tree.tsx";
 import ChromeMeta, { MetaItem, SectionHeader } from "./ChromeMeta.tsx";
 import { BoundDisclosure } from "./Disclosure.tsx";
-import { solidState } from "../state/binding.ts";
 import { sessionSummary } from "@otk/client";
 import { useOperationReporter } from "../keyboard/context.tsx";
 import "./ProjectSessions.css" with { type: "text" };
 import ActionButton from "./ActionButton.tsx";
-import { type ServerResources, snapshotSessionContents } from "@otk/client";
 import SidebarRow, { SidebarFeedback, SidebarFrame } from "./SidebarRow.tsx";
 import OwnerIndicator from "./OwnerIndicator.tsx";
 import { ControlIcon } from "./ControlValue.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
-import {
-  createEffect,
-  createMemo,
-  createUniqueId,
-  onCleanup,
-  Show,
-} from "solid-js";
+import PaneState from "./PaneState.tsx";
+import { createMemo, createUniqueId, onCleanup, Show } from "solid-js";
 import VirtualList from "./VirtualList.tsx";
 import TitleEditor, { TitleFeedback } from "./TitleEditor.tsx";
 import type {
@@ -28,17 +21,14 @@ import type {
   SessionTreeTarget,
 } from "@otk/protocol";
 import {
-  createEntityStateStore,
-  createListInteraction,
-  createSessionTree,
   type Disclosures,
   type DisclosureState,
   type EntityStateStore,
   lamp,
-  type ListInteraction,
   type MergedEntry,
   type MergedMetadata,
   type ProjectSelection,
+  type ReadState,
   type Selection,
   SESSION_TREE_DISCLOSURES,
   type SessionListRow,
@@ -72,7 +62,7 @@ import { ADD_TO_TASK, AddToTaskIcon } from "./TaskPicker.tsx";
 export interface ProjectSessionsProps {
   disclosure: Disclosures;
   entries?: readonly MergedEntry[];
-  rows?(query: string): SessionListRow[];
+  rows: SessionListRow[];
   onRows?(keys: readonly string[], query: string): void;
   progress?: { busy: boolean; announcement: string };
   metadata?(id: string): MergedMetadata | undefined;
@@ -83,18 +73,23 @@ export interface ProjectSessionsProps {
     >,
   ): import("@otk/client").ExecutionIndicator | undefined;
   entry?(id: string): IndexEntry | undefined;
-  interaction?: ListInteraction;
+  query: string;
+  onSearch(value: string): void;
+  position?: { scrollTop: number; anchor?: import("@otk/client").WindowAnchor };
+  onPosition?(position: NonNullable<ProjectSessionsProps["position"]>): void;
   holdOrder?(): () => void;
   project?: ProjectSelection;
   now?: number;
-  collection?(query: string): ReturnType<ServerResources["sessionCollection"]>;
+  state: ReadState<SessionListRow[]>;
+  loadingText?: string;
+  discoveredLamp?: import("@otk/protocol").EntityLamp;
   selected?: Selection;
   rename?: SessionRename;
   showCost?: boolean;
   cost?(sessionID: string): number | undefined;
   connected(id: string): boolean;
   inbox(id: string): InboxSnapshot;
-  entities?(id: string): EntityStateStore;
+  entities(id: string): EntityStateStore;
   onOpen(entry: Pick<MergedEntry, "id" | "sidecarId">): void | Promise<unknown>;
   onCreate(project: ProjectSelection): void | Promise<unknown>;
   page?: boolean;
@@ -103,31 +98,8 @@ export interface ProjectSessionsProps {
 export default function ProjectSessions(
   props: ProjectSessionsProps,
 ): import("solid-js").Element {
-  const local = createListInteraction(solidState);
-  const interaction = () => props.interaction ?? local;
-  const query = () => interaction().query;
-  const standalone = createEntityStateStore({
-    read: () =>
-      props.project ? props.inbox(props.project.sidecarId).entities : undefined,
-    factory: solidState,
-  });
-  onCleanup(() => standalone.stop());
-  const entities = () =>
-    props.entities?.(props.project!.sidecarId) ?? standalone;
-  createEffect(
-    () =>
-      [
-        props.project
-          ? props.inbox(props.project.sidecarId).entities
-          : undefined,
-        props.project ? props.connected(props.project.sidecarId) : false,
-      ] as const,
-    ([, connected]) => {
-      if (!props.project || props.entities) return;
-      standalone.stale(!connected);
-      standalone.observe("all", "historical");
-    },
-  );
+  const query = () => props.query;
+  const entities = () => props.entities(props.project!.sidecarId);
   const orderInput = orderInteraction(() => props.holdOrder?.() ?? (() => {}));
   const report = useOperationReporter();
   let visibleKeys: readonly string[] = [];
@@ -173,34 +145,18 @@ export default function ProjectSessions(
       report(cause, { actionLabel: "Opening session", target })
     );
   };
-  const hierarchy = createSessionTree();
-  const collection = createMemo(() => props.collection?.(query()));
-  const discovered = createMemo(() =>
-    props.page ? collection()?.discovered : undefined
-  );
-  const state = () =>
-    (props.page ? discovered()?.state : collection()?.state) ??
-      snapshotSessionContents(props.entries, allRows());
-  const busy = () => state() === "loading" || !!collection()?.progress.busy;
+  const state = () => props.state.tag;
+  const busy = () => state() === "loading";
+  const failed = () => {
+    const read = props.state;
+    return read.tag === "failed" ? read.cause : undefined;
+  };
   const bind = ({ kind, sidecarId: scope, id }: SessionTreeTarget) =>
     props.disclosure.bind(SESSION_TREE_DISCLOSURES[kind], { scope, id });
-  const allRows = createMemo(() => {
-    const answer = collection();
-    if (answer) return props.page ? discovered()!.rows : answer.rows;
-    const project = props.project;
-    return project && (props.entries || props.rows)
-      ? props.rows?.(query()) ?? hierarchy.rows(
-        (props.entries ?? []).filter((e) => e.sidecarId === project.sidecarId),
-        props.inbox(project.sidecarId).tasks,
-        project.directory,
-        query(),
-      )
-      : [];
-  });
   const tree = createMemo(() => {
     const bindings = new Map<string, DisclosureState>();
     const rows = props.project
-      ? sessionTreeView(allRows(), props.project, (item) => {
+      ? sessionTreeView(props.rows, props.project, (item) => {
         const disclosure = bind(item.target);
         bindings.set(item.key, disclosure);
         return disclosure.open();
@@ -513,7 +469,7 @@ export default function ProjectSessions(
       <Show
         when={props.project}
         fallback={
-          <p class="otk-muted">Choose a project to browse its sessions.</p>
+          <PaneState message="Choose a project to browse its sessions." />
         }
       >
         <Show when={props.page}>
@@ -537,7 +493,7 @@ export default function ProjectSessions(
               value={query()}
               onInput={(event) => {
                 const value = event.currentTarget.value;
-                interaction().search(value);
+                props.onSearch(value);
                 props.onRows?.(visibleKeys, value);
               }}
             />
@@ -557,12 +513,13 @@ export default function ProjectSessions(
           </Show>
         </div>
         <div class="otk-project-session-content">
-          {/* Loading drops query membership, not the existing rename row. */}
-          <Show when={state() !== "loading" || renameKey() !== undefined}>
+          <Show
+            when={!busy() || keys().length > 0 || renameKey() !== undefined}
+          >
             <VirtualList
               class="otk-project-session-tree otk-sidebar-list"
               label="Task groups and sessions"
-              keys={state() === "loading" ? [] : keys()}
+              keys={keys()}
               onRange={(keys) => {
                 visibleKeys = keys;
                 props.onRows?.(keys, query());
@@ -572,7 +529,7 @@ export default function ProjectSessions(
                 class: "otk-sidebar-row-grid",
               }]}
               role={(key) => byKey().get(key)?.row.kind ?? "session"}
-              position={props.interaction}
+              position={props.position}
               itemAttributes={(key) => {
                 const row = byKey().get(key)?.row;
                 return row?.kind === "session"
@@ -580,7 +537,7 @@ export default function ProjectSessions(
                   : { role: "presentation" };
               }}
               onPosition={(position) => {
-                props.interaction?.position(position);
+                props.onPosition?.(position);
               }}
               pinned={renameKey() === undefined ? [] : [renameKey()!]}
               render={(key) => {
@@ -594,7 +551,7 @@ export default function ProjectSessions(
                     ? entityKey("task", taskEntityID("task", group))
                     : undefined;
                   const status = () => lamp(entities(), taskKey);
-                  const foundLamp = () => collection()?.discoveredLamp;
+                  const foundLamp = () => props.discoveredLamp;
                   const timer = () =>
                     taskKey && props.now !== undefined
                       ? sidebarTimer(
@@ -650,18 +607,35 @@ export default function ProjectSessions(
               }}
             />
           </Show>
-          <Show when={state() === "empty" && !!query().trim()}>
-            <p class="otk-project-session-empty otk-muted">
-              No matching sessions
-            </p>
+          <Show when={failed()}>
+            {(feedback) => (
+              <PaneState
+                placement="flow"
+                class="otk-project-session-empty"
+                feedback={feedback()}
+              />
+            )}
+          </Show>
+          <Show when={state() === "empty" || state() === "unsupported"}>
+            <PaneState placement="flow" class="otk-project-session-empty">
+              <p class="otk-muted">
+                {state() === "unsupported"
+                  ? "This server can't list sessions"
+                  : query().trim()
+                  ? "No matching sessions"
+                  : "No sessions yet"}
+              </p>
+            </PaneState>
           </Show>
         </div>
         <div class="otk-session-loading-slot">
           <Show when={busy()}>
-            <ProgressStatus
-              class="otk-session-loading-row"
-              text={collection()?.progress.text || "Loading sessions..."}
-            />
+            <PaneState placement="flow">
+              <ProgressStatus
+                class="otk-session-loading-row"
+                text={props.loadingText || "Loading sessions..."}
+              />
+            </PaneState>
           </Show>
         </div>
       </Show>

@@ -185,7 +185,7 @@ function fixture() {
   };
 }
 
-Deno.test("background archive: group and notice Retry share retained capture and publish the same outcome", async () => {
+Deno.test("background archive: copy Retry preserves the captured draft separately from native Retry", async () => {
   const f = fixture();
   f.quota();
   f.held.resolve();
@@ -203,6 +203,8 @@ Deno.test("background archive: group and notice Retry share retained capture and
     errorFeedback(f.history.state.error)?.diagnosticID,
   );
   await f.revertOwner.retry();
+  assertEquals(retries, 0, "Archive failure is not a native mutation failure");
+  await f.history.retryCopy().catch((cause) => f.history.fail(cause));
   assertEquals(retries, 1);
   assertEquals(f.revertOwner.state.phase, "failed");
   assertEquals(

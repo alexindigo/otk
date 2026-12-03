@@ -56,6 +56,7 @@ export default function RevertGroup(props: {
   failure?: FailurePresentation;
   failureStatus?: string;
   recoverCopy?: boolean;
+  onSaveCopy?(): Promise<void>;
   onOpenCopy?(): void;
   onOpenChild(id: string): void;
 }): Element {
@@ -173,29 +174,26 @@ export default function RevertGroup(props: {
                 run: () => props.onOpenCopy?.(),
               }]
               : []),
-            ...(props.state.phase === "staged" && props.state.copyRemoved
+            ...(props.state.phase === "staged" && props.state.copyRemoved &&
+                props.onSaveCopy
               ? [{
                 key: "save",
                 label: "Save copy",
                 title:
                   "Original messages - save a separate copy before continuing.",
-                run: () => {
-                  void props.owner?.retry();
-                },
+                run: props.onSaveCopy,
               }]
               : []),
             ...(props.recoverCopy && props.history
               ? branchCopyRecoveryActions(props.history)
-              : props.state.phase === "failed" && props.state.record &&
-                  props.owner
+              : []),
+            ...(props.state.retryMutation
               ? [{
                 key: "retry",
                 label: "Retry",
                 title:
                   "Failed revert operation - retry the operation named here.",
-                run: () => {
-                  void props.owner?.retry();
-                },
+                run: props.state.retryMutation,
               }]
               : []),
             ...(!pending() && props.owner
@@ -334,9 +332,10 @@ export function RevertConfirmation(props: { owner: SessionRevert }): Element {
           )}
           class="otk-pill"
           type="button"
-          onClick={() => void props.owner.confirm()}
+          onClick={() =>
+            void (props.owner.state.retryMutation ?? props.owner.confirm)()}
         >
-          Confirm revert
+          {props.owner.state.retryMutation ? "Retry" : "Confirm revert"}
         </button>
         <button
           {...tooltip("Revert review - close without reverting any messages.")}

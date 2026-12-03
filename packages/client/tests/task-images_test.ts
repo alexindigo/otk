@@ -35,9 +35,6 @@ Deno.test("Task images order, page, step and dispose through one owner", async (
         })),
       );
     },
-    reportFailure(error) {
-      throw error;
-    },
   });
   let latest!: AbortSignal;
   await model.load([
@@ -79,9 +76,6 @@ Deno.test("Task image source and file-name intents retire stale reads and remain
       new Promise<[]>((resolve) =>
         requests.push({ ...query, signal, resolve })
       ),
-    reportFailure(error) {
-      throw error;
-    },
   });
   const member: TaskMember = {
     id: "one",
@@ -107,27 +101,28 @@ Deno.test("Task image source and file-name intents retire stale reads and remain
 });
 
 Deno.test("Task image failed page cannot skip unseen images in dialog order", async () => {
-  const failure = new Error("Unavailable"), failures: unknown[] = [];
+  const retryCursors: unknown[] = [];
   const model = createTaskImages({
-    read: (query) =>
-      query.sessions[0].before
-        ? Promise.reject(failure)
-        : Promise.resolve(query.sessions.map(({ id }) => ({
-          id,
-          count: 2,
-          complete: true,
-          next: [1, "m", "file:0"],
-          items: [{
-            messageID: "m",
-            partID: "file:0",
-            source: "attached",
-            name: "p.png",
-            mime: "image/png",
-            created: 1,
-          }],
-        }))),
-    reportFailure(error) {
-      failures.push(error);
+    read: (query) => {
+      const cursor = query.sessions[0].before;
+      if (cursor) {
+        retryCursors.push(structuredClone(query));
+        return Promise.reject(new Error("Unavailable"));
+      }
+      return Promise.resolve(query.sessions.map(({ id }) => ({
+        id,
+        count: 2,
+        complete: true,
+        next: [1, "m", "file:0"],
+        items: [{
+          messageID: "m",
+          partID: "file:0",
+          source: "attached",
+          name: "p.png",
+          mime: "image/png",
+          created: 1,
+        }],
+      })));
     },
   });
   await model.load(
@@ -141,6 +136,11 @@ Deno.test("Task image failed page cannot skip unseen images in dialog order", as
   model.select(model.sequence()[0]);
   await model.step(1);
   assertEquals(model.state.selected?.group.id, "a");
-  assertEquals(failures, [failure]);
+  const group = model.groups().find(({ id }) => id === "a");
+  const paging = group?.paging;
+  assertEquals(paging?.tag, "failed");
+  if (paging?.tag === "failed") paging.cause.action!.run();
+  assertEquals(retryCursors.length, 2);
+  assertEquals(retryCursors[0], retryCursors[1]);
   model.dispose();
 });

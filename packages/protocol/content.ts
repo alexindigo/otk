@@ -3,6 +3,7 @@ import type { SessionErrorState } from "./errors.ts";
 import type { PublicFailure } from "./requests.ts";
 import type { HistoryEntry } from "./history.ts";
 import type { StreamStamp } from "./transcript.ts";
+import type { TaskImageRef } from "./task-images.ts";
 /** A concrete hex colour or a semantic role, resolved by the consumer's theme. */
 export type AgentColor = `#${string}` | "accent" | "secondary";
 export interface ModelRef {
@@ -36,7 +37,7 @@ export type Inline =
   | { i: "strong" | "em" | "del"; inline: Inline[] }
   | { i: "code"; text: string }
   | { i: "link"; href: string; inline: Inline[] }
-  | { i: "image"; src: string; alt: string }
+  | { i: "image"; src: string; alt: string; picture?: TaskImageRef }
   | { i: "break" };
 export type Block =
   | { b: "paragraph"; inline: Inline[] }
@@ -267,6 +268,8 @@ export interface PartKinds {
     mime: string;
     /** Original display source, when supplied by the backend. */
     url?: string;
+    /** The attachment the originating session's image reader can resolve. */
+    picture?: TaskImageRef;
     path?: string;
     range?: { start: number; end: number };
   };

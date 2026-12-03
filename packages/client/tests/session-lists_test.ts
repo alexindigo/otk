@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import { Rpc } from "@otk/client";
 import type {
   IntentIdentity,
@@ -7,6 +7,56 @@ import type {
   SessionListPage,
 } from "@otk/protocol";
 import { createSessionLists } from "../session-lists.ts";
+
+Deno.test("session ancestry failure retains visible rows and retries the failed parent", async () => {
+  const rpc = new Rpc(() => {});
+  const reads: unknown[] = [];
+  const input = { directory: "/project", limit: 12 };
+  let refused = true;
+  rpc.call = (method, params, options) => {
+    reads.push([method, params]);
+    if (method === "session.get") {
+      return (refused
+        ? Promise.reject(new Error("parent refused"))
+        : Promise.resolve({
+          id: "parent",
+          directory: "/project",
+          title: "Parent",
+          time: { created: 1 },
+        })) as never;
+    }
+    return Promise.resolve({
+      items: [{ id: "child", directory: "/project", parentID: "parent" }],
+      older: null,
+      load: {
+        id: (options as { intent: IntentIdentity }).intent.key,
+        scope: { kind: "project-sessions", directory: input.directory },
+        boundary: { kind: "page", limit: 12 },
+        generation: "fixture",
+        revision: 1,
+        state: "complete",
+      },
+    }) as never;
+  };
+  const owner = createSessionLists(rpc, () => 1);
+  try {
+    const list = owner.get(input);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const failure = list.readout;
+    assert(failure.tag === "failed" && failure.cause.action);
+    assertEquals(failure.value?.map((item) => item.id), ["child"]);
+    refused = false;
+    await failure.cause.action.run();
+    assertEquals(
+      reads.slice(1),
+      Array.from({ length: 2 }, () => ["session.get", { sessionID: "parent" }]),
+    );
+    assertEquals(list.readout.tag, "ready");
+    assertEquals(list.structures.map((item) => item.id), ["child", "parent"]);
+  } finally {
+    owner.stop();
+  }
+});
 
 Deno.test("@sessions paging demand follows projected order, not native activity order", async () => {
   const rpc = new Rpc(() => {});

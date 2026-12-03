@@ -389,6 +389,10 @@ export default function SessionView(props: {
           : undefined}
         warning={props.branchHistory?.preservationWarning()}
         recoverCopy={rollbackPresentation().recordRecovery}
+        onSaveCopy={props.branchHistory && (() =>
+          props.branchHistory!.retryCopy().catch(() => {
+            // Branch history publishes the outcome for placement.
+          }))}
         onOpenCopy={props.branchHistory && rollbackState().record
           ? () => {
             const branch = props.branchHistory!.state.branches.find((branch) =>

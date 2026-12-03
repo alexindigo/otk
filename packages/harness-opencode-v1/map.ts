@@ -10,7 +10,12 @@ import type { SessionMetadata } from "@otk/protocol";
 import { markdown, parseDiff } from "@otk/content";
 import { mapTool } from "./map-tools.ts";
 import { isPrompt, nativeSource, recordPart, sourceRef } from "./records.ts";
-import { outcomeTime, promptTextBlocks, referenceSources } from "@otk/protocol";
+import {
+  fileImagePartID,
+  outcomeTime,
+  promptTextBlocks,
+  referenceSources,
+} from "@otk/protocol";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import type {
   Info,
@@ -90,11 +95,31 @@ export function deriveMessage(
   evidence: readonly RawPart[] = parts,
 ): Message {
   const prompt = isPrompt(info, evidence);
-  const mappedParts = parts.map((part) =>
-    prompt && part.type === "text" && !part.synthetic
-      ? derivePart(part, promptTextBlocks)
-      : partMapper(part)
-  );
+  const fileOrdinals = info.role === "user"
+    ? new Map(
+      evidence.filter((part) => part.type === "file").map((
+        part,
+        ordinal,
+      ) => [part.id, ordinal]),
+    )
+    : undefined;
+  const mappedParts = parts.map((part) => {
+    if (prompt && part.type === "text" && !part.synthetic) {
+      return derivePart(part, promptTextBlocks);
+    }
+    const mapped = partMapper(part);
+    const ordinal = fileOrdinals?.get(part.id);
+    if (
+      mapped.kind === "file" && ordinal !== undefined &&
+      /^data:image\//i.test(mapped.url ?? "")
+    ) {
+      return {
+        ...mapped,
+        picture: { messageID: info.id, partID: fileImagePartID(ordinal) },
+      };
+    }
+    return mapped;
+  });
   const common = {
     id: info.id,
     sessionID: ids.encode(info.sessionID),

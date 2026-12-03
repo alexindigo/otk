@@ -31,13 +31,13 @@ export default function TranscriptGap(props: {
         node={() => <GapIcon />}
         header={() => (
           <RecordRow
-            actions={loading() ? [] : [{
+            actions={loading() || failed() && !props.gap().retry ? [] : [{
               key: "bridge",
               label: failed() ? "Retry" : "Load",
               title: failed()
                 ? "Retry loading earlier messages"
                 : "Load earlier messages",
-              run: props.onLoad,
+              run: props.gap().retry ?? props.onLoad,
             }]}
           >
             <ChromeMeta truncate title={labels[state()]}>
