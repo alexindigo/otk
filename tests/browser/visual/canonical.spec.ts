@@ -8,7 +8,7 @@ import {
 } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
-import { promptBox } from "../support/prompt.ts";
+import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
 import { desktopScenes } from "./desktop.ts";
@@ -69,9 +69,8 @@ const action = (
     target,
   });
 
-for (const key of Object.keys(registry.frames)) {
+function registerCanonicalFrame(key: string) {
   const [scene, width] = key.split("@");
-  if (desktopScenes.has(scene)) continue;
   test(key, { tag: "@visual" }, async ({ browser, state, run }, info) => {
     await captureCanonical(scene, Number(width), state, run, info, async () => {
       const context = await state.newContext(browser, {
@@ -88,6 +87,16 @@ for (const key of Object.keys(registry.frames)) {
     });
   });
 }
+
+const completionFrames: string[] = [];
+for (const key of Object.keys(registry.frames)) {
+  if (key.startsWith("completion-")) completionFrames.push(key);
+  else if (!desktopScenes.has(key.split("@")[0])) registerCanonicalFrame(key);
+}
+test.describe("Completion menus", () => {
+  test.use({ completion: true });
+  for (const key of completionFrames) registerCanonicalFrame(key);
+});
 
 async function captureCanonical(
   scene: string,
@@ -115,6 +124,10 @@ async function captureCanonical(
     "composer-toolbar": () => prompt(page).locator(".otk-prompt-actions"),
     "composer-input": () => prompt(page).locator(".otk-prompt-field"),
     "composer-frame": () => page.locator(".otk-composer:not([hidden])"),
+    "completion-menu": () =>
+      prompt(page).getByRole("listbox", {
+        name: "Prompt completions",
+      }),
     "task-crumbs": () => crumbRow(page),
     "task-strip": () => page.locator(".otk-task-strip"),
     sidebar: () => page.locator(".otk-project-inbox"),
@@ -268,6 +281,37 @@ async function captureCanonical(
           prompt(page).getByRole("button", { name: "Send", exact: true }),
         ).toBeVisible();
         await expect(promptBox(page)).toBeVisible();
+      });
+    case "completion-mention":
+    case "completion-slash":
+      return await shot(["completion-menu"], async () => {
+        await open(parent);
+        const box = promptBox(page);
+        const menu = regions["completion-menu"]();
+        const options = menu.getByRole("option");
+        if (scene === "completion-mention") {
+          await box.fill("@");
+          await expect(menu.getByRole("option", { name: "src/check-001.ts" }))
+            .toBeVisible();
+          await expect.poll(() => options.count()).toBeGreaterThan(8);
+          // Wrap from the first row to the last with focus still in the editor.
+          await box.press("ArrowUp");
+          await expect(options.last()).toHaveAttribute("aria-selected", "true");
+        } else {
+          // Prove a native-shaped command reached the UI before taking the
+          // unfiltered pose (the current cap can hide it in that pose).
+          await box.fill("/check-release");
+          await expect(menu.getByRole("option", { name: /^\/check-release / }))
+            .toBeVisible();
+          await box.fill("/");
+          await expect.poll(() => options.count()).toBeGreaterThan(1);
+          await expect(options.first()).toHaveAttribute(
+            "aria-selected",
+            "true",
+          );
+        }
+        await expectPrompt(box, scene === "completion-mention" ? "@" : "/");
+        await expect(box).toBeFocused();
       });
     case "composer-steer":
       await shot(chrome, async () => {
