@@ -172,12 +172,18 @@ for (const draft of [false, true]) {
       } finally {
         frames.release();
       }
+      // D103: "Just a session, with session actions." Close keeps membership
+      // without a root-only notice, and a closed background session cannot Close again.
+      await page.locator(`[data-session="${current}"]`).click({
+        button: "right",
+      });
+      await expect(page.locator(contextMenu)).toBeVisible();
+      await expect(page.getByText(/Use Move to task\.\.\. to move it\./))
+        .toHaveCount(0);
       await expect(
-        page.getByText(
-          'The session is still in "Editor". Use Move to task... to move it.',
-        ),
-      )
-        .toBeVisible();
+        page.locator(`${contextMenu} [data-context-command="session.close"]`),
+      ).toHaveCount(0);
+      await page.keyboard.press("Escape");
       expect(
         (await state.product("tasks.list", { directory: state.directory }))[0]
           .sessions,
@@ -188,11 +194,11 @@ for (const draft of [false, true]) {
   );
 }
 
-test("sessions.background-task-member-close-explains-retained-membership", {
+test("sessions.background-task-member-close-retains-membership", {
   tag: ["@sessions", "@contracts", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
   const current = "tstv1-otk", background = "tstv1-second";
-  await state.product("tasks.create", {
+  const task = await state.product("tasks.create", {
     directory: state.directory,
     name: "Editor",
     sessions: [current, background],
@@ -215,12 +221,29 @@ test("sessions.background-task-member-close-explains-retained-membership", {
   await expect(page.locator(`[data-task-member="${background}"]`))
     .toHaveCount(0); // D103: background roots are not exempt from Close.
   await expect(page.locator(`[data-session="${background}"]`)).toBeVisible();
+  // D103: "Just a session, with session actions." A background root closes
+  // without the root-only Move notice; it stays a member and can be reopened.
+  await expect.poll(async () =>
+    (await state.product("tasks.select", {
+      id: task.id,
+      preferred: background,
+    }))?.sessionID
+  ).not.toBe(background);
+  await page.locator(`[data-session="${background}"]`).click({
+    button: "right",
+  });
+  await expect(page.locator(contextMenu)).toBeVisible();
+  await expect(page.getByText(/Use Move to task\.\.\. to move it\./))
+    .toHaveCount(0);
   await expect(
-    page.getByText(
-      'The session is still in "Editor". Use Move to task... to move it.',
-    ),
+    page.locator(`${contextMenu} [data-context-command="session.close"]`),
+  ).toHaveCount(0);
+  expect(
+    (await state.product("tasks.list", { directory: state.directory })).find((
+      { id },
+    ) => id === task.id)?.sessions,
   )
-    .toBeVisible();
+    .toEqual([current, background]);
 });
 
 test("sessions.task-close-keeps-an-attachment-completed-during-confirmation", {
@@ -307,6 +330,13 @@ test("sessions.close-surfaces-membership-and-mandatory-phantom", {
     (await state.product("tasks.list", { directory: state.directory }))[0]
       .sessions,
   ).toEqual(["tstv1-otk", "tstv1-second"]);
+  // D103: "Just a session, with session actions." A background root, like
+  // a helper, must be open to Close. Keep this background Close probe valid.
+  await state.product("sessions.opened", {
+    sessionID: "tstv1-second",
+    opened: true,
+  });
+  await expect(taskCrumb(page, "tstv1-second")).toBeVisible();
   await sessionContext(page, '[data-session="tstv1-second"]', "session.close");
   await expect(page.locator('[data-crumb="tstv1-second"]')).toHaveCount(0);
   await expect(page.locator('[data-session="tstv1-second"]')).toBeVisible();
