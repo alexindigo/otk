@@ -33,7 +33,10 @@ import {
 import { familySelection, sessionFamily } from "./session-tree.ts";
 import { IntentGroup, type RequestOptions } from "./requests.ts";
 import type { InboxRpc } from "./inbox.ts";
-import { prepareAttachments } from "./attachment-batches.ts";
+import {
+  prepareAttachments,
+  validateAttachmentBatch,
+} from "./attachment-batches.ts";
 import type { BranchHistory } from "./branch-history.ts";
 import {
   createSessionDelivery,
@@ -298,16 +301,23 @@ export function createSessionActions(o: {
     const messages = delivery(target);
     messages.localPrompt(record);
     if (record.phase === "sending") {
-      await owner.reconcile(record.messageID, async () => {
-        const status = await promptStatus(target, record.messageID);
-        return !!status && status.state !== "recalled";
-      });
+      await owner.reconcile(record.messageID, checkSend);
       const settled = owner.get(record.messageID);
       if (settled?.phase === "not-sent") messages.localPrompt(settled);
-      else if (!settled) messages.clearLocalPrompt(record.messageID);
+      // The active row already took over in checkSend. A forwarded receipt
+      // has no outbox body: leave its in-memory projection for the native
+      // transcript to commit by ID, as with a live forwarded publication.
     } else if (record.phase === "recalling") {
       await owner.resumeRecall(record.messageID, checkRemoval, resumeRemoval);
       messages.clearLocalPrompt(record.messageID);
+    }
+    async function checkSend() {
+      const status = await promptStatus(target, record.messageID);
+      if (!status || status.state === "recalled") return false;
+      const item = status.item;
+      return item?.messageID === record.messageID
+        ? { handoff: () => messages.adoptOutboxItem(item) }
+        : true;
     }
     async function checkRemoval() {
       const status = await promptStatus(target, record.messageID);
@@ -372,6 +382,12 @@ export function createSessionActions(o: {
             { owner: target.sessionID, presentation: "delivery" },
           ),
         committed: o.promptCommitted,
+        checkSubmission: (messageID) =>
+          resources.sidecars.connection(target.sidecarId).rpc.call(
+            "session.outbox.check",
+            { sessionID: target.sessionID, messageID },
+            { owner: target.sessionID, presentation: "delivery" },
+          ),
         recallOutbox: (messageID) => recoverOutbox(target, [messageID]),
         localRecord(messageID) {
           const row = o.prompts?.get(messageID);
@@ -414,10 +430,20 @@ export function createSessionActions(o: {
   const releaseOutbox = resources.observe?.({
     frame(sidecarId, frame, accepted) {
       if (accepted && frame.t === "session.outbox" && frame.sessionID) {
-        delivery({ sidecarId, sessionID: frame.sessionID }).outbox(
+        const target = { sidecarId, sessionID: frame.sessionID };
+        const owner = delivery(target);
+        owner.outbox(
           frame.items,
           frame.settled,
         );
+        if (frame.rejection && owner.submitted(frame.rejection.messageID)) {
+          o.reportOperation?.(
+            operationFailure(new RequestFailure(frame.rejection.failure), {
+              facts: { target },
+              referenceOnly: true,
+            }),
+          );
+        }
       }
     },
   });
@@ -706,7 +732,7 @@ export function createSessionActions(o: {
           }
         }
         let parts = request.parts;
-        if (parts.some(isPromptAttachment)) {
+        if (parts.some(isRecalledAttachment)) {
           try {
             parts = await attachments(parts, target.sidecarId);
           } catch {
@@ -762,7 +788,22 @@ export function createSessionActions(o: {
     retry?: LocalPromptRecord,
   ): Promise<SendOutcome> {
     try {
-      const { rpc } = resources.sidecars.connection(target.sidecarId);
+      const { rpc, attachments: policy } = resources.sidecars.connection(
+        target.sidecarId,
+      );
+      if (parts.some(isPromptAttachment)) {
+        try {
+          if (!policy) {
+            throw new Error("Attachment policy is not available yet");
+          }
+          validateAttachmentBatch(parts, policy);
+        } catch (cause) {
+          o.reportOperation?.(operationFailure(cause, {
+            facts: { action: "session.prompt", target },
+          }));
+          return refusedSend(cause);
+        }
+      }
       const group = new IntentGroup(rpc.intent());
       const intent = group.options("send", target.sessionID).intent!;
       const records = o.prompts;
@@ -1188,4 +1229,8 @@ export function createSessionActions(o: {
 
 function isPromptAttachment(part: PromptPart): boolean {
   return part.kind === "file";
+}
+
+function isRecalledAttachment(part: PromptPart): boolean {
+  return part.kind === "file" && part.source === "history";
 }

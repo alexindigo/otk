@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -93,6 +94,14 @@ test.describe("real operation owner", () => {
     );
     await cards.getByRole("button", { name: "Dismiss notification" }).click();
     await expect(cards).toHaveCount(0);
+    // D116: dismissing the D87 reference does not edit or discard the prompt.
+    const rejected = page.locator(
+      '[data-role="user"][data-send-state="failed"]',
+    ).filter({ hasText: draft });
+    await expect(rejected).toHaveCount(1);
+    await expectPrompt(input, "");
+    await (await deliveryNoticeAction(rejected, "Edit")).click();
+    await expect(rejected).toHaveCount(0);
     await expectPrompt(input, draft);
     await expect(nativeRecord).toContainText("Retained native failure");
   });

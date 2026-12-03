@@ -7,6 +7,8 @@ import {
   savedPromptDraft,
 } from "@otk/client";
 import type { ContentSession, Message, MessagePage } from "@otk/protocol";
+import { Rpc } from "../rpc.ts";
+import { createSavedBranchRepository } from "../saved-branch-repository.ts";
 declare module "@otk/protocol" {
   interface PartKinds {
     "branch-fixture": { kind: "branch-fixture"; id: string; opaque: string };
@@ -144,6 +146,16 @@ function fixture() {
     calls: () => calls,
   };
 }
+Deno.test("Send does not depend on a writable saved-branch profile", () => {
+  const f = fixture();
+  const archive = createSavedBranchRepository(null);
+  const owner = createBranchHistory({
+    ...f.options,
+    archive: (t) => archive(t.sidecarId, new Rpc(() => {})),
+  });
+  assertEquals(owner.outboxScope(target), undefined);
+  assertEquals(f.calls(), 0);
+});
 Deno.test("legacy saved branches decode message identity without rewriting stored data", async () => {
   const f = fixture();
   await f.prepare(target, "2");

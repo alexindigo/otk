@@ -8,16 +8,11 @@ import type {
   HistoryAttachmentRef,
   PromptPart,
 } from "@otk/protocol";
-/** One all-or-fail preparation owner for every prompt submission surface. */
-export async function prepareAttachments(
-  parts: PromptPart[],
-  origin: string,
-  policy: AttachmentPolicy,
-  load: (
-    origin: string,
-    refs: HistoryAttachmentRef[],
-  ) => Promise<HistoryAttachment[]>,
-): Promise<PromptPart[]> {
+/** Local admission uses only known metadata; no source or catalog reads. */
+export function validateAttachmentBatch(
+  parts: readonly PromptPart[],
+  policy: Pick<AttachmentPolicy, "maxrefs" | "maxbytes">,
+): Extract<PromptPart, { kind: "file" }>[] {
   const files = parts.filter((part) => part.kind === "file");
   let bytes = 0;
   if (files.length > policy.maxrefs) throw new Error("Too many attachments");
@@ -42,6 +37,20 @@ export async function prepareAttachments(
   if (bytes > policy.maxbytes) {
     throw new Error("Combined attachments exceed the upload limit");
   }
+  return files;
+}
+
+/** One all-or-fail preparation owner for every prompt submission surface. */
+export async function prepareAttachments(
+  parts: PromptPart[],
+  origin: string,
+  policy: AttachmentPolicy,
+  load: (
+    origin: string,
+    refs: HistoryAttachmentRef[],
+  ) => Promise<HistoryAttachment[]>,
+): Promise<PromptPart[]> {
+  const files = validateAttachmentBatch(parts, policy);
   const groups = new Map<string, Map<string, HistoryAttachmentRef>>();
   const key = (ref: HistoryAttachmentRef) =>
     JSON.stringify([ref.messageID, ref.partID]);

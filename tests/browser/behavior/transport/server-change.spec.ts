@@ -4,7 +4,7 @@ import type { Page, TestInfo, WebSocketRoute } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
-import { reply } from "../../pages/composer.ts";
+import { expectForwardedPromptHandoff } from "./forwarded-prompt.ts";
 import { auditUiRules } from "../../pages/ui-rules.ts";
 import {
   expectNoticeGeometry,
@@ -32,26 +32,36 @@ test(
     });
     await openSession(state, page, session.id);
     frames.hold((frame, request) =>
-      frame.t === "content" && frame.sessionID === session.id ||
+      (frame.t === "content" || frame.t === "session.outbox") &&
+        frame.sessionID === session.id ||
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
       request?.method === "session.messages" ||
-      request?.method === "session.prompt" && frame.t === "request.result"
+      (request?.method === "session.outbox.enqueue" ||
+          request?.method === "session.outbox.status") &&
+        frame.t === "request.result"
     );
     const answer = "Accepted only once.";
+    const text = "Keep this pending submission";
     await state.queue([answer]);
     const prompt = promptBox(page);
-    await prompt.fill("Keep this pending submission");
+    await prompt.fill(text);
     await page.getByRole("button", { name: "Send", exact: true }).click();
     const pending = page.locator('[data-send-state="pending"]');
     await expect(pending).toBeInViewport();
-    const id = await pending.getAttribute("data-message");
+    const id = (await pending.getAttribute("data-message"))!;
     const key = await pending.getAttribute("data-send-key");
     await expect.poll(async () =>
       JSON.stringify(
         await state.native<unknown>(`/session/${session.id}/message`),
       )
     ).toContain(answer);
+    await expect.poll(() =>
+      state.product("session.outbox.status", {
+        sessionID: session.id,
+        messageID: id,
+      })
+    ).toMatchObject({ state: "forwarded" });
     await prompt.fill("Keep this newer draft too");
     frames.fault({
       t: "error",
@@ -65,17 +75,21 @@ test(
       exact: true,
     }).click();
     await expectPrompt(prompt, "Keep this newer draft too");
-    const entry = page.locator(`[data-message="${id}"]`);
-    await expect(entry).toHaveAttribute("data-send-key", key!);
-    await expect(entry).toContainText("Keep this pending submission");
-    frames.release();
-    await reply(state, page, session.id, answer);
-    await expect(entry).toHaveAttribute("data-send-state", "committed");
-    await expect(entry).toHaveCount(1);
+    await expectForwardedPromptHandoff(
+      state,
+      page,
+      frames,
+      session.id,
+      id,
+      text,
+      answer,
+    );
     await expectPrompt(prompt, "Keep this newer draft too");
     expect(
       new Set(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt")
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        )
           .map(({ frame }) => frame.ref?.key),
       ),
     ).toEqual(new Set([key]));

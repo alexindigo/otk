@@ -6,7 +6,17 @@ import { wire } from "../../fixtures/wire.ts";
  * mutation scheduling nor the request receipt store is faulted. */
 export async function archiveFault(page: Page) {
   let method: string | undefined;
+  let noScope = false;
   const trace = await wire(page, (frame) => {
+    if (
+      noScope && frame.t === "request" &&
+      frame.method === "session.outbox.enqueue"
+    ) {
+      // Simulate an unavailable saved-copy profile at the server's new
+      // forwarding boundary, independently of the old browser archive RPC.
+      const { branchScope: _scope, ...params } = frame.params!;
+      return { ...frame, params };
+    }
     if (frame.t !== "request" || frame.method !== method) return frame;
     // OTK rejects unknown methods before admission; the client still receives
     // the ordinary terminal error for its original request reference.
@@ -16,6 +26,9 @@ export async function archiveFault(page: Page) {
     trace,
     fail: (value: string | undefined = "savedBranches.begin") => {
       method = value;
+    },
+    omitSendScope() {
+      noScope = true;
     },
     recover: () => {
       method = undefined;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
-import { expectPrompt } from "../../support/prompt.ts";
+import { expectPrompt, promptValue } from "../../support/prompt.ts";
+import { assertPromptCustody } from "../../../support/prompt-custody.ts";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
@@ -973,6 +974,121 @@ for (const width of [1280, 800]) {
 
 // 2.222 / Snow Leopard packet 1: lost browser delivery of an enqueue result
 // is not uncertain native execution. Verify receipt custody independently.
+test("composer.enqueue-receipt-lost-before-reload", tags, async ({
+  isolatedState: state,
+  page,
+}) => {
+  await readyQueueProvider(state);
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Reload before seeing the queue receipt",
+  });
+  const frames = await wire(page);
+  await openSession(state, page, id);
+  const held = await state.queue([reply], "held");
+  const text = "The queued follow-up whose receipt was lost.";
+  const answer = "The recovered queue item ran once.";
+  const row = page.locator("[data-message][data-role=user]").filter({
+    hasText: text,
+  });
+  try {
+    await prompt(page, turn);
+    await expectParentPromptReceipt(frames, id);
+    await expectProviderUserInput(state, turn);
+    await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
+      "data-status",
+      "busy",
+    );
+    const before = frames.sent.length;
+    frames.hold((frame, request) =>
+      frame.t === "session.outbox" && frame.sessionID === id ||
+      frame.t === "request.result" &&
+        request?.method === "session.outbox.enqueue"
+    );
+    await state.queue([answer]);
+    await prompt(page, text);
+    await expect(row.getByText("Sending", { exact: true })).toBeVisible();
+    const messageID = await row.getAttribute("data-message");
+    expect(messageID).toBeTruthy();
+    const browserOwnsPrompt = () =>
+      page.evaluate(
+        (id) =>
+          [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
+            .some(([key, value]) =>
+              key.startsWith("otk.reload.v1:") &&
+              value.includes(JSON.stringify(["value", id]))
+            ),
+        messageID,
+      );
+    await expect.poll(() =>
+      frames.held.some(({ frame, request }) =>
+        request?.params?.messageID === messageID &&
+        (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      )
+    ).toBe(true);
+    expect(await browserOwnsPrompt()).toBe(true);
+    assertPromptCustody({
+      composer: (await promptValue(input(page))).includes(text),
+      bubbles: await row.count(),
+      browser: await browserOwnsPrompt(),
+      serverReceipt: false,
+    });
+
+    // Drop the first document's receipt and publication. Hold the new outbox
+    // view until we observe the exact-ID lookup, not a replacement Send.
+    frames.held.splice(0);
+    frames.hold((frame, request) =>
+      frame.t === "session.outbox" && frame.sessionID === id ||
+      frame.t === "request.result" &&
+        request?.method === "session.outbox.status"
+    );
+    await page.reload();
+    await expect.poll(() =>
+      frames.held.some(({ frame, request }) =>
+        request?.method === "session.outbox.status" &&
+        request.params?.sessionID === id &&
+        request.params.messageID === messageID &&
+        (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      )
+    ).toBe(true);
+    await expect(row.getByText("Sending", { exact: true })).toBeVisible();
+    expect(await browserOwnsPrompt()).toBe(true);
+    const statusIndex = frames.held.findIndex(({ request }) =>
+      request?.method === "session.outbox.status" &&
+      request.params?.messageID === messageID
+    );
+    const original = await row.elementHandle();
+    // Deliver only the exact-ID reply. The subscription cannot supply the row.
+    frames.held.splice(statusIndex, 1)[0].deliver();
+    await expect(row.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(row).toHaveAttribute("data-message", messageID!);
+    expect(await row.evaluate((node, initial) => node === initial, original))
+      .toBe(true);
+    await expect.poll(browserOwnsPrompt).toBe(false);
+    assertPromptCustody({
+      composer: (await promptValue(input(page))).includes(text),
+      bubbles: await row.count(),
+      browser: await browserOwnsPrompt(),
+      serverReceipt: true,
+    });
+    const enqueues = frames.sent.slice(before).filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    );
+    expect(enqueues).toHaveLength(1);
+    expect(enqueues[0].frame.params?.messageID).toBe(messageID);
+  } finally {
+    frames.release();
+    await state.release(held.gate);
+  }
+  await settledNativeReply(state, id, answer);
+  const native = (await messages(state, id)).filter(({ info, parts }) =>
+    info.role === "user" && parts.some((part) => part.text === text)
+  );
+  await expect(row).toHaveAttribute("data-send-state", "committed");
+  expect(native.map(({ info }) => info.id)).toEqual([
+    await row.getAttribute("data-message"),
+  ]);
+});
+
 for (const reconnect of [false, true]) {
   test(
     reconnect
@@ -1002,6 +1118,16 @@ for (const reconnect of [false, true]) {
       await expectPrompt(input(page), "");
       await expect(row).toHaveCount(1);
       const messageID = await row.getAttribute("data-message");
+      const browserOwnsPrompt = () =>
+        page.evaluate(
+          (id) =>
+            [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
+              .some(([key, value]) =>
+                key.startsWith("otk.reload.v1:") &&
+                value.includes(JSON.stringify(["value", id]))
+              ),
+          messageID,
+        );
       const retained = await page.evaluate(
         ({ id, text }) =>
           [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
@@ -1014,6 +1140,12 @@ for (const reconnect of [false, true]) {
         { id: messageID, text },
       );
       expect(retained).toBe(true);
+      assertPromptCustody({
+        composer: (await promptValue(input(page))).includes(text),
+        bubbles: await row.count(),
+        browser: await browserOwnsPrompt(),
+        serverReceipt: false,
+      });
       await captureStates(state, page, info, "enqueue-receipt-pending");
       if (reconnect) {
         frames.held.splice(0);
@@ -1023,6 +1155,13 @@ for (const reconnect of [false, true]) {
       await expectPrompt(input(page), "");
       await expect(row).toHaveAttribute("data-message", messageID!);
       await expect(page.getByText(answer, { exact: true })).toBeVisible();
+      await expect.poll(browserOwnsPrompt).toBe(false);
+      assertPromptCustody({
+        composer: (await promptValue(input(page))).includes(text),
+        bubbles: await row.count(),
+        browser: await browserOwnsPrompt(),
+        serverReceipt: true,
+      });
       expect(
         new Set(
           frames.sent.filter(({ frame }) =>

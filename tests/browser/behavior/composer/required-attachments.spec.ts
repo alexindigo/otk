@@ -5,6 +5,7 @@ import { chmod, unlink, writeFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import {
   chips,
   messages,
@@ -76,12 +77,21 @@ for (const mode of ["prompt", "command"] as const) {
           await expect(failure)
             .not.toContainText("Required attachments");
           await expect(failure.locator(".otk-failure-target")).toHaveCount(0);
-          expect(await readDraft()).toEqual(original);
+          const rejected = page.locator(
+            '[data-role="user"][data-send-state="failed"]',
+          ).filter({ hasText: "Review" });
+          if (mode === "prompt") {
+            // D116/addendum 2: the rejected input moves back only on Edit.
+            await expect(rejected).toContainText("Not sent");
+            await expectPrompt(prompt(page), "");
+          } else expect(await readDraft()).toEqual(original);
           expect((await state.observe<{ requests: unknown[] }>()).requests)
             .toHaveLength(0);
           expect(await messages(state, session.id)).toEqual([]);
           const request = frames.sent.filter(({ frame }) =>
-            frame.method === `session.${mode}`
+            frame.method === (mode === "prompt"
+              ? "session.outbox.enqueue"
+              : "session.command")
           ).at(-1)!.frame;
           expect(request).toBeDefined();
           await expect.poll(() =>
@@ -89,10 +99,17 @@ for (const mode of ["prompt", "command"] as const) {
               ["request.result", "request.rejected"].includes(frame.t) &&
               frame.ref?.key === request.ref!.key
             ).at(-1)
-          ).toMatchObject({ t: "request.result", outcome: { ok: false } });
+          ).toMatchObject({
+            t: "request.result",
+            outcome: { ok: mode === "prompt" },
+          });
           await openSession(state, page, other.id);
           await expectPrompt(prompt(page), "");
           await openSession(state, page, session.id);
+          if (mode === "prompt") {
+            await (await deliveryNoticeAction(rejected, "Edit")).click();
+            await expect(rejected).toHaveCount(0);
+          }
           // The route and transcript can settle before the composer rebinds.
           await expect.poll(readDraft).toEqual(original);
           if (fault === "missing") {

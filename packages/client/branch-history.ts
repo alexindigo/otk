@@ -1294,6 +1294,19 @@ export function createBranchHistory(options: {
     }
     options.drafts.writer(draftKey(t))(cloneDraft(value));
   };
+  function outboxScope(t: Selection): OutboxPrompt["branchScope"] {
+    let profile: string | undefined;
+    try {
+      profile = options.archive?.(t).profileID?.();
+    } catch {
+      // The server can admit input without this optional scope. A staged
+      // revert cannot be preserved without it, so forwarding requires consent.
+      return;
+    }
+    if (!profile) return;
+    const boundaryID = options.current?.(t)?.revert?.boundaryID;
+    return { profile, ...(boundaryID ? { boundaryID } : {}) };
+  }
   const owner: BranchHistory = {
     state: store.state,
     viewingLive: () => !store.state.opened && !store.state.opening,
@@ -1355,12 +1368,7 @@ export function createBranchHistory(options: {
       }
     },
     prepare,
-    outboxScope(t) {
-      const profile = options.archive?.(t).profileID?.();
-      if (!profile) return;
-      const boundaryID = options.current?.(t)?.revert?.boundaryID;
-      return { profile, ...(boundaryID ? { boundaryID } : {}) };
-    },
+    outboxScope,
     async beforeCommit(
       t,
       label: string = branchDraftLabels.beforeSending,

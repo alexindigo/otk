@@ -4,6 +4,7 @@ import "./DeletedSession.css" with { type: "text" };
 import type { Draft, DraftRecovery } from "@otk/client";
 import ComposerNotice from "./ComposerNotice.tsx";
 import DraftRecoveryNotice from "./DraftRecoveryNotice.tsx";
+import OperationFeedback from "./OperationFeedback.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { type Element, For, Show } from "solid-js";
 /** Retained facts and local/user-metadata actions only. */
@@ -15,6 +16,7 @@ export default function DeletedSession(props: {
   draftNotice?: string;
   draft?: Draft;
   recoveries?: readonly DraftRecovery[];
+  recoveryPending?: { cancel(): void };
   retained?: { owner: string; value: string }[];
   copy(): void;
   close?: () => void;
@@ -31,8 +33,19 @@ export default function DeletedSession(props: {
       <Show when={props.draftNotice}>
         <p role="status">{props.draftNotice}</p>
       </Show>
-      <Show when={props.recoveries?.length}>
+      <Show when={props.recoveries?.length || props.recoveryPending}>
         <ComposerNotice>
+          <Show when={props.recoveryPending}>
+            {(pending) => (
+              <OperationFeedback
+                feedback={{
+                  kind: "info",
+                  text: "Opening a new session for your draft...",
+                  action: { label: "Cancel recovery", run: pending().cancel },
+                }}
+              />
+            )}
+          </Show>
           <For each={props.recoveries}>
             {(recovery) => <DraftRecoveryNotice recovery={recovery} />}
           </For>

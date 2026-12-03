@@ -85,16 +85,20 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
         new RegExp(reason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
       );
       const before = frames.sent.filter(({ frame }) =>
-        frame.method === "session.prompt"
+        frame.method === "session.outbox.enqueue"
       ).length;
       const draft = await promptValue(input);
       await input.press("Enter");
-      await send.evaluate((button) => (button as HTMLButtonElement).click());
+      await send.evaluate((button) =>
+        (button as HTMLButtonElement).click()
+      );
       await expect(page.locator(".otk-prompt-announcement")).toHaveText(reason);
       if (screenshot) await capture(`refusal-${screenshot}`);
       await expectPrompt(input, draft);
       expect(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        ),
       ).toHaveLength(before);
     };
     await expectPrompt(input, "");
@@ -143,7 +147,8 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     // Hold a real mutation receipt, not a fabricated pending product state.
     const running = await state.queue(["A running turn"], "held");
     frames.hold((frame, request) =>
-      frame.t === "request.result" && request?.method === "session.prompt"
+      frame.t === "request.result" &&
+      request?.method === "session.outbox.enqueue"
     );
     await input.fill("Start a running turn");
     await send.click();
@@ -177,13 +182,21 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await expect(page.getByLabel("Message destination")).toBeInViewport();
     await capture("stop");
     const prompts = () =>
-      frames.sent.filter(({ frame }) => frame.method === "session.prompt");
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      );
     // Preparation precedes the wire; extra RPCs are measured after the original.
     await expect.poll(() => prompts().length).toBe(1);
+    await expectPrompt(input, ""); // D116: Sending already lives in its bubble.
     await input.press("Enter");
+    // D112/D116: the outstanding send progress outranks the empty-edit refusal.
     await expect(page.locator(".otk-prompt-announcement")).toHaveText(
-      "Write a message",
+      "Sending",
     );
+    await expect(input).toBeFocused();
+    await expectPrompt(input, "");
+    expect(frames.sent.filter(({ frame }) => frame.method === "session.abort"))
+      .toHaveLength(0);
     await capture("refusal-enter-cannot-stop");
     expect(prompts()).toHaveLength(1);
     await input.fill("Second message retained while sending");
@@ -192,10 +205,14 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     );
     // A new draft swaps the one control back to Send (D106).
     await expect(stop).toHaveCount(0);
+    await expect(send).toBeDisabled();
+    await expectPrompt(input, "Second message retained while sending");
+    // D117: enable the next queue action after custody transfers, even
+    // though the first native turn is still working.
+    frames.release();
     await expect(send).toBeEnabled();
     await capture("queue-available");
     await input.fill("");
-    frames.release();
     await expect(stop).toBeEnabled();
     // Enter while sending is consumed; the sent draft clears.
     await expectPrompt(input, "");
@@ -210,7 +227,7 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       .toHaveLength(0);
     expect(prompts()).toHaveLength(1);
     const payload = frames.sent.find(({ frame }) =>
-      frame.method === "session.prompt"
+      frame.method === "session.outbox.enqueue"
     )!.frame.params!;
     expect(payload).toHaveProperty("delivery", "idle");
     // Admission and the visible Stop control can precede native provider
@@ -270,7 +287,7 @@ test(
       const server = socket.connectToServer();
       socket.onMessage((message) => {
         const frame = JSON.parse(message.toString());
-        if (frame.method === "session.prompt") prompts++;
+        if (frame.method === "session.outbox.enqueue") prompts++;
         server.send(message);
       });
       server.onMessage((message) => {

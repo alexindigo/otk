@@ -5,6 +5,8 @@ import type { Chip, Draft } from "./drafts.ts";
 interface PromptIdentity {
   messageID: string;
   session: string;
+  /** Storage and upload namespace; unchanged when recovery moves the record. */
+  retainedFrom?: string;
 }
 export interface LocalPromptRecord extends PromptIdentity {
   phase:
@@ -27,10 +29,14 @@ export type RecallStatus = "removed" | "queued" | "forwarded";
 export type RecallVerdict = "removed" | "forwarded" | {
   removed: ReadonlyMap<string, string>;
 };
+type SendEvidence = boolean | { handoff(): void };
 
 export interface PromptRecords {
   draft(session: string): LocalPromptRecord | undefined;
   bubbles(session: string): LocalPromptRecord[];
+  deletedPrompts(session: string): LocalPromptRecord[];
+  recoverDeleted(source: LocalPromptRecord, destination: string): boolean;
+  discardDeleted(source: LocalPromptRecord): boolean;
   restore(saved: readonly PromptRecord[]): void;
   snapshot(): PromptRecord[];
   updateDraft(session: string, content: Draft, retain: boolean): void;
@@ -46,7 +52,7 @@ export interface PromptRecords {
   receipt(messageID: string): boolean;
   reconcile(
     messageID: string,
-    lookup: (row: LocalPromptRecord) => Promise<boolean>,
+    lookup: (row: LocalPromptRecord) => Promise<SendEvidence>,
   ): Promise<void>;
   edit(ids: string | readonly string[]): string | undefined;
   recall(
@@ -61,14 +67,18 @@ export interface PromptRecords {
   get(messageID: string): PromptRecord | undefined;
 }
 
+export const promptPartition = (row: PromptRecord): string =>
+  row.retainedFrom ?? row.session;
+
 /** All members of one transition (including a multi-prompt merge) share a write. */
 export const promptRecordInputs = {
   split(value: unknown): ReadonlyMap<string, unknown> {
     const grouped = new Map<string, PromptRecord[]>();
     for (const row of value as PromptRecord[]) {
-      const rows = grouped.get(row.session) ?? [];
+      const key = promptPartition(row);
+      const rows = grouped.get(key) ?? [];
       rows.push(row);
-      grouped.set(row.session, rows);
+      grouped.set(key, rows);
     }
     return grouped;
   },
@@ -130,10 +140,15 @@ export function createPromptRecords(options: {
 }): PromptRecords {
   let records = new Map<string, PromptRecord>();
 
-  function commit(next: Map<string, PromptRecord>): void {
+  function commit(next: Map<string, PromptRecord>, handoff?: () => void): void {
     options.save([...next.values()]);
     records = next;
-    options.publish();
+    // Transfer the existing projection before observers of the removal run.
+    try {
+      handoff?.();
+    } finally {
+      options.publish();
+    }
   }
   function pickDraft(session: string): LocalPromptRecord | undefined {
     for (const row of records.values()) {
@@ -144,6 +159,50 @@ export function createPromptRecords(options: {
     return [...records.values()].filter((row): row is LocalPromptRecord =>
       row.session === session && row.phase !== "draft" && row.phase !== "merged"
     );
+  }
+  function deletedPrompts(session: string): LocalPromptRecord[] {
+    return bubbles(session).filter(editablePrompt);
+  }
+  function ownsDeleted(source: LocalPromptRecord): boolean {
+    return editablePrompt(source) && records.get(source.messageID) === source;
+  }
+  function recoverDeleted(
+    source: LocalPromptRecord,
+    destination: string,
+  ): boolean {
+    if (!ownsDeleted(source) || partitionFor(destination) !== undefined) {
+      return false;
+    }
+    const { reason: _reason, afterRecall: _afterRecall, ...row } = source;
+    const next = new Map(records);
+    next.set(row.messageID, {
+      ...row,
+      session: destination,
+      retainedFrom: promptPartition(source),
+      phase: "draft",
+    });
+    commit(next);
+    return true;
+  }
+  function discardDeleted(source: LocalPromptRecord): boolean {
+    if (!ownsDeleted(source)) return false;
+    const next = new Map(records);
+    next.delete(source.messageID);
+    commit(next);
+    return true;
+  }
+  function partitionFor(session: string): string | undefined {
+    for (const row of records.values()) {
+      if (row.session === session) return promptPartition(row);
+    }
+  }
+  // A fresh recovery destination inherits the original partition while it has
+  // local records. New edits/recalls must share it so merges stay one write.
+  function custody(session: string): Pick<PromptIdentity, "retainedFrom"> {
+    const partition = partitionFor(session);
+    return partition && partition !== session
+      ? { retainedFrom: partition }
+      : {};
   }
   function restore(saved: readonly PromptRecord[]): void {
     records = new Map(saved.map((row) => [row.messageID, row]));
@@ -156,6 +215,7 @@ export function createPromptRecords(options: {
     if (retain) {
       const messageID = previous?.messageID ?? ascendingID("msg");
       next.set(messageID, {
+        ...custody(session),
         ...previous,
         session,
         messageID,
@@ -178,12 +238,12 @@ export function createPromptRecords(options: {
     commit(next);
     return true;
   }
-  function receipt(messageID: string): boolean {
+  function receipt(messageID: string, handoff?: () => void): boolean {
     const row = records.get(messageID);
     if (row?.phase !== "sending" && row?.phase !== "not-sent") return false;
     const next = new Map(records);
     next.delete(messageID);
-    commit(next);
+    commit(next, handoff);
     return true;
   }
   function notSent(row: LocalPromptRecord, reason?: string): void {
@@ -230,14 +290,17 @@ export function createPromptRecords(options: {
   }
   async function reconcile(
     messageID: string,
-    lookup: (row: LocalPromptRecord) => Promise<boolean>,
+    lookup: (row: LocalPromptRecord) => Promise<SendEvidence>,
   ): Promise<void> {
     const row = records.get(messageID);
     if (row?.phase !== "sending") return;
     const accepted = await lookup(row);
     if (records.get(messageID) !== row) return;
     if (accepted) {
-      receipt(messageID);
+      receipt(
+        messageID,
+        typeof accepted === "object" ? accepted.handoff : undefined,
+      );
     } else notSent(row);
   }
   function edit(ids: string | readonly string[]): string | undefined {
@@ -262,6 +325,9 @@ export function createPromptRecords(options: {
       next.set(row.messageID, {
         messageID: row.messageID,
         session: row.session,
+        ...(row.retainedFrom === undefined
+          ? {}
+          : { retainedFrom: row.retainedFrom }),
         phase: "merged",
         into: target.messageID,
       });
@@ -303,8 +369,10 @@ export function createPromptRecords(options: {
         row.session !== session || records.has(row.messageID)
       )
     ) return;
+    const partition = custody(session);
     const rows: LocalPromptRecord[] = source.map((row) => ({
       ...row,
+      ...partition,
       phase: "recalling",
     }));
     const next = new Map(records);
@@ -326,6 +394,9 @@ export function createPromptRecords(options: {
   return {
     draft: pickDraft,
     bubbles,
+    deletedPrompts,
+    recoverDeleted,
+    discardDeleted,
     restore,
     snapshot,
     updateDraft,

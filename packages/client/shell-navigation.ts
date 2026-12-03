@@ -22,6 +22,7 @@ import {
 import type { InputGuard } from "./input-guard.ts";
 import { RequestFailure } from "./failures.ts";
 import { draftHasInput, type Drafts } from "./drafts.ts";
+import type { LocalPromptRecord } from "./prompt-record.ts";
 import type { ReloadOwner } from "./reload.ts";
 import { sessionKey } from "./index.ts";
 import {
@@ -69,6 +70,7 @@ export interface ShellNavigationState {
     context?: string;
   };
   projectSelection?: ProjectSelectionPhase;
+  recoveringPrompt?: string;
   settings: boolean;
   /** Wakes the view observer when a click revisits the current route. */
   revisit: number;
@@ -186,6 +188,11 @@ export interface ShellNavigation {
   available(input?: ProjectSelection): boolean;
   create(input?: ProjectSelection): Promise<void>;
   dispatchCreate(intent: CreateSessionIntent): Promise<void>;
+  recoverDeletedPrompt(
+    target: Selection,
+    source: LocalPromptRecord,
+  ): Promise<void>;
+  cancelDeletedRecovery(): void;
   canOpenPendingCreation(target?: PendingCreationTarget): boolean;
   openPendingCreation(target: PendingCreationTarget): boolean;
   retryCreation(waiting?: WaitingIdentity): void;
@@ -228,6 +235,7 @@ export function createShellNavigation(o: {
     viewedFinish = 0,
     viewedRun: string | undefined,
     viewedRevisit = 0;
+  type DeletedRecovery = { source: LocalPromptRecord; signal: AbortSignal };
   type PendingCreation = {
     row: PendingTaskMember;
     controller?: AbortController;
@@ -236,8 +244,10 @@ export function createShellNavigation(o: {
     >;
     at: number;
     dismiss?: void | (() => void);
+    recovery?: DeletedRecovery;
   };
   const creations = new Map<string, PendingCreation>();
+  let recoveryController: AbortController | undefined;
   // History can reopen a task without recording a new explicit D76 open.
   type RouteCause = "default" | "explicit" | "history" | "restore";
   let routeCause: RouteCause = "default";
@@ -1181,11 +1191,52 @@ export function createShellNavigation(o: {
       attentionIntent = undefined;
     }
   };
-  const dispatchCreate = async (target: CreateSessionIntent): Promise<void> => {
+  function completeCreation(
+    target: CreateSessionIntent,
+    result: import("@otk/protocol").RpcResult<"tasks.createSession">,
+    at: number,
+    recovery?: DeletedRecovery,
+  ): void {
+    if (result.task.closed) {
+      if (recovery) throw new Error("The new session's task closed.");
+      return;
+    }
+    const { sidecarId } = target, { session: created } = result;
+    const key = sessionKey(sidecarId, created.id);
+    if (recovery) {
+      const { source, signal } = recovery;
+      const prompts = o.drafts.prompts;
+      // Discard or a newer transition may have released this exact offer.
+      if (
+        signal.aborted || !resources.server(sidecarId) ||
+        prompts?.get(source.messageID) !== source
+      ) return;
+      if (
+        draftHasInput(o.drafts.current(key)) ||
+        !prompts.recoverDeleted(source, key)
+      ) throw new Error("The new session's draft is no longer empty.");
+    }
+    if (at === revision) {
+      session.created(sidecarId, created);
+      navigate({ sidecarId, sessionID: created.id }, undefined, true);
+    }
+  }
+  const dispatchCreate = async (
+    target: CreateSessionIntent,
+    recovery?: DeletedRecovery,
+  ): Promise<void> => {
     const key = pendingCreationKey(target);
-    if (creations.has(key)) return;
+    if (creations.has(key)) {
+      if (recovery) {
+        throw new Error("A new session is already opening in this project.");
+      }
+      return;
+    }
     const { sidecarId, directory } = target;
-    if (!resources.connected(sidecarId)) return;
+    if (!resources.connected(sidecarId)) {
+      if (recovery) throw new Error("Reconnect to the server and try again.");
+      return;
+    }
     const rpc = resources.sidecars.connection(sidecarId).rpc;
     const taskID = target.kind === "task" ? target.taskID : undefined;
     const intent = advanceIntent();
@@ -1206,23 +1257,25 @@ export function createShellNavigation(o: {
         },
         waitFor: execution.desired,
         at: intent,
+        recovery,
       };
       creations.set(key, pending);
-      await runWaiting(pending, true);
+      await runWaiting(pending, !recovery);
       return;
     }
     try {
       const result = await rpc.call(
         "tasks.createSession",
         taskID ? { taskID } : { directory },
-        { owner: taskID ?? directory },
+        {
+          owner: taskID ?? directory,
+          signal: recovery?.signal,
+          presentation: recovery ? "feature-owned" : undefined,
+        },
       );
-      if (intent === revision && !result.task.closed) {
-        const { session: created } = result;
-        session.created(sidecarId, created);
-        navigate({ sidecarId, sessionID: created.id }, undefined, true);
-      }
+      completeCreation(target, result, intent, recovery);
     } catch (error) {
+      if (recovery) throw error;
       if (o.reportOperation) {
         o.reportOperation(operationFailure(error, {
           facts: {
@@ -1234,6 +1287,59 @@ export function createShellNavigation(o: {
       } else if (intent === revision) fail(error);
     }
   };
+  async function recoverDeletedPrompt(
+    target: Selection,
+    source: LocalPromptRecord,
+  ) {
+    const selected = session.state.selection;
+    const project = store.state.project;
+    if (
+      store.state.recoveringPrompt ||
+      selected?.sidecarId !== target.sidecarId ||
+      selected.sessionID !== target.sessionID ||
+      project?.sidecarId !== target.sidecarId ||
+      !session.state.deleted ||
+      source.session !== sessionKey(target.sidecarId, target.sessionID) ||
+      !o.drafts.deletedPrompts(source.session).includes(source)
+    ) return;
+    const controller = recoveryController = new AbortController();
+    store.update((state) => {
+      state.recoveringPrompt = source.messageID;
+    });
+    try {
+      await dispatchCreate({ ...project, kind: "project" }, {
+        source,
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      if (o.reportOperation) {
+        o.reportOperation(operationFailure(cause, {
+          facts: {
+            actionLabel: "Recovering draft in a new session",
+            target: { ...target, directory: project.directory },
+          },
+        }));
+      } else fail(cause);
+    } finally {
+      finishDeletedRecovery(controller);
+    }
+  }
+  function finishDeletedRecovery(controller: AbortController) {
+    if (recoveryController !== controller) return;
+    recoveryController = undefined;
+    store.update((state) => {
+      delete state.recoveringPrompt;
+    });
+  }
+  function cancelDeletedRecovery() {
+    const controller = recoveryController;
+    if (!controller) return;
+    // Detach the view immediately. An admitted create can settle later but
+    // the aborted attempt can no longer move the prompt or change the route.
+    finishDeletedRecovery(controller);
+    controller.abort();
+  }
   const activeCreation = (
     row: WaitingIdentity | undefined = taskNavigation.current().pending,
   ) => {
@@ -1246,7 +1352,7 @@ export function createShellNavigation(o: {
     creations.delete(pendingCreationKey(target));
     pending.controller?.abort();
     pending.dismiss?.();
-    taskNavigation.waiting(target);
+    if (!pending.recovery) taskNavigation.waiting(target);
   };
   const pendingLocation = (
     identity?: PendingCreationTarget,
@@ -1293,12 +1399,17 @@ export function createShellNavigation(o: {
     pending.dismiss?.();
     pending.row = { ...pending.row, phase: "pending", reason: undefined };
     const controller = pending.controller = new AbortController();
+    const recovery = pending.recovery;
+    const cancel = () => cancelCreation(pending);
+    recovery?.signal.addEventListener("abort", cancel, { once: true });
     const currentRequest = () =>
       creations.get(key) === pending &&
       !controller.signal.aborted;
-    taskNavigation.waiting(target, pending.row, select);
+    // A recovery's only editable destination is the real session composer.
+    // While starting, its source and Cancel stay in the Deleted session panel.
+    if (!recovery) taskNavigation.waiting(target, pending.row, select);
     try {
-      const { session: created, task } = await resources.sidecars.connection(
+      const result = await resources.sidecars.connection(
         sidecarId,
       ).rpc.call(
         "tasks.createSession",
@@ -1310,24 +1421,27 @@ export function createShellNavigation(o: {
         },
       );
       if (!currentRequest()) return;
-      pending.row = { ...pending.row, phase: "ready" };
-      taskNavigation.waiting(target, pending.row);
-      await new Promise((resolve) => setTimeout(resolve, 180));
-      if (!currentRequest()) return;
-      const current = pending.at === revision && !task.closed;
-      const draftKey = sessionKey(sidecarId, pending.row.id);
-      const draft = o.drafts.current(draftKey);
-      if (draftHasInput(draft)) {
-        o.drafts.writer(sessionKey(sidecarId, created.id))(draft);
-        o.drafts.drop(draftKey);
+      if (!recovery) {
+        pending.row = { ...pending.row, phase: "ready" };
+        taskNavigation.waiting(target, pending.row);
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        if (!currentRequest()) return;
+        const draftKey = sessionKey(sidecarId, pending.row.id);
+        const draft = o.drafts.current(draftKey);
+        if (draftHasInput(draft)) {
+          o.drafts.writer(sessionKey(sidecarId, result.session.id))(draft);
+          o.drafts.drop(draftKey);
+        }
       }
       creations.delete(key);
-      taskNavigation.waiting(target);
-      if (current) {
-        session.created(sidecarId, created);
-        navigate({ sidecarId, sessionID: created.id }, undefined, true);
-      }
+      if (!recovery) taskNavigation.waiting(target);
+      completeCreation(target, result, pending.at, recovery);
     } catch (cause) {
+      if (recovery) {
+        if (controller.signal.aborted) return;
+        if (currentRequest()) cancelCreation(pending);
+        throw cause;
+      }
       if (!currentRequest()) return;
       const failure = failureValue(cause);
       const reason = (cause instanceof RequestFailure
@@ -1358,6 +1472,8 @@ export function createShellNavigation(o: {
           },
         ),
       );
+    } finally {
+      recovery?.signal.removeEventListener("abort", cancel);
     }
   }
   const creationTarget = (
@@ -1646,6 +1762,8 @@ export function createShellNavigation(o: {
     forward: () => navigation.go(1),
     traverse: (direction) => navigation.traverse(direction === "back" ? -1 : 1),
     dispatchCreate,
+    recoverDeletedPrompt,
+    cancelDeletedRecovery,
     createOffer() {
       if (store.state.pendingSelection) return;
       const intent = taskNavigation.creation();
@@ -1885,6 +2003,7 @@ export function createShellNavigation(o: {
     },
     start: navigation.start,
     stop() {
+      recoveryController?.abort();
       advanceIntent();
       navigation.stop();
       releaseHistory();

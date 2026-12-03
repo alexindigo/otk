@@ -499,12 +499,13 @@ function fixture(
   preferencesReady = true,
   autoStart = true,
   observeReports = false,
+  draftOwner?: ReturnType<typeof client.createDrafts>,
 ) {
   const f = shellFixture({
       selected: "tstv1-selected",
       created: "tstv1-created",
     }),
-    drafts = client.createDrafts(),
+    drafts = draftOwner ?? client.createDrafts(),
     messages: string[] = [];
   let consent: boolean | Promise<boolean> = true;
   let listener: (() => void) | undefined, at = 0;
@@ -2068,6 +2069,53 @@ Deno.test("pending location writes bridge fast switches without accepting older 
     f.stop();
   }
 });
+Deno.test("cancelled Deleted recovery clears the intent before a late create receipt", async () => {
+  const drafts = client.createDrafts(undefined, {
+    scope: "cancel-recovery",
+    unavailable() {},
+    savePrompts() {},
+  });
+  const f = fixture(undefined, undefined, true, true, false, drafts);
+  const target = { sidecarId: "local", sessionID: "tstv1-selected" };
+  const original = {
+    messageID: "msg_12345678901234567890",
+    session: "local/tstv1-selected",
+    phase: "not-sent" as const,
+    content: { ...client.emptyDraft(), input: "Recover me" },
+  };
+  drafts.prompts!.restore([original]);
+  const created = {
+    task: shellTask("task", ["tstv1-created"]),
+    session: shellInfo("tstv1-created"),
+  };
+  const late = Promise.withResolvers<typeof created>();
+  try {
+    const deleted = {
+      ...shellEntry(target.sessionID),
+      deleted: { at: 3, how: "provider" as const },
+    };
+    f.entries("local", [deleted]);
+    f.navigation.navigate(target);
+    await settled();
+    f.session.state.deleted = deleted;
+    f.reply((_sidecar, method) =>
+      method === "tasks.createSession" ? late.promise : Promise.resolve(null)
+    );
+    const before = f.location.hash;
+    const pending = f.navigation.recoverDeletedPrompt(target, original);
+    assertEquals(f.navigation.state.recoveringPrompt, original.messageID);
+    f.navigation.cancelDeletedRecovery();
+    assertEquals(f.navigation.state.recoveringPrompt, undefined);
+    late.resolve(created);
+    await pending;
+    assertEquals(drafts.prompts!.get(original.messageID), original);
+    assertEquals(drafts.prompts!.draft("local/tstv1-created"), undefined);
+    assertEquals(f.location.hash, before);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("creating preserves the previous draft; removing its server asks first", async () => {
   const f = fixture();
   await settled();

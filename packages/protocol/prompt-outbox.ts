@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { PromptInput, PromptPart } from "./rpc.ts";
 import type { ContentSession } from "./content.ts";
+import type { PublicFailure } from "./requests.ts";
 
 export type OutboxPrompt = PromptInput & {
   messageID: string;
@@ -41,6 +42,9 @@ export interface OutboxItem {
   state: Exclude<PromptOutboxState, "recalled" | "forwarded">;
   intent: "queue" | "steer";
   reason?: string;
+  /** Exact post-handoff absence, not a pre-handoff rejection or a retry. */
+  recoverDraft?: true;
+  checkable?: true;
   notConfirmed?: true;
   consentBoundary?: string;
 }
@@ -49,6 +53,8 @@ export interface OutboxFrame {
   sessionID: string | null;
   items: OutboxItem[];
   settled?: readonly { messageID: string; state: "forwarded" | "recalled" }[];
+  /** Live ERR5 notification reference, not a second retained failure. */
+  rejection?: { messageID: string; failure: PublicFailure };
 }
 export interface OutboxWriteReceipt {
   messageID: string;
@@ -57,4 +63,6 @@ export interface OutboxWriteReceipt {
 export interface OutboxStatus {
   state: PromptOutboxState;
   afterRecall?: string;
+  /** Same active row as the session view; terminal records have no payload. */
+  item?: OutboxItem;
 }

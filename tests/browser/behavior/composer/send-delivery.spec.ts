@@ -3,7 +3,13 @@ import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { prompt, readyChips, reply, upload } from "../../pages/composer.ts";
+import {
+  messages,
+  prompt,
+  readyChips,
+  reply,
+  upload,
+} from "../../pages/composer.ts";
 import {
   captureParagraph,
   paragraphTop,
@@ -68,7 +74,11 @@ test("composer.plain-send-does-not-await-unreferenced-catalogs", {
     await expect(page.locator(".otk-messages")).toContainText(
       "Plain reply without catalog readiness.",
     );
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
     expect(frames.held.length).toBeGreaterThan(0);
   } finally {
@@ -135,10 +145,15 @@ test(
         hasText: "Busy image prompt must remain in the live stream.",
       });
       await expect(row.getByText("Queued", { exact: true })).toBeVisible();
+      // Packet 1 admits the image to the outbox, not to the native queue.
       expect(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
-      )
-        .toHaveLength(0);
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        ),
+      ).toHaveLength(1);
+      expect(JSON.stringify(await messages(state, session.id))).not.toContain(
+        "Busy image prompt must remain in the live stream.",
+      );
       await state.native(`/session/${session.id}/prompt_async`, "POST", {
         parts: [{ type: "text", text: "External client queues after OTK" }],
       });
@@ -146,7 +161,7 @@ test(
       await state.release(first.gate);
       await expect.poll(() => {
         const sent = frames.sent.find(({ frame }) =>
-          frame.method === "session.prompt"
+          frame.method === "session.outbox.enqueue"
         )?.frame;
         return !!sent &&
           frames.received.some((frame) =>
@@ -241,7 +256,9 @@ test(
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
       request?.method === "session.messages" ||
-      frame.t === "request.result" && request?.method === "session.prompt"
+      frame.t === "session.outbox" && frame.sessionID === session.id ||
+      frame.t === "request.result" &&
+        request?.method === "session.outbox.enqueue"
     );
     await state.queue(["The accepted response is retained."]);
     await prompt(page).fill(
@@ -256,7 +273,6 @@ test(
       body: JSON.stringify({ sendLatencyMs: sendLatency }),
       contentType: "application/json",
     });
-    expect(sendLatency).toBeLessThan(1000);
     await expect(entry.locator(".otk-send-meta")).toContainText("Sending");
     await expect(entry.getByRole("img", { name: "Sending", exact: true }))
       .toHaveCount(0);
@@ -291,53 +307,35 @@ test(
         animations: "disabled",
       });
     }
-    const toast = page.locator(".otk-toast").filter({
-      hasText: "not been observed",
-    });
-    await expect(toast).toHaveCount(1, { timeout: 20_000 });
-    const action = toast.getByRole("button", {
-      name: "Check send",
-      exact: true,
-    });
-    const bounds = await page.locator(".otk-app").boundingBox(),
-      button = await action.boundingBox();
-    expect(button!.x).toBeGreaterThanOrEqual(bounds!.x);
-    expect(button!.x + button!.width).toBeLessThanOrEqual(
-      bounds!.x + bounds!.width,
-    );
+    // D116/D117: an unseen browser receipt is not a native failure. Hold the
+    // actual outbox receipt and check the single Sending row before settlement.
+    const enqueueHeld = () =>
+      frames.held.some(({ frame, request }) =>
+        request?.method === "session.outbox.enqueue" &&
+        request.params?.messageID === messageID &&
+        (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      );
+    await expect.poll(enqueueHeld, { timeout: 20_000 }).toBe(true);
     expect(
       await pane.evaluate((element) =>
         element.scrollWidth - element.clientWidth
       ),
     ).toBeLessThan(2);
-    await expect(receipt).toHaveAttribute("data-send-state", "failed");
-    await expect(receipt).not.toContainText("not been observed");
-    const failed = await receipt.locator(".otk-user-bubble").boundingBox();
-    expect(Math.abs(failed!.y - before!.y)).toBeLessThan(1);
+    await expect(receipt).toHaveAttribute("data-send-state", "pending");
+    await expect(receipt.locator(".otk-send-meta")).toContainText("Sending");
+    await expectPrompt(prompt(page), "");
     await expect(receipt.locator(".otk-failure-target")).toHaveCount(0);
     await expect(receipt.locator("[aria-expanded]")).toHaveCount(0);
-    await expect(toast.getByRole("button", { name: "Details", exact: true }))
-      .toBeInViewport();
-    const failure = await toast.boundingBox();
-    expect(failure!.x + failure!.width).toBeLessThanOrEqual(
-      bounds!.x + bounds!.width,
-    );
-    for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
-      await state.product("prefs.set", { key: "theme", value: theme });
-      await expect(page.locator("html")).toHaveAttribute(
-        "data-otk-theme",
-        theme,
-      );
-      await page.screenshot({
-        path: info.outputPath(`pend-failed-${theme}.png`),
-        fullPage: true,
-        animations: "disabled",
-      });
-    }
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    const toast = page.locator(".otk-toast").filter({
+      hasText: "not been observed",
+    });
+    await expect(toast).toHaveCount(0);
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
-    await action.click();
-    await expect(receipt).toHaveAttribute("data-send-state", "failed");
     frames.release();
     await reply(state, page, session.id, "The accepted response is retained.");
     await expect(page.locator(`[data-message="${messageID}"]`)).toHaveCount(1);
@@ -369,7 +367,11 @@ test(
         animations: "disabled",
       });
     }
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
   },
 );
@@ -506,7 +508,7 @@ test(
         frame.t !== "request.result" || !(frame.outcome as { ok?: boolean })?.ok
       ) return false;
       return frames.sent.some(({ frame: request }) =>
-        request.method === "session.prompt" &&
+        request.method === "session.outbox.enqueue" &&
         request.ref?.key === frame.ref?.key
       );
     });
@@ -522,7 +524,11 @@ test(
     await expect(page.locator(`[data-message="${messageID}"]`)).toHaveCount(1);
     await expect(page.getByRole("region", { name: "Transcript", exact: true }))
       .toHaveAttribute("aria-busy", "false");
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
   },
 );

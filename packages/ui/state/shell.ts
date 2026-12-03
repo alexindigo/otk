@@ -554,7 +554,11 @@ export function createShellState(
     const delivery = actions.delivery(target);
     const key = sessionKey(target.sidecarId, target.sessionID);
     const id = "message" in saved ? saved.message.id : saved.messageID;
-    const outcome = drafts.resumeSend(key, id, () => void delivery.reload());
+    const outcome = drafts.resumeSend(
+      key,
+      id,
+      () => void delivery.checkSend(id),
+    );
     const operation = intent && sidecars.connection(target.sidecarId).requests
       .operations(target.sessionID)
       .find(({ state }) =>
@@ -565,7 +569,10 @@ export function createShellState(
       operation?.result as
         | Promise<import("@otk/protocol").SubmissionReceipt | null>
         | undefined,
-      outcome && { outcome },
+      outcome && {
+        outcome,
+        recovery: () => drafts.recoveries(key).find((draft) => draft.id === id),
+      },
     );
   };
   const rename = createSessionRename({
@@ -682,7 +689,7 @@ export function createShellState(
             drafts.resumeSend(
               key,
               id,
-              () => void actions.delivery(target).reload(),
+              () => void actions.delivery(target).checkSend(id),
             );
           actions.restoreSend(
             target,
@@ -798,6 +805,28 @@ export function createShellState(
   }, (value) => {
     if (value) resources.syncTabs(value.p, value.input, value.selected);
   });
+  const deletedRecoveries: ShellState["deletedRecoveries"] = (target) => {
+    const key = sessionKey(target.sidecarId, target.sessionID);
+    return [
+      ...drafts.recoveries(key),
+      ...drafts.deletedPrompts(key).map((row) => ({
+        id: row.messageID,
+        kind: "recoverable" as const,
+        draft: row.content,
+        run: () => void navigation.recoverDeletedPrompt(target, row),
+        discard() {
+          try {
+            if (
+              drafts.prompts?.discardDeleted(row) &&
+              row.messageID === navigation.state.recoveringPrompt
+            ) navigation.cancelDeletedRecovery();
+          } catch (cause) {
+            navigation.fail(cause);
+          }
+        },
+      })),
+    ];
+  };
   return {
     reload,
     textSize,
@@ -810,8 +839,7 @@ export function createShellState(
     resources,
     session,
     drafts,
-    deletedRecoveries: (target) =>
-      drafts.recoveries(sessionKey(target.sidecarId, target.sessionID)),
+    deletedRecoveries,
     branchHistory,
     current,
     actions,
