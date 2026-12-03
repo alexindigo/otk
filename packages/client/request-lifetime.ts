@@ -85,6 +85,7 @@ type PermissionSource = {
 type PermissionAttempt = {
   controller: AbortController;
   events: Map<string, PermissionOp>;
+  liveRevision: number;
   count: number;
   bytes: number;
   routingChanged: boolean;
@@ -110,6 +111,8 @@ export class RequestLifetimes {
   #dirty = false;
   #deleted: (id: string) => boolean = () => false;
   #permissionReads = new Map<string, PermissionRead>();
+  #permissionLiveRevision = 0;
+  #permissionLiveOwnership = new WeakMap<RequestLifetime, number>();
   #permissionScopes = new Map<
     string,
     { ids: Set<string>; source: PermissionSource }
@@ -287,6 +290,7 @@ export class RequestLifetimes {
     const attempt = read.attempt = {
       controller: new AbortController(),
       events: new Map(),
+      liveRevision: this.#permissionLiveRevision,
       count: 0,
       bytes: 0,
       routingChanged: false,
@@ -298,9 +302,12 @@ export class RequestLifetimes {
       read.attempt === attempt;
     void (async () => {
       try {
-        const rows = await load(controller.signal);
+        const loaded = await load(controller.signal);
         if (!current()) return;
         this.#atomic(() => {
+          const rows = loaded.filter((row) =>
+            !this.#newerPermissionOwner(row, attempt.liveRevision)
+          );
           const inventorySessions = new Map(
             rows.map(({ id, sessionID }) => [id, sessionID]),
           );
@@ -342,6 +349,11 @@ export class RequestLifetimes {
         read.result.reject(error);
       }
     })();
+  }
+  #newerPermissionOwner(row: PermissionRequest, liveRevision: number): boolean {
+    const owner = this.get("permission", row.id);
+    return !!owner && owner.sessionID !== row.sessionID &&
+      (this.#permissionLiveOwnership.get(owner) ?? 0) > liveRevision;
   }
   #abortPermissionRead(scope: string, read: PermissionRead): void {
     this.#permissionReads.delete(scope);
@@ -403,8 +415,12 @@ export class RequestLifetimes {
       if (
         pending.some((request) =>
           !attempt.events.has(request.id) &&
-          this.#permissionRoute(request, scope, beforeEntry) === "outside" &&
-          this.#permissionInScope(request, scope, read.source.entry)
+          this.#entersPermissionScope(
+            request,
+            scope,
+            beforeEntry,
+            read.source.entry,
+          )
         )
       ) recover.set(scope, read.source);
     }
@@ -412,8 +428,7 @@ export class RequestLifetimes {
       if (
         pending.some((request) =>
           !ids.has(request.id) &&
-          !this.#permissionInScope(request, scope, beforeEntry) &&
-          this.#permissionInScope(request, scope, source.entry)
+          this.#entersPermissionScope(request, scope, beforeEntry, source.entry)
         )
       ) recover.set(scope, source);
       for (const { id, after } of relevant) {
@@ -438,6 +453,15 @@ export class RequestLifetimes {
         this.#recoverPermissionScope(scope, source);
       }
     });
+  }
+  #entersPermissionScope(
+    request: PermissionRequest,
+    scope: string,
+    before: SessionLookup,
+    after: SessionLookup,
+  ): boolean {
+    return !this.#permissionInScope(request, scope, before) &&
+      this.#permissionInScope(request, scope, after);
   }
   resetPermissionScopes(
     matches: (scope: string, entry: SessionLookup) => boolean = () => true,
@@ -503,7 +527,7 @@ export class RequestLifetimes {
           }
         }
         if (op.op === "permission.remove") this.#retirePermissionScopes(id);
-        this.#receive(op);
+        this.#receivePermission(op, id);
         for (const [scope, source] of departures) {
           this.#recoverPermissionScope(scope, source);
         }
@@ -514,6 +538,15 @@ export class RequestLifetimes {
       return;
     }
     this.#receive(op);
+  }
+  #receivePermission(op: PermissionOp, id: string): void {
+    this.#receive(op);
+    if (op.op !== "permission.upsert") return;
+    const owner = this.get("permission", id);
+    // Store only recency on the owning record, even when no scope journals it.
+    if (owner) {
+      this.#permissionLiveOwnership.set(owner, ++this.#permissionLiveRevision);
+    }
   }
   #retirePermissionScopes(id: string): void {
     for (const [scope, { ids }] of this.#permissionScopes) {
