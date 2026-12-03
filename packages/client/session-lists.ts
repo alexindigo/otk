@@ -135,42 +135,78 @@ export function createSessionLists(
     };
     if (page.load.state === "complete") list.covered = true;
     changed();
-    const context = async () => {
-      const entries = new Map(list.items.map((item) => [item.id, item]));
-      const seen = new Set(entries.keys());
-      for (const item of entries.values()) {
-        const parent = item.parentID;
-        if (!parent || seen.has(parent)) continue;
-        seen.add(parent);
-        const info = await rpc.call(
-          "session.get",
-          { sessionID: parent },
-          pending.abort.signal,
-        );
-        if (
-          pending.abort.signal.aborted || list.revision !== revision ||
-          list.items !== acquired
-        ) return;
-        entries.set(parent, {
-          id: info.id,
-          directory: info.directory,
-          parentID: info.parentID,
-          title: info.title,
-          timeCreated: info.time.created,
-          hierarchy: info.hierarchy,
-        });
+    const acquired = list.items;
+    const answered = list.readout;
+    const entries = new Map(acquired.map((item) => [item.id, item]));
+    const seen = new Set(entries.keys());
+    const rows = entries.values();
+    const active = () =>
+      list.active && !stopped &&
+      !pending.abort.signal.aborted && list.revision === revision &&
+      list.items === acquired;
+    const context = async (parent?: string): Promise<void> => {
+      for (;;) {
+        if (!active()) return;
+        if (!parent) {
+          const next = rows.next();
+          if (next.done) break;
+          parent = next.value.parentID;
+          if (!parent || seen.has(parent)) {
+            parent = undefined;
+            continue;
+          }
+        }
+        const sessionID = parent;
+        try {
+          const info = await rpc.call(
+            "session.get",
+            { sessionID },
+            pending.abort.signal,
+          );
+          if (!active()) return;
+          entries.set(sessionID, {
+            id: info.id,
+            directory: info.directory,
+            parentID: info.parentID,
+            title: info.title,
+            timeCreated: info.time.created,
+            hierarchy: info.hierarchy,
+          });
+          seen.add(sessionID);
+        } catch (error) {
+          if (!active() || list.readout.tag === "failed") return;
+          const failure = {
+            tag: "failed" as const,
+            value: answered.value,
+            cause: {
+              ...(actionFeedback(error) ??
+                errorFeedback("Session ancestry unavailable")!),
+              action: {
+                label: "Retry",
+                run: async () => {
+                  if (!active() || list.readout !== failure) return;
+                  list.readout = { tag: "loading", value: answered.value };
+                  changed();
+                  await context(sessionID);
+                  if (!active() || list.readout.tag !== "loading") return;
+                  list.readout = answered;
+                  changed();
+                },
+              },
+            },
+          };
+          list.readout = failure;
+          changed();
+          return;
+        }
+        parent = undefined;
       }
       if (entries.size !== list.items.length) {
         list.structures = [...entries.values()];
         changed();
       }
     };
-    const acquired = list.items;
-    void context().catch((error) => {
-      if (!pending.abort.signal.aborted) {
-        console.warn("Session ancestry unavailable", error);
-      }
-    });
+    if (page.load.state === "complete") void context();
   };
   const read = (
     list: List,
