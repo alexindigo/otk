@@ -51,16 +51,19 @@ Deno.test("a selected session behind another view is not an already-open offer",
   });
 });
 
-Deno.test("Open observes the presented view, not only retained selection", async () => {
+Deno.test("Open requires the navigation owner's publication, not only retained selection", async () => {
   let session = "current", viewing = false, reveal = false;
   const hub = new CommandHub(() => ({ sidecar: "one", session, viewing }));
   registerSessionCommands(hub, {
     available: () => true,
     create: () => Promise.resolve(),
     open() {},
-    child: (id) => {
+    child: (id, published) => {
       session = id;
-      if (reveal) viewing = true;
+      if (reveal) {
+        viewing = true;
+        published?.();
+      }
       return true;
     },
     older: () => Promise.resolve(),
@@ -71,6 +74,53 @@ Deno.test("Open observes the presented view, not only retained selection", async
   reveal = true;
   assertEquals((await action.run()).kind, "shown");
 });
+
+for (
+  const command of ["session.open", "session.open-target", "session.child"]
+) {
+  Deno.test(`${command} forwards the invocation publication to the navigation owner`, async () => {
+    const target = { sidecarId: "one", sessionID: "other" };
+    const hub = new CommandHub(() => ({ sidecar: "one", session: "current" }));
+    const completion = Promise.withResolvers<boolean>();
+    const invoked = Promise.withResolvers<void>();
+    function open(input: typeof target, published?: () => void) {
+      assertEquals(input, target);
+      published?.();
+      invoked.resolve();
+      return completion.promise;
+    }
+    registerSessionCommands(hub, {
+      available: () => true,
+      create: () => Promise.resolve(),
+      open,
+      child: (sessionID, published) =>
+        open({ sidecarId: "one", sessionID }, published),
+      older: () => Promise.resolve(),
+      retry: () => Promise.resolve(),
+    });
+    registerSessionTargetCommands(hub, {
+      current: () => ({ sidecarId: "one", sessionID: "current" }),
+      exists: () => true,
+      connected: () => true,
+      open,
+      close: () => Promise.resolve(false),
+      closeNested: () => Promise.resolve(false),
+      hasNested: () => false,
+    });
+    const result = hub.control(
+      command,
+      command === "session.child" ? target.sessionID : target,
+      { target, unshown: "No session opened", recovery: "Try again" },
+    ).run();
+    const observed = await Promise.race([
+      result,
+      invoked.promise.then(() => ({ kind: "pending" } as const)),
+    ]);
+    completion.resolve(false);
+    assertEquals(observed, { kind: "shown" });
+    assertEquals(await result, { kind: "shown" });
+  });
+}
 
 Deno.test("routing to the current session stays an ordinary re-selection", () => {
   // Notification defaults, the project picker and rows route without offering.

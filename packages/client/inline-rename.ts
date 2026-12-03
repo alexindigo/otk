@@ -24,7 +24,8 @@ export interface InlineRenameField<T> {
 }
 
 export interface InlineRename<T> extends InlineRenameField<T> {
-  start(target: T): void;
+  /** Seed the input independently of the original title used by commit. */
+  start(target: T, options?: { input?: string; published?(): void }): void;
   observe(): void;
   matches(target: T): boolean;
   snapshot(): unknown;
@@ -81,13 +82,14 @@ export function createInlineRename<T extends { title: string }>(o: {
         state.input = saved.input;
       });
     },
-    start(target) {
+    start(target, options) {
       cancel();
       editing = target;
       store.update((state) => {
         state.editing = target;
-        state.input = target.title;
+        state.input = options?.input ?? target.title;
       });
+      options?.published?.();
     },
     cancel,
     observe() {

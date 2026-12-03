@@ -76,6 +76,7 @@ import {
 import { registerAttentionCommands } from "./commands/attention.ts";
 import { registerApprovalCommands } from "./commands/approvals.ts";
 import { registerSessionActionCommands } from "./commands/session-actions.ts";
+import { bindDestinationRetry } from "./commands/destination-retry.ts";
 import { registerCodeBlockCommands } from "../features/code-blocks.tsx";
 import { registerFileCommands } from "../features/file-paths.tsx";
 import { registerWorkCommands } from "../features/work.tsx";
@@ -615,21 +616,9 @@ export default function Shell(
       : "";
   };
   const destinationLoad = navigation.destinationLoad;
-  onCleanup(commands.register({
-    id: "navigation.retry",
-    title: "Retry loading this destination",
-    description: "Try loading this destination again.",
-    category: "Navigation",
-    scope: "control",
-    enabled: () => destinationLoad()?.phase === "unavailable",
-    run: navigation.retryDestination,
-  }));
-  const retryDestination = commands.control("navigation.retry", undefined, {
-    target: { label: "Selected destination" },
-    shown: () => destinationLoad()?.phase !== "unavailable",
-    unshown: "The destination did not start loading.",
-    recovery: "Reconnect and try loading this destination again.",
-  });
+  const { action: retryDestination, release: releaseDestinationRetry } =
+    bindDestinationRetry(commands, navigation);
+  onCleanup(releaseDestinationRetry);
   const projectProgress = (id: string) => {
     const progress = resources.progress(id);
     return progress.busy ? progress.text : "";

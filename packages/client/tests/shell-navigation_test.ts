@@ -653,19 +653,36 @@ for (const reopen of ["Open", "Retry"]) {
       return held[count++].promise as Promise<RpcResult<M>>;
     };
     try {
-      const first = f.navigation.openSessionInTask(target);
-      const joined = f.navigation.openSessionInTask(target);
+      const presentations: [string, client.Selection | undefined][] = [];
+      const first = f.navigation.openSessionInTask(target, () => {
+        presentations.push(["first", f.navigation.pane().session]);
+      });
+      const joined = f.navigation.openSessionInTask(target, () => {
+        presentations.push(["joined", f.navigation.pane().session]);
+      });
       assertEquals(count, 1);
       assertEquals(f.navigation.destinationLoad()?.phase, "loading");
       held[0].reject(new Error("First destination failed"));
       assertEquals(await Promise.all([first, joined]), [false, false]);
       assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
       const history = f.navigation.state.history.at;
-      if (reopen === "Retry") f.navigation.retryDestination();
-      const next = f.navigation.openSessionInTask(target);
+      if (reopen === "Retry") {
+        let phase: string | undefined;
+        f.navigation.retryDestination(() => {
+          phase = f.navigation.destinationLoad()?.phase;
+        });
+        assertEquals(phase, "loading");
+      }
+      const next = f.navigation.openSessionInTask(target, () => {
+        presentations.push(["next", f.navigation.pane().session]);
+      });
+      const nextJoined = f.navigation.openSessionInTask(target, () => {
+        presentations.push(["next joined", f.navigation.pane().session]);
+      });
       assertEquals(count, 2);
       assertEquals(f.navigation.destinationLoad()?.phase, "loading");
       assertEquals(f.navigation.state.history.at, history);
+      assertEquals(presentations, []);
       const hierarchy = projectSessionHierarchy(
         [shellEntry(target.sessionID)],
         [],
@@ -675,7 +692,8 @@ for (const reopen of ["Open", "Retry"]) {
         hierarchy: hierarchy.get(target.sessionID)!,
         deleted: false,
       });
-      assertEquals(await next, true);
+      assertEquals(await Promise.all([next, nextJoined]), [true, true]);
+      assertEquals(presentations, [["next", target], ["next joined", target]]);
       assertEquals(f.session.state.selection?.sessionID, target.sessionID);
       assertEquals(f.navigation.destinationLoad(), undefined);
     } finally {
@@ -706,6 +724,37 @@ Deno.test("failed project default retries on welcome without a new navigation in
     f.stop();
   }
 });
+
+Deno.test("project destination Retry publishes loading before the next default lookup", async () => {
+  const f = fixture("");
+  const project = { sidecarId: "local", directory: "/retry" };
+  const phases: (string | undefined)[] = [];
+  let lookups = 0;
+  const held = Promise.withResolvers<string | undefined>();
+  try {
+    f.resources.projectContents = () => "loading";
+    f.resources.projectSession = () =>
+      ++lookups === 1
+        ? Promise.reject(new Error("Project lookup failed"))
+        : held.promise;
+    f.navigation.openProject(project);
+    await settled();
+    assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
+    f.navigation.retryDestination(() => {
+      phases.push(f.navigation.destinationLoad()?.phase);
+      assertEquals(lookups, 1);
+    });
+    assertEquals(phases, ["loading"]);
+    assertEquals(lookups, 2);
+    held.resolve(undefined);
+    await settled();
+    assertEquals(f.navigation.destinationLoad(), undefined);
+    assertEquals(phases, ["loading"]);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("project defaults replace the pending entry even on traversal, preserving Forward", async () => {
   const f = fixture();
   try {
@@ -1458,10 +1507,11 @@ for (const transport of ["pending", "offline"] as const) {
   });
 }
 
-Deno.test("a failed task lookup retains the selected destination and retries in place", async () => {
-  const f = fixture("");
+Deno.test("a failed task lookup publishes Retry loading in place before a later failure", async () => {
+  const f = fixture("", undefined, true, true, true);
   const project = { sidecarId: "local", directory: "/p" };
   const task = shellTask("pending", []);
+  const held = Promise.withResolvers<{ task: typeof task }>();
   let lookups = 0;
   try {
     f.resources.receive("local", {
@@ -1474,6 +1524,8 @@ Deno.test("a failed task lookup retains the selected destination and retries in 
       if (method !== "tasks.select") return Promise.resolve(null);
       return ++lookups === 1
         ? Promise.reject(new Error("Lost task reply"))
+        : lookups === 2
+        ? held.promise
         : Promise.resolve({ task });
     });
     void f.navigation.selectTask(project, task.id);
@@ -1486,12 +1538,29 @@ Deno.test("a failed task lookup retains the selected destination and retries in 
       kind: "task",
       taskID: task.id,
     });
-    f.navigation.retryDestination();
+    const publications: string[] = [];
+    const published = function recordPublication() {
+      publications.push(f.navigation.destinationLoad()?.phase ?? "unshown");
+    };
+    f.navigation.retryDestination(published);
     assertEquals(f.navigation.state.destinationLoad?.phase, "loading");
+    assertEquals(publications, ["loading"]);
+    assertEquals(lookups, 2);
+    held.reject(new Error("Lost retry reply"));
+    await settled();
+    assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
+    assertEquals(f.reports.map((report) => report.kind), [
+      "failure",
+      "failure",
+    ]);
+    assertEquals(publications, ["loading"]);
+    f.navigation.retryDestination();
     await settled();
     assertEquals(f.navigation.state.destinationLoad, undefined);
     assertEquals(f.navigation.state.history.at, at);
-    assertEquals(lookups, 2);
+    f.navigation.retryDestination(published);
+    assertEquals(publications, ["loading"]);
+    assertEquals(lookups, 3);
   } finally {
     f.stop();
   }
@@ -1536,41 +1605,57 @@ Deno.test("an accepted helper route selects the owning task without changing its
   }
 });
 
-Deno.test("open commands publish known views before the lookup and fence superseded completion", async () => {
-  const f = fixture("");
-  const row = shellEntry("tstv1-other");
-  const target = { sidecarId: "local", sessionID: row.id };
-  const held = Promise.withResolvers<TaskDestination>();
-  const rpc = f.resources.sidecars.connection(target.sidecarId).rpc;
-  const call = rpc.call.bind(rpc);
-  rpc.call = (method, params, options) =>
-    method === "tasks.destination"
-      ? held.promise as never
-      : call(method, params, options);
-  let observed: boolean | undefined;
-  try {
-    f.entries("local", [row]);
-    const opening = f.navigation.openSessionInTask(target).then((value) => {
-      observed = value;
-      return value;
+for (const known of [true, false]) {
+  for (const successor of ["another session", "Settings"]) {
+    Deno.test(`Open to a ${known ? "known" : "resolving"} session before ${successor} reports only its own presentation`, async () => {
+      const f = fixture("");
+      const row = shellEntry("tstv1-a");
+      const other = shellEntry("tstv1-b");
+      const target = { sidecarId: "local", sessionID: row.id };
+      const next = { sidecarId: "local", sessionID: other.id };
+      const held = Promise.withResolvers<TaskDestination>();
+      const rpc = f.resources.sidecars.connection(target.sidecarId).rpc;
+      const call = rpc.call.bind(rpc);
+      rpc.call = (method, params, options) =>
+        method === "tasks.destination" &&
+          (params as RpcParams<"tasks.destination">).sessionID === row.id
+          ? held.promise as never
+          : call(method, params, options);
+      const presentations: (client.Selection | undefined)[] = [];
+      let observed: boolean | undefined;
+      try {
+        f.entries("local", known ? [row, other] : [other]);
+        const opening = f.navigation.openSessionInTask(target, () => {
+          presentations.push(f.navigation.pane().session);
+        }).then((value) => {
+          observed = value;
+          return value;
+        });
+        assertEquals(f.location.hash, "#/local/tstv1-a");
+        assertEquals(f.navigation.pane().session, known ? target : undefined);
+        assertEquals(presentations, known ? [target] : []);
+        await settled();
+        assertEquals(observed, undefined);
+        if (successor === "Settings") f.navigation.showSettings();
+        else assert(f.navigation.navigate(next));
+        assertEquals(await opening, false);
+        held.resolve({
+          directory: row.directory,
+          hierarchy: projectSessionHierarchy([row], []).get(row.id)!,
+        });
+        await settled();
+        assertEquals(presentations, known ? [target] : []);
+        assertEquals(
+          f.session.state.selection,
+          successor === "Settings" ? (known ? target : undefined) : next,
+        );
+        assertEquals(f.navigation.state.pendingSelection, undefined);
+      } finally {
+        f.stop();
+      }
     });
-    await settled();
-    assertEquals(f.location.hash, "#/local/tstv1-other");
-    assertEquals(observed, undefined);
-    assertEquals(f.session.state.selection, target);
-    f.navigation.showSettings();
-    assertEquals(await opening, false);
-    held.resolve({
-      directory: row.directory,
-      hierarchy: projectSessionHierarchy([row], []).get(row.id)!,
-    });
-    await settled();
-    assertEquals(f.session.state.selection, target);
-    assertEquals(f.navigation.state.pendingSelection, undefined);
-  } finally {
-    f.stop();
   }
-});
+}
 
 Deno.test("a locally accepted task session persists only project location fields before the destination reply", async () => {
   const f = fixture("");
@@ -1594,7 +1679,14 @@ Deno.test("a locally accepted task session persists only project location fields
         ? held.promise as never
         : call(method, params, options);
 
-    const opening = f.navigation.openSessionInTask(target);
+    const presentations: string[] = [];
+    const opening = f.navigation.openSessionInTask(target, () => {
+      presentations.push("first");
+    });
+    const joined = f.navigation.openSessionInTask(target, () => {
+      presentations.push("joined");
+    });
+    assertEquals(presentations, ["first", "joined"]);
     assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
     f.navigation.observeView({
       selected: f.session.state.selection,
@@ -1612,7 +1704,8 @@ Deno.test("a locally accepted task session persists only project location fields
     }]];
     assertEquals(writes(), expected);
     held.resolve({ directory: row.directory, hierarchy, task });
-    assert(await opening);
+    assertEquals(await Promise.all([opening, joined]), [true, true]);
+    assertEquals(presentations, ["first", "joined"]);
     assertEquals(writes(), expected);
   } finally {
     f.stop();
@@ -1779,7 +1872,17 @@ Deno.test("child navigation accepts the route without prompting for kept input",
   );
   f.guard.mark("permissions", true);
   f.consent(false);
-  assertEquals(await f.navigation.openChild("tstv1-other"), true);
+  const presentations: (client.Selection | undefined)[] = [];
+  assertEquals(
+    await f.navigation.openChild("tstv1-other", () => {
+      presentations.push(f.navigation.pane().session);
+    }),
+    true,
+  );
+  assertEquals(presentations, [{
+    sidecarId: "local",
+    sessionID: "tstv1-other",
+  }]);
   assertEquals(f.location.hash, "#/local/tstv1-other");
   assertEquals(f.messages, []);
   f.stop();

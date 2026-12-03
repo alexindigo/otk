@@ -34,7 +34,7 @@ type Failed = { value: Value; cause: unknown; order: number };
 interface ShellLayoutOwner {
   state: { layout: ShellLayout };
   receive(frame: Extract<ServerFrame, { t: "prefs" }>): void;
-  patch(value: Partial<ShellLayout>): Promise<void>;
+  patch(value: Partial<ShellLayout>, published?: () => void): Promise<void>;
   disclosure(field: DisclosureLayoutField, collapsed: boolean): Promise<void>;
   disclosureStatus(field: DisclosureLayoutField): {
     pending: boolean;
@@ -350,7 +350,10 @@ export function createShellLayout(o: {
     }
   }
 
-  function choose(values: [ShellLayoutField, Value][]): Promise<void> {
+  function choose(
+    values: [ShellLayoutField, Value][],
+    published?: () => void,
+  ): Promise<void> {
     const settled = values.map(([field, value]) => {
       const done = Promise.withResolvers<void>();
       const choice = { value, intent: o.intent(), at: Date.now(), done };
@@ -367,6 +370,7 @@ export function createShellLayout(o: {
     if (settled.length) {
       remember();
       publish();
+      published?.();
       pump();
     }
     return Promise.all(settled).then(() => {});
@@ -437,7 +441,7 @@ export function createShellLayout(o: {
         error: failureOrder ? failed.get(field)?.cause : undefined,
       };
     },
-    patch(value: Partial<ShellLayout>): Promise<void> {
+    patch(value: Partial<ShellLayout>, published?: () => void): Promise<void> {
       const rest = { ...value };
       const choices: [ShellChromeField, Value][] = [];
       for (const field of SHELL_CHROME_FIELDS) {
@@ -446,7 +450,7 @@ export function createShellLayout(o: {
         if (selected === undefined) continue;
         choices.push([field, selected]);
       }
-      const settled: Promise<unknown>[] = [choose(choices)];
+      const settled: Promise<unknown>[] = [choose(choices, published)];
       if (Object.keys(rest).length) {
         settled.push(Promise.resolve().then(() => o.persist(rest, o.intent())));
       }

@@ -28,7 +28,7 @@ export interface ExecutionEditor {
   readonly editable: boolean;
   readonly canSave: boolean;
   edit(value: ExecutionSetting): void;
-  save(): Promise<void>;
+  save(published?: () => void): Promise<void>;
   checkpoint(): ExecutionSetting | undefined;
   restore(checkpoint: unknown): void;
 }
@@ -96,7 +96,7 @@ export function createExecutionEditor(o: {
         });
       }
     },
-    async save() {
+    async save(published) {
       const choice = setting();
       if (!choice || !editable() || !dirty()) return;
       draft.update((state) => {
@@ -115,6 +115,8 @@ export function createExecutionEditor(o: {
           state.saving = false;
         });
       }
+      // The save port waits for the committed revision; later edits are separate.
+      published?.();
     },
     checkpoint: () => draft.state.choice,
     restore(value) {

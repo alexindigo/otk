@@ -605,22 +605,47 @@ export class SessionTerminals {
     }
     return info;
   }
-  async close(id: string): Promise<void> {
+  async close(id: string, published?: () => void): Promise<void> {
     if (!this.#alive) throw new Error("Session terminals are disposed");
+    const startedAt = this.#current.read.value?.find((item) => item.id === id)
+      ?.startedAt;
     await this.conn.rpc.call("terminal.close", {
       sessionID: this.sessionID,
       terminalID: id,
     });
-    this.#release(id);
+    if (this.#alive) this.#publishClose(id, startedAt);
+    // The mutation owns the close. A list read only reconciles other changes.
+    published?.();
     await this.refresh();
   }
-  #release(id: string): void {
+  #publishClose(id: string, startedAt: number | undefined): void {
+    const current = this.#current.read.value?.find((item) => item.id === id);
+    // A daemon replacement can publish a new shell with the old ordinal.
+    if (current && startedAt !== undefined && current.startedAt !== startedAt) {
+      return;
+    }
+    this.#release(id, (state) => {
+      const read = state.read;
+      const value = read.value?.filter((item) => item.id !== id);
+      if (value && read.tag !== "unsupported") {
+        state.read = read.tag === "ready" || read.tag === "empty"
+          ? { tag: value.length ? "ready" : "empty", value }
+          : { ...read, value };
+      }
+      if (state.selected === id) state.selected = value?.[0]?.id;
+    });
+  }
+  #release(
+    id: string,
+    update?: (state: Omit<SessionTerminalsState, "list">) => void,
+  ): void {
     const lease = this.#retained.get(id);
     this.#retained.delete(id);
     lease?.attachment.close();
     this.#update((state) => {
       state.retained = [...this.#retained.keys()];
       state.disconnected = state.disconnected.filter((key) => key !== id);
+      update?.(state);
     });
   }
   show(id: string, sink: TerminalSink): TerminalAttachment {

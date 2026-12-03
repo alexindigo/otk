@@ -102,7 +102,10 @@ type OwnedCommand<A, R> = {
 /** Independently mountable controls get isolated, owner-scoped action IDs. */
 export function ownedAction<A = void, R = void>(
   name: string,
-  run: (args: A) => R | Promise<R>,
+  run: (
+    args: A,
+    context: import("@otk/client").CommandContext,
+  ) => R | Promise<R>,
   ...configuration: [NoInfer<A>] extends [void] ? [
       options?: Pick<
         Command<NoInfer<A>, R>,
@@ -138,6 +141,6 @@ export function ownedAction<A = void, R = void>(
     title: name,
     category: "Controls",
     ...options,
-    run: (_ctx, args: A) => run(args),
+    run: (context, args: A) => run(args, context),
   } as CommandDefinition<A, R>);
 }

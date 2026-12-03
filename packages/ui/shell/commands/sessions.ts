@@ -21,13 +21,16 @@ export function bindNewSessionShortcut(keymap: Keymap): () => void {
 export function registerSessionCommands(commands: CommandHub, actions: {
   available(input?: { sidecarId: string; directory: string }): boolean;
   create(input?: { sidecarId: string; directory: string }): Promise<void>;
-  open(input: Selection): void | boolean | Promise<boolean>;
+  open(
+    input: Selection,
+    published?: () => void,
+  ): void | boolean | Promise<boolean>;
   pending?: {
     canOpen(target?: PendingCreationTarget): boolean;
     open(target: PendingCreationTarget): boolean;
   };
   /** False when guarded navigation refused the transition. */
-  child(id: string): boolean | Promise<boolean>;
+  child(id: string, published?: () => void): boolean | Promise<boolean>;
   older(): Promise<void>;
   retry(): Promise<void>;
 }): () => void {
@@ -69,7 +72,8 @@ export function registerSessionCommands(commands: CommandHub, actions: {
           sessionID: { type: "string" },
         },
       },
-      run: (_ctx, input: Selection) => actions.open(input),
+      run: (context, input: Selection) =>
+        actions.open(input, context.published),
     }),
     commands.register({
       id: "session.child",
@@ -82,7 +86,7 @@ export function registerSessionCommands(commands: CommandHub, actions: {
         context.viewing !== false && context.session === id
           ? { available: false, reason: "Already open", hidden: true }
           : { available: true },
-      run: (_ctx, id: string) => actions.child(id),
+      run: (context, id: string) => actions.child(id, context.published),
     }),
     commands.register({
       id: "session.older",
@@ -130,7 +134,7 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
   current(): Selection | undefined;
   exists(target: Selection): boolean;
   connected(target: Selection): boolean;
-  open(target: Selection): boolean | Promise<boolean>;
+  open(target: Selection, published?: () => void): boolean | Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
   closeNested(target: Selection): Promise<boolean>;
   hasNested(target: Selection): boolean;
@@ -172,7 +176,8 @@ export function registerSessionTargetCommands(commands: CommandHub, actions: {
           : context.transition && shown(target, context)
           ? { available: false, reason: "Already open", hidden: true }
           : { available: true },
-      run: (_ctx, target: Selection) => actions.open(target),
+      run: (context, target: Selection) =>
+        actions.open(target, context.published),
     }),
     commands.register({
       id: "session.close",
