@@ -49,7 +49,8 @@
     "question-composer-answer",
     "question-answered",
     "recovered-retry",
-    "run-failed"
+    "run-failed",
+    "question-answered-native"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -537,6 +538,12 @@
     },
     "run-failed@600": {
       "reply-footer": [[72, 261, 456, 160]]
+    },
+    "question-answered-native@1280": {
+      "transcript": [[248, 87, 984, 575]]
+    },
+    "question-answered-native@600": {
+      "transcript": [[48, 87, 504, 575]]
     }
   }
 }
