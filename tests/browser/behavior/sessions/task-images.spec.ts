@@ -8,8 +8,188 @@ import { settledNativeReply } from "../../pages/transcript.ts";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Locator } from "@playwright/test";
+import { samplePng } from "../../pages/inline-images.ts";
+
+test("sessions.upload-shares-image-verdict-and-exact-retry", {
+  tag: ["@sessions", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const session = await seed(state, "Image recovery");
+  await state.product("tasks.create", {
+    name: "Image recovery task",
+    directory: state.directory,
+    sessions: [session.id],
+  });
+  await openSession(state, page, session.id);
+  let release!: () => void;
+  const response = new Promise<void>((resolve) => release = resolve);
+  let refuse = true;
+  const requests: string[] = [];
+  await page.route((url) =>
+    url.pathname.endsWith("/inline-image") &&
+    url.searchParams.get("part") === "file:0", async (route) => {
+    requests.push(route.request().url());
+    await response;
+    if (refuse) await route.abort("failed");
+    else await route.continue();
+  });
+  try {
+    await state.queue(["Image received"]);
+    await state.product("session.prompt", {
+      sessionID: session.id,
+      mode: "normal",
+      parts: [{
+        kind: "file",
+        source: "upload",
+        name: "shared-picture.png",
+        mime: "image/png",
+        dataBase64: samplePng(72, 48, 1).toString("base64"),
+      }],
+    });
+    await page.getByRole("tab", { name: "Images", exact: true }).click();
+    const panel = page.locator(".otk-task-images");
+    const transcript = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    const tile = panel.getByRole("button", {
+      name: "Open image: shared-picture.png",
+    });
+    await tile.click();
+    const dialog = page.getByRole("dialog", { name: "shared-picture.png" });
+    await expect(dialog.getByText("Loading image...", { exact: true }))
+      .toBeVisible();
+    await expect.poll(() => requests.length).toBe(1);
+    release();
+    const unavailable = (scope: Locator) =>
+      scope.getByText("Image unavailable", { exact: true });
+    await expect(unavailable(dialog)).toBeVisible();
+    await expect(unavailable(panel)).toHaveCount(1);
+    await expect(unavailable(transcript)).toHaveCount(1);
+    refuse = false;
+    await dialog.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(dialog.getByRole("img", { name: "shared-picture.png" }))
+      .toHaveJSProperty("naturalWidth", 72);
+    await page.keyboard.press("Escape");
+    await expect(tile.locator("img")).toHaveJSProperty("naturalWidth", 72);
+    await expect(transcript.getByRole("img", { name: "shared-picture.png" }))
+      .toHaveJSProperty("naturalWidth", 72);
+    expect(requests).toHaveLength(2);
+    expect(new Set(requests).size).toBe(1);
+    await settledNativeReply(state, session.id, "Image received");
+  } finally {
+    release();
+  }
+});
 
 test.use({ profile: "sessions-tasks", timezoneId: "America/Los_Angeles" });
+
+test("sessions.native-inline-image-shares-verdict-with-tile-and-preview", {
+  tag: ["@sessions", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  const inlineSupported = info.project.name !== "oc-1.19.3";
+  const session = await seed(state, "Native picture recovery");
+  const path = join(state.directory, "native-picture.png");
+  await writeFile(path, samplePng(72, 48, 1));
+  await state.product("tasks.create", {
+    name: "Native picture task",
+    directory: state.directory,
+    sessions: [session.id],
+  });
+  await openSession(state, page, session.id);
+  let release!: () => void;
+  const response = new Promise<void>((resolve) => release = resolve);
+  const requests: string[] = [];
+  let refuse = true;
+  await page.route(
+    (url) =>
+      url.pathname.endsWith("/inline-image") &&
+      url.searchParams.get("part")?.startsWith("tool:") === true,
+    async (route) => {
+      requests.push(route.request().url());
+      await response;
+      if (refuse) await route.abort("failed");
+      else await route.continue();
+    },
+  );
+  try {
+    await state.controller.call("queueScript", {
+      lease: state.lease.lease,
+      chunks: [],
+      tool: { name: "read", input: { path, filePath: path } },
+    });
+    await state.queue(["Native picture read"]);
+    await state.product("session.prompt", {
+      sessionID: session.id,
+      mode: "normal",
+      parts: [{ kind: "text", text: "Read the test image" }],
+    });
+    await expect(page.getByText("Native picture read", { exact: true }))
+      .toBeVisible();
+    await page.getByRole("tab", { name: "Images", exact: true }).click();
+    const panel = page.locator(".otk-task-images");
+    await panel.getByRole("button", { name: "Agent images", exact: true })
+      .click();
+    const tile = panel.getByRole("button", {
+      name: "Open image: native-picture.png",
+      exact: true,
+    });
+    const transcript = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    const work = transcript.getByRole("button", {
+      name: /Work log:.*Read native-picture\.png/,
+    });
+    const rail = page.locator(".otk-right-panel");
+    const read = rail.locator('[data-tool="read"]').getByRole("button", {
+      expanded: false,
+    }).first();
+    const inline = rail.getByRole("button", {
+      name: /^Open image: .*\/native-picture\.png$/,
+    });
+    if (inlineSupported) {
+      await work.click();
+      await read.click();
+      await inline.click();
+    } else await tile.click();
+    const dialog = page.getByRole("dialog", { name: /native-picture\.png$/ });
+    await expect(dialog.getByText("Loading image...", { exact: true }))
+      .toBeVisible();
+    await expect.poll(() => requests.length).toBe(1);
+    release();
+    for (const surface of [rail, dialog]) {
+      await expect(surface.getByText("Image unavailable", { exact: true }))
+        .toHaveCount(1);
+    }
+    await page.keyboard.press("Escape");
+    if (inlineSupported) {
+      await rail.getByRole("tab", { name: "Images", exact: true }).click();
+      await panel.getByRole("button", { name: "Agent images", exact: true })
+        .click();
+    }
+    await expect(panel.getByText("Image unavailable", { exact: true }))
+      .toHaveCount(1);
+    refuse = false;
+    await panel.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(tile.locator("img")).toHaveJSProperty("naturalWidth", 72);
+    await tile.click();
+    await expect(dialog.getByRole("img", { name: /native-picture\.png$/ }))
+      .toHaveJSProperty("naturalWidth", 72);
+    await page.keyboard.press("Escape");
+    await work.click();
+    const reopened = rail.locator('[data-tool="read"]').getByRole("button", {
+      expanded: false,
+    });
+    if (await reopened.count()) await reopened.first().click();
+    if (inlineSupported) {
+      await expect(inline.locator("img")).toHaveJSProperty("naturalWidth", 72);
+    } else await expect(inline).toHaveCount(0);
+    expect(requests).toHaveLength(2);
+    expect(new Set(requests).size).toBe(1);
+  } finally {
+    release();
+  }
+});
 
 test("sessions.D103-images-include-an-unopened-helper", {
   tag: ["@sessions", "@isolated"],

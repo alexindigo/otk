@@ -18,14 +18,18 @@ import {
   type ImageSource,
   imageSource,
   inlineImageUrl,
+  pictureSource,
 } from "@otk/client";
-import type { InlineImageFact } from "@otk/protocol";
+import type { InlineImageFact, TaskImageRef } from "@otk/protocol";
 import type { FileTarget } from "../features/file-paths.tsx";
 import { useContentIdentity } from "../features/transcript-context.tsx";
-import { useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
+import { useCommandPorts } from "../keyboard/context.tsx";
 import ActionButton from "./ActionButton.tsx";
 import PathLink, { FilePathServices, PathContext } from "./PathLink.tsx";
 import { contextTarget } from "./context-target.ts";
+import ImageThumbnail from "./ImageThumbnail.tsx";
+import { imageRead } from "../features/image-reads.ts";
+import type { ImageRead } from "@otk/client";
 
 type ImageFact = Extract<InlineImageFact, { status: "image" }>;
 type Failed =
@@ -82,64 +86,71 @@ export function Unavailable(
 }
 
 function Picture(props: {
-  src: string;
   alt: string;
   name: string;
   file?: ImageFact;
   target?: FileTarget;
   action: ActionControl;
-  failed(): void;
+  read: ImageRead;
 }) {
   const id = `inline-image-${createUniqueId()}`;
   const bind = props.target &&
     contextTarget(() => ({ kind: "file", data: props.target! }));
   return (
-    <ActionButton
-      id={id}
-      class="otk-inline-image"
-      inline={{ popup: "dialog" }}
-      label={`Open image: ${props.alt || props.name}`}
-      tooltip={`Image ${
-        props.alt || props.name
-      } - open the full image preview.`}
-      ref={bind}
-      action={props.action}
-    >
-      <img
-        src={props.src}
-        alt={props.alt}
-        width={props.file?.width}
-        height={props.file?.height}
-        loading="lazy"
-        decoding="async"
-        crossorigin={props.target ? "use-credentials" : undefined}
-        onError={() => props.failed()}
-      />
-    </ActionButton>
+    <ImageThumbnail
+      state={props.read.state}
+      alt={props.alt}
+      width={props.file?.width}
+      height={props.file?.height}
+      loading="lazy"
+      onDemand={props.read.start}
+      onLoad={(attempt) => props.read.loaded(attempt)}
+      onError={(attempt) => props.read.failed(attempt)}
+      frame={(image) => (
+        <ActionButton
+          id={id}
+          class="otk-inline-image"
+          inline={{ popup: "dialog" }}
+          label={`Open image: ${props.alt || props.name}`}
+          tooltip={`Image ${
+            props.alt || props.name
+          } - open the full image preview.`}
+          ref={bind}
+          action={props.action}
+        >
+          {image}
+        </ActionButton>
+      )}
+    />
   );
 }
 
 export default function InlineImage(
-  props: { src: string; alt: string },
+  props: { src: string; alt: string; picture?: TaskImageRef },
 ): Element {
   const identity = useContentIdentity();
   const paths = useContext(PathContext);
   const services = useContext(FilePathServices);
   const { commands } = useCommandPorts();
-  const report = useOperationReporter();
   const source = createMemo(() => imageSource(props.src, paths?.style));
   const sidecarId = () => identity.sidecarId ?? "local";
+  const shared = createMemo(() =>
+    props.picture && identity.sessionID && services?.api
+      ? pictureSource(
+        services.api(sidecarId()),
+        identity.sessionID,
+        props.picture,
+      )
+      : undefined
+  );
   const [lease, setLease] = createSignal<ImageFactLease>();
-  const [failedSrc, setFailedSrc] = createSignal<string>();
   const local = createMemo(() => {
     const value = source();
-    return value?.kind === "local" ? value : undefined;
+    return !shared() && value?.kind === "local" ? value : undefined;
   });
   const external = () => {
     const value = source();
-    return value && value.kind !== "local" && failedSrc() !== props.src
-      ? value
-      : undefined;
+    return value && value.kind !== "local" ? value : undefined;
   };
   createEffect(() => {
     const mention = local()?.mention;
@@ -176,10 +187,15 @@ export default function InlineImage(
       },
     };
   };
-  const openImage = (name: string, url: string, file?: FileTarget) =>
+  const openImage = (
+    name: string,
+    url: string,
+    file?: FileTarget,
+    pictureRead?: ImageRead,
+  ) =>
     commands.control(
       file ? "file.open" : "dialog.open",
-      file ?? { id: "image", input: { name, url } },
+      file ?? { id: "image", input: { name, url, pictureRead } },
       {
         target: {
           label: name,
@@ -191,83 +207,98 @@ export default function InlineImage(
         recovery: "Try opening the image again.",
       },
     );
-  const fail = () => {
-    const value = local();
-    report(new Error("Image could not be displayed"), {
-      actionLabel: "Displaying images",
-      target: { sidecarId: sidecarId(), sessionID: identity.sessionID },
-    }, {
-      severity: "quiet",
-      occurrence: `inline-image/${sidecarId()}/${identity.sessionID ?? "view"}`,
-    });
-    if (value && identity.sessionID) {
-      services?.facts(sidecarId()).imageFailed(
-        identity.sessionID,
-        value.mention.path,
-      );
-    } else setFailedSrc(props.src);
-  };
   return (
     <Show
-      when={local()}
+      when={shared()}
       fallback={
         <Show
-          when={external()}
-          fallback={
-            <Unavailable alt={props.alt} source={props.src} fact={loadFailed} />
-          }
-        >
-          {(value) => (
-            <Picture
-              src={value().href}
-              alt={props.alt}
-              name={props.alt || "Image"}
-              action={openImage(props.alt || "Image", value().href)}
-              failed={fail}
-            />
-          )}
-        </Show>
-      }
-    >
-      {(value) => (
-        <Show
-          when={target()}
+          when={local()}
           fallback={
             <Show
-              when={fact()?.status === "unavailable"
-                ? fact() as Failed
-                : undefined}
+              when={external()}
               fallback={
-                <span
-                  class="otk-inline-image is-pending"
-                  aria-hidden="true"
-                />
-              }
-            >
-              {(unavailable) => (
                 <Unavailable
                   alt={props.alt}
                   source={props.src}
-                  local={value()}
-                  fact={unavailable()}
+                  fact={loadFailed}
+                />
+              }
+            >
+              {(value) => (
+                <Picture
+                  alt={props.alt}
+                  name={props.alt || "Image"}
+                  action={openImage(props.alt || "Image", value().href)}
+                  read={imageRead(commands, { src: value().href })}
                 />
               )}
             </Show>
           }
         >
-          {(file) => (
-            <Picture
-              src={file().image!.url}
-              alt={props.alt}
-              name={file().image!.name}
-              file={fact() as ImageFact}
-              target={file()}
-              action={openImage(file().image!.name, file().image!.url, file())}
-              failed={fail}
-            />
+          {(value) => (
+            <Show
+              when={target()}
+              fallback={
+                <Show
+                  when={fact()?.status === "unavailable"
+                    ? fact() as Failed
+                    : undefined}
+                  fallback={
+                    <span
+                      class="otk-inline-image is-pending"
+                      aria-hidden="true"
+                    />
+                  }
+                >
+                  {(unavailable) => (
+                    <Unavailable
+                      alt={props.alt}
+                      source={props.src}
+                      local={value()}
+                      fact={unavailable()}
+                    />
+                  )}
+                </Show>
+              }
+            >
+              {(file) => (
+                <Picture
+                  alt={props.alt}
+                  name={file().image!.name}
+                  file={fact() as ImageFact}
+                  target={file()}
+                  action={openImage(
+                    file().image!.name,
+                    file().image!.url,
+                    file(),
+                  )}
+                  read={imageRead(commands, {
+                    src: file().image!.url,
+                    credentialed: true,
+                  })}
+                />
+              )}
+            </Show>
           )}
         </Show>
-      )}
+      }
+    >
+      {(value) => {
+        const read = () => imageRead(commands, value());
+        return (
+          <Picture
+            alt={props.alt}
+            name={props.alt || "Image"}
+            action={openImage(
+              props.alt || "Image",
+              value().src,
+              undefined,
+              read(),
+            )}
+            read={read()}
+          />
+        );
+      }}
     </Show>
   );
 }
