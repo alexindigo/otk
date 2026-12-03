@@ -1,0 +1,31 @@
+{
+  "schema": 2,
+  "issue": "2.229",
+  "reason": "Keep provider retry evidence out of transcript record counts and Work strip failure summaries.",
+  "changes": [
+    {
+      "scene": "recovered-retry",
+      "width": 1280,
+      "region": "reply-footer",
+      "expect": "The Work strip no longer marks the retry as a failed action."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 1280,
+      "region": "records",
+      "expect": "The context records no longer include the scheduled retry or a failure count for it."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 600,
+      "region": "reply-footer",
+      "expect": "The Work strip no longer marks the retry as a failed action."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 600,
+      "region": "records",
+      "expect": "The context records no longer include the scheduled retry or a failure count for it."
+    }
+  ]
+}

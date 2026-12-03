@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Activity } from "@otk/protocol";
 import type { TranscriptReply } from "./transcript-projection.ts";
-import { workLogBookkeeping } from "./record-folds.ts";
+import { isRunAttemptRecord, workLogBookkeeping } from "./record-folds.ts";
 import { sessionBoundary } from "./boundaries.ts";
 
 export interface ActivityGroup {
@@ -145,6 +145,11 @@ export function createRecordProjection(): {
       versions.clear();
     },
     reconcile(ids, replies, breaks = new Set()) {
+      ids = ids.filter((id) => {
+        const message = replies[id].message;
+        return message.role !== "context" || !message.parts.length ||
+          !message.parts.every(isRunAttemptRecord);
+      });
       const next = empty();
       // The projection owns one keyspace for conversation rows and intervals.
       const occupied = new Set(ids);

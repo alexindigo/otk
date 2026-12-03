@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { resources } from "./resources.ts";
 export interface Script {
-  failure?: { status: number; message: string };
+  failure?: { status: number; message: string; retryAfter?: number };
   /** Fixture-only target when parent and child make concurrent requests. */
   forPrompt?: string;
   chunks?: string[];
@@ -110,7 +110,12 @@ export class FakeLlm {
               message: script.failure.message,
               type: "usage_limit_reached",
             },
-          }, { status: script.failure.status });
+          }, {
+            status: script.failure.status,
+            headers: script.failure.retryAfter === undefined ? undefined : {
+              "retry-after": String(script.failure.retryAfter),
+            },
+          });
         }
         if (!body.stream) {
           return Response.json({

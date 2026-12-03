@@ -283,7 +283,7 @@
   font-size: var(--tree-icon-size);
 }
 .otk-tree-trigger > :nth-child(3) {
-  grid-column: label;
+  grid-column: var(--tree-trigger-caption, label);
   align-self: stretch;
   min-inline-size: 0;
   padding-inline-end: var(--space-2);
@@ -319,6 +319,10 @@
   grid-row: extension;
   min-inline-size: 0;
   pointer-events: auto;
+}
+.otk-tree-row.has-full-trigger > .otk-tree-trigger {
+  grid-column: trigger-start / trail-end;
+  --tree-trigger-caption: label-start / trail-end;
 }
 
 /* The outgoing branch starts below the box, rather than below the row lamp.

@@ -902,7 +902,13 @@ export class Transcript {
     });
     return context.replyTo === message.replyTo ? event : {
       ...event,
-      message: { ...message, replyTo: context.replyTo },
+      message: {
+        ...message,
+        replyTo: context.replyTo,
+        ...(context.replyTo && message.runStatus
+          ? { runStatus: { ...message.runStatus, turnID: context.replyTo } }
+          : {}),
+      },
     };
   }
   #publish(id: string, event: ContentOp): void {
@@ -2553,8 +2559,9 @@ export class Transcript {
         );
       const missingParent = known.role === "context" && !known.replyTo &&
         context?.replyTo;
+      const missingStatus = known.role === "context" && !known.runStatus;
       const message = missingOrigin || missingParent ||
-          known.role === "context" && !known.outcomeTime
+          missingStatus || known.role === "context" && !known.outcomeTime
         ? {
           ...known,
           ...(known.role === "context" && !known.outcomeTime
@@ -2578,6 +2585,21 @@ export class Transcript {
             : known.parts,
         }
         : known;
+      if (message.role === "context" && message !== known) {
+        const part = message.parts.find((part) =>
+          part.kind === "external" &&
+          part.failure?.diagnosticID === diagnosticID
+        );
+        if (part?.kind === "external" && part.failure) {
+          message.runStatus = {
+            state: "failed",
+            turnID: message.replyTo ?? message.id,
+            at: message.time.created,
+            cause: part.failure.facts?.reason ?? "Native execution failed",
+            failure: part.failure,
+          };
+        }
+      }
       return {
         key,
         previous,
@@ -2942,14 +2964,26 @@ export class Transcript {
       this.#requestHelper(id, true);
     }
     if (event.type === "session.retry.scheduled" && event.id) {
-      const outcome = lifecycleRecord(event, id);
+      const live = assistant ? this.#live.get(assistant) : undefined;
+      const previous = await this.requests.get(id, `record:${event.id}`);
+      const outcome = lifecycleRecord(
+        event,
+        id,
+        (previous?.outcome?.role === "context"
+          ? previous.outcome.runStatus?.turnID
+          : undefined) ??
+          live?.context.replyTo ??
+          (assistant
+            ? this.#baselines.get(id)?.contexts.get(assistant)?.replyTo
+            : undefined) ??
+          text(record(event.metadata).parentID),
+      );
       await this.#observe(
         id,
         outcome.id,
         outcome,
-        await this.requests.get(id, outcome.id),
+        previous,
       );
-      const live = this.#live.get(text(d.assistantMessageID) ?? "");
       if (live) {
         live.raw.retry = {
           attempt: Number(d.attempt),

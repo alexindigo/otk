@@ -6,6 +6,7 @@ import type {
   MessagePage,
   Part,
   ReplyBoundary,
+  RunStatus,
 } from "@otk/protocol";
 import {
   canonicalRequest,
@@ -18,6 +19,7 @@ import { retainStreamMessage } from "./stream-last-good.ts";
 import type { CoverageGap } from "./acquired-range.ts";
 import type { SessionRevertState } from "./session-revert.ts";
 import type { PendingSend } from "./pending-send.ts";
+import { isRunAttemptRecord } from "./record-folds.ts";
 import {
   createRecordProjection,
   type RecordProjection,
@@ -37,9 +39,18 @@ export interface TranscriptReply {
     time?: AssistantMessage["time"];
   }[];
   message: Message;
+  runStatus?: RunStatus;
+  retryEvidence?: readonly RetryEvidence[];
   pending?: boolean;
   send?: PendingSend;
   revision: number;
+}
+export interface RetryEvidence {
+  messageID: string;
+  part: Extract<Part, { kind: "external" }>;
+  number: number;
+  cause: string;
+  scheduled: boolean;
 }
 export interface TranscriptProjectionState {
   /** New canonical tail rows, independent of paging, geometry and part edits. */
@@ -115,6 +126,48 @@ export function createRevertRecordProjection(): (
   };
 }
 const compare = compareMessages;
+const runObservation = (message: Message | undefined) =>
+  message?.role === "assistant" || message?.role === "context"
+    ? message.runStatus
+    : undefined;
+
+/** Retry context can be a separate retained message, not a reply segment. */
+function runEvidence(message: Message, status: RunStatus): RetryEvidence[] {
+  return message.parts.flatMap((part) => {
+    if (part.kind !== "external" || !isRunAttemptRecord(part)) return [];
+    const retry = typeof part.runAttempt === "object"
+      ? part.runAttempt
+      : status.state === "retrying" && status.attempt > 1
+      ? { number: status.attempt - 1, cause: status.cause }
+      : undefined;
+    return retry
+      ? [{
+        ...retry,
+        messageID: message.id,
+        part,
+        scheduled: message.role === "context",
+      }]
+      : [];
+  });
+}
+
+/** A settled execution cannot be reopened by a retained attempt observation. */
+function latestRunStatus(statuses: Iterable<RunStatus>): RunStatus | undefined {
+  const rank = { running: 0, retrying: 1, done: 2, failed: 3 };
+  let latest: RunStatus | undefined;
+  for (const status of statuses) {
+    const settled = rank[status.state] >= 2;
+    const previousSettled = latest && rank[latest.state] >= 2;
+    if (
+      !latest ||
+      (settled !== previousSettled
+        ? settled
+        : status.at > latest.at || status.at === latest.at &&
+            rank[status.state] > rank[latest.state])
+    ) latest = status;
+  }
+  return latest;
+}
 const dictionary = <T>(): Record<string, T> => Object.create(null);
 const sameJSON = (a: Message | Part, b: Message | Part): boolean =>
   a === b || canonicalRequest(JSON.parse(JSON.stringify(a))) ===
@@ -285,6 +338,50 @@ export function createTranscriptProjection(): TranscriptProjection {
   const boundaries = new Map<string, ReplyBoundary>();
   const lastHeaders = new Map<string, Message>();
   const assistantHeaders = new Map<string, AssistantMessage>();
+  type Observation = { status: RunStatus; evidence: RetryEvidence[] };
+  const runObservations = new Map<string, Map<string, Observation>>();
+  const runFacts = (turn: string) => {
+    const facts = [...(runObservations.get(turn)?.values() ?? [])];
+    return {
+      runStatus: latestRunStatus(facts.map(({ status }) => status)),
+      retryEvidence: facts.flatMap(({ evidence }) => evidence),
+    };
+  };
+  const updateRun = (
+    previous: Message | undefined,
+    next: Message | undefined,
+  ) => {
+    const before = runObservation(previous), after = runObservation(next);
+    if (!before && !after) return;
+    const oldEvidence = before &&
+      runObservations.get(before.turnID)?.get(previous!.id)?.evidence;
+    const evidence = after ? runEvidence(next!, after) : [];
+    if (
+      before === after && evidence.length === (oldEvidence?.length ?? 0) &&
+      evidence.every((item, index) => item.part === oldEvidence?.[index].part)
+    ) return;
+    if (before) {
+      const facts = runObservations.get(before.turnID);
+      facts?.delete(previous!.id);
+      if (!facts?.size) runObservations.delete(before.turnID);
+    }
+    if (after) {
+      let facts = runObservations.get(after.turnID);
+      if (!facts) runObservations.set(after.turnID, facts = new Map());
+      facts.set(next!.id, { status: after, evidence });
+    }
+    for (const turn of new Set([before?.turnID, after?.turnID])) {
+      if (!turn) continue;
+      const key = state.repliesByID[`reply:${turn}`] ? `reply:${turn}` : turn;
+      const reply = state.repliesByID[key];
+      if (!reply || reply.message.role === "user") continue;
+      state.repliesByID[key] = {
+        ...reply,
+        ...runFacts(turn),
+        revision: reply.revision + 1,
+      };
+    }
+  };
   const segmentByID = new Map<string, TranscriptReply["segments"][number]>();
   const locations = new Map<string, { key: string; index: number }>();
   const partReads = new Map<string, () => Part[]>();
@@ -549,6 +646,14 @@ export function createTranscriptProjection(): TranscriptProjection {
       messageIDs: ids,
       segments,
       message,
+      ...(message.role !== "user"
+        ? previous
+          ? {
+            runStatus: previous.runStatus,
+            retryEvidence: previous.retryEvidence,
+          }
+          : runFacts(key.startsWith("reply:") ? key.slice(6) : first.id)
+        : {}),
       pending: previous?.pending,
       send: sends.get(first.id),
       revision: (previous?.revision ?? 0) + 1,
@@ -746,6 +851,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       message,
       reordered,
     );
+    updateRun(previous, message);
     // An earlier failure may already refer to this still-queued prompt. Only
     // reposition its one reply group, never traverse historical messages.
     if (causalKey) orderGroup(causalKey);
@@ -778,6 +884,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     locations.delete(id);
     state.messageIDs = state.messageIDs.filter((key) => key !== id);
     group(key, state.repliesByID[key].messageIDs.filter((key) => key !== id));
+    updateRun(previous, undefined);
     if (causalKey) orderGroup(causalKey);
     detached = undefined;
   };
@@ -923,6 +1030,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       locations.clear();
       partReads.clear();
       answers.clear();
+      runObservations.clear();
       userClocks.clear();
       unfinishedClocks.clear();
       pendingTurns.clear();

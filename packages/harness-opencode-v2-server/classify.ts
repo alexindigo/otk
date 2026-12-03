@@ -8,6 +8,7 @@ import type {
   Message,
   Part,
   ReportedTokens,
+  RunStatus,
 } from "@otk/protocol";
 import type { NativeMessage, NativeSession } from "./messages.ts";
 import { session } from "./metadata.ts";
@@ -126,6 +127,32 @@ export function assistantSettled(
     typeof raw.finish === "string" && !!raw.finish &&
       !["tool-calls", "unknown"].includes(raw.finish);
 }
+
+/** A step's terminal error is attempt evidence, never a terminal execution. */
+export function nativeRunStatus(
+  raw: NativeMessage,
+  context: MessageContext,
+): RunStatus | undefined {
+  if (raw.type === "idle" && context.replyTo) {
+    const turn = { turnID: context.replyTo, at: millis(raw.time.created) };
+    return raw.outcome === "failed"
+      ? { ...turn, state: "failed", cause: errorText(raw.error) }
+      : { ...turn, state: "done" };
+  }
+  if (raw.type !== "assistant") return;
+  const turnID = text(record(raw.metadata).parentID) ?? context.nativeParent ??
+    context.replyTo ?? raw.id;
+  if (raw.retry) {
+    return {
+      turnID,
+      at: millis(raw.time.completed ?? raw.time.created),
+      state: "retrying",
+      attempt: raw.retry.attempt,
+      cause: errorText(raw.retry.error),
+    };
+  }
+  return { turnID, at: millis(raw.time.created), state: "running" };
+}
 /** Outcome instants do not depend on having measured model working intervals. */
 function nativeOutcomeTime(raw: NativeMessage) {
   const message = record(raw), time = record(message.time);
@@ -165,6 +192,10 @@ export function mapMessage(
   context: MessageContext,
 ): Message {
   const message = deriveMessage(raw, sessionID, context);
+  if (message.role === "assistant" || message.role === "context") {
+    const status = nativeRunStatus(raw, context);
+    if (status) message.runStatus = status;
+  }
   if (message.role === "assistant") {
     if (
       context.terminal === true ||
@@ -259,6 +290,7 @@ function deriveMessage(
         kind: "external",
         id: `${raw.id}:retry`,
         name: "opencode-v2/active-retry",
+        runAttempt: retryAttempt(raw.retry),
         source: nativeSource("active-retry", raw.retry),
         activity: retryActivity(raw.retry, true),
       });
@@ -809,6 +841,14 @@ function parameters(value: Record<string, unknown>): ActivityParameter[] {
     }]
   );
 }
+function retryAttempt(retry: Record<string, unknown>) {
+  return typeof retry.attempt === "number" &&
+      Number.isSafeInteger(retry.attempt) &&
+      retry.attempt > 1
+    ? { number: retry.attempt - 1, cause: errorText(retry.error) }
+    : true as const;
+}
+
 function retryActivity(
   retry: Record<string, unknown>,
   active: boolean,
@@ -836,7 +876,11 @@ function retryActivity(
   };
 }
 /** Events native does not retain as messages are owned and stored by this plugin. */
-export function lifecycleRecord(event: V2Event, sessionID: string): Message {
+export function lifecycleRecord(
+  event: V2Event,
+  sessionID: string,
+  turnID?: string,
+): Message {
   const id = `record:${event.id}`,
     retry = event.type === "session.retry.scheduled",
     source = nativeSource(event.type, event);
@@ -845,11 +889,23 @@ export function lifecycleRecord(event: V2Event, sessionID: string): Message {
     sessionID,
     role: "context",
     time: { created: event.created ?? Date.now() },
+    ...(retry && turnID && Number.isSafeInteger(event.data.attempt)
+      ? {
+        runStatus: {
+          turnID,
+          at: event.created ?? Date.now(),
+          state: "retrying",
+          attempt: Number(event.data.attempt),
+          cause: errorText(event.data.error),
+        },
+      }
+      : {}),
     source,
     parts: [{
       kind: "external",
       id: `${id}:record`,
       name: retry ? "opencode-v2/retry" : `opencode-v2/${event.type}`,
+      ...(retry ? { runAttempt: retryAttempt(event.data) } : {}),
       source,
       activity: retry ? retryActivity(event.data, false) : {
         kindLabel: event.type,

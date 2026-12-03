@@ -1,0 +1,61 @@
+{
+  "schema": 2,
+  "issue": "2.229",
+  "reason": "Remove step-as-run failure and show one terminal verdict in the reply footer.",
+  "changes": [
+    {
+      "scene": "recovered-retry",
+      "width": 1280,
+      "region": "reply-footer",
+      "expect": "Remove the step-as-run failure rail; the reply and following record reflow."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 1280,
+      "region": "records",
+      "expect": "Remove the step-as-run failure rail; the reply and following record reflow."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 600,
+      "region": "reply-footer",
+      "expect": "Remove the step-as-run failure rail; the reply and following record reflow."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 600,
+      "region": "records",
+      "expect": "Remove the step-as-run failure rail; the reply and following record reflow."
+    },
+    {
+      "scene": "run-failed",
+      "width": 1280,
+      "region": "reply-footer",
+      "expect": "Show the terminal cause and Details in the reply footer."
+    },
+    {
+      "scene": "run-failed",
+      "width": 600,
+      "region": "reply-footer",
+      "expect": "Show the terminal cause and Details in the reply footer."
+    },
+    {
+      "scene": "transcript-error",
+      "width": 1280,
+      "region": "transcript",
+      "expect": "The settled reply reflows without the false failure rail."
+    },
+    {
+      "scene": "transcript-error",
+      "width": 1280,
+      "region": "reply-footer",
+      "expect": "Remove the false step-as-run failure rail."
+    },
+    {
+      "scene": "form-dock",
+      "width": 1280,
+      "region": "transcript",
+      "expect": "The transcript reflows above the unchanged form."
+    }
+  ]
+}
