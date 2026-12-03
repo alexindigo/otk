@@ -374,7 +374,7 @@ async function captureCanonical(
           await expect(
             dock.getByText("Keep both", { exact: true }),
           ).toBeVisible();
-          if (hidden) await hideRequest(dock, reopen);
+          if (hidden) await hideRequest(dock, reopen, "question");
           if (scene === "question-composer-answer") {
             // Before D111, the custom answer belongs to the dock, not Prompt.
             await expect(dock.getByRole("textbox", { name: "Custom answer" }))
@@ -393,24 +393,58 @@ async function captureCanonical(
             await expect(reply.getByText("I will retain the full record.", {
               exact: true,
             })).toBeVisible();
+            // P2 / D111: remove the legacy Work log path after P2 lands.
+            const answer = reply.getByRole("article", {
+              name:
+                /^(?:Answer to question|Answered question|Chosen in question)$/,
+            });
             const work = reply.getByRole("button", { name: /^Work log:/ });
-            await work.click();
-            const ask = page.locator('[data-tool="question"]');
-            await ask.getByRole("button", { expanded: false }).click();
-            await expect(ask.getByText("Which result should we keep?", {
-              exact: true,
-            })).toBeVisible();
-            await expect(ask.getByText("Keep both", { exact: true }))
+            await expect(answer.or(work).filter({ visible: true }).first())
               .toBeVisible();
-            // On narrow screens Work log covers the conversation. Keep the
-            // screenshot on the transcript surface that D111 will change.
-            await page.getByRole("button", {
-              name: width === 600
-                ? "Back to conversation"
-                : "Collapse right panel",
-              exact: true,
-            }).click();
-            await expect(regions["sessions-panel"]()).toBeHidden();
+            if (await answer.isVisible()) {
+              const question = reply.getByRole("article", {
+                name: /^(?:Question|Which result should we keep\?)$/,
+              });
+              await expect(
+                question.getByText("Which result should we keep?", {
+                  exact: true,
+                }),
+              ).toBeVisible();
+              await expect(question.getByText("Keep both", { exact: true }))
+                .toBeVisible();
+              await expect(answer.getByText("Keep both", { exact: true }))
+                .toBeVisible();
+              const continuation = reply.getByRole("article").filter({
+                has: page.getByText("I will retain the full record.", {
+                  exact: true,
+                }),
+              });
+              await expect(continuation).toHaveCount(1);
+              await expect(continuation.and(question.or(answer))).toHaveCount(
+                0,
+              );
+            } else {
+              await work.click();
+              const panel = regions["sessions-panel"]();
+              await panel.getByRole("button", {
+                name: /^Ask(?: |$)/,
+                expanded: false,
+              }).click();
+              await expect(panel.getByText("Which result should we keep?", {
+                exact: true,
+              })).toBeVisible();
+              await expect(panel.getByText("Keep both", { exact: true }))
+                .toBeVisible();
+              // On narrow screens Work log covers the conversation. Keep the
+              // screenshot on the transcript surface that D111 will change.
+              await page.getByRole("button", {
+                name: width === 600
+                  ? "Back to conversation"
+                  : "Collapse right panel",
+                exact: true,
+              }).click();
+              await expect(regions["sessions-panel"]()).toBeHidden();
+            }
             await expect(reply.getByText("I will retain the full record.", {
               exact: true,
             })).toBeInViewport();
