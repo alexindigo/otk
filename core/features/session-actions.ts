@@ -6,6 +6,7 @@ import type { StoreWrite } from "@otk/store";
 import type { ContentSession } from "@otk/protocol";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import type { RpcContext } from "../ws/registry.ts";
+import type { taskCreate } from "./task-create.ts";
 import {
   capability,
   recoveryTarget,
@@ -30,6 +31,7 @@ export function register(
   rpc: RpcRegistry,
   standalone?: Harness,
   created?: (directory: string, tx?: StoreWrite) => void,
+  prepareFork?: ReturnType<typeof taskCreate>["prepareFork"],
 ): void {
   if (!standalone || standalone.capabilities.sessionArchive) {
     rpc.register("session.archive", {
@@ -63,12 +65,19 @@ export function register(
   if (standalone && !standalone.capabilities.sessionActions) return;
   const compacted = completionReceipt("session-compacted"),
     deleted = completionReceipt("session-deleted");
-  const finish = (ctx: RpcContext, value: ContentSession): ContentSession =>
+  const finish = (
+    ctx: RpcContext,
+    value: ContentSession,
+    place?: (session: ContentSession, tx: StoreWrite) => ContentSession,
+  ): ContentSession =>
     ctx.execution
       ? ctx.execution.local((tx) => {
+        if (place) return place(value, tx);
         created?.(value.directory, tx);
         return value;
       }, createdReceipt.encode)
+      : place
+      ? ctx.store.write((tx) => place(value, tx))
       : (created?.(value.directory), value);
   rpc.register("session.compact", {
     legacyCapability: "sessionActions",
@@ -108,7 +117,7 @@ export function register(
         (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
         createdReceipt,
       ),
-      recover: (ctx, record, execution) => {
+      recover: async (ctx, record, execution) => {
         if (record.receipt_kind !== createdReceipt.kind) {
           return Promise.resolve({
             state: "pending",
@@ -118,11 +127,14 @@ export function register(
         const value = createdReceipt.restore(record);
         const target = recoveryTarget(ctx, record);
         requireSessionSource(target, value.id, value.parentID);
+        const resumed = { ...ctx, execution };
         return Promise.resolve({
           state: "complete",
-          result: record.state === "succeeded"
-            ? value
-            : finish({ ...ctx, execution }, value),
+          result: record.state === "succeeded" ? value : finish(
+            resumed,
+            value,
+            await prepareFork?.(resumed, record.scope_session!),
+          ),
         });
       },
     },
@@ -133,6 +145,7 @@ export function register(
     async handler(ctx, p) {
       const target = ctx.sessionTarget(p.sessionID);
       const actions = capability(target, "sessionActions");
+      const place = await prepareFork?.(ctx, p.sessionID);
       const session = await sessionEffect(
         ctx,
         target,
@@ -143,7 +156,7 @@ export function register(
           ),
         createdReceipt,
       );
-      return finish(ctx, session);
+      return finish(ctx, session, place);
     },
   });
   rpc.register("session.delete", {
