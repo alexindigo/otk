@@ -17,10 +17,115 @@ import {
   activity,
   contextMenu,
   sessionContext,
+  viewByUrl,
   visibleOnScreen,
 } from "../../pages/sessions.ts";
 
 test.use({ profile: "contract-sessions-close" });
+
+test("sessions.D103-project-lamp-reveals-without-opening", {
+  tag: ["@sessions", "@contracts", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const urgent = "tstv1-otk", open = "tstv1-second";
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Editor",
+    sessions: [urgent, open],
+  });
+  await state.product("sessions.opened", { sessionID: open, opened: true });
+  await state.product("sessions.opened", { sessionID: urgent, opened: false });
+  await activity(state, urgent, "hold");
+  await activity(state, urgent, "freeze");
+  const frames = await wire(page);
+  await openSession(state, page, open);
+  const project = page.locator(
+    `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
+  );
+  await expect(taskCrumb(page, urgent)).toHaveCount(0);
+  await project.locator(".otk-sidebar-lamp-action").click();
+  await expect(taskCrumb(page, urgent)).toHaveAttribute("aria-current", "page");
+  await project.locator(".otk-project-open").click();
+  await expect(taskCrumb(page, open)).toHaveAttribute("aria-current", "page");
+  await expect(taskCrumb(page, urgent)).toHaveCount(0);
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "sessions.opened" && frame.params?.opened === true
+    ),
+  ).toEqual([]);
+  const { inbox } = await state.product("inbox.get", {});
+  expect(
+    Object.values(inbox.entities ?? {}).some((row) =>
+      row.kind === "session" && row.id === urgent && row.opened
+    ),
+  ).toBe(false);
+});
+
+test("sessions.D103-close-last-member-keeps-task-home-and-reopens", {
+  tag: ["@sessions", "@contracts", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  const root = "tstv1-otk", closed = "tstv1-second";
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Editor",
+    sessions: [root, closed],
+  });
+  await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const frames = await wire(page);
+  const tab = page.locator(`[data-tab="${task.id}"]`);
+  const panelRow = page.locator(`[data-session="${root}"]`);
+  await openSession(state, page, root);
+  await taskCrumb(page, root).click();
+  await expect.poll(async () => {
+    const { inbox } = await state.product("inbox.get", {});
+    return Object.values(inbox.entities ?? {}).some((row) =>
+      row.kind === "session" && row.id === root && row.opened
+    );
+  }).toBe(true);
+  await taskCrumb(page, root).blur();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: info.outputPath("d103-before.png") });
+  frames.hold((frame, request) =>
+    frame.t === "request.result" && request?.method === "sessions.opened" &&
+    request.params?.sessionID === root && request.params.opened === false
+  );
+  try {
+    await sessionContext(page, `[data-crumb="${root}"]`, "session.close");
+    await expect.poll(() => frames.held.length).toBe(1);
+    await expect(taskCrumb(page, root)).toHaveCount(0);
+    await expect(taskCrumb(page, closed)).toHaveCount(0);
+    await expect(page).toHaveURL(/#project\//);
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+  } finally {
+    frames.release();
+  }
+  await page.reload();
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+  await expect(taskCrumb(page, root)).toHaveCount(0);
+  await expect(panelRow).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: info.outputPath("d103-after.png") });
+  await viewByUrl(state, page, closed);
+  await tab.click();
+  await expect(page).toHaveURL(/#project\//);
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+  await expect(taskCrumb(page, closed)).toHaveCount(0);
+  await panelRow.click();
+  await expect(taskCrumb(page, root)).toHaveAttribute("aria-current", "page");
+  await expect.poll(async () => {
+    const { inbox } = await state.product("inbox.get", {});
+    return Object.values(inbox.entities ?? {}).some((row) =>
+      row.kind === "session" && row.id === root && row.opened
+    );
+  }).toBe(true);
+  expect(
+    (await state.product("tasks.list", { directory: state.directory }))[0]
+      .sessions,
+  ).toEqual([root, closed]);
+  expect((await state.product("session.get", { sessionID: root })).id).toBe(
+    root,
+  );
+});
 
 for (const draft of [false, true]) {
   test(
@@ -35,6 +140,7 @@ for (const draft of [false, true]) {
         name: "Editor",
         sessions: [current, next],
       });
+      await state.product("sessions.opened", { sessionID: next, opened: true });
       const frames = await wire(page);
       await openSession(state, page, current);
       await expect(taskCrumb(page, current)).toHaveAttribute(
@@ -53,6 +159,7 @@ for (const draft of [false, true]) {
           "session.close",
         );
         await expect.poll(() => frames.held.length).toBe(1);
+        await expect(taskCrumb(page, current)).toHaveCount(0);
         await expect(taskCrumb(page, next)).toHaveAttribute(
           "aria-current",
           "page",
@@ -90,6 +197,10 @@ test("sessions.background-task-member-close-explains-retained-membership", {
     name: "Editor",
     sessions: [current, background],
   });
+  await state.product("sessions.opened", {
+    sessionID: background,
+    opened: true,
+  });
   await openSession(state, page, background);
   await openSession(state, page, current);
   await sessionContext(
@@ -102,7 +213,8 @@ test("sessions.background-task-member-close-explains-retained-membership", {
     "page",
   );
   await expect(page.locator(`[data-task-member="${background}"]`))
-    .toBeVisible();
+    .toHaveCount(0); // D103: background roots are not exempt from Close.
+  await expect(page.locator(`[data-session="${background}"]`)).toBeVisible();
   await expect(
     page.getByText(
       'The session is still in "Editor". Use Move to task... to move it.',
@@ -120,6 +232,7 @@ test("sessions.task-close-keeps-an-attachment-completed-during-confirmation", {
     name: "Editor",
     sessions: [current, next],
   });
+  await state.product("sessions.opened", { sessionID: next, opened: true });
   await openSession(state, page, current);
   await holdUploads(page);
   await prompt(page).fill("Keep this draft and attachment");
@@ -174,6 +287,10 @@ test("sessions.close-surfaces-membership-and-mandatory-phantom", {
     name: "Delivery",
     sessions: ["tstv1-otk", "tstv1-second"],
   });
+  await state.product("sessions.opened", {
+    sessionID: "tstv1-otk",
+    opened: true,
+  });
   await expect(page.locator(`[data-tab="${task.id}"]`)).toBeVisible();
   await page.locator('[data-session="tstv1-child"]').click();
   await expect(page).toHaveURL(/tstv1-otk\/tstv1-child$/);
@@ -197,6 +314,10 @@ test("sessions.close-surfaces-membership-and-mandatory-phantom", {
     (await state.product("tasks.list", { directory: state.directory }))[0]
       .sessions,
   ).toEqual(["tstv1-otk", "tstv1-second"]);
+  await expect(page).toHaveURL(/tstv1-otk$/);
+  await page.locator('[data-session="tstv1-second"]').click();
+  await expect(page).toHaveURL(/tstv1-second$/);
+  await page.locator('[data-session="tstv1-otk"]').click();
   await expect(page).toHaveURL(/tstv1-otk$/);
   await activity(state, "tstv1-otk", "hold");
   await expect(page.locator(`[data-tab="${task.id}"] .otk-status-light`))
@@ -308,6 +429,11 @@ ordinary("sessions.close-all-nested-keeps-parent-records-and-drafts", {
   const parent = await create("Planning session");
   const child = await create("Review helper", parent.nativeID);
   const grandchild = await create("Test helper", child.nativeID);
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Planning",
+    sessions: [parent.id],
+  });
   const row = (id: string) => `[data-session=${JSON.stringify(id)}]`;
   const crumb = (id: string) =>
     page.locator(`[data-crumb=${JSON.stringify(id)}]`);
@@ -322,6 +448,7 @@ ordinary("sessions.close-all-nested-keeps-parent-records-and-drafts", {
   const frames = await wire(page);
   await page.setViewportSize({ width: 1500, height: 900 });
   await openSession(state, page, parent.id);
+  await crumb(parent.id).click();
   await openSession(state, page, child.id);
   await join.click();
   await prompt(page).fill("Keep the child draft");
@@ -365,6 +492,10 @@ ordinary("sessions.close-all-nested-keeps-parent-records-and-drafts", {
   await openSession(state, page, grandchild.id);
   await join.click();
   await expectPrompt(prompt(page), "Keep the grandchild draft");
+  expect(
+    (await state.product("tasks.list", { directory: state.directory }))
+      .find(({ id }) => id === task.id)?.sessions,
+  ).toEqual([parent.id]);
   for (const id of [parent.id, child.id, grandchild.id]) {
     expect((await state.product("session.get", { sessionID: id })).id).toBe(id);
   }

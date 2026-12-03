@@ -28,6 +28,7 @@ export type { ProjectSelection } from "@otk/client";
 /** Live shell resources passed to features, never a component's internal state. */
 export interface ShellPorts {
   taskNavigation(): import("@otk/client").TaskNavigationView;
+  taskMembers: import("@otk/client").ClientTabs["taskMembers"];
   revealMessage(
     target: import("@otk/client").Selection,
     messageID: string,

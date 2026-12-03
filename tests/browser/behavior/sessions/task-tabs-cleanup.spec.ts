@@ -108,6 +108,13 @@ for (const active of [true, false]) {
       await expect(tab(member.id)).toHaveCount(0);
       if (!active) await expect(page).toHaveURL(initial);
       await tab(task.id).click();
+      // D103: "I need to be able to close them, and open them." New work
+      // resurfaces the task, but choosing its tab does not reopen the member.
+      await expect(tab(task.id)).toHaveAttribute("aria-selected", "true");
+      await expect(page).toHaveURL(/#project\//);
+      await expect(newSessionInTask(page)).toBeVisible();
+      await expect(page.locator(`[data-crumb="${member.id}"]`)).toHaveCount(0);
+      await page.locator(`[data-session="${member.id}"]`).click();
       await expect(page.locator(`[data-crumb="${member.id}"]`)).toHaveAttribute(
         "aria-current",
         "page",
@@ -123,7 +130,8 @@ for (const active of [true, false]) {
     await expect(page.getByText("Native reply after close", { exact: true }))
       .toBeVisible();
     if (active) {
-      await page.locator(`[data-crumb="${root.id}"]`).click();
+      await expect(page.locator(`[data-crumb="${root.id}"]`)).toHaveCount(0);
+      await page.locator(`[data-session="${root.id}"]`).click();
       await expectPrompt(promptBox(page), "Keep my draft");
     }
     await expect(tab(task.id)).toBeVisible();
@@ -198,6 +206,11 @@ test(
       directory: state.directory,
       sessions: [old.id],
     });
+    // D103: "I need to be able to close them, and open them." Both
+    // candidates are open so this tests membership, not the Open filter.
+    for (const { id: sessionID } of [old, replacement]) {
+      await state.product("sessions.opened", { sessionID, opened: true });
+    }
     const frames = await wire(page);
     await openSession(state, page, old.id);
     const tab = page.locator(selector(task.id));

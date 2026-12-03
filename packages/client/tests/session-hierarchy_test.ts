@@ -45,7 +45,8 @@ Deno.test("cross-checkout helpers do not enter the breadcrumb until selected", (
   tabs.observeSelection(child.id);
   assertEquals(tabs.state.sessionID, child.id);
   assertEquals(tabs.entry(child.id)?.directory, child.directory);
-  assertEquals(tabs.crumbs().map((row) => [row.id, !!row.external]), [
+  assertEquals(tabs.crumbs().map((row) => row.id), [child.id]); // D103
+  assertEquals(tabs.path().map((row) => [row.id, !!row.external]), [
     [root.id, true],
     [child.id, false],
   ]);
@@ -86,7 +87,8 @@ Deno.test("tabs and crumbs borrow the same PH1-local task projection for nested 
   });
   tabs.observeSelection(child.id);
   assertEquals(tabs.taskFor(child.id)?.id, "task");
-  assertEquals(tabs.crumbs().map((crumb) => crumb.id), [root.id, child.id]);
+  assertEquals(tabs.crumbs().map((crumb) => crumb.id), [child.id]); // D103
+  assertEquals(tabs.path().map((crumb) => crumb.id), [root.id, child.id]);
   tabs.stop();
 });
 

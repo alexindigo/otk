@@ -1525,7 +1525,8 @@ Deno.test("an accepted helper route selects the owning task without changing its
     const tabs = f.resources.tabs(project);
     assertEquals(tabs.state.selected, { kind: "task", id: task.id });
     assertEquals(tabs.rememberedFor(task.id), helper.id);
-    assertEquals(tabs.crumbs().map(({ id, external }) => [id, !!external]), [
+    assertEquals(tabs.crumbs().map(({ id }) => id), [helper.id]); // D103
+    assertEquals(tabs.path().map(({ id, external }) => [id, !!external]), [
       [root.id, true],
       [helper.id, false],
     ]);
@@ -1833,6 +1834,28 @@ Deno.test("an explicit open of a restored helper is not deduplicated with its UR
       "local",
       "sessions.opened",
       { sessionID: helper, opened: true },
+    ]]);
+  } finally {
+    f.stop();
+  }
+});
+Deno.test("D103 viewing an exact session does not record Open", async () => {
+  const f = fixture("");
+  const root = shellEntry("tstv1-selected");
+  const helper = shellEntry("tstv1-helper", "/p", root.id);
+  const target = { sidecarId: "local", sessionID: helper.id };
+  try {
+    f.entries("local", [root, helper]);
+    assert(f.navigation.navigate(target));
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, helper.id);
+    assertEquals(f.calls.filter((call) => call[1] === "sessions.opened"), []);
+    assert(await f.navigation.openSessionInTask(target));
+    await settled();
+    assertEquals(f.calls.filter((call) => call[1] === "sessions.opened"), [[
+      "local",
+      "sessions.opened",
+      { sessionID: helper.id, opened: true },
     ]]);
   } finally {
     f.stop();
@@ -2415,6 +2438,19 @@ Deno.test("close session clears only its view and retains its task membership an
       inbox: { ...inbox.state.inbox, tasks: [task] },
     });
     await settled();
+    assert(
+      await f.navigation.openSessionInTask({
+        sidecarId: "local",
+        sessionID: "tstv1-other",
+      }),
+    );
+    assert(
+      f.navigation.navigate({
+        sidecarId: "local",
+        sessionID: "tstv1-selected",
+      }),
+    );
+    await settled();
     const tabs = f.resources.tabs({ sidecarId: "local", directory: "/p" });
     tabs.observeSelection("tstv1-selected");
     f.calls.length = 0;
@@ -2446,7 +2482,7 @@ Deno.test("close session clears only its view and retains its task membership an
     assertEquals(tabs.state.sessionID, "tstv1-other");
     assertEquals(
       f.navigation.state.history.at,
-      0,
+      2,
       "close replaces the released entry",
     );
     assert(f.resources.entry("local", "tstv1-selected"));
@@ -2773,6 +2809,16 @@ Deno.test("close helper returns to its immediate parent without removing inherit
         tasks: [shellTask("task", ["tstv1-selected"])],
       },
     });
+    await settled();
+    assert(
+      await f.navigation.openSessionInTask({
+        sidecarId: "local",
+        sessionID: "tstv1-selected",
+      }),
+    );
+    assert(
+      f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-helper" }),
+    );
     await settled();
     const tabs = f.resources.tabs({ sidecarId: "local", directory: "/p" });
     tabs.observeSelection("tstv1-helper");

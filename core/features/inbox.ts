@@ -394,10 +394,11 @@ export class InboxFeature implements FrameSource {
     this.#dependencyOwners.clear();
     await this.#dependencyTask;
   }
-  /** Borrow the same per-user evidence projection as lamps and mandatory tabs. */
-  taskIsOpen(id: string): boolean {
+  /** Project-name defaults only admit open sessions in available tasks. */
+  sessionIsOpen(id: string): boolean {
     const task = this.index.hierarchy.node(id)?.taskID;
-    return !task || !this.#tasks.get(task)?.closed;
+    return !!this.#opened.get(this.user)?.has(id) &&
+      (!task || !this.#tasks.get(task)?.closed);
   }
   navigationStatus(id: string): import("@otk/protocol").ProjectStatus {
     this.#identity();

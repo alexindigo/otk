@@ -45,7 +45,6 @@ export function sessionCreationOffer(
 }
 export interface TaskMember {
   id: string;
-  helper?: true;
   title: string;
   lamp: EntityLamp;
   dependencies?: number;
@@ -73,7 +72,7 @@ export interface PendingCreationTarget {
 export interface TaskNavigationView {
   task?: TaskRecord;
   members: readonly TaskMember[];
-  /** Root of the viewed member, not the foreground helper's route ID. */
+  /** The position at which to render the active ancestry or creation. */
   selected?: string;
   follow?: TaskLocation;
   pending?: PendingTaskMember;
@@ -159,7 +158,7 @@ export function createTaskNavigation(
     const entities = sources?.entities(location);
     const stale = entities?.isStale;
     const routeID = location.member;
-    const root = routeID &&
+    const activeRoot = routeID &&
       (task.sessions.includes(routeID)
         ? routeID
         : entry(routeID)?.hierarchy?.rootID);
@@ -173,38 +172,44 @@ export function createTaskNavigation(
           : []
       ),
     );
-    // The selected root's outlet already renders the entire D67 path.
+    const pathSlot = activePath[0]?.id;
+    // Reserve one slot in the active family for the visible D67 path.
     const onPath = new Set(activePath.map(({ id }) => id));
     for (const [id, mark] of opened) {
       if (onPath.has(id)) continue;
-      const owner = entry(id)?.hierarchy?.rootID;
-      if (owner && id !== owner) rooted.get(owner)?.push({ id, ...mark });
+      const owner = rooted.has(id) ? id : entry(id)?.hierarchy?.rootID;
+      if (owner) rooted.get(owner)?.push({ id, ...mark });
     }
-    const member = (id: string, helper = false): TaskMember => {
+    const member = (id: string): TaskMember => {
       // Retain last-known attention for fitting across a disconnected gap;
       // do not paint a live lamp while the replica is stale.
       const entity = entities?.get(entityKey("session", id));
       return {
         id,
-        ...(helper ? { helper: true } : {}),
         title: sessionTitle(id, entry(id)?.title),
         lamp: { state: stale ? "none" : entity?.state ?? "none" },
         dependencies: stale ? undefined : entity?.dependencies,
         required: entityRequiresVisibility(entity),
       };
     };
-    const members = task.sessions.flatMap((id) => [
-      member(id),
-      ...rooted.get(id)!.sort((a, b) =>
+    const members = task.sessions.flatMap((anchor) => {
+      const slot = anchor === activeRoot ? pathSlot : undefined;
+      const rest = rooted.get(anchor)!.sort((a, b) =>
+        Number(b.id === anchor) - Number(a.id === anchor) ||
         (a.pendingOrder ?? 0) - (b.pendingOrder ?? 0) ||
         (a.openedAt ?? -1) - (b.openedAt ?? -1) ||
         (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-      ).map(({ id }) => member(id, true)),
-    ]);
+      );
+      return [
+        ...(slot ? [member(slot)] : []),
+        ...rest.map(({ id }) => member(id)),
+      ];
+    });
     return {
       task,
       members: [...members, ...pendingRow],
-      selected: selected?.id ?? (root && rooted.has(root) ? root : undefined),
+      selected: selected?.id ??
+        (activeRoot && rooted.has(activeRoot) ? pathSlot : undefined),
       follow: location,
       pending,
     };

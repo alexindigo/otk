@@ -29,11 +29,11 @@ export function registerImagesPanel(
           fallback={<p class="otk-muted">Open a task to see its images.</p>}
         >
           {(key) => {
-            const [sidecarId] = JSON.parse(key) as [string, string],
+            const [sidecarId, taskID] = JSON.parse(key) as [string, string],
               connection = shell.connection(sidecarId);
             return (
               <TaskImages
-                members={() => shell.taskNavigation().members}
+                members={() => shell.taskMembers(taskID)}
                 now={shell.now}
                 connection={connection}
                 draftImages={shell.draftImages}

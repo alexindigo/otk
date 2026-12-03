@@ -229,12 +229,18 @@ export async function startApplication(
       (id) => index.getMetadata(id),
     );
     const principal = () => cfg.auth.username.toLowerCase() || "local";
+    const tasks = new Tasks(store);
+    const seen = new Seen(store);
+    seen.upgradeOpened(
+      principal(),
+      () => tasks.list().flatMap((task) => task.sessions),
+    );
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
         programs: new ProgramStore(store),
-        tasks: new Tasks(store),
-        seen: new Seen(store),
+        tasks,
+        seen,
         finishes: new Finishes(store),
         templates: new ProjectTemplates(store),
         checkouts: new Checkouts(store),
@@ -327,7 +333,7 @@ export async function startApplication(
         },
         entries: (directory) => index.catalog(directory),
         status: (id) => inbox.navigationStatus(id),
-        open: (id) => inbox.taskIsOpen(id),
+        open: (id) => inbox.sessionIsOpen(id),
       }),
     );
     sources.push(

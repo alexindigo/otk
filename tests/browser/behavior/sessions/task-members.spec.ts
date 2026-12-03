@@ -65,6 +65,11 @@ async function editor(state: TestState, count: number) {
 async function narrow(page: Page, state: TestState) {
   await page.setViewportSize({ width: 800, height: 850 });
   const data = await editor(state, 5);
+  // D103: "I need to be able to close them, and open them." This fixture
+  // exercises overflow with five open members, not five assigned sessions.
+  for (const { id: sessionID } of data.roots) {
+    await state.product("sessions.opened", { sessionID, opened: true });
+  }
   await openSession(state, page, data.roots[4].id, collapsed);
   return data;
 }
@@ -129,6 +134,11 @@ test("sessions.task-members-contain-only-selected-ancestry", {
 }, async ({ isolatedState: state, page }) => {
   const { roots: [first, second] } = await editor(state, 2);
   const helper = await seed(state, "Helper findings", first.nativeID);
+  // D104: "If its child parent is opened - it is expected." The helper
+  // itself is only viewed, so it is current but does not acquire an Open mark.
+  for (const { id: sessionID } of [first, second]) {
+    await state.product("sessions.opened", { sessionID, opened: true });
+  }
   await openSession(state, page, helper.id, collapsed);
   await expect(member(page, first.id)).toHaveAttribute("aria-current", "true");
   await expect(member(page, first.id).locator("[data-crumb]")).toHaveCount(2);
@@ -200,6 +210,8 @@ test("sessions.task-members-keep-working-root-visible", {
     (await state.product("tasks.list", { directory: state.directory }))
       .find(({ id }) => id === task.id)?.sessions;
   await openSession(state, page, first.id, collapsed);
+  // D103: "I need to be able to close them, and open them."
+  await state.product("sessions.opened", { sessionID: first.id, opened: true });
   const release = await holdRun(state, first.id);
   try {
     await expect(taskCrumb(page, first.id).locator(".otk-status-light"))

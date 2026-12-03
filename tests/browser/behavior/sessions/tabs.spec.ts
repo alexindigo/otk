@@ -261,6 +261,10 @@ test.describe("task tabs", () => {
       name: "Long chain",
       sessions: [ids[0]],
     });
+    // D104: "If its child parent is opened - it is expected."
+    for (const sessionID of ids.slice(0, -1)) {
+      await state.product("sessions.opened", { sessionID, opened: true });
+    }
     for (const id of ids.slice(1)) await activity(state, id, "hold");
     await page.setViewportSize({ width: 900, height: 1000 });
     await page.goto(`${state.url}/#/local/tstv1-otk/tstv1-chain-8`);
