@@ -65,6 +65,7 @@ export interface SessionRevertState {
   error?: FailureValue;
   key?: string;
   failure?: PublicFailure;
+  retryMutation?(): Promise<void>;
   /** The staged record's own status and messages, even during another intent. */
   recordState?: Readonly<RevertRecord>;
 }
@@ -76,6 +77,7 @@ interface RevertOperation {
   error?: FailureValue;
   key?: string;
   failure?: PublicFailure;
+  retryMutation?(): Promise<void>;
 }
 interface RevertFlow {
   intent?: RevertOperation;
@@ -112,6 +114,8 @@ export function revertPresentation(
     ? state
     : state.pending
     ? { ...staged, phase: state.phase, pending: state.pending }
+    : state.retryMutation && !state.confirmation
+    ? { ...staged, retryMutation: state.retryMutation }
     : staged;
   const confirmationMessageID = state.phase === "confirming" ||
       state.phase === "failed" &&
@@ -721,11 +725,18 @@ export function createSessionRevert(options: {
       observe();
       if (alive && generation === current) {
         const failure = failureValue(error);
+        const retryMutation = () => {
+          if (!active() || flow().intent?.retryMutation !== retryMutation) {
+            return Promise.resolve();
+          }
+          return run(kind, messageID);
+        };
         intent = {
           ...intent,
           phase: "failed",
           error: failure,
           failure: error instanceof RequestFailure ? error.failure : undefined,
+          retryMutation,
         };
         if (failure) {
           options.reportOperation?.(operationFailure(failure, {
@@ -822,9 +833,7 @@ export function createSessionRevert(options: {
       if (!pending) cancelConfirmation();
     },
     retry() {
-      return options.branchHistory?.retryCopy?.().catch(() => {
-        // The branch-history owner publishes the failure for placement.
-      }) ?? Promise.resolve();
+      return store.state.retryMutation?.() ?? Promise.resolve();
     },
     dismiss() {
       const target = options.session.state.selection, staged = flow().staged;

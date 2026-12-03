@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type CollectionState, collectionState } from "./collection-state.ts";
+import type { ReadState } from "./collection-state.ts";
 import type { FailureTarget, TerminalInfo } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
 import {
@@ -439,12 +439,11 @@ export class TerminalSocket {
 }
 
 export interface SessionTerminalsState {
-  list: TerminalInfo[];
+  readonly list: readonly TerminalInfo[];
   selected?: string;
   retained: string[];
   disconnected: string[];
-  loading: boolean;
-  error: FailureValue;
+  read: ReadState<readonly TerminalInfo[]> & { error?: FailureValue };
 }
 
 function liveInfo(info: TerminalInfo, change?: TerminalMeta): TerminalInfo {
@@ -462,13 +461,10 @@ function liveInfo(info: TerminalInfo, change?: TerminalMeta): TerminalInfo {
 
 /** Session-owned list and four renderer leases; disposal leaves shells running. */
 export class SessionTerminals {
-  #answered = false;
-  #current: SessionTerminalsState = {
-    list: [],
+  #current: Omit<SessionTerminalsState, "list"> = {
     retained: [],
     disconnected: [],
-    loading: false,
-    error: "",
+    read: { tag: "loading" },
   };
   #store;
   #alive = true;
@@ -503,15 +499,12 @@ export class SessionTerminals {
   }
   get state(): SessionTerminalsState {
     void this.#store.state.revision;
-    return this.#current;
-  }
-  get listState(): CollectionState {
-    return collectionState(this.#answered, this.state.list.length);
+    return { ...this.#current, list: this.#current.read.value ?? [] };
   }
   subscribe(listener: (state: SessionTerminalsState) => void): () => void {
-    return this.#store.subscribe(() => listener(this.#current));
+    return this.#store.subscribe(() => listener(this.state));
   }
-  #update(change: (state: SessionTerminalsState) => void): void {
+  #update(change: (state: Omit<SessionTerminalsState, "list">) => void): void {
     this.#current = { ...this.#current };
     change(this.#current);
     this.#store.update((state) => {
@@ -526,8 +519,7 @@ export class SessionTerminals {
       this.#alive && this.#read === read && !read.signal.aborted;
     const changes = this.#readChanges = new Map();
     this.#update((state) => {
-      state.loading = true;
-      state.error = "";
+      state.read = { tag: "loading", value: state.read.value };
     });
     try {
       if (!current()) return;
@@ -544,9 +536,11 @@ export class SessionTerminals {
         ) this.#release(id);
       }
       if (!current()) return;
-      this.#answered = true;
       this.#update((state) => {
-        state.list = list.map((info) => liveInfo(info, changes.get(info.id)));
+        state.read = {
+          tag: list.length ? "ready" : "empty",
+          value: list.map((info) => liveInfo(info, changes.get(info.id))),
+        };
         state.disconnected = state.disconnected.filter((id) => ids.has(id));
         if (!state.selected || !ids.has(state.selected)) {
           state.selected = list[0]?.id;
@@ -561,16 +555,33 @@ export class SessionTerminals {
           },
         }));
         this.#update((state) => {
-          state.error = failureValue(cause);
+          const retry = () => {
+            const verdict = this.#current.read;
+            return verdict.tag === "failed" &&
+                verdict.cause.action?.run === retry
+              ? this.refresh()
+              : Promise.resolve();
+          };
+          state.read = {
+            tag: "failed",
+            value: state.read.value,
+            error: failureValue(cause),
+            cause: {
+              kind: "info",
+              text: "Terminals unavailable",
+              action: {
+                label: "Retry",
+                description: "Retry loading terminals for this session",
+                run: retry,
+              },
+            },
+          };
         });
       }
     } finally {
       if (this.#alive && this.#read === read) {
         this.#read = undefined;
         this.#readChanges.clear();
-        this.#update((state) => {
-          state.loading = false;
-        });
       }
     }
   }
@@ -644,9 +655,13 @@ export class SessionTerminals {
               });
             }
             this.#update((state) => {
-              state.list = state.list.map((info) =>
-                info.id !== id ? info : liveInfo(info, change)
-              );
+              if (state.read.tag === "unsupported" || !state.read.value) return;
+              state.read = {
+                ...state.read,
+                value: state.read.value.map((info) =>
+                  info.id !== id ? info : liveInfo(info, change)
+                ),
+              };
             });
             sink.meta(change);
           },

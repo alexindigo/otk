@@ -201,7 +201,12 @@ function TerminalContent(
   });
   let emptyCreate: HTMLElement | undefined;
   let headerCreate: HTMLElement | undefined;
-  const listState = () => model.terminals.listState;
+  const listRead = () => model.terminals.state.read;
+  const hasTerminals = () => model.terminals.state.list.length > 0;
+  const listFailure = () => {
+    const read = listRead();
+    return read.tag === "failed" ? read.cause : undefined;
+  };
   const create = control(
     "terminal.create",
     "New terminal",
@@ -216,7 +221,7 @@ function TerminalContent(
         // Only recover the invoking control's focus, not newer user focus.
         const active = doc.activeElement;
         if (active !== origin && active !== doc.body) return;
-        focusControl(listState() === "items" ? headerCreate : emptyCreate, {
+        focusControl(hasTerminals() ? headerCreate : emptyCreate, {
           preventScroll: true,
         });
       });
@@ -349,19 +354,21 @@ function TerminalContent(
         titleAction={
           <div class="otk-terminal-actions">
             <div class="otk-terminal-list-readout">
-              <ProgressStatus
-                text={model.terminals.listState === "items" &&
-                    model.terminals.state.error
-                  ? "Terminals unavailable"
-                  : ""}
-              />
+              <Show
+                when={hasTerminals() && listFailure()}
+                fallback={<ProgressStatus text="" />}
+              >
+                {(feedback) => (
+                  <PaneState feedback={feedback()} placement="flow" />
+                )}
+              </Show>
             </div>
             <Show when={model.state.selection}>
               <ActionButton action={add}>
                 Add to prompt
               </ActionButton>
             </Show>
-            <Show when={listState() === "items"}>
+            <Show when={hasTerminals()}>
               <ActionButton
                 action={create}
                 class="otk-icon-button"
@@ -408,29 +415,25 @@ function TerminalContent(
       >
         <div class="otk-terminal-screen">
           <Show
-            when={listState() === "items"}
+            when={hasTerminals()}
             fallback={
               <div class="otk-terminal-empty-body">
                 <PaneState>
                   <div class="otk-terminal-empty">
                     <Show
-                      when={!model.terminals.state.error}
+                      when={!listFailure()}
                       fallback={
-                        <p class="otk-terminal-empty-note">
-                          Terminals unavailable
-                        </p>
+                        <PaneState feedback={listFailure()} placement="flow" />
                       }
                     >
                       <Show
-                        when={listState() === "empty"}
+                        when={listRead().tag === "empty"}
                         fallback={
-                          <Show when={!model.terminals.state.error}>
-                            <ProgressStatus
-                              text={model.state.creating
-                                ? "Opening terminal..."
-                                : "Loading terminals..."}
-                            />
-                          </Show>
+                          <ProgressStatus
+                            text={model.state.creating
+                              ? "Opening terminal..."
+                              : "Loading terminals..."}
+                          />
                         }
                       >
                         <p class="otk-terminal-empty-note">

@@ -21,6 +21,7 @@ import {
   notificationFailure,
   operationFailureNote,
   type OperationReportPort,
+  sessionFailurePlacement,
 } from "../failure-features.ts";
 import {
   connectRequests,
@@ -776,6 +777,49 @@ Deno.test("refetch reacquires older source after a same-version clock gap", asyn
     replyRequest(f.connection.rpc, older, page("fixture:70"));
     assertEquals(await source, "edited");
     assertEquals(a.state.messagesByID["a-060"].parts[0].id, "edited");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("older-page Retry reads the same cursor without refreshing the head", async () => {
+  const f = fixture(policy);
+  try {
+    f.owner.setDemand({
+      scope: scope(),
+      sessions: [target("a")],
+      selected: target("a"),
+    });
+    await f.reply();
+    await f.reply();
+    const a = f.owner.get(target("a"))!;
+    const retained = [...a.state.messageIDs];
+    const cursor = a.state.olderCursor;
+    assert(cursor);
+    const read = a.older();
+    const failed = f.requests.shift()!;
+    assertEquals(failed.params, { sessionID: "a", before: cursor });
+    replyRequest(
+      f.connection.rpc,
+      failed,
+      undefined,
+      fixtureFailure("unavailable"),
+    );
+    await read;
+    assertEquals(a.state.messageIDs, retained);
+    const feedback = sessionFailurePlacement({
+      target: target("a"),
+      transcript: a.state,
+      pageFailure: a.state.pageError,
+      retry: () => void a.refetch(),
+    }).earlierPage;
+    const retry = feedback?.action;
+    assert(retry);
+    void retry.run();
+    assertEquals(f.requests.map((r) => r.params), [failed.params]);
+    await f.reply();
+    assert(a.state.messageIDs.length > retained.length);
+    assertEquals(a.state.pageError, undefined);
   } finally {
     f.stop();
   }
