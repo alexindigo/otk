@@ -418,9 +418,12 @@ export default function SessionView(props: {
   const transcriptBusy = () =>
     props.loading || props.paging ||
     props.continuity === "loading" || props.continuity === "missing";
+  const permissionRecovery = createMemo(() =>
+    sessionPorts.permissionRecovery?.()
+  );
   const noticed = () =>
     !!failures().composerRecord ||
-    !!sessionPorts.permissionRecovery?.() ||
+    !!permissionRecovery() ||
     !!props.draftRecoveries?.length ||
     rollbackPresentation().noticeRecovery ||
     !!props.branchHistory?.state.choice ||
@@ -428,7 +431,9 @@ export default function SessionView(props: {
   // The slot's identity is its mounted lifetime, not each feedback publication.
   const notice = (takeover = false) => (
     <ComposerNotice>
-      <FeedbackStatus feedback={sessionPorts.permissionRecovery?.()} />
+      <Show when={permissionRecovery()}>
+        {(feedback) => <FeedbackStatus feedback={feedback()} />}
+      </Show>
       <Show when={props.branchHistory}>
         {(owner) => (
           <>
