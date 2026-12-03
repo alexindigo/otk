@@ -19,7 +19,10 @@ export async function inboxBrowserFixture(
   initialize?: (store: OtkDb, entries: IndexEntry[]) => void,
   setup?: {
     capabilities: Capabilities;
-    seed(entries: IndexEntry[]): void;
+    seed?(entries: IndexEntry[]): void;
+    projectSeeds?(
+      entries: IndexEntry[],
+    ): Promise<readonly import("@otk/harness").ProjectSeed[]>;
     now(): number;
     environment?: Readonly<Record<string, string>>;
     programContainers?:
@@ -55,7 +58,8 @@ export async function inboxBrowserFixture(
     id: "tstv1-other-finished",
     title: "Other session",
   });
-  setup?.seed(entries);
+  setup?.seed?.(entries);
+  const projectSeeds = await setup?.projectSeeds?.(entries);
   const newSessionTemplate = entries[0];
   let sink!: HarnessSink;
   const content = (entry: IndexEntry): ContentSession => ({
@@ -131,6 +135,7 @@ export async function inboxBrowserFixture(
         sink = value;
         sink.connection("connected");
         sink.indexReset(entries);
+        if (projectSeeds) sink.projectSeeds?.(projectSeeds);
         return Promise.resolve();
       },
       stop: () => Promise.resolve(),
