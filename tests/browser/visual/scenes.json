@@ -469,6 +469,7 @@
     "settings-execution@1280": { "settings-dialog": [[0, 0, 1280, 800]] },
     "form-dock@1280": {
       "task-crumbs": [[248, 52, 984, 35]],
+      "transcript": [[248, 110, 984, 345]],
       "form-dock": [
         [372, 499, 736, 281]
       ]
