@@ -1,0 +1,7 @@
+{
+  "issue": "2.229",
+  "frames": {
+    "recovered-retry@1280": "Before the fix, one recovered provider interruption still appears as a failure in the reply footer and background records despite the successful reply.",
+    "recovered-retry@600": "Before the fix, the narrow transcript shows the recovered reply with the same stale failure notices and retry record."
+  }
+}

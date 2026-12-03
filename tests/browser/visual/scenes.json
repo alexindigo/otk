@@ -47,7 +47,8 @@
     "question-hidden",
     "permission-hidden",
     "question-composer-answer",
-    "question-answered"
+    "question-answered",
+    "recovered-retry"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -518,6 +519,14 @@
     },
     "question-answered@600": {
       "transcript": [[48, 87, 504, 575]]
+    },
+    "recovered-retry@1280": {
+      "reply-footer": [[372, 285, 736, 176]],
+      "records": [[372, 461, 736, 145]]
+    },
+    "recovered-retry@600": {
+      "reply-footer": [[72, 285, 456, 176]],
+      "records": [[72, 461, 456, 145]]
     }
   }
 }
