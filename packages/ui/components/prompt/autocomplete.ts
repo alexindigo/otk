@@ -96,6 +96,29 @@ export function mentionQuery(
     : undefined;
   return { query, range: { start, ...(end === undefined ? {} : { end }) } };
 }
+const COMPLETION_LIMIT_PER_KIND = 50;
+
+function completionKind(option: CompletionOption) {
+  if (option.command) return "command";
+  if (option.directory) return "directory";
+  if (option.part?.kind === "agent") return "agent";
+  if (option.part?.kind === "file" && option.part.source === "resource") {
+    return "resource";
+  }
+  return "file";
+}
+
+function boundRankedOptions(options: CompletionOption[]): CompletionOption[] {
+  const counts = new Map<ReturnType<typeof completionKind>, number>();
+  return options.filter((option) => {
+    const kind = completionKind(option);
+    const count = counts.get(kind) ?? 0;
+    if (count >= COMPLETION_LIMIT_PER_KIND) return false;
+    counts.set(kind, count + 1);
+    return true;
+  });
+}
+
 export function rank(
   options: CompletionOption[],
   query: string,
@@ -115,26 +138,29 @@ export function rank(
       )
       : 0;
   if (!query) {
-    return [...options].sort((a, b) =>
-      score(b.canonicalPath ?? b.path) - score(a.canonicalPath ?? a.path) ||
-      a.label.localeCompare(b.label)
-    ).slice(0, COMPLETION_LIMIT);
+    return boundRankedOptions(
+      [...options].sort((a, b) =>
+        score(b.canonicalPath ?? b.path) - score(a.canonicalPath ?? a.path) ||
+        a.label.localeCompare(b.label)
+      ),
+    );
   }
-  return fuzzysort.go(query, options, {
-    keys: [
-      (option) => option.label,
-      (option) => descriptions ? option.description || "" : "",
-      (option) => option.aliases?.join(" ") || "",
-    ],
-    threshold: descriptions ? 0 : .5,
-    limit: COMPLETION_LIMIT,
-    scoreFn: (result) =>
-      result.score *
-      (result[0]?.target.startsWith(result.obj.command ? `/${query}` : query)
-        ? 2
-        : 1) *
-      (1 + score(result.obj.canonicalPath ?? result.obj.path)),
-  }).map((result) => result.obj);
+  return boundRankedOptions(
+    fuzzysort.go(query, options, {
+      keys: [
+        (option) => option.label,
+        (option) => descriptions ? option.description || "" : "",
+        (option) => option.aliases?.join(" ") || "",
+      ],
+      threshold: descriptions ? 0 : .5,
+      scoreFn: (result) =>
+        result.score *
+        (result[0]?.target.startsWith(result.obj.command ? `/${query}` : query)
+          ? 2
+          : 1) *
+        (1 + score(result.obj.canonicalPath ?? result.obj.path)),
+    }).map((result) => result.obj),
+  );
 }
 export function mentionOptions(
   source: MentionSources,
@@ -184,4 +210,3 @@ export function mentionOptions(
     source.paths,
   );
 }
-const COMPLETION_LIMIT = 10;
