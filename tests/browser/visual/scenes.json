@@ -52,7 +52,8 @@
     "run-failed",
     "question-answered-native",
     "completion-mention",
-    "completion-slash"
+    "completion-slash",
+    "composer-shield-held"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -559,6 +560,20 @@
     },
     "completion-slash@600": {
       "completion-menu": [[89, 439, 386, 240]]
+    },
+    "composer-shield-held@1280": {
+      "composer-toolbar": [[372, 735, 736, 45]],
+      "composer-input": [[372, 670, 736, 65]],
+      "task-crumbs": [[248, 52, 984, 35]],
+      "sidebar": [[0, 0, 248, 800]],
+      "right-rail": [[1232, 0, 48, 800]]
+    },
+    "composer-shield-held@600": {
+      "composer-toolbar": [[72, 735, 456, 45]],
+      "composer-input": [[72, 670, 456, 65]],
+      "task-crumbs": [[48, 52, 504, 35]],
+      "sidebar": [[0, 0, 48, 800]],
+      "right-rail": [[552, 0, 48, 800]]
     }
   }
 }
