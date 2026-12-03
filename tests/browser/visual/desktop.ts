@@ -157,6 +157,7 @@ export async function desktopScene(
     ".otk-prompt:not([hidden] *) .otk-prompt-actions",
   );
   const input = page.locator(".otk-prompt:not([hidden] *) .otk-prompt-field");
+  const composer = page.locator(".otk-composer:not([hidden])");
   const meter = page.getByRole("meter", { name: "Context window used" });
   const panel = page.locator(".otk-right-panel");
   const opened = page.locator(
@@ -546,9 +547,8 @@ export async function desktopScene(
       return await shot(
         {
           transcript: reviewTranscript(),
-          "composer-toolbar": page.locator(
-            ".otk-prompt:not([hidden] *) .otk-prompt-actions",
-          ),
+          "composer-toolbar": toolbar,
+          "composer-frame": composer,
         },
         async () => {
           await act("release");
@@ -567,7 +567,7 @@ export async function desktopScene(
       );
     case "transcript-error":
       return await shot(
-        { transcript: reviewTranscript() },
+        { transcript: reviewTranscript(), "composer-frame": composer },
         async () => {
           await failedReview();
           const error = reviewTranscript().getByText(
