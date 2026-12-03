@@ -152,6 +152,7 @@ for (const synchronous of [false, true]) {
           t: "catalog.snapshot",
           catalog: {
             ...initial(),
+            instance: "host",
             revision: 1,
             values: { agents: { state: "ready", revision: 1, value: [] } },
           },
@@ -235,6 +236,7 @@ for (const phase of ["watch", "demand"] as const) {
             t: "catalog.snapshot",
             catalog: {
               ...initial(),
+              instance: "host",
               revision: 1,
               values: { agents: { state: "ready", revision: 1, value: [] } },
             },

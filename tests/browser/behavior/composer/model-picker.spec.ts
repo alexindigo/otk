@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // Native picker behavior, shared row semantics and retained action focus.
+import type { ServerFrame } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -387,11 +388,14 @@ test(
     const frames = await wire(page);
     await page.goto(`${state.url}/#/local/${session.id}`);
     await expect(prompt(page)).toBeVisible();
+    const route = { directory: state.directory, instance: "host" };
     const completeKinds = () =>
       [
         ...new Set(
           frames.received.filter((frame) =>
-            frame.t === "catalog.chunk" && frame.last
+            frame.t === "catalog.chunk" && frame.last &&
+            frame.instance === route.instance &&
+            frame.directory === route.directory
           ).map((frame) => frame.kind),
         ),
       ].sort();
@@ -416,11 +420,11 @@ test(
       ).map(({ frame }) => frame.params);
     expect(demands()).toHaveLength(2);
     expect(demands()).toEqual(expect.arrayContaining([{
-      directory: state.directory,
+      ...route,
       kinds: ["project"], // WP9: the project chip reads its native facts.
       intent: "consumer",
     }, {
-      directory: state.directory,
+      ...route,
       kinds: ["models", "agents", "commands", "skills"],
       intent: "warm",
     }]));
@@ -429,7 +433,7 @@ test(
       "pk2-demand.txt",
     );
     expect(demands()).toContainEqual({
-      directory: state.directory,
+      ...route,
       kinds: ["files"],
       intent: "consumer",
     });
@@ -441,7 +445,7 @@ test(
     );
     if (resources) {
       expect(demands()).toContainEqual({
-        directory: state.directory,
+        ...route,
         kinds: ["resources"],
         intent: "consumer",
       });
@@ -456,13 +460,18 @@ test(
         if (frame.t === "catalog.snapshot") {
           const catalog = frame.catalog as {
             directory: string;
+            instance: string;
             values: { models?: { state: string } };
           };
-          if (catalog.directory === state.directory) {
+          if (
+            catalog.directory === route.directory &&
+            catalog.instance === route.instance
+          ) {
             ready = catalog.values.models?.state === "ready";
           }
         } else if (
-          frame.t === "catalog.chunk" && frame.directory === state.directory &&
+          frame.t === "catalog.chunk" && frame.directory === route.directory &&
+          frame.instance === route.instance &&
           frame.kind === "models" && frame.last
         ) ready = true;
       }
@@ -477,7 +486,7 @@ test(
     await expect.poll(() =>
       frames.sent.filter(({ frame }) => frame.method === "catalogs.refresh")
         .map(({ frame }) => frame.params)
-    ).toEqual([{ directory: state.directory, kinds: ["models"] }]);
+    ).toEqual([{ ...route, kinds: ["models"] }]);
     await expect(picker.locator("[role=status]")).toHaveCount(0);
     await page.keyboard.press("Escape");
     await prompt(page).fill("/skills");
@@ -489,8 +498,8 @@ test(
       frames.sent.filter(({ frame }) => frame.method === "catalogs.refresh")
         .map(({ frame }) => frame.params)
     ).toEqual([
-      { directory: state.directory, kinds: ["models"] },
-      { directory: state.directory, kinds: ["skills"] },
+      { ...route, kinds: ["models"] },
+      { ...route, kinds: ["skills"] },
     ]);
     await expect(page.locator(".otk-skills-picker [role=status]")).toHaveCount(
       0,
@@ -501,8 +510,8 @@ test(
       frame.method === "catalogs.watch"
     ).map(({ frame }) => frame);
     expect(watches.map((frame) => frame.params)).toEqual([
-      { directory: state.directory },
-      { directory: state.directory, files: true },
+      route,
+      { ...route, files: true },
     ]);
     expect(
       frames.sent.filter(({ frame }) => frame.t === "request.release")
@@ -649,4 +658,42 @@ test("composer.model-picker-warm-before-open-and-independent-candidate", {
   await page.keyboard.press("Escape");
   await picker.locator(":scope > button").click();
   expect(requestCount()).toBe(before);
+});
+
+test("composer.model-picker-beside-unavailable-instance", {
+  tag: ["@composer", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  // 2.214: live advertised a needs-recovery "Legacy Other" beside the one
+  // serving instance, so the browser named its target on each catalog lease.
+  await page.routeWebSocket("**/ws", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => server.send(message));
+    server.onMessage((message) => {
+      const frame = JSON.parse(message.toString()) as ServerFrame;
+      if (frame.t !== "welcome" || !frame.roster) return socket.send(message);
+      socket.send(JSON.stringify({
+        ...frame,
+        roster: {
+          ...frame.roster,
+          instances: [...frame.roster.instances, {
+            id: "other",
+            kind: "opencode-in-docker",
+            version: "",
+            label: "Legacy Other",
+            status: "reconnecting",
+            capabilities: [],
+          }],
+        },
+      }));
+    });
+  });
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Picker beside an unavailable instance",
+  });
+  await page.goto(`${state.url}/#/local/${session.id}`);
+  const picker = page.locator(".otk-model-picker:not([inert] *)");
+  await picker.getByRole("button", { name: /^Model:/ }).click();
+  await expect(picker.getByRole("option").first()).toBeVisible();
+  await expect(picker.getByText("Loading models...", { exact: true }))
+    .toHaveCount(0);
 });

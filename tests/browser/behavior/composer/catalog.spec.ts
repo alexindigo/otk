@@ -159,6 +159,7 @@ test(
       await expect.poll(() =>
         frames.received.some((frame) =>
           frame.t === "catalog.chunk" && frame.kind === "files" &&
+          frame.instance === "host" && frame.directory === state.directory &&
           (frame.items as { path: string }[]).some(({ path }) =>
             path === "catalog/after-watch.txt"
           )
@@ -181,10 +182,10 @@ test(
       aFrames.sent.filter(({ frame }) => frame.method === "catalogs.watch")
         .map(({ frame }) => frame.params),
     ).toEqual([
-      { directory: state.directory },
+      { directory: state.directory, instance: "host" },
       ...Array.from(
         { length: 4 },
-        () => ({ directory: state.directory, files: true }),
+        () => ({ directory: state.directory, instance: "host", files: true }),
       ),
     ]);
     const afterMentions = choices();

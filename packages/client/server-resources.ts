@@ -624,8 +624,7 @@ export function createServerResources(o: {
     if (sessionID && !owner && roster && roster.instances.length > 1) return;
     return instance(roster, owner);
   };
-  // Singleton requests retain their exact legacy parameters, including against
-  // an older sidecar. With siblings, a lease must name the captured target.
+  // Use the captured target, except for a legacy welcome with no named roster.
   const catalogTarget = (
     id: string,
     sessionID?: string,

@@ -3,10 +3,11 @@ import { assertEquals } from "@std/assert";
 import { createDirectoryCatalogs } from "../directory-catalogs.ts";
 import { createCatalogCodecs } from "@otk/protocol";
 import { catalogPending } from "../catalog-resource.ts";
-import type { CatalogChunk, DirectoryCatalog } from "@otk/protocol";
+import type { CatalogChunk, CatalogPublication } from "@otk/protocol";
 
 Deno.test("choice state distinguishes capability, header, complete value and failure", async () => {
-  const header: DirectoryCatalog = {
+  const header: CatalogPublication = {
+    instance: "host",
     directory: "/p",
     generation: "g",
     revision: 0,
@@ -27,6 +28,7 @@ Deno.test("choice state distinguishes capability, header, complete value and fai
   const value = [{ name: "Build", primary: true, mention: true }];
   owner.receive({
     t: "catalog.chunk",
+    instance: "host",
     directory: "/p",
     generation: "g",
     revision: 1,
@@ -117,7 +119,8 @@ Deno.test("a rejected directory watch fails advertised choices and Retry renews 
 
 Deno.test("directory demand shares watch and publishes only complete contiguous chunks", async () => {
   let watches = 0, releases = 0;
-  const initial: DirectoryCatalog = {
+  const initial: CatalogPublication = {
+    instance: "host",
     directory: "/p",
     generation: "g",
     revision: 0,
@@ -143,6 +146,7 @@ Deno.test("directory demand shares watch and publishes only complete contiguous 
   assertEquals(watches, 1);
   owner.receive({
     t: "catalog.chunk",
+    instance: "host",
     directory: "/p",
     generation: "g",
     revision: 1,
@@ -155,6 +159,7 @@ Deno.test("directory demand shares watch and publishes only complete contiguous 
   assertEquals(a.state.catalog?.values.files?.value, undefined);
   owner.receive({
     t: "catalog.chunk",
+    instance: "host",
     directory: "/p",
     generation: "g",
     revision: 1,
@@ -179,7 +184,8 @@ Deno.test("directory demand shares watch and publishes only complete contiguous 
 
 for (const kind of ["commands", "agents", "files", "models"] as const) {
   Deno.test(`directory ${kind} readiness waits for its complete value, not a ready header`, async () => {
-    const initial: DirectoryCatalog = {
+    const initial: CatalogPublication = {
+      instance: "host",
       directory: "/p",
       generation: "g",
       revision: 1,
@@ -208,6 +214,7 @@ for (const kind of ["commands", "agents", "files", "models"] as const) {
       owner.receive({ t: "catalog.snapshot", catalog: initial });
       owner.receive({
         t: "catalog.chunk",
+        instance: "host",
         directory: "/p",
         generation: "g",
         revision: 1,
@@ -223,6 +230,7 @@ for (const kind of ["commands", "agents", "files", "models"] as const) {
       assertEquals(ready, false);
       owner.receive({
         t: "catalog.chunk",
+        instance: "host",
         directory: "/p",
         generation: "g",
         revision: 1,
@@ -245,7 +253,8 @@ for (const kind of ["commands", "agents", "files", "models"] as const) {
 }
 
 Deno.test("replacement catalog headers retain last-good choices without certifying the new value", async () => {
-  const initial: DirectoryCatalog = {
+  const initial: CatalogPublication = {
+    instance: "host",
     directory: "/p",
     generation: "g",
     revision: 1,
@@ -307,6 +316,7 @@ Deno.test("unrelated catalog metadata cannot invalidate a kind's chunk transfer"
   await lease.ready();
   owner.receive({
     t: "catalog.chunk",
+    instance: "host",
     directory: "/p",
     generation: "g",
     revision: 1,
@@ -319,6 +329,7 @@ Deno.test("unrelated catalog metadata cannot invalidate a kind's chunk transfer"
   owner.receive({
     t: "catalog.snapshot",
     catalog: {
+      instance: "host",
       directory: "/p",
       generation: "g",
       revision: 2,
@@ -331,6 +342,7 @@ Deno.test("unrelated catalog metadata cannot invalidate a kind's chunk transfer"
   });
   owner.receive({
     t: "catalog.chunk",
+    instance: "host",
     directory: "/p",
     generation: "g",
     revision: 1,
