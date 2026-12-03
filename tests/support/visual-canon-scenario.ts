@@ -31,6 +31,7 @@ import {
   VISUAL_REVIEW,
   VISUAL_TIME,
 } from "./visual-canon-content.ts";
+import { recoveredRetryMessages } from "./visual-recovered-retry.ts";
 
 export const VISUAL_PARENT = "tstv1-otk";
 export const VISUAL_CHILD = "tstv1-canonical-child";
@@ -229,7 +230,7 @@ export async function visualCanonScenario(rich = false) {
       }
     }
   };
-  const childMessages: Message[] = [{
+  const childPrompt: Message = {
     id: "visual-child-message",
     sessionID: VISUAL_CHILD,
     role: "user",
@@ -246,7 +247,8 @@ export async function visualCanonScenario(rich = false) {
         inline: [{ i: "text", text: "Transcript for canonical-child" }],
       }],
     }],
-  }];
+  };
+  const childMessages: Message[] = [childPrompt];
   const f = await inboxBrowserFixture(
     root,
     [],
@@ -561,7 +563,7 @@ export async function visualCanonScenario(rich = false) {
           return lease;
         case "endTest": {
           if (asking) setQuestion(false);
-          childMessages.length = 1;
+          childMessages.splice(0, childMessages.length, childPrompt);
           if (desktop && richMessages.length > 2) {
             richMessages.length = 2;
             f.update(VISUAL_REVIEW, { status: "idle" });
@@ -580,6 +582,14 @@ export async function visualCanonScenario(rich = false) {
           return { demands: [...demands] };
         case "scenario": {
           const action = frame.params.action;
+          if (frame.params.sessionID === VISUAL_CHILD && action === "succeed") {
+            childMessages.splice(
+              0,
+              childMessages.length,
+              ...recoveredRetryMessages(VISUAL_CHILD),
+            );
+            return null;
+          }
           if (frame.params.sessionID === VISUAL_REVIEW) {
             switch (action) {
               case "hold": {
