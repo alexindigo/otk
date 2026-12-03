@@ -1,4 +1,66 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type {
+  ComposerMode,
+  ComposerSource,
+  Draft,
+  DraftSelection,
+} from "@otk/client";
+
+export function editorIsReady(
+  editable: boolean,
+  editor: Draft["editor"],
+): boolean {
+  return editable && !editor;
+}
+
+export function becameEditorReady(ready: boolean, previous?: boolean): boolean {
+  return ready && previous === false;
+}
+
+export function composerPlaceholder(override?: string): string {
+  return override ?? "Ask for a change, @ to add files, / for commands";
+}
+
+export function composerSendSource(shortcut?: string): "enter" | "shortcut" {
+  return shortcut?.toLowerCase() === "enter" ? "enter" : "shortcut";
+}
+
+export function insertComposerNewline(range: DraftSelection) {
+  return { kind: "replace", range, text: "\n" } as const;
+}
+
+export function submitFace(join: boolean, stop: boolean) {
+  if (join) {
+    return {
+      kind: "join",
+      class: "otk-primary otk-join-conversation",
+      action: undefined,
+    } as const;
+  }
+  if (stop) {
+    return {
+      kind: "stop",
+      class: "otk-primary otk-stop-button",
+      action: "stop",
+    } as const;
+  }
+  return {
+    kind: "send",
+    class: "otk-primary otk-send-button",
+    action: undefined,
+  } as const;
+}
+
+export function submitRoute(
+  suspended: boolean,
+  collapsed: boolean,
+  mode?: ComposerMode,
+): Extract<ComposerSource, "button" | "interrupt"> | "join" | undefined {
+  if (suspended) return;
+  if (collapsed) return "join";
+  return mode === "stop" ? "interrupt" : "button";
+}
+
 export function stopHelp(
   armed: boolean,
   confirmation: string,
@@ -12,6 +74,13 @@ export function stopHelp(
     );
 }
 
+export function composerAnnouncementProgress(
+  sessionProgress: string | undefined,
+  sending: boolean,
+): string | undefined {
+  return sessionProgress || (sending ? "Sending" : undefined);
+}
+
 export function submitControlHelp(
   armed: boolean,
   confirmation: string,
@@ -21,4 +90,8 @@ export function submitControlHelp(
 ): string {
   return [stopHelp(armed, confirmation, help, stopKey), commandProgress]
     .filter(Boolean).join(" ");
+}
+
+export function primaryIsBusy(state: { pending: boolean }): "true" | "false" {
+  return state.pending ? "true" : "false";
 }

@@ -5,6 +5,17 @@ import { ownedCommand } from "../../keyboard/context.tsx";
 export function registerHistoryPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "history",
+    ports: [
+      "props",
+      "active",
+      "supports",
+      "history",
+      "change",
+      "fail",
+      "own",
+      "selection",
+      "commands",
+    ],
     create(ctx) {
       const editable = () => !ctx.props.suspended;
       const history = createPromptHistory({

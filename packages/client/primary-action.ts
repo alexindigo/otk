@@ -87,6 +87,12 @@ export interface SessionActivity {
 export function canStop(activity: SessionActivity): boolean {
   return activity.unstarted > 0 || activity.running;
 }
+export function composerSubmitMode(
+  activity: SessionActivity,
+  content: boolean,
+): ComposerMode {
+  return activity.stopping || canStop(activity) && !content ? "stop" : "send";
+}
 export function composerLabel(mode: ComposerMode): string {
   return mode === "stop" ? "Stop" : "Send";
 }
@@ -307,7 +313,7 @@ export function createComposerAction<T>(options: {
           reason: steer?.reason ?? "Steering is not available here",
         };
       const pending = sending && !local;
-      if (facts.stopping || canStop(facts) && !facts.content) {
+      if (composerSubmitMode(facts, facts.content) === "stop") {
         return {
           ...composerAction({ ...facts, sending }, "interrupt"),
           mode: "stop" as const,

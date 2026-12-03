@@ -49,13 +49,14 @@ export interface PromptProps {
   commandProgress?(): string | undefined;
 }
 /** An input port keeps native selection/focus owned by the prompt component. */
-export interface PromptContext extends SessionPorts {
+export interface ComposerBindings extends SessionPorts {
   commands: CommandHub;
   keyboard: Keyboard;
   own(release: () => void): void;
   /** Register effects only after prior component owners have released them. */
   mount(setup: () => void | (() => void)): void;
   props: PromptProps;
+  onSubmit: PromptProps["onSubmit"];
   active(): boolean;
   /** Prompt-owned presentation and admission state. */
   collapsed(): boolean;
@@ -64,7 +65,7 @@ export interface PromptContext extends SessionPorts {
     caret?: number | ((draft: Draft) => number | undefined),
   ): Draft;
   /** Finish already admitted work against its retained, session-bound draft. */
-  settleDraft: PromptContext["change"];
+  settleDraft: ComposerBindings["change"];
   selection(): { start: number; end: number };
   caret(): number;
   focus(event: import("../keyboard/focus.ts").ComposerFocusEvent): void;
@@ -123,9 +124,17 @@ export interface PromptFeature {
   corner?(): Element;
   overlay?(): Element;
 }
-export interface PromptDefinition {
+type FeaturePorts = Omit<ComposerBindings, "props"> & {
+  props: Pick<PromptProps, "value" | "connected" | "suspended">;
+};
+export type PromptContext<K extends keyof FeaturePorts> = Pick<
+  FeaturePorts,
+  K
+>;
+export interface PromptDefinition<K extends keyof FeaturePorts> {
   id: string;
-  create(context: PromptContext): PromptFeature;
+  ports: readonly K[];
+  create(context: PromptContext<K>): PromptFeature;
 }
 export type ComposerCapability =
   | "pickers"
@@ -133,7 +142,7 @@ export type ComposerCapability =
   | "attach"
   | "terminal";
 export class PromptRegistry {
-  #features = new Map<string, PromptDefinition>();
+  #features = new Map<string, (context: FeaturePorts) => PromptFeature>();
   #composer = new Set<ComposerCapability>();
   enableComposer(capability: ComposerCapability): void {
     this.#composer.add(capability);
@@ -141,15 +150,34 @@ export class PromptRegistry {
   composerHas(capability: ComposerCapability): boolean {
     return this.#composer.has(capability);
   }
-  register(feature: PromptDefinition): void {
+  register<const K extends keyof FeaturePorts>(
+    feature: PromptDefinition<K>,
+  ): void {
     if (this.#features.has(feature.id)) {
       throw new Error(`Duplicate prompt feature: ${feature.id}`);
     }
-    this.#features.set(feature.id, feature);
+    this.#features.set(feature.id, (context) => {
+      const selected = {} as PromptContext<K>;
+      for (const key of feature.ports) selected[key] = context[key];
+      return feature.create(selected);
+    });
   }
-  create(context: PromptContext): PromptFeature[] {
-    return [...this.#features.values()].map((feature) =>
-      feature.create(context)
-    );
+  create(context: ComposerBindings): PromptFeature[] {
+    const props = context.props;
+    const ports = {
+      ...context,
+      props: {
+        get value() {
+          return props.value;
+        },
+        get connected() {
+          return props.connected;
+        },
+        get suspended() {
+          return props.suspended;
+        },
+      },
+    };
+    return [...this.#features.values()].map((create) => create(ports));
   }
 }

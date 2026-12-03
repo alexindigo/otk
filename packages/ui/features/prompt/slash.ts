@@ -13,12 +13,21 @@ import {
 import {
   commandOptions,
   parseCommand,
+  trigger,
 } from "../../components/prompt/autocomplete.ts";
 import { editDraft } from "../../components/prompt/model.ts";
 import type { CommandOption, PromptPart, SkillOption } from "@otk/protocol";
 /** Shared native submission path for catalog commands and explicit skill selections. */
 export function submitPromptCommand(
-  ctx: PromptContext,
+  ctx: PromptContext<
+    | "submit"
+    | "ready"
+    | "nextSelection"
+    | "change"
+    | "attachments"
+    | "rpc"
+    | "sessionID"
+  >,
   command: CommandOption,
   args: {
     arguments?: string;
@@ -63,6 +72,24 @@ export function submitPromptCommand(
 export function registerSlashPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "slash",
+    ports: [
+      "mount",
+      "commands",
+      "active",
+      "props",
+      "supports",
+      "own",
+      "directoryCatalog",
+      "fail",
+      "change",
+      "settleDraft",
+      "submit",
+      "ready",
+      "nextSelection",
+      "attachments",
+      "rpc",
+      "sessionID",
+    ],
     create: (ctx) => {
       const [revision, setRevision] = createSignal(0);
       ctx.mount(() =>
@@ -116,10 +143,8 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
               ctx.directoryCatalog?.state.catalog?.revision ?? ""
             }`,
           trigger(input, caret) {
-            const before = input.slice(0, caret);
-            return /^\/[^\s]*$/.test(before)
-              ? { start: 0, end: caret, query: before.slice(1) }
-              : undefined;
+            const token = trigger(input, caret);
+            return token?.kind === "slash" ? token : undefined;
           },
           async options(token, signal) {
             await ctx.directoryCatalog?.ready("commands");

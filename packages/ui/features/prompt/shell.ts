@@ -4,6 +4,20 @@ import { ownedCommand } from "../../keyboard/context.tsx";
 export function registerShellPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "shell",
+    ports: [
+      "commands",
+      "keyboard",
+      "own",
+      "props",
+      "change",
+      "focused",
+      "submit",
+      "rpc",
+      "sessionID",
+      "supports",
+      "selection",
+      "fail",
+    ],
     create: (ctx) => {
       const enter = ownedCommand(ctx, {
         id: "prompt.shell.enter",
