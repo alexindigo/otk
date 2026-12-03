@@ -1141,6 +1141,11 @@ Deno.test("project collection distinguishes unknown, confirmed empty and items b
     assertEquals(list(items), "loading");
     await answer(items, true);
     assertEquals(list(items), "loading", "waiting for the scoped task answer");
+    assertEquals(
+      f.resources.sessionCollection(items).state.value,
+      undefined,
+      "a first native page without coherent task membership is not retained display data",
+    );
     snapshot(2);
     assertEquals(list(items), "items");
 
@@ -1171,7 +1176,8 @@ Deno.test("mandatory and task context paints with a coherent inbox while its lis
     inbox: metadata(),
   });
   const collection = f.resources.sessionCollection(project);
-  assertEquals(collection.state, "items");
+  assertEquals(collection.state.tag, "loading");
+  assert(collection.state.value?.some((row) => row.key === "session"));
   assertEquals(collection.progress.busy, true);
   assert(f.resources.sessionRows(project).some((row) => row.key === "session"));
   f.resources.stop();
@@ -1211,7 +1217,8 @@ Deno.test("Discovered shows every published root before the session page answers
     const collection = f.resources.sessionCollection(project);
     assertEquals(tabs.discovered()?.count, ids.length);
     assertEquals(collection.progress.busy, true);
-    assertEquals(collection.discovered.state, "items");
+    assertEquals(collection.discovered.state.tag, "loading");
+    assertEquals(collection.discovered.state.value?.length, ids.length);
     assertEquals(rootIDs(), ids);
     assertEquals(
       collection.rows.some((row) =>
