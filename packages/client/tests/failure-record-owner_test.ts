@@ -2,6 +2,7 @@
 import { assert, assertEquals } from "@std/assert";
 import type { IndexEntry, PublicFailure } from "@otk/protocol";
 import {
+  composerCommandProgress,
   composerPointer,
   createFailurePresenter,
   notificationFailure,
@@ -11,6 +12,55 @@ import {
 } from "../failure-features.ts";
 import { NotificationTriggers } from "../notification-triggers.ts";
 import type { Note } from "../notifications.ts";
+
+Deno.test("composerCommandProgress belongs to pending shell and native commands, not view feedback", () => {
+  for (const method of ["session.shell", "session.command"]) {
+    assertEquals(
+      composerCommandProgress({
+        kind: "pending",
+        method,
+        text: "Running command",
+      }),
+      "Running command",
+    );
+  }
+  assertEquals(
+    composerCommandProgress({
+      kind: "pending",
+      method: "sessions.seen",
+      text: "Saving viewed conversation",
+    }),
+    undefined,
+  );
+  assertEquals(
+    composerCommandProgress({
+      kind: "connection",
+      method: "session.shell",
+      text: "Reconnecting",
+    }),
+    undefined,
+  );
+  assertEquals(composerCommandProgress(), undefined);
+});
+
+Deno.test("composerCommandProgress preserves the compact reconciliation readout, not the retained error", () => {
+  assertEquals(
+    composerCommandProgress({
+      kind: "pending",
+      method: "session.compact",
+      text: "Checking whether this finished",
+    }),
+    "Checking whether this finished",
+  );
+  assertEquals(
+    composerCommandProgress({
+      kind: "error",
+      method: "session.compact",
+      text: "Compact refused (HTTP 500)",
+    }),
+    undefined,
+  );
+});
 
 const value: PublicFailure = {
   code: "native.rejected",

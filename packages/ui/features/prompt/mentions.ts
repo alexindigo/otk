@@ -2,15 +2,28 @@
 import type { PromptRegistry } from "../../registries/prompt.ts";
 import { editDraft, insertChip } from "../../components/prompt/model.ts";
 import {
-  mention,
   mentionOptions,
+  trigger,
 } from "../../components/prompt/autocomplete.ts";
 export function registerMentionsPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "mentions",
+    ports: [
+      "supports",
+      "directoryCatalog",
+      "frecencyCatalog",
+      "fail",
+      "change",
+      "rpc",
+      "sessionID",
+      "focus",
+    ],
     create: (ctx) => ({
       source: {
-        trigger: mention,
+        trigger(input, caret) {
+          const token = trigger(input, caret);
+          return token?.kind === "mention" ? token : undefined;
+        },
         revision: () => [
           ctx.supports("resources"),
           ctx.directoryCatalog?.state.catalog?.revision,

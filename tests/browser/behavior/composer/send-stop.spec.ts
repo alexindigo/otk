@@ -117,7 +117,7 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
         }]);
         await expect(readyChips(page)).toHaveCount(1);
       }
-      // Enter always queues. Clicking Send may deliver directly to this turn.
+      // D106: all ordinary sends queue during a reply.
       await input.press("Enter");
       await expectPrompt(input, "");
       await expect(input).toBeFocused();
@@ -317,11 +317,8 @@ isolatedTest.describe("native sends with held receipts", () => {
       await send.click();
       await expect(stop).toBeEnabled();
       await expect(input).toBeFocused();
-      expect(await primarySlot(send)).toEqual(box);
-      const stopBox = await primarySlot(stop);
-      expect(stopBox.left + stopBox.width).toBeLessThan(box.left);
-      expect(stopBox.width).toEqual(box.width);
-      expect(stopBox.height).toEqual(box.height);
+      await expect(send).toHaveCount(0);
+      expect(await primarySlot(stop)).toEqual(box);
       await expect.poll(() =>
         frames.sent.some(({ frame }) => frame.method === method)
       ).toBe(true);

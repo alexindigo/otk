@@ -92,8 +92,6 @@ for (const source of ["enter", "click"] as const) {
 
       const { gate } = await state.queue(["Held provider reply"], "held");
       await state.queue(["Second draft received"]);
-      const steers = source === "click" &&
-        state.controller.info!.version === "2.2.6";
       frames.hold((frame, request) =>
         frame.t === "request.result" && request?.method === "session.prompt"
       );
@@ -102,24 +100,24 @@ for (const source of ["enter", "click"] as const) {
         await expect.poll(() => frames.held.length).toBeGreaterThan(0);
         expect(sends()).toHaveLength(1);
         await expectPrompt(input, "");
-        await expect(button).toHaveAccessibleName("Send");
+        await expect(button).toHaveAccessibleName("Stop");
         await expect(stop(page)).toBeEnabled();
         if (source === "enter") {
-          await refusal("Write a message");
+          await activate();
+          await expectPrompt(input, "");
+          expect(sends()).toHaveLength(1);
           expect(stops()).toHaveLength(0);
         }
         await input.fill("Second draft while receipt is held");
+        await expect(button).toHaveAccessibleName("Send");
         await expect(button).toBeEnabled();
         await activate();
         await expect(
           page.locator("[data-role=user]").filter({
             hasText: "Second draft while receipt is held",
-          }).getByText(steers ? "Steering" : "Queued", { exact: true }),
+          }).getByText("Queued", { exact: true }),
         ).toBeVisible();
-        if (steers) {
-          await expect.poll(() => sends().at(-1)?.frame.params?.delivery)
-            .toBe("steer");
-        }
+        expect(sends()).toHaveLength(1);
         expect(stops()).toHaveLength(0);
         await expectPrompt(input, "");
       } finally {
@@ -147,8 +145,6 @@ for (const source of ["enter", "click"] as const) {
     const status = (id: string) => page.locator(`[data-session="${id}"]`);
     const activation = () =>
       source === "enter" ? input.press("Enter") : button.click();
-    const steers = source === "click" &&
-      state.controller.info!.version === "2.2.6";
     const sends = () =>
       frames.sent.filter(({ frame }) => frame.method === "session.prompt");
     const receipt = async (count: number) => {
@@ -188,12 +184,9 @@ for (const source of ["enter", "click"] as const) {
     await expect(
       page.locator("[data-role=user]").filter({
         hasText: "New message during native delegation",
-      }).getByText(steers ? "Steering" : "Queued", { exact: true }),
+      }).getByText("Queued", { exact: true }),
     ).toBeVisible();
-    if (steers) {
-      await expect.poll(() => sends().at(-1)?.frame.params?.delivery)
-        .toBe("steer");
-    }
+    expect(sends()).toHaveLength(1);
     expect(frames.sent.some(({ frame }) => frame.method === "session.abort"))
       .toBe(false);
     await expectPrompt(input, "");
@@ -201,7 +194,7 @@ for (const source of ["enter", "click"] as const) {
     await expect(status(parent.id)).toHaveAttribute("data-status", "busy");
     await expect(status(childID)).toHaveAttribute("data-status", "busy");
     await state.queue(["Parent answered"]);
-    if (!steers) await state.queue(["Queued parent follow-up answered"]);
+    await state.queue(["Queued parent follow-up answered"]);
     await state.release(helper.gate);
     await receipt(2);
     await expect.poll(async () =>
@@ -216,7 +209,7 @@ for (const source of ["enter", "click"] as const) {
     await receipt(3);
     await waitForProvider(state, "Start another run");
     await expect(status(parent.id)).toHaveAttribute("data-status", "busy");
-    await expect(button).toHaveAccessibleName("Send");
+    await expect(button).toHaveAccessibleName("Stop");
     await expect(stop(page)).toBeEnabled();
     await stop(page).click();
     await expect.poll(() =>

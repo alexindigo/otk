@@ -7,7 +7,10 @@ import {
   effectiveSelection,
   emptyDraft,
 } from "@otk/client";
-import { type PromptContext, PromptRegistry } from "../registries/prompt.ts";
+import {
+  type ComposerBindings as PromptContext,
+  PromptRegistry,
+} from "../registries/prompt.ts";
 import { registerSlashPrompt } from "../features/prompt/slash.ts";
 import {
   type CatalogPublication,

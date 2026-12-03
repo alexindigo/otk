@@ -158,7 +158,7 @@ test.describe("approved full toolbar", () => {
       tag: ["@composer", "@isolated"],
     }, async ({ isolatedState: state, page }, info) => {
       // Approved full row: plans/composer-corner/plan.md section 1, corroborated by
-      // 2026-11-29_1333_2-190-caret.png. D44 places Stop just before Send.
+      // 2026-11-29_1333_2-190-caret.png. D106 shares the submit slot.
       await page.setViewportSize({ width, height: 800 });
       await state.product("prefs.set", { key: "theme", value: "otk-dark" });
       const { id } = await state.native<{ id: string }>("/session", "POST", {
@@ -209,8 +209,7 @@ test.describe("approved full toolbar", () => {
         "Variant",
         "Attach files",
         "Open terminal",
-        ...(hasStop ? ["Stop"] : []),
-        "Send",
+        hasStop ? "Stop" : "Send",
       ];
       const geometry = () =>
         toolbar.evaluate((row) => {
@@ -235,10 +234,9 @@ test.describe("approved full toolbar", () => {
         });
       const checkOrder = async (hasStop: boolean) => {
         await expect(primary).toHaveCount(1);
-        await expect(primary).toHaveAccessibleName("Send");
+        await expect(primary).toHaveAccessibleName(hasStop ? "Stop" : "Send");
         await expect(steer).toHaveCount(0);
         await expect(stop).toHaveCount(hasStop ? 1 : 0);
-        await expect(toolbar.locator(".otk-composer-stop-slot")).toBeAttached();
         const expected = order(hasStop);
         await expect.poll(
           async () => (await geometry()).controls.map(({ name }) => name),
@@ -316,12 +314,12 @@ test.describe("approved full toolbar", () => {
         }, { timeout: 30_000, message: "Provider received the held turn" })
           .toBe(true);
         await expect(stop).toBeEnabled();
-        await expect(primary).toBeDisabled();
-        await checkOrder(true);
+        const stopping = await checkOrder(true);
+        await capture("stop");
         await input.fill("Also check the rollback instructions.");
         await expect(primary).toBeEnabled();
-        active = await checkOrder(true);
-        await capture("send-and-stop");
+        active = await checkOrder(false);
+        expect(active).toEqual(stopping);
       } finally {
         await state.release(held.gate);
       }

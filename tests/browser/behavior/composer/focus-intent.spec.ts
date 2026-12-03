@@ -72,6 +72,10 @@ test("composer.focus-does-not-replay-on-draft-publication", tags, async ({
   await openSession(state, page, session.id);
   const editor = prompt(page);
   await expect(editor).toBeFocused();
+  const footer = page.locator(".otk-prompt-actions");
+  const mountedEditor = await editor.elementHandle();
+  const mountedFooter = await footer.elementHandle();
+  const footerBox = await footer.boundingBox();
   await holdUploads(page);
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),
@@ -92,6 +96,15 @@ test("composer.focus-does-not-replay-on-draft-publication", tags, async ({
   await expect(readyChips(page)).toHaveCount(1);
   await expect(editor).toBeEditable();
   await expect(editor).not.toBeFocused();
+  expect(
+    await editor.evaluate((node, mounted) => node === mounted, mountedEditor),
+  )
+    .toBe(true);
+  expect(
+    await footer.evaluate((node, mounted) => node === mounted, mountedFooter),
+  )
+    .toBe(true);
+  expect(await footer.boundingBox()).toEqual(footerBox);
 });
 
 test(

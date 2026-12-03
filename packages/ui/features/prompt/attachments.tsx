@@ -11,6 +11,19 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
   prompt.enableComposer("attach");
   prompt.register({
     id: "attachments",
+    ports: [
+      "mount",
+      "mountDraftImageComposer",
+      "composerTarget",
+      "sessionID",
+      "props",
+      "collapsed",
+      "change",
+      "settleDraft",
+      "focus",
+      "selection",
+      "fail",
+    ],
     create: (ctx) => {
       ctx.mount(() =>
         ctx.mountDraftImageComposer?.({

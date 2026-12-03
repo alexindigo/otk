@@ -23,6 +23,17 @@ export function registerEditorDialog(dialogs: DialogRegistry): void {
 export function registerEditorPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "editor",
+    ports: [
+      "commands",
+      "keyboard",
+      "own",
+      "collapsed",
+      "props",
+      "change",
+      "focus",
+      "fail",
+      "active",
+    ],
     create: (ctx) => {
       const hints = commandHints(ctx);
       let dialog: { close(): void } | undefined;

@@ -195,7 +195,9 @@ for (const origin of ["keyboard", "button"] as const) {
           frame.t === "request.result" && request?.method === "session.prompt"
         )
       ).toBe(true);
-      await expect(send).toHaveAccessibleName("Send");
+      // D106: an admitted request with no new draft shows the single Stop face.
+      await expect(send).toHaveCount(1);
+      await expect(send).toHaveAccessibleName("Stop");
       await expect(composerStop(page)).toBeEnabled();
       await expectPrompt(input, "");
       // Native execution can start before the browser receives the receipt.
@@ -216,7 +218,8 @@ for (const origin of ["keyboard", "button"] as const) {
       await input.press("Enter");
       await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
       await expectPrompt(input, "");
-      await expect(send).toHaveAccessibleName("Send");
+      await expect(send).toHaveCount(1);
+      await expect(send).toHaveAccessibleName("Stop");
       await expect(composerStop(page)).toBeEnabled();
 
       await input.fill(newer);
@@ -303,7 +306,9 @@ test.describe("long command", () => {
       await expect(composerSend(page)).toHaveAccessibleDescription(
         /Running command/,
       );
-      await expect(composerSend(page)).toHaveAccessibleName("Send");
+      // D106: the pending command keeps one control, with its Stop face.
+      await expect(composerSend(page)).toHaveCount(1);
+      await expect(composerSend(page)).toHaveAccessibleName("Stop");
       await expect(composerStop(page)).toBeEnabled();
       await prompt(page).fill("keep the next draft");
       await expect(prompt(page)).toBeEditable();

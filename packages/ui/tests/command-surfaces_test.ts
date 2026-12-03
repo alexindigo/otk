@@ -3,7 +3,10 @@ import { assertEquals } from "@std/assert";
 import { CommandHub } from "@otk/client";
 import { registerCompactCommand } from "../features/prompt/compact.ts";
 import { registerSlashPrompt } from "../features/prompt/slash.ts";
-import { type PromptContext, PromptRegistry } from "../registries/prompt.ts";
+import {
+  type ComposerBindings as PromptContext,
+  PromptRegistry,
+} from "../registries/prompt.ts";
 
 Deno.test("an available compact action appears in the slash source", async () => {
   const commands = new CommandHub(() => ({ sidecar: "one", session: "root" }));
