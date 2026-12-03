@@ -6,6 +6,7 @@ import type {
   MessagePage,
   Part,
   ReplyBoundary,
+  RunStatus,
 } from "@otk/protocol";
 import {
   canonicalRequest,
@@ -37,6 +38,7 @@ export interface TranscriptReply {
     time?: AssistantMessage["time"];
   }[];
   message: Message;
+  runStatus?: RunStatus;
   pending?: boolean;
   send?: PendingSend;
   revision: number;
@@ -115,6 +117,28 @@ export function createRevertRecordProjection(): (
   };
 }
 const compare = compareMessages;
+const runObservation = (message: Message | undefined) =>
+  message?.role === "assistant" || message?.role === "context"
+    ? message.runStatus
+    : undefined;
+
+/** A settled execution cannot be reopened by a retained attempt observation. */
+function latestRunStatus(statuses: Iterable<RunStatus>): RunStatus | undefined {
+  const rank = { running: 0, retrying: 1, done: 2, failed: 3 };
+  let latest: RunStatus | undefined;
+  for (const status of statuses) {
+    const settled = rank[status.state] >= 2;
+    const previousSettled = latest && rank[latest.state] >= 2;
+    if (
+      !latest ||
+      (settled !== previousSettled
+        ? settled
+        : status.at > latest.at || status.at === latest.at &&
+            rank[status.state] > rank[latest.state])
+    ) latest = status;
+  }
+  return latest;
+}
 const dictionary = <T>(): Record<string, T> => Object.create(null);
 const sameJSON = (a: Message | Part, b: Message | Part): boolean =>
   a === b || canonicalRequest(JSON.parse(JSON.stringify(a))) ===
@@ -285,6 +309,40 @@ export function createTranscriptProjection(): TranscriptProjection {
   const boundaries = new Map<string, ReplyBoundary>();
   const lastHeaders = new Map<string, Message>();
   const assistantHeaders = new Map<string, AssistantMessage>();
+  const runObservations = new Map<string, Map<string, RunStatus>>();
+  const updateRun = (
+    previous: Message | undefined,
+    next: Message | undefined,
+  ) => {
+    const before = runObservation(previous), after = runObservation(next);
+    if (before === after) return;
+    if (before) {
+      const facts = runObservations.get(before.turnID);
+      facts?.delete(previous!.id);
+      if (!facts?.size) runObservations.delete(before.turnID);
+    }
+    if (after) {
+      let facts = runObservations.get(after.turnID);
+      if (!facts) runObservations.set(after.turnID, facts = new Map());
+      facts.set(next!.id, after);
+    }
+    for (const turn of new Set([before?.turnID, after?.turnID])) {
+      if (!turn) continue;
+      const key = state.repliesByID[`reply:${turn}`] ? `reply:${turn}` : turn;
+      const reply = state.repliesByID[key];
+      if (!reply || reply.message.role === "user") continue;
+      const runStatus = latestRunStatus(
+        runObservations.get(turn)?.values() ?? [],
+      );
+      if (runStatus !== reply.runStatus) {
+        state.repliesByID[key] = {
+          ...reply,
+          runStatus,
+          revision: reply.revision + 1,
+        };
+      }
+    }
+  };
   const segmentByID = new Map<string, TranscriptReply["segments"][number]>();
   const locations = new Map<string, { key: string; index: number }>();
   const partReads = new Map<string, () => Part[]>();
@@ -549,6 +607,13 @@ export function createTranscriptProjection(): TranscriptProjection {
       messageIDs: ids,
       segments,
       message,
+      runStatus: message.role === "user"
+        ? undefined
+        : previous?.runStatus ?? latestRunStatus(
+          runObservations.get(
+            key.startsWith("reply:") ? key.slice(6) : first.id,
+          )?.values() ?? [],
+        ),
       pending: previous?.pending,
       send: sends.get(first.id),
       revision: (previous?.revision ?? 0) + 1,
@@ -746,6 +811,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       message,
       reordered,
     );
+    updateRun(previous, message);
     // An earlier failure may already refer to this still-queued prompt. Only
     // reposition its one reply group, never traverse historical messages.
     if (causalKey) orderGroup(causalKey);
@@ -778,6 +844,7 @@ export function createTranscriptProjection(): TranscriptProjection {
     locations.delete(id);
     state.messageIDs = state.messageIDs.filter((key) => key !== id);
     group(key, state.repliesByID[key].messageIDs.filter((key) => key !== id));
+    updateRun(previous, undefined);
     if (causalKey) orderGroup(causalKey);
     detached = undefined;
   };
@@ -923,6 +990,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       locations.clear();
       partReads.clear();
       answers.clear();
+      runObservations.clear();
       userClocks.clear();
       unfinishedClocks.clear();
       pendingTurns.clear();

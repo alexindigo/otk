@@ -30,6 +30,45 @@ const step = (id: string, turn = "prompt", created = 1): AssistantMessage => ({
   parts: [{ id: `part-${id}`, kind: "text", synthetic: false, blocks: [] }],
 });
 
+Deno.test("run observations follow the causal turn across live events and acquired history", () => {
+  const p = createTranscriptProjection();
+  const broken = {
+    ...step("step-a"),
+    error: { kind: "provider", message: "Step failed" },
+    runStatus: { turnID: "prompt", state: "running", at: 1 },
+  } as const;
+  const attempt = {
+    id: "retry",
+    sessionID: broken.sessionID,
+    role: "context",
+    time: { created: 3 },
+    parts: [],
+    runStatus: {
+      turnID: "prompt",
+      state: "retrying",
+      at: 3,
+      attempt: 2,
+      cause: "Step failed",
+    },
+  } satisfies Message;
+  const recovered = {
+    ...step("step-b", "prompt", 5),
+    runStatus: { turnID: "prompt", state: "done", at: 6 },
+  } satisfies Message;
+  p.reset([broken, step("other", "another")]);
+  const unrelated = p.entry("other");
+  assertEquals(p.entry(broken.id)?.runStatus?.state, "running");
+  p.apply({ op: "message.upsert", message: attempt });
+  assertEquals(p.entry(broken.id)?.runStatus, attempt.runStatus);
+  p.apply({ op: "message.upsert", message: recovered });
+  assertEquals(p.entry(broken.id)?.runStatus, recovered.runStatus);
+  assertStrictEquals(p.entry("other"), unrelated);
+  p.reset([attempt, recovered, broken]);
+  assertEquals(p.entry(recovered.id)?.runStatus, recovered.runStatus);
+  p.apply({ op: "message.remove", messageID: recovered.id });
+  assertEquals(p.entry(broken.id)?.runStatus, attempt.runStatus);
+});
+
 Deno.test("cold local input keeps FIFO order after native history arrives", () => {
   for (const replace of [false, true]) {
     const p = createTranscriptProjection();

@@ -149,6 +149,17 @@ export function requestFailureRecord(
     role: "context",
     outcomeTime: outcomeTime({ error: created }),
     ...(replyTo ? { replyTo } : {}),
+    ...(failure.code === "native.execution"
+      ? {
+        runStatus: {
+          state: "failed",
+          turnID: replyTo ?? id,
+          at: created ?? Date.now(),
+          cause: failure.facts?.reason ?? "Native execution failed",
+          failure,
+        },
+      }
+      : {}),
     time: { created: created ?? Date.now() },
     parts: [{
       kind: "external",
