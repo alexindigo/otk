@@ -53,18 +53,25 @@ async function setup(harness: Harness = {} as Harness) {
     registry,
     coordinator,
     events,
-    request(method: string, params: Record<string, unknown>) {
+    async request(method: string, params: Record<string, unknown>) {
       const ref = {
         id: crypto.randomUUID(),
         key: crypto.randomUUID(),
         clientID: crypto.randomUUID(),
         window,
       };
-      return coordinator.accept(
+      await coordinator.accept(
         "local",
         { t: "request", ref, method, params },
         recipient,
       );
+      return ref;
+    },
+    resume(ref: RequestEvent["ref"]) {
+      return coordinator.accept("local", {
+        t: "request.resume",
+        items: [{ ref, after: 0 }],
+      }, recipient);
     },
     async close() {
       await coordinator.stop();
@@ -72,6 +79,44 @@ async function setup(harness: Harness = {} as Harness) {
     },
   };
 }
+
+test("an unavailable read without a harness route stays pending for explicit resume", async () => {
+  const { registry, coordinator, request, resume, events, close } =
+    await setup();
+  let reads = 0;
+  registry.register("test.parked", {
+    params: (p) => ({ owner: String(p.owner) }),
+    execution: readExecution(() => ({})),
+    handler: () => {
+      if (++reads === 1) {
+        throw new OperationFailure(
+          "unavailable",
+          "native.unavailable",
+          undefined,
+        );
+      }
+      return "recovered";
+    },
+  });
+  try {
+    const ref = await request("test.parked", { owner: "" });
+    await coordinator.idle();
+    const waiting = events.at(-1);
+    assert(waiting?.t === "request.progress");
+    assertEquals(waiting.progress, { phase: "waiting", code: "working" });
+    coordinator.wake("unrelated", "next-generation");
+    await coordinator.idle();
+    assertEquals(reads, 1);
+    await resume(ref);
+    await coordinator.idle();
+    assertEquals(reads, 2);
+    const result = events.at(-1);
+    assert(result?.t === "request.result");
+    assertEquals(result.outcome, { ok: true, result: "recovered" });
+  } finally {
+    await close();
+  }
+});
 
 test("wake replays all parked reads only on the failed harness's next generation", async () => {
   const { registry, coordinator, request, events, close } = await setup();
