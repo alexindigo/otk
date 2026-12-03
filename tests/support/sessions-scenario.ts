@@ -298,6 +298,14 @@ export async function sessionsScenario(profile: Profile) {
       id: task.id,
       sessionID: "tstv1-worktree-task",
     });
+    if (profile === "contract-sessions-worktrees") {
+      // D103: the Nested task tab resumes an already-open member. The archive
+      // journey still proves that a later URL visit acknowledges the finish.
+      await c.rpc("sessions.opened", {
+        sessionID: "tstv1-worktree-task",
+        opened: true,
+      });
+    }
     await c.rpc("projects.inactive", { directory: archived, inactive: true });
     f.update("tstv1-worktree-0", { status: "busy" });
     if (profile === "contract-sessions-removed") {
