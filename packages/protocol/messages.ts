@@ -84,6 +84,7 @@ export type ClientFrame =
 export type ServerFrame = ServerMessage & { epoch?: number };
 type ServerMessage =
   | RequestEvent
+  | import("./prompt-outbox.ts").OutboxFrame
   | import("./project-order.ts").ProjectOrderFrame
   | import("./programs.ts").ProgramsFrame
   | import("./programs.ts").ExecutionConflict

@@ -23,6 +23,7 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  promptOutboxMigrations,
   readRetiredPreference,
   Requests,
   requestsMigrations,
@@ -46,6 +47,7 @@ import {
   type InstanceRegistry,
   LocalFiles,
   prefsOptions,
+  PromptDeliveryOutbox,
   protectedConfigPaths,
   registerAgents,
   registerCommands,
@@ -165,6 +167,7 @@ export async function startApplication(
       sessionReferenceMigrations,
       sessionOwnersMigrations,
       requestsMigrations,
+      promptOutboxMigrations,
       pluginStorageMigrations,
       savedBranchesMigrations,
       catalogSnapshotsMigrations,
@@ -355,6 +358,18 @@ export async function startApplication(
       inbox.taskCreation.prepareFork,
     );
     registerPrompt(rpc);
+    const promptOutbox = new PromptDeliveryOutbox(
+      rpc,
+      index,
+      (cause) =>
+        operationDiagnostic(
+          diagnostic,
+          "prompt.outbox",
+          crypto.randomUUID(),
+          cause,
+        ),
+    );
+    sources.push(promptOutbox);
     registerProjectEdit(rpc, backend);
     registerProviders(rpc, backend);
     registerShell(rpc);
@@ -496,6 +511,9 @@ export async function startApplication(
       ownership,
       sources,
       requestHandles,
+      bindRequestEffects: (coordinator, principal) =>
+        promptOutbox.start(coordinator, principal),
+      requestStorageRecovered: () => promptOutbox.storageRecovered(),
       projectOrder: inbox.projectOrder,
       programs: inbox.programs,
       diagnostics: options.diagnostics,

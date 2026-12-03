@@ -41,6 +41,8 @@ export interface CoreOptions {
   ownership?: OwnershipMap;
   sources?: readonly FrameSource[];
   requestHandles?: RequestHandles;
+  bindRequestEffects?(coordinator: RequestCoordinator, principal: string): void;
+  requestStorageRecovered?(): void;
   projectOrder?: ConnectionRequests["projectOrder"];
   programs?: ConnectionRequests["programs"];
   diagnostics?: SectionObserver;
@@ -239,7 +241,10 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
             ),
           );
         },
-        () => coordinator.storageRecovered(),
+        () => {
+          coordinator.storageRecovered();
+          options.requestStorageRecovered?.();
+        },
       ),
     );
     const identity = {
@@ -342,6 +347,10 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     }
     check();
     await coordinator.start();
+    options.bindRequestEffects?.(
+      coordinator,
+      cfg.auth.username.toLowerCase() || "local",
+    );
     check();
     bootstrap = new BootstrapRequests({
       cfg,

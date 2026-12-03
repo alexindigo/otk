@@ -2,6 +2,12 @@
 /** SQLite storage and caller-composed feature migrations, without app policy. */
 export { OtkDb, type StoreWrite } from "./db.ts";
 export {
+  type OutboxRecord,
+  type OutboxState,
+  PromptOutbox,
+  promptOutboxMigrations,
+} from "./features/prompt-outbox.ts";
+export {
   type BranchScope,
   type BranchSummary,
   SavedBranches,
