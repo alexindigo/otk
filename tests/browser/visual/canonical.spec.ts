@@ -61,7 +61,13 @@ async function buildTransition(page: Page) {
 const action = (
   state: TestState,
   action: "hold" | "release" | "freeze" | "thaw",
-) => state.controller.call("scenario", { lease: state.lease.lease, action });
+  target?: "question-answered-native",
+) =>
+  state.controller.call("scenario", {
+    lease: state.lease.lease,
+    action,
+    target,
+  });
 
 for (const key of Object.keys(registry.frames)) {
   const [scene, width] = key.split("@");
@@ -346,15 +352,18 @@ async function captureCanonical(
     case "question-dock":
     case "question-hidden":
     case "question-composer-answer":
+    case "question-answered-native":
     case "question-answered": {
       const hidden = scene === "question-hidden";
+      const native = scene === "question-answered-native";
+      const answered = native || scene === "question-answered";
       const dock = regions["question-dock"]();
       const reopen = regions["collapsed-takeover"]();
       const pose: Region[] = hidden
         ? [...chrome, "collapsed-takeover"]
         : scene === "question-composer-answer"
         ? ["question-composer"]
-        : scene === "question-answered"
+        : answered
         ? ["transcript"]
         : ["question-dock", "task-crumbs", "right-rail"];
       await shot(
@@ -370,7 +379,11 @@ async function captureCanonical(
             }).click();
             await expect(promptBox(page)).toBeVisible();
           }
-          await action(state, "freeze");
+          await action(
+            state,
+            "freeze",
+            native ? "question-answered-native" : undefined,
+          );
           await expect(
             dock.getByText("Which result should we keep?"),
           ).toBeVisible();
@@ -384,7 +397,7 @@ async function captureCanonical(
               .toHaveAttribute("placeholder", "Type your own answer");
             await expect(promptBox(page)).toBeHidden();
           }
-          if (scene === "question-answered") {
+          if (answered) {
             await dock.getByRole("button", { name: /^Keep both/ }).click();
             await dock.getByRole("button", { name: "Send answer", exact: true })
               .click();
@@ -463,13 +476,23 @@ async function captureCanonical(
     }
     case "recovered-retry":
       return await shot(["reply-footer", "records"], async () => {
-        await openParent();
         await state.controller.call("scenario", {
           lease: state.lease.lease,
           sessionID: child,
           action: "succeed",
         });
+        await openParent();
         await open(child);
+        const project = regions.sidebar().locator(
+          `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
+        );
+        await expect(project).toHaveAttribute("data-source", "tracked");
+        await expect(project).toBeVisible();
+        if (width === 1280) {
+          const visit = project.locator(".otk-project-visit time");
+          await expect(visit).toHaveText("now");
+          await expect(visit).toBeVisible();
+        }
         const reply = transcript(page);
         await expect(reply.getByText("The release checklist is ready.", {
           exact: true,
