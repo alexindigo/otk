@@ -3,6 +3,7 @@ import "./TaskImages.css" with { type: "text" };
 import {
   createSignal,
   createUniqueId,
+  type Element,
   For,
   onCleanup,
   onSettled,
@@ -13,6 +14,7 @@ import {
   type ImageGroup,
   imageMessageBlocks,
   type ImagePosition,
+  type ImageRead,
   imageWho,
   lamp,
   type TaskImages as TaskImagesOwner,
@@ -22,7 +24,7 @@ import StatusLight from "./StatusLight.tsx";
 import Clock from "./Clock.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import ImageAction from "./ImageAction.tsx";
-import { Unavailable } from "./InlineImage.tsx";
+import ImageThumbnail from "./ImageThumbnail.tsx";
 import { tooltip } from "./tooltip.ts";
 import { imageVisibility } from "./image-visibility.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
@@ -33,16 +35,14 @@ import PaneState from "./PaneState.tsx";
 function ImageTile(
   props: {
     item: TaskImageItem;
-    src: string;
+    read(): ImageRead;
     rank(): number;
     open(): unknown;
     visibility: ReturnType<typeof imageVisibility>;
-    credentialed: boolean;
     add?: ReturnType<DraftImages["action"]>;
   },
 ) {
-  const [visible, setVisible] = createSignal(false),
-    [failed, setFailed] = createSignal(false);
+  const [visible, setVisible] = createSignal(false);
   const id = `task-image-${createUniqueId()}`;
   let tile!: HTMLElement;
   onSettled(() => {
@@ -54,38 +54,36 @@ function ImageTile(
     );
     onCleanup(release);
   });
+  const frame = (image?: Element) => (
+    <ImageAction
+      ref={(node) => tile = node}
+      id={id}
+      class="otk-task-image-tile"
+      label={`Open image: ${props.item.name}`}
+      description="Open image - view it large."
+      run={props.open}
+    >
+      {image}
+    </ImageAction>
+  );
   return (
     <div class="otk-task-image-preview">
-      <ImageAction
-        ref={(node) => tile = node}
-        id={id}
-        class="otk-task-image-tile"
-        label={`Open image: ${props.item.name}`}
-        description="Open image - view it large."
-        run={props.open}
+      <Show
+        when={!visible()}
+        fallback={
+          <ImageThumbnail
+            state={props.read().state}
+            alt=""
+            onDemand={props.read().start}
+            onLoad={(attempt) => props.read().loaded(attempt)}
+            onError={(attempt) => props.read().failed(attempt)}
+            frame={frame}
+          />
+        }
       >
-        <Show when={visible()}>
-          <Show
-            when={!failed()}
-            fallback={
-              <Unavailable
-                alt="Image"
-                source={props.item.name}
-                fact={{ status: "unavailable", reason: "load-failed" }}
-              />
-            }
-          >
-            <img
-              src={props.src}
-              alt=""
-              decoding="async"
-              crossorigin={props.credentialed ? "use-credentials" : undefined}
-              onError={() => setFailed(true)}
-            />
-          </Show>
-        </Show>
-      </ImageAction>
-      <Show when={props.add}>
+        {frame()}
+      </Show>
+      <Show when={props.read().state.tag !== "failed" && props.add}>
         {(action) => (
           <AddImageToPrompt
             action={action()}
@@ -103,7 +101,7 @@ export default function TaskImages(props: {
   groups: ImageGroup[];
   multipleMembers: boolean;
   now(): number;
-  thumbnail(position: ImagePosition): { src: string; credentialed: boolean };
+  thumbnail(position: ImagePosition): ImageRead;
   rank(position: ImagePosition): number;
   open(position: ImagePosition): Promise<unknown>;
   showMessage(sessionID: string, messageID: string): Promise<void>;
@@ -238,15 +236,13 @@ export default function TaskImages(props: {
                             item: item(),
                           });
                           const add = props.add?.(position);
-                          const thumb = () =>
-                            props.thumbnail(position());
                           return (
                             <ImageTile
                               item={item()}
                               rank={() => props.rank(position())}
                               visibility={visibility}
-                              credentialed={thumb().credentialed}
-                              src={thumb().src}
+                              read={() =>
+                                props.thumbnail(position())}
                               open={() => props.open(position())}
                               add={add}
                             />

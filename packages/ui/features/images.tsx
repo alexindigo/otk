@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createEffect, onCleanup, Show } from "solid-js";
 import {
-  attachmentImageUrl,
   createTaskImages,
   type DraftImage,
   type ImagePosition,
   imageSource,
   imageWho,
   inlineImageUrl,
+  pictureSource,
   readInlineImage,
 } from "@otk/client";
 import { ImagesIcon } from "../components/ChromeIcons.tsx";
@@ -17,6 +17,7 @@ import { useShellPorts } from "../shell/context.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
 import { solidState } from "../state/binding.ts";
 import { upload } from "../components/prompt/attachments.ts";
+import { imageRead } from "./image-reads.ts";
 
 export function registerImagesPanel(
   registry: SurfaceRegistry<PanelDefinition>,
@@ -74,15 +75,7 @@ export function registerImagesPanel(
                   credentialed: true,
                 };
               }
-              return {
-                src: attachmentImageUrl(
-                  connection.base,
-                  group.id,
-                  item.messageID,
-                  item.partID,
-                ),
-                credentialed: true,
-              };
+              return pictureSource(connection.base, group.id, item);
             };
             const draftImage = (position: ImagePosition): DraftImage => {
               const { group, item } = position;
@@ -98,7 +91,7 @@ export function registerImagesPanel(
                 mime: item.mime,
                 read: async () =>
                   await upload(
-                    await readInlineImage(src, item.name, credentialed),
+                    await readInlineImage(src, item.name, !!credentialed),
                   ),
               };
             };
@@ -127,6 +120,9 @@ export function registerImagesPanel(
                   },
                   get credentialed() {
                     return thumbnail(current()).credentialed;
+                  },
+                  get pictureRead() {
+                    return imageRead(commands, thumbnail(current()));
                   },
                   get metadata() {
                     const { mime, size } = current().item;
@@ -166,12 +162,14 @@ export function registerImagesPanel(
                 groups={model.groups()}
                 multipleMembers={members().length > 1}
                 now={shell.now}
-                thumbnail={thumbnail}
+                thumbnail={(position) =>
+                  imageRead(commands, thumbnail(position))}
                 rank={model.index}
                 open={open}
                 showMessage={showMessage}
-                add={shell.draftImages && ((position) =>
-                  shell.draftImages!.action(() => draftImage(position())))}
+                add={shell.draftImages &&
+                  ((position) =>
+                    shell.draftImages!.action(() => draftImage(position())))}
                 onSource={model.source}
                 onFilter={model.filter}
                 onOlder={model.older}
