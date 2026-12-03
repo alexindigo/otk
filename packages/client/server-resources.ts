@@ -60,7 +60,7 @@ import { createServerCatalogs } from "./server-catalogs.ts";
 import { createSessionLists } from "./session-lists.ts";
 import type { CollectionState, ReadState } from "./collection-state.ts";
 import { createProjectOrder, orderProjectRows } from "./project-order.ts";
-import { createPrograms, type ProjectProgram } from "./programs.ts";
+import { collectionProgramMethod, createPrograms, type ProjectProgram } from "./programs.ts";
 import { createFileFacts, type FileFacts } from "./file-facts.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
 import type { NotificationLocation } from "./notifications.ts";
@@ -91,6 +91,7 @@ type ServerProjectRow = ProjectProjectionRow & {
   label: string;
   otkProjectID?: string;
   program?: ProjectProgram;
+  unsettled?: boolean;
 };
 type ProgramMutation = Exclude<
   Extract<RpcMethod, `programs.${string}`>,
@@ -193,6 +194,8 @@ export interface ServerResources {
       | "auto"
       | "programs"
       | "settled"
+      | "unsettledProgram"
+      | "unsettledProject"
       | "containerSettings"
       | "execution"
       | "effective"
@@ -416,7 +419,12 @@ export function createServerResources(o: {
   const missingOrder = new Map<string, Set<string>>();
   function projectOrder(id: string) {
     let order = orders.get(id);
-    if (!order) orders.set(id, order = createProjectOrder(factory));
+    if (!order) orders.set(id, order = createProjectOrder(factory, {
+      connection: () => sidecars.connection(id),
+      failed: (cause) => o.reportOperation?.(operationFailure(cause, {
+        facts: { actionLabel: "Saving project order", target: { sidecarId: id } },
+      })),
+    }));
     return order;
   }
   const programReplicas = new Map<string, ReturnType<typeof createPrograms>>();
@@ -432,6 +440,10 @@ export function createServerResources(o: {
           o.openExecutionSettings &&
             ((target) =>
               o.openExecutionSettings!({ sidecarId: id, ...target })),
+          {
+            connection: () => sidecars.connection(id),
+            order: (frame) => projectOrder(id).receive(frame),
+          },
         ),
       );
     }
@@ -1348,15 +1360,12 @@ export function createServerResources(o: {
       model.update(tabInput(p));
       return model.holdOrder();
     },
-    async moveProject(id, move) {
-      const result = await sidecars.connection(id).rpc.call(
-        "projects.move",
-        move,
-      );
-      await projectOrder(id).settled(result.revision);
-    },
+    moveProject: (id, move) => projectOrder(id).move(move),
     programs,
-    async mutateProgram(id, method, params) {
+    async mutateProgram<M extends ProgramMutation>(id: string, method: M, params: RpcParams<M>): Promise<RpcResult<M>> {
+      if (collectionProgramMethod(method)) {
+        return await programs(id).mutate(method, params as RpcParams<typeof method>) as RpcResult<M>;
+      }
       const result = await sidecars.connection(id).rpc.call(method, params);
       await Promise.all([
         programs(id).settled(result.revision),
@@ -1536,6 +1545,7 @@ export function createServerResources(o: {
           const program = slot?.ordinal === 0
             ? replica.member(slot.id)
             : undefined;
+          const unsettled = !!slot && (order.unsettled(slot.id) || !!replica.unsettledProject?.(slot.id));
           if (!slot) {
             let reported = missingOrder.get(s.id);
             if (!reported) missingOrder.set(s.id, reported = new Set());
@@ -1552,10 +1562,11 @@ export function createServerResources(o: {
           let labelled = labelledRows.get(row);
           if (
             !labelled || labelled.label !== s.label ||
-            labelled.otkProjectID !== slot?.id || labelled.program !== program
+            labelled.otkProjectID !== slot?.id || labelled.program !== program || labelled.unsettled !== unsettled
           ) {
             labelled = {
               ...row,
+              unsettled,
               sidecarId: s.id,
               label: s.label,
               otkProjectID: slot?.id,

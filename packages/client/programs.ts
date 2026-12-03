@@ -5,15 +5,87 @@ import {
   type ExecutionScope,
   type ExecutionState,
   OTHER_CONTAINER_PROGRAM,
+  type Program,
   type ProgramMembership,
   type ProgramsFrame,
+  type RpcParams,
+  type RpcResult,
   type ServerFrame,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import {
+  operationFailure,
   operationNotice,
   type OperationReportPort,
 } from "./failure-features.ts";
+import {
+  admittedIntent,
+  advanceIntent,
+  type HeldIntent,
+  type IntentFlight,
+  intentWriteThrough,
+  publishIntent,
+} from "./publish-intent.ts";
+import type { SidecarConnection } from "./connection.ts";
+
+export type ProgramCollectionMethod =
+  | "programs.create" | "programs.rename" | "programs.delete"
+  | "programs.move" | "programs.assign";
+type Choice = { [M in ProgramCollectionMethod]: { method: M; params: RpcParams<M> } }[ProgramCollectionMethod];
+type Result = RpcResult<ProgramCollectionMethod>;
+type Pending = HeldIntent<Choice> & { done?: PromiseWithResolvers<Result>; running?: boolean };
+
+export function collectionProgramMethod(method: string): method is ProgramCollectionMethod {
+  return ["programs.create", "programs.rename", "programs.delete", "programs.move", "programs.assign"].includes(method);
+}
+
+function decodeProgramChoice(value: unknown): Choice {
+  const choice = value as Choice;
+  if (!choice || !collectionProgramMethod(choice.method) || !choice.params || typeof choice.params !== "object") {
+    throw new Error("Invalid saved program intent");
+  }
+  return choice;
+}
+
+function programChoiceKey(choice: Choice, intent: string): string {
+  if (choice.method === "programs.create") return `create:${intent}`;
+  if (choice.method === "programs.assign") return `project:${choice.params.project}`;
+  return `program:${choice.params.id}`;
+}
+
+function projectProgramChoices(rows: readonly Program[], choices: readonly Pending[]): readonly Program[] {
+  for (const { intent, value } of choices) {
+    if (value.method === "programs.create") {
+      rows = [...rows, { id: `pending:${intent.key}`, name: value.params.name, named: true, origin: "user" }];
+    } else if (value.method === "programs.rename") {
+      const { id, name } = value.params;
+      rows = rows.map((row) => row.id === id ? { ...row, name, named: true } : row);
+    } else if (value.method === "programs.move") {
+      const { id } = value.params;
+      const target = "before" in value.params ? value.params.before : value.params.after;
+      const row = rows.find((item) => item.id === id);
+      if (!row || target === id) continue;
+      const rest = rows.filter((item) => item.id !== id);
+      const index = rest.findIndex((item) => item.id === target);
+      if (index >= 0) {
+        rest.splice(index + ("after" in value.params ? 1 : 0), 0, row);
+        rows = rest;
+      }
+    }
+  }
+  return rows;
+}
+
+function requestedMembership(choices: readonly Pending[], id: string): ProjectProgram | undefined {
+  for (const { intent, value } of choices.toReversed()) {
+    if (value.method === "programs.assign" && value.params.project === id) {
+      return { id: value.params.program, by: "user" };
+    }
+    if (value.method === "programs.create" && value.params.projects?.includes(id)) {
+      return { id: `pending:${intent.key}`, by: "user" };
+    }
+  }
+}
 
 export interface ProjectProgram {
   id: string | null;
@@ -24,6 +96,9 @@ export interface ProgramsReplica {
   readonly auto: boolean;
   readonly containerSettings: ProgramsFrame["containerSettings"];
   readonly programs: readonly Readonly<ProgramsFrame["programs"][number]>[];
+  unsettledProgram?(id: string): boolean;
+  unsettledProject?(id: string): boolean;
+  mutate<M extends ProgramCollectionMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>>;
   execution(scope: ExecutionScope): ExecutionState | undefined;
   effective(projectID: string): ExecutionState | undefined;
   profiles(): readonly ExecutionProfile[];
@@ -43,10 +118,86 @@ export function createPrograms(
   openProjectSettings?: (
     target: { directory: string; projectID: string },
   ) => void | Promise<void>,
+  io?: {
+    connection(): SidecarConnection;
+    order(frame: import("@otk/protocol").ProjectOrderFrame): void;
+  },
 ): ProgramsReplica {
-  const clock = factory({ revision: 0 });
+  const clock = factory({ revision: 0, edits: 0 });
   let frame: ProgramsFrame | undefined;
   let members = new Map<string, ProjectProgram>();
+  const pending = new Map<string, IntentFlight<Pending>>();
+  let storage: ReturnType<typeof intentWriteThrough<Choice>> | undefined;
+  let identity: string | undefined;
+  const changed = () => clock.update((s) => s.edits++);
+  const latest = () => [...pending.values()].map((pair) => pair.queued ?? pair.flight);
+  function remember() {
+    storage?.save(pending);
+  }
+  function reportSaved(cause: unknown) {
+    report?.(operationFailure(cause, { facts: {
+      actionLabel: "Restoring program changes", target: { sidecarId },
+    } }));
+  }
+  function restore() {
+    if (!io || typeof document === "undefined") return;
+    const connection = io.connection();
+    const clientID = connection.requests.clientID;
+    const key = JSON.stringify([connection.base.href, clientID, connection.principal]);
+    if (key === identity) return;
+    pending.clear();
+    identity = key;
+    storage = intentWriteThrough({
+      storage: localStorage,
+      scope: [connection.base.href, "programs"],
+      clientID,
+      principal: connection.principal,
+      decode: decodeProgramChoice,
+    });
+    try {
+      for (const [key, pair] of storage.load()) pending.set(key, pair);
+    } catch (cause) {
+      reportSaved(cause);
+    }
+    changed();
+  }
+  function pump() {
+    if (!io || !frame) return;
+    for (const [key, pair] of pending) {
+      if (pair.flight.running) continue;
+      pair.flight.running = true;
+      queueMicrotask(() => void send(key, pair));
+    }
+  }
+  async function send(key: string, pair: IntentFlight<Pending>) {
+    if (!io || pending.get(key) !== pair) return;
+    const flight = pair.flight;
+    const { method, params } = flight.value;
+    try {
+      const result = await io.connection().rpc.call(method, params, admittedIntent(flight, remember));
+      if (pending.get(key) !== pair) return;
+      const { projection } = result;
+      if (projection?.order) io.order(projection.order);
+      if (projection?.programs) owner.receive(projection.programs);
+      else await owner.settled(result.revision);
+      flight.done?.resolve(result);
+    } catch (cause) {
+      if (flight.done) flight.done.reject(cause);
+      else reportSaved(cause);
+    } finally {
+      finish(key, pair);
+    }
+  }
+  function finish(key: string, pair: IntentFlight<Pending>) {
+    if (!advanceIntent(pending, key, pair, (_key, value) => value)) return;
+    try {
+      remember();
+    } catch (cause) {
+      reportSaved(cause);
+    }
+    changed();
+    pump();
+  }
   const waiters = new Set<{
     revision: number;
     resolve(): void;
@@ -61,7 +212,7 @@ export function createPrograms(
     }
     waiters.clear();
   }
-  return {
+  const owner: ProgramsReplica = {
     get ready() {
       return clock.state.revision > 0;
     },
@@ -74,7 +225,40 @@ export function createPrograms(
     },
     get programs(): ReadonlyArray<Readonly<ProgramsFrame["programs"][number]>> {
       void clock.state.revision;
-      return frame?.programs ?? [];
+      void clock.state.edits;
+      return projectProgramChoices(frame?.programs ?? [], latest());
+    },
+    unsettledProgram(id) {
+      void clock.state.edits;
+      return pending.has(`program:${id}`) || id.startsWith("pending:");
+    },
+    unsettledProject(id) {
+      void clock.state.edits;
+      return !!requestedMembership(latest(), id);
+    },
+    mutate<M extends ProgramCollectionMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>> {
+      if (!io) return Promise.reject(new Error("Programs are unavailable"));
+      restore();
+      const intent = io.connection().rpc.intent();
+      const value = { method, params } as Choice;
+      const key = programChoiceKey(value, intent.key);
+      const previous = pending.get(key);
+      if (method === "programs.delete" && previous?.flight.value.method === method) {
+        return (previous.flight.done ??= Promise.withResolvers()).promise as Promise<RpcResult<M>>;
+      }
+      const done = Promise.withResolvers<Result>();
+      const queued = previous?.queued;
+      try {
+        publishIntent(pending, [[key, { value, intent, done }]], {
+          admit: (_key, next) => next, remember, publish: changed, pump,
+        });
+        queued?.done?.reject(new Error("Another program change replaced this one"));
+      } catch (cause) {
+        if (previous) pending.set(key, { flight: previous.flight, queued });
+        else pending.delete(key);
+        done.reject(cause);
+      }
+      return done.promise as Promise<RpcResult<M>>;
     },
     execution(scope) {
       void clock.state.revision;
@@ -103,7 +287,8 @@ export function createPrograms(
     },
     member(id: string): ProjectProgram | undefined {
       void clock.state.revision;
-      return members.get(id);
+      void clock.state.edits;
+      return requestedMembership(latest(), id) ?? members.get(id);
     },
     receive(next: ServerFrame) {
       if (next.t === "welcome") reset();
@@ -148,6 +333,7 @@ export function createPrograms(
         return;
       }
       frame = next;
+      restore();
       const previous = members;
       members = new Map(
         Object.entries(next.members).map(([project, { program, by }]) => {
@@ -167,6 +353,7 @@ export function createPrograms(
           waiter.resolve();
         }
       }
+      pump();
     },
     settled(revision: number): Promise<void> {
       if (clock.state.revision >= revision) return Promise.resolve();
@@ -176,6 +363,7 @@ export function createPrograms(
     },
     stop: reset,
   };
+  return owner;
 }
 
 export const otherExecutionScope = {
