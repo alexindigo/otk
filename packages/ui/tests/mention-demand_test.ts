@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { type PromptContext, PromptRegistry } from "../registries/prompt.ts";
+import {
+  type ComposerBindings as PromptContext,
+  PromptRegistry,
+} from "../registries/prompt.ts";
 import { registerMentionsPrompt } from "../features/prompt/mentions.ts";
 
 for (const resources of [false, true]) {

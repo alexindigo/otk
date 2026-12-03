@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type PromptPart, randomID } from "@otk/protocol";
+import type { CommandAvailability } from "./commands.ts";
 import { sendDiagnostic } from "./diagnostics.ts";
 import type {
   DeliveryComposerInput,
@@ -85,6 +86,12 @@ export interface SessionActivity {
 }
 export function canStop(activity: SessionActivity): boolean {
   return activity.unstarted > 0 || activity.running;
+}
+export function composerSubmitMode(
+  activity: SessionActivity,
+  content: boolean,
+): ComposerMode {
+  return activity.stopping || canStop(activity) && !content ? "stop" : "send";
 }
 export function composerLabel(mode: ComposerMode): string {
   return mode === "stop" ? "Stop" : "Send";
@@ -174,11 +181,9 @@ export function composerAction(
 }
 
 export interface ComposerActionOwner {
-  readonly state: PrimaryActionState<"send"> & {
+  readonly state: PrimaryActionState<ComposerMode> & {
     sending: boolean;
-    delivery?: DeliveryVerdict;
-    stop: PrimaryActionState<"stop">;
-    showStop: boolean;
+    steerOffer: CommandAvailability;
     sendHint?: string;
   };
   verdict(source: ComposerSource): ComposerVerdict;
@@ -279,46 +284,55 @@ export function createComposerAction<T>(options: {
         }
         : sessionDelivery;
     const steer = delivery?.steer;
-    const verdict: ComposerVerdict = source !== "steer"
+    const verdict: ComposerVerdict = source !== "steer" || steer?.available
       ? primary
-      : steer?.available
-      ? { kind: "send", available: true }
       : {
         kind: "none",
         available: false,
         reason: steer?.reason ?? "No active turn to steer",
       };
-    const sendDelivery = steer?.available ? "steer" as const : "queue" as const;
+    const sendDelivery = source === "steer"
+      ? "steer" as const
+      : "queue" as const;
     return { verdict, facts, local, delivery, sendDelivery };
   };
   return {
     verdict: (source: ComposerSource) =>
       project(source, options.draft()).verdict,
     get state() {
-      const { verdict, facts, local, delivery, sendDelivery } = project(
+      const { verdict, facts, local, delivery } = project(
         "button",
         options.draft(),
       );
-      const interrupt = composerAction({ ...facts, sending }, "interrupt");
+      const steer = delivery?.steer;
+      const steerOffer: CommandAvailability = steer?.available
+        ? { available: true }
+        : {
+          available: false,
+          hidden: true,
+          reason: steer?.reason ?? "Steering is not available here",
+        };
+      const pending = sending && !local;
+      if (composerSubmitMode(facts, facts.content) === "stop") {
+        return {
+          ...composerAction({ ...facts, sending }, "interrupt"),
+          mode: "stop" as const,
+          label: composerLabel("stop"),
+          visible: true as const,
+          sending,
+          steerOffer,
+          pending: pending || !!facts.stopping,
+        };
+      }
       return {
         ...verdict,
         mode: "send" as const,
         label: composerLabel("send"),
         visible: true as const,
         sending,
-        delivery,
-        pending: sending && !local,
-        showStop: canStop(facts) || !!facts.stopping,
-        stop: {
-          ...interrupt,
-          mode: "stop" as const,
-          label: composerLabel("stop"),
-          visible: true as const,
-          pending: !!facts.stopping,
-        },
-        sendHint: sendDelivery === "steer"
-          ? "Send - delivered to the running reply now"
-          : delivery?.queueHint
+        steerOffer,
+        pending,
+        sendHint: delivery?.queueHint
           ? "Send - queued until the reply finishes"
           : undefined,
       };

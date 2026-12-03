@@ -658,6 +658,7 @@ export function placeFailure(
 export interface SessionFailurePlacement {
   readonly target: Pick<Selection, "sidecarId" | "sessionID">;
   readonly composerProgress?: string;
+  readonly composerCommandProgress?: string;
   readonly composerRecord?: Feedback;
   readonly takeoverFeedback?: Feedback;
   readonly sessionRecord?: {
@@ -667,6 +668,17 @@ export interface SessionFailurePlacement {
   /** Neutral availability readouts. The operation's error belongs to Toast. */
   readonly emptyPage?: Feedback;
   readonly earlierPage?: Feedback;
+}
+
+export function composerCommandProgress(
+  feedback?: Feedback,
+): string | undefined {
+  const method = feedback?.method ?? feedback?.failure?.value.facts?.action;
+  if (
+    feedback?.kind === "pending" &&
+    (method === "session.shell" || method === "session.command" ||
+      method === "session.compact")
+  ) return feedback.text;
 }
 
 /** Place retained native facts once; operations keep their frame reporter. */
@@ -734,6 +746,7 @@ export function sessionFailurePlacement(input: {
   return {
     target,
     composerProgress: progress ? composer.text : undefined,
+    composerCommandProgress: composerCommandProgress(composer),
     composerRecord: progress ? undefined : composer,
     takeoverFeedback: composer,
     sessionRecord: feedback && diagnostics &&
@@ -789,6 +802,7 @@ export function requestFeedback(
   const identified = (value: Feedback): Feedback => ({
     ...value,
     identity: state.ref.key,
+    method: state.method,
   });
   if (state.phase === "released" || state.phase === "succeeded") return;
   if (state.error) {

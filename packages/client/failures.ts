@@ -73,6 +73,8 @@ export const GENERIC_FAILURE_REASON = "OTK has no further details";
 export interface Feedback {
   /** Opaque operation and failure correlation, never display copy. */
   identity?: string;
+  /** The operation that owns this pending feedback. */
+  method?: string;
   diagnosticID?: string;
   kind: "pending" | "connection" | "error" | "info";
   text: string;

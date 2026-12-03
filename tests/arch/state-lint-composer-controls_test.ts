@@ -11,8 +11,14 @@ const takeoverCss = components + "ComposerTakeovers.css";
 
 Deno.test("S9 follows the D102 terminal binding and rejects a leaf mirror or unguarded toggle", async () => {
   const composerPath = footer + "ComposerFooter.tsx";
+  const binder = components + "prompt/footer-binding.ts";
   const leafPath = footer + "TerminalControl.tsx";
+  const splitBinding = await Deno.readTextFile(binder).catch((error) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    return undefined;
+  });
   const paths = [composerPath, leafPath, footer + "ControlsGroup.tsx"];
+  if (splitBinding) paths.push(prompt, binder);
   const actual = Object.fromEntries(
     await Promise.all(
       paths.map(async (path) => [path, await Deno.readTextFile(path)] as const),
@@ -28,16 +34,55 @@ Deno.test("S9 follows the D102 terminal binding and rejects a leaf mirror or ung
       "  const [copy] = createSignal(props.expanded);\n  return (",
     );
   assert(mirrors.includes("return copy();"));
-  const unguarded = actual[composerPath].replace(
+  const bindingPath = splitBinding ? binder : composerPath;
+  const unguarded = actual[bindingPath].replace(
     "if (!terminalEnabled()) return;",
     "",
   );
-  assert(unguarded !== actual[composerPath]);
+  assert(unguarded !== actual[bindingPath]);
   for (
-    const mutant of [{ [leafPath]: mirrors }, { [composerPath]: unguarded }]
+    const mutant of [{ [leafPath]: mirrors }, { [bindingPath]: unguarded }]
   ) {
     assert(
       findings("S9", { ...actual, ...mutant }).some((finding) =>
+        finding.path === leafPath &&
+        finding.operation === "unowned surface port"
+      ),
+    );
+  }
+  const coordinator = `import Footer from "./prompt/footer/ComposerFooter.tsx";
+    import { bindComposerFooter } from "./prompt/footer-binding.ts";
+    function Composer(ctx, registry) {
+      const bound = bindComposerFooter(ctx, registry);
+      return <Footer terminal={bound.terminal} />;
+    }`;
+  const producer = splitBinding ?? actual[composerPath].slice(
+    0,
+    actual[composerPath].indexOf("export default function ComposerFooter"),
+  );
+  const split = {
+    ...actual,
+    [prompt]: coordinator,
+    [binder]: producer,
+    [composerPath]: `import Controls from "./ControlsGroup.tsx";
+      export default function Footer(props) { return <Controls terminal={props.terminal} />; }`,
+  };
+  assertEquals(findings("S9", split), []);
+  for (
+    const mutant of [
+      { [leafPath]: mirrors },
+      { [binder]: producer.replace("if (!terminalEnabled()) return;", "") },
+      {
+        [binder]: split[binder].replace(
+          'const terminalCommand = "prompt.terminal"',
+          'const terminalCommand = "other.terminal"',
+        ),
+      },
+      { [prompt]: coordinator.replace("bound.terminal", "ctx.terminal") },
+    ]
+  ) {
+    assert(
+      findings("S9", { ...split, ...mutant }).some((finding) =>
         finding.path === leafPath &&
         finding.operation === "unowned surface port"
       ),

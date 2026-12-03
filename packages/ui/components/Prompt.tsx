@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ComposerFocusEvent } from "../keyboard/focus.ts";
 import "./Prompt.css" with { type: "text" };
-import PromptText, { type PromptTextControl } from "./prompt/PromptText.tsx";
-import PromptPill from "./prompt/PromptPill.tsx";
-import Chips from "./prompt/Chips.tsx";
+import type { PromptTextControl } from "./prompt/PromptText.tsx";
+import ComposerField from "./prompt/ComposerField.tsx";
+import ComposerNotices from "./prompt/ComposerNotices.tsx";
 import ActionButton from "./ActionButton.tsx";
 import {
   createEffect,
@@ -22,7 +22,7 @@ import {
 } from "./prompt/model.ts";
 import { createCompletion } from "./prompt/Completion.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
-import type { PromptContext, PromptProps } from "../registries/prompt.ts";
+import type { ComposerBindings, PromptProps } from "../registries/prompt.ts";
 import {
   commandHints,
   ownedCommand,
@@ -43,9 +43,18 @@ import {
 } from "@otk/client";
 import { contextTarget } from "./context-target.ts";
 import { bindPrimaryAction } from "../state/primary-action.ts";
-import ComposerFooter, {
-  bindComposerFooter,
-} from "./prompt/footer/ComposerFooter.tsx";
+import ComposerFooter from "./prompt/footer/ComposerFooter.tsx";
+import { bindComposerFooter } from "./prompt/footer-binding.ts";
+import {
+  becameEditorReady,
+  composerAnnouncementProgress,
+  composerPlaceholder,
+  composerSendSource,
+  editorIsReady,
+  insertComposerNewline,
+  submitControlHelp,
+  submitRoute,
+} from "./prompt/composer-rules.ts";
 
 const INTERRUPT_WINDOW_MS = 5000;
 const JOIN_LABEL = "Join the conversation";
@@ -57,7 +66,9 @@ const joinAction = {
 } as const;
 
 /** Input and submission lifetime; concrete prompt concepts are injected features. */
-export default function Prompt(props: PromptProps): import("solid-js").Element {
+export default function Composer(
+  props: PromptProps,
+): import("solid-js").Element {
   const session = useSessionPorts();
   const collapsed = () => !!props.collapsed;
   const editable = () => !collapsed() && !props.suspended;
@@ -130,7 +141,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     }
     return draft;
   };
-  const change: PromptContext["change"] = (update, caret) =>
+  const change: ComposerBindings["change"] = (update, caret) =>
     props.suspended ? write((draft) => draft) : settleDraft(update, caret);
   const apply = (edit: DraftEdit, before: DraftSelection) => {
     if (!editable()) return before;
@@ -138,13 +149,14 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     setRefusal(undefined);
     return edits.apply(edit, before);
   };
-  const ctx: PromptContext = {
+  const ctx: ComposerBindings = {
     ...session,
     commands: ports.commands,
     keyboard,
     own: (release) => releases.push(release),
     mount: (setup) => onSettled(setup),
     props,
+    onSubmit: props.onSubmit,
     change,
     settleDraft,
     caret,
@@ -198,9 +210,11 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     }
   };
   const completion = createCompletion(ctx, features);
-  const focusReady = createMemo(() => editable() && !props.value.editor);
+  const focusReady = createMemo(() =>
+    editorIsReady(editable(), props.value.editor)
+  );
   createEffect(focusReady, (ready, previouslyReady) => {
-    if (ready && previouslyReady === false) focus("ready");
+    if (becameEditorReady(ready, previouslyReady)) focus("ready");
   });
   const facts = (draft: PromptProps["value"]) => ({
     active,
@@ -289,6 +303,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     if (unavailable) primary.cancelEnter();
   });
   const primaryState = createMemo(bindPrimaryAction(primary));
+  const stoppingControl = () => !collapsed() && primaryState().mode === "stop";
   const refusal = () => {
     const last = lastRefusal();
     if (!last) return;
@@ -299,7 +314,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     if (!reason && previous) setRefusal(undefined);
   });
   const progress = () =>
-    props.progress?.() || (pending() ? "Sending" : undefined);
+    composerAnnouncementProgress(props.progress?.(), pending());
   const announcement = () => armed() ? submitTitle() : progress() ?? refusal();
   ownedCommand(ports, {
     id: "prompt.focus",
@@ -316,10 +331,14 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     category: "Prompt",
     enabled: editable,
     // Keymap owns routing, not admission: even a refused Enter is consumed.
-    run: ({ shortcut }) =>
-      shortcut?.toLowerCase() === "enter"
-        ? activate("enter")
-        : activate("shortcut"),
+    run: ({ shortcut }) => activate(composerSendSource(shortcut)),
+  });
+  ownedCommand(ports, {
+    id: "prompt.steer",
+    title: "Steer: send to the running agent now",
+    category: "Prompt",
+    availability: () => primaryState().steerOffer,
+    run: () => activate("steer"),
   });
   ownedCommand(ports, {
     id: "prompt.newline",
@@ -328,7 +347,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     enabled: editable,
     run: () => {
       const range = ctx.selection();
-      text?.select(apply({ kind: "replace", range, text: "\n" }, range));
+      text?.select(apply(insertComposerNewline(range), range));
     },
   });
   ownedCommand(ports, {
@@ -414,6 +433,47 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       clearTimeout(timer);
     };
   });
+  function allowDrop(event: Event) {
+    event.preventDefault();
+  }
+  function drop(event: DragEvent) {
+    event.preventDefault();
+    interact(() =>
+      ctx.acceptFiles(Array.from(event.dataTransfer?.files || []))
+    );
+  }
+  function paste(event: ClipboardEvent) {
+    event.preventDefault();
+    if (!editable()) return;
+    for (const feature of features) {
+      if (feature.paste) {
+        interact(() => feature.paste!(event));
+        break;
+      }
+    }
+  }
+  function keyDown(event: KeyboardEvent) {
+    if (!editable()) return;
+    if (completion.key?.(event)) return;
+    for (const feature of features) {
+      if (feature.key?.(event)) return;
+    }
+  }
+  function invokeSubmit() {
+    const route = submitRoute(
+      !!props.suspended,
+      collapsed(),
+      primaryState().mode,
+    );
+    if (!route) return;
+    if (route === "join") {
+      props.onJoin?.();
+      focus("join");
+      return;
+    }
+    if (route === "button") focus("send");
+    void activate(route);
+  }
   return (
     <form
       ref={contextTarget(() => ({
@@ -432,82 +492,47 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
         : footer.pending() || features.some((feature) => feature.pending?.())
         ? "Loading message settings..."
         : undefined}
-      onDragOver={(event) => event.preventDefault()}
-      onDrop={(event) => {
-        event.preventDefault();
-        interact(() =>
-          ctx.acceptFiles(Array.from(event.dataTransfer?.files || []))
-        );
-      }}
-      onSubmit={(event) => event.preventDefault()}
+      onDragOver={allowDrop}
+      onDrop={drop}
+      onSubmit={allowDrop}
     >
-      <span class="otk-prompt-announcement" role="status">
-        {announcement()}
-      </span>
-      <label id="otk-prompt-label">
-        {features.find((feature) => feature.label)?.label?.() ?? "Prompt"}
-      </label>
-      <div class="otk-prompt-reveal" inert={collapsed()}>
-        <div
-          class={["otk-prompt-field", {
-            "has-corner": features.some((feature) => feature.corner),
-          }]}
-        >
-          <div class="otk-prompt-body">
-            {completion.beforeInput?.()}
-            <For each={features}>{(feature) => feature.beforeInput?.()}</For>
-            <Chips
-              chips={props.value.chips}
-              onOpen={openChip}
-              onRemove={removeChip}
-            />
-            <PromptText
-              control={(control) => text = control}
-              editable={editable()}
-              labelID="otk-prompt-label"
-              placeholder={features.find((feature) => feature.placeholder)
-                ?.placeholder?.() ??
-                "Ask for a change, @ to add files, / for commands"}
-              value={props.value}
-              edit={apply}
-              caret={setCaret}
-              pill={(chip) => (
-                <PromptPill
-                  chip={chip()}
-                  onOpen={openChip}
-                  onRemove={removeChip}
-                />
-              )}
-              onPaste={(event) => {
-                event.preventDefault();
-                if (!editable()) return;
-                for (const feature of features) {
-                  if (feature.paste) {
-                    interact(() => feature.paste!(event));
-                    break;
-                  }
-                }
-              }}
-              onBlur={primary.cancelEnter}
-              onRepaint={focusOwner.repaint}
-              onKeyDown={(event) => {
-                if (!editable()) return;
-                if (completion.key?.(event)) return;
-                for (const feature of features) {
-                  if (feature.key?.(event)) return;
-                }
-              }}
-            />
-          </div>
-          <Show when={features.some((feature) => feature.corner)}>
-            <div class="otk-prompt-corner">
-              <For each={features}>{(feature) => feature.corner?.()}</For>
-            </div>
-          </Show>
-        </div>
-      </div>
+      <ComposerNotices announcement={announcement()} />
+      <ComposerField
+        collapsed={collapsed()}
+        label={features.find((feature) => feature.label)?.label?.() ?? "Prompt"}
+        hasCorner={features.some((feature) => feature.corner)}
+        completion={completion.beforeInput?.()}
+        beforeInput={
+          <For each={features}>{(feature) => feature.beforeInput?.()}</For>
+        }
+        corner={<For each={features}>{(feature) => feature.corner?.()}</For>}
+        onOpen={openChip}
+        onRemove={removeChip}
+        text={{
+          control: (control) => text = control,
+          get editable() {
+            return editable();
+          },
+          get placeholder() {
+            return composerPlaceholder(
+              features.find((feature) => feature.placeholder)?.placeholder?.(),
+            );
+          },
+          get value() {
+            return props.value;
+          },
+          edit: apply,
+          caret: setCaret,
+          onPaste: paste,
+          onBlur: primary.cancelEnter,
+          onRepaint: focusOwner.repaint,
+          onKeyDown: keyDown,
+        }}
+      />
       <ComposerFooter
-        binding={footer}
+        settings={footer.settings}
+        attach={footer.attach}
+        terminal={footer.terminal}
         collapsed={collapsed()}
         extensionActions={hasExtensionActions()
           ? (
@@ -538,54 +563,46 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             return collapsed();
           },
           get stop() {
-            return primaryState().stop;
-          },
-          get showStop() {
-            return !collapsed() && primaryState().showStop;
+            return stoppingControl();
           },
           get armed() {
             return !collapsed() && armed();
-          },
-          get progress() {
-            return collapsed() ? undefined : progress();
           },
           get tooltip() {
             if (collapsed()) {
               return "Child conversation - open the composer to send a message here.";
             }
+            if (stoppingControl()) {
+              return submitControlHelp(
+                armed(),
+                submitTitle(),
+                ports.commands.metadata("session.interrupt")?.description,
+                hints.keys("session.interrupt"),
+                props.commandProgress?.(),
+              );
+            }
             const hint = primaryState().sendHint;
             const key = hints.keys("prompt.submit");
-            return hint
+            const help = hint
               ? [hint, key && `Press ${key} to queue.`].filter(Boolean).join(
                 " ",
               )
               : hints.tooltip("prompt.submit");
-          },
-          get stopTooltip() {
-            return armed() ? submitTitle() : [
-              ports.commands.metadata("session.interrupt")?.description,
-              hints.keys("session.interrupt") &&
-              `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
-            ].filter(Boolean).join(" ");
+            return submitControlHelp(
+              armed(),
+              submitTitle(),
+              help,
+              undefined,
+              props.commandProgress?.(),
+            );
           },
           get description() {
-            return collapsed() || refusal() === primaryState().reason
+            return collapsed() || stoppingControl() ||
+                refusal() === primaryState().reason
               ? undefined
               : refusal();
           },
-          onStop: () => {
-            void activate("interrupt");
-          },
-          onInvoke: () => {
-            if (props.suspended) return;
-            if (collapsed()) {
-              props.onJoin?.();
-              focus("join");
-            } else {
-              focus("send");
-              void activate("button");
-            }
-          },
+          onInvoke: invokeSubmit,
         }}
       />
       <Show when={!collapsed()}>

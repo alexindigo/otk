@@ -11,6 +11,18 @@ import { summarizePaste } from "../../components/prompt/paste.ts";
 export function registerPastePrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "paste",
+    ports: [
+      "acceptFiles",
+      "selection",
+      "prefs",
+      "change",
+      "supports",
+      "rpc",
+      "sessionID",
+      "active",
+      "settleDraft",
+      "fail",
+    ],
     create: (ctx) => ({
       async paste(event) {
         const data = event.clipboardData;
