@@ -25,8 +25,23 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
         enabled: () => !ctx.collapsed() && !ctx.props.suspended,
         run: () => picker.click(),
       });
-      onSettled(() => () => {
-        if (picker) picker.value = "";
+      onSettled(() => {
+        const unmount = ctx.mountDraftImageComposer?.({
+          title: () => ctx.composerTarget?.().session ?? ctx.sessionID(),
+          draft: () => ctx.props.value,
+          collapsed: ctx.collapsed,
+          suspended: () => !!ctx.props.suspended,
+          change: ctx.change,
+          settle: ctx.settleDraft,
+          focus: () => {
+            ctx.focus();
+            ctx.change((draft) => draft, (draft) => draft.input.length);
+          },
+        });
+        return () => {
+          unmount?.();
+          if (picker) picker.value = "";
+        };
       });
       return {
         action: () => ({

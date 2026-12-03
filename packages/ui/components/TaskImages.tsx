@@ -12,12 +12,15 @@ import {
 import {
   attachmentImageUrl,
   createTaskImages,
+  type DraftImage,
+  type DraftImages,
   imageMessageBlocks,
   type ImagePosition,
   imageSource,
   imageWho,
   inlineImageUrl,
   lamp,
+  readInlineImage,
   type ServerResources,
   type SidecarConnection,
   type TaskMember,
@@ -34,6 +37,8 @@ import { tooltip } from "./tooltip.ts";
 import { imageVisibility } from "./image-visibility.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
+import AddImageToPrompt from "./AddImageToPrompt.tsx";
+import { upload } from "./prompt/attachments.ts";
 
 function ImageTile(
   props: {
@@ -43,6 +48,7 @@ function ImageTile(
     open(): unknown;
     visibility: ReturnType<typeof imageVisibility>;
     credentialed: boolean;
+    add?: ReturnType<DraftImages["action"]>;
   },
 ) {
   const [visible, setVisible] = createSignal(false),
@@ -59,35 +65,46 @@ function ImageTile(
     onCleanup(release);
   });
   return (
-    <ImageAction
-      ref={(node) => tile = node}
-      id={id}
-      class="otk-task-image-tile"
-      label={`Open image: ${props.item.name}`}
-      description="Open image - view it large."
-      run={props.open}
-    >
-      <Show when={visible()}>
-        <Show
-          when={!failed()}
-          fallback={
-            <Unavailable
-              alt="Image"
-              source={props.item.name}
-              fact={{ status: "unavailable", reason: "load-failed" }}
+    <div class="otk-task-image-preview">
+      <ImageAction
+        ref={(node) => tile = node}
+        id={id}
+        class="otk-task-image-tile"
+        label={`Open image: ${props.item.name}`}
+        description="Open image - view it large."
+        run={props.open}
+      >
+        <Show when={visible()}>
+          <Show
+            when={!failed()}
+            fallback={
+              <Unavailable
+                alt="Image"
+                source={props.item.name}
+                fact={{ status: "unavailable", reason: "load-failed" }}
+              />
+            }
+          >
+            <img
+              src={props.src}
+              alt=""
+              decoding="async"
+              crossorigin={props.credentialed ? "use-credentials" : undefined}
+              onError={() => setFailed(true)}
             />
-          }
-        >
-          <img
-            src={props.src}
-            alt=""
-            decoding="async"
-            crossorigin={props.credentialed ? "use-credentials" : undefined}
-            onError={() => setFailed(true)}
-          />
+          </Show>
         </Show>
+      </ImageAction>
+      <Show when={props.add}>
+        {(action) => (
+          <AddImageToPrompt
+            action={action()}
+            imageName={props.item.name}
+            class="otk-task-image-add"
+          />
+        )}
       </Show>
-    </ImageAction>
+    </div>
   );
 }
 
@@ -99,6 +116,8 @@ export default function TaskImages(props: {
   open(input: ImageDialogInput): Promise<unknown>;
   showMessage(sessionID: string, messageID: string): Promise<void>;
   reportFailure(error: unknown): void;
+  draftImages?: DraftImages;
+  showDraft?(): Promise<void>;
 }) {
   const model = createTaskImages({
     rpc: props.connection.rpc,
@@ -145,6 +164,22 @@ export default function TaskImages(props: {
   };
   const credentialed = (item: TaskImageItem) =>
     !item.path || imageSource(item.path)?.kind !== "web";
+  const draftImage = (position: ImagePosition): DraftImage => {
+    const { group, item } = position;
+    const url = source(group.id, item);
+    return {
+      key: JSON.stringify([
+        props.connection.base.href,
+        group.id,
+        item.messageID,
+        item.partID,
+      ]),
+      name: item.name,
+      mime: item.mime,
+      read: async () =>
+        await upload(await readInlineImage(url, item.name, credentialed(item))),
+    };
+  };
   const open = (position: ImagePosition) => {
     model.select(position);
     const current = () => model.state.selected ?? position;
@@ -178,6 +213,14 @@ export default function TaskImages(props: {
         return model.position();
       },
       step: model.step,
+      addToPrompt: props.draftImages && ((close) =>
+        props.draftImages!.action(
+          () => draftImage(current()),
+          async () => {
+            close();
+            await props.showDraft?.();
+          },
+        )),
       showMessage: () => {
         const { group, item } = current();
         return props.showMessage(group.id, item.messageID);
@@ -285,18 +328,27 @@ export default function TaskImages(props: {
                           each={items()}
                           keyed={(item) => item.partID}
                         >
-                          {(item) => (
-                            <ImageTile
-                              item={item()}
-                              rank={() =>
-                                model.index({ group: group(), item: item() })}
-                              visibility={visibility}
-                              credentialed={credentialed(item())}
-                              src={source(group().id, item())}
-                              open={() =>
-                                open({ group: group(), item: item() })}
-                            />
-                          )}
+                          {(item) => {
+                            const position = () => ({
+                              group: group(),
+                              item: item(),
+                            });
+                            const add = props.draftImages?.action(() =>
+                              draftImage(position())
+                            );
+                            return (
+                              <ImageTile
+                                item={item()}
+                                rank={() =>
+                                  model.index({ group: group(), item: item() })}
+                                visibility={visibility}
+                                credentialed={credentialed(item())}
+                                src={source(group().id, item())}
+                                open={() => open(position())}
+                                add={add}
+                              />
+                            );
+                          }}
                         </For>
                       </div>
                     </article>
@@ -310,7 +362,8 @@ export default function TaskImages(props: {
                     } older images`}
                     enabled={!group().loading}
                     description="Show older images - load the next page for this session."
-                    run={() => model.older(group().id)}
+                    run={() =>
+                      model.older(group().id)}
                   >
                     Show {group().count - group().items.length} older images
                   </ImageAction>

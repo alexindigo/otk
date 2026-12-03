@@ -62,6 +62,21 @@ export function attachmentImageUrl(
   return url.href;
 }
 
+/** Byte transport for reusing a preview as a draft upload. */
+export async function readInlineImage(
+  url: string,
+  name: string,
+  credentialed: boolean,
+): Promise<File> {
+  const response = await fetch(url, {
+    credentials: credentialed ? "include" : "omit",
+  });
+  if (!response.ok) throw new Error(`Couldn't read ${name}`);
+  const blob = await response.blob();
+  if (!blob.type.startsWith("image/")) throw new Error(`Not an image: ${name}`);
+  return new File([blob], name, { type: blob.type });
+}
+
 export function imageReason(fact: Unavailable): string {
   switch (fact.reason) {
     case "outside":

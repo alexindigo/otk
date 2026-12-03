@@ -615,6 +615,12 @@ Shared draft transforms preserve them across text/editor changes; normal
 image-only drafts are sendable. New history image entries do not manufacture
 text markers, and history bytes retain their lazy send-time resolution.
 
+The Images panel borrows the selected prompt's attachment port. Its preview and
+dialog use the same Add to prompt action: the selected session's Drafts writer
+adds a pending pill before its image bytes are read. A pending or completed copy
+of the same history part is not offered twice. The dialog returns focus to the
+captured composer only if that composer is still current.
+
 `registerFilePart` renders source-bearing image parts as contained thumbnail
 buttons; other files keep the existing chip. Consumers also select
 `registerImageDialog(dialogs)` to open the original source via `dialog.open`.
