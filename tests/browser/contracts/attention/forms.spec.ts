@@ -63,7 +63,8 @@ test("attention.form-disclosure-contract", {
   await expect(feedback).toHaveValue("Keep this decline draft");
   await dock.getByRole("button", { name: "Hide", exact: true })
     .click();
-  await page.getByRole("button", { name: /Pending form: reopen/i }).click();
+  await page.getByRole("region", { name: "Pending form", exact: true })
+    .getByRole("button", { name: "Show", exact: true }).click();
   await expect(decline).toHaveAttribute("aria-expanded", "true");
   await expect(feedback).toHaveValue("Keep this decline draft");
   await dock.getByRole("button", { name: "Send feedback and decline" }).click();

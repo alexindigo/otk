@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { META_SEPARATOR, sessionComposerLink, taskHelpers } from "@otk/client";
+import {
+  attentionRequestKind,
+  META_SEPARATOR,
+  requestRefusal,
+  sessionComposerLink,
+  taskHelpers,
+} from "@otk/client";
 import "./ComposerTakeovers.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
-import { createMemo, type Element, Show } from "solid-js";
+import { createMemo, type Element, For, Show } from "solid-js";
 import { useUiRegistries } from "../registries/context.tsx";
 import { useSessionPorts } from "../registries/session.tsx";
 import ContentSlot from "./ContentSlot.tsx";
@@ -14,7 +20,9 @@ import LiveLink from "./LiveLink.tsx";
 import Subagents from "./Subagents.tsx";
 import { sessionSelectionControl } from "./session-open.ts";
 import ChromeMeta from "./ChromeMeta.tsx";
-import { RequestReopen } from "./RequestDismiss.tsx";
+import CollapsedTakeover from "./CollapsedTakeover.tsx";
+import { collapsedRequest } from "./collapsed-request.ts";
+import { bindRequestResponse } from "./request-response.ts";
 import { POPOVER_BOUNDS } from "./surface/Popover.tsx";
 import ComposerTakeover from "./prompt/ComposerTakeover.tsx";
 
@@ -57,6 +65,20 @@ export default function ComposerTakeovers(
 ): Element {
   const { takeovers } = useUiRegistries(), session = useSessionPorts();
   const { commands, keyboard } = useCommandPorts();
+  const hidden = bindRequestResponse(function hiddenRequests() {
+    return session.requests?.dismissed(session.sessionID(), session.entry).map((
+      row,
+    ) => ({ ...row })) ?? [];
+  }, (listener) => session.requests?.subscribe(listener) ?? (() => {}));
+  function showRequest(kind: import("@otk/client").RequestKind, id: string) {
+    session.requests?.show(kind, id);
+  }
+  async function dismissQuestion(requestID: string) {
+    await (session.replyQuestion?.({ requestID }) ??
+      commands.run("question.reply", { requestID })).catch(() => {
+        // The request owner publishes the refusal in the collapsed frame.
+      });
+  }
   let activity: HTMLDivElement | undefined;
   const focusHome = () => {
     focusControl(activity, { focusVisible: false });
@@ -108,104 +130,123 @@ export default function ComposerTakeovers(
       };
   return (
     <ComposerProvider draftKept={() => hasComposer() && !!props.hasDraft}>
-      <Show
-        when={hasComposer() || active() || link() !== "none"}
+      <div
+        class="otk-composer-dock"
+        hidden={!hasComposer() && !active() && !hidden().length &&
+          link() === "none"}
+        data-composer-layout={layout()}
+        data-composer-stacked={activeTakeovers().length > 1
+          ? "true"
+          : undefined}
       >
-        <div
-          class="otk-composer-dock"
-          data-composer-layout={layout()}
-          data-composer-stacked={activeTakeovers().length > 1
-            ? "true"
-            : undefined}
-        >
-          <div class="otk-composer-activity-slot">
-            <div
-              class="otk-composer-activity"
-              role="region"
-              aria-label="Message destination"
-              tabindex={-1}
-              ref={(region) => activity = region}
-            >
-              <div class={["otk-composer-activity-line", POPOVER_BOUNDS]}>
-                <div class="otk-composer-route">
-                  <span
-                    class="otk-composer-target"
-                    title={[target().task, target().session].filter(Boolean)
-                      .join(
-                        ": ",
-                      )}
-                  >
-                    <Show when={target().task}>
-                      {(task) => (
-                        <>
-                          <ChromeMeta class="otk-composer-task otk-control-label">
-                            {task()}
-                          </ChromeMeta>
-                          <ChromeMeta class="otk-composer-separator">
-                            {META_SEPARATOR}
-                          </ChromeMeta>
-                        </>
-                      )}
-                    </Show>
-                    <ChromeMeta class="otk-composer-destination otk-control-label">
-                      {target().session}
-                    </ChromeMeta>
-                  </span>
+        <div class="otk-composer-activity-slot">
+          <div
+            class="otk-composer-activity"
+            role="region"
+            aria-label="Message destination"
+            tabindex={-1}
+            ref={(region) => activity = region}
+          >
+            <div class={["otk-composer-activity-line", POPOVER_BOUNDS]}>
+              <div class="otk-composer-route">
+                <span
+                  class="otk-composer-target"
+                  title={[target().task, target().session].filter(Boolean)
+                    .join(
+                      ": ",
+                    )}
+                >
+                  <Show when={target().task}>
+                    {(task) => (
+                      <>
+                        <ChromeMeta class="otk-composer-task otk-control-label">
+                          {task()}
+                        </ChromeMeta>
+                        <ChromeMeta class="otk-composer-separator">
+                          {META_SEPARATOR}
+                        </ChromeMeta>
+                      </>
+                    )}
+                  </Show>
+                  <ChromeMeta class="otk-composer-destination otk-control-label">
+                    {target().session}
+                  </ChromeMeta>
+                </span>
+              </div>
+              <div class="otk-composer-live-slot">
+                <div class="otk-composer-activity-rail">
+                  <LiveLink state={link()} />
                 </div>
-                <div class="otk-composer-live-slot">
-                  <div class="otk-composer-activity-rail">
-                    <LiveLink state={link()} />
-                  </div>
-                  <div class="otk-composer-live-controls">
-                    <Subagents
-                      task={trail()?.task}
-                      helpers={helpers()}
-                      current={session.sessionID()}
-                      entities={entities()}
-                      owner={session.liveWork}
-                      focusHome={focusHome}
-                      title={title}
-                      agent={(id) => session.entry(id)?.agent}
-                      openAction={(id) =>
-                        sessionSelectionControl(commands, {
-                          sidecarId: session.failureTarget?.().sidecarId ?? "",
-                          sessionID: id,
-                        }, title(id))}
-                    />
-                    <LiveWork
-                      shells={shells()}
-                      sessionID={session.sessionID()}
-                      focusHome={focusHome}
-                    />
-                  </div>
+                <div class="otk-composer-live-controls">
+                  <Subagents
+                    task={trail()?.task}
+                    helpers={helpers()}
+                    current={session.sessionID()}
+                    entities={entities()}
+                    owner={session.liveWork}
+                    focusHome={focusHome}
+                    title={title}
+                    agent={(id) => session.entry(id)?.agent}
+                    openAction={(id) =>
+                      sessionSelectionControl(commands, {
+                        sidecarId: session.failureTarget?.().sidecarId ?? "",
+                        sessionID: id,
+                      }, title(id))}
+                  />
+                  <LiveWork
+                    shells={shells()}
+                    sessionID={session.sessionID()}
+                    focusHome={focusHome}
+                  />
                 </div>
               </div>
             </div>
           </div>
-          <ScrollRegion
-            frameClass="otk-composer-feedback"
-            hidden={!hasComposer() || active() || !props.notice}
-          >
-            <ContentSlot content={!active() ? props.notice : undefined} />
-          </ScrollRegion>
-          <div class="otk-composer-reopen">
-            <RequestReopen />
-          </div>
-          <ComposerTakeover
-            docks={docks()}
-            composer={
-              <ComposerFrame
-                hidden={layout() !== "prompt"}
-                contentHidden={!hasComposer()}
-                takeover={active()}
-                inert={suspended()}
-              >
-                {hasComposer() && props.children?.(suspended)}
-              </ComposerFrame>
-            }
-          />
         </div>
-      </Show>
+        <ScrollRegion
+          frameClass="otk-composer-feedback"
+          hidden={!hasComposer() || active() || !props.notice}
+        >
+          <ContentSlot content={!active() ? props.notice : undefined} />
+        </ScrollRegion>
+        <div class="otk-composer-reopen">
+          <For each={hidden()} keyed={(row) => row.id}>
+            {(row) => (
+              <Show when={collapsedRequest(row())}>
+                {(request) => (
+                  <CollapsedTakeover
+                    request={request()}
+                    entities={entities()}
+                    feedback={row().response?.state === "sending"
+                      ? { kind: "pending", text: "Dismissing question..." }
+                      : requestRefusal(row().response)}
+                    dismissDisabled={row().response?.state === "sending" ||
+                      session.connected?.() === false}
+                    onShow={() =>
+                      showRequest(attentionRequestKind(request()), row().id)}
+                    onDismiss={"questions" in request()
+                      ? () => void dismissQuestion(row().id)
+                      : undefined}
+                  />
+                )}
+              </Show>
+            )}
+          </For>
+        </div>
+        <ComposerTakeover
+          docks={docks()}
+          composer={
+            <ComposerFrame
+              hidden={layout() !== "prompt"}
+              contentHidden={!hasComposer()}
+              takeover={active()}
+              inert={suspended()}
+            >
+              {hasComposer() && props.children?.(suspended)}
+            </ComposerFrame>
+          }
+        />
+      </div>
     </ComposerProvider>
   );
 }

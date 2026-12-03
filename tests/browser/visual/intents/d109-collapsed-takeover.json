@@ -1,0 +1,31 @@
+{
+  "schema": 2,
+  "issue": "D109",
+  "reason": "The shared request frame stays visible above the composer while a request still needs the user.",
+  "changes": [
+    {
+      "scene": "question-hidden",
+      "width": 1280,
+      "region": "collapsed-takeover",
+      "expect": "Replace the reopen pill with a needs-you question header and Show and Dismiss controls."
+    },
+    {
+      "scene": "question-hidden",
+      "width": 600,
+      "region": "collapsed-takeover",
+      "expect": "Replace the reopen pill with a needs-you question header and Show and Dismiss controls."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 1280,
+      "region": "collapsed-takeover",
+      "expect": "Replace the reopen pill with a needs-you permission header and Show control."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 600,
+      "region": "collapsed-takeover",
+      "expect": "Replace the reopen pill with a needs-you permission header and Show control."
+    }
+  ]
+}
