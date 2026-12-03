@@ -69,6 +69,7 @@ import {
   terminalRunFailureOwned,
 } from "@otk/client";
 import {
+  bindNewSessionShortcut,
   registerSessionCommands,
   registerSessionTargetCommands,
 } from "./commands/sessions.ts";
@@ -815,11 +816,7 @@ export default function Shell(
       command: "help.keys",
       key: "?",
     });
-    const unbindCreateSession = keyboard.keymap.bind({
-      id: "session.new",
-      command: "session.new",
-      key: "",
-    });
+    const unbindCreateSession = bindNewSessionShortcut(keyboard.keymap);
     const unbindAuto = keyboard.keymap.bind({
       id: "permission.auto",
       command: "permission.auto",

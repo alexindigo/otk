@@ -12,6 +12,7 @@ export interface KeyEvent {
   repeat?: boolean;
   defaultPrevented?: boolean;
   target?: EventTarget | null;
+  getModifierState?(key: string): boolean;
   preventDefault?(): void;
 }
 export function comboFromEvent(e: KeyEvent): string {
@@ -277,6 +278,7 @@ export function makeKeymap(adapter: {
     dispatch(e: KeyEvent): boolean {
       if (
         e.isComposing || e.repeat || e.defaultPrevented ||
+        e.getModifierState?.("AltGraph") ||
         localKeyboard(e.target)
       ) return false;
       // Remapping a command allowed in the prompt must not take typed spaces.
