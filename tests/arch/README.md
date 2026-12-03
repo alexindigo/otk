@@ -446,6 +446,10 @@ TooltipHost mounts manual action help; previews remain ordinary Popover
 consumers. Native surface ownership is also checked by S9. Browser contracts
 verify actual layer order and the restoration of help on fresh intent.
 
+S22 (`shared-horizontal-selection-paint`, D85) blocks component CSS that paints
+selected, pressed or on states outside the shared selection primitive. Existing
+vertical composites retain their distinct row/icon paint.
+
 S19 (`bind-owner-verdict`, D85) blocks in both modes. Task chrome binds each
 crumb title, lamp and dependency menu to the owner's verdict for that row. The
 Steer slot binds visibility, availability and copy from one session delivery

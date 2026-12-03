@@ -12,9 +12,9 @@
 .otk-task-image-sources {
   display: flex;
   gap: var(--space-1);
+  --selection-padding: var(--space-1) var(--space-2);
 }
 .otk-task-images-controls input,
-.otk-task-image-sources button,
 .otk-task-image-older {
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-row);
