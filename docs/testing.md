@@ -99,8 +99,9 @@ checks do not replace the native behavior witnesses or three-theme sweep.
 Run `scripts/install-hooks.sh --visual-image` to prepare the warm rootless
 Podman image. Re-run it when a pinned toolchain or lock changes. To check only
 the visual step against the current index, run
-`.githooks/pre-commit --visual-only`. Commits without UI, client or theme path
-changes skip the browser when the visual inputs are unchanged. Coverage and
+`.githooks/pre-commit --visual-only`. The hook also follows the capture's local
+imports in the staged tree. It skips the browser only when neither those imports
+nor the existing visual, UI, client or theme paths changed. Coverage and
 renderer changes are independently reviewed test infrastructure. Commit a
 `coverage/<id>.json` declaration with the issue and expected paint of each new
 frame alongside its scene and first PNG. First captures have no prior pixels to

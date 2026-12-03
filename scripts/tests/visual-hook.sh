@@ -7,6 +7,20 @@ visual_image() {
   printf 'localhost/otk-visual-hook:%s\n' "${identity%% *}"
 }
 
+# These are the programs the capture launches. Deno follows their imports,
+# including workspace exports, without running the programs or fetching packages.
+visual_capture_graphs() {
+  local source=$1 output=$2 entry
+  shift 2
+  mkdir -- "$output"
+  for entry in scripts/tests/browser.ts tests/support/fixture-controller.ts \
+      tests/browser/playwright.visual.config.ts "$source"/tests/browser/visual/*.spec.ts; do
+    entry=${entry#"$source"/}
+    "$@" info --no-remote --no-npm --no-lock --node-modules-dir=none --json "$entry" \
+      > "$output/${entry//\//_}.json" || return
+  done
+}
+
 visual_hook() {
   local input=${1:-} candidate base verdict image file started=$SECONDS
   candidate=$(git write-tree)
@@ -15,9 +29,11 @@ visual_hook() {
     state_stage "$candidate"
     input=$stage
   fi
-  verdict=$(python3 "$input/src/scripts/tests/visual-git.py" "$PWD" "$base" "$candidate" "$input/visual-input") || return
+  visual_capture_graphs "$input/src" "$input/visual-graphs" state_run none || return
+  verdict=$(python3 "$input/src/scripts/tests/visual-git.py" "$PWD" "$base" "$candidate" \
+    "$input/visual-input" "$input/visual-graphs" /src) || return
   if [[ $verdict == skip ]]; then
-    printf 'visual-hook: staged visual inputs unchanged; no UI/client/theme files affected\n'
+    printf 'visual-hook: staged visual inputs unchanged\n'
     return
   fi
   image=$(visual_image "$input/src")
