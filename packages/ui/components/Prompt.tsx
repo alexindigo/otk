@@ -21,6 +21,7 @@ import {
   serialize,
 } from "./prompt/model.ts";
 import { createCompletion } from "./prompt/Completion.tsx";
+import { submitControlHelp } from "./prompt/composer-rules.ts";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { PromptContext, PromptProps } from "../registries/prompt.ts";
 import {
@@ -289,6 +290,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     if (unavailable) primary.cancelEnter();
   });
   const primaryState = createMemo(bindPrimaryAction(primary));
+  const stoppingControl = () => !collapsed() && primaryState().mode === "stop";
   const refusal = () => {
     const last = lastRefusal();
     if (!last) return;
@@ -320,6 +322,13 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       shortcut?.toLowerCase() === "enter"
         ? activate("enter")
         : activate("shortcut"),
+  });
+  ownedCommand(ports, {
+    id: "prompt.steer",
+    title: "Steer: send to the running agent now",
+    category: "Prompt",
+    availability: () => primaryState().steerOffer,
+    run: () => activate("steer"),
   });
   ownedCommand(ports, {
     id: "prompt.newline",
@@ -538,49 +547,52 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             return collapsed();
           },
           get stop() {
-            return primaryState().stop;
-          },
-          get showStop() {
-            return !collapsed() && primaryState().showStop;
+            return stoppingControl();
           },
           get armed() {
             return !collapsed() && armed();
-          },
-          get progress() {
-            return collapsed() ? undefined : progress();
           },
           get tooltip() {
             if (collapsed()) {
               return "Child conversation - open the composer to send a message here.";
             }
+            if (stoppingControl()) {
+              return submitControlHelp(
+                armed(),
+                submitTitle(),
+                ports.commands.metadata("session.interrupt")?.description,
+                hints.keys("session.interrupt"),
+                props.commandProgress?.(),
+              );
+            }
             const hint = primaryState().sendHint;
             const key = hints.keys("prompt.submit");
-            return hint
+            const help = hint
               ? [hint, key && `Press ${key} to queue.`].filter(Boolean).join(
                 " ",
               )
               : hints.tooltip("prompt.submit");
-          },
-          get stopTooltip() {
-            return armed() ? submitTitle() : [
-              ports.commands.metadata("session.interrupt")?.description,
-              hints.keys("session.interrupt") &&
-              `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
-            ].filter(Boolean).join(" ");
+            return submitControlHelp(
+              armed(),
+              submitTitle(),
+              help,
+              undefined,
+              props.commandProgress?.(),
+            );
           },
           get description() {
-            return collapsed() || refusal() === primaryState().reason
+            return collapsed() || stoppingControl() ||
+                refusal() === primaryState().reason
               ? undefined
               : refusal();
-          },
-          onStop: () => {
-            void activate("interrupt");
           },
           onInvoke: () => {
             if (props.suspended) return;
             if (collapsed()) {
               props.onJoin?.();
               focus("join");
+            } else if (stoppingControl()) {
+              void activate("interrupt");
             } else {
               focus("send");
               void activate("button");

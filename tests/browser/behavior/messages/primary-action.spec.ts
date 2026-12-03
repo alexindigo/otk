@@ -150,13 +150,19 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     const stop = composerStop(page);
     await expect(stop).toBeEnabled();
     await expect(input).toBeFocused();
-    expect(await primarySlot(send)).toEqual(emptyBox);
+    // D106: Stop is the same node in the same slot, not a second button.
+    const primary = composerPrimary(page);
+    await expect(primary).toHaveCount(1);
+    await expect(send).toHaveCount(0);
+    expect(await primarySlot(primary)).toEqual(emptyBox);
     const stopBox = await primarySlot(stop);
     expect(stopBox.top + stopBox.height / 2).toBeCloseTo(
       emptyBox.top + emptyBox.height / 2,
       1,
     );
-    expect(stopBox.left + stopBox.width).toBeLessThanOrEqual(emptyBox.left);
+    expect(stopBox.left).toBe(emptyBox.left);
+    expect(await stop.evaluate((node, original) => node === original, original))
+      .toBe(true);
     const gaps = await stop.evaluate((node) => {
       const button = node.getBoundingClientRect();
       const icon = node.querySelector("rect")!.getBoundingClientRect();
@@ -182,8 +188,10 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     expect(prompts()).toHaveLength(1);
     await input.fill("Second message retained while sending");
     await expect(send).toHaveAccessibleDescription(
-      /Send - (?:queued until the reply finishes|delivered to the running reply now)/,
+      /Send - queued until the reply finishes/,
     );
+    // A new draft swaps the one control back to Send (D106).
+    await expect(stop).toHaveCount(0);
     await expect(send).toBeEnabled();
     await capture("queue-available");
     await input.fill("");

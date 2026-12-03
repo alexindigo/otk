@@ -14,7 +14,7 @@ export default function PrimaryAction(props: {
   tooltip?: string;
   description?: string;
   armed?: boolean;
-  progress?: string;
+  action?: string;
   children?: Element;
   ref?(element: HTMLButtonElement): void;
   onInvoke(): void;
@@ -26,15 +26,15 @@ export default function PrimaryAction(props: {
       ref={props.ref}
       class={props.class}
       data-primary-action="true"
+      data-action={props.action}
       data-interrupt-confirmation={props.armed || undefined}
       aria-label={props.state.label}
       aria-disabled={props.state.available ? "false" : "true"}
-      aria-busy={props.state.pending || props.progress ? "true" : "false"}
+      aria-busy={props.state.pending ? "true" : "false"}
       {...tooltip(
         [
           props.tooltip ?? props.title,
           props.state.reason ? undefined : props.description,
-          props.progress,
           props.state.reason,
         ]
           .filter(Boolean).join(" "),

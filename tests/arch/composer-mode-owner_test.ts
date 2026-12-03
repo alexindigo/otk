@@ -3,15 +3,16 @@ import { assertEquals } from "@std/assert";
 
 function check(prompt: string, submit: string, actions: string): string[] {
   return [
-    ...(submit.match(/<PrimaryAction\b/g)?.length === 1
+    ...(submit.match(/<PrimaryAction\b/g)?.length === 1 &&
+        !/<(?:ActionButton|button|Show|Switch)\b/.test(submit) &&
+        !/\.focus\(|focusControl|onCleanup/.test(submit)
       ? []
       : ["primary count"]),
-    ...(submit.match(/data-action="stop"/g)?.length === 1 &&
-        submit.includes("when={props.showStop}") &&
-        submit.includes("props.stop.available") &&
-        submit.includes("props.onStop()")
+    ...(submit.includes('action={props.stop ? "stop" : undefined}') &&
+        submit.includes("state={props.state}") &&
+        submit.includes("onInvoke={props.onInvoke}")
       ? []
-      : ["independent stop"]),
+      : ["owner-bound submit"]),
     ...(prompt.includes("createComposerAction(") &&
         !/label:\s*\(\)\s*=>\s*"(?:Send|Stop)"/.test(prompt)
       ? []
@@ -37,12 +38,12 @@ Deno.test("the composer borrows mode and session execution from their owners", a
   assertEquals(
     check(
       "",
-      "<PrimaryAction/><PrimaryAction/>",
+      '<PrimaryAction/><ActionButton data-action="stop"/>',
       "const busy = resources.entry(id)?.status;",
     ),
     [
       "primary count",
-      "independent stop",
+      "owner-bound submit",
       "mode owner",
       "activation owner",
       "run owner",

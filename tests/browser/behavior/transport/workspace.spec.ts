@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { promptBox } from "../../support/prompt.ts";
-import { send as composerSend } from "../../pages/primary-action.ts";
+import {
+  PRIMARY_ACTION,
+  send as composerSend,
+} from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { expectPublicSession } from "../../pages/auth.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
@@ -170,23 +173,31 @@ test("transport.interrupt-confirmation", {
     "data-status",
     "busy",
   );
+  // D106: measure and arm the single submit control, not a separate Send face.
+  const primary = composerSend(page);
+  await expect(primary).toHaveCount(1);
+  await expect(primary).toHaveAccessibleName("Stop");
+  await expect(primary).not.toHaveAttribute(
+    "data-interrupt-confirmation",
+    "",
+  );
   const before = await noticeGeometry(page, [
     ".otk-messages",
     ".otk-composer",
     ".otk-prompt-field",
-    ".otk-send-button",
+    `.otk-prompt ${PRIMARY_ACTION}`,
   ]);
   await page.keyboard.press("Escape");
-  await expect(composerSend(page)).toHaveAttribute(
+  await expect(primary).toHaveAttribute(
     "data-interrupt-confirmation",
     "",
   );
-  await expect(composerSend(page)).toHaveAccessibleDescription(
+  await expect(primary).toHaveAccessibleDescription(
     /Esc again to interrupt/,
   );
   await expectNoticeGeometry(page, before);
-  await expect(composerSend(page)).toHaveAccessibleName("Stop");
-  await expect(composerSend(page)).toBeEnabled();
+  await expect(primary).toHaveAccessibleName("Stop");
+  await expect(primary).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-role=assistant] .otk-message-footer"))
     .toContainText(
