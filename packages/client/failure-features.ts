@@ -674,7 +674,7 @@ export function sessionFailurePlacement(input: {
   target: SessionFailurePlacement["target"] & FailureTarget;
   diagnostics?: SessionErrorState;
   local?: Feedback;
-  transcript: Pick<TranscriptState, "messageIDs"> & {
+  transcript: Pick<TranscriptState, "messageIDs" | "retryOlderPage"> & {
     gaps?: readonly { failure?: FailureValue }[];
   };
   pageFailure?: string | FailureValue;
@@ -726,11 +726,10 @@ export function sessionFailurePlacement(input: {
     hasRecord,
   }, composer);
   const hasRows = transcript.messageIDs.length > 0;
-  const pageReadout = (description: string): Feedback => ({
+  const pageReadout = (description: string, retry = input.retry): Feedback => ({
     kind: "info",
     text: "Messages unavailable",
-    action: input.retry &&
-      { label: "Retry messages", description, run: input.retry },
+    action: retry && { label: "Retry messages", description, run: retry },
   });
   return {
     target,
@@ -745,7 +744,10 @@ export function sessionFailurePlacement(input: {
     earlierPage: pageFailure && hasRows &&
         !transcript.gaps?.some((gap) => gap.failure === pageFailure)
       ? pageReadout(
-        "Earlier messages - retry loading the previous page of this conversation.",
+        transcript.retryOlderPage
+          ? "Earlier messages - retry loading the previous page of this conversation."
+          : "Messages - retry refreshing this conversation.",
+        transcript.retryOlderPage,
       )
       : undefined,
   };
