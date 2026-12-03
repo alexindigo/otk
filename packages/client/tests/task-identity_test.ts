@@ -123,7 +123,8 @@ Deno.test("2.67 legacy helper task metadata cannot split a human group", () => {
     assertEquals(tabs.tabs().map((tab) => tab.id), ["root-task", "discovered"]);
     assertEquals(tabs.taskFor("helper")?.id, "root-task");
     assertEquals(tabs.state.sessionID, "helper");
-    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["root", "helper"]);
+    assertEquals(tabs.path().map((crumb) => crumb.id), ["root", "helper"]);
+    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["helper"]); // D103
     // A missing sibling's metadata is not evidence of a human task root.
     inbox.tasks[1].sessions.push("pending-metadata");
     tabs.update(input);
@@ -137,7 +138,7 @@ Deno.test("2.67 legacy helper task metadata cannot split a human group", () => {
       "helper-task",
       "discovered",
     ]);
-    assertEquals(tabs.sessionFor("helper-task"), "pending-metadata");
+    assertEquals(tabs.sessionFor("helper-task"), undefined); // D103: not open.
     assertEquals(tabs.taskFor("helper")?.id, "root-task");
     assertEquals(tabs.taskFor("nested")?.id, "root-task");
     assertEquals(tabs.state.sessionID, "helper");

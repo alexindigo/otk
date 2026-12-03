@@ -225,7 +225,7 @@ export default function Shell(
     const owner = project();
     return owner ? tabsFor(owner) : undefined;
   });
-  const { fail, navigate, openProject } = navigation;
+  const { fail, openProject } = navigation;
   const target = (direction: "back" | "forward") =>
     historyTarget(
       navigation.state.history,
@@ -363,7 +363,7 @@ export default function Shell(
   );
   const revealMessage = async (target: Selection, messageID: string) => {
     if (!sameView(session.state.selection, target)) {
-      await commands.run("session.open", target);
+      if (!await navigation.viewSession(target)) return;
     }
     await leaveSheet();
     // Never use the mounted reveal command for a different conversation.
@@ -956,6 +956,10 @@ export default function Shell(
             approvals,
             reportFailure: fail,
             taskNavigation: navigation.taskNavigation.current,
+            taskMembers: (id) => {
+              const project = navigation.taskNavigation.follow();
+              return project ? resources.tabs(project).taskMembers(id) : [];
+            },
             revealMessage,
             observeIndex: resources.observeIndex,
             openProject,
@@ -1155,12 +1159,11 @@ export default function Shell(
                                     />
                                   }
                                   ready={resources.connected(owner.sidecarId)}
-                                  onOpen={(id) => {
-                                    return navigate({
+                                  onOpen={(id) =>
+                                    navigation.requestOpen({
                                       sidecarId: owner.sidecarId,
                                       sessionID: id,
-                                    });
-                                  }}
+                                    })}
                                   onEmpty={navigation.projectHome}
                                   onSelectTask={(id) =>
                                     navigation.selectTask(owner, id)}

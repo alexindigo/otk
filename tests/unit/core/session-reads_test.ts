@@ -179,13 +179,11 @@ test("session reads partition by owner, preserve request order and never probe u
       }) as SessionListPage).items.map((r) => r.id),
       [helper.id],
     );
-    assertEquals(
-      await rpc.dispatch("navigation.default", {
-        directory,
-        preferred: root.id,
-      }),
-      root.id,
-    );
+    const preferred = { directory, preferred: root.id };
+    // D103: "I need to be able to close them, and open them."
+    assertEquals(await rpc.dispatch("navigation.default", preferred), null);
+    await rpc.dispatch("sessions.opened", { sessionID: root.id, opened: true });
+    assertEquals(await rpc.dispatch("navigation.default", preferred), root.id);
     assertEquals(
       (await rpc.dispatch("session.messages", { sessionID: root.id }) as {
         sessionID: string;

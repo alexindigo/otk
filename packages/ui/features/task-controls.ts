@@ -19,7 +19,7 @@ export function createTaskControls(ports: {
   tasks(): readonly TaskRecord[];
   project?(): { sidecarId: string; directory: string };
   onEmpty(): boolean;
-  onOpen?(sessionID: string): boolean;
+  onOpen?(sessionID: string): boolean | Promise<boolean> | undefined;
 }) {
   return {
     run(
@@ -55,7 +55,7 @@ export function createTaskControls(ports: {
                 await model.taskReady(created.id, signal) &&
                 !signal.aborted &&
                 ports.model() === model && (created.sessions[0]
-                  ? ports.onOpen?.(created.sessions[0])
+                  ? await ports.onOpen?.(created.sessions[0])
                   : ports.onEmpty())
               ) {
                 if (!created.sessions[0]) {

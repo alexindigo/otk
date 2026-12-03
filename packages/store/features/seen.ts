@@ -26,6 +26,10 @@ export const seenMigrations: FeatureMigrations = {
   }, {
     version: 6,
     sql: "ALTER TABLE session_seen ADD COLUMN opened_at INTEGER;",
+  }, {
+    version: 7,
+    sql:
+      "CREATE TABLE session_open_upgrade (done INTEGER PRIMARY KEY CHECK(done=1)) STRICT;",
   }],
 };
 export interface SeenChange {
@@ -43,6 +47,26 @@ export class Seen extends MetadataChanges<SeenChange> {
   }
   constructor(readonly db: OtkDb, readonly now: () => number = Date.now) {
     super(db);
+  }
+  /** D103 startup upgrade, before the inbox reads its initial marks. */
+  upgradeOpened(user: string, anchors: () => readonly string[]): void {
+    if (
+      this.db.connection.prepare("SELECT 1 FROM session_open_upgrade").get()
+    ) {
+      return;
+    }
+    this.db.write(() => {
+      const first = this.db.connection.prepare(
+        "INSERT INTO session_open_upgrade VALUES(1) ON CONFLICT DO NOTHING RETURNING done",
+      ).get();
+      if (!first) return;
+      this.db.connection.prepare(
+        `INSERT INTO session_seen (user,session,time,opened)
+         SELECT ?,value,0,1 FROM json_each(?) WHERE true
+         ON CONFLICT(user,session) DO UPDATE SET opened=1
+         WHERE opened=0 AND open_generation=0`,
+      ).run(key(user), JSON.stringify(anchors()));
+    });
   }
   time(user: string, session: string): number {
     return Number(

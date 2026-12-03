@@ -361,7 +361,12 @@ Deno.test("keyed task membership authorizes an exact session before list admissi
   const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
   const saved = [task("task", ["a", "pending"])];
   const [a, pending] = fixtureEntries([entry("a"), entry("pending")], saved);
-  const input = { directory: "/p", entries: [a], inbox: inbox(saved) };
+  const meta = inbox(saved);
+  meta.entities = Object.fromEntries([a.id, pending.id].map((id) => [
+    entityKey("session", id),
+    { ...presentedEntity("session", id, "none"), opened: true as const },
+  ]));
+  const input = { directory: "/p", entries: [a], inbox: meta };
   tabs.update(input);
   tabs.select({ kind: "task", id: "task" });
   assertEquals(tabs.taskFor("pending"), undefined);
@@ -670,9 +675,10 @@ for (const followParent of [true, false]) {
         inbox: meta,
       });
       tabs.observeSelection(c.id);
-      assertEquals(tabs.crumbs().map((crumb) => crumb.id), [a.id, b.id, c.id]);
+      // D103: quiet, unopened ancestors retain their structural facts.
+      assertEquals(tabs.crumbs().map((crumb) => crumb.id), [c.id]);
       assertEquals(
-        tabs.crumbs().find((crumb) => crumb.id === b.id)?.external,
+        tabs.path().find((crumb) => crumb.id === b.id)?.external,
         true,
       );
       assertEquals(tabs.path().map((crumb) => crumb.id), [a.id, b.id, c.id]);
