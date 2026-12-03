@@ -73,5 +73,5 @@ test("menus.narrow-trail-items-start-at-the-row-edge", {
       )
     )
   ).toBeLessThanOrEqual(0.5);
-  await expectStartAligned(row);
+  await expectStartAligned(row, true);
 });

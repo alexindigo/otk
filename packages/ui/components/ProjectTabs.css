@@ -49,7 +49,9 @@
 }
 .otk-breadcrumb-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content);
+  /* The trail's intrinsic contribution is resolved before the flexible meter
+     track. Meter width can never take space away from navigation. */
+  grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr);
   container: otk-session-header / inline-size;
   min-height: var(--row-compact);
   padding: 0 var(--lane-gutter);
@@ -58,6 +60,7 @@
 }
 .otk-task-crumbs {
   display: grid;
+  grid-column: 2;
   grid-template-columns: minmax(0, 1fr);
 }
 .otk-crumb-primary:empty {
@@ -84,22 +87,16 @@
   white-space: nowrap;
 }
 .otk-context-fit {
+  grid-column: 3;
   justify-self: end;
   --meta-row-gap: var(--space-2);
 }
-/* Reserve room for the trail by yielding usage items as complete values. */
+/* On the narrow Discovered view give navigation the entire row. */
 @container otk-session-header (inline-size < 32em) {
+  .otk-breadcrumb-row[data-trail-kind=discovered] > .otk-task-crumbs {
+    grid-column-end: -1;
+  }
   .otk-breadcrumb-row[data-trail-kind=discovered] > .otk-context-fit {
-    display: none;
-  }
-}
-@container otk-session-header (inline-size < 23em) {
-  .otk-context-meter[data-tokens] .otk-usage-cost {
-    display: none;
-  }
-}
-@container otk-session-header (inline-size < 14em) {
-  .otk-context-meter {
     display: none;
   }
 }
