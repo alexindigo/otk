@@ -65,7 +65,7 @@ export interface PromptContext extends SessionPorts {
   settleDraft: PromptContext["change"];
   selection(): { start: number; end: number };
   caret(): number;
-  focus(): void;
+  focus(event: import("../keyboard/focus.ts").ComposerFocusEvent): void;
   focused(): boolean;
   nextSelection(draft?: Draft): PromptSelection;
   ready(): Promise<void>;

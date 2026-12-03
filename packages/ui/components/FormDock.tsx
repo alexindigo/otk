@@ -5,6 +5,7 @@ import {
   type Element as SolidElement,
   For,
   onCleanup,
+  onSettled,
   Show,
 } from "solid-js";
 import {
@@ -25,6 +26,7 @@ import { bindDirtyInput } from "../state/dirty-input.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import FormField from "./FormField.tsx";
 import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
+import type { TakeoverPorts } from "../registries/shell.ts";
 import "./QuestionDock.css" with { type: "text" };
 import "./FormDock.css" with { type: "text" };
 export default function FormDock(
@@ -38,6 +40,7 @@ export default function FormDock(
     onDirty?(dirty: boolean, text?: string): void;
     onDismiss?(): void;
     retention?: import("@otk/client").RequestLifetimes;
+    opened?: TakeoverPorts["opened"];
   },
 ): SolidElement {
   const form = createForm(props.request, solidState, props.retention);
@@ -48,6 +51,8 @@ export default function FormDock(
     [attempted, attempt] = createSignal(false);
   const message = () => form.state.declineFeedback ?? "";
   let alive = true;
+  let trigger: HTMLButtonElement | undefined;
+  onSettled(() => props.opened?.(() => trigger));
   const report = useOperationReporter();
   const derived = () => form.derive();
   bindDirtyInput(() => ({
@@ -126,6 +131,7 @@ export default function FormDock(
         hasContent={() => !pending()}
         layout={(decline) => (
           <Takeover
+            triggerRef={(button) => trigger = button}
             fold={{ binding: fold, name: "form" }}
             peek={() => (
               <p class="otk-question-peek">

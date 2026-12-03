@@ -17,7 +17,6 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import { focusControl } from "../../keyboard/focus.ts";
 import EditorPlaceholder from "../EditorPlaceholder.tsx";
 import ScrollRegion from "../ScrollRegion.tsx";
 import { acquireViewport } from "../viewport.ts";
@@ -41,6 +40,7 @@ type Props = {
   onPaste(event: ClipboardEvent): void;
   onKeyDown(event: KeyboardEvent): void;
   onBlur(): void;
+  onRepaint(previous: HTMLElement, apply: () => void): void;
 };
 
 const run = "[data-prompt-run]";
@@ -70,9 +70,7 @@ const ordered = (start: number, end: number): DraftSelection => ({
 export default function PromptText(props: Props): View {
   const [surface, replaceSurface] = createSignal(1);
   const [view, setView] = createSignal<HTMLDivElement>();
-  const [placement, place] = createSignal<
-    { range: DraftSelection; refocus: boolean }
-  >();
+  const [placement, place] = createSignal<DraftSelection>();
   const [preedit, setPreedit] = createSignal<{
     draft: Draft;
     range: DraftSelection;
@@ -136,19 +134,18 @@ export default function PromptText(props: Props): View {
     }
     return [el, el.childNodes.length];
   };
-  const select = (range: DraftSelection, refocus = false) => {
+  const select = (range: DraftSelection) => {
     remembered = range;
     props.caret(range.end);
-    place({ range, refocus });
+    place(range);
   };
   createEffect(
     () => ({ el: view(), target: placement(), model: props.value }),
     ({ el, target }) => {
       if (!el?.isConnected || !target || preedit()) return;
-      if (target.refocus && !focusControl(el, { preventScroll: true })) return;
       if (el.ownerDocument.activeElement !== el) return;
-      const start = locate(el, target.range.start),
-        end = locate(el, target.range.end);
+      const start = locate(el, target.start),
+        end = locate(el, target.end);
       el.ownerDocument.getSelection()?.setBaseAndExtent(...start, ...end);
       const caret = el.ownerDocument.createRange();
       caret.setStart(...end);
@@ -180,7 +177,9 @@ export default function PromptText(props: Props): View {
     select(props.edit(edit, before));
   const repaint = (range: DraftSelection) => {
     const el = view();
-    select(range, !!el && el.ownerDocument.activeElement === el);
+    if (el) props.onRepaint(el, () => select({ ...range }));
+    remembered = range;
+    props.caret(range.end);
     replaceSurface((key) => key + 1);
   };
   const replace = (range: DraftSelection, text: string) =>

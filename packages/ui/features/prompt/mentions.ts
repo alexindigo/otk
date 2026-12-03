@@ -70,7 +70,7 @@ export function registerMentionsPrompt(prompt: PromptRegistry): void {
               }).catch(ctx.fail);
             }
           }
-          ctx.focus();
+          ctx.focus("pick");
         },
       },
     }),

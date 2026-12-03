@@ -232,6 +232,7 @@ export function bindComposerFooter(
     onFiles(files: File[]) {
       void ctx.acceptFiles(files).catch(ctx.fail);
     },
+    onClose: () => ctx.focus("attach-closed"),
   } satisfies NonNullable<ComponentProps<typeof ControlsGroup>["attach"]>;
 
   const report = useOperationReporter();
@@ -352,7 +353,7 @@ export function bindComposerFooter(
         onClose: () => owner?.closePicker("mode"),
         onChoose: (value: string) => owner?.chooseAgent(value),
         onRetry: retryAgents,
-        onFocusInput: ctx.focus,
+        onFocusInput: () => ctx.focus("pick"),
       },
       agent: {
         get provider() {
@@ -395,7 +396,7 @@ export function bindComposerFooter(
           void owner?.toggleFavourite(model).catch(ctx.fail);
         },
         onRetry: retryModels,
-        onFocusInput: ctx.focus,
+        onFocusInput: () => ctx.focus("pick"),
       },
       get effort() {
         if (!owner || !effortVisible()) return;
@@ -447,7 +448,7 @@ export function bindComposerFooter(
           onClose: () => owner.closePicker("effort"),
           onChoose: owner.chooseVariant,
           onRetry: retryModels,
-          onFocusInput: ctx.focus,
+          onFocusInput: () => ctx.focus("pick"),
         };
       },
       get owner() {

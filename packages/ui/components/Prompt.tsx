@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { focusControl } from "../keyboard/focus.ts";
+import type { ComposerFocusEvent } from "../keyboard/focus.ts";
 import "./Prompt.css" with { type: "text" };
 import PromptText, { type PromptTextControl } from "./prompt/PromptText.tsx";
 import PromptPill from "./prompt/PromptPill.tsx";
@@ -82,14 +82,23 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   const ports = useCommandPorts();
   const keyboard = ports.keyboard ??
     createKeyboard(ports.commands, (error) => ctx.fail(error));
-  onSettled(() =>
-    ports.keyboard?.focusHome(() =>
-      !editable() || props.value.editor || !text?.root() ? undefined : {
-        element: text.root()!,
-        toEnd: () => text?.select(draftCaret(props.value.input.length)),
-      }
-    )
-  );
+  const focusOwner = keyboard.focusOwner;
+  const home = () => {
+    const element = text?.root();
+    if (!editable() || props.value.editor || !element?.isContentEditable) {
+      return;
+    }
+    return {
+      element,
+      toEnd: () => text?.select(draftCaret(props.value.input.length)),
+    };
+  };
+  const focus = (event: ComposerFocusEvent) => focusOwner.composer(event, home);
+  onSettled(() => {
+    const release = focusOwner.home(home);
+    focus("ready");
+    return release;
+  });
   const hints = commandHints({ commands: ports.commands, keyboard });
   const submitTitle = () => {
     const newline = hints.keys("prompt.newline");
@@ -142,9 +151,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     active: () => active,
     collapsed,
     selection,
-    focus: () => {
-      if (!props.suspended) focusControl(text?.root());
-    },
+    focus,
     focused: () =>
       editable() && !text?.composing() &&
       document.activeElement === text?.root() &&
@@ -191,14 +198,9 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     }
   };
   const completion = createCompletion(ctx, features);
-  // The input owns its focus port. Resume only when the replacing surface has
-  // released focus, preserving a reader's newer focus elsewhere in the shell.
-  createEffect(editable, (ready, previous) => {
-    if (
-      previous === false && ready && document.activeElement === document.body
-    ) {
-      ctx.focus();
-    }
+  const focusReady = createMemo(() => editable() && !props.value.editor);
+  createEffect(focusReady, (ready, previouslyReady) => {
+    if (ready && previouslyReady === false) focus("ready");
   });
   const facts = (draft: PromptProps["value"]) => ({
     active,
@@ -304,7 +306,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     title: "Focus prompt",
     category: "Prompt",
     enabled: editable,
-    run: () => ctx.focus(),
+    run: () => ctx.focus("explicit"),
   });
   ownedCommand(ports, {
     id: "prompt.submit",
@@ -487,6 +489,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
                 }
               }}
               onBlur={primary.cancelEnter}
+              onRepaint={focusOwner.repaint}
               onKeyDown={(event) => {
                 if (!editable()) return;
                 if (completion.key?.(event)) return;
@@ -577,10 +580,11 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             if (props.suspended) return;
             if (collapsed()) {
               props.onJoin?.();
-              queueMicrotask(() => {
-                if (active && editable()) ctx.focus();
-              });
-            } else void activate("button");
+              focus("join");
+            } else {
+              focus("send");
+              void activate("button");
+            }
           },
         }}
       />

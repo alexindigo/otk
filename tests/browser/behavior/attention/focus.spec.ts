@@ -36,6 +36,8 @@ test(
     );
     await promptBox(page).press("Enter");
     const active = page.locator(panel), action = page.locator(primary);
+    await expect(page.locator(".otk-question-dock .otk-takeover-collapse"))
+      .toBeFocused();
     await active.locator("textarea").fill("My own output");
     await page.keyboard.press("Enter");
     await expect(action).toBeFocused();
