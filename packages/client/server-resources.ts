@@ -326,6 +326,7 @@ export function createServerResources(o: {
   diagnostic?: (error: unknown) => void;
   reportOperation?: OperationReportPort;
   layoutStorage?: Parameters<typeof createShellLayout>[0]["storage"];
+  approvalStorage?: Storage | null;
   openExecutionSettings?(
     target: ProjectSelection & { projectID: string },
   ): void | Promise<void>;
@@ -660,8 +661,9 @@ export function createServerResources(o: {
     live();
     let model = approvalModels.get(id);
     if (!model) {
+      const connection = sidecars.connection(id);
       model = createApprovals(
-        sidecars.connection(id).rpc,
+        connection.rpc,
         (sessionID) => entry(id, sessionID),
         factory,
         (sessionID, cause, retry) =>
@@ -676,6 +678,21 @@ export function createServerResources(o: {
               run: retry,
             },
           })),
+        o.approvalStorage === undefined ? undefined : {
+          storage: o.approvalStorage,
+          key: `otk.pending-approvals.v1:${connection.base.href}`,
+          clientID: connection.requests.clientID,
+          principal: () => connection.principal,
+          intent: () => connection.rpc.intent(),
+          failed: (sessionID, cause) =>
+            o.reportOperation?.(operationFailure(cause, {
+              facts: {
+                action: "permission.auto",
+                actionLabel: "Saving auto-approve",
+                target: { sidecarId: id, sessionID },
+              },
+            })),
+        },
       );
       approvalModels.set(id, model);
     }

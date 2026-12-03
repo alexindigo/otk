@@ -13,6 +13,11 @@ import {
   type ShellLayoutField,
 } from "@otk/protocol";
 import { RequestFailure } from "./failures.ts";
+import {
+  advanceIntent,
+  type IntentFlight,
+  publishIntent,
+} from "./publish-intent.ts";
 import type { ClientIntent, RequestOptions } from "./requests.ts";
 import { createState, type StateFactory } from "./state.ts";
 
@@ -28,7 +33,7 @@ type Choice = DurableChoice & {
   started?: true;
   done?: PromiseWithResolvers<void>;
 };
-type Pair = { flight: Choice; queued?: Choice };
+type Pair = IntentFlight<Choice>;
 type Failed = { value: Value; cause: unknown; order: number };
 
 interface ShellLayoutOwner {
@@ -264,10 +269,10 @@ export function createShellLayout(o: {
 
   function advance(field: ShellLayoutField, pair: Pair) {
     pair.flight.done?.resolve();
-    if (pair.queued) {
-      pair.queued.revision = revision(field);
-      pending.set(field, { flight: pair.queued });
-    } else pending.delete(field);
+    advanceIntent(pending, field, pair, (key, choice) => {
+      choice.revision = revision(key);
+      return choice;
+    });
   }
 
   function pump() {
@@ -354,26 +359,28 @@ export function createShellLayout(o: {
     values: [ShellLayoutField, Value][],
     published?: () => void,
   ): Promise<void> {
-    const settled = values.map(([field, value]) => {
+    const choices = values.map(([field, value]) => {
       const done = Promise.withResolvers<void>();
-      const choice = { value, intent: o.intent(), at: Date.now(), done };
-      const pair = pending.get(field);
+      const choice: Choice & { done: PromiseWithResolvers<void> } = {
+        value,
+        intent: o.intent(),
+        at: Date.now(),
+        done,
+      };
       failed.delete(field);
-      if (pair) {
-        pair.queued?.done?.resolve();
-        pair.queued = choice;
-      } else {pending.set(field, {
-          flight: { ...choice, revision: revision(field) },
-        });}
-      return done.promise;
+      return [field, choice] as const;
     });
-    if (settled.length) {
-      remember();
-      publish();
-      published?.();
-      pump();
-    }
-    return Promise.all(settled).then(() => {});
+    publishIntent(pending, choices, {
+      admit: (field, choice) => ({ ...choice, revision: revision(field) }),
+      supersede: (choice) => choice.done?.resolve(),
+      remember,
+      publish,
+      published,
+      pump,
+    });
+    return Promise.all(choices.map(([, choice]) => choice.done.promise)).then(
+      () => {},
+    );
   }
 
   const owner = {

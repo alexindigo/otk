@@ -257,12 +257,12 @@ export function bindComposerFooter(
     recovery: "Try toggling the terminal box again",
   });
 
-  const decision = () => ctx.approvals?.decision(ctx.sessionID());
-  const policyOn = () => decision()?.enabled === true;
   const approvalTarget = () => {
     const target = ctx.approvalTarget?.();
     return target?.sessionID === ctx.sessionID() ? undefined : target;
   };
+  const approvalPolicy = () =>
+    ctx.approvals?.policy(approvalTarget()?.sessionID ?? ctx.sessionID());
   const modeLabel = () =>
     selectionLabel(
       selection().agent.name ?? selection().agent.value,
@@ -289,14 +289,13 @@ export function bindComposerFooter(
         ) return;
         return {
           get on() {
-            return policyOn();
+            return approvalPolicy()?.on ?? false;
           },
           get selected() {
-            return decision()?.scope !== "session"
-              ? "project" as const
-              : policyOn()
-              ? "auto" as const
-              : "ask" as const;
+            return approvalPolicy()?.selected ?? null;
+          },
+          get requested() {
+            return approvalPolicy()?.requested;
           },
           get scope() {
             const title = approvalTarget()?.title;
