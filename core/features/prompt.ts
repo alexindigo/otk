@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import type { PromptInput } from "@otk/protocol";
+import { ascendingID, type PromptInput } from "@otk/protocol";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { promptParts } from "./prompt-parts.ts";
+import { recoverPrompt } from "./prompt-recovery.ts";
 import {
   capability,
   sessionEffect,
@@ -24,9 +25,14 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
     legacyCapability: "prompt",
     execution: {
       ...nativeExecution(
-        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+        (p: PromptInput) => ({
+          sessionID: p.sessionID,
+          resource: p.messageID ?? ascendingID("msg"),
+        }),
         sent,
       ),
+      recover: recoverPrompt,
+      reconcileUnknown: true,
       checkpoint: (receipt) =>
         receipt.kind === promptSelectionReceipt.kind
           ? promptSelectionReceipt.validate(receipt)
@@ -73,8 +79,11 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
         ? await ctx.prepareSessionTarget(input.sessionID, ctx.execution)
         : ctx.sessionTarget(input.sessionID);
       const port = capability(target, "prompt");
+      const owner = target.sessionAdmission?.instanceID;
+      if (owner) ctx.execution?.pinInstance?.(owner);
+      const messageID = ctx.execution?.resourceID ?? input.messageID;
       return sessionEffect(ctx, target, input.sessionID, async (operation) => {
-        return await port.prompt(input, operation) ?? null;
+        return await port.prompt({ ...input, messageID }, operation) ?? null;
       }, sent);
     },
   });

@@ -125,10 +125,13 @@ test("capability effects use the owner rather than the registered default port",
         ) && line.includes("shell.terminate")
       ),
     );
+    // Even older clients that omit the ID get a durable identity for recovery.
+    const submitted = (trace[0] as [string, { messageID: string }])[1];
+    assert(/^msg_[a-zA-Z0-9]{20,40}$/.test(submitted.messageID));
     assertEquals(trace, [
       ["prompt", {
         ...prompt,
-        messageID: undefined,
+        messageID: submitted.messageID,
         agent: undefined,
         variant: undefined,
       }],

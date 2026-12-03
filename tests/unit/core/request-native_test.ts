@@ -375,13 +375,7 @@ test("every native feature fences its backend effect, checkpoints only metadata 
       );
       await coordinator.idle();
       assertEquals(calls.get(counter), before + 1, method);
-      assertEquals(
-        events.some((event) =>
-          event.t === "request.result" && !event.outcome.ok
-        ),
-        false,
-        method,
-      );
+      assertUncertainEvents(method, events);
       await coordinator.stop();
       coordinator = new RequestCoordinator({
         registry,
@@ -400,13 +394,7 @@ test("every native feature fences its backend effect, checkpoints only metadata 
         before + 1,
         `${method} must never resend a fenced uncertain effect`,
       );
-      assertEquals(
-        events.some((event) =>
-          event.t === "request.result" && !event.outcome.ok
-        ),
-        false,
-        method,
-      );
+      assertUncertainEvents(method, events);
     }
   } finally {
     await coordinator.stop();
@@ -414,3 +402,18 @@ test("every native feature fences its backend effect, checkpoints only metadata 
     db.close();
   }
 });
+
+function assertUncertainEvents(method: string, events: RequestEvent[]): void {
+  if (method === "session.prompt") {
+    const result = events.at(-1);
+    assert(result?.t === "request.result" && !result.outcome.ok, method);
+    assertEquals(result.outcome.error.facts?.outcome, "unknown");
+    assertEquals(result.outcome.error.retry, "none");
+  } else {
+    assertEquals(
+      events.some((event) => event.t === "request.result" && !event.outcome.ok),
+      false,
+      method,
+    );
+  }
+}

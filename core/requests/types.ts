@@ -10,6 +10,7 @@ import type { RpcContext } from "../ws/registry.ts";
 export interface RequestExecution extends OperationContext {
   readonly principal?: string;
   readonly instanceID?: string;
+  readonly resourceID?: string;
   /** Persist the selected owner before native preparation or dispatch. */
   pinInstance?(instanceID: string): void;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;
@@ -24,6 +25,8 @@ export interface RpcExecutionPolicy<P, R> {
   kind: "read" | "local" | "prepared-local" | "native" | "lease";
   /** Feature-owned semantic ordering through readiness; independent intents omit it. */
   ordering?: "target";
+  /** The feature can resolve a lost effect response by native identity. */
+  reconcileUnknown?: boolean;
   /** A settled watch can retain an explicitly releasable operation lifetime. */
   lifetime?: "request";
   scope(

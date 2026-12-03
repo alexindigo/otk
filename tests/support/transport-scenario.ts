@@ -2,7 +2,11 @@
 import { serve } from "./http.ts";
 import { resources } from "./resources.ts";
 import { FreezeProxy } from "./freeze-proxy.ts";
-import { type BrowserNative, browserScenarioPath } from "./browser-native.ts";
+import {
+  type BrowserNative,
+  browserNativeID,
+  browserScenarioPath,
+} from "./browser-native.ts";
 import type { Profile } from "./fixture-control.ts";
 
 const heartbeat = new TextEncoder().encode(": fixture heartbeat\n\n");
@@ -85,12 +89,28 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       "transport-errors-late",
       "transport-enrichment",
       "transport-stall",
+      "transport-parked-send",
     ].includes(profile))
     ? serve(
       { hostname: "127.0.0.1", port: 0, onListen() {} },
       async (request) => {
         const actual = new URL(request.url), url = new URL(request.url);
         url.pathname = browserScenarioPath(oc, url.pathname, request.method);
+        if (
+          profile === "transport-parked-send" && holding && !entered &&
+          request.method === "GET" && sessionID &&
+          url.pathname === `/session/${browserNativeID(sessionID)}`
+        ) {
+          entered = true;
+          reads++;
+          await held.promise;
+          // The downstream pair was closed before releasing this handler.
+          if (request.signal.aborted) {
+            return new Response(null, {
+              status: 503,
+            });
+          }
+        }
         if (
           profile === "transport-deleted-seen" && holding && !entered &&
           request.method === "GET" &&
@@ -303,9 +323,12 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
   }
   // Put the heartbeat source upstream of the fault, not between the fault
   // and the watchdog. Both native and fixture bytes stop at the same socket.
-  const freeze = ["transport-freeze", "transport-reconnect"].includes(profile)
-    ? new FreezeProxy(proxy?.addr.port ?? oc.port)
-    : undefined;
+  const upstream = proxy?.addr.port ?? oc.port;
+  const freeze =
+    ["transport-freeze", "transport-reconnect", "transport-parked-send"]
+        .includes(profile)
+      ? new FreezeProxy(upstream)
+      : undefined;
   const port = freeze?.port ?? proxy?.addr.port;
   return {
     port,
@@ -350,7 +373,10 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       } else {
         if (!freeze) throw new Error("Scenario does not own a freeze proxy");
         if (action === "freeze") freeze.freeze();
-        else freeze.thaw();
+        else if (profile === "transport-parked-send") {
+          release();
+          freeze.retarget(upstream);
+        } else freeze.thaw();
       }
     },
     release,
@@ -358,6 +384,12 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       await freeze?.stop();
     },
     disconnect() {
+      if (profile === "transport-parked-send" && freeze) {
+        if (!holding || !entered) throw new Error("Metadata GET was not held");
+        // Refuse fresh connections too: a V1 automatic HTTP retry must not race the outage.
+        freeze.retarget(undefined);
+        return;
+      }
       if (profile !== "transport-reconnect" || !freeze) {
         throw new Error("Scenario does not own a controlled disconnect");
       }
