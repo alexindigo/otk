@@ -633,6 +633,57 @@ function fixture(
   };
 }
 
+for (const reopen of ["Open", "Retry"]) {
+  Deno.test(`session destination lookup: ${reopen} starts fresh after failure and active Opens share`, async () => {
+    const f = fixture("");
+    const target = { sidecarId: "remote", sessionID: "tstv1-reopen" };
+    const held = [
+      Promise.withResolvers<TaskDestination>(),
+      Promise.withResolvers<TaskDestination>(),
+    ];
+    const rpc = f.resources.sidecars.connection(target.sidecarId).rpc;
+    const call = rpc.call.bind(rpc);
+    let count = 0;
+    rpc.call = <M extends RpcMethod>(
+      method: M,
+      params: RpcParams<M>,
+      options?: client.RequestOptions,
+    ): Promise<RpcResult<M>> => {
+      if (method !== "tasks.destination") return call(method, params, options);
+      return held[count++].promise as Promise<RpcResult<M>>;
+    };
+    try {
+      const first = f.navigation.openSessionInTask(target);
+      const joined = f.navigation.openSessionInTask(target);
+      assertEquals(count, 1);
+      assertEquals(f.navigation.destinationLoad()?.phase, "loading");
+      held[0].reject(new Error("First destination failed"));
+      assertEquals(await Promise.all([first, joined]), [false, false]);
+      assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
+      const history = f.navigation.state.history.at;
+      if (reopen === "Retry") f.navigation.retryDestination();
+      const next = f.navigation.openSessionInTask(target);
+      assertEquals(count, 2);
+      assertEquals(f.navigation.destinationLoad()?.phase, "loading");
+      assertEquals(f.navigation.state.history.at, history);
+      const hierarchy = projectSessionHierarchy(
+        [shellEntry(target.sessionID)],
+        [],
+      );
+      held[1].resolve({
+        directory: "/p",
+        hierarchy: hierarchy.get(target.sessionID)!,
+        deleted: false,
+      });
+      assertEquals(await next, true);
+      assertEquals(f.session.state.selection?.sessionID, target.sessionID);
+      assertEquals(f.navigation.destinationLoad(), undefined);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
 Deno.test("failed project default retries on welcome without a new navigation intent", async () => {
   const f = fixture(), held = Promise.withResolvers<string | undefined>();
   let reads = 0;

@@ -235,12 +235,12 @@ export function createShellNavigation(o: {
   let capturedDestination: TaskDestination | undefined;
   let attentionIntent: boolean | undefined;
   let behindSettings: { entry: NavigationEntry; cause: RouteCause } | undefined;
+  let failedRoute: { target: Selection; cause: RouteCause } | undefined;
   let pendingRoute: {
     target: Selection;
     cause: RouteCause;
     at: number;
     connection?: number;
-    failed?: boolean;
     helperOpenPublished?: true;
     destination?: TaskDestination;
     completion: PromiseWithResolvers<boolean>;
@@ -256,6 +256,7 @@ export function createShellNavigation(o: {
     const at = ++revision;
     if (!keepWaiting) taskNavigation.selectWaiting();
     behindSettings = undefined;
+    failedRoute = undefined;
     if (pendingRoute) {
       pendingRoute.completion.resolve(false);
       pendingRoute = undefined;
@@ -800,15 +801,17 @@ export function createShellNavigation(o: {
     const connection = resources.server(id)?.connectionVersion ?? 0;
     if (attempt.connection === connection) return;
     attempt.connection = connection;
-    if (attempt.failed && store.state.destinationLoad) {
-      resumeDestination();
-    }
-    attempt.failed = false;
     const rpc = resources.sidecars.connection(id).rpc;
     const current = () =>
       pendingRoute === attempt && attempt.at === revision &&
       resources.connected(id) &&
       (resources.server(id)?.connectionVersion ?? 0) === connection;
+    const retire = () => {
+      pendingRoute = undefined;
+      failedRoute = { target, cause };
+      finishDestination(true);
+      attempt.completion.resolve(false);
+    };
     void (async () => {
       const destination = attempt.destination ??
         (cause === "restore"
@@ -820,9 +823,7 @@ export function createShellNavigation(o: {
         !destination && cause === "explicit" &&
         !resources.entry(id, target.sessionID)
       ) {
-        attempt.failed = true;
-        finishDestination(true);
-        attempt.completion.resolve(false);
+        retire();
         return;
       }
       const { task, deleted } = sessionDestination(target, destination);
@@ -854,9 +855,7 @@ export function createShellNavigation(o: {
       attempt.completion.resolve(true);
     })().catch((error) => {
       if (!current()) return;
-      attempt.failed = true;
-      finishDestination(true);
-      attempt.completion.resolve(false);
+      retire();
       fail(error);
     });
   }
@@ -875,8 +874,12 @@ export function createShellNavigation(o: {
     // The URL can already name this session after a restore or history move.
     // Suppress the duplicate history entry, not the user's Open intent.
     // Join a pending explicit open of this same URL instead of restarting it.
-    if (explicit && at === revision && pendingRoute?.cause !== "explicit") {
+    const active = pendingRoute;
+    const joined = active?.cause === "explicit" && active.at === revision &&
+      hashFor(active.target) === hashFor(selection);
+    if (explicit && at === revision && !joined) {
       advanceIntent();
+      clearError();
       store.update((draft) => {
         draft.pendingSelection = selection;
       });
@@ -898,7 +901,13 @@ export function createShellNavigation(o: {
   // Completion is available to remote-dependent callers; publication is local.
   const openSessionInTask = async (target: Selection): Promise<boolean> => {
     if (!navigate(target, undefined, true)) return false;
-    if (pendingRoute) return await pendingRoute.completion.promise;
+    const attempt = pendingRoute;
+    if (
+      attempt?.at === revision &&
+      hashFor(attempt.target) === hashFor(actions.family(target))
+    ) {
+      return await attempt.completion.promise;
+    }
     const selected = session.state.selection;
     return selected?.sidecarId === target.sidecarId &&
       selected.sessionID === target.sessionID;
@@ -1513,9 +1522,12 @@ export function createShellNavigation(o: {
       if (pendingTask) {
         delete pendingTask.connection;
         resolveTask(pendingTask);
-      } else if (pendingRoute?.failed) {
-        delete pendingRoute.connection;
-        resolveSessionRoute(pendingRoute);
+      } else if (failedRoute) {
+        const { target, cause } = failedRoute;
+        failedRoute = undefined;
+        clearError();
+        resumeDestination();
+        void admitSessionRoute(target, cause);
       } else if (resolution?.outcome === "failed") {
         resolution = undefined;
         resolveProject();
@@ -1654,7 +1666,7 @@ export function createShellNavigation(o: {
     },
     showSettings() {
       const entry = navigation.current(),
-        cause = pendingRoute?.cause ?? "default";
+        cause = pendingRoute?.cause ?? failedRoute?.cause ?? "default";
       const resume = store.state.destinationLoad && entry && { entry, cause };
       advanceIntent(true);
       behindSettings = resume;
