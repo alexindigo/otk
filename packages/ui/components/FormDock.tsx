@@ -8,30 +8,49 @@ import {
   onSettled,
   Show,
 } from "solid-js";
-import {
-  createForm,
-  createPrimaryAction,
-  forgetForm,
+import { createPrimaryAction, requestRefusal } from "@otk/client";
+import type {
+  FormController,
   requestDisclosureIdentity,
-  requestRefusal,
+  RequestResponse,
 } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import type { FormAnswer, FormRequest } from "@otk/protocol";
-import { solidState } from "../state/binding.ts";
 import Takeover from "./surface/Takeover.tsx";
 import Disclosure, { useDisclosure } from "./Disclosure.tsx";
 import RequestDismiss from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
-import { bindRequestResponse } from "./request-response.ts";
 import FormField from "./FormField.tsx";
 import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
 import type { TakeoverPorts } from "../registries/shell.ts";
 import "./QuestionDock.css" with { type: "text" };
 import "./FormDock.css" with { type: "text" };
+
+export interface FormDockInputs {
+  form: Readonly<
+    Pick<
+      FormController,
+      | "state"
+      | "derive"
+      | "review"
+      | "set"
+      | "text"
+      | "pick"
+      | "customText"
+      | "addCustom"
+      | "reveal"
+      | "setDeclineFeedback"
+    >
+  >;
+  identity: ReturnType<typeof requestDisclosureIdentity>;
+  response?: RequestResponse;
+  onSettled(): void;
+}
+
 export default function FormDock(
-  props: {
+  props: FormDockInputs & {
     request: FormRequest;
     entities?: import("@otk/client").EntityStateStore;
     connected?: boolean;
@@ -40,19 +59,14 @@ export default function FormDock(
     onCancel(message?: string): Promise<void>;
     onDirty?(dirty: boolean, text?: string): void;
     onDismiss?(): void;
-    retention?: import("@otk/client").RequestLifetimes;
     opened?: TakeoverPorts["opened"];
   },
 ): SolidElement {
-  const form = createForm(props.request, solidState, props.retention);
-  const identity = () =>
-    requestDisclosureIdentity(props.retention?.server, "form", props.request);
+  const form = props.form;
+  const identity = () => props.identity;
   const fold = useDisclosure("takeover", identity);
   const [attempted, attempt] = createSignal(false);
-  const response = bindRequestResponse(
-    () => props.retention?.get("form", props.request.id)?.response,
-    (listener) => props.retention?.subscribe(listener) ?? (() => {}),
-  );
+  const response = () => props.response;
   const pending = () => response()?.state === "sending";
   const feedbackPending = {
     kind: "pending",
@@ -84,7 +98,7 @@ export default function FormDock(
     try {
       if (cancel) await props.onCancel(feedback);
       else await props.onReply(derived().answer);
-      forgetForm(props.request.id);
+      props.onSettled();
       if (alive) props.onDirty?.(false);
     } catch (cause) {
       if (response()?.state === "refused") return;

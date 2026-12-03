@@ -16,69 +16,30 @@ export function registerQuestionDock(docks: DockRegistry): void {
     render: (inputs) => inputs.questions,
   });
 }
-import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, onSettled, Show } from "solid-js";
 import type { QuestionRequest } from "@otk/protocol";
-import { createQuestionForm, requestDisclosureIdentity } from "@otk/client";
+import type {
+  QuestionForm,
+  QuestionResponse,
+  requestDisclosureIdentity,
+} from "@otk/client";
 import { useDisclosure } from "./Disclosure.tsx";
-import { solidState } from "../state/binding.ts";
 import RequestDismiss, { NativeQuestionDismiss } from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
-import { useSessionPorts } from "../registries/session.tsx";
-import type {
-  SurfaceRegistry,
-  TakeoverDefinition,
-  TakeoverPorts,
-} from "../registries/shell.ts";
-export function registerQuestionTakeover(
-  registry: SurfaceRegistry<TakeoverDefinition>,
-): void {
-  registry.register({
-    id: "questions",
-    capability: "questions",
-    component: QuestionTakeover,
-    active: (session) => session.questions().length > 0,
-  });
-}
-function QuestionTakeover(
-  props: TakeoverPorts = {},
-) {
-  const session = useSessionPorts(), { commands } = useCommandPorts();
-  const request = () => session.questions()[0];
-  return (
-    <QuestionDock
-      notice={props.notice}
-      focusNotice={props.focusNotice}
-      opened={props.opened}
-      request={request()}
-      where={request()
-        ? session.location?.(request()!.sessionID) ??
-          session.entry(request()!.sessionID)?.title
-        : undefined}
-      childTitle={request()?.sessionID !== session.sessionID()
-        ? session.entry(request()?.sessionID ?? "")?.title
-        : undefined}
-      onDirty={(value, input) => session.dirty("questions", value, input)}
-      onDismiss={session.requests && (() => {
-        const current = request();
-        if (!current) return;
-        session.requests!.dismiss("question", current.id);
-      })}
-      onReply={(requestID, answers) =>
-        session.replyQuestion?.({ requestID, answers }) ??
-          commands.run("question.reply", {
-            requestID,
-            ...(answers ? { answers } : {}),
-          })}
-    />
-  );
-}
+import type { TakeoverPorts } from "../registries/shell.ts";
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
+export interface QuestionDockInputs {
+  form: Omit<QuestionForm, "subscribe" | "moveOwnAnswers">;
+  identity: ReturnType<typeof requestDisclosureIdentity>;
+  response?: QuestionResponse;
+  connected?: boolean;
+}
 /**
  * View of one question request. All answer logic lives in `createQuestionForm`;
  * this renders its state and forwards intents. Focus stays at the UI edge.
  */
-function Request(
-  props: {
+export default function QuestionDock(
+  props: QuestionDockInputs & {
     request: QuestionRequest;
     notice?: () => import("solid-js").Element;
     focusNotice?(): void;
@@ -89,36 +50,16 @@ function Request(
     onDismiss?(): void;
     onDirty(value: boolean, input?: string): void;
   },
-) {
-  const session = useSessionPorts();
-  const form = session.requests?.questionForm(props.request, solidState) ??
-    createQuestionForm(props.request, solidState);
+): import("solid-js").Element {
+  const form = props.form;
   bindDirtyInput(() => ({
     dirty: form.state.drafts.some((draft) =>
       !!draft.own || draft.ownChosen || draft.picked.length > 0
     ),
     text: form.answers().map((answer) => answer.join(", ")).join("\n"),
   }), (dirty, text) => props.onDirty(dirty, text));
-  const fold = useDisclosure(
-    "takeover",
-    () =>
-      requestDisclosureIdentity(
-        session.requests?.server,
-        "question",
-        props.request,
-      ),
-  );
-  const [responseRevision, setResponseRevision] = createSignal(0);
-  onSettled(() => {
-    const invalidate = () => setResponseRevision((value) => value + 1);
-    const release = session.observeQuestionResponse?.(invalidate);
-    invalidate();
-    return release;
-  });
-  const response = () => {
-    responseRevision();
-    return session.questionResponse?.(props.request.id);
-  };
+  const fold = useDisclosure("takeover", () => props.identity);
+  const response = () => props.response;
   const pending = () => response()?.state === "sending";
   const feedback = () => {
     const state = response();
@@ -186,7 +127,7 @@ function Request(
     run: () => {
       if (
         document.activeElement instanceof HTMLTextAreaElement &&
-        session?.connected?.() !== false
+        props.connected !== false
       ) {
         focusCurrent(true);
       } else if (props.onDismiss) props.onDismiss();
@@ -207,7 +148,7 @@ function Request(
     unavailable: () =>
       !alive
         ? "Question is no longer active"
-        : session?.connected?.() === false
+        : props.connected === false
         ? "Reconnect to answer"
         : undefined,
     pending,
@@ -447,36 +388,5 @@ function Request(
         </Show>
       </Takeover>
     </section>
-  );
-}
-export default function QuestionDock(
-  props: {
-    request?: QuestionRequest;
-    notice?: () => import("solid-js").Element;
-    focusNotice?(): void;
-    opened?: TakeoverPorts["opened"];
-    childTitle?: string;
-    where?: string;
-    onReply(id: string, answers?: string[][]): Promise<void>;
-    onDismiss?(): void;
-    onDirty(value: boolean, input?: string): void;
-  },
-): import("solid-js").Element {
-  return (
-    <For each={props.request ? [props.request] : []} keyed={(q) => q.id}>
-      {(q) => (
-        <Request
-          notice={props.notice}
-          focusNotice={props.focusNotice}
-          opened={props.opened}
-          request={q()}
-          childTitle={props.childTitle}
-          where={props.where}
-          onReply={props.onReply}
-          onDismiss={props.onDismiss}
-          onDirty={props.onDirty}
-        />
-      )}
-    </For>
   );
 }

@@ -13,8 +13,10 @@ import {
   type SessionPorts,
   SessionProvider,
 } from "../../registries/session.tsx";
-import { registerQuestionTakeover } from "../../components/QuestionDock.tsx";
-import { registerPermissionTakeover } from "../../components/PermissionDock.tsx";
+import {
+  registerPermissionTakeover,
+  registerQuestionTakeover,
+} from "../../features/request-docks.tsx";
 import { registerFormTakeover } from "../../features/forms.tsx";
 import ComposerTakeovers from "../../components/ComposerTakeovers.tsx";
 import "./request-lifetime.css" with { type: "text" };
