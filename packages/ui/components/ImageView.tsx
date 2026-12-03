@@ -40,7 +40,7 @@ export default function ImageView(
         <ImageAction
           class="otk-image-zoom-button"
           label="Fit"
-          on={zoom.state.scale === null}
+          selected={zoom.state.scale === null}
           description="Fit - fit the image in the preview."
           run={() => zoom.size(null)}
         >
@@ -73,7 +73,7 @@ export default function ImageView(
         <ImageAction
           class="otk-image-zoom-button"
           label="Actual size"
-          on={zoom.state.scale === 1}
+          selected={zoom.state.scale === 1}
           description="Actual size - show the image at 100%."
           enabled={zoom.ready}
           run={() => zoom.size(1)}

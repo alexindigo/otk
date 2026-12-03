@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import { createDrafts } from "../drafts.ts";
+import { createDraftImages, type DraftImage } from "../draft-images.ts";
+
+const part = {
+  kind: "file",
+  source: "upload",
+  name: "review.png",
+  mime: "image/png",
+  dataBase64: "eA==",
+} as const;
+
+Deno.test("image admission borrows the selected draft and publishes before reading", async () => {
+  const drafts = createDrafts(), key = "local/selected";
+  let selected: string | undefined;
+  const images = createDraftImages(() => selected);
+  let complete!: (value: typeof part) => void;
+  const bytes = new Promise<typeof part>((resolve) => complete = resolve);
+  let reads = 0;
+  const source: DraftImage = {
+    key: "source/message/part",
+    name: part.name,
+    mime: part.mime,
+    read: () => {
+      assert(drafts.current(key).chips[0]?.pending);
+      reads++;
+      return bytes;
+    },
+  };
+  const preview = images.action(() => source);
+  assert(!preview.availability().available);
+  assert(preview.help().includes("No session is selected"));
+  selected = key;
+  const write = drafts.writer(key);
+  let collapsed = true;
+  let focused = false;
+  const unmount = images.mount(key, {
+    title: () => "Selected draft",
+    draft: () => drafts.current(key),
+    collapsed: () => collapsed,
+    suspended: () => false,
+    change: write,
+    settle: write,
+    focus: () => focused = true,
+  });
+  assert(preview.help().includes("Join the conversation"));
+  assertEquals((await preview.run()).kind, "refused");
+  assertEquals(reads, 0);
+  collapsed = false;
+  assert(preview.help().includes("draft in Selected draft"));
+  let closed = false;
+  const dialog = images.action(() => source, () => {
+    closed = true;
+  });
+  const accepted = dialog.run();
+  assert(drafts.current(key).chips[0]?.pending);
+  assert(closed);
+  assertEquals((await accepted).kind, "shown");
+  assert(focused);
+  assert(preview.help().includes("already in your draft"));
+  assertEquals((await preview.run()).kind, "refused");
+  assertEquals(reads, 1);
+  unmount();
+  selected = "local/other";
+  complete(part);
+  await bytes;
+  assertEquals(drafts.current(key).chips[0].part, part);
+  assertEquals(drafts.current("local/other").chips, []);
+});

@@ -152,12 +152,12 @@
   font-size: var(--text-meta);
   white-space: nowrap;
 }
-.otk-tab.is-discovered .otk-tab-open {
+:where(.otk-tab.is-discovered) .otk-tab-open {
   --selection-padding: 0 var(--space-2);
   color: var(--otk-fg-3);
   font-size: inherit;
 }
-.otk-tab.is-discovered .otk-tab-open:is(:hover, .is-selected) {
+.otk-tab.is-discovered .otk-tab-open:hover {
   color: var(--otk-fg);
 }
 .otk-task-crumbs:has(.otk-discovered-crumb) {

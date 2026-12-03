@@ -35,10 +35,11 @@
   gap: var(--space-2);
   inline-size: 100%;
 }
-.otk-image-dialog-show {
-  margin-inline-start: auto;
+.otk-image-dialog-show,
+.otk-image-dialog-add {
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-row);
+  white-space: nowrap;
 }
 .otk-image-dialog-step svg {
   display: block;
@@ -47,4 +48,22 @@
   fill: none;
   stroke: currentColor;
   stroke-width: 1.3;
+}
+.otk-image-dialog-footer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+.otk-image-dialog-add {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.otk-image-dialog-add[aria-disabled=true] {
+  background: transparent;
+  color: var(--otk-fg-3);
+  cursor: default;
 }
