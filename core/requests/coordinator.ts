@@ -26,6 +26,7 @@ import type {
   RpcExecutionPolicy,
 } from "./types.ts";
 import { ExecutionFailure, publicFailure } from "./failures.ts";
+import { RoutedHarnessFailure } from "./harness-failure.ts";
 import { storageProblem } from "@otk/store";
 
 export type RequestRepository = Pick<
@@ -58,6 +59,7 @@ interface Entry {
   target?: string;
   waiting: number;
   view?: ViewLease;
+  parked?: { harnessID: string; after: number };
 }
 export interface CoordinatorOptions {
   registry: RpcRegistry;
@@ -97,6 +99,9 @@ export class RequestCoordinator {
     >
   >();
   #queues = new Map<string, Promise<void>>();
+  #parked = new Map<string, Set<Entry>>();
+  #ready = new Map<string, { generation: string; edge: number }>();
+  #edge = 0;
   // Preserve each sender's input order before asynchronous fingerprints finish.
   // This orders admission only; execution/readiness remains independently scoped.
   #admissions = new Map<string, Promise<void>>();
@@ -117,6 +122,50 @@ export class RequestCoordinator {
   >();
   #metadata = createRequestMetadata();
   constructor(readonly options: CoordinatorOptions) {}
+  /** Readiness is an edge from a particular harness, not a socket event. */
+  wake(harnessID: string, generation: string): void {
+    if (
+      this.#stopped || this.#ready.get(harnessID)?.generation === generation
+    ) {
+      return;
+    }
+    this.#ready.set(harnessID, { generation, edge: ++this.#edge });
+    for (const entry of this.#parked.get(harnessID) ?? []) {
+      this.#resumeParked(entry);
+    }
+  }
+  #park(entry: Entry, harnessID: string, after: number): void {
+    const entries = this.#parked.get(harnessID) ?? new Set<Entry>();
+    this.#parked.set(harnessID, entries);
+    entries.add(entry);
+    entry.parked = { harnessID, after };
+    this.#progress(entry, { phase: "waiting", code: "backend-unavailable" });
+  }
+  #unpark(entry: Entry): void {
+    if (!entry.parked) return;
+    const { harnessID } = entry.parked;
+    const entries = this.#parked.get(harnessID)!;
+    entries.delete(entry);
+    if (!entries.size) this.#parked.delete(harnessID);
+    entry.parked = undefined;
+  }
+  #resumeParked(entry: Entry): void {
+    if (terminal(entry.record)) return;
+    const parked = entry.parked;
+    if (
+      !parked || (this.#ready.get(parked.harnessID)?.edge ?? 0) <= parked.after
+    ) {
+      return;
+    }
+    this.#resume(entry, true);
+  }
+  #resume(entry: Entry, afterWake = false): void {
+    this.#schedule(
+      entry,
+      entry.record.dispatched_at !== null || terminal(entry.record),
+      afterWake,
+    );
+  }
   /** Operations this server received for a target (a session, or a project
    * directory for operations without one): input or authentication waits
    * block it, queued, running and reconciling work count as work. */
@@ -519,10 +568,7 @@ export class RequestCoordinator {
                 entry.recipients.has(recipient))
           ) {
             entry.view = view;
-            this.#schedule(
-              entry,
-              entry.record.dispatched_at !== null || terminal(entry.record),
-            );
+            this.#resume(entry);
           }
         }
       }
@@ -691,6 +737,9 @@ export class RequestCoordinator {
       get instanceID() {
         return entry.record.scope_instance ?? undefined;
       },
+      get resourceID() {
+        return entry.record.scope_resource ?? undefined;
+      },
       pinInstance: (instanceID) => {
         entry.controller.signal.throwIfAborted();
         if (entry.record.scope_instance === instanceID) return;
@@ -810,11 +859,17 @@ export class RequestCoordinator {
       receipt_json: canonicalRequest(encoded.value),
     };
   }
-  #schedule(entry: Entry, recover: boolean): void {
+  #schedule(entry: Entry, recover: boolean, afterWake = false): void {
     if (entry.work || this.#stopped || this.#storagePending.has(entry)) return;
     if (entry.target && !terminal(entry.record)) {
-      if (!entry.prepared || this.#targetHead(entry.target) !== entry) return;
+      if (
+        (!entry.prepared && !recover) ||
+        this.#targetHead(entry.target) !== entry
+      ) {
+        return;
+      }
     }
+    this.#unpark(entry);
     const scope = entry.record.scope_session;
     // Read/lease lifetimes never acquire an effect turn. A readiness wait yields
     // that turn, while native effects retain their independent I/O ordering.
@@ -840,6 +895,7 @@ export class RequestCoordinator {
           once: true,
         });}
     }
+    let reconcile = false;
     const work = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(
       async () => {
         await predecessor;
@@ -854,6 +910,7 @@ export class RequestCoordinator {
           return;
         }
         const execution = this.#execution(entry, queue);
+        const started = this.#edge;
         entry.timer = setTimeout(() => {
           try {
             if (this.#refresh(entry)) return;
@@ -863,7 +920,7 @@ export class RequestCoordinator {
                   ? "waiting"
                   : "reconciling",
                 code: entry.record.dispatched_at === null
-                  ? "backend-unavailable"
+                  ? "working"
                   : "checking-outcome",
               });
             }
@@ -880,6 +937,20 @@ export class RequestCoordinator {
               execution,
             ));
             if (recovered.state === "pending") {
+              if (
+                afterWake && entry.policy.kind === "native" &&
+                recovered.progress.code === "checking-outcome"
+              ) {
+                throw new ExecutionFailure({
+                  code: "native.unknown",
+                  retry: "none",
+                  facts: {
+                    outcome: "unknown",
+                    reason:
+                      "Could not confirm the operation's outcome. It was not repeated.",
+                  },
+                });
+              }
               this.#progress(entry, recovered.progress);
               return;
             }
@@ -947,13 +1018,30 @@ export class RequestCoordinator {
             return;
           }
           if (
-            cause instanceof OperationFailure && cause.outcome === "unavailable"
+            cause instanceof RoutedHarnessFailure &&
+            cause.outcome === "unavailable"
           ) {
             failure();
-            this.#progress(entry, {
-              phase: "waiting",
-              code: "backend-unavailable",
-            });
+            this.#park(entry, cause.harnessID, started);
+          } else if (
+            entry.record.dispatched_at !== null && !recover &&
+            entry.policy.reconcileUnknown &&
+            cause instanceof OperationFailure &&
+            cause.outcome === "unknown"
+          ) {
+            failure();
+            if (
+              cause instanceof RoutedHarnessFailure &&
+              !this.options.registry.harnessConnected(cause.harnessID)
+            ) {
+              this.#park(entry, cause.harnessID, started);
+            } else {
+              this.#progress(entry, {
+                phase: "reconciling",
+                code: "checking-outcome",
+              });
+              reconcile = true;
+            }
           } else if (
             entry.record.dispatched_at !== null &&
             !(cause instanceof ExecutionFailure) &&
@@ -1011,6 +1099,10 @@ export class RequestCoordinator {
       }
       this.#releaseTarget(entry);
       this.#retire(entry);
+      if (!terminal(entry.record)) {
+        if (reconcile) this.#resume(entry);
+        else this.#resumeParked(entry);
+      }
     };
     void work.then(finish, finish);
   }
@@ -1055,6 +1147,7 @@ export class RequestCoordinator {
     });
   }
   #retire(entry: Entry): void {
+    if (terminal(entry.record)) this.#unpark(entry);
     if (
       terminal(entry.record) && !entry.result && !entry.recipients.size &&
       !entry.work
@@ -1213,6 +1306,8 @@ export class RequestCoordinator {
     await this.idle();
     this.#entries.clear();
     this.#targets.clear();
+    this.#parked.clear();
+    this.#ready.clear();
     this.#operations.clear();
     this.#storagePending.clear();
     this.#resultBytes = 0;

@@ -80,6 +80,7 @@ export function startInstance(
   sources: readonly FrameSource[] = [],
   allowUnownedRetained = false,
   requestHandles?: RequestHandles,
+  requests?: Pick<RequestCoordinator, "wake">,
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
@@ -107,9 +108,13 @@ export function startInstance(
     },
     connection: (state) => {
       if (!active()) return;
+      instance.connectionState = state;
       connections.instanceConnection?.(instanceID, state);
       if (state !== "connected") index.projectAuthority("stale", instanceID);
       if (index.defaultInstance === instanceID) connections.connection(state);
+      if (state === "connected") {
+        requests?.wake(instanceID, instance.providerGeneration);
+      }
     },
     projectAuthority: (value) => {
       if (!active()) return;
@@ -276,6 +281,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       sources,
       instances.size === 1,
       options.requestHandles,
+      coordinator,
     );
     check();
     const starts = new Map<InstanceRuntime, Promise<void>>();
@@ -297,6 +303,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           sources,
           false,
           options.requestHandles,
+          coordinator,
         );
       }).catch(async (cause) => {
         if (stopping) return;

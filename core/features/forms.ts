@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { withHarnessFailure } from "../requests/harness-failure.ts";
 import type { Harness } from "@otk/harness";
 import {
   formAnswer,
@@ -183,9 +184,13 @@ export function register(
           !port && !input.sessionID || !owner.active() ||
           target.available === false
         ) return [];
-        const rows = await (port ?? requirePort(target, "forms")).list(
-          input,
-          ctx.execution?.signal,
+        const rows = await withHarnessFailure(
+          owner.instanceID,
+          () =>
+            (port ?? requirePort(target, "forms")).list(
+              input,
+              ctx.execution?.signal,
+            ),
         );
         return rows.filter((row) =>
           owner.active() &&
