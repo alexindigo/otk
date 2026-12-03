@@ -477,6 +477,25 @@ async function captureCanonical(
         await expect(regions["reply-footer"]()).toBeInViewport();
         await expect(regions.records()).toBeInViewport();
       });
+    case "run-failed":
+      return await shot(["reply-footer"], async () => {
+        await openParent();
+        await state.controller.call("scenario", {
+          lease: state.lease.lease,
+          sessionID: child,
+          action: "fail",
+        });
+        await open(child);
+        const reply = transcript(page);
+        await expect(reply.getByText("I started checking the release bundle.", {
+          exact: true,
+        })).toBeInViewport();
+        await expect(
+          reply.getByText("The provider refused the release check.", {
+            exact: false,
+          }).filter({ visible: true }).first(),
+        ).toBeInViewport();
+      });
     case "toast-update":
       return await shot([
         "task-crumbs",
