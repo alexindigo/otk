@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { bindSourceSelectionCopy, copyText } from "../clipboard.ts";
+import { solidState } from "../state/binding.ts";
 import {
   attentionCount,
+  createDraftImages,
   createModelRecency,
   globalAttention,
 } from "@otk/client";
@@ -197,6 +199,10 @@ export default function Shell(
     tabs: tabsFor,
   } = resources;
   const draftKey = actions.key;
+  const draftImages = createDraftImages(
+    () => draftKey() || undefined,
+    solidState,
+  );
   const draft = () => drafts.get(draftKey());
   const terminalConnections = createTerminalConnectionOwner();
   createEffect(
@@ -953,6 +959,8 @@ export default function Shell(
             revealMessage,
             observeIndex: resources.observeIndex,
             openProject,
+            draftImages,
+            showDraft: leaveSheet,
             addToPrompt: (text, label) => {
               const write = drafts.writer(draftKey());
               write((current) =>
@@ -1405,6 +1413,14 @@ export default function Shell(
                                 session,
                                 guard,
                                 liveClock,
+                                mountDraftImageComposer: (composer) =>
+                                  draftImages.mount(
+                                    sessionKey(
+                                      target.sidecarId,
+                                      target.sessionID,
+                                    ),
+                                    composer,
+                                  ),
                                 prefs: () => toggles.state.prefs,
                                 tabs: () => {
                                   const owner = project();

@@ -64,6 +64,8 @@ export interface Chip {
   start?: number;
   end?: number;
   part: PromptPart;
+  /** Stable identity when this upload was copied from task image history. */
+  imageSourceKey?: string;
   pending?: boolean;
   error?: import("./failure-features.ts").FailureValue;
   validation?: "upload-size";

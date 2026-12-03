@@ -36,6 +36,8 @@ export function registerImagesPanel(
                 members={() => shell.taskNavigation().members}
                 now={shell.now}
                 connection={connection}
+                draftImages={shell.draftImages}
+                showDraft={shell.showDraft}
                 watch={(changed) => shell.observeIndex(sidecarId, changed)}
                 reportFailure={(error) => shell.reportFailure?.(error)}
                 open={(input) =>

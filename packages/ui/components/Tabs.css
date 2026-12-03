@@ -80,17 +80,13 @@
 .otk-tabs-steps .otk-tabs-strip {
   gap: calc(2 * var(--otk-unit));
 }
-.otk-tabs-steps [role=tab] {
+.otk-tabs-steps :where([role=tab]) {
   --selection-padding: 0 var(--space-2);
   --selection-underline-inset: 0px;
   --selection-underline-color: var(--takeover-signal, var(--otk-fg));
   block-size: var(--line-prose);
   border-radius: calc(6 * var(--otk-unit));
   color: var(--otk-fg-2);
-}
-.otk-tabs-steps [role=tab].is-selected {
-  background: var(--otk-selected);
-  color: var(--otk-fg);
 }
 .otk-step-content {
   gap: calc(6 * var(--otk-unit));

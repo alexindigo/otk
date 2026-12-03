@@ -13,7 +13,8 @@ import type { EntityLamp } from "@otk/protocol";
 import StatusLight from "../StatusLight.tsx";
 import ImageAction from "../ImageAction.tsx";
 import Clock from "../Clock.tsx";
-import { lamp } from "@otk/client";
+import { type DraftImages, lamp } from "@otk/client";
+import AddImageToPrompt from "../AddImageToPrompt.tsx";
 
 export interface ImageDialogInput {
   name: string;
@@ -34,6 +35,7 @@ export interface ImageDialogInput {
   position?: { index: number; total: number };
   step?(delta: -1 | 1): Promise<void>;
   showMessage?(): Promise<void>;
+  addToPrompt?(close: () => void): ReturnType<DraftImages["action"]>;
 }
 export function registerImageDialog(dialogs: DialogRegistry): void {
   dialogs.register<ImageDialogInput>({
@@ -115,14 +117,24 @@ export function registerImageDialog(dialogs: DialogRegistry): void {
                 <path d="m6 3 5 5-5 5" />
               </svg>
             </ImageAction>
-            <ImageAction
-              label="Show message"
-              class="otk-image-dialog-show"
-              description="Show message - jump to this message in the transcript."
-              run={() => props.input.showMessage?.()}
-            >
-              Show message
-            </ImageAction>
+            <div class="otk-image-dialog-footer-tools">
+              <Show when={props.input.addToPrompt?.(props.close)}>
+                {(action) => (
+                  <AddImageToPrompt
+                    action={action()}
+                    class="otk-image-dialog-add"
+                  />
+                )}
+              </Show>
+              <ImageAction
+                label="Show message"
+                class="otk-image-dialog-show"
+                description="Show message - jump to this message in the transcript."
+                run={() => props.input.showMessage?.()}
+              >
+                Show message
+              </ImageAction>
+            </div>
           </div>
         )}
       </Show>

@@ -11,6 +11,7 @@ import { taskNavigationContract } from "./state-lint-task-navigation.ts";
 import { sessionOwnerVerdicts } from "./state-lint-owner-verdict.ts";
 import { statusCopy } from "./state-lint-status-copy.ts";
 import { releaseOutcomes } from "./state-lint-action-outcome.ts";
+import { horizontalSelectionPaint } from "./state-lint-selection.ts";
 import {
   helpAdmission,
   interactionRow,
@@ -50,6 +51,7 @@ const rules = {
   S19: "bind-owner-verdict",
   S20: "status-copy-has-subject",
   S21: "no-silent-action-refusal",
+  S22: "shared-horizontal-selection-paint",
 } as const;
 type Rule = keyof typeof rules;
 export type Diagnostic = {
@@ -864,7 +866,21 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
   const styles = new Map(
     [...sources].filter(([path]) => path.endsWith(".css")),
   );
-  return [...files.values()].flatMap((file) => {
+  const paintFindings: Diagnostic[] = [...styles].flatMap(([path, css]) =>
+    uiRoots.some((root) => path.startsWith(root))
+      ? horizontalSelectionPaint(path, css).map((selector) => ({
+        path,
+        line: 1,
+        column: 1,
+        rule: "S22" as const,
+        message:
+          "Bind horizontal selection paint through the shared selection primitive.",
+        operation: selector,
+        owner: "selection primitive",
+      }))
+      : []
+  );
+  return paintFindings.concat([...files.values()].flatMap((file) => {
     const findings = isViewSource(file.path) ? scan(file, styles) : [];
     catalogAdmission(file, (node, operation) => {
       const { line, column } = node.loc!.start;
@@ -916,7 +932,7 @@ export function inspect(sources: ReadonlyMap<string, string>): Diagnostic[] {
         owner: "shell navigation",
       }));
     return findings;
-  }).sort((
+  })).sort((
     a,
     b,
   ) =>
@@ -980,6 +996,7 @@ export function report(
     S19: 0,
     S20: 0,
     S21: 0,
+    S22: 0,
   });
   const byRule = counts();
   const byArea: Record<string, ReturnType<typeof counts>> = Object.fromEntries(
@@ -1033,7 +1050,7 @@ export const verdict = (diagnostics: Diagnostic[], current: Mode = mode) =>
       rule === "S8" || rule === "S9" || rule === "S11" || rule === "S12" ||
       rule === "S13" || rule === "S14" || rule === "S15" || rule === "S16" ||
       rule === "S17" || rule === "S18" || rule === "S19" || rule === "S20" ||
-      rule === "S21" ||
+      rule === "S21" || rule === "S22" ||
       rule !== "S10" && current === "fail"
     )
     ? 1

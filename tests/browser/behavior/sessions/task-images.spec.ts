@@ -4,8 +4,27 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { Locator } from "@playwright/test";
 
 test.use({ profile: "sessions-tasks", timezoneId: "America/Los_Angeles" });
+
+async function expectSharedSelection(option: Locator) {
+  await expect(option).toHaveAttribute("aria-pressed", "true");
+  await expect(option).toHaveAttribute("data-otk-selection", "horizontal");
+  const paint = await option.evaluate((node) => {
+    const style = getComputedStyle(node);
+    const underline = getComputedStyle(node, "::after");
+    return [
+      underline.height,
+      underline.backgroundColor,
+      style.color,
+      style.backgroundColor,
+    ];
+  });
+  expect(paint[0]).toBe("2px");
+  expect(paint[1]).toBe(paint[2]);
+  expect(paint[3]).not.toBe("rgba(0, 0, 0, 0)");
+}
 
 test("sessions.task-images-source-filter-preview-and-reveal", {
   tag: ["@sessions", "@isolated"],
@@ -38,8 +57,9 @@ test("sessions.task-images-source-filter-preview-and-reveal", {
   });
   await page.getByRole("tab", { name: "Images", exact: true }).click();
   const panel = page.locator(".otk-task-images");
-  await expect(panel.getByRole("button", { name: "Your images", exact: true }))
-    .toHaveAttribute("aria-pressed", "true");
+  await expectSharedSelection(
+    panel.getByRole("button", { name: "Your images", exact: true }),
+  );
   await expect(panel.getByText("No images in this task yet.", { exact: false }))
     .toBeVisible();
   // A real app capture supplies a useful, nontrivial image with scrollable actual size.
@@ -236,6 +256,9 @@ test("sessions.task-images-source-filter-preview-and-reveal", {
   await expect(prompt).toBeInViewport();
   await panel.getByRole("button", { name: "Agent images", exact: true })
     .click();
+  await expectSharedSelection(
+    panel.getByRole("button", { name: "Agent images", exact: true }),
+  );
   await panel.getByRole("searchbox", { name: "Filter by file name" }).fill(
     "preview",
   );
@@ -267,6 +290,9 @@ test("sessions.task-images-source-filter-preview-and-reveal", {
   await tile.click();
   dialog = page.getByRole("dialog", { name: "agent-preview.png" });
   await expect(dialog.getByText("1 of 1", { exact: true })).toBeVisible();
+  await expectSharedSelection(
+    dialog.getByRole("button", { name: "Fit", exact: true }),
+  );
   await expect(
     dialog.getByText("Command unavailable in the current context", {
       exact: true,
@@ -279,6 +305,9 @@ test("sessions.task-images-source-filter-preview-and-reveal", {
   ).toBe(1280);
   await dialog.getByRole("button", { name: "Actual size", exact: true })
     .click();
+  await expectSharedSelection(
+    dialog.getByRole("button", { name: "Actual size", exact: true }),
+  );
   await expect.poll(() =>
     image.evaluate((img) => img.getBoundingClientRect().width)
   ).toBe(1280);
