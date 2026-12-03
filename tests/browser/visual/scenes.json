@@ -48,7 +48,8 @@
     "permission-hidden",
     "question-composer-answer",
     "question-answered",
-    "recovered-retry"
+    "recovered-retry",
+    "run-failed"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -450,7 +451,10 @@
     "transcript-error@1280": {
       "task-crumbs": [[248, 52, 984, 35]],
       "transcript": [
-        [248, 110, 984, 480]
+        [248, 110, 984, 383]
+      ],
+      "reply-footer": [
+        [372, 493, 736, 113]
       ],
       "composer-frame": [
         [372, 670, 736, 110]
@@ -527,6 +531,12 @@
     "recovered-retry@600": {
       "reply-footer": [[72, 285, 456, 176]],
       "records": [[72, 461, 456, 145]]
+    },
+    "run-failed@1280": {
+      "reply-footer": [[372, 261, 736, 160]]
+    },
+    "run-failed@600": {
+      "reply-footer": [[72, 261, 456, 160]]
     }
   }
 }
