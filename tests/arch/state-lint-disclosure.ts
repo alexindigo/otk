@@ -12,6 +12,8 @@ const ui = "packages/ui/";
 const renderer = `${ui}components/Disclosure.tsx`;
 const popover = `${ui}components/surface/Popover.tsx`;
 const footer = `${ui}components/prompt/footer/`;
+const footerBinder = `${ui}components/prompt/footer-binding.ts`;
+const composer = `${ui}components/Prompt.tsx`;
 const legacy = /^(?:DisclosureToggle|DisclosureLabel)$/;
 const glyphClass =
   /\botk-(?:disclosure-(?:icon|button|toggle|box)|tree-(?:toggle|box))\b/;
@@ -31,9 +33,11 @@ type Field = { site: t.Node; value?: t.Node };
 type Fields = Map<string, Field>;
 
 function injectedTerminal(s: ViewSource, port: Fields): boolean {
-  const source = s.files.get(`${footer}ComposerFooter.tsx`);
+  const view = s.files.get(`${footer}ComposerFooter.tsx`);
+  const binding = s.files.get(footerBinder);
+  const source = binding ?? view;
   const group = s.files.get(`${footer}ControlsGroup.tsx`);
-  if (s.path !== `${footer}TerminalControl.tsx` || !source || !group) {
+  if (s.path !== `${footer}TerminalControl.tsx` || !source || !view || !group) {
     return false;
   }
   const prop = (file: ViewSource, n: t.Node | undefined, name: string) => {
@@ -142,14 +146,39 @@ function injectedTerminal(s: ViewSource, port: Fields): boolean {
     source.staticKey(control.arguments[0]) !== "prompt.terminal"
   ) return false;
   // Verify the exact data hand-off through the group; the leaf cannot pick an independent state or callback.
-  const consumer = source.all.filter((n): n is t.JSXOpeningElement =>
+  const consumer = view.all.filter((n): n is t.JSXOpeningElement =>
     n.type === "JSXOpeningElement" &&
-    source.importOrigin(n.name)?.module === `${footer}ControlsGroup.tsx`
+    view.importOrigin(n.name)?.module === `${footer}ControlsGroup.tsx`
   );
   if (
     consumer.length !== 1 ||
-    !prop(source, field(source, consumer[0], "terminal"), "binding.terminal")
+    !prop(
+      view,
+      field(view, consumer[0], "terminal"),
+      binding ? "terminal" : "binding.terminal",
+    )
   ) return false;
+  if (binding) {
+    const coordinator = s.files.get(composer);
+    if (!coordinator) return false;
+    const footers = coordinator.all.filter((n): n is t.JSXOpeningElement =>
+      n.type === "JSXOpeningElement" &&
+      coordinator.importOrigin(n.name)?.module === `${footer}ComposerFooter.tsx`
+    );
+    if (footers.length !== 1) return false;
+    const terminal = coordinator.ref(
+      field(coordinator, footers[0], "terminal"),
+    );
+    if (terminal?.keys.join(".") !== "terminal" || !call(terminal.node)) {
+      return false;
+    }
+    const origin = coordinator.importOrigin(terminal.node.callee);
+    const owner = source.function(producer);
+    if (
+      origin?.module !== footerBinder || origin.name !== "bindComposerFooter" ||
+      !owner || source.functionName(owner) !== origin.name
+    ) return false;
+  }
   const leaf = group.all.filter((n): n is t.JSXOpeningElement =>
     n.type === "JSXOpeningElement" &&
     group.importOrigin(n.name)?.module === s.path
