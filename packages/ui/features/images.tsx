@@ -12,6 +12,7 @@ import {
 } from "@otk/client";
 import { ImagesIcon } from "../components/ChromeIcons.tsx";
 import TaskImages from "../components/TaskImages.tsx";
+import PaneState from "../components/PaneState.tsx";
 import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
 import { useShellPorts } from "../shell/context.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
@@ -39,7 +40,7 @@ export function registerImagesPanel(
         <Show
           when={identity()}
           keyed
-          fallback={<p class="otk-muted">Open a task to see its images.</p>}
+          fallback={<PaneState message="Open a task to see its images." />}
         >
           {(key) => {
             const [sidecarId, taskID] = JSON.parse(key) as [string, string],

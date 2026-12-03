@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import { EmptyState } from "./View.tsx";
+import PaneState from "./PaneState.tsx";
 import "./Sidebar.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { selection } from "./selection.ts";
@@ -196,9 +196,10 @@ export default function Sidebar(
           )}
         </For>
         <Show when={!props.entries.some((entry) => !entry.parentID)}>
-          <EmptyState>
-            No sessions yet. Start a session from a project.
-          </EmptyState>
+          <PaneState
+            class="otk-muted otk-empty"
+            message="No sessions yet. Start a session from a project."
+          />
         </Show>
       </ScrollRegion>
       <button

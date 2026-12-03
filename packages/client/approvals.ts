@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import type { ReadState } from "./collection-state.ts";
 import {
   type ApprovalDecision,
   type ApprovalSnapshot,
@@ -15,11 +15,7 @@ import { createState, type StateFactory } from "./state.ts";
 export interface ApprovalState {
   ready: boolean;
   snapshot: ApprovalSnapshot;
-  activity: PermissionActivityPage & {
-    sessionID?: string;
-    loading: boolean;
-    error?: FailureValue;
-  };
+  activity: ReadState<PermissionActivityPage> & { sessionID?: string };
 }
 export interface ApprovalModel {
   readonly state: ApprovalState;
@@ -49,13 +45,17 @@ export function createApprovals(
   rpc: InboxRpc,
   lookup: SessionLookup,
   factory: StateFactory = createState,
-  reportActivity?: (id: string, cause: unknown, more: boolean) => void,
+  reportActivity?: (
+    id: string,
+    cause: unknown,
+    retry: () => Promise<void>,
+  ) => void,
 ): ApprovalModel {
   const revision = factory({ value: 0 });
   let value: ApprovalState = {
     ready: false,
     snapshot: { enabled: [], revision: -1 },
-    activity: { entries: [], loading: false },
+    activity: { tag: "loading" },
   };
   let epoch = 0, activityRevision = 0, stopped = false;
   const leases = new Map<string, Set<object>>();
@@ -100,7 +100,7 @@ export function createApprovals(
       const current = model.state.activity;
       return current.sessionID === id
         ? current
-        : { sessionID: id, entries: [], loading: model.state.ready };
+        : { sessionID: id, tag: "loading" };
     },
     receive(frame) {
       if (stopped) return;
@@ -110,7 +110,11 @@ export function createApprovals(
         running = undefined;
         publish({
           ready: false,
-          activity: { ...value.activity, loading: false },
+          activity: {
+            tag: "loading",
+            sessionID: value.activity.sessionID,
+            value: value.activity.value,
+          },
         });
       }
       if (frame.t === "approvals") apply(frame.approvals);
@@ -146,7 +150,7 @@ export function createApprovals(
         running?.controller.abort();
         running = undefined;
         activityRevision++;
-        publish({ activity: { sessionID: id, entries: [], loading: false } });
+        publish({ activity: { sessionID: id, tag: "loading" } });
         return model.loadActivity(id);
       }
       return value.activity.sessionID === id
@@ -174,12 +178,7 @@ export function createApprovals(
           running?.controller.abort();
           running = undefined;
           publish({
-            activity: {
-              sessionID: id,
-              before: value.activity.before,
-              entries: [],
-              loading: false,
-            },
+            activity: { sessionID: id, tag: "loading" },
           });
         },
       };
@@ -189,12 +188,10 @@ export function createApprovals(
       if (running?.id === id) return running.promise;
       running?.controller.abort();
       const generation = epoch, snapshot = activityRevision;
-      const before = more && value.activity.sessionID === id
-        ? value.activity.before
-        : undefined;
       const previous = value.activity.sessionID === id
-        ? value.activity.entries
-        : [];
+        ? value.activity.value
+        : undefined;
+      const before = more ? previous?.before : undefined;
       const flight = {
         id,
         again: false,
@@ -207,38 +204,53 @@ export function createApprovals(
           if (flight.controller.signal.aborted) return;
           const result = await rpc.call("permission.activity", {
             sessionID: id,
-            ...(before ? { before } : {}),
+            ...(before !== undefined ? { before } : {}),
           }, flight.controller.signal);
           if (stopped || epoch !== generation || running !== flight) return;
           if (snapshot !== activityRevision) {
             flight.again = true;
             return;
           }
+          const entries = before !== undefined && previous
+            ? [...previous.entries, ...result.entries]
+            : result.entries;
           publish({
             activity: {
               sessionID: id,
-              entries: before
-                ? [...previous, ...result.entries]
-                : result.entries,
-              before: result.before,
-              loading: false,
+              tag: entries.length ? "ready" : "empty",
+              value: { ...result, entries },
             },
           });
         } catch (error) {
           if (!stopped && epoch === generation && running === flight) {
+            const retry = () => {
+              const read = value.activity;
+              return read.tag === "failed" && read.cause.action?.run === retry
+                ? model.loadActivity(id, before !== undefined)
+                : Promise.resolve();
+            };
             publish({
               activity: {
-                ...value.activity,
-                loading: false,
-                error: failureValue(error),
+                sessionID: id,
+                tag: "failed",
+                value: previous,
+                cause: {
+                  kind: "info",
+                  text: "Activity unavailable",
+                  action: {
+                    label: "Retry activity",
+                    description:
+                      "Permission activity - retry loading these events.",
+                    run: retry,
+                  },
+                },
               },
             });
-            reportActivity?.(id, error, !!before);
+            reportActivity?.(id, error, retry);
           }
         } finally {
           if (!stopped && epoch === generation && running === flight) {
             running = undefined;
-            publish({ activity: { ...value.activity, loading: false } });
             if (flight.again) await model.loadActivity(id);
           }
         }
@@ -246,11 +258,8 @@ export function createApprovals(
       publish({
         activity: {
           sessionID: id,
-          entries: previous,
-          before: value.activity.sessionID === id
-            ? value.activity.before
-            : undefined,
-          loading: true,
+          value: previous,
+          tag: "loading",
         },
       });
       return flight.promise;
@@ -262,7 +271,7 @@ export function createApprovals(
       running?.controller.abort();
       running = undefined;
       leases.clear();
-      publish({ activity: { entries: [], loading: false } });
+      publish({ activity: { tag: "loading" } });
     },
   };
   return model;

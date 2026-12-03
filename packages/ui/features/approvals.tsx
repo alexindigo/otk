@@ -3,6 +3,7 @@ import { createEffect, Show } from "solid-js";
 import { useShellPorts } from "../shell/context.tsx";
 import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
 import PermissionActivity from "../components/PermissionActivity.tsx";
+import PaneState from "../components/PaneState.tsx";
 import { ActivityIcon } from "../components/ChromeIcons.tsx";
 
 export function registerActivityPanel(
@@ -36,7 +37,7 @@ export function registerActivityPanel(
         <Show
           when={target()}
           fallback={
-            <p class="otk-muted">Choose a session to view its activity.</p>
+            <PaneState message="Choose a session to view its activity." />
           }
         >
           <PermissionActivity
@@ -44,7 +45,6 @@ export function registerActivityPanel(
             value={owner()!.activityFor(target()!.sessionID)}
             title={(id) => shell.entry(target()!.sidecarId, id)?.title ?? id}
             onMore={() => owner()!.loadActivity(target()!.sessionID, true)}
-            onRetry={() => owner()!.loadActivity(target()!.sessionID)}
           />
         </Show>
       );
