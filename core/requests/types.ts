@@ -33,6 +33,10 @@ export interface RpcExecutionPolicy<P, R> {
     params: P,
   ): { sessionID?: string; directory?: string; resource?: string };
   receipt(result: R, record?: Readonly<RequestRecord>): ReceiptData | undefined;
+  /** Optional owner-current paint witness, reconstructed on durable replay. */
+  taskProjection?(
+    record: Readonly<RequestRecord>,
+  ): import("@otk/protocol").TaskProjectionReceipt | undefined;
   /** Explicit runtime encoder for safe intermediate witnesses. */
   checkpoint?(receipt: ReceiptData): ReceiptData;
   /** Completion validation is independent of the handler's internal write result. */

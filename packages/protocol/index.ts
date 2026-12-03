@@ -16,6 +16,7 @@ export interface SessionMetadata {
   checkoutRoot?: string;
   /** Application-owned family/task/visibility projection, independent of leases. */
   hierarchy?: import("./session-hierarchy.ts").SessionHierarchyNode;
+  hierarchyRevision?: number;
   title: string;
   /** The native session's agent (V2 Session.Info.agent, V1 session.agent); absent when the native recorded none. */
   agent?: string;

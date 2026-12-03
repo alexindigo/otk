@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ChoiceAdmission, ClientIntent, RequestOptions } from "./requests.ts";
+import type {
+  ChoiceAdmission,
+  ClientIntent,
+  RequestOptions,
+} from "./requests.ts";
 
 /** Per owner/key: keep the admitted flight and only the latest successor. */
 export interface IntentFlight<T> {
@@ -53,6 +57,11 @@ export interface HeldIntent<T> {
   admission?: ChoiceAdmission;
 }
 
+export interface IntentCustody<T> {
+  load(): Map<string, IntentFlight<HeldIntent<T>>>;
+  save(entries: Iterable<readonly [string, IntentFlight<HeldIntent<T>>]>): void;
+}
+
 /** A feature supplies its own payload schema; the tracker only receives its admission. */
 export function intentWriteThrough<T>(options: {
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -60,7 +69,7 @@ export function intentWriteThrough<T>(options: {
   clientID: string;
   principal: string | undefined;
   decode(value: unknown): T;
-}) {
+}): IntentCustody<T> {
   const key = JSON.stringify([
     "otk.intent.v1",
     ...options.scope,
@@ -79,7 +88,9 @@ export function intentWriteThrough<T>(options: {
     return { ...entry, value: options.decode(entry.value) };
   }
   function load(): Map<string, Pair> {
-    const saved: [string, Pair][] = JSON.parse(options.storage.getItem(key) ?? "[]");
+    const saved: [string, Pair][] = JSON.parse(
+      options.storage.getItem(key) ?? "[]",
+    );
     return new Map(saved.map(([id, pair]) => [id, {
       flight: decodeHeld(pair.flight),
       queued: pair.queued && decodeHeld(pair.queued),

@@ -11,6 +11,42 @@ test.use({ profile: "sessions-tasks" });
 const tag = ["@sessions", "@contracts", "@isolated"];
 const selector = (id: string) => `[data-tab=${JSON.stringify(id)}]`;
 
+test("sessions.task-close-receipt-paints-with-streams-held", { tag }, async ({
+  isolatedState: state,
+  page,
+}) => {
+  const root = await seed(state, "Background root");
+  const other = await seed(state, "Foreground root");
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Background task",
+    sessions: [root.id],
+  });
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Foreground task",
+    sessions: [other.id],
+  });
+  const frames = await wire(page);
+  await openSession(state, page, other.id);
+  const tab = page.locator(selector(task.id));
+  await expect(tab).toBeVisible();
+  await rightClick(page, tab);
+  frames.hold((frame) =>
+    frame.t.startsWith("inbox.") || frame.t.startsWith("index.")
+  );
+  try {
+    await pick(page, "Close task");
+    await expect(tab).toHaveCount(0);
+    await expect(page).toHaveURL(new RegExp(`${other.id}$`));
+    expect(frames.held.some(({ frame }) => frame.t === "inbox.patch")).toBe(
+      true,
+    );
+  } finally {
+    frames.release();
+  }
+});
+
 for (const active of [true, false]) {
   test(`sessions.task-close-reopen-${active ? "foreground" : "background"}`, {
     tag,

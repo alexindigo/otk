@@ -263,8 +263,13 @@ test("revert.saved-branch-survives-send-and-reload", {
     .click();
   await expectPrompt(input, exact);
   await expect(chips(page)).toHaveCount(1);
-  const remove = saved.getByRole("button", { name: "Delete saved branch", exact: true });
-  frames.hold((frame, request) => frame.t === "request.result" && request?.method === "savedBranches.delete");
+  const remove = saved.getByRole("button", {
+    name: "Delete saved branch",
+    exact: true,
+  });
+  frames.hold((frame, request) =>
+    frame.t === "request.result" && request?.method === "savedBranches.delete"
+  );
   try {
     await remove.click();
     await expect(remove).toHaveAttribute("aria-busy", "true");

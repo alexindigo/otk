@@ -79,20 +79,24 @@ for (const held of ["submission", "receipt"] as const) {
       await captured;
       await expect(page.getByRole("tab", { name: "Opening terminal" }))
         .toHaveAttribute("aria-busy", "true");
-      const before = await state.product("terminal.list", { sessionID: session.id });
+      const before = await state.product("terminal.list", {
+        sessionID: session.id,
+      });
       expect(before).toHaveLength(held === "receipt" ? 1 : 0);
       restarting = true;
       await page.reload();
       await openDock();
       await expect(tabs(page)).toHaveCount(1);
       await expect(viewport(page)).toBeVisible();
-      const after = await state.product("terminal.list", { sessionID: session.id });
+      const after = await state.product("terminal.list", {
+        sessionID: session.id,
+      });
       expect(after).toHaveLength(1);
       if (held === "receipt") expect(after[0].id).toBe(before[0].id);
       expect(resumes).toEqual([original!.window]);
-      expect(creates).toEqual(held === "receipt"
-        ? [original!.key]
-        : [original!.key, original!.key]);
+      expect(creates).toEqual(
+        held === "receipt" ? [original!.key] : [original!.key, original!.key],
+      );
 
       // A second reload after confirmation is a normal list read, not replay.
       await page.reload();

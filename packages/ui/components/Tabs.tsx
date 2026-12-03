@@ -40,12 +40,14 @@ function tabStripRows(props: TabStripProps) {
     pending: false,
     paint: props.unsettled?.(tab),
   }));
-  if (props.pendingTab) rows.push({
-    key: -1,
-    tab: { label: props.pendingTab.label, panel: () => undefined },
-    pending: true,
-    paint: props.pendingTab.paint,
-  });
+  if (props.pendingTab) {
+    rows.push({
+      key: -1,
+      tab: { label: props.pendingTab.label, panel: () => undefined },
+      pending: true,
+      paint: props.pendingTab.paint,
+    });
+  }
   return rows;
 }
 
@@ -74,60 +76,63 @@ export function TabStrip(props: TabStripProps): Element {
             const tab = () => row().tab;
             const paint = () => unsettled(row().paint);
             return (
-            <div class="otk-tabs-item" role="presentation">
-              <button
-                type="button"
-                role="tab"
-                disabled={row().pending}
-                aria-busy={paint()?.["aria-busy"]}
-                style={paint()?.style}
-                aria-label={props.variant === "steps" ? tab().label : undefined}
-                data-otk-selection="horizontal"
-                {...selection({
-                  kind: "selected",
-                  selected: props.selected === i(),
-                  class: paint()?.class ?? (props.variant === "steps" && i() < props.selected
-                    ? "is-past"
-                    : undefined),
-                })}
-                onClick={() => props.onSelect(i())}
-                {...tooltip(
-                  props.tooltip?.(tab()) ?? `${tab().label} - show this tab.`,
-                )}
-              >
-                <Show
-                  when={props.variant === "steps"}
-                  fallback={
-                    <SelectionContent>
-                      {row().pending ? undefined : props.marker?.(tab())}
-                      <span class="otk-control-label">{tab().label}</span>
-                    </SelectionContent>
-                  }
+              <div class="otk-tabs-item" role="presentation">
+                <button
+                  type="button"
+                  role="tab"
+                  disabled={row().pending}
+                  aria-busy={paint()?.["aria-busy"]}
+                  style={paint()?.style}
+                  aria-label={props.variant === "steps"
+                    ? tab().label
+                    : undefined}
+                  data-otk-selection="horizontal"
+                  {...selection({
+                    kind: "selected",
+                    selected: props.selected === i(),
+                    class: paint()?.class ??
+                      (props.variant === "steps" && i() < props.selected
+                        ? "is-past"
+                        : undefined),
+                  })}
+                  onClick={() => props.onSelect(i())}
+                  {...tooltip(
+                    props.tooltip?.(tab()) ?? `${tab().label} - show this tab.`,
+                  )}
                 >
-                  <SelectionContent class="otk-step-content">
-                    <span class="otk-step-dot" aria-hidden="true" />
-                    <span class="otk-step-label otk-control-label">
-                      {tab().label}
-                    </span>
-                  </SelectionContent>
-                </Show>
-              </button>
-              <Show
-                when={props.closeAction && tab().closeable !== false &&
-                  tab().id}
-              >
-                {(id) => (
-                  <ActionButton
-                    action={props.closeAction!(id())}
-                    class="otk-icon-button"
-                    label={`Close ${tab().label}`}
-                    title={`Close ${tab().label}`}
+                  <Show
+                    when={props.variant === "steps"}
+                    fallback={
+                      <SelectionContent>
+                        {row().pending ? undefined : props.marker?.(tab())}
+                        <span class="otk-control-label">{tab().label}</span>
+                      </SelectionContent>
+                    }
                   >
-                    <CloseIcon />
-                  </ActionButton>
-                )}
-              </Show>
-            </div>
+                    <SelectionContent class="otk-step-content">
+                      <span class="otk-step-dot" aria-hidden="true" />
+                      <span class="otk-step-label otk-control-label">
+                        {tab().label}
+                      </span>
+                    </SelectionContent>
+                  </Show>
+                </button>
+                <Show
+                  when={props.closeAction && tab().closeable !== false &&
+                    tab().id}
+                >
+                  {(id) => (
+                    <ActionButton
+                      action={props.closeAction!(id())}
+                      class="otk-icon-button"
+                      label={`Close ${tab().label}`}
+                      title={`Close ${tab().label}`}
+                    >
+                      <CloseIcon />
+                    </ActionButton>
+                  )}
+                </Show>
+              </div>
             );
           }}
         </For>

@@ -598,8 +598,11 @@ export class ProjectPrograms {
     const assigned = () => {
       const result = projected();
       const order = orderFrame?.();
-      return { ...result, orderRevision: order?.revision ?? orderRevision(),
-        projection: { ...result.projection, order } };
+      return {
+        ...result,
+        orderRevision: order?.revision ?? orderRevision(),
+        projection: { ...result.projection, order },
+      };
     };
     const scope = () => ({ resource: "programs" });
     const createdResult = (id: string) => ({ id, ...projected() });

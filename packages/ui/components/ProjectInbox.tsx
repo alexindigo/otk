@@ -588,9 +588,14 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       ...position,
     }).then(() => {
       const label = id
-      ? getProgram({ sidecarId: row.sidecarId, id })?.name
-      : OTHER_PROGRAM;
-      if (label) orderStatus.assigned(row.displayName ?? checkoutLabel(row.directory, row.summary), label);
+        ? getProgram({ sidecarId: row.sidecarId, id })?.name
+        : OTHER_PROGRAM;
+      if (label) {
+        orderStatus.assigned(
+          row.displayName ?? checkoutLabel(row.directory, row.summary),
+          label,
+        );
+      }
     });
   };
   ownedCommand<ProjectSelection>(ports, {
@@ -1068,7 +1073,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       programEditor.state.editing?.sidecarId === sidecarId &&
       programEditor.state.editing?.id === program;
     const editable = () =>
-      program !== OTHER_PROGRAM_ID && !program.startsWith("pending:") && !!props.mutateProgram && !collapsed();
+      program !== OTHER_PROGRAM_ID && !program.startsWith("pending:") &&
+      !!props.mutateProgram && !collapsed();
     onCleanup(() => {
       programHeadings.delete(key);
       programButtons.delete(key);
@@ -1100,9 +1106,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           status={state()}
           light={() => <StatusLight state={state()} />}
           auto={section.value.auto}
-          unsettled={props.programs?.(sidecarId).unsettledProgram?.(program) ? {
-            settled: "var(--otk-fg-2)", requested: "var(--otk-fg)",
-          } : undefined}
+          unsettled={props.programs?.(sidecarId).unsettledProgram?.(program)
+            ? {
+              settled: "var(--otk-fg-2)",
+              requested: "var(--otk-fg)",
+            }
+            : undefined}
           ref={(element) => {
             programHeadings.set(key, element);
             if (program !== OTHER_PROGRAM_ID) contextTarget(context)(element);
@@ -1345,9 +1354,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                     project().depth ? " is-subproject" : ""
                   }`,
                   selected: selected(),
-                  unsettled: project().unsettled ? {
-                    settled: "var(--otk-fg-2)", requested: "var(--otk-fg)",
-                  } : undefined,
+                  unsettled: project().unsettled
+                    ? {
+                      settled: "var(--otk-fg-2)",
+                      requested: "var(--otk-fg)",
+                    }
+                    : undefined,
                   attributes: {
                     "data-project": project().directory,
                     "data-server": project().sidecarId,
@@ -1742,10 +1754,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           return props.mutateProgram(row.sidecarId, "programs.create", {
             name,
             projects: [row.otkProjectID],
-          }).then(() => orderStatus.assigned(
-            row.displayName ?? checkoutLabel(row.directory, row.summary),
-            name,
-          ));
+          }).then(() =>
+            orderStatus.assigned(
+              row.displayName ?? checkoutLabel(row.directory, row.summary),
+              name,
+            )
+          );
         }}
       />
     </SidebarRail>

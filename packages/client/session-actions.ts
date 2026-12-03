@@ -22,6 +22,8 @@ import { liveSessionInfo, sessionKey } from "./index.ts";
 import type { PromptChoices } from "./prompt-selection.ts";
 import type { ServerResources } from "./server-resources.ts";
 import type { ClientSession, Selection } from "./session.ts";
+import { createSessionWrites, type SessionWrite } from "./session-writes.ts";
+import { operationFailure } from "./failure-features.ts";
 import {
   createSessionSubmission,
   type RestoredSubmission,
@@ -122,6 +124,7 @@ export interface SessionActions {
   ): Promise<ContentSession>;
   restore(target: Selection, options?: RequestOptions): Promise<ContentSession>;
   working(target: Selection): boolean;
+  pendingWrites?(target: Selection): SessionWrite[];
   familyEntries(target: Selection): IndexEntry[];
   permission(input: PermissionReply & { sidecarId?: string }): Promise<void>;
   question(input: { requestID: string; answers?: string[][] }): Promise<void>;
@@ -274,6 +277,67 @@ export function createSessionActions(o: {
       return action(path);
     }, visit);
   };
+  const writes = createSessionWrites({
+    connection: (id) => resources.sidecars.connection(id),
+    factory: o.factory,
+    failed: (target, cause) =>
+      o.reportOperation?.(operationFailure(cause, {
+        facts: { actionLabel: "Saving session change", target },
+      })),
+    dispatch(target, choice, options) {
+      const rpc = resources.sidecars.connection(target.sidecarId).rpc;
+      const { sessionID } = choice;
+      const group = new IntentGroup(options.intent ?? rpc.intent());
+      const interrupt = group.options("interrupt", sessionID);
+      const visit = group.options("visit", sessionID);
+      // On reload, rejoin the dispatched mutation directly. Repeat neither
+      // directory preparation nor a prerequisite interrupt after admission.
+      const send = async () => {
+        switch (choice.kind) {
+          case "archive":
+            return await rpc.call("session.archive", {
+              sessionID,
+              archived: choice.archived,
+            }, options);
+          case "rename":
+            return await rpc.call("session.rename", {
+              sessionID,
+              title: choice.title,
+            }, options);
+          case "fork":
+            return await rpc.call("session.fork", {
+              sessionID,
+              through: choice.through,
+            }, options);
+          case "delete":
+            if (!options.choice?.admission && working(target)) {
+              await rpc.call("session.abort", { sessionID }, interrupt);
+            }
+            await rpc.call("session.delete", { sessionID }, options);
+        }
+      };
+      return (options.choice?.admission ? send() : act(target, send, visit))
+        .then((result) => {
+          if (
+            result && (choice.kind === "rename" || choice.kind === "archive")
+          ) {
+            resources.confirmSessionWrite?.(
+              target.sidecarId,
+              result,
+              choice.kind === "rename" ? "title" : "archived",
+            );
+          }
+          return result;
+        });
+    },
+  });
+  if (typeof document !== "undefined") {
+    resources.observe?.({
+      frame(id, frame) {
+        if (frame.t === "welcome") writes.restore(id);
+      },
+    });
+  }
   const ensureTarget = (target: Selection) => {
     if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
       throw new Error("This session was deleted from the agent service");
@@ -660,34 +724,17 @@ export function createSessionActions(o: {
           .includes(target.sessionID)
       ),
     remove(target) {
-      const rpc = resources.sidecars.connection(target.sidecarId).rpc;
-      return rpc.intents.run(`delete:${target.sessionID}`, (group) => {
-        const interrupt = group.options("interrupt", target.sessionID);
-        const remove = group.options("delete", target.sessionID);
-        const visit = group.options("visit", target.sessionID);
-        return act(target, async () => {
-          if (working(target)) {
-            await rpc.call(
-              "session.abort",
-              { sessionID: target.sessionID },
-              interrupt,
-            );
-          }
-          await rpc.call(
-            "session.delete",
-            { sessionID: target.sessionID },
-            remove,
-          );
-        }, visit);
-      });
+      return writes.submit(target, {
+        kind: "delete",
+        sessionID: target.sessionID,
+      }) as Promise<void>;
     },
     fork(target, through) {
-      const rpc = resources.sidecars.connection(target.sidecarId).rpc;
-      return act(
-        target,
-        () =>
-          rpc.call("session.fork", { sessionID: target.sessionID, through }),
-      );
+      return writes.submit(target, {
+        kind: "fork",
+        sessionID: target.sessionID,
+        through,
+      }) as Promise<ContentSession>;
     },
     async compact(target, model) {
       const rpc = resources.sidecars.connection(target.sidecarId).rpc;
@@ -706,24 +753,20 @@ export function createSessionActions(o: {
       );
     },
     rename(target, title) {
-      const rpc = resources.sidecars.connection(target.sidecarId).rpc;
-      return act(
-        target,
-        () =>
-          rpc.call("session.rename", { sessionID: target.sessionID, title }),
-      );
+      return writes.submit(target, {
+        kind: "rename",
+        sessionID: target.sessionID,
+        title,
+      }) as Promise<ContentSession>;
     },
     archive(target, archived) {
-      const rpc = resources.sidecars.connection(target.sidecarId).rpc;
-      return act(
-        target,
-        () =>
-          rpc.call("session.archive", {
-            sessionID: target.sessionID,
-            archived,
-          }),
-      );
+      return writes.submit(target, {
+        kind: "archive",
+        sessionID: target.sessionID,
+        archived,
+      }) as Promise<ContentSession>;
     },
+    pendingWrites: writes.pending,
     revert(target, messageID, options, code = false) {
       const rpc = resources.sidecars.connection(target.sidecarId).rpc;
       return changeBoundary(target, () =>

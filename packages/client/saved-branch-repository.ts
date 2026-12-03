@@ -202,7 +202,11 @@ export function createSavedBranchRepository(
     summary: (id: string) =>
       rpc.call("savedBranches.summary", { profile: profile(server), id }),
     remove: (id: string, options?: RequestOptions) =>
-      rpc.call("savedBranches.delete", { profile: profile(server), id }, options),
+      rpc.call(
+        "savedBranches.delete",
+        { profile: profile(server), id },
+        options,
+      ),
     settle: (id: string) =>
       rpc.call("savedBranches.settle", { profile: profile(server), id }),
     async importLegacy(

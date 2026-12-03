@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
+import { unsettled } from "./Unsettled.tsx";
 import { sessionSummary } from "@otk/client";
 import {
   createInlineRename,
@@ -58,7 +59,10 @@ import {
   useCommandPorts,
   useOperationReporter,
 } from "../keyboard/context.tsx";
-import { createTaskControls } from "../features/task-controls.ts";
+import {
+  chooseSessionTask,
+  createTaskControls,
+} from "../features/task-controls.ts";
 import { countLabel } from "./tools/count.ts";
 import { contextTarget } from "./context-target.ts";
 import type { SessionContextTarget } from "../features/session-context.ts";
@@ -114,7 +118,9 @@ export default function ProjectTabs(props: {
   onCreateSession: import("@otk/client").ShellNavigation["dispatchCreate"];
   actions:
     & Pick<TaskActions, "create" | "rename" | "reorder" | "close" | "add">
-    & Partial<Pick<TaskActions, "addToTask" | "addToNewTask" | "move">>;
+    & Partial<
+      Pick<TaskActions, "addToTask" | "addToNewTask" | "move" | "tabs">
+    >;
 }): import("solid-js").Element {
   const ports = useCommandPorts();
   const { commands } = ports;
@@ -294,38 +300,36 @@ export default function ProjectTabs(props: {
     const follow = choice.kind === "new" ||
       target.origin !== "row" && current === target.sessionID || lastOnPage;
     const title = target.title.trim().slice(0, MAX_SESSION_TITLE) || "Session";
-    const save = async () => {
-      const task = source
-        ? await actions.move?.({
-          id: source,
-          sessionID: target.sessionID,
-          destination: choice.kind === "new"
-            ? { ...choice, name: title }
-            : choice,
-        })
-        : choice.kind === "new"
-        ? await actions.addToNewTask?.(target.sessionID, title)
-        : choice.kind === "task"
-        ? await actions.addToTask?.(target.sessionID, choice.id)
-        : null;
-      if (lifetime.aborted) return;
-      if (!source && task) props.onAdded?.(task);
+    const afterChoice = (task: TaskRecord | null) => {
       if (
         follow &&
         (choice.kind === "new" || props.model.state.sessionID === current)
       ) {
         if (
-          await props.onFollow?.(target) && choice.kind === "new" && task &&
-          !lifetime.aborted
+          choice.kind === "new" && task
         ) {
-          nameEditor.start({ id: task.id, title: task.name });
+          return Promise.resolve(props.onFollow?.(target)).then((followed) => {
+            if (followed && !lifetime.aborted) {
+              nameEditor.start({ id: task.id, title: task.name });
+            }
+          });
         }
+        return Promise.resolve(props.onFollow?.(target)).then(() => {});
       } else if (!task && source && current === target.sessionID) {
-        await props.onFollow?.(target);
+        return Promise.resolve(props.onFollow?.(target)).then(() => {});
       }
     };
     run(
-      save(),
+      chooseSessionTask({
+        source,
+        sessionID: target.sessionID,
+        title,
+        destination: choice,
+        actions,
+        signal: lifetime,
+        added: (task) => props.onAdded?.(task),
+        follow: afterChoice,
+      }),
       source ? "Moving session" : "Adding to task",
       source,
       target.sessionID,
@@ -341,7 +345,12 @@ export default function ProjectTabs(props: {
       title: title(id),
     },
   });
-  const taskTabs = createMemo(() => props.model.taskTabs());
+  const taskTabs = createMemo(() => {
+    const rows = props.model.taskTabs();
+    return (props.actions.tabs?.(rows) ?? rows) as ReturnType<
+      NonNullable<TaskActions["tabs"]>
+    >;
+  });
   const discovered = createMemo(() => props.model.discovered());
   const discoveredSelected = () =>
     props.model.state.selected?.kind === "discovered";
@@ -367,7 +376,11 @@ export default function ProjectTabs(props: {
       active()?.id,
     ])
   );
-  const title = (id: string) => props.model.sessionTitle(id);
+  const title = (id: string) =>
+    props.rename?.requestedTitle?.({
+      sidecarId: props.project.sidecarId,
+      sessionID: id,
+    }) ?? props.model.sessionTitle(id);
   const crumbCommand = `task.session.open@${createUniqueId()}`;
   ownedCommand(ports, {
     id: crumbCommand,
@@ -486,13 +499,24 @@ export default function ProjectTabs(props: {
           <For each={taskTabs()} keyed={(tab) => tab.id}>
             {(tab) => {
               const editing = () => nameEditor.state.editing?.id === tab().id;
+              const paint = () =>
+                unsettled(
+                  tab().unsettled
+                    ? {
+                      settled: "var(--otk-muted, currentColor)",
+                      requested: "currentColor",
+                    }
+                    : undefined,
+                );
               let control: HTMLElement | undefined;
               const selected = () => active()?.id === tab().id;
               const bindFocus = selectionFocus("tab", selected, () =>
                 editing() ? undefined : control);
               return (
                 <div
-                  class="otk-tab"
+                  class={["otk-tab", paint()?.class]}
+                  aria-busy={paint()?.["aria-busy"]}
+                  style={paint()?.style}
                   ref={[
                     bindFocus,
                     contextTarget<TaskContextTarget>(
@@ -527,6 +551,7 @@ export default function ProjectTabs(props: {
                         control = node}
                       type="button"
                       role="tab"
+                      disabled={tab().placeholder}
                       {...selection({
                         class: "otk-tab-open",
                         kind: "selected",

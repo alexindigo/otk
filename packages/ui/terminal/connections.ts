@@ -29,7 +29,10 @@ export function sessionTerminalTarget(
 }
 
 const sockets = new WeakMap<SidecarConnection, TerminalSocket>();
-const sessions = new WeakMap<SidecarConnection, Map<string, SessionTerminals>>();
+const sessions = new WeakMap<
+  SidecarConnection,
+  Map<string, SessionTerminals>
+>();
 
 export function terminalSessionFor(
   connection: SidecarConnection,
@@ -40,10 +43,19 @@ export function terminalSessionFor(
   if (!owners) sessions.set(connection, owners = new Map());
   const key = JSON.stringify([connection.principal, sessionID]);
   let owner = owners.get(key);
-  if (!owner) owners.set(key, owner = new SessionTerminals(
-    terminalSocketFor(connection), connection, sessionID, solidState, operations,
-    terminalIntentCustody(connection, sessionID),
-  ));
+  if (!owner) {
+    owners.set(
+      key,
+      owner = new SessionTerminals(
+        terminalSocketFor(connection),
+        connection,
+        sessionID,
+        solidState,
+        operations,
+        terminalIntentCustody(connection, sessionID),
+      ),
+    );
+  }
   return owner;
 }
 
@@ -59,7 +71,9 @@ export function terminalSocketFor(
 export function createTerminalConnectionOwner() {
   let connections = new Set<SidecarConnection>();
   const release = (connection: SidecarConnection) => {
-    for (const owner of sessions.get(connection)?.values() ?? []) owner.dispose();
+    for (const owner of sessions.get(connection)?.values() ?? []) {
+      owner.dispose();
+    }
     sessions.delete(connection);
     sockets.get(connection)?.stop();
     sockets.delete(connection);

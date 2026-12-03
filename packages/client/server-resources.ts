@@ -46,7 +46,13 @@ import { createServerProviders } from "./server-providers.ts";
 import type { ProviderDialogTarget } from "@otk/protocol";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
-import { createTaskActions, type TaskActions } from "./task-actions.ts";
+import {
+  createTaskActions,
+  createTaskIntents,
+  previewTaskMembership,
+  type TaskActions,
+} from "./task-actions.ts";
+import { createProjectNameWrites } from "./project-name-writes.ts";
 import type { SessionListRow } from "./session-tree.ts";
 import { createServerSessionRows } from "./server-session-rows.ts";
 import {
@@ -60,7 +66,11 @@ import { createServerCatalogs } from "./server-catalogs.ts";
 import { createSessionLists } from "./session-lists.ts";
 import type { CollectionState, ReadState } from "./collection-state.ts";
 import { createProjectOrder, orderProjectRows } from "./project-order.ts";
-import { collectionProgramMethod, createPrograms, type ProjectProgram } from "./programs.ts";
+import {
+  collectionProgramMethod,
+  createPrograms,
+  type ProjectProgram,
+} from "./programs.ts";
 import { createFileFacts, type FileFacts } from "./file-facts.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
 import type { NotificationLocation } from "./notifications.ts";
@@ -239,6 +249,11 @@ export interface ServerResources {
   metadataEntries(): MergedMetadata[];
   /** Unprojected metadata borrowed from the shared keyed-index owner. */
   indexEntries(sidecar: string): readonly IndexEntry[];
+  confirmSessionWrite?(
+    sidecar: string,
+    receipt: import("@otk/protocol").ContentSession,
+    field: "title" | "archived",
+  ): void;
   indexChanges(sidecar: string): IndexChanges | undefined;
   projectEntries(project: ProjectSelection): MergedEntry[];
   projectMetadata(project: ProjectSelection): readonly MergedMetadata[];
@@ -419,12 +434,21 @@ export function createServerResources(o: {
   const missingOrder = new Map<string, Set<string>>();
   function projectOrder(id: string) {
     let order = orders.get(id);
-    if (!order) orders.set(id, order = createProjectOrder(factory, {
-      connection: () => sidecars.connection(id),
-      failed: (cause) => o.reportOperation?.(operationFailure(cause, {
-        facts: { actionLabel: "Saving project order", target: { sidecarId: id } },
-      })),
-    }));
+    if (!order) {
+      orders.set(
+        id,
+        order = createProjectOrder(factory, {
+          connection: () => sidecars.connection(id),
+          failed: (cause) =>
+            o.reportOperation?.(operationFailure(cause, {
+              facts: {
+                actionLabel: "Saving project order",
+                target: { sidecarId: id },
+              },
+            })),
+        }),
+      );
+    }
     return order;
   }
   const programReplicas = new Map<string, ReturnType<typeof createPrograms>>();
@@ -732,6 +756,30 @@ export function createServerResources(o: {
     }
     return owner;
   };
+  const nameWriters = new Map<
+    string,
+    ReturnType<typeof createProjectNameWrites>
+  >();
+  const nameWriter = (id: string) => {
+    let result = nameWriters.get(id);
+    if (!result) {
+      nameWriters.set(
+        id,
+        result = createProjectNameWrites({
+          factory,
+          connection: () => sidecars.connection(id),
+          failed: (cause) =>
+            o.reportOperation?.(operationFailure(cause, {
+              facts: {
+                actionLabel: "Renaming project",
+                target: { sidecarId: id },
+              },
+            })),
+        }),
+      );
+    }
+    return result;
+  };
   const projectOwner = (id: string) => {
     let owner = projectOwners.get(id);
     if (owner) return owner;
@@ -739,6 +787,8 @@ export function createServerResources(o: {
     projectLabels.set(id, counted);
     owner = createProjectProjection({
       factory,
+      requestedName: (directory, published) =>
+        nameWriter(id).name(directory, published),
       labelChanged(directory, label) {
         const before = counted.get(directory);
         if (label === before) return;
@@ -822,6 +872,25 @@ export function createServerResources(o: {
       });
     }
     return model;
+  };
+  const taskIntents = new Map<string, ReturnType<typeof createTaskIntents>>();
+  const taskWriter = (id: string) => {
+    let owner = taskIntents.get(id);
+    if (!owner) {
+      owner = createTaskIntents({
+        factory,
+        connection: () => sidecars.connection(id),
+        failed: (cause) =>
+          o.reportOperation?.(operationFailure(cause, {
+            facts: {
+              actionLabel: "Saving task changes",
+              target: { sidecarId: id },
+            },
+          })),
+      });
+      taskIntents.set(id, owner);
+    }
+    return owner;
   };
   const hierarchyTaskSignature = (
     tasks: readonly import("@otk/protocol").TaskRecord[],
@@ -951,6 +1020,13 @@ export function createServerResources(o: {
     return model;
   };
   const sessionCollection = createServerSessionRows({
+    preview: (p, entries, tasks, roster) =>
+      previewTaskMembership(
+        taskWriter(p.sidecarId).choices(),
+        entries,
+        tasks,
+        roster,
+      ),
     listOwner,
     listsFor,
     tabInput,
@@ -1005,45 +1081,33 @@ export function createServerResources(o: {
     }
     if (frame.t === "content") requests(id).receive(frame.event);
     let accepted = true;
-    if (frame.t === "index.snapshot" || frame.t === "index.patch") {
+    const replica = inbox(id);
+    const taskProjection = frame.t === "request.result" && frame.outcome.ok
+      ? frame.outcome.taskProjection
+      : undefined;
+    const taskFamiliesPainted = taskProjection &&
+      replica.taskProjection(taskProjection.inbox) &&
+      o.index.taskFamilies(id, taskProjection.index);
+    const indexFrame = frame.t === "index.snapshot" ||
+      frame.t === "index.patch";
+    if (indexFrame) {
       accepted = o.index.receive(id, frame);
       if (!accepted) sidecars.connection(id).send({ t: "resnapshot" });
-      else {
-        requests(id).retireSessions((session) =>
-          !!o.index.get(id, session)?.deleted
-        );
-        projection(id).update(
-          o.index.changes(id)!.ids,
-          frame.t === "index.snapshot",
-        );
-        projectOwners.get(id)?.update(o.index.changes(id)!.metadata);
-        for (const cache of tabInputs.values()) {
-          if (
-            cache.server === id &&
-            o.index.changes(id)!.metadata.some((key) =>
-              cache.dependencies.has(key) ||
-              cache.dependencies.has(
-                o.index.getMetadata(id, key)?.parentID ?? "",
-              )
-            )
-          ) {
-            invalidateTabContext(cache);
-          }
-        }
-        if (o.index.changes(id)!.metadata.length) {
-          if (
-            selected?.sidecarId === id &&
-            o.index.changes(id)!.metadata.includes(selected.sessionID)
-          ) catalogs.bindVisibleCatalog();
-        }
-      }
+    }
+    if (indexFrame && accepted || taskFamiliesPainted) {
+      projectIndex(id, frame.t === "index.snapshot");
     }
     if (frame.t === "welcome") {
+      o.index.resetHierarchyVersion(id);
       projections.get(id)?.reset();
       inbox(id).entities.stale(true);
     }
     if (frame.t === "approvals" || frame.t === "harness") projection(id);
-    inbox(id).receive(frame);
+    replica.receive(frame);
+    if (frame.t === "inbox.snapshot") {
+      taskWriter(id).restore();
+      nameWriter(id).restore();
+    }
     if (frame.t === "digest.progress") {
       for (const facts of frame.values) {
         progressOwner(id).receive(facts.directory ?? "", facts);
@@ -1067,6 +1131,35 @@ export function createServerResources(o: {
     for (const observer of observers) observer.frame?.(id, frame, accepted);
     return accepted;
   };
+  function projectIndex(id: string, baseline: boolean) {
+    requests(id).retireSessions((session) =>
+      !!o.index.get(id, session)?.deleted
+    );
+    projection(id).update(
+      o.index.changes(id)!.ids,
+      baseline,
+    );
+    projectOwners.get(id)?.update(o.index.changes(id)!.metadata);
+    for (const cache of tabInputs.values()) {
+      if (
+        cache.server === id &&
+        o.index.changes(id)!.metadata.some((key) =>
+          cache.dependencies.has(key) ||
+          cache.dependencies.has(
+            o.index.getMetadata(id, key)?.parentID ?? "",
+          )
+        )
+      ) {
+        invalidateTabContext(cache);
+      }
+    }
+    if (o.index.changes(id)!.metadata.length) {
+      if (
+        selected?.sidecarId === id &&
+        o.index.changes(id)!.metadata.includes(selected.sessionID)
+      ) catalogs.bindVisibleCatalog();
+    }
+  }
   const sidecars = o.sidecars(receive);
   const stopLinks = sidecars.subscribe(() => {
     // Reconnection alone cannot revive old evidence. Accepted entity changes
@@ -1362,9 +1455,16 @@ export function createServerResources(o: {
     },
     moveProject: (id, move) => projectOrder(id).move(move),
     programs,
-    async mutateProgram<M extends ProgramMutation>(id: string, method: M, params: RpcParams<M>): Promise<RpcResult<M>> {
+    async mutateProgram<M extends ProgramMutation>(
+      id: string,
+      method: M,
+      params: RpcParams<M>,
+    ): Promise<RpcResult<M>> {
       if (collectionProgramMethod(method)) {
-        return await programs(id).mutate(method, params as RpcParams<typeof method>) as RpcResult<M>;
+        return await programs(id).mutate(
+          method,
+          params as RpcParams<typeof method>,
+        ) as RpcResult<M>;
       }
       const result = await sidecars.connection(id).rpc.call(method, params);
       await Promise.all([
@@ -1429,12 +1529,15 @@ export function createServerResources(o: {
     metadataEntries: () =>
       sidecars.state.list.flatMap((s) => projectOwner(s.id).metadata()),
     indexEntries: (id) => o.index.partition(id),
+    confirmSessionWrite(id, receipt, field) {
+      if (o.index.confirmSession(id, receipt, field)) projectIndex(id, false);
+    },
     indexChanges: (id) => o.index.changes(id),
     receive,
     taskActions: (p) => {
       const rpc = sidecars.connection(p.sidecarId).rpc;
       return {
-        ...createTaskActions(rpc, p.directory),
+        ...createTaskActions(rpc, p.directory, taskWriter(p.sidecarId)),
         async reorder(ids) {
           const tasks = new Map(
             inbox(p.sidecarId).state.inbox.tasks.map((task) => [task.id, task]),
@@ -1521,6 +1624,16 @@ export function createServerResources(o: {
       };
     },
     async updateProject({ sidecarId, directory, projectID }, patch) {
+      if (patch.name !== undefined && Object.keys(patch).length === 1) {
+        const before = inbox(sidecarId).state.inbox.summaries?.[directory]
+          ?.presentation?.name;
+        return await nameWriter(sidecarId).change({
+          directory,
+          projectID,
+          name: patch.name,
+          before,
+        });
+      }
       await sidecars.connection(sidecarId).rpc.call("project.update", {
         directory,
         projectID,
@@ -1545,7 +1658,10 @@ export function createServerResources(o: {
           const program = slot?.ordinal === 0
             ? replica.member(slot.id)
             : undefined;
-          const unsettled = !!slot && (order.unsettled(slot.id) || !!replica.unsettledProject?.(slot.id));
+          const unsettled = nameWriter(s.id).unsettled(directory) ||
+            !!slot &&
+              (order.unsettled(slot.id) ||
+                !!replica.unsettledProject?.(slot.id));
           if (!slot) {
             let reported = missingOrder.get(s.id);
             if (!reported) missingOrder.set(s.id, reported = new Set());
@@ -1562,7 +1678,8 @@ export function createServerResources(o: {
           let labelled = labelledRows.get(row);
           if (
             !labelled || labelled.label !== s.label ||
-            labelled.otkProjectID !== slot?.id || labelled.program !== program || labelled.unsettled !== unsettled
+            labelled.otkProjectID !== slot?.id ||
+            labelled.program !== program || labelled.unsettled !== unsettled
           ) {
             labelled = {
               ...row,

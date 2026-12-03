@@ -19,6 +19,10 @@ type ActiveRename = RenameTarget & { origin: RenameOrigin };
 export type SessionRenameState = InlineRenameState<ActiveRename>;
 export interface SessionRename
   extends Omit<InlineRename<ActiveRename>, "start" | "matches"> {
+  pendingWrites?(
+    target: Selection,
+  ): import("./session-writes.ts").SessionWrite[];
+  requestedTitle?(target: Selection): string | undefined;
   start(target: RenameTarget, origin: RenameOrigin): void;
   matches(target: Omit<RenameTarget, "title">, origin: RenameOrigin): boolean;
 }
@@ -29,6 +33,7 @@ export function createSessionRename(o: {
   reportOperation?: OperationReportPort;
   title?(target: Selection): string | undefined;
   deleted?(target: Selection): boolean;
+  pendingWrites?: SessionRename["pendingWrites"];
 }): SessionRename {
   const owner = createInlineRename<ActiveRename>({
     same: (a, b) =>
@@ -47,6 +52,9 @@ export function createSessionRename(o: {
   });
   return {
     ...owner,
+    pendingWrites: o.pendingWrites,
+    requestedTitle: (target) =>
+      o.pendingWrites?.(target).find((write) => write.kind === "rename")?.title,
     get editing() {
       return owner.editing;
     },

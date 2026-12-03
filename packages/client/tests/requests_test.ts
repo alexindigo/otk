@@ -30,8 +30,14 @@ for (const method of ["terminal.create", "terminal.close"] as const) {
       choice: { dispatched: (value) => admission = value },
     });
     assertEquals(sent.map(({ t }) => t), ["request"]);
-    assertEquals(admission, { window: "original-window", principal: "principal" });
-    assertEquals((tracker.snapshot() as { operations: unknown[] }).operations, []);
+    assertEquals(admission, {
+      window: "original-window",
+      principal: "principal",
+    });
+    assertEquals(
+      (tracker.snapshot() as { operations: unknown[] }).operations,
+      [],
+    );
     tracker.stop();
 
     const resumed: RequestControl[] = [];

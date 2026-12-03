@@ -362,6 +362,9 @@ export interface InboxModel {
   state: InboxState;
   /** Last accepted task answer for this project in the current connection. */
   projectTasks(directory: string): TaskRecord[] | undefined;
+  taskProjection(
+    facts: import("@otk/protocol").TaskProjectionReceipt["inbox"],
+  ): boolean;
   invalidateProjectTasks(): void;
   /** Presentation view of the entity replica: receipt times and transitions. */
   readonly entities: EntityStateStore;
@@ -498,6 +501,27 @@ export function createInbox(
     },
   };
   let generation: string | undefined, revision = -1, epoch = 0, alive = true;
+  let taskRevision = -1;
+  const taskReceipts = new Map<
+    string,
+    { revision: number; task: TaskRecord }
+  >();
+  const entityReceipts = new Map<
+    string,
+    {
+      revision: number;
+      value: NonNullable<InboxSnapshot["entities"]>[string] | null;
+    }
+  >();
+  const entityVersions = new Map<string, number>();
+  let baselineEntityVersion = -1;
+  function paintEntity(
+    key: string,
+    value: NonNullable<InboxSnapshot["entities"]>[string] | null,
+  ) {
+    if (value) (current.inbox.entities ??= {})[key] = value;
+    else delete current.inbox.entities?.[key];
+  }
   let summaryRevision = 0;
   let settlementRevision = 0;
   let observedSummary: { generation: string; revision: number } | undefined;
@@ -518,6 +542,9 @@ export function createInbox(
     if (generation !== value.generation) settlementRevision = 0;
     generation = value.generation;
     revision = value.revision;
+    taskRevision = value.taskRevision ?? -1;
+    baselineEntityVersion = value.entityRevision ?? -1;
+    entityVersions.clear();
     summaryRevision = value.summaryRevision ?? 0;
     current.inbox = {
       ...value.inbox,
@@ -535,6 +562,14 @@ export function createInbox(
         ? { entities: { ...value.inbox.entities } }
         : {}),
     };
+    for (const [id, receipt] of taskReceipts) {
+      if (receipt.revision <= taskRevision) taskReceipts.delete(id);
+      else paintTask(receipt.task);
+    }
+    for (const [key, receipt] of entityReceipts) {
+      if (receipt.revision <= baselineEntityVersion) entityReceipts.delete(key);
+      else paintEntity(key, receipt.value);
+    }
     if (value.epoch !== undefined && value.epoch === currentEpoch?.()) {
       taskScope = currentScope?.();
       if (taskScope) answerTasks(taskScope);
@@ -651,7 +686,63 @@ export function createInbox(
         break;
     }
   };
+  const paintTask = (task: TaskRecord): boolean => {
+    const scope = currentScope?.() ?? taskScope;
+    if (
+      !current.inbox.tasks.some(({ id }) => id === task.id) && (
+        !scope ||
+        projectDirectory(task.directory, current.inbox.summaries ?? {}) !==
+          projectDirectory(scope, current.inbox.summaries ?? {})
+      )
+    ) return false;
+    // Task answers may borrow the previous array, so don't mutate that identity.
+    current.inbox.tasks = [...current.inbox.tasks];
+    apply(current.inbox, { op: "task.upsert", task });
+    return true;
+  };
   return {
+    taskProjection(facts) {
+      if (facts.generation !== generation) return false;
+      let changed = false;
+      const entities: string[] = [];
+      for (const { key, value } of facts.entities) {
+        if (
+          facts.entityRevision <=
+            Math.max(
+              baselineEntityVersion,
+              entityVersions.get(key) ?? -1,
+              entityReceipts.get(key)?.revision ?? -1,
+            )
+        ) continue;
+        paintEntity(key, value);
+        entityReceipts.set(key, { revision: facts.entityRevision, value });
+        entities.push(key);
+      }
+      for (const task of facts.tasks) {
+        if (
+          facts.revision <= taskRevision ||
+          facts.revision <= (taskReceipts.get(task.id)?.revision ?? -1)
+        ) continue;
+        if (!paintTask(task)) continue;
+        taskReceipts.set(task.id, { revision: facts.revision, task });
+        changed = true;
+      }
+      if (changed || entities.length) {
+        const scope = currentScope?.() ?? taskScope;
+        if (changed && scope) answerTasks(scope);
+        advance();
+        if (entities.length) entityStates.observe(entities, "historical");
+        publish({
+          baseline: false,
+          projects: [],
+          sessions: [],
+          tasks: changed,
+          entities,
+          discovery: false,
+        });
+      }
+      return true;
+    },
     projectTasks(directory) {
       void clock.state.revision;
       return projectTasks.get(directory);
@@ -725,6 +816,11 @@ export function createInbox(
         recoveryController = undefined;
         generation = undefined;
         revision = -1;
+        taskRevision = -1;
+        taskReceipts.clear();
+        entityReceipts.clear();
+        entityVersions.clear();
+        baselineEntityVersion = -1;
         summaryRevision = 0;
         settlementRevision = 0;
         recovering = undefined;
@@ -818,7 +914,26 @@ export function createInbox(
           return;
         }
         revision = frame.revision;
-        for (const op of frame.ops) apply(current.inbox, op);
+        for (const op of frame.ops) {
+          if (op.op === "entity.upsert" || op.op === "entity.remove") {
+            const key = op.op === "entity.upsert"
+              ? entityKey(op.value.kind, op.value.id)
+              : op.key;
+            const stamp = frame.entityRevision ?? -1;
+            if ((entityReceipts.get(key)?.revision ?? -1) > stamp) continue;
+            entityReceipts.delete(key);
+            entityVersions.set(key, stamp);
+          }
+          if (op.op === "task.upsert" || op.op === "task.remove") {
+            const id = op.op === "task.upsert" ? op.task.id : op.id;
+            const stamp = frame.taskRevision ?? -1;
+            const receipt = taskReceipts.get(id);
+            if (receipt && receipt.revision > stamp) continue;
+            taskReceipts.delete(id);
+            taskRevision = Math.max(taskRevision, stamp);
+          }
+          apply(current.inbox, op);
+        }
         if (
           taskScope && taskScope === currentScope?.() &&
           frame.ops.some((op) =>
