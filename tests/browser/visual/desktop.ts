@@ -540,7 +540,7 @@ export async function desktopScene(
           await expect(
             page.getByText("deno task check:release", { exact: true }).first(),
           ).toBeVisible();
-          if (hidden) await hideRequest(dock, reopen);
+          if (hidden) await hideRequest(dock, reopen, "permission");
           await blur();
         },
       );
