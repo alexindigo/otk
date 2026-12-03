@@ -208,9 +208,13 @@ function ProjectExecution(
     snapshot: editor.checkpoint,
     restore: editor.restore,
   });
-  const save = ownedAction("Save execution", () => editor.save(), {
-    enabled: () => editor.canSave,
-  });
+  const save = ownedAction(
+    "Save execution",
+    function saveExecution(_, { published }) {
+      return editor.save(published);
+    },
+    { enabled: () => editor.canSave },
+  );
   const target = () =>
     editor.inherited
       ? executionLabel(editor.inherited.desired, editor.templates)
@@ -309,7 +313,6 @@ function ProjectExecution(
             : "otk-action-compact"}
           action={commands.control(save.commandId, undefined, {
             target: { label: editor.name },
-            shown: () => !editor.dirty,
             unshown: "The execution setting was not saved.",
             recovery: "Check the published project setting and try again.",
           })}

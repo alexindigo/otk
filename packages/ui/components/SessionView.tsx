@@ -962,7 +962,6 @@ export default function SessionView(props: {
                                                 action: (run?: string) =>
                                                   workOpenAction(
                                                     commands,
-                                                    props.work,
                                                     workOpenTarget(
                                                       target,
                                                       key,

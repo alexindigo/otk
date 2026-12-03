@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createUniqueId, Show } from "solid-js";
-import { createInlineRename, failureValue } from "@otk/client";
+import {
+  type CommandDefinition,
+  createInlineRename,
+  failureValue,
+} from "@otk/client";
 import { OTHER_PROGRAM_ID, type Program } from "@otk/protocol";
 import { solidState } from "../state/binding.ts";
 import {
@@ -42,20 +46,18 @@ export default function ProgramPicker(props: {
     failure: (error) =>
       failureValue(error, { actionLabel: "Creating program" }),
   });
-  const create = {
+  const create: CommandDefinition<void, void> = {
     id: `program.createInPicker@${createUniqueId()}`,
     title: `${NEW_PROGRAM}...`,
     category: "Programs",
     scope: "control",
-    run: () => {
-      name.start({ title: "" });
-      name.edit(NEW_PROGRAM);
+    run({ published }) {
+      name.start({ title: "" }, { input: NEW_PROGRAM, published });
     },
   };
   ownedCommand(ports, create);
   const start = ports.commands.control(create.id, undefined, {
     target: {},
-    shown: () => !!name.state.editing,
     unshown: "The name field did not open.",
     recovery: "Open the program picker again.",
   });

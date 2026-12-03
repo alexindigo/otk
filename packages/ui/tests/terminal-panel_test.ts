@@ -14,6 +14,7 @@ import { createKeyboard } from "../keyboard/dispatcher.ts";
 import {
   CommandHub,
   FeedbackFailure,
+  type OperationReport,
   RequestFailure,
   TerminalBox,
   terminalRunFailureOwned,
@@ -76,6 +77,131 @@ for (const mode of ["docked", "expanded"] as const) {
     }
   });
 }
+
+Deno.test("terminal close control settles at close, but a rejected mutation stays retryable", async () => {
+  const initial: TerminalInfo = {
+    id: "1",
+    title: "shell",
+    foreground: null,
+    cols: 80,
+    rows: 24,
+    startedAt: 1,
+    status: "running",
+    exitCode: null,
+  };
+  const replacement = { ...initial, startedAt: 2 };
+  const listReply = Promise.withResolvers<typeof initial[]>();
+  const refreshStarted = Promise.withResolvers<void>();
+  const failure = new RequestFailure({
+    code: "terminal.close-rejected",
+    diagnosticID: "close-fixture",
+    retry: "new-intent",
+  });
+  const readFailure = new RequestFailure({
+    code: "terminal-unavailable",
+    diagnosticID: "list-fixture",
+    retry: "new-intent",
+  });
+  let checks = 0, attempts = 0;
+  const connection = {
+    base: new URL("http://fixture/api/"),
+    options: {},
+    rpc: {
+      call(method: string) {
+        if (method === "terminal.close") {
+          return ++attempts <= 2
+            ? Promise.reject(failure)
+            : Promise.resolve(null);
+        }
+        assertEquals(method, "terminal.list");
+        switch (++checks) {
+          case 1:
+            return Promise.resolve([initial]);
+          case 2:
+            refreshStarted.resolve();
+            return listReply.promise;
+          case 3:
+            return Promise.resolve([replacement]);
+          case 4:
+            return Promise.reject(readFailure);
+          default:
+            return Promise.resolve([]);
+        }
+      },
+    },
+  } as unknown as SidecarConnection;
+  const theme = { subscribe: () => () => {} } as unknown as ThemeEngine;
+  const reports: OperationReport[] = [];
+  const box = new TerminalBox();
+  box.toggle();
+  const panel = createTerminalPanel(
+    connection,
+    "tstv1-a",
+    theme,
+    () => {},
+    undefined,
+    box,
+    undefined,
+    {
+      target: { sessionID: "tstv1-a" },
+      report: (value) => void reports.push(value),
+    },
+  );
+  const hub = new CommandHub();
+  let close: Promise<void> | undefined;
+  hub.register({
+    id: "terminal.close",
+    title: "Close terminal",
+    category: "Terminal",
+    scope: "control",
+    run: (context) => {
+      close = panel.closeIndex(0, context.published);
+      return close;
+    },
+  });
+  const action = hub.control("terminal.close", undefined, {
+    target: { label: "shell" },
+    unshown: "The terminal did not close.",
+    recovery: "Try again.",
+  });
+  try {
+    await panel.start();
+    await panel.closeIndex(0);
+    assertEquals(reports.length, 1, "direct calls retain their failure sink");
+    const rejected = await action.run();
+    assert(rejected.kind === "failed");
+    assertStrictEquals(rejected.feedback, panel.state.error);
+    assertEquals(reports.length, 1, "the action consumer owns the toast");
+    assertEquals(panel.state.closing, []);
+    assertEquals(panel.terminals.state.list, [initial]);
+
+    const outcomes: string[] = [];
+    void action.run().then((outcome) => outcomes.push(outcome.kind));
+    await refreshStarted.promise;
+    assertEquals(panel.terminals.state.list, []);
+    await panel.terminals.refresh();
+    assertEquals(panel.terminals.state.list, [replacement]);
+    assertEquals(outcomes, ["shown"]);
+    assertEquals(panel.state.closing, [], "the replacement can be closed");
+    const oldClose = close;
+    assertEquals(await action.run(), { kind: "shown" });
+    await close;
+    const read = panel.terminals.state.read;
+    assert(read.tag === "failed");
+    assertStrictEquals(reports.at(-1)?.cause, readFailure);
+    assertEquals(reports.length, 2, "the list failure has one sink");
+    assert(read.cause.action);
+    await read.cause.action.run();
+    assertEquals(panel.terminals.state.read.tag, "empty");
+    assertEquals(attempts, 4, "read retry does not repeat the mutation");
+    listReply.resolve([]);
+    await oldClose;
+    assertEquals(panel.state.closing, []);
+  } finally {
+    listReply.resolve([]);
+    panel.dispose();
+  }
+});
 
 for (const code of ["terminal-unavailable", "method"]) {
   Deno.test(`terminal panel owns queued Run rejection for ${code}`, async () => {

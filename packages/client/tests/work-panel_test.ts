@@ -71,11 +71,11 @@ Deno.test("WorkPanel pins older replies and resumes following on the latest", ()
 
 Deno.test("WorkPanel steps in work order, clamps without losing the run, and follows at the latest", () => {
   const panel = new WorkPanel();
-  panel.step(scope, -1, []);
+  assertEquals(panel.step(scope, -1, []), false);
   panel.show(scope, { turn: latest, run: "edit" }, turns);
-  panel.step(scope, 1, turns);
+  assertEquals(panel.step(scope, 1, turns), false);
   assertEquals(panel.shown(scope, turns).run, "edit");
-  panel.step(scope, -1, turns);
+  assertEquals(panel.step(scope, -1, turns), true);
   const previous = panel.shown(scope, turns);
   assertEquals([previous.turn, previous.run, previous.following], [
     older,

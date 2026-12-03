@@ -50,7 +50,15 @@ Deno.test("D85 shell layout publishes both fields together and saves independent
   receive({ leftCollapsed: true });
   assertEquals(owner.state.layout.leftCollapsed, true);
 
-  const first = owner.patch({ rightCollapsed: false, rightView: "work" });
+  const published: Partial<ShellLayout>[] = [];
+  const first = owner.patch(
+    { rightCollapsed: false, rightView: "work" },
+    function recordPublication() {
+      const { rightCollapsed, rightView } = owner.state.layout;
+      published.push({ rightCollapsed, rightView });
+    },
+  );
+  assertEquals(published, [{ rightCollapsed: false, rightView: "work" }]);
   assertEquals(owner.state.layout.rightCollapsed, false);
   assertEquals(owner.state.layout.rightView, "work");
   assertEquals(sent.length, 0);
@@ -81,6 +89,7 @@ Deno.test("D85 shell layout publishes both fields together and saves independent
     }),
   );
   await first;
+  assertEquals(published, [{ rightCollapsed: false, rightView: "work" }]);
   assertEquals(owner.state.layout.rightView, "sessions");
   assertEquals(owner.state.layout.rightCollapsed, false);
   receive({ leftCollapsed: true, rightCollapsed: true, rightView: "" });

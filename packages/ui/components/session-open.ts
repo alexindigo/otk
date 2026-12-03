@@ -14,17 +14,11 @@ function observedOpen(
   target: Selection,
   label: string,
   active?: () => boolean,
-  observation?: { shown(): boolean; unshown: string; recovery: string },
+  observation?: { unshown: string; recovery: string },
 ): ActionControl {
   return commands.control(command, args, {
     target: { ...target, label },
     active,
-    shown: () => {
-      const context = commands.context();
-      return context.viewing !== false &&
-        context.sidecar === target.sidecarId &&
-        context.session === target.sessionID;
-    },
     unshown:
       "The requested view did not open. Your current view and input were kept.",
     recovery:
