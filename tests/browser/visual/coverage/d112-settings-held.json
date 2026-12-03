@@ -1,0 +1,15 @@
+{
+  "issue": "D112",
+  "frames": {
+    "settings-program-auto-held@1280": "The Projects settings switch has been activated but still shows the old value while its write is held.",
+    "settings-program-auto-held@600": "The same held Auto group choice is visible under the narrow Settings layout.",
+    "settings-templates-held@1280": "The Projects settings form shows the old path template and Working while the new value is held at the wire.",
+    "settings-templates-held@600": "The narrow Projects settings form shows the old template and Working during the held write.",
+    "settings-program-execution-held@1280": "The Programs row still shows Container: Code review (Debian) after choosing Host with the write held.",
+    "settings-program-execution-held@600": "The narrow Programs row still shows the old execution setting with the Host write held.",
+    "settings-project-execution-held@1280": "The Execution editor shows the Same as program draft and Saving execution while the project override write is held.",
+    "settings-project-execution-held@600": "The narrow Execution editor retains the Same as program draft during the held save.",
+    "project-inactive-held@1280": "The original project row stays unchanged with the Mark inactive write held and its menu dismissed.",
+    "project-inactive-held@600": "The narrow project sidebar retains the original project row during the held Mark inactive write."
+  }
+}

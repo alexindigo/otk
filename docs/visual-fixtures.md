@@ -37,7 +37,16 @@ which demands it itself.
 | 17 | `completion-slash`         | Use the same completion profile; enter `/` and wait for the command results.                                                                                            |
 | 18 | `composer-shield-held`     | Open the parent and hold its real Auto-accept request before server settlement. At 1280 px, seed the sidebar project visit.                                             |
 
+The held settings scenes use this canonical profile too.
+`settings-program-auto-held` holds Auto group, `settings-templates-held` holds a
+path template save, and `project-inactive-held` holds Mark inactive for a quiet
+project in the sidebar.
+
 ## Desktop (`desktop.ts`)
+
+`settings-program-execution-held` chooses Host for Release engineering and
+`settings-project-execution-held` changes the project to Same as program. Both
+hold the exact execution write before it reaches the server.
 
 The desktop profile starts with a tracked review project and fixed visit clock,
 a prior approved permission, the `Release review` task, a discovered nightly
