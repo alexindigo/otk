@@ -4,6 +4,7 @@ import {
   hashFor,
   lamp,
   metaList,
+  type ProjectSelection,
   retryTimingLabel,
   type SessionRename,
 } from "@otk/client";
@@ -16,14 +17,14 @@ export function currentCrumbRetry(row: CrumbRowItem) {
 
 export function bindCrumbItem(
   row: CrumbRowItem,
-  directory: string,
+  project: ProjectSelection,
   rename: SessionRename | undefined,
   now: () => number,
 ): CrumbItem {
   const light = lamp(row.lamp);
   if (!("sessionID" in row)) return { ...row, light };
   const identity = {
-    sidecarId: row.actions.sidecarId,
+    sidecarId: project.sidecarId,
     sessionID: row.sessionID,
   };
   const field = rename?.matches(identity, "chip") ? rename.state : undefined;
@@ -32,7 +33,7 @@ export function bindCrumbItem(
     ...row,
     light,
     href: hashFor(identity),
-    tooltip: metaList([row.title, directory]),
+    tooltip: metaList([row.title, project.directory]),
     editing: field && rename?.editing ? field : undefined,
     pendingTitle: field?.pendingTitle,
     retryLabel: retry ? retryTimingLabel(retry, now()) : undefined,

@@ -15,6 +15,7 @@ import {
   type CrumbItem,
   crumbPresentation,
   crumbTitle,
+  showCompactCrumbTitle,
 } from "./crumb-presentation.ts";
 export type { CrumbItem } from "./crumb-presentation.ts";
 const omission = " ... ";
@@ -64,7 +65,11 @@ export default function Crumb(props: {
   const label = () => (
     <span class="otk-trail-title otk-crumb-title otk-control-label">
       <Show
-        when={!props.menu && (props.compact || props.measure === "compact")}
+        when={showCompactCrumbTitle(
+          props.item,
+          !!props.compact || props.measure === "compact",
+          !!props.menu,
+        )}
         fallback={
           <TitleLabel pending={props.item.pendingTitle}>
             {props.item.title}
