@@ -17,6 +17,7 @@ import {
 import type { Rect } from "./regions.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import { hiddenRequest, hideRequest, viewConversation } from "./fixtures.ts";
+import { holdChoice } from "./hold-choice.ts";
 const reviewImage = new URL(
   "../../support/visual-canon-review.png",
   import.meta.url,
@@ -45,6 +46,8 @@ export const desktopScenes = new Set([
   "transcript-error",
   "settings-programs",
   "settings-execution",
+  "settings-program-execution-held",
+  "settings-project-execution-held",
   "form-dock",
 ]);
 
@@ -79,7 +82,8 @@ export async function desktopScene(
     state.product("layout.patch", {
       leftWidth: 248,
       rightWidth: 320,
-      leftCollapsed: scene === "permission-hidden" && width === 600,
+      leftCollapsed: width === 600 &&
+        (scene === "permission-hidden" || scene.endsWith("-execution-held")),
       rightCollapsed: true,
       rightView: "sessions",
     });
@@ -637,11 +641,42 @@ export async function desktopScene(
         await blur();
       });
     }
-    case "settings-execution": {
+    case "settings-program-execution-held": {
+      const programs = page.getByRole("region", {
+        name: "Programs",
+        exact: true,
+      });
+      const row = programs.getByRole("row").filter({
+        has: page.getByRole("rowheader", {
+          name: "Release engineering",
+          exact: true,
+        }),
+      });
+      return await shot({ "program-execution": row }, async () => {
+        const held = await holdChoice(page, "execution.set");
+        await failedReview();
+        await act("disconnect");
+        await button("Settings").click();
+        const picker = row.getByRole("button", { name: /New sessions run on/ });
+        await expect(picker).toContainText("Container: Code review (Debian)");
+        await picker.click();
+        await page.getByRole("option", { name: "Host", exact: true }).click();
+        await held().toMatchObject({
+          scope: { kind: "program" },
+          mode: "host",
+        });
+        await blur();
+      });
+    }
+    case "settings-execution":
+    case "settings-project-execution-held": {
       const dialog = page.getByRole("dialog", { name: /^Project settings:/ });
       return await shot(
         { "settings-dialog": dialog },
         async () => {
+          const held = scene === "settings-project-execution-held"
+            ? await holdChoice(page, "execution.set")
+            : undefined;
           await failedReview();
           await act("seed-visual-discovered");
           await act("disconnect");
@@ -661,6 +696,20 @@ export async function desktopScene(
           await expect(
             execution.getByText("Overridden by this project", { exact: true }),
           ).toBeVisible();
+          if (held) {
+            await execution.getByRole("button", { name: /New sessions run on/ })
+              .click();
+            await page.getByRole("option", { name: /^Same as program\b/ })
+              .click();
+            await execution.getByRole("button", {
+              name: "Save execution",
+              exact: true,
+            }).click();
+            await held().toMatchObject({
+              scope: { kind: "project" },
+              mode: "inherit",
+            });
+          }
           await blur();
         },
       );

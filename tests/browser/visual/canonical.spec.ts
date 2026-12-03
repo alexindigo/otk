@@ -6,7 +6,6 @@ import {
   type TestInfo,
   type WebSocketRoute,
 } from "@playwright/test";
-import type { ClientFrame, RpcMethods } from "@otk/protocol";
 import { checksAnsweredQuestionInWorkLog } from "../../support/visual-answered-driver.ts";
 import type { TestState } from "../fixtures/test-state.ts";
 import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
@@ -14,6 +13,7 @@ import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
 import { desktopScenes } from "./desktop.ts";
+import { holdChoice } from "./hold-choice.ts";
 import {
   hiddenRequest,
   hideRequest,
@@ -39,22 +39,6 @@ const settings = (page: Page) =>
   page.getByRole("region", { name: "Settings", exact: true });
 const approvalShield = (page: Page) =>
   prompt(page).getByRole("button", { name: "Auto-approve", exact: true });
-
-/** Hold the real intent at the wire so no approval publication can settle this pose. */
-async function holdApproval(page: Page) {
-  let held: unknown;
-  await page.routeWebSocket("**/api/ws", (browser) => {
-    const server = browser.connectToServer();
-    browser.onMessage((message) => {
-      const frame: ClientFrame = JSON.parse(message.toString());
-      if (frame.t === "request" && frame.method === "permission.auto") {
-        held = frame.params;
-      } else server.send(message);
-    });
-  });
-  return (params: RpcMethods["permission.auto"]["params"]) =>
-    expect.poll(() => held).toEqual(params);
-}
 
 /** Transition real welcomes as server-change does; no app reload/restart or DOM injection. */
 async function buildTransition(page: Page) {
@@ -132,7 +116,7 @@ async function captureCanonical(
     target: "model-catalog",
   });
   await state.product("layout.patch", {
-    leftCollapsed: width === 600,
+    leftCollapsed: width === 600 && scene !== "project-inactive-held",
     rightCollapsed: true,
     leftWidth: 248,
     rightWidth: 320,
@@ -165,6 +149,11 @@ async function captureCanonical(
     "settings-header": () => settings(page).locator(":scope > header"),
     "settings-rows": () =>
       settings(page).getByRole("region", { name: "Appearance settings" }),
+    "project-settings": () =>
+      settings(page).getByRole("region", {
+        name: "Project settings",
+        exact: true,
+      }),
   } satisfies Record<string, () => Locator>;
   type Region = keyof typeof regions;
   const chrome: Region[] = [
@@ -341,7 +330,7 @@ async function captureCanonical(
       });
     case "composer-shield-held":
       return await shot(chrome, async () => {
-        const expectHeld = await holdApproval(page);
+        const expectHeld = await holdChoice(page, "permission.auto");
         if (width === 1280) await visitProject();
         await open(parent);
         if (width === 1280) await expect(projectVisit()).toHaveText("now");
@@ -350,9 +339,63 @@ async function captureCanonical(
         await shield.click();
         const menu = page.getByRole("menu", { name: "Session permissions" });
         await menu.getByText("Auto-accept", { exact: true }).click();
-        await expectHeld({ sessionID: parent, enabled: true });
+        await expectHeld().toEqual({ sessionID: parent, enabled: true });
         await expect(menu).toBeHidden();
         await shield.blur();
+      });
+    case "project-inactive-held":
+      return await shot(["sidebar"], async () => {
+        const held = await holdChoice(page, "projects.inactive");
+        await visitProject();
+        await open(parent);
+        const row = projectRow();
+        await expect(row).toHaveAttribute("data-rollup", "none");
+        await expect(projectVisit()).toHaveText("now");
+        await row.locator(".otk-project-menu > button").click();
+        const item = page.getByRole("menuitem", {
+          name: "Mark inactive",
+          exact: true,
+        });
+        await item.click();
+        await held().toEqual({ directory: state.directory, inactive: true });
+        await page.keyboard.press("Escape");
+        await page.evaluate(() =>
+          (document.activeElement as HTMLElement)?.blur()
+        );
+      });
+    case "settings-program-auto-held":
+    case "settings-templates-held":
+      return await shot(["project-settings"], async () => {
+        const auto = scene === "settings-program-auto-held";
+        const held = await holdChoice(
+          page,
+          auto ? "programs.auto" : "projects.templates",
+        );
+        await open(parent);
+        await page.getByRole("button", { name: "Settings", exact: true })
+          .click();
+        const region = regions["project-settings"]();
+        await region.evaluate((node) =>
+          node.scrollIntoView({ block: "center" })
+        );
+        if (auto) {
+          const toggle = region.getByRole("switch", {
+            name: "Auto group programs by owner",
+          });
+          await toggle.click();
+          await held().toEqual({ value: true });
+        } else {
+          const templates = ["~/Review/{project}/"];
+          await region.locator("textarea[name=templates]").fill(templates[0]);
+          await region.getByRole("button", {
+            name: "Save templates",
+            exact: true,
+          }).click();
+          await held().toEqual({ templates });
+        }
+        await page.evaluate(() =>
+          (document.activeElement as HTMLElement)?.blur()
+        );
       });
     case "composer-steer":
       await shot(chrome, async () => {
