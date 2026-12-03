@@ -33,6 +33,8 @@ export interface ApprovalSnapshot {
   enabled: string[];
   revision: number;
   decisions?: Record<string, ApprovalDecision>;
+  /** Effective appearance if the session override is removed. Not authorization. */
+  projectFallbacks?: Record<string, boolean>;
   projectRevision?: number;
 }
 export interface ApprovalRequestReceipts {

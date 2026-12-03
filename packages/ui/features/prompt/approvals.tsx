@@ -30,11 +30,14 @@ const choices = [
 
 export default function PermissionsToggle(props: {
   on: boolean;
-  selected: "project" | "auto" | "ask";
+  selected: boolean | null;
+  requested?: { choice: boolean | null; on: boolean };
   scope: string;
   onChoose(choice: boolean | null): void;
 }) {
   const on = () => props.on;
+  const paint = () =>
+    props.requested && approvalPaint(props.on, props.requested.on);
   return (
     <Menu
       label="Session permissions"
@@ -42,6 +45,7 @@ export default function PermissionsToggle(props: {
       trigger={<ShieldCheckIcon />}
       triggerClass="otk-auto-approve-toggle otk-icon-button"
       triggerOn={on()}
+      triggerUnsettled={paint()}
       tooltip={`Auto-approve is ${
         on() ? "on" : "off"
       }. Choose whether to allow each permission request once for ${props.scope}. Native rules apply first.`}
@@ -54,8 +58,13 @@ export default function PermissionsToggle(props: {
             {...tooltip(`${choice.label} - ${choice.help}`)}
             {...selection({
               kind: "pressed",
-              selected: props.selected === choice.value,
+              selected:
+                (props.requested ? props.requested.choice : props.selected) ===
+                  choice.enabled,
             })}
+            aria-busy={props.requested?.choice === choice.enabled
+              ? "true"
+              : undefined}
             onClick={() => props.onChoose(choice.enabled)}
           >
             <SelectionContent>{choice.label}</SelectionContent>
@@ -64,4 +73,10 @@ export default function PermissionsToggle(props: {
       </For>
     </Menu>
   );
+}
+
+export function approvalPaint(settled: boolean, requested: boolean) {
+  const color = (on: boolean) =>
+    on ? "var(--otk-action-text)" : "var(--otk-fg-3)";
+  return { settled: color(settled), requested: color(requested) };
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { taskTab } from "../../pages/task-strip.ts";
 import type { Locator } from "@playwright/test";
+import type { ClientFrame, ServerFrame } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { notificationTest as hiddenTest } from "../../fixtures/notifications.ts";
@@ -25,6 +26,134 @@ const activityStatuses = (activity: Locator) =>
   activity.getByRole("status").filter({ hasText: /\S/ });
 
 test.use({ profile: "contract-attention-auto" });
+test("attention.auto-choice-is-visible-before-wire-and-survives-reload", {
+  tag: ["@attention", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const root = await seed(state, "Reload with an unsaved approval choice");
+  const sent: Pick<
+    Extract<ClientFrame, { t: "request" }>["ref"],
+    "key" | "clientID" | "window"
+  >[] = [];
+  let forwarding = false;
+  let forward: (() => void) | undefined;
+  await page.routeWebSocket("**/api/ws", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      const frame: ClientFrame = JSON.parse(message.toString());
+      if (frame.t === "request" && frame.method === "permission.auto") {
+        const { key, clientID, window } = frame.ref;
+        sent.push({ key, clientID, window });
+        if (!forwarding) {
+          forward = () => server.send(message);
+          return;
+        }
+      }
+      server.send(message);
+    });
+  });
+  await openSession(state, page, root.id);
+  const toggle = page.getByRole("button", {
+    name: "Auto-approve",
+    exact: true,
+  });
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await toggle.click();
+  await page.getByRole("menuitem", { name: "Auto-accept", exact: true })
+    .click();
+  await expect.poll(() => sent.length).toBe(1);
+  await expect(toggle).toHaveAttribute("aria-busy", "true");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  forward = undefined;
+  await page.reload();
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(toggle).toHaveAttribute("aria-busy", "true");
+  expect(sent).toEqual([sent[0], sent[0]]);
+  forwarding = true;
+  forward!();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(toggle).not.toHaveAttribute("aria-busy", "true");
+  await page.reload();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  expect(sent).toHaveLength(2);
+});
+
+test(
+  "attention.auto-choice-keeps-the-latest-target-on-remount-and-shows-refusal",
+  {
+    tag: ["@attention", "@isolated"],
+  },
+  async ({ isolatedState: state, page }) => {
+    const root = await seed(state, "Scoped approval"),
+      other = await seed(state, "Other approval");
+    const held: { value: unknown; forward(): void; refuse(): void }[] = [];
+    const reason = "This approval choice was refused by the fixture.";
+    await page.routeWebSocket("**/api/ws", (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((message) => {
+        const frame: ClientFrame = JSON.parse(message.toString());
+        if (frame.t !== "request" || frame.method !== "permission.auto") {
+          server.send(message);
+          return;
+        }
+        held.push({
+          value: (frame.params as { enabled: unknown }).enabled,
+          forward: () => server.send(message),
+          refuse: () =>
+            socket.send(JSON.stringify(
+              {
+                t: "request.rejected",
+                ref: frame.ref,
+                error: {
+                  code: "permission",
+                  retry: "none",
+                  diagnosticID: "approval-fixture-refusal",
+                  facts: { reason },
+                },
+              } satisfies ServerFrame,
+            )),
+        });
+      });
+    });
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await state.product("prefs.set", { key: "animationsOff", value: false });
+    await openSession(state, page, root.id);
+    const shield = page.getByRole("button", {
+      name: "Auto-approve",
+      exact: true,
+    });
+    const choice = (name: string) =>
+      page.getByRole("menuitem", { name, exact: true });
+    await shield.click();
+    await choice("Auto-accept").click();
+    await expect(shield).toHaveAttribute("aria-busy", "true");
+    await expect(shield).toHaveCSS("animation-name", "otk-unsettled-pulse");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(shield).toHaveCSS("animation-name", "none");
+    await expect(shield).not.toHaveCSS("box-shadow", "none");
+    await shield.click();
+    await expect(choice("Auto-accept")).toHaveAttribute("aria-busy", "true");
+    await choice("Always ask").click();
+    await openSession(state, page, other.id);
+    await expect(shield).not.toHaveAttribute("aria-busy", "true");
+    await openSession(state, page, root.id);
+    await expect(shield).toHaveAttribute("aria-busy", "true");
+    await shield.click();
+    await expect(choice("Always ask")).toHaveAttribute("aria-busy", "true");
+    await page.keyboard.press("Escape");
+    expect(held.map((item) => item.value)).toEqual([true]);
+    held[0].forward();
+    await expect.poll(() => held.map((item) => item.value)).toEqual([
+      true,
+      false,
+    ]);
+    await expect(shield).toHaveAttribute("aria-busy", "true");
+    held[1].refuse();
+    await expect(shield).not.toHaveAttribute("aria-busy", "true");
+    await expect(shield).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText(reason, { exact: true })).toBeVisible();
+  },
+);
+
 hiddenTest(
   "attention.automatic-held-permission-is-quiet-and-real-reply-updates-only-own-family",
   { tag: ["@attention", "@isolated"] },
