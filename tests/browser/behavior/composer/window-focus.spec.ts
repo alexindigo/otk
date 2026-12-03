@@ -64,13 +64,14 @@ test("composer.window-focus-restores-on-visible", tags, async ({
   page,
 }) => {
   await openComposer(state, page);
-  expect(await page.evaluate(bodyFocused)).toBe(true);
+  await expect(prompt(page)).toBeFocused();
   await page.evaluate(() => {
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       value: "hidden",
     });
     try {
+      (document.activeElement as HTMLElement).blur();
       document.dispatchEvent(new Event("visibilitychange"));
     } finally {
       Reflect.deleteProperty(document, "visibilityState");

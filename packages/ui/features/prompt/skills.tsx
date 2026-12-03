@@ -66,7 +66,7 @@ export function createSkillPicker(
         width: rect.width,
         height: rect.height,
         origin: anchor,
-        focus: ctx.focus,
+        focus: () => ctx.focus("draft-edit"),
       });
     },
   });
@@ -171,7 +171,7 @@ export function createSkillPicker(
             name: skill.name,
             ...(skill.id ? { id: skill.id } : {}),
           }).catch(ctx.fail)}
-        focusAfterPick={ctx.focus}
+        focusAfterPick={() => ctx.focus("pick")}
       />
     </div>
   );

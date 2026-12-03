@@ -21,7 +21,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
           change: ctx.change,
           settle: ctx.settleDraft,
           focus: () => {
-            ctx.focus();
+            ctx.focus("draft-edit");
             ctx.change((draft) => draft, (draft) => draft.input.length);
           },
         })
@@ -38,7 +38,7 @@ export function registerAttachmentsPrompt(prompt: PromptRegistry): void {
                 }
                 : current;
             });
-          } else ctx.focus();
+          } else ctx.focus("draft-edit");
         },
         async drop(items) {
           if (!items.length) return;

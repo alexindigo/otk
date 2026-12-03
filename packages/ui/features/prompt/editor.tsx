@@ -56,7 +56,7 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
         run: () => {
           ctx.change(editorSave);
           dialog?.close();
-          ctx.focus();
+          ctx.focus("draft-edit");
         },
       });
       const cancel = ownedCommand(ctx, {
@@ -67,7 +67,7 @@ export function registerEditorPrompt(prompt: PromptRegistry): void {
         run: () => {
           ctx.change((current) => ({ ...current, editor: undefined }));
           dialog?.close();
-          ctx.focus();
+          ctx.focus("draft-edit");
         },
       });
       ctx.own(

@@ -9,6 +9,7 @@ export default function AttachControl(props: {
   hint?: string;
   registerOpener(open: () => void): () => void;
   onFiles(files: File[]): void;
+  onClose(): void;
 }) {
   const description = `attach-${createUniqueId()}`;
   let fileInput: HTMLInputElement | undefined;
@@ -46,10 +47,12 @@ export default function AttachControl(props: {
         multiple
         hidden
         aria-label="Attachments"
+        onCancel={props.onClose}
         onChange={(event) => {
           const files = Array.from(event.currentTarget.files ?? []);
           event.currentTarget.value = "";
           props.onFiles(files);
+          props.onClose();
         }}
       />
     </>

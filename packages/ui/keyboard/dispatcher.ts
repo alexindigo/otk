@@ -8,7 +8,6 @@ export interface Keyboard {
   keymap: Keymap;
   focus(): string;
   focusOwner: ReturnType<typeof createFocusOwner>;
-  focusHome: ReturnType<typeof createFocusOwner>["home"];
   layer(command: string, when?: () => boolean, rank?: number): () => void;
   onLayerClose(command: string): () => void;
   close(event: KeyEvent): boolean;
@@ -58,7 +57,6 @@ export function createKeyboard(
   return {
     keymap,
     focus: () => document.activeElement?.getAttribute("name") ?? "",
-    focusHome: focusOwner.home,
     focusOwner,
     onLayerClose(command: string): () => void {
       resets.add(command);

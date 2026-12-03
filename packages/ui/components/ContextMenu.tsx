@@ -66,10 +66,13 @@ export default function ContextMenu(
         reason === "pointer" ? anchor : undefined,
       );
     returnFocus = () => {
-      focusControl(focused, {
+      const options = {
         focusVisible:
           (dispatcher?.focusOwner.modality() ?? reason) === "keyboard",
-      });
+      };
+      if (dispatcher) {
+        dispatcher.focusOwner.surfaceClosed(focused, false, options);
+      } else focusControl(focused, options);
     };
     origin.dispatchEvent(
       new CustomEvent("otk-context-retain", {
