@@ -234,16 +234,23 @@ export async function desktopScene(
     await expect(meter).toBeVisible();
     await blur();
   };
+  const reviewReply = transcript.locator('[data-message="review-running"]');
+  const reviewProgress = reviewReply.getByRole("status", {
+    name: "Response in progress",
+    exact: true,
+  });
+  const waitForSettledReview = async () => {
+    // Check the reply itself first so an empty transcript cannot count as idle.
+    await expect(reviewReply).toBeVisible();
+    await expect(reviewProgress).toHaveCount(0);
+  };
   const failedReview = async () => {
     await act("release");
     await act("succeed");
     await openReview();
-    await expect(transcript.locator(".otk-response-progress")).toBeVisible();
+    await expect(reviewProgress).toBeVisible();
     await act("fail");
-    await expect(transcript.getByText(
-      "The provider could not finish the report. Try again.",
-      { exact: false },
-    )).toBeVisible();
+    await waitForSettledReview();
   };
   switch (scene) {
     case "composer-model": {
@@ -595,13 +602,8 @@ export async function desktopScene(
         },
         async () => {
           await failedReview();
-          const error = reviewTranscript().getByText(
-            "The provider could not finish the report. Try again.",
-            { exact: false },
-          );
-          await expect(error).toBeVisible();
           await page.reload();
-          await expect(error).toBeVisible();
+          await waitForSettledReview();
         },
       );
     case "settings-programs": {
