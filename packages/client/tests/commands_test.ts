@@ -7,6 +7,24 @@ import {
 } from "@std/assert";
 import { CommandHub } from "@otk/client";
 
+Deno.test("private commands remain dispatchable but do not appear in public discovery", async () => {
+  const hub = new CommandHub();
+  let calls = 0;
+  const close = {
+    id: "--otk-close",
+    title: "Close control",
+    category: "Controls",
+    userFacing: false,
+    run: () => calls++,
+  };
+  hub.register(close);
+  hub.register({ id: "open", title: "Open", category: "Controls", run() {} });
+  assertEquals(hub.availableCommands().map(({ id }) => id), ["open"]);
+  assertEquals(hub.enabled(close.id), true);
+  await hub.run(close.id);
+  assertEquals(calls, 1);
+});
+
 Deno.test("command discovery does not construct errors for unavailable inputs", () => {
   const hub = new CommandHub();
   hub.register({

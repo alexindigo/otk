@@ -398,6 +398,7 @@ export default function Popover(props: {
       id: closeId,
       title: `Close ${props.label}`,
       category: "Controls",
+      userFacing: false,
       run: () => dismiss(undefined, "keyboard"),
     });
     onSettled(() =>
