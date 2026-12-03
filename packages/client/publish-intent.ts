@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { ChoiceAdmission, ClientIntent, RequestOptions } from "./requests.ts";
 
 /** Per owner/key: keep the admitted flight and only the latest successor. */
 export interface IntentFlight<T> {
@@ -44,4 +45,74 @@ export function advanceIntent<K, T>(
   if (pair.queued === undefined) pending.delete(key);
   else pending.set(key, { flight: admit(key, pair.queued) });
   return true;
+}
+
+export interface HeldIntent<T> {
+  value: T;
+  intent: ClientIntent;
+  admission?: ChoiceAdmission;
+}
+
+/** A feature supplies its own payload schema; the tracker only receives its admission. */
+export function intentWriteThrough<T>(options: {
+  storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+  scope: readonly string[];
+  clientID: string;
+  principal: string | undefined;
+  decode(value: unknown): T;
+}) {
+  const key = JSON.stringify([
+    "otk.intent.v1",
+    ...options.scope,
+    options.clientID,
+    options.principal,
+  ]);
+  type Pair = IntentFlight<HeldIntent<T>>;
+  function decodeHeld(value: unknown): HeldIntent<T> {
+    const entry = value as HeldIntent<unknown>;
+    if (
+      entry?.intent?.clientID !== options.clientID ||
+      typeof entry.intent.key !== "string" ||
+      (entry.admission && (typeof entry.admission.window !== "string" ||
+        entry.admission.principal !== options.principal))
+    ) throw new Error("Invalid saved intent authority");
+    return { ...entry, value: options.decode(entry.value) };
+  }
+  function load(): Map<string, Pair> {
+    const saved: [string, Pair][] = JSON.parse(options.storage.getItem(key) ?? "[]");
+    return new Map(saved.map(([id, pair]) => [id, {
+      flight: decodeHeld(pair.flight),
+      queued: pair.queued && decodeHeld(pair.queued),
+    }]));
+  }
+  function save(entries: Iterable<readonly [string, Pair]>) {
+    const records = [...entries].map(([id, pair]) => [id, {
+      flight: persistedIntent(pair.flight),
+      queued: pair.queued && persistedIntent(pair.queued),
+    }]);
+    if (records.length) options.storage.setItem(key, JSON.stringify(records));
+    else options.storage.removeItem(key);
+  }
+  return { load, save };
+}
+
+function persistedIntent<T>({ value, intent, admission }: HeldIntent<T>) {
+  return { value, intent, admission };
+}
+
+export function admittedIntent<T>(
+  held: HeldIntent<T>,
+  remember: () => void,
+): RequestOptions {
+  return {
+    intent: held.intent,
+    presentation: "feature-owned",
+    choice: {
+      admission: held.admission,
+      dispatched(admission) {
+        held.admission = admission;
+        remember();
+      },
+    },
+  };
 }

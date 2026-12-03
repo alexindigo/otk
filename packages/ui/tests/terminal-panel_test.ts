@@ -175,17 +175,20 @@ Deno.test("terminal close control settles at close, but a rejected mutation stay
     assertEquals(panel.state.closing, []);
     assertEquals(panel.terminals.state.list, [initial]);
 
-    const outcomes: string[] = [];
-    void action.run().then((outcome) => outcomes.push(outcome.kind));
+    const staleRead = panel.terminals.refresh();
     await refreshStarted.promise;
+    assertEquals(await action.run(), { kind: "shown" });
+    await close;
     assertEquals(panel.terminals.state.list, []);
+    assertEquals(checks, 2, "the close receipt paints without another list");
     await panel.terminals.refresh();
     assertEquals(panel.terminals.state.list, [replacement]);
-    assertEquals(outcomes, ["shown"]);
     assertEquals(panel.state.closing, [], "the replacement can be closed");
     const oldClose = close;
     assertEquals(await action.run(), { kind: "shown" });
     await close;
+    assertEquals(checks, 3, "the replacement closes without another list");
+    await panel.terminals.refresh();
     const read = panel.terminals.state.read;
     assert(read.tag === "failed");
     assertStrictEquals(reports.at(-1)?.cause, readFailure);
@@ -195,6 +198,7 @@ Deno.test("terminal close control settles at close, but a rejected mutation stay
     assertEquals(panel.terminals.state.read.tag, "empty");
     assertEquals(attempts, 4, "read retry does not repeat the mutation");
     listReply.resolve([]);
+    await staleRead;
     await oldClose;
     assertEquals(panel.state.closing, []);
   } finally {

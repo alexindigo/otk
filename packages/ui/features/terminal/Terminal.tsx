@@ -30,6 +30,7 @@ import {
   TerminalIcon,
 } from "../../components/ChromeIcons.tsx";
 import { TabPanels, TabStrip } from "../../components/Tabs.tsx";
+import type { UnsettledPaint } from "../../components/Unsettled.tsx";
 import { SurfaceDisclosure } from "../../components/Disclosure.tsx";
 import ActionButton from "../../components/ActionButton.tsx";
 import { RunIcon } from "../../components/tools/ToolIcons.tsx";
@@ -40,7 +41,7 @@ import { contextTarget } from "../../components/context-target.ts";
 import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
 import { focusControl } from "../../keyboard/focus.ts";
 import { solidState } from "../../state/binding.ts";
-import { sessionTerminalTarget } from "../../terminal/connections.ts";
+import { sessionTerminalTarget, terminalSessionFor } from "../../terminal/connections.ts";
 import { terminalFrame } from "../../terminal/effects.ts";
 import {
   createTerminalPanel,
@@ -151,6 +152,11 @@ function PendingRow(props: {
     </div>
   );
 }
+
+const terminalIntentPaint: UnsettledPaint = {
+  settled: "var(--otk-fg-2)",
+  requested: "var(--otk-fg)",
+};
 
 function TerminalContent(
   props: { model: TerminalPanelModel; box: TerminalBox; dockID: string },
@@ -309,6 +315,14 @@ function TerminalContent(
     ),
     (id) => !model.state.closing.includes(id),
   );
+  const pendingTab = () => {
+    const target = model.terminals.state.creating;
+    if (!target) return;
+    return {
+      label: target === "container" ? "Opening container terminal" : "Opening terminal",
+      paint: terminalIntentPaint,
+    };
+  };
   return (
     <section
       class="otk-terminal"
@@ -348,6 +362,10 @@ function TerminalContent(
               selected={model.selectedIndex()}
               onSelect={model.selectIndex}
               closeAction={close}
+              pendingTab={pendingTab()}
+              unsettled={(tab) => tab.id && model.state.closing.includes(tab.id)
+                ? terminalIntentPaint
+                : undefined}
             />
           </>
         }
@@ -526,6 +544,9 @@ function OpenTerminal(
     reportOperation && { target, report: reportOperation },
     shell.containerTerminal &&
       (() => shell.containerTerminal?.(props.sidecarId, props.sessionID)),
+    terminalSessionFor(props.connection, props.sessionID, reportOperation && {
+      target, report: reportOperation,
+    }),
   );
   onSettled(() => {
     void model.start();
