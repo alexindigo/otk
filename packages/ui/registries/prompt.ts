@@ -45,6 +45,8 @@ export interface PromptProps {
   onStop(): Promise<void>;
   /** Operation progress, read from the session feedback owner. */
   progress?(): string | undefined;
+  /** The composer command's own progress, not unrelated view feedback. */
+  commandProgress?(): string | undefined;
 }
 /** An input port keeps native selection/focus owned by the prompt component. */
 export interface PromptContext extends SessionPorts {

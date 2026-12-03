@@ -8,7 +8,7 @@ import { settledNativeReply } from "../../pages/transcript.ts";
 
 test.use({ profile: "revert-native" });
 
-test("composer.send-and-stop-remain-available-during-a-reply", {
+test("composer.one-submit-control-queues-and-stops-during-a-reply", {
   tag: ["@composer", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
   const { id } = await state.native<{ id: string }>("/session", "POST", {
@@ -20,7 +20,9 @@ test("composer.send-and-stop-remain-available-during-a-reply", {
     rightCollapsed: true,
   });
   const row = page.locator(".otk-prompt-actions");
-  const send = row.locator("[data-primary-action]");
+  // D106: "it must be ONE COMPONENT, where inside that component you swap one
+  // button with another, so there is no chance that two buttons appear".
+  const send = row.locator(".otk-composer-submit button");
   const stop = row.locator('button[data-action="stop"]');
   const steer = row.getByRole("button", { name: "Steer", exact: true });
   await expect(send).toHaveCount(1);
@@ -42,35 +44,26 @@ test("composer.send-and-stop-remain-available-during-a-reply", {
     }, { timeout: 30_000 }).toBe(true);
     await expect(stop).toHaveAccessibleName("Stop");
     await expect(stop).toBeEnabled();
-    await expect(send).toBeVisible();
-    await expect(send).toBeDisabled();
+    await expect(send).toHaveCount(1);
+    await expect(send).toHaveAccessibleName("Stop");
     const before = await send.boundingBox();
     await input(page).fill(followUp);
     await expect(send).toBeEnabled();
-    await expect(stop).toBeEnabled();
+    await expect(send).toHaveAccessibleName("Send");
+    await expect(stop).toHaveCount(0);
     await expect(steer).toHaveCount(0);
     expect(await send.boundingBox()).toEqual(before);
-    const canSteer = state.controller.info!.version === "2.2.6";
     await expect(send).toHaveAccessibleDescription(
-      canSteer
-        ? /Send - delivered to the running reply now/
-        : /Send - queued until the reply finishes/,
+      /Send - queued until the reply finishes/,
     );
     await state.queue([answer]);
     await send.click();
     const sent = page.locator("[data-role=user]").filter({ hasText: followUp });
     await expect(sent.getByText(followUp, { exact: true })).toBeVisible();
-    if (canSteer) {
-      await expect.poll(() =>
-        frames.sent.some(({ frame }) =>
-          frame.method === "session.prompt" &&
-          frame.params?.delivery === "steer" &&
-          JSON.stringify(frame.params?.parts).includes(followUp)
-        )
-      ).toBe(true);
-    } else {
-      await expect(sent.getByText("Queued", { exact: true })).toBeVisible();
-    }
+    await expect(sent.getByText("Queued", { exact: true })).toBeVisible();
+    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+      .toHaveLength(1);
+    await expect(send).toHaveAccessibleName("Stop");
   } finally {
     await state.release(held.gate);
   }
@@ -87,8 +80,10 @@ test("composer.send-and-stop-remain-available-during-a-reply", {
       return receivedPrompt(requests, restart);
     }, { timeout: 30_000 }).toBe(true);
     await input(page).fill("Keep this draft during Stop.");
-    await expect(send).toBeEnabled();
-    await stop.click();
+    await expect(send).toHaveAccessibleName("Send");
+    await send.focus();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
     await expect.poll(() =>
       frames.sent.some(({ frame }) =>
         frame.method === "session.abort" && frame.params?.sessionID === id

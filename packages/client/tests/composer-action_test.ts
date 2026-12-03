@@ -106,7 +106,7 @@ function busyComposer(
 
 for (
   const [draft, parts, expected, hint] of [
-    ["plain text", [], "steer", "delivered to the running reply now"],
+    ["plain text", [], "queue", "queued until the reply finishes"],
     ["upload", [uploadedImage], "queue", "queued until the reply finishes"],
     ["history", [restoredImage], "queue", "queued until the reply finishes"],
   ] as const
@@ -403,10 +403,9 @@ for (const source of ["enter", "button"] as const) {
       assertEquals(owner.state.sending, true);
       assertEquals(payloads, ["first message"]);
       draft = "";
-      assertEquals(owner.state.label, "Send");
-      assertEquals(owner.state.available, false);
-      assertEquals(owner.state.showStop, true);
-      assertEquals(owner.state.stop.available, true);
+      assertEquals(owner.state.label, "Stop");
+      assertEquals(owner.state.available, true);
+      assertEquals(owner.state.pending, true);
       await owner.activate("enter");
       await owner.activate("button");
       assertEquals(stops, 0);
@@ -414,6 +413,8 @@ for (const source of ["enter", "button"] as const) {
       assertEquals(stops, 1);
       ack.resolve();
       await first;
+      assertEquals(owner.state.label, "Stop");
+      assertEquals(owner.state.pending, false);
       assertEquals(
         delivery.state.receipts.some((r) => r.phase === "queued"),
         true,

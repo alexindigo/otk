@@ -344,12 +344,10 @@ for (const busy of ["compaction", "turn"] as const) {
       await input(page).fill("Inspect send affordance");
       await expect(page.getByRole("button", { name: "Steer", exact: true }))
         .toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Send", exact: true }))
-        .toHaveAccessibleDescription(
-          busy === "compaction" || state.controller.info!.version === "1.19.3"
-            ? /Send - queued until the reply finishes/
-            : /Send - delivered to the running reply now/,
-        );
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await expect(send).toHaveAccessibleDescription(
+        /Send - queued until the reply finishes/,
+      );
 
       const text = "Follow-up one: check the current build.";
       const next = "Follow-up two: review the release notes.";
@@ -361,7 +359,8 @@ for (const busy of ["compaction", "turn"] as const) {
         });
       const queued = (text: string) =>
         bubble(text).getByText("Queued", { exact: true });
-      await prompt(page, text);
+      await input(page).fill(text);
+      await send.click();
       await expect(queued(text)).toBeVisible();
       const id1 = await bubble(text).getAttribute("data-message");
       await prompt(page, next);
@@ -748,7 +747,7 @@ test.describe("V2 native delivery options", () => {
 });
 
 test(
-  "composer.send-click-steers-at-the-next-step-after-held-tool",
+  "composer.palette-steers-at-the-next-step-after-held-tool",
   tags,
   async ({
     isolatedState: state,
@@ -785,14 +784,19 @@ test(
       await state.queue([answer]);
       await expect(page.getByRole("button", { name: "Steer", exact: true }))
         .toHaveCount(0);
-      const send = page.getByRole("button", { name: "Send", exact: true });
-      await expect(send).toHaveAccessibleDescription(
-        v2
-          ? /Send - delivered to the running reply now/
-          : /Send - queued until the reply finishes/,
-      );
+      await expect(page.getByRole("button", { name: "Send", exact: true }))
+        .toHaveAccessibleDescription(/Send - queued until the reply finishes/);
+      await page.keyboard.press("Control+k");
+      const palette = page.getByRole("dialog", {
+        name: "Commands",
+        exact: true,
+      });
+      await expect(palette).toBeVisible();
+      const steer = palette.getByText("Steer: send to the running agent now", {
+        exact: true,
+      });
       if (v2) {
-        await send.click();
+        await steer.click();
         const row = page.locator("[data-role=user]").filter({ hasText: next });
         await expect(row.getByText("Steering", { exact: true })).toBeVisible();
         await expect(row.getByRole("button", { name: "Recall", exact: true }))
@@ -803,6 +807,9 @@ test(
             frame.params?.delivery === "steer"
           ),
         ).toHaveLength(1);
+      } else {
+        await expect(steer).toHaveCount(0);
+        await page.keyboard.press("Escape");
       }
       expect(
         (await providerRequests(state)).some((body) => body.includes(next)),
@@ -848,7 +855,7 @@ for (const width of [1280, 800]) {
     const answer = "The controlled turn has settled.";
     const held = await state.queue([answer], "held");
     const row = page.locator(".otk-prompt-actions");
-    const primary = row.locator("[data-primary-action]");
+    const primary = row.locator(".otk-composer-submit button");
     const stop = row.locator('button[data-action="stop"]');
     const steer = page.getByRole("button", { name: "Steer", exact: true });
     const draft = "Keep this follow-up in the draft.";
@@ -864,8 +871,6 @@ for (const width of [1280, 800]) {
         );
         return {
           primary: [x, y, width, height],
-          stop: row.querySelector('[data-action="stop"]')
-            ?.getBoundingClientRect().toJSON(),
           row: [bounds.x, bounds.y, bounds.width, bounds.height],
           offRow: buttons.filter((button) => {
             const box = button.getBoundingClientRect();
@@ -880,12 +885,16 @@ for (const width of [1280, 800]) {
       });
     let released = false;
     try {
+      await expect(primary).toHaveCount(1);
+      await expect(primary).toHaveAccessibleName("Send");
+      const initial = await primary.elementHandle();
       await prompt(page, turn);
       await expectProviderUserInput(state, turn);
       await expect(primary).toHaveCount(1);
-      await expect(primary).toHaveAccessibleName("Send");
-      await expect(primary).toBeDisabled();
+      await expect(primary).toHaveAccessibleName("Stop");
       await expect(stop).toBeEnabled();
+      expect(await primary.evaluate((el, first) => el === first, initial))
+        .toBe(true);
       await page.evaluate(() => document.fonts.ready);
       const before = await geometry();
       const unchanged = async () => {
@@ -903,17 +912,15 @@ for (const width of [1280, 800]) {
       await expect(primary).toHaveAccessibleName("Send");
       await expect(primary).toBeEnabled();
       await expect(steer).toHaveCount(0);
-      await expect(stop).toBeEnabled();
-      expect((await geometry()).stop).toEqual(before.stop);
+      await expect(stop).toHaveCount(0);
       await expect.poll(async () => (await geometry()).offRow).toEqual([]);
       expect((await geometry()).hitsPrimary).toBe(true);
       await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
       await input(page).fill("");
-      await expect(primary).toHaveAccessibleName("Send");
-      await expect(primary).toBeDisabled();
+      await expect(primary).toHaveAccessibleName("Stop");
+      await expect(primary).toBeEnabled();
       await expect(steer).toHaveCount(0);
       await expect(stop).toBeEnabled();
-      expect((await geometry()).stop).toEqual(before.stop);
       await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
 
       await input(page).fill(draft);
@@ -929,6 +936,8 @@ for (const width of [1280, 800]) {
       await expect(stop).toHaveCount(0);
       await expect(primary).toBeEnabled();
       await expect(primary).toHaveAccessibleName("Send");
+      expect(await primary.evaluate((el, first) => el === first, initial))
+        .toBe(true);
       await expect.poll(async () =>
         Math.max(
           ...(await geometry()).primary.map((value, index) =>
