@@ -79,6 +79,8 @@ test("sessions.working-inventory-ends-but-undelivered-trail-retains-helpers", {
     name: "Working trail",
     sessions: [root],
   });
+  // D104: keep the root link, but do not Open the inventory-only helper.
+  await state.product("sessions.opened", { sessionID: root, opened: true });
   await activity(state, helper, "hold");
   await activity(state, nested, "hold");
   await viewByUrl(state, page, root);
@@ -112,7 +114,8 @@ test("sessions.working-inventory-ends-but-undelivered-trail-retains-helpers", {
   await activity(state, nested, "release");
   // D76: the explicitly opened nested finish stays without an unseen lamp.
   await visibleOnScreen(crumb(root));
-  await visibleOnScreen(crumb(helper));
+  // D104: membership and undelivered work do not make this ancestor a crumb.
+  await expect(crumb(helper)).toHaveCount(0);
   await visibleOnScreen(crumb(nested));
   await expect(crumb(nested).locator(".otk-status-light")).toHaveAttribute(
     "data-state",

@@ -109,6 +109,8 @@ test(
         }),
       ),
     });
+    // D103: the cold project route restores the last session only if Open.
+    await state.product("sessions.opened", { sessionID: s.id, opened: true });
     const frames = await wire(page);
     await openSession(state, page, s.id);
     await page.locator("[data-panel-view=timeline]").click();

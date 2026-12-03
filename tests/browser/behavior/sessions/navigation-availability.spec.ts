@@ -14,6 +14,12 @@ for (const control of ["task", "session"] as const) {
       const first = "tstv1-otk", second = "tstv1-second";
       const from = await seedSessionTask(state, first, "Starting task");
       const target = await seedSessionTask(state, second, "Destination task");
+      if (control === "task") {
+        // D103: task switches require Open destinations in both directions.
+        for (const sessionID of [first, second]) {
+          await state.product("sessions.opened", { sessionID, opened: true });
+        }
+      }
       const frames = await wire(page);
       await openSession(state, page, first);
       const click = (id: string, taskID = target.id) =>
@@ -86,6 +92,8 @@ test("sessions.navigation-retry-keeps-destination", {
   const first = "tstv1-otk", second = "tstv1-second";
   await seedSessionTask(state, first, "Starting task");
   const task = await seedSessionTask(state, second, "Destination task");
+  // D103: Retry of the original tab intent can only land on an Open member.
+  await state.product("sessions.opened", { sessionID: second, opened: true });
   let refused = false;
   await wire(page, (frame) => {
     if (refused || frame.method !== "tasks.select") return frame;

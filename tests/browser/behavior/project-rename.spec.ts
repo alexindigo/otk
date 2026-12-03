@@ -107,6 +107,11 @@ test(
         body: { title: "Another project's session" },
       },
     );
+    // D103: an ordinary click needs an Open destination in the other project.
+    await state.product("sessions.opened", {
+      sessionID: other.id,
+      opened: true,
+    });
     const old = row(state, page);
     const target = page.locator(
       `[data-project=${JSON.stringify(other.directory)}] .otk-project-open`,

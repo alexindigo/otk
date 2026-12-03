@@ -23,6 +23,8 @@ test(
       name: "Parent task",
       sessions: [root],
     });
+    // D104: keep the root link available without assigning the helper.
+    await state.product("sessions.opened", { sessionID: root, opened: true });
     await activity(state, child, "hold");
     const frames = await wire(page);
     await state.product("layout.patch", {

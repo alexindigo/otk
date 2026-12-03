@@ -31,6 +31,11 @@ test.describe("delivered helper", () => {
         name: "Review helper",
         sessions: [parent],
       });
+      // D103/D104: both the ancestor link and Close handoff need an Open parent.
+      await state.product("sessions.opened", {
+        sessionID: parent,
+        opened: true,
+      });
       await openSession(state, page, parent);
       const pill = page.getByRole("button", { name: /^Subagents:/ });
       const menu = page.getByRole("menu", { name: "Subagents", exact: true });
@@ -138,6 +143,11 @@ test("sessions.opened-helpers-are-ordered-crumbs-until-closed", tags, async ({
     name: "Review",
     directory: state.directory,
     sessions: [parent.id],
+  });
+  // D104: start with the parent Open; helper Open order is still user-driven.
+  await state.product("sessions.opened", {
+    sessionID: parent.id,
+    opened: true,
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await state.product("prefs.set", { key: "theme", value: "otk-dark" });
@@ -328,6 +338,8 @@ test(
         directory: state.directory,
         sessions: [id],
       });
+      // D103/D104: keep the tab destination and the parent return link Open.
+      await state.product("sessions.opened", { sessionID: id, opened: true });
     }
     await openSession(state, page, parent.id);
     const pill = subagents(page);
@@ -426,6 +438,11 @@ test(
       directory: state.directory,
       name: "Settings review",
       sessions: [parent.id],
+    });
+    // D103/D104: keep the parent available for the return link and handoff.
+    await state.product("sessions.opened", {
+      sessionID: parent.id,
+      opened: true,
     });
     await openSession(state, page, parent.id);
 
