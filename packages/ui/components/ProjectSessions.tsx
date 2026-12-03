@@ -469,7 +469,7 @@ export default function ProjectSessions(
       <Show
         when={props.project}
         fallback={
-          <p class="otk-muted">Choose a project to browse its sessions.</p>
+          <PaneState message="Choose a project to browse its sessions." />
         }
       >
         <Show when={props.page}>
