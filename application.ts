@@ -351,7 +351,8 @@ export async function startApplication(
     registerSessionActions(
       rpc,
       undefined,
-      (directory, tx) => inbox.activate(directory, tx),
+      undefined,
+      inbox.taskCreation.prepareFork,
     );
     registerPrompt(rpc);
     registerProjectEdit(rpc, backend);

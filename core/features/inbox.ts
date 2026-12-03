@@ -97,7 +97,7 @@ interface OperationTarget {
 }
 /** Application-owned metadata only; the index remains the sole session owner. */
 export class InboxFeature implements FrameSource {
-  #createTaskSession: ReturnType<typeof taskCreate>;
+  readonly taskCreation: ReturnType<typeof taskCreate>;
   #taskScopes = new Map<string, () => ViewLease>();
   #taskProjects = new Map<string, readonly TaskRecord[]>();
   *#listedTasks(view: ViewLease): Iterable<string> {
@@ -472,7 +472,14 @@ export class InboxFeature implements FrameSource {
     programContainers?: ProgramContainerRuntime,
     requests?: import("@otk/store").Requests,
   ) {
-    this.#createTaskSession = taskCreate(stores.tasks, index, requests);
+    this.taskCreation = taskCreate(
+      stores.tasks,
+      stores.seen,
+      index,
+      () => this.user,
+      (directory, tx) => this.activate(directory, tx),
+      requests,
+    );
     this.supervision = new SessionSupervision((id) =>
       index.projectInstance(id)
     );
@@ -585,7 +592,7 @@ export class InboxFeature implements FrameSource {
       () => [...this.#tasks.values()],
       (id) =>
         entityRequiresVisibility(this.states.get(entityKey("session", id))),
-      this.#createTaskSession.pending,
+      this.taskCreation.pending,
     );
     for (const project of this.#projects.values()) {
       this.summaries.ensure(project.directory);
@@ -1205,14 +1212,13 @@ export class InboxFeature implements FrameSource {
   }
 
   register(rpc: RpcRegistry): void {
-    this.#createTaskSession.register(
-      rpc,
-      (directory, tx) => this.activate(directory, tx),
-    );
+    this.taskCreation.register(rpc);
     const s = this.stores, user = () => this.user;
     const added = (ctx: RpcContext, session: ContentSession) => {
       const run = (tx: StoreWrite) => {
-        this.activate(session.directory, tx);
+        this.taskCreation.placeSession(ctx, session, {
+          directory: session.directory,
+        }, tx);
         return {
           ...s.projects.get(user(), session.directory),
           sessionID: session.id,
