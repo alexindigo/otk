@@ -63,6 +63,7 @@ export interface SessionPorts {
   /** Consumer-supplied project/task context for a session's surfaces. */
   location?(id: string): string;
   shells?(): RunningShells | undefined;
+  terminalBox?(): import("@otk/client").TerminalBox;
   trail?(): TrailModel | undefined;
   liveWork?: LiveWorkOwner;
   liveClock?: LiveClock;

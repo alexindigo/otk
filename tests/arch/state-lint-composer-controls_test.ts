@@ -4,74 +4,122 @@ import { inspect, verdict, viewSources } from "./state-lint.ts";
 
 const components = "packages/ui/components/";
 const prompt = components + "Prompt.tsx";
-const css = components + "Prompt.css";
+const footer = components + "prompt/footer/";
 const popover = components + "surface/Popover.tsx";
 const takeovers = components + "ComposerTakeovers.tsx";
 const takeoverCss = components + "ComposerTakeovers.css";
 
-const shape = `import "./Prompt.css";
-import Fit from "./OverflowRow.tsx";
-export default function Prompt() {
-  return <div class="otk-prompt-actions">
-    <Fit class="otk-prompt-fitted-slots" splitAfter="settings" singleLine scrollRequired={false} />
-    <div class="otk-prompt-steer-slot"><Show when={steer}><button>Steer</button></Show></div>
-    <div class={["otk-prompt-send-slot", { "is-join": joined }]}><Primary /></div>
-  </div>;
-}`;
-const tracks = `
-.otk-prompt-actions {
-  display: grid;
-  grid-template-columns: [chips] minmax(0, 1fr) [tools] auto [steer] auto [send] auto;
-  grid-template-rows: auto;
-}
-.otk-prompt-fitted-slots { grid-column: chips / steer; grid-row: 1; }
-.otk-prompt-steer-slot { grid-column: steer; grid-row: 1; }
-.otk-prompt-send-slot { grid-column: send; grid-row: 1; }
-`;
+Deno.test("S9 follows the D102 terminal binding and rejects a leaf mirror or unguarded toggle", async () => {
+  const composerPath = footer + "ComposerFooter.tsx";
+  const leafPath = footer + "TerminalControl.tsx";
+  const paths = [composerPath, leafPath, footer + "ControlsGroup.tsx"];
+  const actual = Object.fromEntries(
+    await Promise.all(
+      paths.map(async (path) => [path, await Deno.readTextFile(path)] as const),
+    ),
+  );
+  assertEquals(findings("S9", actual), []);
+  const mirrors = actual[leafPath].replace(
+    "return props.expanded;",
+    "return copy();",
+  )
+    .replace(
+      "  return (",
+      "  const [copy] = createSignal(props.expanded);\n  return (",
+    );
+  assert(mirrors.includes("return copy();"));
+  const unguarded = actual[composerPath].replace(
+    "if (!terminalEnabled()) return;",
+    "",
+  );
+  assert(unguarded !== actual[composerPath]);
+  for (
+    const mutant of [{ [leafPath]: mirrors }, { [composerPath]: unguarded }]
+  ) {
+    assert(
+      findings("S9", { ...actual, ...mutant }).some((finding) =>
+        finding.path === leafPath &&
+        finding.operation === "unowned surface port"
+      ),
+    );
+  }
+});
+
+const shape = {
+  [prompt]: `import Footer from "./prompt/footer/ComposerFooter.tsx";
+    export default function Prompt() { return <form><Footer /></form>; }`,
+  [footer + "ComposerFooter.tsx"]: `import Settings from "./SettingsGroup.tsx";
+    import Controls from "./ControlsGroup.tsx";
+    export default function Footer() { return <div class="otk-prompt-actions"><Settings /><Controls /></div>; }`,
+  [footer + "ComposerFooter.css"]:
+    `.otk-prompt-actions { display: grid; grid-template-columns: minmax(0, 1fr) max-content; grid-template-rows: auto; }`,
+  [footer + "ControlsGroup.tsx"]:
+    `import AttachControl from "./AttachControl.tsx";
+    import TerminalControl from "./TerminalControl.tsx";
+    import SubmitControl from "./SubmitControl.tsx";
+    export default function Controls(props) { return <div class="otk-composer-controls">
+      <div class="otk-composer-attach-slot"><Show when={props.attach}>{(attach) => <AttachControl {...attach()} />}</Show></div>
+      <div class="otk-composer-terminal-slot"><Show when={props.terminal}>{(terminal) => <TerminalControl {...terminal()} />}</Show></div>
+      <div class="otk-composer-submit-slot"><SubmitControl {...props.submit} /></div>
+    </div>; }`,
+  [footer + "ControlsGroup.css"]:
+    `.otk-composer-controls { display: flex; flex-wrap: nowrap; }
+    .otk-composer-attach-slot, .otk-composer-terminal-slot, .otk-composer-submit-slot { display: grid; flex: none; }`,
+};
 
 const findings = (rule: string, source: Record<string, string>) =>
   inspect(new Map(Object.entries(source))).filter((d) =>
     String(d.rule) === rule
   );
 
-Deno.test("S14 requires persistent named composer slots in the same explicit row", () => {
-  assertEquals(findings("S14", { [prompt]: shape, [css]: tracks }), []);
+Deno.test("S14 requires D102's independent groups, fixed slots and data-only leaves", () => {
+  assertEquals(findings("S14", shape), []);
+  const controls = footer + "ControlsGroup.tsx",
+    css = footer + "ControlsGroup.css";
   for (
     const broken of [
-      shape.replace(
-        '<div class="otk-prompt-steer-slot"><Show when={steer}><button>Steer</button></Show></div>',
-        "<Show when={steer}><button>Steer</button></Show>",
-      ),
-      shape.replace(
-        'class="otk-prompt-steer-slot"',
-        'class="otk-prompt-steer-slot" hidden={!steer}',
-      ),
-      shape.replace("singleLine scrollRequired", "{...options} scrollRequired"),
-      shape.replace('splitAfter="settings"', 'splitAfter="attach"'),
-      shape.replace("<Fit class=", "<ForeignFit class="),
-      shape.replace(
-        '<div class={["otk-prompt-send-slot", { "is-join": joined }]}><Primary /></div>',
-        '{joined && <div class="otk-prompt-send-slot"><Primary /></div>}',
-      ),
+      {
+        [prompt]:
+          `import Fit from "./OverflowRow.tsx"; export default () => <Fit items={settingsAndTools} />;`,
+      },
+      {
+        [controls]: shape[controls].replace(
+          "when={props.attach}",
+          "when={wide && props.attach}",
+        ),
+      },
+      {
+        [controls]: shape[controls].replace(
+          'class="otk-composer-attach-slot"',
+          'class="otk-composer-attach-slot" hidden={!wide}',
+        ),
+      },
+      {
+        [controls]: shape[controls].replace(
+          "otk-composer-attach-slot",
+          "otk-composer-terminal-slot",
+        ),
+      },
+      {
+        [css]: shape[css] +
+          "@media(width < 800px) { .otk-composer-attach-slot { display:none; } }",
+      },
+      { [css]: shape[css] + ".otk-composer-attach-slot { order: 2; }" },
+      {
+        [footer + "AttachControl.tsx"]:
+          `import { createComposerSelection } from "@otk/client";`,
+      },
+      {
+        [footer + "AttachControl.tsx"]:
+          `import Terminal from "./TerminalControl.tsx";`,
+      },
     ]
   ) {
-    const rejects = findings("S14", { [prompt]: broken, [css]: tracks });
-    assert(rejects.length > 0, broken);
+    const rejects = findings("S14", { ...shape, ...broken });
+    assert(rejects.length > 0, JSON.stringify(broken));
     assertEquals(verdict(rejects, "report"), 1);
     assertEquals(verdict(rejects, "fail"), 1);
   }
-  for (
-    const broken of [
-      tracks.replace("grid-row: 1;", ""),
-      tracks.replace(
-        "[chips] minmax(0, 1fr) [tools] auto",
-        "[tools] auto [chips] minmax(0, 1fr)",
-      ),
-      `${tracks}@media (width < 800px) { .shell :is(.otk-prompt-actions) { grid-template-rows: auto auto; } }`,
-      `${tracks}.otk-prompt-steer-slot:empty { display: none; }`,
-      `${tracks}.otk-prompt-actions.is-busy { grid-auto-flow: row dense; }`,
-    ]
-  ) assert(findings("S14", { [prompt]: shape, [css]: broken }).length);
 });
 
 Deno.test("S15 requires the shared owner on interactive and passive native opening paths", () => {

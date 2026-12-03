@@ -85,9 +85,11 @@ export async function expectPrimaryBlocked(
     new RegExp(`${reason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
   );
 }
-/** The composer's primary control, whether it currently offers Send or Stop. */
+/** The composer's persistent Send control (Join in a collapsed child). */
 export const send = (page: Page): Locator =>
   page.locator(`.otk-prompt ${PRIMARY_ACTION}`);
+export const stop = (page: Page): Locator =>
+  page.locator('.otk-prompt [data-action="stop"]:visible');
 
 /** Locator form of rule 3 for scenes outside the rendered region audit. */
 export async function expectRuleThree(scope: Page | Locator): Promise<void> {

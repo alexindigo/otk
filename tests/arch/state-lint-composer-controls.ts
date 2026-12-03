@@ -7,16 +7,28 @@ const ui = "packages/ui/components/";
 const popover = `${ui}surface/Popover.tsx`;
 const tooltipHost = `${ui}surface/TooltipHost.tsx`;
 const prompt = `${ui}Prompt.tsx`;
-const promptStyle = `${ui}Prompt.css`;
+const footer = `${ui}prompt/footer/`;
+const footerPath = `${footer}ComposerFooter.tsx`;
+const controlsPath = `${footer}ControlsGroup.tsx`;
+const settingsPath = `${footer}SettingsGroup.tsx`;
 const overflowStyle = `${ui}OverflowRow.css`;
 const takeovers = `${ui}ComposerTakeovers.tsx`;
 const takeoverStyle = `${ui}ComposerTakeovers.css`;
 const row = "otk-prompt-actions";
 const slots = [
-  "otk-prompt-fitted-slots",
-  "otk-prompt-steer-slot",
-  "otk-prompt-send-slot",
+  "otk-composer-attach-slot",
+  "otk-composer-terminal-slot",
+  "otk-composer-submit-slot",
 ] as const;
+const controlsRow = "otk-composer-controls";
+const leaves = [
+  "AttachControl",
+  "TerminalControl",
+  "SubmitControl",
+  "ModeControl",
+  "AgentPicker",
+  "EffortControl",
+];
 const takeoverRow = "otk-composer-activity-line";
 const takeoverSlots = ["otk-composer-route", "otk-composer-live-slot"] as const;
 type Emit = (node: t.Node, operation: string) => void;
@@ -32,7 +44,8 @@ function hasAttr(node: t.JSXOpeningElement, key: string) {
   );
 }
 
-function childRoot(s: ViewSource, child: t.Node) {
+function childRoot(s: ViewSource, child: t.Node | undefined) {
+  if (!child) return;
   let output = child;
   if (output.type === "JSXExpressionContainer") output = output.expression;
   if (call(output) && output.callee.type === "ArrowFunctionExpression") {
@@ -60,16 +73,18 @@ const promptShape: Shape = {
   [row]: {
     declarations: {
       display: "grid",
-      "grid-template-columns":
-        "[chips] minmax(0, 1fr) [tools] auto [steer] auto [send] auto",
+      "grid-template-columns": "minmax(0, 1fr) max-content",
       "grid-template-rows": "auto",
     },
   },
-  [slots[0]]: {
-    declarations: { "grid-column": "chips / steer", "grid-row": "1" },
-  },
-  [slots[1]]: { declarations: { "grid-column": "steer", "grid-row": "1" } },
-  [slots[2]]: { declarations: { "grid-column": "send", "grid-row": "1" } },
+};
+const controlShape: Shape = {
+  [controlsRow]: { declarations: { display: "flex", "flex-wrap": "nowrap" } },
+  ...Object.fromEntries(
+    slots.map((
+      slot,
+    ) => [slot, { declarations: { display: "grid", flex: "none" } }]),
+  ),
 };
 const takeoverShape: Shape = {
   [takeoverRow]: {
@@ -183,7 +198,7 @@ function cssShape(
               continue;
             }
             if (
-              /^grid(?:$|-auto|-template|-column|-row|-area)|^flex(?:-flow|-wrap)$/
+              /^grid(?:$|-auto|-template|-column|-row|-area)|^flex(?:-flow|-wrap)$|^order$/
                 .test(key) ||
               key === "all" ||
               key === "display" && ["none", "contents"].includes(val) ||
@@ -215,10 +230,13 @@ export function interactionRow(
   emit: Emit,
 ) {
   const header = s.path === takeovers;
-  if (s.path !== prompt && !header) return;
-  const rowClass = header ? takeoverRow : row;
-  const slotClasses = header ? takeoverSlots : slots;
-  const stylesheet = header ? takeoverStyle : promptStyle;
+  if (!header) {
+    composerRow(s, styles, emit);
+    return;
+  }
+  const rowClass = takeoverRow;
+  const slotClasses = takeoverSlots;
+  const stylesheet = takeoverStyle;
   const roots = s.all.filter((n): n is t.JSXElement =>
     n.type === "JSXElement" && baseClass(s, n.openingElement) === rowClass
   );
@@ -252,43 +270,146 @@ export function interactionRow(
     );
   }
 
-  if (header) {
-    if (children.some((slot) => slot && property(slot.name) !== "div")) {
-      reject("reserve the destination and live tracks with native wrappers");
-    }
-    cssShape(styles, takeoverStyle, takeoverShape, reject);
-    return;
+  if (children.some((slot) => slot && property(slot.name) !== "div")) {
+    reject("reserve the destination and live tracks with native wrappers");
   }
+  cssShape(styles, takeoverStyle, takeoverShape, reject);
+}
 
-  const fit = children[0];
-  if (fit) {
-    const imported = s.importOrigin(fit.name);
-    const split = s.ref(attr(s, fit, "splitAfter"));
-    const singleLine = attr(s, fit, "singleLine");
-    const scrollRequired = attr(s, fit, "scrollRequired");
-    if (
-      imported?.module !== `${ui}OverflowRow.tsx` ||
-      imported.name !== "default" ||
-      !hasAttr(fit, "singleLine") ||
-      (singleLine &&
-        (singleLine.type !== "BooleanLiteral" || !singleLine.value)) ||
-      split?.keys.length !== 0 || literal(split.node) !== "settings" ||
-      scrollRequired?.type !== "BooleanLiteral" || scrollRequired.value
-    ) {
-      reject(
-        "the shared single-line OverflowRow must split settings before tools",
+function composerRow(
+  s: ViewSource,
+  styles: ReadonlyMap<string, string>,
+  emit: Emit,
+) {
+  const root = s.path === footerPath;
+  const controls = s.path === controlsPath;
+  const permissionsToggle = "packages/ui/features/prompt/approvals.tsx";
+  const leaf = s.path === permissionsToggle ||
+    leaves.some((name) => s.path === `${footer}${name}.tsx`);
+  const named = (node: t.JSXOpeningElement | undefined, path: string) => {
+    const origin = node && s.importOrigin(node.name);
+    return origin?.module === path && origin.name === "default";
+  };
+  const jsx = s.all.filter((n): n is t.JSXElement => n.type === "JSXElement");
+  const children = (element: t.JSXElement) =>
+    element.children.filter((child) =>
+      !(child.type === "JSXText" && !child.value.trim()) &&
+      !(child.type === "JSXExpressionContainer" &&
+        child.expression.type === "JSXEmptyExpression")
+    );
+  const badAttribute = (node: t.JSXOpeningElement) =>
+    node.attributes.some((a) =>
+      a.type === "JSXSpreadAttribute" ||
+      ["hidden", "style", "classList", "inert"].includes(jsxKey(a))
+    );
+  if (s.path === prompt) {
+    if (!jsx.some((n) => named(n.openingElement, footerPath))) {
+      emit(s.all[0], "Prompt must mount ComposerFooter");
+    }
+    if (styles.has(overflowStyle)) {
+      cssShape(
+        styles,
+        overflowStyle,
+        overflowShape,
+        (message) => emit(s.all[0], message),
       );
     }
   }
-  for (const slot of children.slice(1)) {
-    if (slot && property(slot.name) !== "div") {
-      reject("reserve each trailing track with a native wrapper");
+  if (root || controls || s.path === settingsPath || s.path === prompt) {
+    for (const node of s.all) {
+      if (
+        (node.type === "ImportDeclaration" &&
+          /(?:OverflowRow|fitOverflow)/.test(node.source.value)) ||
+        ((node.type === "Identifier" || node.type === "StringLiteral") &&
+          /^(?:ResizeObserver|MutationObserver|fitOverflow|getBoundingClientRect|getClientRects|offsetWidth|clientWidth|scrollWidth)$/
+            .test(property(node) ?? ""))
+      ) {
+        emit(node, "Composer groups must not be measured or folded together");
+      }
     }
   }
-  cssShape(styles, promptStyle, promptShape, reject);
-  if (styles.has(overflowStyle)) {
-    cssShape(styles, overflowStyle, overflowShape, reject);
+  if (leaf) {
+    for (const node of s.all) {
+      if (
+        node.type !== "ImportDeclaration" &&
+        node.type !== "ExportNamedDeclaration" &&
+        node.type !== "ExportAllDeclaration"
+      ) continue;
+      const source = node.source?.value;
+      if (!source) continue;
+      if (
+        source.startsWith("@otk/client") ||
+        /(?:^|\/)(?:registries|features|shell|terminal|state|footer)\//.test(
+          source,
+        ) || (source.endsWith(".tsx") && !source.startsWith("../"))
+      ) {
+        emit(
+          node,
+          "Footer leaves take data and callbacks, not owners, parents or siblings",
+        );
+      }
+    }
   }
+  if (!root && !controls) return;
+  const cls = root ? row : controlsRow;
+  const rows = jsx.filter((n) => baseClass(s, n.openingElement) === cls);
+  if (rows.length !== 1 || badAttribute(rows[0].openingElement)) {
+    emit(s.all[0], `Mount one persistent ${cls} row`);
+    return;
+  }
+  const items = children(rows[0]);
+  const reject = (message: string) => emit(rows[0].openingElement, message);
+  if (root) {
+    if (
+      items.length !== 2 ||
+      ["SettingsGroup", "ControlsGroup"].some((name, i) =>
+        !named(childRoot(s, items[i]), `${footer}${name}.tsx`)
+      )
+    ) {
+      reject(
+        "ComposerFooter must declare SettingsGroup then ControlsGroup directly",
+      );
+    }
+    cssShape(styles, `${footer}ComposerFooter.css`, promptShape, reject);
+    return;
+  }
+  if (
+    items.length !== slots.length || items.some((item, i) => {
+      if (item.type !== "JSXElement") return true;
+      const node = item.openingElement;
+      if (
+        property(node.name) !== "div" || baseClass(s, node) !== slots[i] ||
+        badAttribute(node)
+      ) return true;
+      const contents = children(item);
+      if (contents.length !== 1) return true;
+      const name = `${footer}${leaves[i]}.tsx`;
+      if (i === 2) return !named(childRoot(s, contents[0]), name);
+      const branch = contents[0];
+      if (
+        branch.type !== "JSXElement" ||
+        property(branch.openingElement.name) !== "Show"
+      ) return true;
+      const condition = attr(s, branch.openingElement, "when");
+      if (
+        !member(condition) || property(condition.object) !== "props" ||
+        property(condition.property) !== (i === 0 ? "attach" : "terminal")
+      ) return true;
+      const [render] = children(branch);
+      if (
+        !render || render.type !== "JSXExpressionContainer" ||
+        render.expression.type !== "ArrowFunctionExpression"
+      ) return true;
+      const [result] = s.output(render.expression);
+      return result?.type !== "JSXElement" ||
+        !named(result.openingElement, name);
+    })
+  ) {
+    reject(
+      "Mount fixed Attach, Terminal and Submit slots in order; only owner availability may hide content",
+    );
+  }
+  cssShape(styles, `${footer}ControlsGroup.css`, controlShape, reject);
 }
 
 function opensThroughOwner(s: ViewSource, node: t.JSXOpeningElement): boolean {

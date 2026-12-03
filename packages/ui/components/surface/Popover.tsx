@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./Popover.css" with { type: "text" };
 import {
+  createEffect,
   createMemo,
   createSignal,
   createUniqueId,
@@ -166,6 +167,11 @@ export default function Popover(props: {
   /** Click retains a preview until explicit/outside dismissal. */
   pinOnClick?: boolean;
   control?(control: PopoverControl): void;
+  /** Optional consumer-owned intent. Popover still owns native anchoring and dismissal. */
+  openIntent?: {
+    readonly reason?: PopoverOpenReason;
+    request(reason: PopoverOpenReason): void;
+  };
   onOpen?(reason: PopoverOpenReason): void;
   onClose?(): void;
   children: Element;
@@ -350,6 +356,10 @@ export default function Popover(props: {
       }
     });
   };
+  createEffect(() => props.openIntent?.reason, (reason) => {
+    if (reason && !active) show(undefined, reason);
+    else if (!reason && active && props.openIntent) dismiss(false);
+  });
   onSettled(() => {
     if (props.tooltipOnly || !props.preview) return;
     hover = hoverIntent(root()!, {
@@ -469,6 +479,7 @@ export default function Popover(props: {
         pinned = true;
         if (!active) show(undefined, reason);
       } else if (!expanded || active) dismiss(undefined, reason);
+      else if (props.openIntent) props.openIntent.request(reason);
       else show(undefined, reason);
     },
   };

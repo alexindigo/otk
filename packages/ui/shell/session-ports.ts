@@ -12,6 +12,7 @@ import {
   type ServerResources,
   type SessionActions,
   sessionShells,
+  terminalBoxFor,
 } from "@otk/client";
 import {
   belongsToSession,
@@ -20,6 +21,7 @@ import {
   type Preferences,
 } from "@otk/protocol";
 import type { SessionPorts } from "../registries/session.tsx";
+import { solidState } from "../state/binding.ts";
 
 /** Plain binding: capture identity once, delegate every live read and intent. */
 export function sessionPorts(o: {
@@ -134,6 +136,7 @@ export function sessionPorts(o: {
     liveWork,
     delivery: actions.delivery(target),
     shells,
+    terminalBox: () => terminalBoxFor(connection, target.sessionID, solidState),
     trail: () => o.tabs?.()?.trail(),
     stopHelper: (id) => actions.abort({ ...target, sessionID: id }),
     clearFinished: (task) =>

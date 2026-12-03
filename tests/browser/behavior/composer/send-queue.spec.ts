@@ -342,12 +342,14 @@ for (const busy of ["compaction", "turn"] as const) {
         .toBeGreaterThan(0);
 
       await input(page).fill("Inspect send affordance");
-      if (
-        busy === "compaction" || state.controller.info!.version === "1.19.3"
-      ) {
-        await expect(page.getByRole("button", { name: "Steer", exact: true }))
-          .toHaveCount(0);
-      }
+      await expect(page.getByRole("button", { name: "Steer", exact: true }))
+        .toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Send", exact: true }))
+        .toHaveAccessibleDescription(
+          busy === "compaction" || state.controller.info!.version === "1.19.3"
+            ? /Send - queued until the reply finishes/
+            : /Send - delivered to the running reply now/,
+        );
 
       const text = "Follow-up one: check the current build.";
       const next = "Follow-up two: review the release notes.";
@@ -745,78 +747,91 @@ test.describe("V2 native delivery options", () => {
   });
 });
 
-test("composer.explicit-steer-enters-next-step-after-held-tool", tags, async ({
-  isolatedState: state,
-  page,
-}) => {
-  const v2 = state.controller.info!.version === "2.2.6";
-  await readyQueueProvider(state);
-  const { id } = await state.native<{ id: string }>("/session", "POST", {
-    title: "Steer through a held tool continuation",
-  });
-  const frames = await wire(page);
-  await openSession(state, page, id);
-  const helperPrompt = "Wait for the controlled helper reply";
-  await tool(state, "task", {
-    subagent_type: "general",
-    description: "Held helper",
-    prompt: helperPrompt,
-  });
-  const held = await state.queue(["The helper is finished."], "held");
-  const next = "Steer the next model step to summarize the helper.";
-  const answer = "Steer reached the next step.";
-  try {
-    await prompt(page, turn);
-    // Parent admission and the child's provider call are separate boundaries.
-    await expectParentPromptReceipt(frames, id);
-    await expectProviderUserInput(
-      state,
-      v2
-        ? `You are a subagent spawned by another session.\n${helperPrompt}`
-        : helperPrompt,
-    );
+test(
+  "composer.send-click-steers-at-the-next-step-after-held-tool",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    const v2 = state.controller.info!.version === "2.2.6";
+    await readyQueueProvider(state);
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Steer through a held tool continuation",
+    });
+    const frames = await wire(page);
+    await openSession(state, page, id);
+    const helperPrompt = "Wait for the controlled helper reply";
+    await tool(state, "task", {
+      subagent_type: "general",
+      description: "Held helper",
+      prompt: helperPrompt,
+    });
+    const held = await state.queue(["The helper is finished."], "held");
+    const next = "Steer the next model step to summarize the helper.";
+    const answer = "Steer reached the next step.";
+    try {
+      await prompt(page, turn);
+      // Parent admission and the child's provider call are separate boundaries.
+      await expectParentPromptReceipt(frames, id);
+      await expectProviderUserInput(
+        state,
+        v2
+          ? `You are a subagent spawned by another session.\n${helperPrompt}`
+          : helperPrompt,
+      );
 
-    await input(page).fill(next);
-    await state.queue([answer]);
-    const steer = page.getByRole("button", { name: "Steer", exact: true });
-    if (!v2) {
-      await expect(steer).toHaveCount(0);
-    } else {
-      await steer.click();
-      const row = page.locator("[data-role=user]").filter({ hasText: next });
-      await expect(row.getByText("Steering", { exact: true })).toBeVisible();
-      await expect(row.getByRole("button", { name: "Recall", exact: true }))
+      await input(page).fill(next);
+      await state.queue([answer]);
+      await expect(page.getByRole("button", { name: "Steer", exact: true }))
         .toHaveCount(0);
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await expect(send).toHaveAccessibleDescription(
+        v2
+          ? /Send - delivered to the running reply now/
+          : /Send - queued until the reply finishes/,
+      );
+      if (v2) {
+        await send.click();
+        const row = page.locator("[data-role=user]").filter({ hasText: next });
+        await expect(row.getByText("Steering", { exact: true })).toBeVisible();
+        await expect(row.getByRole("button", { name: "Recall", exact: true }))
+          .toHaveCount(0);
+        expect(
+          frames.sent.filter(({ frame }) =>
+            frame.method === "session.prompt" &&
+            frame.params?.delivery === "steer"
+          ),
+        ).toHaveLength(1);
+      }
       expect(
         (await providerRequests(state)).some((body) => body.includes(next)),
       )
         .toBe(false);
-      expect(
-        frames.sent.filter(({ frame }) =>
-          frame.method === "session.prompt" &&
-          frame.params?.delivery === "steer"
-        ),
-      ).toHaveLength(1);
       expect(frames.sent.some(({ frame }) => frame.method === "session.abort"))
         .toBe(false);
+    } finally {
+      await state.release(held.gate);
     }
-  } finally {
-    await state.release(held.gate);
-  }
 
-  await settledNativeReply(state, id, answer);
-  if (!v2) {
-    await expectPrompt(input(page), next);
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
-      .toHaveLength(1);
-  } else {
-    expect((await providerRequests(state)).some((body) => body.includes(next)))
-      .toBe(true);
-  }
-});
+    await settledNativeReply(state, id, answer);
+    if (!v2) {
+      await expectPrompt(input(page), next);
+      expect(
+        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
+      )
+        .toHaveLength(1);
+    } else {
+      expect(
+        (await providerRequests(state)).some((body) => body.includes(next)),
+      )
+        .toBe(true);
+    }
+  },
+);
 
 for (const width of [1280, 800]) {
-  test(`composer.steer-keeps-the-primary-slot-at-${width}`, tags, async ({
+  test(`composer.stop-keeps-the-primary-slot-at-${width}`, tags, async ({
     isolatedState: state,
     page,
   }) => {
@@ -834,8 +849,8 @@ for (const width of [1280, 800]) {
     const held = await state.queue([answer], "held");
     const row = page.locator(".otk-prompt-actions");
     const primary = row.locator("[data-primary-action]");
+    const stop = row.locator('button[data-action="stop"]');
     const steer = page.getByRole("button", { name: "Steer", exact: true });
-    const canSteer = state.controller.info!.version === "2.2.6";
     const draft = "Keep this follow-up in the draft.";
     const geometry = () =>
       row.evaluate((row) => {
@@ -849,6 +864,8 @@ for (const width of [1280, 800]) {
         );
         return {
           primary: [x, y, width, height],
+          stop: row.querySelector('[data-action="stop"]')
+            ?.getBoundingClientRect().toJSON(),
           row: [bounds.x, bounds.y, bounds.width, bounds.height],
           offRow: buttons.filter((button) => {
             const box = button.getBoundingClientRect();
@@ -865,7 +882,10 @@ for (const width of [1280, 800]) {
     try {
       await prompt(page, turn);
       await expectProviderUserInput(state, turn);
-      await expect(primary).toHaveAccessibleName("Stop");
+      await expect(primary).toHaveCount(1);
+      await expect(primary).toHaveAccessibleName("Send");
+      await expect(primary).toBeDisabled();
+      await expect(stop).toBeEnabled();
       await page.evaluate(() => document.fonts.ready);
       const before = await geometry();
       const unchanged = async () => {
@@ -881,26 +901,32 @@ for (const width of [1280, 800]) {
       };
       await input(page).fill(draft);
       await expect(primary).toHaveAccessibleName("Send");
-      await expect(steer).toHaveCount(canSteer ? 1 : 0);
-      if (canSteer) await expect(steer).toBeEnabled();
+      await expect(primary).toBeEnabled();
+      await expect(steer).toHaveCount(0);
+      await expect(stop).toBeEnabled();
+      expect((await geometry()).stop).toEqual(before.stop);
       await expect.poll(async () => (await geometry()).offRow).toEqual([]);
       expect((await geometry()).hitsPrimary).toBe(true);
       await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
       await input(page).fill("");
-      await expect(primary).toHaveAccessibleName("Stop");
+      await expect(primary).toHaveAccessibleName("Send");
+      await expect(primary).toBeDisabled();
       await expect(steer).toHaveCount(0);
+      await expect(stop).toBeEnabled();
+      expect((await geometry()).stop).toEqual(before.stop);
       await expect.poll(unchanged).toBeLessThanOrEqual(0.5);
 
       await input(page).fill(draft);
       await expect(primary).toHaveAccessibleName("Send");
-      await expect(steer).toHaveCount(canSteer ? 1 : 0);
+      await expect(steer).toHaveCount(0);
       // Keep the same populated pane and draft across the run edge. An empty
-      // session has its own centered composer layout, unrelated to Steer.
+      // session has its own centered composer layout, unrelated to Stop.
       const activeSend = (await geometry()).primary;
       await state.release(held.gate);
       released = true;
       await settledNativeReply(state, id, answer);
       await expect(steer).toHaveCount(0);
+      await expect(stop).toHaveCount(0);
       await expect(primary).toBeEnabled();
       await expect(primary).toHaveAccessibleName("Send");
       await expect.poll(async () =>

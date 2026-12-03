@@ -81,9 +81,14 @@ test("composer.prompt-toolbar-keeps-controls-in-separate-tracks", {
         for (const action of ["Attach files", "Open terminal"]) {
           if (!names.includes(action)) errors.push(`Missing ${action}`);
         }
-        const send = row.querySelector("[data-primary-action]");
-        if (!send || !controls.includes(send as HTMLButtonElement)) {
-          errors.push("Missing primary action");
+        const primary = row.querySelectorAll<HTMLButtonElement>(
+          "[data-primary-action]",
+        );
+        if (
+          primary.length !== 1 || !controls.includes(primary[0]) ||
+          primary[0].getAttribute("aria-label") !== "Send"
+        ) {
+          errors.push("Expected one visible Send primary action");
         }
         for (const [i, box] of rects.entries()) {
           if (
@@ -122,27 +127,23 @@ test("composer.prompt-toolbar-keeps-controls-in-separate-tracks", {
         }
         return errors;
       }), { message: `${width}px at ${scale}%` }).toEqual([]);
-    const compact = toolbar.getByRole("button", {
+    const settings = toolbar.getByRole("group", {
       name: "Next message settings",
     });
+    await expect(settings).toBeVisible();
     if (width === 900) {
-      await compact.click();
-      const settings = page.getByRole("group", {
-        name: "Next message settings",
-      });
       const variant = settings.getByRole("button", {
         name: "Variant: Default",
       });
       await variant.click();
       await page.getByRole("option", { name: "Low" }).click();
       await expect(input).toBeFocused();
-      // An existing direct command works even when the folded settings are closed.
+      // The direct command still opens the same picker in the constrained row.
       await page.keyboard.press("Control+'");
       const search = page.getByPlaceholder("Search models...");
       await expect(search).toBeFocused();
       await page.keyboard.press("Escape");
     } else {
-      await expect(compact).toHaveCount(0);
       await expect(toolbar.getByRole("button", { name: "Variant: Low" }))
         .toBeVisible();
     }
@@ -157,7 +158,7 @@ test.describe("approved full toolbar", () => {
       tag: ["@composer", "@isolated"],
     }, async ({ isolatedState: state, page }, info) => {
       // Approved full row: plans/composer-corner/plan.md section 1, corroborated by
-      // 2026-11-29_1333_2-190-caret.png. 2.201 places Steer just before Send.
+      // 2026-11-29_1333_2-190-caret.png. D44 places Stop just before Send.
       await page.setViewportSize({ width, height: 800 });
       await state.product("prefs.set", { key: "theme", value: "otk-dark" });
       const { id } = await state.native<{ id: string }>("/session", "POST", {
@@ -170,10 +171,8 @@ test.describe("approved full toolbar", () => {
       const toolbar = page.locator(".otk-prompt-actions");
       const input = page.getByRole("textbox", { name: "Prompt", exact: true });
       const steer = toolbar.getByRole("button", { name: "Steer", exact: true });
-      const primary = toolbar.getByRole("button", {
-        name: "Send",
-        exact: true,
-      });
+      const stop = toolbar.locator('button[data-action="stop"]');
+      const primary = toolbar.locator("[data-primary-action]");
       await toolbar.getByRole("button", { name: /^Model:/ }).click();
       await page.locator(
         `.otk-model-picker [data-picker-key='["selected","chosen"]'] .otk-picker-option`,
@@ -203,14 +202,14 @@ test.describe("approved full toolbar", () => {
           .locator(".otk-control-accessory svg"),
       ).toBeVisible();
 
-      const order = (hasSteer: boolean) => [
+      const order = (hasStop: boolean) => [
         "Auto-approve",
         "Agent",
         "Model",
         "Variant",
         "Attach files",
         "Open terminal",
-        ...(hasSteer ? ["Steer"] : []),
+        ...(hasStop ? ["Stop"] : []),
         "Send",
       ];
       const geometry = () =>
@@ -234,10 +233,13 @@ test.describe("approved full toolbar", () => {
             gap: parseFloat(getComputedStyle(row).columnGap),
           };
         });
-      const checkOrder = async (hasSteer: boolean) => {
-        await expect(steer).toHaveCount(hasSteer ? 1 : 0);
-        await expect(toolbar.locator(".otk-prompt-steer-slot")).toBeAttached();
-        const expected = order(hasSteer);
+      const checkOrder = async (hasStop: boolean) => {
+        await expect(primary).toHaveCount(1);
+        await expect(primary).toHaveAccessibleName("Send");
+        await expect(steer).toHaveCount(0);
+        await expect(stop).toHaveCount(hasStop ? 1 : 0);
+        await expect(toolbar.locator(".otk-composer-stop-slot")).toBeAttached();
+        const expected = order(hasStop);
         await expect.poll(
           async () => (await geometry()).controls.map(({ name }) => name),
           { message: "Approved toolbar DOM order" },
@@ -313,12 +315,13 @@ test.describe("approved full toolbar", () => {
           return receivedPrompt(selectedRequests, first);
         }, { timeout: 30_000, message: "Provider received the held turn" })
           .toBe(true);
-        await expect(toolbar.getByRole("button", { name: "Stop", exact: true }))
-          .toBeVisible();
+        await expect(stop).toBeEnabled();
+        await expect(primary).toBeDisabled();
+        await checkOrder(true);
         await input.fill("Also check the rollback instructions.");
         await expect(primary).toBeEnabled();
-        active = await checkOrder(canSteer);
-        await capture("steer");
+        active = await checkOrder(true);
+        await capture("send-and-stop");
       } finally {
         await state.release(held.gate);
       }

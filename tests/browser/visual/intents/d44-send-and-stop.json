@@ -1,0 +1,25 @@
+{
+  "schema": 2,
+  "issue": "D44",
+  "reason": "Keep Send visible and give Stop its own control during a reply.",
+  "changes": [
+    {
+      "scene": "composer-steer",
+      "width": 600,
+      "region": "composer-toolbar",
+      "expect": "Replace the Steer label with a Stop icon beside the Send arrow."
+    },
+    {
+      "scene": "composer-steer",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "Replace the Steer label with a Stop icon beside the Send arrow."
+    },
+    {
+      "scene": "transcript-running",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "Show a Stop icon beside the Send arrow while the reply is running."
+    }
+  ]
+}

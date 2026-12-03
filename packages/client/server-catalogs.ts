@@ -2,6 +2,7 @@
 import {
   type CapabilityName,
   createCatalogCodecs,
+  LEGACY_CATALOG_INSTANCE,
   type ServerFrame,
 } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
@@ -51,12 +52,11 @@ export function createServerCatalogs(o: {
   const directoryOwner = (id: string, target: string) => {
     let partition = catalogs.get(id);
     if (!partition) catalogs.set(id, partition = new Map());
-    let owner = partition.get(target);
+    // The empty target is private to legacy welcomes without a named roster.
+    const key = target || LEGACY_CATALOG_INSTANCE;
+    let owner = partition.get(key);
     if (!owner) {
-      const route = () =>
-        target && (server(id)?.roster?.instances.length ?? 0) > 1
-          ? { instance: target }
-          : {};
+      const route = target ? { instance: target } : {};
       owner = createDirectoryCatalogs({
         codecs: createCatalogCodecs(),
         factory,
@@ -71,30 +71,30 @@ export function createServerCatalogs(o: {
         watch: (directory) =>
           o.connection(id).rpc.start("catalogs.watch", {
             directory,
-            ...route(),
+            ...route,
           }),
         retainFiles: (directory) =>
           o.connection(id).rpc.start("catalogs.watch", {
             directory,
             files: true,
-            ...route(),
+            ...route,
           }),
         demand: (directory, kinds, intent, signal) =>
           o.connection(id).rpc.call("catalogs.demand", {
             directory,
             kinds,
             intent,
-            ...route(),
+            ...route,
           }, signal).then(() => {}),
         refresh: (directory, kinds, signal) =>
           o.connection(id).rpc.call("catalogs.refresh", {
             directory,
             kinds,
-            ...route(),
+            ...route,
           }, signal)
             .then(() => {}),
       });
-      partition.set(target, owner);
+      partition.set(key, owner);
     }
     return owner;
   };
@@ -164,10 +164,7 @@ export function createServerCatalogs(o: {
         const target = frame.t === "catalog.snapshot"
           ? frame.catalog.instance
           : frame.instance;
-        const roster = server(id)?.roster;
-        if (target !== undefined || (roster?.instances.length ?? 0) <= 1) {
-          partition?.get(target ?? roster?.default ?? "")?.receive(frame);
-        }
+        partition?.get(target ?? LEGACY_CATALOG_INSTANCE)?.receive(frame);
       }
       frecencies.get(id)?.receive(frame);
       if (frame.t === "welcome" || frame.t === "harness") bindVisibleCatalog();

@@ -75,7 +75,7 @@ export interface PromptContext extends SessionPorts {
 export type PromptAction =
   & {
     key: string;
-    /** Hidden before the user joins, including from toolbar overflow. */
+    /** Hidden before the user joins. */
     needsInput?: boolean;
     label(): string;
   }
@@ -111,14 +111,11 @@ export interface PromptFeature {
     selection: PromptChoices,
     handled: boolean,
   ): void | Promise<void>;
-  selection?(draft: Draft): PromptSelection;
-  settings?(): Element;
-  /** Inert, intrinsic-width rendering of settings, with no live controls. */
-  settingsFace?(): Element;
   enabled?(): boolean | undefined;
   label?(): string;
   placeholder?(): string;
   beforeInput?(): Element;
+  /** A custom action in the extension slot, separate from built-in controls. */
   action?(): PromptAction;
   /** A control in the input's top-right corner slot. */
   corner?(): Element;
@@ -128,8 +125,20 @@ export interface PromptDefinition {
   id: string;
   create(context: PromptContext): PromptFeature;
 }
+export type ComposerCapability =
+  | "pickers"
+  | "permissions"
+  | "attach"
+  | "terminal";
 export class PromptRegistry {
   #features = new Map<string, PromptDefinition>();
+  #composer = new Set<ComposerCapability>();
+  enableComposer(capability: ComposerCapability): void {
+    this.#composer.add(capability);
+  }
+  composerHas(capability: ComposerCapability): boolean {
+    return this.#composer.has(capability);
+  }
   register(feature: PromptDefinition): void {
     if (this.#features.has(feature.id)) {
       throw new Error(`Duplicate prompt feature: ${feature.id}`);

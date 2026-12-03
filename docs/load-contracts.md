@@ -19,12 +19,14 @@ borrow one I/O permit on a distinct native lane to the configured companion.
 After that local release, model warm-up does not wait for global page settlement
 or request silence and does not reserve an optional digest batch. Its scheduler
 turns stay at background priority until consumer demand (including picker and
-submit) promotes the same worker read and native acquisition. Foreground and
-sibling reads do not wait on the companion's native I/O. V2 and the other kinds
-retain their existing admission and join behavior. Cancellation joins native
-cleanup. Other kinds require their consumer, and files start only on a file
-mention/completion. A passive watch does not acquire any kind or enumerate other
-folders. Proofs: `tests/unit/core/digest-model-warm_test.ts`,
+submit) promotes the same worker read and native acquisition. V2 model catalog
+HTTP also uses one isolated I/O permit, leaving the default lane available for
+transcript source proof and sibling reads. V2 source validation and scheduler
+priority are unchanged. Cancellation joins native cleanup. Other kinds require
+their consumer, and files start only on a file mention/completion. A passive
+watch does not acquire any kind or enumerate other folders. Proofs:
+`tests/unit/core/digest-model-warm_test.ts`,
+`packages/harness-opencode-v2-server/tests/catalogs_test.ts`,
 `packages/harness/tests/digest-scheduler_test.ts`,
 `tests/unit/catalog-demand_test.ts`,
 `packages/client/tests/server-resources_test.ts` and the `@load` catalog-demand
