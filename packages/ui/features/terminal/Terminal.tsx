@@ -279,11 +279,12 @@ function TerminalContent(
     category: "Terminal",
     scope: "control",
     arguments: { type: "string" },
-    run: (_context, id: string) => {
+    run: (context, id: string) => {
       // Move focus off the disappearing X onto a persistent frame control.
       resizeButton?.focus();
       return model.closeIndex(
         model.terminals.state.list.findIndex((item) => item.id === id),
+        context.published,
       );
     },
   });
@@ -291,7 +292,6 @@ function TerminalContent(
   const close = (id: string) =>
     commands.commands.control(closeID, id, {
       target: { label: model.title(id) },
-      shown: () => !model.terminals.state.list.some((item) => item.id === id),
       unshown: "The terminal did not close.",
       recovery: "Check the terminal and try closing it again",
     });

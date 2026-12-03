@@ -65,8 +65,8 @@ import { createSidecars } from "./sidecars.ts";
 
 export interface ShellWork extends WorkSessionActions {
   read(): WorkRead | undefined;
-  show(target: Selection & { turn: string; run?: string }): void;
-  step(delta: -1 | 1): void;
+  show(target: Selection & { turn: string; run?: string }): boolean;
+  step(delta: -1 | 1): boolean;
 }
 
 export interface ShellState {
@@ -401,17 +401,17 @@ export function createShellState(
     show(target) {
       const current = selection();
       if (
-        current &&
-        current.scope === sessionKey(target.sidecarId, target.sessionID)
-      ) {
-        panel.show(current.scope, target, current.turns);
-      }
+        !current ||
+        current.scope !== sessionKey(target.sidecarId, target.sessionID) ||
+        !current.turns.includes(target.turn)
+      ) return false;
+      panel.show(current.scope, target, current.turns);
+      return true;
     },
     step(delta) {
       const current = selection();
-      if (current) {
+      return !!current &&
         panel.step(current.scope, delta, current.turns, current.shown);
-      }
     },
     shows(target, turn) {
       const current = read();

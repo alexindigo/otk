@@ -100,7 +100,12 @@ export function createTerminalPanel(
     intent: { id: string; focus: boolean } | undefined,
     observed: string | undefined,
     creating: Promise<void> | undefined;
-  const fail = (cause: unknown, actionLabel: string, pane?: Pane) => {
+  const fail = (
+    cause: unknown,
+    actionLabel: string,
+    pane?: Pane,
+    report = true,
+  ) => {
     if (!alive) return;
     const facts = { actionLabel, target: operations?.target ?? { sessionID } };
     const failure = failureValue(cause, facts);
@@ -111,7 +116,7 @@ export function createTerminalPanel(
       const requested = intent?.id ?? terminals.state.selected;
       if (!requested || panes.get(requested) !== pane) return;
     }
-    operations?.report(operationFailure(cause, { facts }));
+    if (report) operations?.report(operationFailure(cause, { facts }));
     const code = failure.failure?.value.code;
     if (code === "terminal-unavailable" || code === "method") {
       box?.markUnavailable(TERMINALS_UNAVAILABLE);
@@ -262,7 +267,13 @@ export function createTerminalPanel(
     display();
     if (refreshed && box) {
       if (read.tag === "failed") {
-        fail(new FeedbackFailure(read.error || read.cause), "Opening terminal");
+        // SessionTerminals already reports the read; inform local Run only.
+        fail(
+          new FeedbackFailure(read.error || read.cause),
+          "Opening terminal",
+          undefined,
+          false,
+        );
       } else if (box.unavailable) {
         store.update((state) => {
           state.error = "";
@@ -357,9 +368,9 @@ export function createTerminalPanel(
       const info = terminals.state.list[index];
       if (info) select(info.id);
     },
-    closeIndex(index: number) {
+    closeIndex(index: number, published?: () => void) {
       const info = terminals.state.list[index];
-      if (info) return this.close(info.id);
+      if (info) return this.close(info.id, published);
     },
     async start() {
       await terminals.refresh();
@@ -418,22 +429,33 @@ export function createTerminalPanel(
         if (panes.get(id) === pane) panes.delete(id);
       };
     },
-    async close(id: string) {
+    async close(id: string, published?: () => void) {
       if (store.state.closing.includes(id)) return;
       store.update((state) => {
         state.closing.push(id);
         state.error = "";
       });
-      try {
-        await terminals.close(id);
-      } catch (cause) {
-        fail(cause, "Closing terminal");
-      } finally {
+      let finished = false;
+      function finish() {
+        if (finished) return;
+        finished = true;
         if (alive) {
           store.update((state) => {
             state.closing = state.closing.filter((key) => key !== id);
           });
         }
+      }
+      try {
+        await terminals.close(id, () => {
+          finish();
+          published?.();
+        });
+      } catch (cause) {
+        const error = fail(cause, "Closing terminal", undefined, !published);
+        // Controls get the same failure, but only their consumer reports it.
+        if (published) throw error ?? cause;
+      } finally {
+        finish();
       }
     },
     addSelection() {
