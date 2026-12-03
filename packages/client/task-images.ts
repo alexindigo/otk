@@ -9,16 +9,20 @@ import { compareDiscovery, lamp } from "./entity-state.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { TaskMember } from "./task-navigation.ts";
 import type { Rpc } from "./rpc.ts";
+import type { ReadState } from "./collection-state.ts";
+import { actionFeedback, errorFeedback } from "./failure-features.ts";
+import type { Feedback } from "./failures.ts";
 
 type Input = RpcParams<"images.list">;
 type ImageMember = Pick<TaskMember, "id" | "title" | "lamp" | "dependencies">;
-export type ImageGroup = TaskImagePage & ImageMember & { loading?: boolean };
+export type ImageGroup = TaskImagePage & ImageMember & {
+  paging?: ReadState<undefined>;
+};
 export type ImagePosition = { group: ImageGroup; item: TaskImageItem };
 type State = {
-  groups: ImageGroup[];
+  list: ReadState<ImageGroup[]>;
   source: ImageSource;
   filter: string;
-  loading: boolean;
   selected?: ImagePosition;
 };
 const sameImage = (a: TaskImageItem, b: TaskImageItem) =>
@@ -49,7 +53,6 @@ type ImageRead = (
 export function createTaskImages(
   options:
     & {
-      reportFailure(error: unknown): void;
       factory?: StateFactory;
     }
     & ({ read: ImageRead; rpc?: never } | {
@@ -61,10 +64,9 @@ export function createTaskImages(
     ((input, signal) => options.rpc!.call("images.list", input, signal));
   const binding = (options.factory ?? createState)({ revision: 0 });
   let value: State = {
-    groups: [],
+    list: { tag: "loading" },
     source: "attached",
     filter: "",
-    loading: false,
   };
   const publish = (next: Partial<State>) => {
     value = { ...value, ...next };
@@ -85,7 +87,9 @@ export function createTaskImages(
         { status: lamp(b.lamp), time: b.items[0]?.created ?? 0 },
       ) || a.id.localeCompare(b.id)
     );
-  const groups = () => read().groups.filter((group) => group.items.length > 0);
+  const rows = () => value.list.value ?? [];
+  const groups = () =>
+    (read().list.value ?? []).filter((group) => group.items.length > 0);
   const sequence = () =>
     groups().flatMap((group) => group.items.map((item) => ({ group, item })));
   const query = (sessions: Input["sessions"]): Input => ({
@@ -94,18 +98,24 @@ export function createTaskImages(
     filter: value.filter.trim(),
     limit: 12,
   });
-  function replaceGroups(next: ImageGroup[]) {
+  function replaceGroups(next: ImageGroup[], list?: ReadState<ImageGroup[]>) {
     const selected = value.selected;
     const group = selected &&
       next.find((group) => group.id === selected.group.id);
     const item = group &&
       group.items.find((item) => sameImage(item, selected!.item));
     publish({
-      groups: order(next),
+      list: list ??
+        { ...value.list, value: order(next) } as ReadState<ImageGroup[]>,
       selected: group && item ? { group, item } : undefined,
     });
   }
-  function load(next = members, reset = false): Promise<void> {
+  const failed = (error: unknown, run: () => void): Feedback => ({
+    ...(actionFeedback(error, { actionLabel: "Finding images" }) ??
+      errorFeedback("Images unavailable")!),
+    action: { label: "Retry", run },
+  });
+  function load(next = members, reset = false, retry?: Input[]): Promise<void> {
     if (closed) return Promise.resolve();
     members = next;
     if (reset) {
@@ -113,28 +123,30 @@ export function createTaskImages(
       scope = new AbortController();
       inflight = undefined;
       refreshAgain = false;
-      publish({ groups: [], selected: undefined });
+      publish({ selected: undefined });
     }
     if (inflight) {
       refreshAgain = true;
       return inflight;
     }
     const signal = scope.signal;
-    publish({ loading: true });
+    const ids = members.map(({ id }) => ({ id }));
+    const inputs = retry ?? Array.from(
+      { length: Math.ceil(ids.length / 32) },
+      (_, i) => query(ids.slice(i * 32, (i + 1) * 32)),
+    );
+    const keepPages = !reset;
     const run = async () => {
       try {
-        const ids = members.map(({ id }) => ({ id }));
-        const pages = (await Promise.all(
-          Array.from(
-            { length: Math.ceil(ids.length / 32) },
-            (_, i) => readPage(query(ids.slice(i * 32, (i + 1) * 32)), signal),
-          ),
-        )).flat();
         if (signal.aborted) return;
-        replaceGroups(members.flatMap((member) => {
+        const pages = (await Promise.all(inputs.map((input) =>
+          readPage(input, signal)
+        ))).flat();
+        if (signal.aborted) return;
+        const groups = order(members.flatMap((member) => {
           const page = pages.find(({ id }) => id === member.id);
           if (!page) return [];
-          const old = value.groups.find(({ id }) => id === member.id);
+          const old = keepPages && rows().find(({ id }) => id === member.id);
           const keep = old && old.items.length > page.items.length &&
             old.count === page.count &&
             !!page.items[0] && sameImage(old.items[0], page.items[0]);
@@ -144,55 +156,97 @@ export function createTaskImages(
             ...(keep ? { items: old.items, next: old.next } : {}),
           }];
         }));
+        replaceGroups(
+          groups,
+          groups.length > 0 && groups.every((g) => g.unsupported)
+            ? { tag: "unsupported" }
+            : groups.some((g) => !g.complete)
+            ? { tag: "loading", value: groups }
+            : {
+              tag: groups.some((g) => g.items.length > 0) ? "ready" : "empty",
+              value: groups,
+            },
+        );
       } catch (error) {
-        if (!signal.aborted) options.reportFailure(error);
+        if (signal.aborted) return;
+        const outcome: ReadState<ImageGroup[]> = {
+          tag: "failed",
+          value: value.list.value,
+          cause: failed(error, () => {
+            if (
+              !closed && !signal.aborted && value.list.tag === "failed" &&
+              outcome.tag === "failed" && value.list.cause === outcome.cause
+            ) {
+              void load(members, false, inputs);
+            }
+          }),
+        };
+        publish({ list: outcome });
       } finally {
         if (!signal.aborted) {
           inflight = undefined;
-          publish({ loading: false });
-          if (refreshAgain) {
-            refreshAgain = false;
-            void load();
-          }
+          const needsRefresh = refreshAgain && value.list.tag !== "failed";
+          refreshAgain = false;
+          if (needsRefresh) void load();
         }
       }
     };
-    return inflight = run();
+    const pending = Promise.withResolvers<void>();
+    inflight = pending.promise;
+    publish({ list: { tag: "loading", value: value.list.value } });
+    void run().then(pending.resolve, pending.reject);
+    return pending.promise;
   }
-  async function older(id: string) {
-    const group = value.groups.find((g) => g.id === id && !g.loading),
+  async function older(id: string, retry?: Input) {
+    const group = rows().find((g) =>
+        g.id === id && g.paging?.tag !== "loading"
+      ),
       before = group?.next;
-    if (!before || !group || closed) return;
+    if (!group || closed || (!before && !retry)) return;
     const signal = scope.signal;
+    const input = retry ?? query([{ id, before }]);
     replaceGroups(
-      value.groups.map((g) => g.id === id ? { ...g, loading: true } : g),
+      rows().map((g) => g.id === id ? { ...g, paging: { tag: "loading" } } : g),
     );
     try {
-      const [page] = await readPage(query([{ id, before }]), signal);
-      if (!signal.aborted && page) {
-        replaceGroups(value.groups.map((g) =>
-          g.id === id
-            ? {
-              ...g,
-              ...page,
-              next: page.next,
-              loading: false,
-              items: [
-                ...g.items,
-                ...page.items.filter((item) =>
-                  !g.items.some((old) => sameImage(old, item))
-                ),
-              ],
-            }
-            : g
-        ));
-      }
-    } catch (error) {
-      if (!signal.aborted) options.reportFailure(error);
-    } finally {
+      const [page] = await readPage(input, signal);
       if (!signal.aborted) {
         replaceGroups(
-          value.groups.map((g) => g.id === id ? { ...g, loading: false } : g),
+          rows().map((g) =>
+            g.id === id
+              ? page
+                ? {
+                  ...g,
+                  ...page,
+                  next: page.next,
+                  paging: undefined,
+                  items: [
+                    ...g.items,
+                    ...page.items.filter((item) =>
+                      !g.items.some((old) => sameImage(old, item))
+                    ),
+                  ],
+                }
+                : { ...g, paging: undefined }
+              : g
+          ),
+        );
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        const paging: ImageGroup["paging"] = {
+          tag: "failed",
+          cause: failed(error, () => {
+            if (
+              !signal.aborted &&
+              rows().find((g) => g.id === id)?.paging === paging
+            ) {
+              void older(id, input);
+            }
+          }),
+        };
+        replaceGroups(
+          rows().map((g) => g.id === id ? { ...g, paging } : g),
         );
       }
     }
@@ -218,10 +272,13 @@ export function createTaskImages(
         members.map((m) => m.id).join("\n");
       members = next;
       if (changed) return load(next, true);
-      replaceGroups(value.groups.flatMap((g) => {
-        const m = next.find((m) => m.id === g.id);
-        return m ? [{ ...g, ...m }] : [];
-      }));
+      if (!value.list.value) return;
+      replaceGroups(
+        rows().flatMap((g) => {
+          const m = next.find((m) => m.id === g.id);
+          return m ? [{ ...g, ...m }] : [];
+        }),
+      );
     },
     source(source: ImageSource) {
       if (source !== value.source) {
@@ -231,8 +288,9 @@ export function createTaskImages(
     },
     filter(filter: string) {
       if (filter !== value.filter) {
+        const changed = filter.trim() !== value.filter.trim();
         publish({ filter });
-        return load(members, true);
+        if (changed) return load(members, true);
       }
     },
     position() {
@@ -254,7 +312,7 @@ export function createTaskImages(
     async step(delta: -1 | 1) {
       const current = value.selected;
       if (!current) return;
-      const group = value.groups.find((g) => g.id === current.group.id);
+      const group = rows().find((g) => g.id === current.group.id);
       if (
         delta === 1 && group?.next &&
         sameImage(group.items.at(-1)!, current.item)
@@ -262,7 +320,7 @@ export function createTaskImages(
         const loaded = group.items.length;
         await older(group.id);
         if (
-          (value.groups.find((g) => g.id === group.id)?.items.length ?? 0) <=
+          (rows().find((g) => g.id === group.id)?.items.length ?? 0) <=
             loaded
         ) return;
       } else if (
@@ -276,7 +334,7 @@ export function createTaskImages(
           let next = previous.next;
           while (next && !closed) {
             await older(previous.id);
-            const updated = value.groups.find((g) => g.id === previous.id)
+            const updated = rows().find((g) => g.id === previous.id)
               ?.next;
             if (JSON.stringify(next) === JSON.stringify(updated)) return;
             next = updated;
