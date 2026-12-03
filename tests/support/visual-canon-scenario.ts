@@ -10,6 +10,7 @@ import type {
   DirectoryCatalog,
   FormRequest,
   Message,
+  MessagePage,
   ModelCatalog,
   PermissionRequest,
   QuestionRequest,
@@ -21,6 +22,7 @@ import { join } from "@std/path";
 import { publishUsage, turnDetail } from "./usage-summary.ts";
 import { PermissionStore, Projects } from "@otk/store";
 import { ProgramContainerRuntime } from "../../core/features/program-container-runtime.ts";
+import { readAnsweredQuestion } from "./visual-answered-native.ts";
 import {
   followUp,
   reviewImage,
@@ -31,7 +33,7 @@ import {
   VISUAL_REVIEW,
   VISUAL_TIME,
 } from "./visual-canon-content.ts";
-import { recoveredRetryMessages } from "./visual-recovered-retry.ts";
+import { seedRecoveredRetry } from "./visual-recovered-retry.ts";
 import { failedRunMessages } from "./visual-run-failed.ts";
 
 export const VISUAL_PARENT = "tstv1-otk";
@@ -105,6 +107,8 @@ export async function visualCanonScenario(rich = false) {
     environment = { ...Deno.env.toObject(), SHELL: shell };
   }
   let asking = false;
+  let nativeQuestion = false;
+  let answered: MessagePage | undefined;
   let loaded = false;
   let desktop = false;
   let executionConfigured = false;
@@ -436,11 +440,22 @@ export async function visualCanonScenario(rich = false) {
             Promise.resolve(
               asking && sessionID === VISUAL_CHILD ? [question] : [],
             ),
-          answerQuestion: (requestID, answers) => {
+          async answerQuestion(requestID, answers) {
             if (!asking || requestID !== question.id) {
-              return Promise.reject(new Error("Unknown canonical question"));
+              throw new Error("Unknown canonical question");
             }
-            if (answers) {
+            if (answers && nativeQuestion) {
+              answered = await readAnsweredQuestion({
+                version: nativeVersion,
+                directory: f.entries[0].directory,
+                question,
+                answers,
+                model: selection,
+                promptAt: childPrompt.time.created,
+                askAt: VISUAL_TIME - 20_000,
+              });
+            } else if (answers) {
+              // Preserve the original approved question-answered frames.
               const created = VISUAL_TIME - 20_000;
               childMessages.push({
                 id: "visual-question-reply",
@@ -487,12 +502,33 @@ export async function visualCanonScenario(rich = false) {
               });
             }
             setQuestion(false);
-            return Promise.resolve();
           },
         },
       },
     },
   );
+  const listMessages = f.app.backend.core.listMessages.bind(f.app.backend.core);
+  f.app.backend.core.listMessages = async function listVisualMessages(
+    id,
+    options,
+    signal,
+  ) {
+    const fixture = await listMessages(id, options, signal);
+    const page = id === VISUAL_CHILD ? answered : undefined;
+    if (!page || options.before) return fixture;
+    // The canonical session remains in the inbox fixture's identity and replay
+    // domain. All turn facts and answer/continuation records are adapter output.
+    return {
+      ...page,
+      sessionID: fixture.sessionID,
+      session: fixture.session,
+      from: fixture.from,
+      clock: fixture.clock,
+      version: fixture.version,
+      prompt: fixture.prompt,
+      items: page.items.map((message) => ({ ...message, sessionID: id })),
+    };
+  };
   const entry = f.entries[0];
   function setQuestion(on: boolean) {
     asking = on;
@@ -564,6 +600,8 @@ export async function visualCanonScenario(rich = false) {
           return lease;
         case "endTest": {
           if (asking) setQuestion(false);
+          nativeQuestion = false;
+          answered = undefined;
           childMessages.splice(0, childMessages.length, childPrompt);
           if (desktop && richMessages.length > 2) {
             richMessages.length = 2;
@@ -584,10 +622,11 @@ export async function visualCanonScenario(rich = false) {
         case "scenario": {
           const action = frame.params.action;
           if (frame.params.sessionID === VISUAL_CHILD && action === "succeed") {
-            childMessages.splice(
-              0,
-              childMessages.length,
-              ...recoveredRetryMessages(VISUAL_CHILD),
+            await seedRecoveredRetry(
+              client,
+              entry.directory,
+              VISUAL_CHILD,
+              childMessages,
             );
             return null;
           }
@@ -787,6 +826,8 @@ export async function visualCanonScenario(rich = false) {
               },
             });
           } else if (action === "freeze" || action === "thaw") {
+            nativeQuestion = action === "freeze" &&
+              frame.params.target === "question-answered-native";
             setQuestion(action === "freeze");
           } else throw new Error("Unknown canonical visual action");
           return null;
