@@ -127,6 +127,15 @@ what failed.
 User, 2026-11-27: "to put 'loading hero' I meant it, not just sad tiny text
 saying 'loading'." (decision D98)
 
+## 11. Functionality first, key bindings later
+
+**No functionality is sacrificed for a key binding.** A shortcut is a
+convenience on top of working behavior; when the two conflict, the behavior wins
+and the binding adapts.
+
+User, 2026-12-02: "proper functionality goes first, key bindings later. No
+functionality should be sacrificed for keybindings." (decision D120)
+
 _2026-11-28: the "phantom tab" bullet was removed from AXIOM 1 at the user's
 direction ("phantom tab ... is too specific to be an AXIOM"); how a task-less
 session is shown is a design decision (decision 92, Discovered tab), not an
