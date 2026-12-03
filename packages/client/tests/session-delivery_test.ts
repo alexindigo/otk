@@ -17,6 +17,31 @@ import type { SendOutcome } from "../send-outcome.ts";
 import { createDrafts, type Draft } from "../drafts.ts";
 import { createSessionSubmission } from "../session-submission.ts";
 
+Deno.test("Stop availability includes shared unstarted outbox items, not forwarding or failed items", () => {
+  const { owner } = fixture();
+  const states = [
+    "queued",
+    "needs-consent",
+    "forwarding",
+    "uncertain",
+    "rejected",
+  ] as const;
+  owner.outbox(states.map((state, i) => ({
+    messageID: state,
+    state,
+    createdAt: i,
+    intent: "queue",
+    parts: [],
+  })));
+  assertEquals(owner.state.unstarted.map(({ messageID }) => messageID), [
+    "queued",
+    "needs-consent",
+  ]);
+  owner.outbox([]);
+  assertEquals(owner.state.unstarted, []);
+  owner.stop();
+});
+
 Deno.test("a durable branch hold publishes Send anyway bound to this ID and boundary, and Edit recalls the ID", async () => {
   const calls: string[][] = [];
   const owner = createSessionDelivery({

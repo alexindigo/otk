@@ -69,7 +69,9 @@ test(
     await state.queue(["Whole editor prompt received."]);
     await prompt(page).press("Enter");
     await expect.poll(() =>
-      frames.sent.filter(({ frame }) => frame.method === "session.prompt")
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      )
         .length
     ).toBe(2);
     await expect.poll(async () =>

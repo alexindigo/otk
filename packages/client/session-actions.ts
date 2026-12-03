@@ -904,10 +904,11 @@ export function createSessionActions(o: {
       void (async () => {
         const withdrawing = delivery(target).withdraw();
         const rpc = resources.sidecars.connection(target.sidecarId).rpc;
+        const recoverShared = !!(o.recallRecords || o.takeRecalledPrompt);
         let initial: Promise<PromiseSettledResult<void>> | undefined;
-        const interruptRunning = () => {
-          if (!initial && (working(target) || o.takeRecalledPrompt)) {
-            const abort = o.takeRecalledPrompt
+        function interruptRunning() {
+          if (!initial && (working(target) || recoverShared)) {
+            const abort = recoverShared
               ? rpc.call("session.abort", {
                 sessionID: target.sessionID,
                 recoverOutbox: true,
@@ -918,7 +919,7 @@ export function createSessionActions(o: {
               (reason) => ({ status: "rejected", reason }),
             );
           }
-        };
+        }
         // Some native RPCs settle only after execution. While waiting for the
         // receipt, interrupt a run as soon as its authoritative evidence arrives.
         const release = resources.inbox(target.sidecarId).entities
@@ -939,7 +940,7 @@ export function createSessionActions(o: {
             working(target))
         ) await actions.abort(target);
         if (interrupt?.status === "rejected") throw interrupt.reason;
-        if (o.takeRecalledPrompt) {
+        if (recoverShared) {
           const ids = await rpc.call("session.outbox.stopped", {
             sessionID: target.sessionID,
           });

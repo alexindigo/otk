@@ -61,8 +61,16 @@ test("composer.one-submit-control-queues-and-stops-during-a-reply", {
     const sent = page.locator("[data-role=user]").filter({ hasText: followUp });
     await expect(sent.getByText(followUp, { exact: true })).toBeVisible();
     await expect(sent.getByText("Queued", { exact: true })).toBeVisible();
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
-      .toHaveLength(1);
+    // Packet 1: both prompts are admitted; only the first has reached native.
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    ).toHaveLength(2);
+    const { requests } = await state.observe<{ requests: unknown[] }>({
+      fields: ["requests"],
+    });
+    expect(receivedPrompt(requests, followUp)).toBe(false);
     await expect(send).toHaveAccessibleName("Stop");
   } finally {
     await state.release(held.gate);

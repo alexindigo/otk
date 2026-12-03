@@ -41,6 +41,8 @@ import {
 } from "./prompt-outbox-branch.ts";
 import type { PreservePromptBranch } from "./saved-branches.ts";
 
+const stoppedBeforeStart = "Stopped before it started.";
+
 const states = new Set<unknown>([
   "queued",
   "forwarding",
@@ -341,7 +343,9 @@ export class PromptDeliveryOutbox implements FrameSource {
       execution: readExecution(({ sessionID }) => ({ sessionID })),
       handler: (_, { sessionID }) =>
         this.#store.active(sessionID)
-          .filter((row) => row.state === "rejected")
+          .filter((row) =>
+            row.state === "rejected" && row.reason === stoppedBeforeStart
+          )
           .map(({ messageID }) => messageID),
     });
     rpc.register("session.outbox.recall", {
@@ -413,7 +417,7 @@ export class PromptDeliveryOutbox implements FrameSource {
             row.state,
             "rejected",
             tx,
-            "Stopped before it started.",
+            stoppedBeforeStart,
           );
         }
       }

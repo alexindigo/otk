@@ -22,7 +22,7 @@ test(
     await prompt(page).press("Enter");
     await reply(state, page, session.id, "Native default applied.");
     const frame = frames.sent.find(({ frame }) =>
-      frame.method === "session.prompt"
+      frame.method === "session.outbox.enqueue"
     )!.frame.params!;
     expect(Object.hasOwn(frame, "model")).toBe(false);
     const bodies = (await state.observe<
