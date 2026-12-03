@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { outcomeTime, promptTextBlocks } from "@otk/protocol";
+import { fileImagePartID, outcomeTime, promptTextBlocks } from "@otk/protocol";
 import { markdown } from "@otk/content";
 import type {
   Activity,
@@ -208,7 +208,7 @@ function deriveMessage(
           return {
             kind: "tool",
             id: partID(raw.id, "tool", p.id),
-            call: mapTool(p),
+            call: mapTool(p, raw.id),
             source: nativeSource("tool", p),
           };
         }
@@ -360,6 +360,9 @@ function deriveMessage(
           url: f.mime.startsWith("image/")
             ? `data:${f.mime};base64,${f.data}`
             : undefined,
+          ...(f.mime.startsWith("image/") && {
+            picture: { messageID: raw.id, partID: fileImagePartID(i) },
+          }),
           path: f.source.type === "uri" ? f.source.uri : undefined,
         })),
         ...(raw.agents ?? []).map((a, i): Part => ({

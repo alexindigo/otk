@@ -6,6 +6,10 @@ export interface TaskImageRef {
   partID: string;
 }
 
+export const fileImagePartID = (ordinal: number): string => `file:${ordinal}`;
+export const toolImagePartID = (toolID: string, ordinal: number): string =>
+  `tool:${toolID}:${ordinal}`;
+
 export interface TaskImageItem extends TaskImageRef {
   source: ImageSource;
   name: string;

@@ -7,7 +7,7 @@ import { useOperationReporter } from "../keyboard/context.tsx";
 import { contextTarget } from "./context-target.ts";
 import MessageFooter from "./MessageFooter.tsx";
 import SidebarRow from "./SidebarRow.tsx";
-import { EmptyState } from "./View.tsx";
+import PaneState from "./PaneState.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
 import VirtualList from "./VirtualList.tsx";
 import ChromeMeta, { MetaItem } from "./ChromeMeta.tsx";
@@ -101,7 +101,12 @@ export default function Timeline(props: {
     >
       <Show
         when={props.session}
-        fallback={<EmptyState>Open a session to see its prompts.</EmptyState>}
+        fallback={
+          <PaneState
+            class="otk-muted otk-empty"
+            message="Open a session to see its prompts."
+          />
+        }
       >
         <Show when={props.state === "loading" || !props.exhausted}>
           <Show
@@ -121,7 +126,7 @@ export default function Timeline(props: {
           </Show>
         </Show>
         <Show when={props.state === "empty" && !props.paging}>
-          <EmptyState>No prompts yet.</EmptyState>
+          <PaneState class="otk-muted otk-empty" message="No prompts yet." />
         </Show>
         <VirtualList
           keys={props.prompts.map((prompt) => prompt.id)}

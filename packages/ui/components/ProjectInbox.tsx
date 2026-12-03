@@ -25,7 +25,7 @@ import {
 } from "@otk/protocol";
 import { type EntityStateStore, label as stateLabel, lamp } from "@otk/client";
 import ProgressStatus from "./ProgressStatus.tsx";
-import { EmptyState } from "./View.tsx";
+import PaneState from "./PaneState.tsx";
 import "./ProjectInbox.css" with { type: "text" };
 import SidebarRow, {
   SidebarFeedback,
@@ -1705,12 +1705,15 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       <Show when={!collapsed()}>
         <Switch>
           <Match when={projectsState() === "loading"}>
-            <EmptyState>
+            <PaneState placement="flow" class="otk-empty">
               <ProgressStatus text="Loading projects..." />
-            </EmptyState>
+            </PaneState>
           </Match>
           <Match when={projectsState() === "empty"}>
-            <EmptyState>Add a project to get started.</EmptyState>
+            <PaneState
+              class="otk-muted otk-empty"
+              message="Add a project to get started."
+            />
           </Match>
         </Switch>
       </Show>

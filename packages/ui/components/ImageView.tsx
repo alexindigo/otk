@@ -5,13 +5,15 @@ import { solidState } from "../state/binding.ts";
 import { tooltip } from "./tooltip.ts";
 import ImageAction from "./ImageAction.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
-import { imageFactsLine } from "@otk/client";
+import { imageFactsLine, type ImageRead } from "@otk/client";
+import ImageThumbnail from "./ImageThumbnail.tsx";
 import { createImagePreview } from "./image-preview.ts";
 export default function ImageView(
   props: {
     src: string;
     name: string;
     credentialed?: boolean;
+    read: ImageRead;
     metadata?: { mime: string; size?: number };
   },
 ) {
@@ -120,19 +122,24 @@ export default function ImageView(
         onPointerMove={zoom.pan}
         onLostPointerCapture={zoom.endPan}
       >
-        <img
-          ref={image}
-          src={props.src}
+        <ImageThumbnail
+          ref={(node) => image = node}
+          state={props.read.state}
           alt={props.name}
           draggable={false}
-          onLoad={zoom.loaded}
+          progress
+          onDemand={props.read.start}
+          onLoad={(attempt) => {
+            props.read.loaded(attempt);
+            zoom.loaded();
+          }}
+          onError={(attempt) => props.read.failed(attempt)}
           width={zoom.state.scale === null
             ? undefined
             : Math.round(zoom.state.width * zoom.state.scale)}
           height={zoom.state.scale === null
             ? undefined
             : Math.round(zoom.state.height * zoom.state.scale)}
-          crossorigin={props.credentialed ? "use-credentials" : undefined}
         />
       </ScrollRegion>
     </div>

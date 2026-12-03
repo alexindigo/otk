@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { createApprovals, type InboxRpc } from "@otk/client";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import type {
@@ -110,10 +110,10 @@ Deno.test("approval resource follows authoritative policy, coalesces activity an
   };
   reads[1].value.resolve({ entries: [activity], before: 10 });
   await first;
-  assertEquals(model.state.activity.before, 10);
+  assertEquals(model.state.activity.value?.before, 10);
   assertEquals(
-    model.activityFor("new").entries,
-    [],
+    model.activityFor("new").value,
+    undefined,
     "A replacement session cannot render the previous session's page while its selection effect is pending",
   );
   await model.selectActivity("root");
@@ -152,7 +152,7 @@ Deno.test("approval resource follows authoritative policy, coalesces activity an
   stale.value.resolve({ entries: [], before: 999 });
   current.value.resolve({ entries: [] });
   await tick();
-  assertEquals(model.state.activity.before, undefined);
+  assertEquals(model.state.activity.value?.before, undefined);
   assertEquals(model.owner("other"), "other");
   model.stop();
 });
@@ -187,6 +187,39 @@ Deno.test("activity invalidation is family-scoped and independent of policy revi
   assertEquals(reads, 2);
   assertEquals(model.state.snapshot.revision, 1);
   model.stop();
+});
+
+Deno.test("permission activity is empty only after an answer and Retry reuses the failed cursor", async () => {
+  const requests: unknown[] = [];
+  let response: () => Promise<PermissionActivityPage> = () =>
+    Promise.resolve({ entries: [], before: 7 });
+  const model = createApprovals({
+    call: ((_method: string, params: unknown) => {
+      requests.push(params);
+      return response();
+    }) as InboxRpc["call"],
+  }, () => undefined);
+  try {
+    assertEquals(model.activityFor("a").tag, "loading");
+    model.retainActivity("a");
+    model.receive({ t: "approvals", approvals: { enabled: [], revision: 1 } });
+    await model.loadActivity("a");
+    assertEquals(model.activityFor("a").tag, "empty");
+    response = () => Promise.reject(new Error("page refused"));
+    await model.loadActivity("a", true);
+    const failed = model.activityFor("a");
+    assert(failed.tag === "failed");
+    const retry = failed.cause.action;
+    assert(retry);
+    response = () => Promise.resolve({ entries: [] });
+    await retry.run();
+    assertEquals(requests, [{ sessionID: "a" }, { sessionID: "a", before: 7 }, {
+      sessionID: "a",
+      before: 7,
+    }]);
+  } finally {
+    model.stop();
+  }
 });
 
 Deno.test("approval activity paging uses strict server cursors and session replacement cannot publish old activity", async () => {
@@ -234,7 +267,10 @@ Deno.test("approval activity paging uses strict server cursors and session repla
   assertEquals(params.at(-1), { sessionID: "new", before: 42 });
   pending[2].resolve({ entries: [entry(1, "new")] });
   await more;
-  assertEquals(model.state.activity.before, undefined);
-  assertEquals(model.state.activity.entries.map((entry) => entry.id), [42, 1]);
+  assertEquals(model.state.activity.value?.before, undefined);
+  assertEquals(model.state.activity.value?.entries.map((entry) => entry.id), [
+    42,
+    1,
+  ]);
   model.stop();
 });

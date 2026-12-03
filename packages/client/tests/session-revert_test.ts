@@ -62,6 +62,43 @@ export function revertFixture(
     },
   };
 }
+Deno.test("revert Retry replays the failed mutation rather than saving a copy", async () => {
+  let copies = 0;
+  const f = revertFixture({
+    state: { branches: [], pending: false },
+    prepare: () => Promise.resolve(),
+    stageEnded() {},
+    committed() {},
+    retryCopy: () => {
+      copies++;
+      return Promise.resolve();
+    },
+  });
+  try {
+    f.state.content.messages = [{
+      id: "p",
+      sessionID: "a",
+      role: "user",
+      time: { created: 1 },
+      parts: [],
+    }];
+    await f.owner.revertTo("p");
+    f.result(Promise.reject(new Error("Mutation refused")));
+    await f.owner.confirm();
+    assertEquals(f.owner.state.phase, "failed");
+    f.result(Promise.resolve({ id: "a" } as ContentSession));
+    await f.owner.retry();
+    assertEquals(copies, 0);
+    assertEquals(f.calls, [
+      ["revert", { sidecarId: "local", sessionID: "a" }, "p"],
+      ["revert", { sidecarId: "local", sessionID: "a" }, "p"],
+    ]);
+    assertEquals(f.owner.state.phase, "idle");
+  } finally {
+    f.owner.dispose();
+  }
+});
+
 Deno.test("an absent stage closes a saved copy without consulting loaded messages", () => {
   const settlements: string[] = [];
   const branches: client.SavedBranch[] = [];

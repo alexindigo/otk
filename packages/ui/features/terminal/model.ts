@@ -127,7 +127,8 @@ export function createTerminalPanel(
     if (
       !alive || !started || !box?.runs.waiting || box.mode === "closed" ||
       box.unavailable || creating ||
-      terminals.state.loading || terminals.state.error
+      terminals.state.read.tag === "loading" ||
+      terminals.state.read.tag === "failed"
     ) return;
     const requested = intent?.id ?? terminals.state.selected;
     const selected = terminals.state.list.find((item) => item.id === requested);
@@ -234,8 +235,9 @@ export function createTerminalPanel(
   };
   const select = (id: string) => prepare(id, true);
   const unlisten = terminals.subscribe(() => {
-    const { loading, error } = terminals.state;
-    if (!loading && !error) {
+    const { read } = terminals.state;
+    const loading = read.tag === "loading";
+    if (read.tag === "ready" || read.tag === "empty") {
       box?.runs.present(
         terminals.state.list.filter((item) => item.status === "running").map((
           item,
@@ -259,8 +261,8 @@ export function createTerminalPanel(
     observed = selected;
     display();
     if (refreshed && box) {
-      if (error) {
-        fail(new FeedbackFailure(error), "Opening terminal");
+      if (read.tag === "failed") {
+        fail(new FeedbackFailure(read.error || read.cause), "Opening terminal");
       } else if (box.unavailable) {
         store.update((state) => {
           state.error = "";
@@ -363,8 +365,8 @@ export function createTerminalPanel(
       await terminals.refresh();
       if (!alive) return;
       started = true;
-      if (terminals.state.error) return;
-      if (!terminals.state.list.length) {
+      if (terminals.state.read.tag === "failed") return;
+      if (terminals.state.read.tag === "empty") {
         await create(false);
       }
       drain();

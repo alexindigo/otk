@@ -93,6 +93,7 @@ function promptAfter(
 export interface TranscriptGapState extends CoverageGap {
   state: "idle" | "loading" | "failed";
   failure?: FailureValue;
+  retry?(): Promise<void>;
 }
 
 export type TranscriptPresence = "unknown" | "empty" | "messages";
@@ -115,6 +116,7 @@ export interface TranscriptState {
   pageLoading: boolean;
   load?: LoadCoverage;
   pageError?: FailureValue;
+  retryOlderPage?(): Promise<void>;
   session?: ContentSession;
   recovering: MessagePage["recovering"];
   view?: "content" | "deleted";
@@ -785,7 +787,11 @@ export function createTranscript(
   let repairingHead: Promise<void> | undefined;
   let reconciling: Promise<void> | undefined;
   let automatic = false;
-  let bridging: { key: string; failure?: FailureValue } | undefined;
+  let bridging: {
+    key: string;
+    failure?: FailureValue;
+    retry?(): Promise<void>;
+  } | undefined;
   const publishGaps = (draft: TranscriptState) => {
     const gaps = acquired.gaps();
     if (
@@ -798,7 +804,12 @@ export function createTranscript(
     draft.gaps = gaps.map((gap) => {
       if (gap.key !== bridging?.key) return { ...gap, state: "idle" };
       return bridging.failure
-        ? { ...gap, state: "failed", failure: bridging.failure }
+        ? {
+          ...gap,
+          state: "failed",
+          failure: bridging.failure,
+          retry: bridging.retry,
+        }
         : { ...gap, state: "loading" };
     });
   };
@@ -1084,6 +1095,7 @@ export function createTranscript(
         : "loading";
       draft.error = undefined;
       draft.pageError = undefined;
+      draft.retryOlderPage = undefined;
       publishGaps(draft);
     });
     try {
@@ -2070,12 +2082,17 @@ export function createTranscript(
     requested = gapKey,
     until?: () => boolean,
     pages?: number,
+    failedCursor?: MessageCursor,
   ): Promise<void> => {
     if (!selected || state.loading || state.paging || missing) {
       return Promise.resolve();
     }
     let lease = acquired.leasePage();
     if (!lease) return Promise.resolve();
+    if (failedCursor !== undefined && lease.before !== failedCursor) {
+      lease.release();
+      return Promise.resolve();
+    }
     const limit = pages ?? policy()?.bridgepages ?? 1;
     const target = selected,
       id = generation,
@@ -2089,6 +2106,7 @@ export function createTranscript(
       draft.paging = true;
       draft.error = undefined;
       draft.pageError = undefined;
+      draft.retryOlderPage = undefined;
       bridging = gapKey ? { key: gapKey } : undefined;
       if (gapKey) publishGaps(draft);
     });
@@ -2235,14 +2253,21 @@ export function createTranscript(
           boundary.release();
         }
       } catch (error) {
-        if (current(id, request)) {
+        if (current(id, request) && lease?.current()) {
+          const cursor = lease.before;
+          const failedGap = bridging?.key;
+          const retry = () =>
+            current(id, request) && state.retryOlderPage === retry
+              ? paginate(failedGap, requested, undefined, 1, cursor)
+              : Promise.resolve();
           reportReadFailure(error, "Loading earlier messages");
           setState((draft) => {
             draft.paging = false;
             draft.error = failureValue(error);
             draft.pageError = draft.error;
-            if (bridging) {
-              bridging = { key: bridging.key, failure: draft.error };
+            draft.retryOlderPage = retry;
+            if (failedGap) {
+              bridging = { key: failedGap, failure: draft.error, retry };
             }
             publishGaps(draft);
           });
