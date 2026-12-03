@@ -244,6 +244,24 @@ export async function preparePrompt(
 }
 /** Direct callers and core callers share one same-session selection/prompt sequence. */
 export class V2Prompt implements PromptCapability {
+  async findSubmission(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptReceipt | undefined> {
+    // An inbox item can become a history row, so read the inbox first.
+    const inbox = await this.reader.inbox(sessionID, signal);
+    if (
+      inbox.state === "available" &&
+      inbox.items.some((row) => row.id === messageID)
+    ) {
+      return { messageID, state: "queued" };
+    }
+    const row = await this.reader.get(sessionID, messageID, signal);
+    if (row.type === "user" && row.id === messageID) {
+      return { messageID, state: "started" };
+    }
+  }
   #tails = new Map<string, Promise<void>>();
   constructor(
     readonly client: () => V2Client,

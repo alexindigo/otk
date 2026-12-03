@@ -120,6 +120,7 @@ export const profiles = {
   "transport-freeze": "v1",
   "transport-stall": "v1",
   "transport-reconnect": "v1",
+  "transport-parked-send": "v1",
   "transport-bootstrap": "v1",
   "transport-errors-http": "v1",
   "transport-errors-late": "v1",
