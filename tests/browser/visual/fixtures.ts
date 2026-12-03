@@ -68,18 +68,37 @@ export async function settle(page: Page) {
 }
 
 export function hiddenRequest(page: Page, kind: "permission" | "question") {
-  return page.getByRole("button", {
+  // P2 / D109: remove the legacy reopen name after P2 lands.
+  const show = page.getByRole("region", {
+    name: `Pending ${kind}`,
+    exact: true,
+  }).getByRole("button", { name: "Show", exact: true });
+  return show.or(page.getByRole("button", {
     name: `Pending ${kind}: reopen`,
     exact: true,
-  });
+  }));
 }
 
-export async function hideRequest(dock: Locator, reopen: Locator) {
-  // D109: this captures the shipped Hide behavior before the collapsed frame
-  // replaces the legacy local-dismiss and reopen controls.
-  await dock.getByRole("button", { name: "Dismiss locally", exact: true })
-    .click();
-  await expect(dock).toBeHidden();
+export async function hideRequest(
+  dock: Locator,
+  reopen: Locator,
+  kind: "permission" | "question",
+) {
+  // P2 / D109: remove the legacy local-dismiss name and path after P2 lands.
+  const hide = dock.getByRole("button", { name: "Hide", exact: true });
+  const legacy = dock.getByRole("button", {
+    name: "Dismiss locally",
+    exact: true,
+  });
+  await expect(hide.or(legacy)).toBeVisible();
+  const expanded = await hide.isVisible();
+  if (expanded && kind === "question") {
+    await expect(dock.getByRole("button", { name: "Dismiss", exact: true }))
+      .toBeVisible();
+  }
+  await (expanded ? hide : legacy).click();
+  if (expanded) await expect(hide).toBeHidden();
+  else await expect(dock).toBeHidden();
   await expect(reopen).toBeVisible();
 }
 
