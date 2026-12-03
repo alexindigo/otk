@@ -88,6 +88,7 @@ import { permissionNotificationDetail } from "../features/permission-notificatio
 import { CommandProvider } from "../keyboard/context.tsx";
 import ActionButton from "../components/ActionButton.tsx";
 import { createShellState } from "../state/shell.ts";
+import { ProjectPaneScope } from "./project-pane.ts";
 import { sidebarTime } from "../state/sidebar-time.ts";
 import { createPanelPresentation } from "../state/panel-presentation.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
@@ -1319,7 +1320,7 @@ export default function Shell(
                             when={pane().session}
                             keyed
                             fallback={
-                              <Show
+                              <ProjectPaneScope
                                 when={pane().project}
                                 fallback={
                                   <Show when={pane().welcome}>
@@ -1341,47 +1342,47 @@ export default function Shell(
                                     fallback={
                                       <ProjectLanding
                                         state={navigation.projectLanding()}
-                                        context={owner().directory}
+                                        context={owner.directory}
                                         progress={projectProgress(
-                                          owner().sidecarId,
+                                          owner.sidecarId,
                                         )}
                                         title={resources.checkoutLabel(
-                                          owner().sidecarId,
-                                          owner().directory,
+                                          owner.sidecarId,
+                                          owner.directory,
                                         )}
                                       />
                                     }
                                   >
                                     <DiscoveredPage
-                                      project={owner()}
+                                      project={owner}
                                       now={now()}
                                       disclosure={disclosures}
                                       collection={(query) =>
                                         resources.sessionCollection(
-                                          owner(),
+                                          owner,
                                           query,
                                         )}
                                       metadata={(id) =>
                                         resources.metadataEntry(
-                                          owner().sidecarId,
+                                          owner.sidecarId,
                                           id,
                                         )}
                                       onRows={(keys, query) =>
                                         resources.visibleRows(
-                                          owner(),
+                                          owner,
                                           keys,
                                           query,
                                           "discovered",
                                         )}
                                       entry={(id) =>
-                                        resources.entry(owner().sidecarId, id)}
+                                        resources.entry(owner.sidecarId, id)}
                                       rename={rename}
                                       inbox={(id) => inbox(id).state.inbox}
                                       entities={resources.entities}
                                       connected={resources.connected}
                                       canAdd={(id) =>
                                         actions.taskEdit({
-                                          sidecarId: owner().sidecarId,
+                                          sidecarId: owner.sidecarId,
                                           sessionID: id,
                                         })?.kind === "add"}
                                       onOpen={(entry) =>
@@ -1393,7 +1394,7 @@ export default function Shell(
                                     />
                                   </Show>
                                 )}
-                              </Show>
+                              </ProjectPaneScope>
                             }
                           >
                             {(target) => {

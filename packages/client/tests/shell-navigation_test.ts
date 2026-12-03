@@ -1804,6 +1804,14 @@ Deno.test("shell navigation normalizes roots and same-session reselection visits
   assert(
     f.navigation.navigate({ sidecarId: "local", sessionID: "tstv1-leaf" }),
   );
+  f.navigation.observeView({
+    selected: f.session.state.selection,
+    directory: "/p",
+    loading: false,
+    settings: false,
+    connected: true,
+    finish: 0,
+  });
   await settled();
   assertEquals(f.pushes.length, count);
   assertEquals(f.calls.filter((c) => c[1] === "sessions.seen"), [[
@@ -2379,6 +2387,48 @@ for (const finishOrder of ["before open", "after open"] as const) {
     }
   });
 }
+Deno.test("URL visits and same-session clicks acknowledge through the ready view", async () => {
+  const f = fixture("");
+  const selected = { sidecarId: "local", sessionID: "tstv1-selected" };
+  const view = {
+    selected,
+    directory: "/p",
+    loading: false,
+    settings: false,
+    connected: true,
+    finish: 41,
+  };
+  try {
+    const writes = () =>
+      f.calls.filter((call) =>
+        call[1] === "sessions.seen" || call[1] === "sessions.opened"
+      );
+    f.external("#/local/tstv1-selected");
+    await settled();
+    assertEquals(writes(), []);
+    f.navigation.observeView(view);
+    await settled();
+    const seen = ["local", "sessions.seen", {
+      sessionID: selected.sessionID,
+      terminal: 41,
+    }];
+    assertEquals(writes(), [seen]);
+
+    assert(f.navigation.navigate(selected));
+    await settled();
+    assertEquals(writes(), [seen]);
+    f.navigation.observeView({ ...view, settings: true });
+    f.navigation.observeView({ ...view, loading: true });
+    await settled();
+    assertEquals(writes(), [seen]);
+    f.navigation.observeView(view);
+    f.navigation.observeView(view);
+    await settled();
+    assertEquals(writes(), [seen, seen]);
+  } finally {
+    f.stop();
+  }
+});
 Deno.test("opening a helper uses its accepted route without creating a task", async () => {
   const f = fixture();
   f.entries("local", [
