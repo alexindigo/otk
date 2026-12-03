@@ -154,10 +154,11 @@ export async function openBlockedSubagents(page: Page) {
 }
 
 export async function restorePermissionDock(page: Page) {
-  const reopen = page.getByRole("button", {
-    name: "Pending permission: reopen",
+  const reopen = page.getByRole("region", {
+    name: "Pending permission",
     exact: true,
-  });
+  })
+    .getByRole("button", { name: "Show", exact: true });
   const dock = page.locator(".otk-permission-dock");
   await expect(dock.or(reopen)).toBeVisible();
   if (await reopen.isVisible()) await reopen.click();

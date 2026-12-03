@@ -24,6 +24,7 @@ export default function TakeoverHeader(
     heading: TakeoverHeading;
     topic?: Element;
     trigger?: Element;
+    compact?: boolean;
   },
 ) {
   const draftKept = useComposer();
@@ -52,7 +53,7 @@ export default function TakeoverHeader(
             From {props.heading.childTitle}
           </span>
         </Show>
-        <div class="otk-takeover-end">
+        <div class={["otk-takeover-end", { "is-compact": props.compact }]}>
           <Show when={draftKept()}>
             <span class="otk-draft-kept otk-control-label">
               Your draft is kept
@@ -69,11 +70,13 @@ export default function TakeoverHeader(
           {props.trigger}
         </div>
       </div>
-      <DotRail
-        class="otk-takeover-signal"
-        variant="arrival"
-        request={props.request}
-      />
+      <Show when={!props.compact}>
+        <DotRail
+          class="otk-takeover-signal"
+          variant="arrival"
+          request={props.request}
+        />
+      </Show>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For } from "solid-js";
 import FormDock from "../components/FormDock.tsx";
-import { tooltip } from "../components/tooltip.ts";
+import CollapsedTakeover from "../components/CollapsedTakeover.tsx";
 import { useSessionPorts } from "../registries/session.tsx";
 import type {
   GlobalSurfaceDefinition,
@@ -32,20 +32,15 @@ export function registerGlobalForms(
                   keyed={(f) => f.id}
                 >
                   {(request) => (
-                    <button
-                      {...tooltip(
-                        "Pending form - reopen it to review or send answers.",
-                      )}
-                      type="button"
-                      class="otk-pill"
-                      onClick={() =>
+                    <CollapsedTakeover
+                      request={request()}
+                      entities={shell.inbox(server().id).entities}
+                      onShow={() =>
                         shell.connection(server().id).attention.show(
                           "form",
                           request().id,
                         )}
-                    >
-                      Pending form: reopen
-                    </button>
+                    />
                   )}
                 </For>
                 <For

@@ -13,6 +13,11 @@ for (const kind of ["question", "permission", "form"] as const) {
       ? 'input[aria-label="Reason for rejecting (optional)"]'
       : '[data-field="value"] input';
     const input = page.locator(selector);
+    const show = page.getByRole("region", {
+      name: `Pending ${kind}`,
+      exact: true,
+    })
+      .getByRole("button", { name: "Show", exact: true });
     await input.fill("Keep my dirty input");
     await expect(page.locator("[data-dirty]")).toHaveAttribute(
       "data-dirty",
@@ -28,8 +33,7 @@ for (const kind of ["question", "permission", "form"] as const) {
     await composer.click();
     await composer.fill("Independent composer draft");
     await expect(composer).toHaveValue("Independent composer draft");
-    await expect(page.getByRole("button", { name: /Pending .*: reopen/ }))
-      .toBeVisible();
+    await expect(show).toBeVisible();
     await expect(page.locator("[data-sent]")).toHaveAttribute("data-sent", "0");
     await page.getByRole("button", {
       name: "Reconnect with failed inventory",
@@ -37,7 +41,7 @@ for (const kind of ["question", "permission", "form"] as const) {
     }).click();
     await expect(page.getByRole("textbox", { name: "Normal composer" }))
       .toBeVisible();
-    await page.getByRole("button", { name: /Pending .*: reopen/ }).click();
+    await show.click();
     await expect(input).toHaveValue("Keep my dirty input");
     await expect(page.locator("[data-dirty]")).toHaveAttribute(
       "data-dirty",
@@ -60,8 +64,7 @@ for (const kind of ["question", "permission", "form"] as const) {
       .click();
     await expect(page.getByRole("textbox", { name: "Normal composer" }))
       .toBeVisible();
-    await expect(page.getByRole("button", { name: /Pending .*: reopen/ }))
-      .toHaveCount(0);
+    await expect(show).toHaveCount(0);
     await expect(page.locator("[data-dirty]")).toHaveAttribute(
       "data-dirty",
       "false",

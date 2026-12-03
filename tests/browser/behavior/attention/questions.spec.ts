@@ -35,6 +35,12 @@ test("attention.question-dismiss-moves-typed-answer-to-composer", {
   await dock.locator("textarea[name=question-answer]").fill(
     "Keep this unsent answer",
   );
+  await dock.getByRole("button", { name: "Hide", exact: true }).click();
+  await expect(dock.getByRole("button", { name: "Show", exact: true }))
+    .toBeVisible();
+  await expect(dock.getByRole("heading", { name: "Choose the output" }))
+    .toBeVisible();
+  await expectPrompt(promptBox(page), "");
   await dock.getByRole("button", { name: "Dismiss", exact: true }).click();
   await expect(dock).toHaveCount(0);
   await expectPrompt(promptBox(page), "Keep this unsent answer");

@@ -21,7 +21,7 @@ import type { QuestionRequest } from "@otk/protocol";
 import { createQuestionForm, requestDisclosureIdentity } from "@otk/client";
 import { useDisclosure } from "./Disclosure.tsx";
 import { solidState } from "../state/binding.ts";
-import RequestDismiss from "./RequestDismiss.tsx";
+import RequestDismiss, { NativeQuestionDismiss } from "./RequestDismiss.tsx";
 import { bindDirtyInput } from "../state/dirty-input.ts";
 import { useSessionPorts } from "../registries/session.tsx";
 import type {
@@ -404,15 +404,10 @@ function Request(
         }
         actions={() => (
           <div class="otk-question-actions">
-            <button
-              type="button"
-              class="otk-pill"
+            <NativeQuestionDismiss
               hidden={pending()}
-              onClick={() => void reject()}
-              {...tooltip("Dismiss - ends the agent's run")}
-            >
-              Dismiss
-            </button>
+              onDismiss={() => void reject()}
+            />
             <RequestDismiss onDismiss={props.onDismiss} />
             <div class="otk-question-send">
               <button

@@ -246,10 +246,8 @@ test.describe("question widget keys", () => {
     await page.keyboard.press("Escape");
     await expect(page.locator(".otk-question-dock")).toHaveCount(0);
     expect((await state.observe<{ answers: unknown[] }>()).answers).toEqual([]);
-    await page.getByRole("button", {
-      name: "Pending question: reopen",
-      exact: true,
-    }).click();
+    await page.getByRole("region", { name: "Pending question", exact: true })
+      .getByRole("button", { name: "Show", exact: true }).click();
     await expect(answer).toHaveValue("Keep my answer");
     await dismiss.click();
     await expect.poll(async () =>

@@ -15,6 +15,7 @@ import TakeoverHeader, { type TakeoverHeading } from "../TakeoverHeader.tsx";
  */
 export default function Takeover(props: {
   request: AttentionRequest;
+  collapsed?: { label: string; controls: Element };
   heading: () => TakeoverHeading;
   /** Interactive heading content has a lifetime independent of heading text. */
   topic?: Element;
@@ -27,7 +28,7 @@ export default function Takeover(props: {
   notice?: () => Element;
   responseFeedback?: Feedback;
   responseControl?(control: { focus(): void }): void;
-  children: Element;
+  children?: Element;
 }): Element {
   const response = () => (
     <SurfaceResponse
@@ -49,15 +50,19 @@ export default function Takeover(props: {
         request={props.request}
         heading={props.heading()}
         topic={props.topic}
-        trigger={trigger?.()}
+        trigger={props.collapsed?.controls ?? trigger?.()}
+        compact={!!props.collapsed}
       />
     );
     const description = props.description?.(open);
     return (
       <div
         ref={ref}
+        role={props.collapsed ? "region" : undefined}
+        aria-label={props.collapsed?.label}
         class={["otk-takeover", {
           "is-noticed": !!(props.responseFeedback || props.notice),
+          "otk-takeover-hidden": !!props.collapsed,
         }]}
         data-collapsed={open() ? "false" : "true"}
       >
@@ -121,5 +126,8 @@ export default function Takeover(props: {
         {response}
       </BoundDisclosure>
     )
-    : frame(() => true, response);
+    : frame(
+      () => !props.collapsed,
+      () => props.collapsed ? undefined : response(),
+    );
 }
