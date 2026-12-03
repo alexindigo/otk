@@ -17,6 +17,10 @@ async function sessions(state: TestState) {
     project: "secondary",
     body: { title: "Second session" },
   });
+  // D103: ordinary project navigation only lands on Open sessions.
+  for (const { id } of [a, b]) {
+    await state.product("sessions.opened", { sessionID: id, opened: true });
+  }
   await state.product("layout.patch", {
     leftCollapsed: false,
     discoveredCollapsed: false,
@@ -137,6 +141,10 @@ for (const surface of ["tab", "session"] as const) {
     const second = surface === "tab"
       ? await task("Second task", [b.id])
       : first;
+    if (surface === "tab") {
+      // D103: task membership alone supplies no tab destination.
+      await state.product("sessions.opened", { sessionID: b.id, opened: true });
+    }
     await state.product("layout.patch", {
       rightCollapsed: false,
       rightView: "sessions",
@@ -178,6 +186,8 @@ test.describe("trail focus", () => {
       name: "Root task",
       sessions: [main],
     });
+    // D104: the parent is a focusable ancestor only when Open.
+    await state.product("sessions.opened", { sessionID: main, opened: true });
     await openSession(state, page, main);
     await page.locator(
       `.otk-session-row[data-session="${helper}"] .otk-session-open`,

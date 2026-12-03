@@ -93,6 +93,8 @@ test("sessions.hierarchy-cross-checkout-mandatory-root-and-task-scope", {
   >();
   const directory = entries.find((entry) => entry.id === child)!.directory;
   const task = await parentTask(state);
+  // D104: only an Open ancestor has a link on the task trail.
+  await state.product("sessions.opened", { sessionID: root, opened: true });
   const tab = (id: string) => page.locator(tabSelector(id));
   const orientation = async (
     anchor: string,

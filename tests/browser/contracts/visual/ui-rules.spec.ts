@@ -415,9 +415,10 @@ test.describe("mandatory helper crumbs", () => {
       await page.locator('[data-session="tstv1-nested"]').click();
       for (const theme of themes) {
         await paint(state, page, theme);
+        // D104: the intermediate helper stays in inventory, not the trail.
         await expect(
-          page.locator('[data-crumb="tstv1-helper"][data-helper=true]'),
-        ).toBeVisible();
+          page.locator('[data-crumb="tstv1-helper"]'),
+        ).toHaveCount(0);
         await expect(
           page.locator('[data-crumb="tstv1-nested"][data-helper=true]'),
         ).toBeVisible();
