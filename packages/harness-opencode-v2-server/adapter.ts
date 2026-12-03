@@ -375,6 +375,8 @@ export class OpencodeV2ServerAdapter implements Harness {
                 this.prompts.prompt(input, operation)),
           ),
         abort: (id, operation) => this.prompts.abort(id, operation),
+        findSubmission: (id, messageID, signal) =>
+          this.prompts.findSubmission(id, messageID, signal),
         withdraw: (id, messageID, operation) =>
           this.prompts.withdraw(id, messageID, operation),
       },

@@ -676,6 +676,9 @@ try {
                 }
                 : transport
                 ? {
+                  ...(profile === "transport-parked-send"
+                    ? { requests: { livenessms: 120000 } }
+                    : {}),
                   ...(profile === "transport-cooling"
                     ? { messages: { coolms: 2500, preloadms: 1500 } }
                     : {}),
@@ -1326,7 +1329,10 @@ try {
           if (!transport) throw new Error("No native transport scenario");
           if (frame.params.action === "disconnect") {
             if (
-              profile !== "transport-reconnect" || !("disconnect" in transport)
+              !["transport-reconnect", "transport-parked-send"].includes(
+                profile,
+              ) ||
+              !("disconnect" in transport)
             ) {
               throw new Error("Controlled disconnect requires its own profile");
             }

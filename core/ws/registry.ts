@@ -18,6 +18,7 @@ import type { OwnershipMap, SessionAdmission } from "../index/ownership.ts";
 import { SessionReads } from "../index/session-reads.ts";
 import { PlacementResolver, type PlacementScope } from "../placement.ts";
 import { OperationFailure } from "@otk/protocol";
+import { rethrowHarnessFailure } from "../requests/harness-failure.ts";
 import {
   type InstanceRegistry,
   type InstanceRuntime,
@@ -223,14 +224,20 @@ export class RpcRegistry {
     }
     const instance = id === undefined ? instances?.default : instances?.get(id);
     if (!instance?.serving) {
-      throw new OperationFailure(
-        "unavailable",
-        "instance.unavailable",
-        new Error(`Unavailable harness instance: ${id ?? "default"}`),
-        { reason: "The requested harness instance is unavailable." },
+      rethrowHarnessFailure(
+        new OperationFailure(
+          "unavailable",
+          "instance.unavailable",
+          new Error(`Unavailable harness instance: ${id ?? "default"}`),
+          { reason: "The requested harness instance is unavailable." },
+        ),
+        instance?.descriptor.id ?? id,
       );
     }
     return this.#instanceTarget(instance);
+  }
+  harnessConnected(id: string): boolean {
+    return this.#sessions?.instances.get(id)?.connectionState === "connected";
   }
   #target(id: string): SessionTarget {
     if (!this.#sessions) {
@@ -348,11 +355,28 @@ export class RpcRegistry {
                 },
               }
               : undefined;
+            const routed = new Set<string>();
+            const target = (value: SessionTarget) => {
+              if (value.sessionAdmission) {
+                routed.add(value.sessionAdmission.instanceID);
+              }
+              return value;
+            };
             try {
               const result = definition.handler({
                 ...this.context,
                 request,
                 execution: scoped,
+                sessionTarget: (id) => target(this.context.sessionTarget(id)),
+                instanceTarget: (id) => target(this.context.instanceTarget(id)),
+                instanceTargets: () =>
+                  this.context.instanceTargets().map(target),
+                placedTarget: (scope, ex) =>
+                  target(this.context.placedTarget(scope, ex)),
+                preparePlacedTarget: async (scope, ex) =>
+                  target(await this.context.preparePlacedTarget!(scope, ex)),
+                prepareSessionTarget: async (id, ex) =>
+                  target(await this.context.prepareSessionTarget!(id, ex)),
                 sessionDirectories: (ids, signal) => {
                   if (ids.length && definition.execution?.kind === "local") {
                     throw new Error(
@@ -383,6 +407,16 @@ export class RpcRegistry {
               return await (scoped && definition.execution?.kind === "read"
                 ? scoped.wait(Promise.resolve(result))
                 : result);
+            } catch (cause) {
+              rethrowHarnessFailure(
+                cause,
+                routed.size === 1
+                  ? routed.values().next().value
+                  : routed.size === 0
+                  ? scoped?.instanceID ??
+                    this.#sessions?.instances.default.descriptor.id
+                  : undefined,
+              );
             } finally {
               observe(false);
               finished = true;

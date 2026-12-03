@@ -22,8 +22,12 @@ import {
   type OwnershipMap,
   type SessionAdmission,
 } from "./ownership.ts";
+import { withHarnessFailure } from "../requests/harness-failure.ts";
 
 type Source = { core: HarnessCore; admission?: SessionAdmission };
+function readSource<T>(source: Source, run: () => Promise<T>): Promise<T> {
+  return withHarnessFailure(source.admission?.instanceID, run);
+}
 function owned<T extends { id: string; parentID?: string }>(
   row: T,
   admission?: SessionAdmission,
@@ -139,7 +143,10 @@ export class SessionReads {
       [...batches.values()].map(async ({ source, keys }) => ({
         source,
         keys,
-        rows: await source.core.identities([...keys], signal),
+        rows: await readSource(
+          source,
+          () => source.core.identities([...keys], signal),
+        ),
       })),
     );
     signal?.throwIfAborted();
@@ -159,7 +166,10 @@ export class SessionReads {
   getSession: HarnessCore["getSession"] = async (id, signal, purpose) => {
     signal?.throwIfAborted();
     const source = this.#require(id);
-    const row = await source.core.getSession(id, signal, purpose);
+    const row = await readSource(
+      source,
+      () => source.core.getSession(id, signal, purpose),
+    );
     signal?.throwIfAborted();
     this.#accept(source, id, row);
     return owned(row, source.admission);
@@ -182,12 +192,13 @@ export class SessionReads {
         : page;
     };
     return accept(
-      await source.core.listMessages(id, {
-        ...opts,
-        ...(opts.publish
-          ? { publish: (page) => opts.publish!(accept(page)) }
-          : {}),
-      }, signal),
+      await readSource(source, () =>
+        source.core.listMessages(id, {
+          ...opts,
+          ...(opts.publish
+            ? { publish: (page) => opts.publish!(accept(page)) }
+            : {}),
+        }, signal)),
     );
   };
 
@@ -201,7 +212,10 @@ export class SessionReads {
     if (!source.core.snapshotMessages) {
       throw new HarnessError("unsupported", "Retained history is unavailable");
     }
-    const page = await source.core.snapshotMessages(id, opts, signal);
+    const page = await readSource(
+      source,
+      () => source.core.snapshotMessages!(id, opts, signal),
+    );
     signal?.throwIfAborted();
     if (page.sessionID !== id) {
       throw new Error(`History returned ${page.sessionID} for ${id}`);
@@ -250,7 +264,10 @@ export class SessionReads {
       before: string | undefined,
       signal?: AbortSignal,
     ) => {
-      const page = await source.core.listSessions({ ...input, before }, signal);
+      const page = await readSource(
+        source,
+        () => source.core.listSessions({ ...input, before }, signal),
+      );
       signal?.throwIfAborted();
       if (!source.admission) return page;
       if (!source.admission.active()) {

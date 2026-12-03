@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { withHarnessFailure } from "../requests/harness-failure.ts";
 import { type Harness, HarnessError } from "@otk/harness";
 import {
   type HistoryAttachmentRef,
@@ -115,9 +116,10 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
             target.sessionAdmission!.active()
           ? [
             async () =>
-              (await history.listHistory(signal, directory)).map((entry) =>
-                qualify(target, entry)
-              ),
+              (await withHarnessFailure(
+                target.sessionAdmission?.instanceID,
+                () => history.listHistory(signal, directory),
+              )).map((entry) => qualify(target, entry)),
           ]
           : [];
       });
@@ -187,13 +189,18 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
         batches.set(target, batch);
       }
       const reads = [...batches].map(([target, batch]) => ({
+        owner: target.sessionAdmission?.instanceID,
         history: capability(target, "history"),
         batch,
       }));
-      await Promise.all(reads.map(async ({ history, batch }) => {
-        const result = await history.attachments(
-          batch.map(({ native }) => native),
-          signal,
+      await Promise.all(reads.map(async ({ history, batch, owner }) => {
+        const result = await withHarnessFailure(
+          owner,
+          () =>
+            history.attachments(
+              batch.map(({ native }) => native),
+              signal,
+            ),
         );
         if (result.length !== batch.length) {
           throw new Error("Incomplete history attachment batch");
