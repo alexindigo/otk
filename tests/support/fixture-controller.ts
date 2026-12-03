@@ -401,9 +401,11 @@ try {
             };
             contextOptions = {
               config: {
-                model: "opencode/beam-free",
+                model: "context-fixture/beam-free",
                 provider: {
-                  opencode: {
+                  // The built-in opencode provider has public catalog and
+                  // credential-dependent rules. Own both fixture providers.
+                  "context-fixture": {
                     npm: "@ai-sdk/openai-compatible",
                     options,
                     models: {
@@ -414,7 +416,7 @@ try {
                       },
                     },
                   },
-                  other: {
+                  "context-fixture-other": {
                     npm: "@ai-sdk/openai-compatible",
                     options,
                     models: {
@@ -958,6 +960,24 @@ try {
           };
         case "nativeRequest": {
           const params = frame.params;
+          if (params.path === "/config/providers") {
+            const catalog = fixture!.oc.modelCatalog;
+            if (
+              profile !== "messages-context" || !catalog || params.target ||
+              params.project || params.body !== undefined
+            ) throw new Error("Catalog companion read outside context fixture");
+            const { url } = await catalog.call(fixture!.oc);
+            const endpoint = new URL(params.path, url);
+            endpoint.searchParams.set("directory", lease!.directory);
+            const response = await fetch(endpoint, {
+              redirect: "error",
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (!response.ok) {
+              throw new Error(`Native catalog returned ${response.status}`);
+            }
+            return await response.json();
+          }
           if (
             (params.path.startsWith("/experimental/job?") ||
               params.path === "/shell") &&
