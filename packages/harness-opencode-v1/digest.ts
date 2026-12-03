@@ -38,7 +38,13 @@ import type {
   DigestPublication,
   DigestSink,
 } from "@otk/harness";
-import { digestRowFloor, TurnTimingAccumulator } from "@otk/harness";
+import {
+  digestRowFloor,
+  type QuestionStep,
+  questionTurnBoundaries,
+  TurnTimingAccumulator,
+} from "@otk/harness";
+import { questionStep } from "./turn-timing.ts";
 import { partClocks, timingEvidence } from "./turn-timing.ts";
 import type { OpencodeV1Config } from "./config.ts";
 import { harnessDb } from "./config.ts";
@@ -609,6 +615,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       return native.transcriptMetadata(sessionID, turns, cutoff);
     }
     const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
+    const steps = new Map<string, QuestionStep[]>();
     const wanted = new Set(turns);
     let prompt: import("@otk/protocol").LatestPrompt | undefined,
       created = -Infinity,
@@ -670,6 +677,12 @@ export class OpencodeV1DigestSink implements DigestSink {
           break;
         }
         if (info.role !== "assistant" || !wanted.has(turnID)) continue;
+        if (!info.summary) {
+          const step = questionStep(info, partClocks(parts));
+          const group = steps.get(turnID);
+          if (group) group.push(step);
+          else steps.set(turnID, [step]);
+        }
         const previous = boundaries.get(turnID);
         boundaries.set(turnID, {
           turnID,
@@ -704,7 +717,15 @@ export class OpencodeV1DigestSink implements DigestSink {
           : {}),
       };
     }
-    return { prompt, boundaries: [...boundaries.values()], cutoffCreated };
+    const questionTurns = questionTurnBoundaries(
+      [...steps.values()].flatMap((group) => group.reverse()),
+    );
+    return {
+      prompt,
+      boundaries: [...boundaries.values()],
+      cutoffCreated,
+      ...(questionTurns.length ? { questionTurns } : {}),
+    };
   }
   covered(
     id: string,

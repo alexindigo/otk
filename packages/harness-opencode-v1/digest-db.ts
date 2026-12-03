@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import { cachedStatements } from "@otk/harness";
+import {
+  cachedStatements,
+  type QuestionStep,
+  questionTurnBoundaries,
+} from "@otk/harness";
 import type { SessionMetadata } from "@otk/protocol";
 import type { SessionIdentity } from "@otk/harness";
 import { opencodeV1SessionID as ids } from "./ids.ts";
@@ -12,6 +16,7 @@ import {
 } from "./db-hints.ts";
 import { promptEvidenceSQL } from "./records.ts";
 import { inheritedVariant } from "./selection.ts";
+import { questionStep } from "./turn-timing.ts";
 
 /** Allowlisted message header projection. Native identities stay native here. */
 export interface DigestHeader {
@@ -55,7 +60,7 @@ const projection = [
     : `CASE WHEN json_valid(m.data) THEN json_extract(m.data,'$.${path}') END AS ${alias}`
 ).join(",") +
   ",CASE WHEN json_valid(m.data) AND (json_extract(m.data,'$.error') IS NOT NULL OR (json_extract(m.data,'$.finish') IS NOT NULL AND json_extract(m.data,'$.finish') NOT IN ('tool-calls','unknown'))) THEN 1 ELSE 0 END AS terminal" +
-  ",(SELECT json_group_array(json_object('type',json_extract(p.data,'$.type'),'name',json_extract(p.data,'$.tool'),'start',CASE WHEN json_extract(p.data,'$.type')='tool' THEN json_extract(p.data,'$.state.time.start') ELSE json_extract(p.data,'$.time.start') END,'end',CASE WHEN json_extract(p.data,'$.type')='tool' THEN json_extract(p.data,'$.state.time.end') ELSE json_extract(p.data,'$.time.end') END)) FROM part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND json_valid(p.data) AND json_extract(p.data,'$.type') IN ('text','reasoning','tool','retry')) AS timing_json";
+  ",(SELECT json_group_array(json(clock)) FROM (SELECT json_object('callID',json_extract(p.data,'$.callID'),'type',json_extract(p.data,'$.type'),'name',json_extract(p.data,'$.tool'),'start',CASE WHEN json_extract(p.data,'$.type')='tool' THEN json_extract(p.data,'$.state.time.start') ELSE json_extract(p.data,'$.time.start') END,'end',CASE WHEN json_extract(p.data,'$.type')='tool' THEN json_extract(p.data,'$.state.time.end') ELSE json_extract(p.data,'$.time.end') END) AS clock FROM part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND json_valid(p.data) AND json_extract(p.data,'$.type') IN ('text','reasoning','tool','retry') ORDER BY p.id)) AS timing_json";
 
 /** Read-only native connection. No full JSON or transcript parts escape its SQL. */
 export class DigestNativeDb {
@@ -364,6 +369,7 @@ export class DigestNativeDb {
       this.db.prepare(
         "SELECT json_extract(data,'$.time.created') AS created FROM message WHERE session_id=? AND id=? AND json_valid(data)",
       ).get(session, cutoff);
+    const questionTurns = this.#questionTurns(session, turns, cutoff);
     return {
       ...(prompt
         ? {
@@ -383,10 +389,48 @@ export class DigestNativeDb {
         }
         : {}),
       boundaries: [...boundaries.values()],
+      ...(questionTurns.length ? { questionTurns } : {}),
       ...(boundary && typeof boundary.created === "number"
         ? { cutoffCreated: boundary.created }
         : {}),
     };
+  }
+  #questionTurns(session: string, turns: readonly string[], cutoff?: string) {
+    const rows = this.db.prepare(`WITH question_parents AS (
+      SELECT DISTINCT coalesce(json_extract(m.data,'$.parentID'),m.id) AS turn
+      FROM message m JOIN part p ON p.session_id=m.session_id AND p.message_id=m.id
+      WHERE m.session_id=$session AND ($cutoff IS NULL OR m.id<$cutoff) AND json_valid(m.data) AND json_valid(p.data)
+      AND coalesce(json_extract(m.data,'$.parentID'),m.id) IN (SELECT value FROM json_each($turns))
+      AND json_extract(p.data,'$.type')='tool' AND json_extract(p.data,'$.tool')='question'
+    ) SELECT m.id,${
+      projection.replace(
+        "m.time_created AS time_created",
+        "json_extract(m.data,'$.time.created') AS time_created",
+      )
+    } FROM message m
+    JOIN question_parents q ON q.turn=coalesce(json_extract(m.data,'$.parentID'),m.id)
+    WHERE m.session_id=$session AND ($cutoff IS NULL OR m.id<$cutoff) AND json_valid(m.data)
+    AND json_extract(m.data,'$.role')='assistant' AND NOT coalesce(json_extract(m.data,'$.summary'),0)
+    ORDER BY q.turn,time_created,m.id`).all({
+      session,
+      cutoff: cutoff ?? null,
+      turns: JSON.stringify(turns),
+    });
+    const steps: QuestionStep[] = rows.map(function decodeStep(row) {
+      const step = questionStep({
+        id: String(row.id),
+        parentID: typeof row.turn_id === "string" ? row.turn_id : undefined,
+        time: {
+          created: Number(row.time_created),
+          completed: row.time_completed == null
+            ? undefined
+            : Number(row.time_completed),
+        },
+      }, JSON.parse(String(row.timing_json)));
+      if (row.terminal === 1) step.timing.terminal = true;
+      return step;
+    });
+    return questionTurnBoundaries(steps);
   }
 }
 export interface HelperToolRow {
