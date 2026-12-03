@@ -241,6 +241,7 @@ export interface Commands {
       | "tabs-pin"
       | "permission-read"
       | "model-catalog"
+      | "question-answered-native"
       | "delayed-native-read"
       | "delayed-native-agents"
       | "delivery-helpers"
@@ -488,6 +489,7 @@ export function request(value: unknown): ControlRequest {
           "trail-overflow",
           "permission-read",
           "model-catalog",
+          "question-answered-native",
           "delayed-native-read",
           "delayed-native-agents",
         ]

@@ -4,7 +4,28 @@ import {
   mapMessage,
   type NativeMessage,
 } from "@otk/harness-opencode-v2-server";
+import type { Message, RpcParams, RpcResult } from "@otk/protocol";
 import { VISUAL_TIME } from "./visual-canon-content.ts";
+
+export async function seedRecoveredRetry(
+  client: {
+    rpc(
+      method: "projects.visit",
+      params: RpcParams<"projects.visit">,
+    ): Promise<RpcResult<"projects.visit">>;
+  },
+  directory: string,
+  sessionID: string,
+  messages: Message[],
+) {
+  // Opening a conversation only records a visit for an existing project.
+  const project = await client.rpc("projects.visit", {
+    directory,
+    active: true,
+  });
+  if (!project) throw new Error("Missing recovered retry project");
+  messages.splice(0, messages.length, ...recoveredRetryMessages(sessionID));
+}
 
 /** A retained V2 transcript: one prompt, two attempts and a successful idle. */
 export function recoveredRetryMessages(sessionID: string) {
