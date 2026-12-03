@@ -141,6 +141,18 @@ export class RequestCoordinator {
     entry.parked = { harnessID, after };
     this.#progress(entry, { phase: "waiting", code: "backend-unavailable" });
   }
+  #waitUnavailable(
+    entry: Entry,
+    cause: OperationFailure,
+    started: number,
+  ): void {
+    if (cause instanceof RoutedHarnessFailure) {
+      this.#park(entry, cause.harnessID, started);
+    } else {
+      // Without a harness readiness edge to wait for, leave the read resumable.
+      this.#progress(entry, { phase: "waiting", code: "working" });
+    }
+  }
   #unpark(entry: Entry): void {
     if (!entry.parked) return;
     const { harnessID } = entry.parked;
@@ -1018,11 +1030,13 @@ export class RequestCoordinator {
             return;
           }
           if (
-            cause instanceof RoutedHarnessFailure &&
-            cause.outcome === "unavailable"
+            cause instanceof OperationFailure &&
+            cause.outcome === "unavailable" &&
+            (cause instanceof RoutedHarnessFailure ||
+              entry.policy.kind === "read")
           ) {
             failure();
-            this.#park(entry, cause.harnessID, started);
+            this.#waitUnavailable(entry, cause, started);
           } else if (
             entry.record.dispatched_at !== null && !recover &&
             entry.policy.reconcileUnknown &&
