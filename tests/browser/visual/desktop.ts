@@ -16,7 +16,7 @@ import {
 } from "../pages/terminal.ts";
 import type { Rect } from "./regions.ts";
 import { registry, type visualRun } from "./artifacts.ts";
-import { viewConversation } from "./fixtures.ts";
+import { hiddenRequest, hideRequest, viewConversation } from "./fixtures.ts";
 const reviewImage = new URL(
   "../../support/visual-canon-review.png",
   import.meta.url,
@@ -39,6 +39,7 @@ export const desktopScenes = new Set([
   "panel-images-agent",
   "image-dialog",
   "permission-dock",
+  "permission-hidden",
   "panel-activity",
   "transcript-running",
   "transcript-error",
@@ -77,7 +78,7 @@ export async function desktopScene(
     state.product("layout.patch", {
       leftWidth: 248,
       rightWidth: 320,
-      leftCollapsed: false,
+      leftCollapsed: scene === "permission-hidden" && width === 600,
       rightCollapsed: true,
       rightView: "sessions",
     });
@@ -516,22 +517,37 @@ export async function desktopScene(
       });
     }
     case "permission-dock":
-      await shot({
-        "task-crumbs": crumbs,
-        "permission-dock": page.locator(".otk-permission-dock"),
-      }, async () => {
-        await act("release");
-        await act("freeze");
-        await openReview();
-        await expect(button("Allow once")).toBeVisible();
-        await expect(
-          page.getByText("deno task check:release", { exact: true }).first(),
-        ).toBeVisible();
-        await blur();
-      });
+    case "permission-hidden": {
+      const hidden = scene === "permission-hidden";
+      const dock = page.locator(".otk-permission-dock");
+      const reopen = hiddenRequest(page, "permission");
+      await shot(
+        hidden
+          ? {
+            "task-crumbs": crumbs,
+            "composer-toolbar": toolbar,
+            "composer-input": input,
+            "collapsed-takeover": reopen,
+            sidebar,
+            "right-rail": page.locator(".otk-right-rail"),
+          }
+          : { "task-crumbs": crumbs, "permission-dock": dock },
+        async () => {
+          await act("release");
+          await act("freeze");
+          await openReview();
+          await expect(button("Allow once")).toBeVisible();
+          await expect(
+            page.getByText("deno task check:release", { exact: true }).first(),
+          ).toBeVisible();
+          if (hidden) await hideRequest(dock, reopen);
+          await blur();
+        },
+      );
       await act("stop");
-      await expect(button("Allow once")).toBeHidden();
+      await expect(hidden ? reopen : button("Allow once")).toBeHidden();
       return;
+    }
     case "panel-activity": {
       return await shot(panelCrumbs, async () => {
         await act("release");

@@ -12,7 +12,13 @@ import { promptBox } from "../support/prompt.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
 import { desktopScenes } from "./desktop.ts";
-import { settle, test, viewConversation } from "./fixtures.ts";
+import {
+  hiddenRequest,
+  hideRequest,
+  settle,
+  test,
+  viewConversation,
+} from "./fixtures.ts";
 
 const parent = "tstv1-otk", child = "tstv1-canonical-child";
 const fixedTime = 1_790_000_000_000;
@@ -111,6 +117,9 @@ async function captureCanonical(
     "right-rail": () => page.locator(".otk-right-rail"),
     "update-toast": () => toast(page),
     "question-dock": () => page.locator(".otk-question-dock"),
+    "collapsed-takeover": () => hiddenRequest(page, "question"),
+    "question-composer": () => page.locator(".otk-composer-slot"),
+    transcript: () => transcript(page),
     "settings-header": () => settings(page).locator(":scope > header"),
     "settings-rows": () =>
       settings(page).getByRole("region", { name: "Appearance settings" }),
@@ -332,28 +341,89 @@ async function captureCanonical(
         },
       );
     case "question-dock":
+    case "question-hidden":
+    case "question-composer-answer":
+    case "question-answered": {
+      const hidden = scene === "question-hidden";
+      const dock = regions["question-dock"]();
+      const reopen = regions["collapsed-takeover"]();
+      const pose: Region[] = hidden
+        ? [...chrome, "collapsed-takeover"]
+        : scene === "question-composer-answer"
+        ? ["question-composer"]
+        : scene === "question-answered"
+        ? ["transcript"]
+        : ["question-dock", "task-crumbs", "right-rail"];
       await shot(
-        ["question-dock", "task-crumbs", "right-rail"],
+        pose,
         async () => {
           await openParent();
           await open(child);
           await expect(regions["sessions-panel"]()).toBeHidden();
+          if (scene !== "question-dock") {
+            await page.getByRole("button", {
+              name: "Join the conversation",
+              exact: true,
+            }).click();
+            await expect(promptBox(page)).toBeVisible();
+          }
           await action(state, "freeze");
           await expect(
-            regions["question-dock"]().getByText(
-              "Which result should we keep?",
-            ),
+            dock.getByText("Which result should we keep?"),
           ).toBeVisible();
           await expect(
-            regions["question-dock"]().getByText("Keep both", {
-              exact: true,
-            }),
+            dock.getByText("Keep both", { exact: true }),
           ).toBeVisible();
+          if (hidden) await hideRequest(dock, reopen);
+          if (scene === "question-composer-answer") {
+            // Before D111, the custom answer belongs to the dock, not Prompt.
+            await expect(dock.getByRole("textbox", { name: "Custom answer" }))
+              .toHaveAttribute("placeholder", "Type your own answer");
+            await expect(promptBox(page)).toBeHidden();
+          }
+          if (scene === "question-answered") {
+            await dock.getByRole("button", { name: /^Keep both/ }).click();
+            await dock.getByRole("button", { name: "Send answer", exact: true })
+              .click();
+            await expect(dock).toBeHidden();
+            // This scene covers the retained transcript. The inbox fixture
+            // serves message snapshots, not clocked transcript updates.
+            await view(child, () => page.reload());
+            const reply = transcript(page);
+            await expect(reply.getByText("I will retain the full record.", {
+              exact: true,
+            })).toBeVisible();
+            const work = reply.getByRole("button", { name: /^Work log:/ });
+            await work.click();
+            const ask = page.locator('[data-tool="question"]');
+            await ask.getByRole("button", { expanded: false }).click();
+            await expect(ask.getByText("Which result should we keep?", {
+              exact: true,
+            })).toBeVisible();
+            await expect(ask.getByText("Keep both", { exact: true }))
+              .toBeVisible();
+            // On narrow screens Work log covers the conversation. Keep the
+            // screenshot on the transcript surface that D111 will change.
+            await page.getByRole("button", {
+              name: width === 600
+                ? "Back to conversation"
+                : "Collapse right panel",
+              exact: true,
+            }).click();
+            await expect(regions["sessions-panel"]()).toBeHidden();
+            await expect(reply.getByText("I will retain the full record.", {
+              exact: true,
+            })).toBeInViewport();
+            await page.evaluate(() =>
+              (document.activeElement as HTMLElement)?.blur()
+            );
+          }
         },
       );
       await action(state, "thaw");
-      await expect(regions["question-dock"]()).toBeHidden();
+      await expect(hidden ? reopen : dock).toBeHidden();
       return;
+    }
     case "toast-update":
       return await shot([
         "task-crumbs",
