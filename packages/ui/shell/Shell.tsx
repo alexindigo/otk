@@ -1139,7 +1139,7 @@ export default function Shell(
                                   entry={actions.selectedEntry()}
                                   eligible={(target) =>
                                     actions.eligibility(target).live}
-                                  catalog={session.models?.state.value}
+                                  catalog={session.models?.state}
                                   showCost={toggles.state.prefs.showCost}
                                   session={info()}
                                   rename={rename}
