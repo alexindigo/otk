@@ -1423,7 +1423,6 @@ export function createShellNavigation(o: {
       discard.discard();
       if (shown()) guard.clear();
     }
-    const wasShown = shown();
     if (ids.includes(lastLocation(p)?.sessionID ?? "")) remember(p);
     if (intent === revision && shown() && disposition === "kept" && deleted()) {
       guard.keepDeleted();
@@ -1465,26 +1464,6 @@ export function createShellNavigation(o: {
     // A close changes the local view first. The separate D91 opened flag is
     // durable; its receipt (or failure) must not hold or restore the old view.
     if (disposition === "kept" && !deleted()) await setOpened(target, false);
-    if (
-      disposition === "kept" && membership?.kind === "assigned" &&
-      membership.rootID === target.sessionID
-    ) {
-      const task = findTask(p, membership.taskID);
-      if (task && !task.closed && task.sessions.includes(target.sessionID)) {
-        const title =
-          wasShown || states.get(entityKey("session", entry.id))?.opened
-            ? `Closed the view of "${entry.title}"`
-            : `The view of "${entry.title}" is closed`;
-        o.reportOperation?.(operationNotice("info", title, {
-          facts: {
-            target,
-            reason:
-              `The session is still in "${task.name}". Use Move to task... to move it.`,
-          },
-          taskID: task.id,
-        }));
-      }
-    }
     await handoff;
     return true;
   };
