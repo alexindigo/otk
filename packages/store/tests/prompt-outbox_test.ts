@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import { join } from "@std/path";
 import {
   OtkDb,
   PromptOutbox,
@@ -7,6 +8,73 @@ import {
   SessionOwners,
   sessionOwnersMigrations,
 } from "../mod.ts";
+
+Deno.test("outbox keeps complete input outside SQLite and removes only unowned files", () => {
+  const path = Deno.makeTempDirSync();
+  const files = join(path, "prompt-outbox");
+  const db = new OtkDb(path, [promptOutboxMigrations], { busyms: 1000 });
+  const outbox = new PromptOutbox(db);
+  const input = {
+    sessionID: "s",
+    messageID: "m",
+    intent: "queue" as const,
+    createdAt: 1,
+    payload: JSON.stringify({
+      text: "Full private prompt",
+      bytes: btoa("exact image bytes"),
+    }),
+    fingerprint: "same",
+  };
+  function names(): string[] {
+    return Array.from(Deno.readDirSync(files), (entry) => entry.name).sort();
+  }
+  try {
+    assertThrows(
+      () =>
+        db.write((tx) => {
+          outbox.enqueue({ ...input, messageID: "rolled-back" }, tx);
+          throw new Error("rollback");
+        }),
+      Error,
+      "rollback",
+    );
+    assertEquals(outbox.enqueue(input), "queued");
+    const row = outbox.active("s")[0];
+    assertEquals(outbox.enqueue(input), "queued");
+    assertEquals(names().length, 2);
+    outbox.recoverInterrupted();
+    assertEquals(names(), [row.payloadRef]);
+    assertEquals(
+      Deno.readTextFileSync(join(files, row.payloadRef)),
+      input.payload,
+    );
+    assertThrows(
+      () =>
+        db.write((tx) => {
+          assertEquals(outbox.recall("s", "m", tx), true);
+          throw new Error("rollback");
+        }),
+      Error,
+      "rollback",
+    );
+    assertEquals(outbox.readPayload(row), input.payload);
+    assertEquals(outbox.change("s", "m", "queued", "forwarding"), true);
+    assertEquals(outbox.change("s", "m", "forwarding", "forwarded"), true);
+    assertEquals(names(), []);
+    const wal = new TextDecoder().decode(
+      Deno.readFileSync(join(path, "otk.db-wal")),
+    );
+    assertStringIncludes(wal, row.payloadRef);
+    for (const file of ["otk.db", "otk.db-wal"]) {
+      const raw = new TextDecoder().decode(Deno.readFileSync(join(path, file)));
+      assertEquals(raw.includes("Full private prompt"), false);
+      assertEquals(raw.includes(btoa("exact image bytes")), false);
+    }
+  } finally {
+    db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
 
 Deno.test("outbox upgrade preserves existing claims and pending input across process replacement", () => {
   const path = Deno.makeTempDirSync();
@@ -64,7 +132,7 @@ Deno.test("outbox upgrade preserves existing claims and pending input across pro
         outbox.active("s").map((row) => [
           row.messageID,
           row.state,
-          row.payload,
+          outbox.readPayload(row),
         ]),
         [
           ["z", "uncertain", input("z").payload],
@@ -125,7 +193,7 @@ Deno.test("outbox v2 upgrade retains v1 rows and persists consent only for the b
       assertEquals(
         store.active("s").map((
           row,
-        ) => [row.messageID, row.payload, row.branchScope]),
+        ) => [row.messageID, store.readPayload(row), row.branchScope]),
         [
           ["first", input.payload, null],
         ],
