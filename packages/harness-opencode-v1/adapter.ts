@@ -3357,6 +3357,12 @@ export class OpencodeV1Adapter implements Harness {
               ? { ...message, parts: [] }
               : message,
           });
+          if (
+            message.role === "assistant" &&
+            this.#transcript.questionEdge(sessionID, message.replyTo)
+          ) {
+            content({ op: "stream.reconcile" });
+          }
           for (const part of boundaries) {
             content({ op: "part.upsert", messageID: message.id, part });
           }
@@ -3423,6 +3429,16 @@ export class OpencodeV1Adapter implements Harness {
           part,
           ...(lastOutput === undefined ? {} : { lastOutput }),
         });
+        if (
+          raw.tool === "question" && raw.state?.status !== "pending" &&
+          this.#transcript.questionEdge(
+            sessionID,
+            record?.info.parentID ?? undefined,
+            true,
+          )
+        ) {
+          content({ op: "stream.reconcile" });
+        }
         break;
       }
       case "message.part.delta": {
