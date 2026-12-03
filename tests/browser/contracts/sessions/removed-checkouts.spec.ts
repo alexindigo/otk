@@ -302,6 +302,11 @@ test("sessions.removed-checkouts-retain-repo-policy-and-mandatory-activity", {
       animations: "disabled",
     });
   }
+  // D103: an ordinary project click can now acknowledge only an Open session.
+  await state.product("sessions.opened", {
+    sessionID: "tstv1-worktree-1",
+    opened: true,
+  });
   await row(two).locator(".otk-project-open").click();
   await expect(row(two)).toHaveAttribute("data-group", "archived");
   await expect(row(two)).toHaveAttribute("data-rollup", "none");
