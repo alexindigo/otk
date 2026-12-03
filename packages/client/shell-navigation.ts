@@ -70,6 +70,8 @@ export interface ShellNavigationState {
   };
   projectSelection?: ProjectSelectionPhase;
   settings: boolean;
+  /** Wakes the view observer when a click revisits the current route. */
+  revisit: number;
   error: FailureValue;
   history: NavigationHistory;
 }
@@ -211,6 +213,7 @@ export function createShellNavigation(o: {
   const { resources, actions, guard, session } = o;
   const store = (o.factory ?? createState)<ShellNavigationState>({
     settings: false,
+    revisit: 0,
     error: "",
     history: { at: 0 },
   });
@@ -220,7 +223,8 @@ export function createShellNavigation(o: {
   let revision = 0,
     viewed = "",
     viewedFinish = 0,
-    viewedRun: string | undefined;
+    viewedRun: string | undefined,
+    viewedRevisit = 0;
   type PendingCreation = {
     row: PendingTaskMember;
     controller?: AbortController;
@@ -257,6 +261,7 @@ export function createShellNavigation(o: {
   } | undefined;
   const advanceIntent = (keepWaiting = false): number => {
     const at = ++revision;
+    viewedRevisit = store.state.revisit;
     if (!keepWaiting) taskNavigation.selectWaiting();
     behindSettings = undefined;
     failedRoute = undefined;
@@ -890,19 +895,17 @@ export function createShellNavigation(o: {
       });
       void admitSessionRoute(selection, "explicit", capturedDestination);
     }
-    if (
-      previous?.sidecarId === selection.sidecarId &&
-      previous.sessionID === selection.sessionID && !session.state.loading
-    ) {
-      void actions.directory(selection).then((directory) =>
-        resources.inbox(selection.sidecarId).openSession(
-          selection.sessionID,
-          directory,
-        )
-      ).catch(fail);
-    }
+    requestRevisit(previous, selection);
     return true;
   };
+  function requestRevisit(previous: Selection | undefined, target: Selection) {
+    if (
+      previous?.sidecarId === target.sidecarId &&
+      previous.sessionID === target.sessionID && !session.state.loading
+    ) {
+      store.update((draft) => draft.revisit++);
+    }
+  }
   // Completion is available to remote-dependent callers; publication is local.
   const selectSession = async (
     target: Selection,
@@ -1786,10 +1789,11 @@ export function createShellNavigation(o: {
       }
       const target = value.selected,
         key = sessionKey(target.sidecarId, target.sessionID);
-      if (viewed !== key) {
+      if (viewed !== key || viewedRevisit !== store.state.revisit) {
         viewed = key;
         viewedFinish = value.finish;
         viewedRun = value.runID;
+        viewedRevisit = store.state.revisit;
         void resources.inbox(target.sidecarId).openSession(
           target.sessionID,
           value.directory,

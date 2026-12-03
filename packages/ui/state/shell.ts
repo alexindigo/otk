@@ -721,6 +721,8 @@ export function createShellState(
   createEffect(() => {
     focused();
     visible();
+    void navigation.state.revisit;
+    void navigation.state.destinationLoad;
     // Reading an earlier branch is not viewing the live session's terminal.
     // Resume this ordinary view intent with current facts when returning live.
     if (!branchHistory.viewingLive()) return;
