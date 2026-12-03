@@ -138,49 +138,47 @@ export function viewConversation(page: Page) {
 
 type VisualWorker = {
   desktop: boolean;
-  controller: Controller;
   run: Awaited<ReturnType<typeof visualRun>>;
 };
 
 export const test = base.extend<{
+  controller: Controller;
   state: TestState;
   completion: boolean;
 }, VisualWorker>({
   desktop: [false, { scope: "worker", option: true }],
   completion: [false, { option: true }],
-  controller: [async ({ desktop }, use, info) => {
+  // Each frame starts with a fresh app, database and harness. Reusing only
+  // Chromium makes the ordinary baseline comparison catch missing scene seeds.
+  controller: async ({ desktop, completion }, use, info) => {
     const controller = await new Controller(
-      `visual-${info.workerIndex}`,
+      `visual-${info.title}`,
       info.project.metadata.nativeVersion,
-    ).start(desktop ? "contract-visual-desktop" : "contract-visual-canon");
+    ).start(
+      completion
+        ? "contract-visual-completion"
+        : desktop
+        ? "contract-visual-desktop"
+        : "contract-visual-canon",
+    );
     try {
       await use(controller);
     } finally {
       await controller.stop();
     }
-  }, { scope: "worker" }],
+  },
   run: [async ({ browser }, use) => {
     await use(await visualRun(renderer(browser.version())));
   }, { scope: "worker" }],
-  state: async ({ controller, completion }, use, info) => {
-    const active = completion
-      ? await new Controller(
-        `visual-completion-${info.workerIndex}`,
-        info.project.metadata.nativeVersion,
-      ).start("contract-visual-completion")
-      : controller;
+  state: async ({ controller }, use, info) => {
+    const lease = await controller.call<TestLease>("beginTest", {
+      identity: info.testId,
+    });
+    const state = new TestState(controller, lease);
     try {
-      const lease = await active.call<TestLease>("beginTest", {
-        identity: info.testId,
-      });
-      const state = new TestState(active, lease);
-      try {
-        await use(state);
-      } finally {
-        await finishState(state, info);
-      }
+      await use(state);
     } finally {
-      if (completion) await active.stop();
+      await finishState(state, info);
     }
   },
 });

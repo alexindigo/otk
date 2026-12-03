@@ -260,6 +260,16 @@ async function captureCanonical(
     }
     await open(child);
   };
+  const visitProject = () =>
+    state.product("projects.visit", {
+      directory: state.directory,
+      active: true,
+    });
+  const projectRow = () =>
+    regions.sidebar().locator(
+      `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
+    );
+  const projectVisit = () => projectRow().locator(".otk-project-visit time");
   switch (scene) {
     case "model-picker":
       return await shot([
@@ -332,7 +342,9 @@ async function captureCanonical(
     case "composer-shield-held":
       return await shot(chrome, async () => {
         const expectHeld = await holdApproval(page);
+        if (width === 1280) await visitProject();
         await open(parent);
+        if (width === 1280) await expect(projectVisit()).toHaveText("now");
         const shield = approvalShield(page);
         await expect(shield).toHaveAttribute("aria-pressed", "false");
         await shield.click();
@@ -558,13 +570,11 @@ async function captureCanonical(
         });
         await openParent();
         await open(child);
-        const project = regions.sidebar().locator(
-          `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
-        );
+        const project = projectRow();
         await expect(project).toHaveAttribute("data-source", "tracked");
         await expect(project).toBeVisible();
         if (width === 1280) {
-          const visit = project.locator(".otk-project-visit time");
+          const visit = projectVisit();
           await expect(visit).toHaveText("now");
           await expect(visit).toBeVisible();
         }
@@ -577,6 +587,7 @@ async function captureCanonical(
       });
     case "run-failed":
       return await shot(["reply-footer"], async () => {
+        if (width === 1280) await visitProject();
         await openParent();
         await state.controller.call("scenario", {
           lease: state.lease.lease,
@@ -584,6 +595,7 @@ async function captureCanonical(
           action: "fail",
         });
         await open(child);
+        if (width === 1280) await expect(projectVisit()).toHaveText("now");
         const reply = transcript(page);
         await expect(reply.getByText("I started checking the release bundle.", {
           exact: true,

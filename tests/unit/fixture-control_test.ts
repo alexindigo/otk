@@ -82,3 +82,20 @@ Deno.test("fixture admission rejects unknown profiles and malformed or unsupport
     );
   }
 });
+
+Deno.test("fixture control admits the explicit visual Discovered seed", () => {
+  const params = {
+    lease: "visual-lease",
+    sessionID: "tstv1-canonical-review",
+    action: "seed-visual-discovered",
+  };
+  assertEquals(
+    request({
+      v: 1,
+      id: "discovered",
+      command: "scenario",
+      params,
+    }).params,
+    params,
+  );
+});
