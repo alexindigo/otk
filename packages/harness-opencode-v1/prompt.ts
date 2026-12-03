@@ -8,6 +8,7 @@ import {
   type OperationContext,
   OperationFailure,
   type PromptPart,
+  type PromptReceipt,
   uploadSize,
 } from "@otk/protocol";
 import { HarnessError, type PromptCapability } from "@otk/harness";
@@ -64,7 +65,19 @@ export function prompt(
     });
     cancel(id);
   };
+  async function findSubmission(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptReceipt | undefined> {
+    const dir = await directory.resolve(sessionID, signal);
+    const { info } = await reader.get(sessionID, messageID, signal, dir);
+    if (info.role === "user" && info.id === messageID) {
+      return { messageID, state: "accepted" };
+    }
+  }
   return {
+    findSubmission,
     async prompt(input, operation) {
       const dir = await directory.resolve(input.sessionID);
       const parts = await mapPromptParts(input.parts, dir, operation, policy);

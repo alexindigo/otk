@@ -7,6 +7,12 @@ export interface PromptCapability {
     operation?: OperationContext,
   ): Promise<PromptReceipt | void>;
   abort(sessionID: string, operation?: OperationContext): Promise<void>;
+  /** Positive evidence from the exact native history or inbox identity. */
+  findSubmission?(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptReceipt | undefined>;
   withdraw?(
     sessionID: string,
     messageID: string,
