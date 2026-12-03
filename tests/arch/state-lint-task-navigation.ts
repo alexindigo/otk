@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { t } from "./syntax.ts";
 import { call, member, type ViewSource } from "./state-lint-source.ts";
+import { verifiedCrumbLamp } from "./state-lint-crumb-lamp.ts";
 
 const CHROME = "packages/ui/components/ProjectTabs.tsx";
-const OUTLET = "packages/ui/components/TaskMembers.tsx";
+const MEMBERS = "packages/ui/components/TaskMembers.tsx";
+const OUTLET = "packages/ui/components/Crumb.tsx";
 
 function taskChrome(
   source: ViewSource,
   report: (node: t.Node, rule: "S17" | "S19", operation: string) => void,
 ) {
   const { path } = source;
-  if (path !== CHROME && path !== OUTLET) return;
+  if (path !== CHROME && path !== MEMBERS && path !== OUTLET) return;
   const method = (node: t.Node) =>
     source.ref(node)?.keys.at(-1) ??
       (node.type === "Identifier" ? node.name : undefined);
@@ -61,6 +63,20 @@ function taskChrome(
     return members && members ===
         projection(value(node, "selected"), "selected");
   };
+  const ownedCrumbs = (node: t.JSXOpeningElement) => {
+    const items = value(node, "items");
+    if (projection(items, "crumbs")) return true;
+    if (!call(items)) return false;
+    const memo = source.ref(items.callee)?.node;
+    const prepare = call(memo) && method(memo.callee) === "createMemo"
+      ? source.localFunction(memo.arguments[0])
+      : undefined;
+    const output = prepare && source.output(prepare);
+    const mapped = output?.length === 1 ? output[0] : undefined;
+    return call(mapped) && member(mapped.callee) &&
+      source.key(mapped.callee) === "map" &&
+      !!projection(mapped.callee.object, "crumbs");
+  };
   for (const node of elements) {
     const kind = component(node);
     if (path === CHROME && kind === "TaskMembers" && !ownedMembers(node)) {
@@ -70,6 +86,9 @@ function taskChrome(
         "crumb membership must bind task navigation directly",
       );
     }
+    if (path === CHROME && kind === "CrumbRow" && !ownedCrumbs(node)) {
+      report(node, "S17", "crumb row must bind the navigation projection");
+    }
     if (path === CHROME && kind === "ActionButton") {
       const action = value(node, "action");
       const create = [...source.flow(action)].some((part) =>
@@ -77,7 +96,10 @@ function taskChrome(
         call(part) && method(part.callee) === "onCreateSession"
       );
       if (
-        create && !elements.some((other) => component(other) === "TaskMembers")
+        create &&
+        !elements.some((other) =>
+          ["TaskMembers", "CrumbRow"].includes(component(other) ?? "")
+        )
       ) report(node, "S17", "create-in-task without its member outlet");
     }
     if (
@@ -86,7 +108,15 @@ function taskChrome(
     ) {
       report(node, "S19", "session crumb title");
     }
-    if (kind === "StatusLight" && value(node, "state")) {
+    if (path === OUTLET && kind === "StatusLight" && value(node, "state")) {
+      if (!verifiedCrumbLamp(source, node)) {
+        report(
+          node,
+          "S19",
+          "crumb lamp and dependencies must bind the same navigation item",
+        );
+      }
+    } else if (kind === "StatusLight" && value(node, "state")) {
       const state = value(node, "state");
       const publication = call(state) && method(state.callee) === "lamp"
         ? source.ref(state.arguments[0])

@@ -2,6 +2,8 @@
 import { assert, assertEquals } from "@std/assert";
 import { productionSources, Source } from "./analysis.ts";
 import { selectorInput } from "./entity-lamp.ts";
+import { verifiedCrumbLamp } from "./state-lint-crumb-lamp.ts";
+import { ViewSource } from "./state-lint-source.ts";
 import { nodes, property, type t } from "./syntax.ts";
 
 const contract = "packages/protocol/inbox.ts";
@@ -210,14 +212,14 @@ function timeAttention(source: Source): boolean {
   });
 }
 
-function violations(path: string, text: string): string[] {
+function violations(path: string, text: string, scene?: ViewSource): string[] {
   const found = new Set<string>();
   if (/\.css$/.test(path)) {
     if (/(?:\.otk-age-|--otk-age-)/.test(text)) found.add("visit-age-paint");
     return [...found];
   }
   if (!/\.tsx?$/.test(path)) return [];
-  const source = new Source(text, path);
+  const source = scene ?? new Source(text, path);
   const names = symbols(source);
   if (path !== contract) {
     if (
@@ -243,7 +245,10 @@ function violations(path: string, text: string): string[] {
       source.imported(node.name)?.name === name ||
       source.name(node.name)?.split(".").at(-1) === name;
     if (uses("StatusLight")) {
-      if (!selectorInput(source, source.attr(node, "state"), "lamp")) {
+      if (
+        !selectorInput(source, source.attr(node, "state"), "lamp") &&
+        !(scene && verifiedCrumbLamp(scene, node))
+      ) {
         found.add("lamp-input");
       }
       // The renderer animates changes to the accepted verdict. A raw native
@@ -265,8 +270,17 @@ function violations(path: string, text: string): string[] {
 
 Deno.test("entity state ownership has no independent attention computation exemptions", async () => {
   const found: string[] = [];
-  for (const [path, text] of await productionSources()) {
-    for (const rule of violations(path, text)) found.push(`${path}: ${rule}`);
+  const sources = await productionSources();
+  const views = new Map<string, ViewSource>();
+  for (const [path, text] of sources) {
+    if (path.startsWith("packages/ui/") && /\.tsx?$/.test(path)) {
+      views.set(path, new ViewSource(path, text, views));
+    }
+  }
+  for (const [path, text] of sources) {
+    for (const rule of violations(path, text, views.get(path))) {
+      found.push(`${path}: ${rule}`);
+    }
   }
   assertEquals(found.sort(), []);
 });
