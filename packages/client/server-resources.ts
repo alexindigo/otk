@@ -664,7 +664,7 @@ export function createServerResources(o: {
         sidecars.connection(id).rpc,
         (sessionID) => entry(id, sessionID),
         factory,
-        (sessionID, cause, more) =>
+        (sessionID, cause, retry) =>
           o.reportOperation?.(operationFailure(cause, {
             facts: {
               action: "permission.activity",
@@ -673,7 +673,7 @@ export function createServerResources(o: {
             },
             recover: {
               label: "Retry",
-              run: () => model!.loadActivity(sessionID, more),
+              run: retry,
             },
           })),
       );

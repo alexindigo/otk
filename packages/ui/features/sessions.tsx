@@ -5,6 +5,7 @@ import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
 import ProjectSessions, {
   type ProjectSessionsProps,
 } from "../components/ProjectSessions.tsx";
+import PaneState from "../components/PaneState.tsx";
 import { SessionsIcon } from "../components/ChromeIcons.tsx";
 import { createEffect, createMemo, onCleanup, Show } from "solid-js";
 import {
@@ -117,7 +118,7 @@ export function registerSessionsPanel(
       return (
         <Show
           fallback={
-            <p class="otk-muted">Choose a project to browse its sessions.</p>
+            <PaneState message="Choose a project to browse its sessions." />
           }
           when={shell.project() &&
             JSON.stringify([

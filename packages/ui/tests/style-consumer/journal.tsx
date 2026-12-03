@@ -39,17 +39,18 @@ export default function Scene() {
         <PermissionActivity
           title={() => "Captured session"}
           onMore={() => Promise.resolve()}
-          onRetry={() => Promise.resolve()}
           value={{
-            loading: false,
-            entries: [{
-              id: 1,
-              request,
-              source: "manual",
-              reply: "once",
-              time: 1720000000000,
-              outcome: "confirmed",
-            }],
+            tag: "ready",
+            value: {
+              entries: [{
+                id: 1,
+                request,
+                source: "manual",
+                reply: "once",
+                time: 1720000000000,
+                outcome: "confirmed",
+              }],
+            },
           }}
         />
       </section>
