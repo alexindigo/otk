@@ -26,6 +26,13 @@ export type CreateSessionIntent =
     | { kind: "task"; taskID: string }
     | { kind: "project" }
   );
+export function pendingCreationKey(target: CreateSessionIntent): string {
+  return JSON.stringify([
+    target.sidecarId,
+    target.directory,
+    target.kind === "task" ? ["task", target.taskID] : "project",
+  ]);
+}
 export function sessionCreationOffer(
   intent: CreateSessionIntent,
 ): { intent: CreateSessionIntent; label: string } {
@@ -56,6 +63,7 @@ export interface PendingTaskMember {
 /** A local creation intent, never a session selection or URL. */
 export interface PendingCreationTarget {
   readonly sidecarId: string;
+  readonly creationKey: string;
   readonly pendingID: PendingTaskMember["id"];
 }
 export interface TaskNavigationView {
@@ -71,7 +79,7 @@ export interface TaskNavigation {
   current(activePath?: TrailModel["path"]): TaskNavigationView;
   follow(): TaskLocation | undefined;
   accept(location?: TaskLocation): void;
-  waiting(value?: PendingTaskMember): void;
+  waiting(target: CreateSessionIntent, value?: PendingTaskMember): void;
   creation(project?: ProjectSelection): CreateSessionIntent | undefined;
 }
 export function createTaskNavigation(
@@ -86,20 +94,25 @@ export function createTaskNavigation(
   },
 ): TaskNavigation {
   const route = factory<
-    { location?: TaskLocation; waiting?: PendingTaskMember }
-  >({});
+    {
+      location?: TaskLocation;
+      waiting: Partial<Record<string, PendingTaskMember>>;
+    }
+  >({ waiting: {} });
   const follow = () => route.state.location;
   const current = (activePath: TrailModel["path"] = []): TaskNavigationView => {
     const location = follow();
-    const waiting = route.state.waiting;
-    const pending =
-      waiting && waiting.target.sidecarId === location?.sidecarId &&
-        waiting.target.kind === location.kind &&
-        (waiting.target.kind === "task" && location.kind === "task"
-          ? waiting.target.taskID === location.taskID
-          : waiting.target.directory === location.directory)
-        ? waiting
-        : undefined;
+    const task = location?.kind === "task"
+      ? tasks(location, location.taskID)
+      : undefined;
+    const pending = location && location.kind !== "discovered"
+      ? route.state.waiting[
+        pendingCreationKey({
+          ...location,
+          directory: task?.directory ?? location.directory,
+        })
+      ]
+      : undefined;
     const pendingRow: TaskMember[] = pending
       ? [{
         id: pending.id,
@@ -117,7 +130,6 @@ export function createTaskNavigation(
         pending,
       };
     }
-    const task = tasks(location, location.taskID);
     if (!task) return { members: [], follow: location };
     const entry = (id: string) => sources?.entry(location, id);
     const entities = sources?.entities(location);
@@ -181,9 +193,11 @@ export function createTaskNavigation(
         draft.location = location;
       });
     },
-    waiting(value) {
+    waiting(target, value) {
       route.update((draft) => {
-        draft.waiting = value;
+        const key = pendingCreationKey(target);
+        if (value) draft.waiting[key] = value;
+        else delete draft.waiting[key];
       });
     },
     creation(project?: ProjectSelection): CreateSessionIntent | undefined {
