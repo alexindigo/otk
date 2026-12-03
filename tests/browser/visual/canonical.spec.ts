@@ -120,6 +120,9 @@ async function captureCanonical(
     "collapsed-takeover": () => hiddenRequest(page, "question"),
     "question-composer": () => page.locator(".otk-composer-slot"),
     transcript: () => transcript(page),
+    "reply-footer": () => transcript(page).locator(".otk-reply-end"),
+    records: () =>
+      transcript(page).locator("[data-background-interval]").last(),
     "settings-header": () => settings(page).locator(":scope > header"),
     "settings-rows": () =>
       settings(page).getByRole("region", { name: "Appearance settings" }),
@@ -458,6 +461,22 @@ async function captureCanonical(
       await expect(hidden ? reopen : dock).toBeHidden();
       return;
     }
+    case "recovered-retry":
+      return await shot(["reply-footer", "records"], async () => {
+        await openParent();
+        await state.controller.call("scenario", {
+          lease: state.lease.lease,
+          sessionID: child,
+          action: "succeed",
+        });
+        await open(child);
+        const reply = transcript(page);
+        await expect(reply.getByText("The release checklist is ready.", {
+          exact: true,
+        })).toBeInViewport();
+        await expect(regions["reply-footer"]()).toBeInViewport();
+        await expect(regions.records()).toBeInViewport();
+      });
     case "toast-update":
       return await shot([
         "task-crumbs",
