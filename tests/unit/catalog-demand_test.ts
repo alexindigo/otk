@@ -7,7 +7,11 @@ import {
   type ProviderReadPort,
 } from "@otk/harness";
 import { createDirectoryCatalogs, modelGroups } from "@otk/client";
-import { createCatalogCodecs, type DirectoryCatalog } from "@otk/protocol";
+import {
+  type CatalogPublication,
+  createCatalogCodecs,
+  type DirectoryCatalog,
+} from "@otk/protocol";
 import {
   CatalogExecutor,
   mapModels,
@@ -175,6 +179,7 @@ Deno.test("catalog demand: client warm breadth, lazy files, reconnect and releas
   assertEquals(calls.at(-1)?.intent, "consumer");
   owner.receive({
     t: "catalog.chunk",
+    instance: "host",
     directory: "/p",
     generation: "g1",
     revision: 1,
@@ -364,6 +369,7 @@ Deno.test("catalog demand: a complete kind does not wait for another kind's warm
     await Promise.resolve();
     owner.receive({
       t: "catalog.chunk",
+      instance: "host",
       directory: "/p",
       generation: "g",
       revision: 1,
@@ -428,7 +434,8 @@ Deno.test("catalog demand: only explicit file borrowers keep files behind passiv
 Deno.test("catalog demand: readiness follows an accepted native generation instead of its retired request failure", async () => {
   const pending = Promise.withResolvers<void>(),
     started = Promise.withResolvers<void>();
-  const initial = (generation: string): DirectoryCatalog => ({
+  const initial = (generation: string): CatalogPublication => ({
+    instance: "host",
     directory: "/p",
     generation,
     revision: 0,
@@ -461,6 +468,7 @@ Deno.test("catalog demand: readiness follows an accepted native generation inste
     assertEquals(settled, false);
     owner.receive({
       t: "catalog.chunk",
+      instance: "host",
       directory: "/p",
       generation: "new",
       revision: 1,
@@ -516,6 +524,7 @@ Deno.test("catalog demand: published kind failure remains the readiness authorit
       t: "catalog.snapshot",
       catalog: {
         ...catalog,
+        instance: "host",
         revision: 1,
         values: {
           agents: {

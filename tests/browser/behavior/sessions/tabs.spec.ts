@@ -98,7 +98,13 @@ test.describe("task tabs", () => {
         "0.125",
       );
       await expect(page.locator(".otk-context-meter")).not.toContainText("%");
-      await expect(page.locator(".otk-context-bar")).toHaveCount(0);
+      await expect(page.locator(".otk-context-meter")).toHaveAttribute(
+        "data-limit-phase",
+        "unknown",
+      );
+      await expect(page.locator(".otk-context-bar")).toBeVisible();
+      await expect(page.locator(".otk-context-bar"))
+        .not.toHaveAttribute("aria-valuenow", /.+/);
       await page.locator('[data-session="tstv1-helper"]').click();
       await expect(page).toHaveURL(/tstv1-otk\/tstv1-helper$/);
       await expect(page.locator("[data-crumb=tstv1-nested]")).toHaveCount(0);

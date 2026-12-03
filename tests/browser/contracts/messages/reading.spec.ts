@@ -175,8 +175,10 @@ test("messages.reading-column-renderers-metadata-retry-tab-title", {
     ),
   ).toEqual(["20", "40", "10", "4", "2"]);
   await page.keyboard.press("Escape");
+  // D102: the plain ModeControl face has its own slot in settings.
   await expect(
-    page.locator(".otk-prompt-context:not([inert] *) > span").first(),
+    page.getByRole("group", { name: "Next message settings", exact: true })
+      .locator(".otk-composer-mode-slot > .otk-prompt-setting"),
   ).toHaveText(
     "Build",
   );

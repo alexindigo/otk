@@ -31,7 +31,8 @@ for (const activation of ["button", "escape", "slash", "palette"] as const) {
     const input = promptBox(page);
     await input.fill("Start a response");
     await page.getByRole("button", { name: "Send", exact: true }).click();
-    const stop = page.getByRole("button", { name: "Stop", exact: true });
+    const stop = page.locator('button[data-action="stop"]');
+    await expect(stop).toHaveAccessibleName("Stop");
     await expect(stop).toBeEnabled();
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute("data-status", "busy");
@@ -39,6 +40,8 @@ for (const activation of ["button", "escape", "slash", "palette"] as const) {
     await input.press("Enter");
     expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
       .toHaveLength(1);
+    expect(frames.sent.filter(({ frame }) => frame.method === "session.abort"))
+      .toHaveLength(0);
     if (activation === "button") await stop.click();
     else if (activation === "escape") {
       await input.press("Escape");
@@ -88,7 +91,7 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
       const held = await state.queue(["A held reply"], "held");
       const input = promptBox(page);
       const send = page.getByRole("button", { name: "Send", exact: true });
-      const stop = page.getByRole("button", { name: "Stop", exact: true });
+      const stop = page.locator('button[data-action="stop"]');
       await input.fill("Start a response");
       await send.click();
       await expect(page.locator(`[data-session="${session.id}"]`))
@@ -114,9 +117,11 @@ for (const recovery of ["automatic", "recover", "discard"] as const) {
         }]);
         await expect(readyChips(page)).toHaveCount(1);
       }
-      await send.click();
+      // Enter always queues. Clicking Send may deliver directly to this turn.
+      await input.press("Enter");
       await expectPrompt(input, "");
-      await expect(stop).toBeFocused();
+      await expect(input).toBeFocused();
+      await expect(stop).toBeEnabled();
       await expect(
         page.locator("[data-role=user]").filter({
           hasText: "Keep this draft after Stop",
@@ -310,8 +315,13 @@ isolatedTest.describe("native sends with held receipts", () => {
         request?.method === method || frame.t === "content"
       );
       await send.click();
-      await expect(stop).toBeFocused();
-      expect(await primarySlot(stop)).toEqual(box);
+      await expect(stop).toBeEnabled();
+      await expect(send).toBeFocused();
+      expect(await primarySlot(send)).toEqual(box);
+      const stopBox = await primarySlot(stop);
+      expect(stopBox.left + stopBox.width).toBeLessThan(box.left);
+      expect(stopBox.width).toEqual(box.width);
+      expect(stopBox.height).toEqual(box.height);
       await expect.poll(() =>
         frames.sent.some(({ frame }) => frame.method === method)
       ).toBe(true);
@@ -333,7 +343,8 @@ isolatedTest.describe("native sends with held receipts", () => {
           )
         ).toBe(true);
       }
-      await expect(stop).toBeFocused();
+      await expect(stop).toBeEnabled();
+      await expect(send).toBeFocused();
       if (mode === "shell") await stop.click();
       frames.release();
       if (!held) {

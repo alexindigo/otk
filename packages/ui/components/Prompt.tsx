@@ -4,6 +4,7 @@ import "./Prompt.css" with { type: "text" };
 import PromptText, { type PromptTextControl } from "./prompt/PromptText.tsx";
 import PromptPill from "./prompt/PromptPill.tsx";
 import Chips from "./prompt/Chips.tsx";
+import ActionButton from "./ActionButton.tsx";
 import {
   createEffect,
   createMemo,
@@ -21,11 +22,7 @@ import {
 } from "./prompt/model.ts";
 import { createCompletion } from "./prompt/Completion.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
-import type {
-  PromptAction,
-  PromptContext,
-  PromptProps,
-} from "../registries/prompt.ts";
+import type { PromptContext, PromptProps } from "../registries/prompt.ts";
 import {
   commandHints,
   ownedCommand,
@@ -34,7 +31,6 @@ import {
 } from "../keyboard/context.tsx";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
 import { useSessionPorts } from "../registries/session.tsx";
-import { MoreIcon, SendIcon, SettingsIcon, StopIcon } from "./ChromeIcons.tsx";
 import {
   composerLabel,
   type ComposerSource,
@@ -43,23 +39,15 @@ import {
   draftCaret,
   type DraftEdit,
   type DraftSelection,
-  effectiveSelection,
   operationNotice,
 } from "@otk/client";
-import { ModelLabel, PromptSetting, selectionLabel } from "./prompt/labels.tsx";
 import { contextTarget } from "./context-target.ts";
-import PrimaryAction from "./PrimaryAction.tsx";
-import ActionButton from "./ActionButton.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
-import OverflowRow from "./OverflowRow.tsx";
-import Popover, { type PopoverControl } from "./surface/Popover.tsx";
-import Menu from "./surface/Menu.tsx";
-import PromptActionButton from "./PromptActionButton.tsx";
-import OwnerIndicator from "./OwnerIndicator.tsx";
+import ComposerFooter, {
+  bindComposerFooter,
+} from "./prompt/footer/ComposerFooter.tsx";
 
 const INTERRUPT_WINDOW_MS = 5000;
-const SETTINGS_KEY = "settings";
-const SETTINGS_LABEL = "Next message settings";
 const JOIN_LABEL = "Join the conversation";
 const joinAction = {
   label: JOIN_LABEL,
@@ -161,9 +149,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       editable() && !text?.composing() &&
       document.activeElement === text?.root() &&
       !props.value.editor,
-    nextSelection: (draft = props.value) =>
-      features.find((feature) => feature.selection)?.selection?.(draft) ??
-        effectiveSelection(draft, { context: props.context, agents: [] }),
+    nextSelection: (draft = props.value) => footer.selection(draft),
     ready: async () => {
       await Promise.all(features.map((feature) => feature.ready?.()));
     },
@@ -181,20 +167,20 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       }
     },
   };
-  const features = useUiRegistries().prompt.create(ctx);
+  const registry = useUiRegistries().prompt;
+  const footer = bindComposerFooter(ctx, registry);
+  const features = registry.create(ctx);
+  const actions = features.flatMap((feature) =>
+    feature.action ? [feature.action()] : []
+  );
+  const extensionActions = createMemo(() =>
+    actions.filter((action) => !action.needsInput || !collapsed())
+  );
+  const hasExtensionActions = createMemo(() => extensionActions().length > 0);
   const openChip = (chip: Chip) =>
     features.find((feature) => feature.openChip)?.openChip?.(chip);
   const removeChip = (chip: Chip) =>
     text?.select(apply({ kind: "remove", id: chip.id }, selection()));
-  const actions = features.flatMap((feature) =>
-    feature.action ? [feature.action()] : []
-  );
-  const toolbarActions = () =>
-    actions.filter((action) => !action.needsInput || !collapsed());
-  const toolbarItems = (): { key: string; action?: PromptAction }[] => [
-    { key: SETTINGS_KEY },
-    ...toolbarActions().map((action) => ({ key: action.key, action })),
-  ];
   // Invoke synchronously so feature-owned preventDefault still precedes native
   // paste, then contain either a synchronous throw or an asynchronous rejection.
   const interact = (action: () => void | Promise<void>) => {
@@ -231,7 +217,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   const performSend = async (
     draft: PromptProps["value"],
     activation: string,
-    source: ComposerSource,
+    delivery: "queue" | "steer",
   ) => {
     const capture = props.captureSend?.(draft);
     const draftSend = capture && { ...capture, activation };
@@ -251,7 +237,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
         draft.mode,
         selection,
         draftSend,
-        source === "steer" ? "steer" : "queue",
+        delivery,
       );
     }
     for (const feature of features) {
@@ -301,7 +287,6 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     if (unavailable) primary.cancelEnter();
   });
   const primaryState = createMemo(bindPrimaryAction(primary));
-  const delivery = () => primaryState().delivery;
   const refusal = () => {
     const last = lastRefusal();
     if (!last) return;
@@ -436,12 +421,13 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
       }))}
       class={["otk-prompt", { "is-collapsed": collapsed() }]}
       aria-label="Composer"
-      aria-busy={pending() || features.some((feature) => feature.pending?.())
+      aria-busy={pending() || footer.pending() ||
+          features.some((feature) => feature.pending?.())
         ? "true"
         : "false"}
       aria-description={pending()
         ? "Preparing or sending prompt..."
-        : features.some((feature) => feature.pending?.())
+        : footer.pending() || features.some((feature) => feature.pending?.())
         ? "Loading message settings..."
         : undefined}
       onDragOver={(event) => event.preventDefault()}
@@ -517,173 +503,87 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
           </Show>
         </div>
       </div>
-      <div class="otk-prompt-actions">
-        {(() => {
-          const settings = (form: "bar" | "popover" | "measure") => (
-            <div
-              class={["otk-prompt-context", {
-                "is-in-popover": form === "popover",
-              }]}
-              role={form === "measure" ? undefined : "group"}
-              aria-label={form === "measure" ? undefined : SETTINGS_LABEL}
-            >
-              <Show
-                when={features.some((feature) => feature.settings)}
-                fallback={
-                  <>
-                    <PromptSetting>
-                      {selectionLabel(
-                        ctx.nextSelection().agent.value,
-                        "Default agent",
-                      )}
-                    </PromptSetting>
-                    <PromptSetting>
-                      <ModelLabel
-                        provider={ctx.nextSelection().model.providerName}
-                        name={ctx.nextSelection().model.name}
-                      />
-                    </PromptSetting>
-                  </>
-                }
-              >
-                <For each={features}>
-                  {(feature) =>
-                    form === "measure"
-                      ? feature.settingsFace?.()
-                      : feature.settings?.()}
-                </For>
-              </Show>
-            </div>
-          );
-          return (
-            <OverflowRow
-              class="otk-prompt-fitted-slots"
-              splitAfter={SETTINGS_KEY}
-              afterLeading={() => (
-                <span class="otk-prompt-owner-slot">
-                  <Show when={props.owner}>
-                    {(owner) => <OwnerIndicator owner={owner()} />}
-                  </Show>
-                </span>
-              )}
-              items={toolbarItems()}
-              required={[SETTINGS_KEY]}
-              singleLine
-              scrollRequired={false}
-              measure={(item) =>
-                item.key === SETTINGS_KEY
-                  ? settings("measure")
-                  : <span class="otk-icon-button" />}
-              compactMeasure={() => <span class="otk-icon-button" />}
-              more={(keys) => {
-                let menu!: PopoverControl;
-                return (
-                  <Menu
-                    label="More actions"
-                    tooltip="Composer actions - open tools that do not fit in the toolbar."
-                    trigger={<MoreIcon />}
-                    triggerClass="otk-icon-button"
-                    control={(control) => menu = control}
-                  >
-                    <For
-                      each={toolbarActions().filter((action) =>
-                        keys().includes(action.key)
-                      )}
-                      keyed={(action) => action.key}
+      <ComposerFooter
+        binding={footer}
+        collapsed={collapsed()}
+        extensionActions={hasExtensionActions()
+          ? (
+            <For each={extensionActions()}>
+              {(action) =>
+                "control" in action
+                  ? (
+                    <ActionButton
+                      action={action.control}
+                      class="otk-icon-button"
+                      label={action.label()}
+                      title={action.label()}
                     >
-                      {(action) => (
-                        <PromptActionButton
-                          action={action()}
-                          form="menu"
-                          onShown={() => menu.close()}
-                        />
-                      )}
-                    </For>
-                  </Menu>
-                );
-              }}
-            >
-              {(item, compact) =>
-                item().action
-                  ? <PromptActionButton action={item().action!} form="bar" />
-                  : (
-                    <Show when={compact()} fallback={settings("bar")}>
-                      <Popover
-                        label={SETTINGS_LABEL}
-                        tooltip="Composer settings - show typing, send and display options for the prompt."
-                        title={SETTINGS_LABEL}
-                        trigger={<SettingsIcon />}
-                        triggerClass="otk-icon-button"
-                        size="content"
-                      >
-                        {settings("popover")}
-                      </Popover>
-                    </Show>
-                  )}
-            </OverflowRow>
-          );
-        })()}
-        <div class="otk-prompt-steer-slot">
-          <Show when={delivery()?.steer.visible}>
-            <ActionButton
-              action={{
-                subscribe: primary.subscribe,
-                availability: () => delivery()!.steer,
-                async run() {
-                  await activate("steer");
-                  return { kind: "shown" };
-                },
-              }}
-              class="otk-button"
-              tooltip={delivery()?.steer.tooltip}
-            >
-              {delivery()?.steer.label}
-            </ActionButton>
-          </Show>
-        </div>
-        <div class={["otk-prompt-send-slot", { "is-join": collapsed() }]}>
-          <PrimaryAction
-            state={collapsed()
+                      {action.icon()}
+                    </ActionButton>
+                  )
+                  : action.disclosure("bar")}
+            </For>
+          )
+          : undefined}
+        submit={{
+          get state() {
+            return collapsed()
               ? { ...joinAction, available: !props.suspended }
-              : primaryState()}
-            armed={!collapsed() && armed()}
-            progress={collapsed() ? undefined : progress()}
-            class={collapsed()
-              ? "otk-primary otk-join-conversation"
-              : "otk-primary otk-send-button"}
-            tooltip={collapsed()
-              ? "Child conversation - open the composer to send a message here."
-              : armed()
-              ? submitTitle()
-              : primaryState().mode === "stop"
-              ? [
-                ports.commands.metadata("session.interrupt")?.description,
-                hints.keys("session.interrupt") &&
-                `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
-              ].filter(Boolean).join(" ")
-              : hints.tooltip("prompt.submit")}
-            description={collapsed() ? undefined : [
-              refusal() !== primaryState().reason ? refusal() : undefined,
-              delivery()?.queueHint,
-            ].filter(Boolean).join(". ")}
-            onInvoke={() => {
-              if (props.suspended) return;
-              if (collapsed()) {
-                props.onJoin?.();
-                queueMicrotask(() => {
-                  if (active && editable()) ctx.focus();
-                });
-              } else void activate("button");
-            }}
-          >
-            {collapsed()
-              ? JOIN_LABEL
-              : primaryState().mode === "stop"
-              ? <StopIcon />
-              : <SendIcon />}
-          </PrimaryAction>
-        </div>
-      </div>
+              : primaryState();
+          },
+          get join() {
+            return collapsed();
+          },
+          get stop() {
+            return primaryState().stop;
+          },
+          get showStop() {
+            return !collapsed() && primaryState().showStop;
+          },
+          get armed() {
+            return !collapsed() && armed();
+          },
+          get progress() {
+            return collapsed() ? undefined : progress();
+          },
+          get tooltip() {
+            if (collapsed()) {
+              return "Child conversation - open the composer to send a message here.";
+            }
+            const hint = primaryState().sendHint;
+            const key = hints.keys("prompt.submit");
+            return hint
+              ? [hint, key && `Press ${key} to queue.`].filter(Boolean).join(
+                " ",
+              )
+              : hints.tooltip("prompt.submit");
+          },
+          get stopTooltip() {
+            return armed() ? submitTitle() : [
+              ports.commands.metadata("session.interrupt")?.description,
+              hints.keys("session.interrupt") &&
+              `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
+            ].filter(Boolean).join(" ");
+          },
+          get description() {
+            return collapsed() || refusal() === primaryState().reason
+              ? undefined
+              : refusal();
+          },
+          onStop: () => {
+            void activate("interrupt");
+          },
+          onInvoke: () => {
+            if (props.suspended) return;
+            if (collapsed()) {
+              props.onJoin?.();
+              queueMicrotask(() => {
+                if (active && editable()) ctx.focus();
+              });
+            } else void activate("button");
+          },
+        }}
+      />
       <Show when={!collapsed()}>
         <For each={features}>{(feature) => feature.overlay?.()}</For>
       </Show>

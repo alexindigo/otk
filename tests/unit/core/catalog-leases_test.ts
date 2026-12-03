@@ -244,3 +244,81 @@ test("a settled catalog lease releases after result receipt without closing its 
     db.close();
   }
 });
+test("2.214: a lease scoped to an instance publishes that instance beside unavailable siblings", async () => {
+  const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+    busyms: 5000,
+  });
+  const catalog = (directory: string) => ({
+    directory,
+    generation: "g",
+    revision: 1,
+    paths: { style: "posix" as const, separator: "/" as const },
+    values: {
+      models: {
+        state: "ready" as const,
+        revision: 1,
+        value: {
+          providers: [{ id: "p", name: "P", models: [] }],
+          defaultState: "unknown" as const,
+        },
+      },
+    },
+  });
+  const host = stub({
+    catalogs: {
+      watch: (directory, publish) => {
+        queueMicrotask(() => publish(catalog(directory)));
+        return Promise.resolve(catalog(directory));
+      },
+      demand: () => Promise.resolve(),
+      refresh: () => Promise.resolve(),
+    },
+  });
+  // The roster advertises a needs-recovery sibling (live: Legacy Other), but
+  // only one runtime can serve; the client therefore names its target.
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+  instances.unavailable.set("other", {
+    id: "other",
+    kind: "opencode-in-docker",
+    version: "",
+    label: "Legacy Other",
+    status: "reconnecting",
+    capabilities: [],
+  });
+  const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(instances, ownership, { resolve: () => "host" });
+  registerCatalogs(rpc, host, createCatalogCodecs(), 100);
+  const frames: ServerFrame[] = [];
+  const controller = new AbortController();
+  const request = {
+    id: "socket",
+    signal: controller.signal,
+    defer() {},
+    publish: (frame: ServerFrame) => {
+      frames.push(frame);
+    },
+    view: () => ({ epoch: 1, crumbs: [], rows: [] }),
+  };
+  try {
+    const result = await rpc.dispatch("catalogs.watch", {
+      directory: "/p",
+      instance: "host",
+    }, request);
+    await Promise.resolve();
+    assertEquals(Reflect.get(result as object, "instance"), "host");
+    assertEquals(
+      frames.map((frame) =>
+        frame.t === "catalog.snapshot"
+          ? [frame.t, frame.catalog.instance]
+          : frame.t === "catalog.chunk"
+          ? [frame.t, frame.instance]
+          : [frame.t]
+      ),
+      [["catalog.snapshot", "host"], ["catalog.chunk", "host"]],
+    );
+  } finally {
+    controller.abort();
+    db.close();
+  }
+});

@@ -386,8 +386,10 @@ test("messages.public-ui-external-tools-callbacks-isolation", {
   );
   await page.getByRole("button", { name: "Inject draft" }).click();
   await expectPrompt(promptBox(page), "Injected draft");
+  // D102: the plain ModeControl face has its own slot in settings.
   await expect(
-    page.locator(".otk-prompt-context:not([inert] *) > span").first(),
+    page.getByRole("group", { name: "Next message settings", exact: true })
+      .locator(".otk-composer-mode-slot > .otk-prompt-setting"),
   ).toHaveText(
     "External-Agent",
   );

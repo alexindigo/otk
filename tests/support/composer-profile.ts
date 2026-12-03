@@ -46,6 +46,15 @@ export function composerProfile(profile: Profile) {
               },
             },
             plain: { name: "Plain model", release_date: "2026-10-16" },
+            ...(profile === "composer-pickers"
+              ? {
+                panoramic: {
+                  name:
+                    "Panoramic reasoning model with a deliberately long catalog label for the independent composer toolbar",
+                  release_date: "2026-10-15",
+                },
+              }
+              : {}),
           },
       },
     };

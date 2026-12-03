@@ -47,6 +47,11 @@ export interface ComposerConnection {
   models: boolean;
 }
 export type ComposerCatalog<T> = CatalogState<T>;
+export type ComposerPickerKind = "mode" | "model" | "effort";
+export type ComposerPickerRequest = {
+  kind: ComposerPickerKind;
+  reason: "pointer" | "keyboard";
+};
 type NonEmpty<T> = readonly [T, ...T[]];
 export type ComposerPicker<T> =
   | { tag: "choices"; rows: NonEmpty<T> }
@@ -58,6 +63,7 @@ function picker<T>(rows: readonly T[]): ComposerPicker<T> {
 }
 export interface ComposerSelectionState {
   connected: boolean;
+  picker?: ComposerPickerRequest;
   readonly pending: boolean;
   agents: ComposerCatalog<AgentOption[]>;
   models: ComposerCatalog<ModelCatalog>;
@@ -90,6 +96,11 @@ export interface ComposerSelection {
   connect(connection?: ComposerConnection): void;
   dispose(): void;
   ready(): Promise<void>;
+  openPicker(
+    kind: ComposerPickerKind,
+    reason: ComposerPickerRequest["reason"],
+  ): void;
+  closePicker(kind: ComposerPickerKind): void;
   openAgents(): void;
   openModels(): void;
   refreshAgents(): Promise<void>;
@@ -139,7 +150,9 @@ export function createComposerSelection(
     },
     load: options.load.agents,
   });
-  const current = { connected: false };
+  const current: Pick<ComposerSelectionState, "connected" | "picker"> = {
+    connected: false,
+  };
   // Like createDrafts, owner data is invocation-current even when a framework
   // publishes its notification later. The factory stores only invalidation.
   const store = (options.factory ?? createState)({ revision: 0 });
@@ -153,6 +166,10 @@ export function createComposerSelection(
     get connected() {
       void store.state.revision;
       return current.connected;
+    },
+    get picker() {
+      void store.state.revision;
+      return current.picker;
     },
     get agents() {
       void store.state.revision;
@@ -259,6 +276,17 @@ export function createComposerSelection(
       changed();
     },
     ready,
+    openPicker(kind, reason) {
+      if (!alive) return;
+      update((value) => value.picker = { kind, reason });
+      if (kind === "mode") owner.openAgents();
+      if (kind === "model") owner.openModels();
+    },
+    closePicker(kind) {
+      if (alive && current.picker?.kind === kind) {
+        update((value) => value.picker = undefined);
+      }
+    },
     openAgents() {
       connect();
       if (state.agents.tag === "first-loading") void agents.settle();

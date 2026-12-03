@@ -38,3 +38,16 @@
 .otk-picker-chevron {
   color: var(--otk-fg-3);
 }
+.otk-composer-mode-slot,
+.otk-composer-agent-slot {
+  display: grid;
+  min-inline-size: var(--control-size);
+}
+.otk-composer-mode-slot {
+  flex: 1 1 max-content;
+  max-inline-size: max-content;
+}
+.otk-composer-agent-slot {
+  flex: 1 1000 max-content;
+  max-inline-size: max-content;
+}

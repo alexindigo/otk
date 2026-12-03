@@ -147,7 +147,7 @@ function stopGlyphErrors(files: ReadonlyMap<string, string>): string[] {
   return [...files].flatMap(([path, text]) => {
     if (
       !path.startsWith("packages/ui/") ||
-      path === "packages/ui/components/Prompt.tsx" ||
+      path === "packages/ui/components/prompt/footer/SubmitControl.tsx" ||
       path === "packages/ui/components/ChromeIcons.tsx" ||
       !text.includes("StopIcon")
     ) return [];
@@ -172,7 +172,7 @@ Deno.test("UI convention: only the composer uses the stop square", async () => {
   assertEquals(
     stopGlyphErrors(
       new Map([
-        ["packages/ui/components/Prompt.tsx", square],
+        ["packages/ui/components/prompt/footer/SubmitControl.tsx", square],
         ["packages/ui/components/RunningCommand.tsx", square],
         [
           "packages/ui/components/LiveWork.tsx",

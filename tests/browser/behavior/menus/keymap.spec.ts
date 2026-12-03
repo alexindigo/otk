@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expectPrompt } from "../../support/prompt.ts";
-import { send } from "../../pages/primary-action.ts";
+import { send, stop } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -99,8 +99,8 @@ test("menus.escape-layer-priority-then-double-escape-native-interrupt", {
       /Esc again to interrupt/,
     );
   // The empty running composer presents Stop; Escape uses the same owner.
-  await expect(send(page)).toHaveAccessibleName("Stop");
-  await expect(send(page)).toBeEnabled();
+  await expect(send(page)).toHaveAccessibleName("Send");
+  await expect(stop(page)).toBeEnabled();
   await page.keyboard.press("Escape");
   await expect(page.locator(`[data-session="${seed.id}"]`)).toHaveAttribute(
     "data-status",

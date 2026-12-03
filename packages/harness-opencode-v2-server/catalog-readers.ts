@@ -23,6 +23,9 @@ import type { OpenCodeClient, V2Client } from "./client.ts";
 import { nativeCommands } from "./command-vocabulary.ts";
 import { readProject, readRepository } from "./project-presentation.ts";
 
+// Model discovery can wait on providers; it must leave source proof runnable.
+export const modelCatalogLane = "isolated";
+
 export type NativeAgent = Awaited<
   ReturnType<OpenCodeClient["agent"]["list"]>
 >["data"][number];
@@ -342,22 +345,14 @@ export function catalogReaders(
       ),
     "catalog.models": async ({ directory }, signal) => {
       const current = client(), input = { location: { directory } };
-      const models = await current.read(
-        (api) => api.model.list(input, { signal }),
-        signal,
+      const read = <T>(run: (api: OpenCodeClient) => Promise<T>) =>
+        current.read(run, signal, modelCatalogLane);
+      const models = await read((api) => api.model.list(input, { signal }));
+      const providers = await read((api) =>
+        api.provider.list(input, { signal })
       );
-      const providers = await current.read(
-        (api) => api.provider.list(input, { signal }),
-        signal,
-      );
-      const applied = await current.read(
-        (api) => api.model.default(input, { signal }),
-        signal,
-      );
-      const config = await current.read(
-        (api) => api.config.get(input, { signal }),
-        signal,
-      );
+      const applied = await read((api) => api.model.default(input, { signal }));
+      const config = await read((api) => api.config.get(input, { signal }));
       return mapModels(
         models.data,
         providers.data,

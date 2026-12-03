@@ -98,8 +98,13 @@ Deno.test("Prompt and takeovers use the persistent shared primary control and ow
       ),
       name,
     );
-    assert(text.includes("<PrimaryAction"), name);
-    assertEquals(hiddenPrimary(text), [], name);
+    const primary = name === "Prompt"
+      ? await Deno.readTextFile(
+        "packages/ui/components/prompt/footer/SubmitControl.tsx",
+      )
+      : text;
+    assert(primary.includes("<PrimaryAction"), name);
+    assertEquals(hiddenPrimary(primary), [], name);
   }
   const text = await Deno.readTextFile(
     "packages/ui/components/PrimaryAction.tsx",
