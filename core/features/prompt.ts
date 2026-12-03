@@ -17,7 +17,11 @@ import {
   sentPromptReceipt,
 } from "./session-receipts.ts";
 
-export function register(rpc: RpcRegistry, standalone?: Harness): void {
+export function register(
+  rpc: RpcRegistry,
+  standalone?: Harness,
+  stopOutbox?: (sessionID: string) => void,
+): void {
   if (standalone && !standalone.capabilities.prompt) return;
   const sent = sentPromptReceipt,
     interrupted = completionReceipt("interrupt-sent");
@@ -90,14 +94,21 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
   rpc.register("session.abort", {
     legacyCapability: "prompt",
     execution: {
-      ...nativeExecution((id: string) => ({ sessionID: id }), interrupted),
+      ...nativeExecution(
+        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+        interrupted,
+      ),
       priority: "interrupt",
     },
-    params: (p) => sessionID(p)!,
-    handler: (ctx, id) => {
+    params: (p) => ({
+      sessionID: sessionID(p)!,
+      recoverOutbox: p.recoverOutbox === true,
+    }),
+    handler: (ctx, { sessionID: id, recoverOutbox }) => {
       const target = ctx.sessionTarget(id);
       const port = capability(target, "prompt");
       return sessionEffect(ctx, target, id, async (operation) => {
+        if (recoverOutbox) stopOutbox?.(id);
         await port.abort(id, operation);
         return null;
       }, interrupted);

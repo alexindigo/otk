@@ -357,7 +357,6 @@ export async function startApplication(
       undefined,
       inbox.taskCreation.prepareFork,
     );
-    registerPrompt(rpc);
     const promptOutbox = new PromptDeliveryOutbox(
       rpc,
       index,
@@ -369,6 +368,7 @@ export async function startApplication(
           cause,
         ),
     );
+    registerPrompt(rpc, undefined, (id) => promptOutbox.stopPending(id));
     sources.push(promptOutbox);
     registerProjectEdit(rpc, backend);
     registerProviders(rpc, backend);

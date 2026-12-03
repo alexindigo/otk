@@ -515,6 +515,15 @@ export function createShellState(
     resources,
     session,
     current,
+    takeRecalledPrompt: (target, prompt, remove, stop) =>
+      drafts.recall(
+        sessionKey(target.sidecarId, target.sessionID),
+        prompt,
+        new Set(),
+        reload.persist,
+        remove,
+        stop,
+      ),
     branchHistory,
     revertReady: (target) => revert.ready(target),
     factory: solidState,

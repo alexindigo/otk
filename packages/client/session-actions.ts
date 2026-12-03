@@ -148,6 +148,14 @@ export function createSessionActions(o: {
     feedback?: import("./session-delivery.ts").SendNotice,
   ): void;
   current: CurrentClient;
+  takeRecalledPrompt?(
+    target: Selection,
+    prompts: readonly import("@otk/protocol").OutboxPrompt[],
+    remove: () => Promise<boolean>,
+    stop?: boolean,
+  ): Promise<
+    { accepted: boolean; recovery?: import("./drafts.ts").DraftRecovery }
+  >;
   revertReady?(target: Selection): Promise<void> | undefined;
   branchHistory?:
     & Pick<BranchHistory, "prepare" | "beforeCommit" | "restored">
@@ -185,6 +193,54 @@ export function createSessionActions(o: {
     string,
     { target: Selection; owner: SessionDelivery }
   >();
+  const recoverOutbox = async (
+    target: Selection,
+    messageIDs: readonly string[],
+    stop = false,
+  ) => {
+    const rpc = resources.sidecars.connection(target.sidecarId).rpc;
+    if (!o.takeRecalledPrompt || !messageIDs.length) return false;
+    const prompts: import("@otk/protocol").OutboxPrompt[] = [];
+    for (const messageID of messageIDs) {
+      const prompt = await rpc.call("session.outbox.input", {
+        sessionID: target.sessionID,
+        messageID,
+      });
+      if (prompt) prompts.push(prompt);
+    }
+    const messageID = prompts[0]?.messageID;
+    if (!messageID) return false;
+    const { accepted, recovery } = await o.takeRecalledPrompt(
+      target,
+      prompts,
+      async () =>
+        (await rpc.call("session.outbox.recall", {
+          sessionID: target.sessionID,
+          messageID,
+          ...(prompts.length > 1
+            ? { additional: prompts.slice(1).map(({ messageID }) => messageID) }
+            : {}),
+        })).recalled,
+      stop,
+    );
+    if (accepted && stop) {
+      const finish = (run: () => void) => () => {
+        run();
+        o.sendNotice?.(target, messageID);
+      };
+      o.sendNotice?.(target, messageID, {
+        kind: "info",
+        text: recovery
+          ? "Stopped before it started. Draft kept separately."
+          : "Stopped before it started. Your message is back in the composer.",
+        action: recovery &&
+          { label: "Recover draft", run: finish(recovery.run) },
+        secondaryAction: recovery &&
+          { label: "Discard draft", run: finish(recovery.discard) },
+      });
+    }
+    return accepted;
+  };
   const delivery = (target: Selection) => {
     const key = sessionKey(target.sidecarId, target.sessionID);
     let value = deliveries.get(key)?.owner;
@@ -223,11 +279,27 @@ export function createSessionActions(o: {
             { owner: target.sessionID, presentation: "delivery" },
           ),
         committed: o.promptCommitted,
+        recallOutbox: (messageID) => recoverOutbox(target, [messageID]),
+        retryOutbox: async (messageID) =>
+          (await resources.sidecars.connection(target.sidecarId).rpc.call(
+            "session.outbox.retry",
+            { sessionID: target.sessionID, messageID },
+          )).queued,
       });
       deliveries.set(key, { target: { ...target }, owner: value });
     }
     return value;
   };
+  const releaseOutbox = resources.observe?.({
+    frame(sidecarId, frame, accepted) {
+      if (accepted && frame.t === "session.outbox" && frame.sessionID) {
+        delivery({ sidecarId, sessionID: frame.sessionID }).outbox(
+          frame.items,
+          frame.settled,
+        );
+      }
+    },
+  });
   const selectedEntry = (): IndexEntry | undefined => {
     const target = session.state.selection;
     return target
@@ -441,6 +513,7 @@ export function createSessionActions(o: {
     target: Selection,
     prompt: PromptInput,
   ): QueueAdmission => ({
+    server: true,
     prompt,
     ready() {
       if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
@@ -501,7 +574,7 @@ export function createSessionActions(o: {
   ) => {
     const fresh = "group" in source ? source : undefined;
     return submission(target, fresh?.group)(
-      async (options, dispatch, messageID, track) => {
+      async (options, dispatch, messageID) => {
         for (const part of request.parts) {
           if (
             part.kind === "file" && part.source === "upload" &&
@@ -523,15 +596,17 @@ export function createSessionActions(o: {
           });
         }
         dispatch();
-        const operation = rpc.start("session.prompt", {
+        const outbox = await rpc.call("session.outbox.enqueue", {
           ...request,
           parts,
+          mode: "normal",
+          messageID,
           delivery: request.delivery === "steer" ? "steer" : "idle",
         }, {
           ...options,
           presentation: "delivery",
         });
-        return await (track?.(operation) ?? operation.result);
+        return { outbox };
       },
       "group" in source ? "composer" : source,
       fresh?.entry,
@@ -590,7 +665,7 @@ export function createSessionActions(o: {
         | undefined;
       if (
         !prompt || !intent || !messageID || saved.forwarded ||
-        saved.phase !== "queued"
+        saved.phase !== "queued" && !saved.awaitingOutbox
       ) {
         void owner.restore(saved, result, custody);
         return;
@@ -601,6 +676,7 @@ export function createSessionActions(o: {
       });
     },
     dispose() {
+      releaseOutbox?.();
       for (const { owner } of deliveries.values()) owner.stop();
       deliveries.clear();
     },
@@ -622,10 +698,17 @@ export function createSessionActions(o: {
       publishStop();
       void (async () => {
         const withdrawing = delivery(target).withdraw();
+        const rpc = resources.sidecars.connection(target.sidecarId).rpc;
         let initial: Promise<PromiseSettledResult<void>> | undefined;
         const interruptRunning = () => {
-          if (!initial && working(target)) {
-            initial = actions.abort(target).then(
+          if (!initial && (working(target) || o.takeRecalledPrompt)) {
+            const abort = o.takeRecalledPrompt
+              ? rpc.call("session.abort", {
+                sessionID: target.sessionID,
+                recoverOutbox: true,
+              }, { owner: target.sessionID })
+              : actions.abort(target);
+            initial = abort.then(
               () => ({ status: "fulfilled", value: undefined }),
               (reason) => ({ status: "rejected", reason }),
             );
@@ -651,6 +734,12 @@ export function createSessionActions(o: {
             working(target))
         ) await actions.abort(target);
         if (interrupt?.status === "rejected") throw interrupt.reason;
+        if (o.takeRecalledPrompt) {
+          const ids = await rpc.call("session.outbox.stopped", {
+            sessionID: target.sessionID,
+          });
+          await recoverOutbox(target, ids, true);
+        }
       })().then(work.resolve, work.reject);
       try {
         await work.promise;

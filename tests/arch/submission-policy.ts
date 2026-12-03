@@ -121,6 +121,7 @@ export function submissionErrors(path: string, source: Source): string[] {
   };
   const admissions = new Set([
     "session.prompt",
+    "session.outbox.enqueue",
     "session.shell",
     "session.command",
   ]);

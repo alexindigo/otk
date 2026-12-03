@@ -130,6 +130,7 @@ export interface Reload {
   readonly ready: Promise<void>;
   readonly state: Readonly<{ pending: boolean }>;
   checkpoint(): void;
+  persist(): Promise<void>;
   run(): Promise<void>;
 }
 export class ReloadRefused extends Error {}
@@ -222,6 +223,16 @@ export function createReload(options: {
       );
     }
   };
+  async function persist(): Promise<void> {
+    await ready;
+    try {
+      checkpoint();
+    } catch (cause) {
+      if (!(cause instanceof ReloadRefused) || !options.files) throw cause;
+      await options.files.flush();
+      checkpoint();
+    }
+  }
   const { state, update } = (options.factory ?? createState)({
     pending: false,
   });
@@ -244,5 +255,5 @@ export function createReload(options: {
     update((draft) => draft.pending = true);
     return work;
   }
-  return { register, ready, checkpoint, state, run };
+  return { register, ready, checkpoint, persist, state, run };
 }

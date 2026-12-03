@@ -160,17 +160,20 @@ Deno.test("a permanence choice fences dispatch and captures its original target"
     actions.delivery(target).state.receipts.map((receipt) => receipt.phase),
     ["submitted"],
   );
-  assertEquals(f.calls.some((call) => call[1] === "session.prompt"), false);
+  assertEquals(
+    f.calls.some((call) => call[1] === "session.outbox.enqueue"),
+    false,
+  );
   f.session.state.selection = { sidecarId: "local", sessionID: "other" };
   choice.resolve({ target });
   await sending;
-  const call = f.calls.find((call) => call[1] === "session.prompt")!;
+  const call = f.calls.find((call) => call[1] === "session.outbox.enqueue")!;
   assertEquals((call[2] as { sessionID: string }).sessionID, "selected");
   actions.dispose();
   f.resources.stop();
 });
 
-Deno.test("a native refusal publishes once without providing a mutation replay", async () => {
+Deno.test("a custody refusal publishes once without providing a mutation replay", async () => {
   const f = shellFixture(),
     target = { sidecarId: "local", sessionID: "selected" };
   f.entries("local", [shellEntry("selected")]);
@@ -197,7 +200,7 @@ Deno.test("a native refusal publishes once without providing a mutation replay",
     },
   });
   f.reply((_id, method) =>
-    method === "session.prompt"
+    method === "session.outbox.enqueue"
       ? Promise.reject(
         new client.RequestFailure({
           code: "native.refused",
@@ -222,7 +225,7 @@ Deno.test("a native refusal publishes once without providing a mutation replay",
       kind: "text",
       text: "Retained prompt",
     }], {});
-    assertEquals(outcome.kind, "failed");
+    assertEquals(outcome.kind, "refused");
     assertEquals(notices.length, 1);
     assertEquals(notices[0].action, undefined);
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -230,7 +233,7 @@ Deno.test("a native refusal publishes once without providing a mutation replay",
     assertEquals(visible, 0);
     assertEquals(attempts, 1);
     assertEquals(
-      f.calls.filter((call) => call[1] === "session.prompt").length,
+      f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
       1,
     );
   } finally {
@@ -648,6 +651,12 @@ Deno.test("session actions prompt captures invocation target and enters submissi
   const promotion = Promise.withResolvers<ReturnType<typeof shellTask>>();
   f.reply((_id, method, params) => {
     if (method === "tasks.promote") return promotion.promise;
+    if (method === "session.outbox.enqueue") {
+      return Promise.resolve({
+        messageID: (params as { messageID: string }).messageID,
+        state: "queued",
+      });
+    }
     if (method === "history.attachments") {
       admitted.resolve();
       return held.promise.then(() => ({
@@ -713,7 +722,7 @@ Deno.test("session actions prompt captures invocation target and enters submissi
     ["local", "history.attachments", {
       refs: [{ messageID: "m", partID: "own" }],
     }],
-    ["local", "session.prompt", {
+    ["local", "session.outbox.enqueue", {
       sessionID: "selected",
       messageID: captured.messageID,
       mode: "normal",

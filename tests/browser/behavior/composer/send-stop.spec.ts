@@ -38,7 +38,11 @@ for (const activation of ["button", "escape", "slash", "palette"] as const) {
       .toHaveAttribute("data-status", "busy");
     await waitForProvider(state, "Start a response");
     await input.press("Enter");
-    expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    )
       .toHaveLength(1);
     expect(frames.sent.filter(({ frame }) => frame.method === "session.abort"))
       .toHaveLength(0);
@@ -70,6 +74,41 @@ for (const activation of ["button", "escape", "slash", "palette"] as const) {
       .toBeDisabled();
   });
 }
+
+test("composer.stop-recovers-the-shared-queue-in-the-invoking-tab", {
+  tag: ["@composer", "@messages"],
+}, async ({ state, page, context }) => {
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Two-tab Stop custody",
+  });
+  const other = await context.newPage();
+  const text = "Queued in a different tab";
+  const row = (tab: typeof page) =>
+    tab.locator("[data-role=user]").filter({
+      hasText: text,
+    });
+  const held = await state.queue(["a held reply"], "held");
+  try {
+    await openSession(state, page, id);
+    await promptBox(page).fill("Start the held run");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await waitForProvider(state, "Start the held run");
+    await openSession(state, other, id);
+    await promptBox(other).fill(text);
+    await promptBox(other).press("Enter");
+    for (const tab of [page, other]) {
+      await expect(row(tab).getByText("Queued", { exact: true })).toBeVisible();
+    }
+    await page.locator('button[data-action="stop"]').click();
+    await expectPrompt(promptBox(page), text);
+    await expectPrompt(promptBox(other), "");
+    await expect(row(other)).toHaveCount(0);
+    expect(JSON.stringify(await messages(state, id))).not.toContain(text);
+  } finally {
+    await state.release(held.gate);
+    await other.close();
+  }
+});
 
 for (const recovery of ["automatic", "recover", "discard"] as const) {
   const newer = recovery !== "automatic";
@@ -227,15 +266,15 @@ test("composer.stop-race-started-during-stop", {
   const input = promptBox(page);
   const send = page.getByRole("button", { name: "Send", exact: true });
   frames.hold((frame, request) =>
-    request?.method === "session.prompt" || frame.t === "content" ||
+    request?.method === "session.outbox.enqueue" || frame.t === "content" ||
     frame.t.startsWith("inbox.")
   );
   await input.fill("Prompt that starts during Stop");
   await send.click();
+  await waitForProvider(state, "Prompt that starts during Stop");
   const stop = page.getByRole("button", { name: "Stop", exact: true });
   await stop.click();
   await expect(stop).toHaveAttribute("aria-busy", "true");
-  await waitForProvider(state, "Prompt that starts during Stop");
   frames.release();
   await expect.poll(async () =>
     JSON.stringify(await messages(state, session.id))
@@ -266,7 +305,7 @@ test(
     await openSession(state, page, session.id);
     const held = await state.queue(["Finish once reconnected"], "held");
     frames.hold((frame, request) =>
-      request?.method === "session.prompt" || frame.t === "content" ||
+      request?.method === "session.outbox.enqueue" || frame.t === "content" ||
       frame.t.startsWith("inbox.")
     );
     await promptBox(page).fill("Held across reconnect");
