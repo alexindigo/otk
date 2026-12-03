@@ -31,7 +31,9 @@ function parallelTrail(path: string, source: string): boolean {
       !path.endsWith("/client/tabs.ts")
     ) return true;
     if (
-      /\/components\/(?:ProjectTabs|TaskTrail|Subagents)\.tsx$/.test(path) &&
+      /\/components\/(?:ProjectTabs|CrumbRow|Crumb|Subagents)\.tsx$/.test(
+        path,
+      ) &&
       (node.type === "CallExpression" ||
         node.type === "OptionalCallExpression") &&
       ["family", "path", "working", "sessionAncestors", "runningDescendants"]
@@ -49,7 +51,7 @@ function parallelTrail(path: string, source: string): boolean {
       /\b(?:sessionAncestors|runningDescendants|groupBreadcrumbs)\s*\(/.test(
         source,
       ) ||
-    /\/components\/(?:ProjectTabs|TaskTrail|Subagents)\.tsx$/.test(path) &&
+    /\/components\/(?:ProjectTabs|CrumbRow|Crumb|Subagents)\.tsx$/.test(path) &&
       /\.family\(\)|\b(?:sessionAncestors|runningDescendants)\s*\(/.test(
         source,
       );
@@ -107,7 +109,7 @@ Deno.test("trail ownership guard rejects parallel builders and accepts borrowed 
   );
   assert(
     parallelTrail(
-      "packages/ui/components/TaskTrail.tsx",
+      "packages/ui/components/CrumbRow.tsx",
       "model.family().filter(active)",
     ),
   );
@@ -129,12 +131,12 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
   const tabs = await Deno.readTextFile("packages/client/tabs.ts");
   assert(tabs.includes("const publishTrail = createTrail()"));
   const ui = await Deno.readTextFile("packages/ui/components/ProjectTabs.tsx");
-  assert(ui.includes("createMemo(() => props.model.trail())"));
+  assert(!ui.includes("props.model.trail()"));
   const renderer = await Deno.readTextFile(
-    "packages/ui/components/TaskTrail.tsx",
+    "packages/ui/components/CrumbRow.tsx",
   );
   assert(renderer.includes("singleLine"));
-  assert(renderer.includes("props.model.crumbs"));
+  assert(renderer.includes("items={props.items}"));
   assert(renderer.includes("compactMeasure"));
   assert(!renderer.includes("props.model.helpers"));
   const subagents = await Deno.readTextFile(
@@ -152,7 +154,7 @@ Deno.test("D67 ancestry and D66 subagents have separate owners", async () => {
   const work = await Deno.readTextFile("packages/ui/components/LiveWork.tsx");
   assert(!work.includes('kind === "helper"'));
 });
-Deno.test("D85 task chrome binds ancestry and member slots from their owners", async () => {
+Deno.test("D85 task chrome renders one owned crumb projection", async () => {
   const tabs = await Deno.readTextFile("packages/client/tabs.ts");
   const resources = await Deno.readTextFile(
     "packages/client/server-resources.ts",
@@ -169,10 +171,85 @@ Deno.test("D85 task chrome binds ancestry and member slots from their owners", a
   assert(resources.includes("taskNavigation?.current(path)"));
   assert(navigation.includes("new Set(path.map(({ id }) => id))"));
   assert(navigation.includes("if (onPath.has(id)) continue"));
-  assert(chrome.includes("model={trail()}"));
-  assert(chrome.includes("members={taskNavigation().members}"));
-  assert(chrome.includes("selected={taskNavigation().selected}"));
-  assert(chrome.includes("current={currentTrail}"));
+  assert(chrome.includes("taskNavigation().crumbs.map(crumbFace)"));
+  assert(
+    chrome.includes("taskNavigation().visibleCrumbs(keys).map(crumbFace)"),
+  );
+  const components = [...nodes(parse(chrome, "ProjectTabs.tsx"))].filter((
+    node,
+  ) => node.type === "JSXOpeningElement" && property(node.name) === "CrumbRow");
+  assertEquals(components.length, 1);
+  assert(!/\b(?:TaskMembers|TaskTrail|currentTrail)\b/.test(chrome));
+});
+
+function clientValueImports(source: string, path: string): string[] {
+  const isClient = (specifier: string | undefined) =>
+    !!specifier &&
+    /^(?:@otk\/client)(?:\/|$)|(?:^|\/)client\//.test(specifier);
+  const imports: string[] = [];
+  for (const node of nodes(parse(source, path))) {
+    if (node.type === "ImportDeclaration") {
+      if (
+        isClient(node.source.value) && node.importKind !== "type" &&
+        (!node.specifiers.length ||
+          node.specifiers.some((binding) =>
+            binding.type !== "ImportSpecifier" || binding.importKind !== "type"
+          ))
+      ) imports.push(node.source.value);
+    } else if (
+      node.type === "CallExpression" &&
+      (node.callee.type === "Import" || property(node.callee) === "require")
+    ) {
+      const argument = node.arguments[0];
+      const specifier = literal(argument);
+      if (isClient(specifier)) imports.push(specifier!);
+    } else if (
+      (node.type === "ExportNamedDeclaration" ||
+        node.type === "ExportAllDeclaration") &&
+      node.source &&
+      isClient(node.source.value) && node.exportKind !== "type"
+    ) imports.push(node.source.value);
+  }
+  return imports;
+}
+
+Deno.test("D85 crumb template import guard distinguishes runtime and type bindings", () => {
+  const path = "packages/ui/components/Crumb.tsx";
+  assertEquals(
+    clientValueImports(
+      `
+    import type { CrumbRowItem } from "@otk/client";
+    import { type ActionControl } from "../../client/commands.ts";
+    import { Show } from "solid-js";
+  `,
+      path,
+    ),
+    [],
+  );
+  assertEquals(
+    clientValueImports(
+      `
+    import { type CrumbRowItem, lamp as paint } from "@otk/client";
+    import "../../client/tabs.ts";
+    const load = () => import("@otk/client/task-navigation.ts");
+    export { createTaskNavigation } from "../../client/mod.ts";
+  `,
+      path,
+    ),
+    [
+      "@otk/client",
+      "../../client/tabs.ts",
+      "@otk/client/task-navigation.ts",
+      "../../client/mod.ts",
+    ],
+  );
+});
+
+Deno.test("D85 both crumb templates only import client types", async () => {
+  for (const file of ["Crumb.tsx", "CrumbRow.tsx"]) {
+    const path = `packages/ui/components/${file}`;
+    assertEquals(clientValueImports(await Deno.readTextFile(path), path), []);
+  }
 });
 Deno.test("trail decision contract is selected by session, tab and crumb changes", async () => {
   const contract = await Deno.readTextFile(

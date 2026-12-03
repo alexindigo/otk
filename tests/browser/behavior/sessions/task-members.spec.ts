@@ -83,7 +83,9 @@ test("sessions.task-members-single-is-just-current-crumb", {
     "aria-current",
     "page",
   );
-  await expect(outlet(page)).toHaveCount(0);
+  // One crumb row: a singleton uses the same template and needs no More.
+  await expect(outlet(page).getByRole("link")).toHaveCount(1);
+  await expect(more(page)).toHaveCount(0);
   await expect(newSessionInTask(page)).toBeVisible();
 });
 
@@ -123,9 +125,9 @@ test("sessions.task-members-more-selection-becomes-visible", {
   await expect(page).toHaveURL(new RegExp(`${roots[2].id}$`));
   await expect(menu).toBeHidden();
   await expect(member(page, roots[2].id)).toBeInViewport();
-  await expect(member(page, roots[2].id)).toHaveAttribute(
+  await expect(taskCrumb(page, roots[2].id)).toHaveAttribute(
     "aria-current",
-    "true",
+    "page",
   );
 });
 
@@ -140,11 +142,19 @@ test("sessions.task-members-contain-only-selected-ancestry", {
     await state.product("sessions.opened", { sessionID, opened: true });
   }
   await openSession(state, page, helper.id, collapsed);
-  await expect(member(page, first.id)).toHaveAttribute("aria-current", "true");
-  await expect(member(page, first.id).locator("[data-crumb]")).toHaveCount(2);
-  await expect(member(page, first.id).locator(`[data-crumb="${helper.id}"]`))
-    .toHaveAttribute("aria-current", "page");
-  await expect(member(page, helper.id)).toHaveCount(0);
+  // One crumb row: ancestry stays ordered and is no longer nested in a member.
+  const ancestry = outlet(page).locator('[data-crumb-path="true"]');
+  await expect(ancestry).toHaveCount(2);
+  await expect(ancestry.nth(0)).toHaveAttribute("data-crumb", first.id);
+  await expect(ancestry.nth(1)).toHaveAttribute("data-crumb", helper.id);
+  await expect(taskCrumb(page, helper.id)).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(taskCrumb(page, first.id)).not.toHaveAttribute(
+    "aria-current",
+    "page",
+  );
   await expect(member(page, second.id)).toBeInViewport();
   await taskCrumb(page, first.id).click();
   await expect(taskCrumb(page, first.id)).toHaveAttribute(
@@ -159,7 +169,7 @@ test("sessions.task-members-crumb-control-insets", {
   const { roots } = await narrow(page, state);
   const release = await holdRun(state, roots[0].id);
   try {
-    const working = member(page, roots[0].id).getByRole("button");
+    const working = taskCrumb(page, roots[0].id);
     await expect(working.locator(".otk-status-light"))
       .toHaveAttribute("data-state", "working");
     for (const control of [working, more(page)]) {
@@ -173,9 +183,14 @@ test("sessions.task-members-crumb-control-insets", {
         }
         const gaps = await control.evaluate((el) => {
           const control = el.getBoundingClientRect();
-          const label = el.querySelector(".otk-task-member-label")!
-            .getBoundingClientRect();
-          return [label.left - control.left, control.right - label.right];
+          const content = Array.from(
+            el.children,
+            (node) => node.getBoundingClientRect(),
+          ).filter((box) => box.width > 0);
+          return [
+            Math.min(...content.map((box) => box.left)) - control.left,
+            control.right - Math.max(...content.map((box) => box.right)),
+          ];
         });
         expect(Math.abs(gaps[0] - gaps[1]), state).toBeLessThanOrEqual(1);
         expect(Math.min(...gaps), state).toBeGreaterThanOrEqual(inset - 0.5);
@@ -216,7 +231,8 @@ test("sessions.task-members-keep-working-root-visible", {
   try {
     await expect(taskCrumb(page, first.id).locator(".otk-status-light"))
       .toHaveAttribute("data-state", "working");
-    await expect(outlet(page)).toHaveCount(0);
+    await expect(outlet(page).getByRole("link")).toHaveCount(1);
+    await expect(more(page)).toHaveCount(0);
     const top = await transcriptTop(page);
     await newSessionInTask(page).click();
     await expect.poll(async () => (await storage())?.length).toBe(2);
@@ -232,7 +248,10 @@ test("sessions.task-members-keep-working-root-visible", {
     await expect(member(page, added)).toBeInViewport();
     await expect(member(page, old).locator(".otk-status-light"))
       .toHaveAttribute("data-state", "working");
-    await expect(member(page, added)).toHaveAttribute("aria-current", "true");
+    await expect(taskCrumb(page, added)).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
     expect(
       await outlet(page).locator("[data-task-member]").evaluateAll(
         (rows) => rows.map((row) => row.getAttribute("data-task-member")),
@@ -240,19 +259,19 @@ test("sessions.task-members-keep-working-root-visible", {
     ).toEqual(ids);
     await expect(outlet(page).getByRole("tab")).toHaveCount(0);
     expect(await transcriptTop(page)).toBe(top);
-    await member(page, old).getByRole("button").click();
+    await taskCrumb(page, old).click();
     await expect(page).toHaveURL(new RegExp(`${old}$`));
     await expect(taskCrumb(page, old)).toHaveAttribute("aria-current", "page");
-    await member(page, added).getByRole("button").click();
+    await taskCrumb(page, added).click();
     await expect(taskCrumb(page, added)).toHaveAttribute(
       "aria-current",
       "page",
     );
-    await member(page, old).getByRole("button").click();
-    await expect(member(page, old)).toHaveAttribute("aria-current", "true");
+    await taskCrumb(page, old).click();
+    await expect(taskCrumb(page, old)).toHaveAttribute("aria-current", "page");
     expect(await storage()).toEqual(ids);
     await page.reload();
-    await expect(member(page, old)).toHaveAttribute("aria-current", "true");
+    await expect(taskCrumb(page, old)).toHaveAttribute("aria-current", "page");
     await expect(member(page, added)).toBeInViewport();
   } finally {
     await release();

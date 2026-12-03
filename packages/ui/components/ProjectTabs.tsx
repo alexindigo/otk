@@ -8,6 +8,7 @@ import {
   exactCount,
   folderName,
   lamp,
+  observeLiveSeconds,
 } from "@otk/client";
 import "./ProjectTabs.css" with { type: "text" };
 import { location, selection } from "./selection.ts";
@@ -16,6 +17,7 @@ import SelectionContent from "./SelectionContent.tsx";
 import {
   createEffect,
   createMemo,
+  createSignal,
   createUniqueId,
   type Element,
   For,
@@ -33,18 +35,17 @@ import type {
 import {
   type ClientTabs,
   type ComposerCatalog,
+  type CrumbRowItem,
   failureValue,
   type InboxTab,
   type MergedEntry,
   type ProjectSelection,
-  sessionEvidence,
   type SessionRename,
   summaryMeter,
   type TaskActions,
-  type TaskMember,
 } from "@otk/client";
 import StatusLight from "./StatusLight.tsx";
-import { entityKey, MAX_SESSION_TITLE } from "@otk/protocol";
+import { MAX_SESSION_TITLE } from "@otk/protocol";
 import EdgeTriangle from "./EdgeTriangle.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import UsageCost from "./UsageCost.tsx";
@@ -61,11 +62,12 @@ import { createTaskControls } from "../features/task-controls.ts";
 import { countLabel } from "./tools/count.ts";
 import { contextTarget } from "./context-target.ts";
 import type { SessionContextTarget } from "../features/session-context.ts";
-import TaskTrail from "./TaskTrail.tsx";
-import TaskMembers from "./TaskMembers.tsx";
+import CrumbRow from "./CrumbRow.tsx";
+import type { CrumbActions, CrumbItem } from "./Crumb.tsx";
+import { bindCrumbItem, currentCrumbRetry } from "./crumb-coordinator.ts";
 import ProjectChip from "./ProjectChip.tsx";
 import { orderInteraction } from "./order-interaction.ts";
-import ChromeMeta, { MetaItem, metaList, MetaRow } from "./ChromeMeta.tsx";
+import ChromeMeta, { MetaItem, MetaRow } from "./ChromeMeta.tsx";
 import TaskPicker, {
   ADD_TO_TASK,
   AddToTaskIcon,
@@ -341,7 +343,6 @@ export default function ProjectTabs(props: {
   });
   const taskTabs = createMemo(() => props.model.taskTabs());
   const discovered = createMemo(() => props.model.discovered());
-  const trail = createMemo(() => props.model.trail());
   const discoveredSelected = () =>
     props.model.state.selected?.kind === "discovered";
   const separateTitle = createMemo(() => {
@@ -353,7 +354,9 @@ export default function ProjectTabs(props: {
       : undefined;
     // The open session's title belongs to the trail's last crumb; a
     // separate label is only for an open session outside the trail.
-    if (id && trail().crumbs.some((crumb) => crumb.id === id)) return undefined;
+    if (id && taskNavigation().crumbs.some((crumb) => crumb.key === id)) {
+      return undefined;
+    }
     return current && model.selectedTitle() !== current ? current : undefined;
   });
   const activeTabKey = createMemo(() =>
@@ -389,14 +392,41 @@ export default function ProjectTabs(props: {
       unshown: "The requested session did not open. Your input was kept.",
       recovery: "Resolve unsaved input and open the session again",
     });
-  const openMember = (row: TaskMember) => {
-    if (row.waiting?.kind !== "pending") return openCrumb(row.id);
+  const openMember = (row: CrumbItem) => {
+    if (!("waiting" in row)) return openCrumb(row.sessionID);
     return commands.control("session.open-pending", row.waiting.creation, {
       target: { label: row.title },
       shown: () => true,
       unshown: "The pending session did not open.",
       recovery: "Return to the task or project with the pending session",
     });
+  };
+  const [now, setNow] = createSignal(Date.now());
+  createEffect(
+    () =>
+      taskNavigation().crumbs.some((item) =>
+        currentCrumbRetry(item)?.next !== undefined
+      ),
+    (active) => {
+      if (active) onCleanup(observeLiveSeconds(setNow));
+    },
+  );
+  const crumbFace = (row: CrumbRowItem) =>
+    bindCrumbItem(row, props.project.directory, props.rename, now);
+  const crumbItems = createMemo(() => taskNavigation().crumbs.map(crumbFace));
+  const crumbActions: CrumbActions & {
+    onVisible(keys: readonly string[]): readonly CrumbItem[];
+  } = {
+    onVisible: (keys) => taskNavigation().visibleCrumbs(keys).map(crumbFace),
+    onOpen: openMember,
+    onRename: {
+      onEdit: (value) => props.rename?.edit(value),
+      onCancel: () => props.rename?.cancel(),
+      onCommit: (value, trigger) => props.rename?.commit(value, trigger),
+    },
+    onMenu: (item) => contextTarget(() => sessionTarget(item().key)),
+    onFocus: (item, control) =>
+      selectionFocus("crumb", () => item().current, control),
   };
   const meter = createMemo(() => summaryMeter(props.entry, props.catalog));
   const cost = () => sessionSummary(props.entry)?.cost ?? undefined;
@@ -408,22 +438,6 @@ export default function ProjectTabs(props: {
       undefined,
       `${exactCount(meter().tokens!)} of ${exactCount(meter().limit!)}`,
     );
-  const currentTrail = () => (
-    <TaskTrail
-      model={trail()}
-      selected={props.model.state.sessionID}
-      sidecarId={props.project.sidecarId}
-      title={props.model.sessionTitle}
-      tooltip={(id) => metaList([title(id), props.project.directory])}
-      retry={(id) =>
-        sessionEvidence(props.model.entities(), entityKey("session", id))
-          ?.retry}
-      target={sessionTarget}
-      openAction={openCrumb}
-      rename={props.rename}
-      feedbackID={crumbFeedbackID}
-    />
-  );
   return (
     <section
       ref={orderInput}
@@ -678,19 +692,12 @@ export default function ProjectTabs(props: {
               <ChevronIcon />
             </Show>
           </Show>
-          <Show when={taskNavigation().task} fallback={currentTrail()}>
-            {(task) => (
-              <TaskMembers
-                task={task().name}
-                members={taskNavigation().members}
-                selected={taskNavigation().selected}
-                openAction={openMember}
-                target={sessionTarget}
-                current={currentTrail}
-                nested={trail().crumbs.length > 1}
-              />
-            )}
-          </Show>
+          <CrumbRow
+            items={crumbItems()}
+            actions={crumbActions}
+            task={taskNavigation().task?.name ?? "this project"}
+            feedbackID={crumbFeedbackID}
+          />
         </nav>
         <Show when={meter().tokens !== undefined || shownCost() !== undefined}>
           <MetaRow whole intrinsic class="otk-context-fit">
@@ -772,10 +779,10 @@ export default function ProjectTabs(props: {
           ((props.rename.state.invalid &&
             props.rename.state.editing?.origin === "tab" &&
             props.rename.state.editing.sidecarId === props.project.sidecarId) ||
-            trail().crumbs.some((crumb) =>
+            taskNavigation().crumbs.some((crumb) =>
               props.rename?.matches({
                 sidecarId: props.project.sidecarId,
-                sessionID: crumb.id,
+                sessionID: crumb.key,
               }, "chip")
             ))}
       >

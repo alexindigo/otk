@@ -176,12 +176,15 @@ test("sessions.execution-pending-does-not-hide-an-explicit-selection", {
     exact: true,
   });
   const pending = page.locator("[data-task-member][data-execution-waiting]");
-  const selected = page.locator(`[data-task-member="${other.id}"]`);
+  // D107: a session crumb navigates; only the pending creation is a button.
+  const selected = page.locator(`[data-task-member="${other.id}"]`).getByRole(
+    "link",
+  );
   const realPane = page.getByRole("region", { name: "Session", exact: true });
   await expect(waiting.getByText(/^Starting the .* container/)).toBeVisible();
   await expect(pending).toHaveAttribute("aria-current", "true");
-  await selected.getByRole("button").click();
-  await expect(selected).toHaveAttribute("aria-current", "true");
+  await selected.click();
+  await expect(selected).toHaveAttribute("aria-current", "page");
   await expect(realPane).toBeVisible();
   await expect(waiting).toHaveCount(0);
   await expect(pending).toBeVisible();
@@ -192,8 +195,8 @@ test("sessions.execution-pending-does-not-hide-an-explicit-selection", {
   await expect(waiting.getByRole("button", { name: "Cancel", exact: true }))
     .toBeVisible();
   await expect(pending).toHaveAttribute("aria-current", "true");
-  await selected.getByRole("button").click();
-  await expect(selected).toHaveAttribute("aria-current", "true");
+  await selected.click();
+  await expect(selected).toHaveAttribute("aria-current", "page");
   const replies = () =>
     stream.held.filter(({ request }) =>
       request?.method === "tasks.createSession"
@@ -201,7 +204,7 @@ test("sessions.execution-pending-does-not-hide-an-explicit-selection", {
   await expect.poll(() => replies().length).toBeGreaterThan(0);
   for (const reply of replies()) reply.deliver();
   await expect(pending).toHaveAttribute("data-execution-waiting", "failed");
-  await expect(selected).toHaveAttribute("aria-current", "true");
+  await expect(selected).toHaveAttribute("aria-current", "page");
   await expect(realPane).toBeVisible();
 
   await pending.getByRole("button", { name: "New session", exact: true })
@@ -210,6 +213,6 @@ test("sessions.execution-pending-does-not-hide-an-explicit-selection", {
     .toBeVisible();
   await waiting.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(pending).toHaveCount(0);
-  await expect(selected).toHaveAttribute("aria-current", "true");
+  await expect(selected).toHaveAttribute("aria-current", "page");
   await expect(realPane).toBeVisible();
 });

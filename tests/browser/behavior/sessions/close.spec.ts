@@ -211,7 +211,7 @@ test("sessions.background-task-member-close-retains-membership", {
   await openSession(state, page, current);
   await sessionContext(
     page,
-    `[data-task-member="${background}"] button`,
+    `[data-crumb="${background}"]`,
     "session.close",
   );
   await expect(taskCrumb(page, current)).toHaveAttribute(

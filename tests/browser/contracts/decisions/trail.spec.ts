@@ -111,7 +111,11 @@ for (
         scope.locator("[data-crumb]").evaluateAll((nodes) =>
           nodes.map((node) => node.getAttribute("data-crumb"))
         );
-      const ids = () => crumbIDs(trail);
+      // One crumb row: distinguish D67's active path from all retained Opens.
+      const ids = () =>
+        trail.locator('[data-crumb-path="true"]').evaluateAll((nodes) =>
+          nodes.map((node) => node.getAttribute("data-crumb"))
+        );
       const openedIDs = [
         child,
         "tstv1-trail-blocked",

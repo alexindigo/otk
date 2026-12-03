@@ -39,11 +39,9 @@ const taskSessions = (page: Page) =>
     name: "Task sessions",
     exact: true,
   });
-/** D67 measures ancestry inside the selected member, not the T2 outer lane. */
+/** D67 measures the active path in the shared crumb lane (one-crumb-row). */
 export const taskAncestry = (page: Page, current: Locator) =>
-  taskSessions(page).getByRole("listitem").filter({ has: current }).locator(
-    ".otk-trail",
-  );
+  taskSessions(page).locator(".otk-trail").filter({ has: current });
 
 export const crumbContextMeter = (page: Page) =>
   crumbRow(page).locator("output.otk-context-meter");
@@ -58,7 +56,9 @@ export async function assertCrumbGeometry(page: Page, current: string) {
   const g = await row.evaluate((row, { action, current, ancestry, nav }) => {
     const r = row.getBoundingClientRect(),
       trail = ancestry,
-      chips = Array.from(trail.querySelectorAll<HTMLElement>("[data-crumb]"))
+      chips = Array.from(
+        trail.querySelectorAll<HTMLElement>('[data-crumb-path="true"]'),
+      )
         .filter((el) =>
           el.getBoundingClientRect().width &&
           getComputedStyle(el).visibility !== "hidden"
