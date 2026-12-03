@@ -19,6 +19,8 @@ import { type Feedback, RequestFailure } from "./failures.ts";
 import { actionFeedback, errorFeedback } from "./failure-features.ts";
 import type { RequestOptions } from "./requests.ts";
 import type { QuestionResponse, Rpc } from "./rpc.ts";
+import { createQuestionForm, type QuestionForm } from "./question-form.ts";
+import type { StateFactory } from "./state.ts";
 
 export type RequestKind = "permission" | "question" | "form";
 export type RequestResponseAction =
@@ -36,7 +38,11 @@ export type RequestResponse =
   );
 export type RequestReply =
   | { kind: "permission"; input: PermissionReply }
-  | { kind: "question"; input: { requestID: string; answers?: string[][] } }
+  | {
+    kind: "question";
+    input: { requestID: string; answers?: string[][] };
+    keepText?(text: readonly string[]): void;
+  }
   | { kind: "form"; requestID: string; answer: FormAnswer }
   | { kind: "form"; requestID: string; message?: string };
 export function requestRefusal(
@@ -780,6 +786,13 @@ export class RequestLifetimes {
     if (reply.kind === "question") {
       const requestID = reply.input.requestID;
       const answers = reply.input.answers?.map((items) => [...items]);
+      const dismiss = async () => {
+        const request = this.get("question", requestID)?.question;
+        if (request && reply.keepText) {
+          this.questionForm(request).moveOwnAnswers(reply.keepText);
+        }
+        return await rpc.call("question.reject", { requestID }, options);
+      };
       return this.respond(
         "question",
         requestID,
@@ -788,7 +801,7 @@ export class RequestLifetimes {
           admit(() =>
             answers
               ? rpc.call("question.reply", { requestID, answers }, options)
-              : rpc.call("question.reject", { requestID }, options)
+              : dismiss()
           ),
         answers,
       );
@@ -811,6 +824,17 @@ export class RequestLifetimes {
       () =>
         admit(() => rpc.call("form.cancel", { requestID, message }, options)),
     );
+  }
+  #questionModels = new WeakMap<RequestLifetime, QuestionForm>();
+  questionForm(request: QuestionRequest, factory?: StateFactory): QuestionForm {
+    const row = this.get("question", request.id);
+    if (!row) return createQuestionForm(request, factory, this);
+    let form = this.#questionModels.get(row);
+    if (!form) {
+      form = createQuestionForm(request, factory, this);
+      this.#questionModels.set(row, form);
+    }
+    return form;
   }
   questionResponse(id: string): QuestionResponse | undefined {
     const response = this.get("question", id)?.response;

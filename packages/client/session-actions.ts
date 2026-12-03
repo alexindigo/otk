@@ -175,6 +175,7 @@ export function createSessionActions(o: {
   ): Promise<
     { accepted: boolean; recovery?: import("./drafts.ts").DraftRecovery }
   >;
+  keepQuestionText?(target: Selection, text: readonly string[]): void;
   revertReady?(target: Selection): Promise<void> | undefined;
   branchHistory?:
     & Pick<BranchHistory, "prepare" | "beforeCommit" | "restored">
@@ -1232,17 +1233,27 @@ export function createSessionActions(o: {
       const { attention } = resources.sidecars.connection(target.sidecarId);
       const asking = attention.get("question", input.requestID)?.sessionID ??
         target.sessionID;
-      await attention.dispatch({ kind: "question", input }, rpc, {
-        owner: target.sessionID,
-        presentation: "feature-owned",
-        facts: {
-          target: {
-            sidecarId: target.sidecarId,
-            sessionID: asking,
-            label: resources.entry(target.sidecarId, asking)?.title,
+      await attention.dispatch(
+        {
+          kind: "question",
+          input,
+          keepText: o.keepQuestionText &&
+            ((text) => o.keepQuestionText!(target, text)),
+        },
+        rpc,
+        {
+          owner: target.sessionID,
+          presentation: "feature-owned",
+          facts: {
+            target: {
+              sidecarId: target.sidecarId,
+              sessionID: asking,
+              label: resources.entry(target.sidecarId, asking)?.title,
+            },
           },
         },
-      }, (send) => act(target, send));
+        (send) => act(target, send),
+      );
     },
     location(target, id) {
       const value = resources.entry(target.sidecarId, id);

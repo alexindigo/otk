@@ -382,7 +382,7 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
         await expect(row(child.id)).toContainText("P 1");
         await fitInlinePanel(page, 280);
         await page.locator(".otk-permission-dock").getByRole("button", {
-          name: "Dismiss locally",
+          name: "Hide",
         }).click();
         await page.mouse.move(0, 0);
         await matrix(state, page, "right");

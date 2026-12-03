@@ -580,6 +580,8 @@ export function createShellState(
     promptCommitted: o.promptCommitted,
     reportOperation: o.reportOperation,
     sendNotice: o.sendNotice,
+    keepQuestionText: (target, text) =>
+      drafts.appendText(sessionKey(target.sidecarId, target.sessionID), text),
     resources,
     session,
     current,
