@@ -13,6 +13,7 @@ import {
   isAssignedTaskRoot,
   isDiscoveredRoot,
   isSessionID,
+  randomID,
 } from "@otk/protocol";
 import { sessionEvidence, sessionRunning } from "./entity-state.ts";
 import type { ComposerMode, SessionActivity } from "./primary-action.ts";
@@ -234,7 +235,7 @@ export function createSessionActions(o: {
     let recovery: import("./drafts.ts").DraftRecovery | undefined;
     if (o.recallRecords && o.prompts) {
       let confirmed = false;
-      async function removeAndVerify(): Promise<RecallVerdict> {
+      const removeAndVerify = async function (): Promise<RecallVerdict> {
         confirmed = await remove();
         if (!confirmed) return "forwarded";
         const removed = new Map<string, string>();
@@ -248,7 +249,7 @@ export function createSessionActions(o: {
           removed.set(messageID, status.afterRecall);
         }
         return { removed };
-      }
+      };
       await o.recallRecords(
         sessionKey(target.sidecarId, target.sessionID),
         prompts,
@@ -712,7 +713,7 @@ export function createSessionActions(o: {
             throw new RequestFailure({
               code: "attachment.unavailable",
               retry: "none",
-              diagnosticID: crypto.randomUUID(),
+              diagnosticID: randomID(),
               facts: {
                 reason:
                   "Attachment unavailable. Edit the prompt to attach it again.",

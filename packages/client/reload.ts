@@ -55,6 +55,8 @@ export type ReloadFile = {
 export interface ReloadFiles {
   lookup(part: { name: string; mime: string; dataBase64: string }): ReloadFile;
   load(files: readonly ReloadFile[]): Promise<void>;
+  /** Only reclaim loaded attachments after every referencing owner restores. */
+  restored?(): void;
   read(file: ReloadFile): string | undefined;
   flush(): Promise<void>;
   retained(): boolean;
@@ -246,12 +248,16 @@ export function createReload(options: {
     register(key, owner);
   }
   const ready = options.files?.load(refs).then(() => {
-    if (!hydrating) return;
-    if (encoded) {
-      pending = new Map(decode(encoded, options.files) as [string, unknown][]);
+    if (hydrating) {
+      if (encoded) {
+        pending = new Map(
+          decode(encoded, options.files) as [string, unknown][],
+        );
+      }
+      hydrating = false;
+      for (const [key, owner] of owners) restore(key, owner);
     }
-    hydrating = false;
-    for (const [key, owner] of owners) restore(key, owner);
+    if (!unreadable) options.files?.restored?.();
   }, (cause) => {
     hydrating = false;
     unreadable = true;

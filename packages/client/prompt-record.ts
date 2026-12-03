@@ -28,6 +28,39 @@ export type RecallVerdict = "removed" | "forwarded" | {
   removed: ReadonlyMap<string, string>;
 };
 
+export interface PromptRecords {
+  draft(session: string): LocalPromptRecord | undefined;
+  bubbles(session: string): LocalPromptRecord[];
+  restore(saved: readonly PromptRecord[]): void;
+  snapshot(): PromptRecord[];
+  updateDraft(session: string, content: Draft, retain: boolean): void;
+  send(messageID: string): boolean;
+  submit(
+    messageID: string,
+    enqueue: (
+      row: LocalPromptRecord,
+      dispatched: () => void,
+    ) => Promise<boolean>,
+  ): Promise<boolean>;
+  failSend(messageID: string, reason: string): void;
+  receipt(messageID: string): boolean;
+  reconcile(
+    messageID: string,
+    lookup: (row: LocalPromptRecord) => Promise<boolean>,
+  ): Promise<void>;
+  edit(ids: string | readonly string[]): string | undefined;
+  recall(
+    source: readonly LocalPromptRecord[],
+    remove: () => Promise<RecallVerdict>,
+  ): Promise<void>;
+  resumeRecall(
+    messageID: string,
+    lookup: () => Promise<RecallStatus | RecallVerdict>,
+    remove: () => Promise<RecallVerdict>,
+  ): Promise<void>;
+  get(messageID: string): PromptRecord | undefined;
+}
+
 /** All members of one transition (including a multi-prompt merge) share a write. */
 export const promptRecordInputs = {
   split(value: unknown): ReadonlyMap<string, unknown> {
@@ -94,7 +127,7 @@ export function sendingPrompt(
 export function createPromptRecords(options: {
   save(records: readonly PromptRecord[]): void;
   publish(): void;
-}) {
+}): PromptRecords {
   let records = new Map<string, PromptRecord>();
 
   function commit(next: Map<string, PromptRecord>): void {

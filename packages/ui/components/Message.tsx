@@ -12,7 +12,7 @@ import {
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ReplyRunStatus from "./ReplyRunStatus.tsx";
-import ComposerNotice, { ComposerNoticeRow } from "./ComposerNotice.tsx";
+import NoticeFrame, { NoticeRow } from "./NoticeFrame.tsx";
 import { ActivityIcon } from "./ChromeIcons.tsx";
 import { createMemo, For, onSettled, Show } from "solid-js";
 import {
@@ -417,15 +417,15 @@ export default function Message(
         </Show>
         <Show when={!props.readOnly && props.delivery?.consent}>
           {(notice) => (
-            <ComposerNotice>
-              <ComposerNoticeRow
+            <NoticeFrame>
+              <NoticeRow
                 icon={ActivityIcon}
                 role="status"
                 actions={notice().actions}
               >
                 {notice().text}
-              </ComposerNoticeRow>
-            </ComposerNotice>
+              </NoticeRow>
+            </NoticeFrame>
           )}
         </Show>
         <Show

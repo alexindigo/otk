@@ -38,6 +38,7 @@ export interface SavedBranchRepository {
     drafts: readonly unknown[],
     signal: AbortSignal,
     restoredIDs?: string[],
+    stage?: string,
   ): Promise<SavedBranchSummary>;
   addDraft(id: string, draft: unknown): Promise<boolean>;
   summary(id: string): Promise<SavedBranchSummary | null>;
@@ -153,6 +154,7 @@ export function createSavedBranchRepository(
       drafts: readonly unknown[],
       signal: AbortSignal,
       restoredIDs?: string[],
+      stage?: string,
     ) {
       const ref = { profile: profile(server), id };
       try {
@@ -162,6 +164,7 @@ export function createSavedBranchRepository(
           boundary,
           created,
           restoredIDs,
+          stage,
         }, { signal });
         for (const [ordinal, draft] of drafts.entries()) {
           await transfer(

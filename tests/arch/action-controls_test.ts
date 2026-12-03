@@ -161,7 +161,7 @@ export function actionControls(path: string, text: string): number[] {
 const PENDING: Record<string, number> = {
   "packages/ui/components/ChoiceFrame.tsx": 2,
   "packages/ui/components/CommandMenu.tsx": 1,
-  "packages/ui/components/ComposerNotice.tsx": 1,
+  "packages/ui/components/NoticeFrame.tsx": 1,
   "packages/ui/components/DeletedSession.tsx": 2,
   "packages/ui/components/EdgeTriangle.tsx": 1,
   "packages/ui/components/FailureContent.tsx": 2,
