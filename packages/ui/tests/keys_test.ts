@@ -9,6 +9,7 @@ import {
 } from "../keyboard/keys.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
 import { commandHints } from "../keyboard/command-hints.ts";
+import { bindNewSessionShortcut } from "../shell/commands/sessions.ts";
 import { CommandHub } from "@otk/client";
 import { createRoot } from "solid-js";
 const ev = (
@@ -22,6 +23,62 @@ const ev = (
   metaKey: !!mods.meta,
 });
 const make = () => makeKeymap({ describe: (id) => id, request: () => true });
+Deno.test("New Session dispatches its configured chord from the composer", () => {
+  const commands: string[] = [];
+  const km = makeKeymap({
+    describe: (id) => id,
+    request(binding) {
+      commands.push(binding.command);
+      return true;
+    },
+  });
+  bindNewSessionShortcut(km);
+  assertEquals(km.keys("session.new"), [""]);
+  km.setKeymap({ "session.new": "Ctrl+Alt+N" });
+  const target = Object.assign(new EventTarget(), {
+    closest: (selector: string) =>
+      selector.includes("[role=textbox]") ? {} : null,
+  });
+  let prevented = false;
+  assert(km.dispatch({
+    ...ev("n", { ctrl: true, alt: true }),
+    target,
+    getModifierState: () => false,
+    preventDefault: () => prevented = true,
+  }));
+  assert(prevented);
+  assertEquals(commands, ["session.new"]);
+});
+
+Deno.test("a composer shortcut does not consume AltGr text input", () => {
+  const km = makeKeymap({
+    describe: (id) => id,
+    request: () => {
+      throw new Error("AltGr must not call a command");
+    },
+  });
+  km.bind({
+    id: "opted-in",
+    command: "example",
+    key: "Ctrl+Alt+N",
+    inPrompt: true,
+  });
+  const target = Object.assign(new EventTarget(), {
+    closest: (selector: string) =>
+      selector.includes("[role=textbox]") ? {} : null,
+  });
+  assert(
+    !km.dispatch({
+      ...ev("n", { ctrl: true, alt: true }),
+      target,
+      getModifierState: (modifier: string) => modifier === "AltGraph",
+      preventDefault: () => {
+        throw new Error("AltGr must not be prevented");
+      },
+    }),
+  );
+});
+
 Deno.test("keys port: bare letters ignore Shift and require no Ctrl/Alt/Meta", () => {
   assert(bindingMatches("h", ev("h")));
   assert(bindingMatches("h", ev("H", { shift: true })));

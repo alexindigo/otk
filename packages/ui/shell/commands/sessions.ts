@@ -6,6 +6,17 @@ import type {
   Selection,
 } from "@otk/client";
 import type { SessionContextTarget } from "../../features/session-context.ts";
+import type { Keymap } from "../../keyboard/keys.ts";
+
+export function bindNewSessionShortcut(keymap: Keymap): () => void {
+  return keymap.bind({
+    id: "session.new",
+    command: "session.new",
+    key: "",
+    inPrompt: true,
+  });
+}
+
 /** Navigation feature owns the command contracts; the consumer owns the guards. */
 export function registerSessionCommands(commands: CommandHub, actions: {
   available(input?: { sidecarId: string; directory: string }): boolean;
