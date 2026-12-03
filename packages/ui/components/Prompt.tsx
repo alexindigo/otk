@@ -217,7 +217,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
   const performSend = async (
     draft: PromptProps["value"],
     activation: string,
-    source: ComposerSource,
+    delivery: "queue" | "steer",
   ) => {
     const capture = props.captureSend?.(draft);
     const draftSend = capture && { ...capture, activation };
@@ -237,7 +237,7 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
         draft.mode,
         selection,
         draftSend,
-        source === "steer" ? "steer" : "queue",
+        delivery,
       );
     }
     for (const feature of features) {
@@ -287,7 +287,6 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
     if (unavailable) primary.cancelEnter();
   });
   const primaryState = createMemo(bindPrimaryAction(primary));
-  const delivery = () => primaryState().delivery;
   const refusal = () => {
     const last = lastRefusal();
     if (!last) return;
@@ -536,7 +535,10 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             return collapsed();
           },
           get stop() {
-            return primaryState().mode === "stop";
+            return primaryState().stop;
+          },
+          get showStop() {
+            return !collapsed() && primaryState().showStop;
           },
           get armed() {
             return !collapsed() && armed();
@@ -545,39 +547,31 @@ export default function Prompt(props: PromptProps): import("solid-js").Element {
             return collapsed() ? undefined : progress();
           },
           get tooltip() {
-            return collapsed()
-              ? "Child conversation - open the composer to send a message here."
-              : armed()
-              ? submitTitle()
-              : primaryState().mode === "stop"
-              ? [
-                ports.commands.metadata("session.interrupt")?.description,
-                hints.keys("session.interrupt") &&
-                `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
-              ].filter(Boolean).join(" ")
+            if (collapsed()) {
+              return "Child conversation - open the composer to send a message here.";
+            }
+            const hint = primaryState().sendHint;
+            const key = hints.keys("prompt.submit");
+            return hint
+              ? [hint, key && `Press ${key} to queue.`].filter(Boolean).join(
+                " ",
+              )
               : hints.tooltip("prompt.submit");
           },
-          get description() {
-            return collapsed() ? undefined : [
-              refusal() !== primaryState().reason ? refusal() : undefined,
-              delivery()?.queueHint,
-            ].filter(Boolean).join(". ");
+          get stopTooltip() {
+            return armed() ? submitTitle() : [
+              ports.commands.metadata("session.interrupt")?.description,
+              hints.keys("session.interrupt") &&
+              `Press ${hints.keys("session.interrupt")} twice to interrupt.`,
+            ].filter(Boolean).join(" ");
           },
-          get steer() {
-            const steer = delivery()?.steer;
-            if (!steer?.visible) return;
-            return {
-              action: {
-                subscribe: primary.subscribe,
-                availability: () => delivery()!.steer,
-                async run() {
-                  await activate("steer");
-                  return { kind: "shown" as const };
-                },
-              },
-              label: steer.label,
-              tooltip: steer.tooltip,
-            };
+          get description() {
+            return collapsed() || refusal() === primaryState().reason
+              ? undefined
+              : refusal();
+          },
+          onStop: () => {
+            void activate("interrupt");
           },
           onInvoke: () => {
             if (props.suspended) return;

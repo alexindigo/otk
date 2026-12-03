@@ -88,7 +88,11 @@ test("composer.attachment-picker-first-click-through-toolbar-refit", {
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
       });
       const hit = document.elementFromPoint(x, y);
-      return { hit: el.contains(hit), box: el.getBoundingClientRect().toJSON(), target: hit?.outerHTML.slice(0, 300) };
+      return {
+        hit: el.contains(hit),
+        box: el.getBoundingClientRect().toJSON(),
+        target: hit?.outerHTML.slice(0, 300),
+      };
     }, { x, y }),
   ).toMatchObject({ hit: true });
 

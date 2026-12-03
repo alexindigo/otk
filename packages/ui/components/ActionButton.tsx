@@ -36,11 +36,14 @@ export default function ActionButton(props: {
   ref?(element: HTMLElement): void;
   selection?: ReturnType<typeof selection>;
   location?: ReturnType<typeof location>;
+  "data-action"?: string;
   attributes?: {
     [attribute: `data-${string}`]: string | number | undefined;
   };
   pendingLabel?: string;
   busy?: boolean;
+  /** Keep unavailable controls focusable and show owner-managed status in help. */
+  status?: "owner-tooltip";
   unoffered?: Element;
   children: Element;
   onShown?(): void;
@@ -73,12 +76,18 @@ export default function ActionButton(props: {
     const value = availability();
     return value.available ? undefined : value;
   };
+  const ownerStatus = () => props.status === "owner-tooltip";
   const busy = () => pending() || !!props.busy;
   // Reject repeated activation without blurring the invoking control while
   // the action opens a panel or dialog that needs to remember focus.
-  const unavailableOrBusy = () => !!props.busy || !availability().available;
+  const unavailableOrBusy = () =>
+    (!ownerStatus() && !!props.busy) || !availability().available;
   const disabled = () => pending() || unavailableOrBusy();
-  const described = () => !props.onFeedback && (!!unavailable() || busy());
+  const disablesNatively = () =>
+    !ownerStatus() && !props.focusableUnavailable && !props.inline &&
+    props.href === undefined;
+  const described = () =>
+    !ownerStatus() && !props.onFeedback && (!!unavailable() || busy());
   const activate = (event: MouseEvent | KeyboardEvent) => {
     if (disabled()) {
       event.preventDefault();
@@ -97,17 +106,21 @@ export default function ActionButton(props: {
       event.currentTarget.focus({ preventScroll: true });
     }
     event.stopPropagation();
-    setPending(true);
+    const trackPending = !ownerStatus();
+    if (trackPending) setPending(true);
     const action = props.hitAction?.(event);
     const result = action ? action.run() : props.action.run();
     void result.then((result) => {
       if (result.kind === "shown") props.onShown?.();
       else if (props.onFeedback) props.onFeedback(result);
       else report(result.feedback);
-    }, report).finally(() => setPending(false));
+    }, report).finally(() => {
+      if (trackPending) setPending(false);
+    });
   };
   const native = nativeAttributes(() => ({
     ...props.attributes,
+    "data-action": props["data-action"] ?? props.attributes?.["data-action"],
     ...props.selection,
     ...props.location,
     class: props.location?.class ?? props.selection?.class ?? props.class,
@@ -138,22 +151,20 @@ export default function ActionButton(props: {
         tabindex={props.tabindex ?? (props.inline ? 0 : undefined)}
         data-inline-action={props.inline ? "true" : undefined}
         aria-haspopup={props.inline?.popup}
-        {...tooltip(help())}
+        {...tooltip(
+          ownerStatus()
+            ? [help(), unavailable()?.reason].filter(Boolean).join(" ")
+            : help(),
+        )}
         ref={(element: HTMLElement) => {
           native.ref(element);
           props.ref?.(element);
         }}
         {...native.attributes}
         aria-label={props.label}
-        disabled={!props.focusableUnavailable && !props.inline &&
-            props.href === undefined
-          ? unavailableOrBusy()
-          : undefined}
-        aria-disabled={(props.focusableUnavailable || props.inline ||
-            props.href !== undefined ||
-            pending()) &&
-            disabled()
-          ? "true"
+        disabled={disablesNatively() ? unavailableOrBusy() : undefined}
+        aria-disabled={!disablesNatively() || pending()
+          ? disabled() ? "true" : ownerStatus() ? "false" : undefined
           : undefined}
         aria-busy={busy() ? "true" : "false"}
         aria-describedby={[
