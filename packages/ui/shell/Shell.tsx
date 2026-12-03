@@ -211,7 +211,7 @@ export default function Shell(
     fail: (cause) => navigation.fail(cause),
   });
   const settings = () => navigation.state.settings;
-  const pendingCreation = () => navigation.taskNavigation.current().pending;
+  const pane = createMemo(navigation.pane);
   const project = () => navigation.state.project;
   // Resolve the active model at the shell boundary rather than re-running
   // project identity lookup for every tab, crumb and status-light binding.
@@ -1183,17 +1183,17 @@ export default function Shell(
                             )}
                           </Show>
                           <Show
-                            when={!destinationLoad() && pendingCreation()?.id}
+                            when={pane().waiting?.id}
                             keyed
                           >
                             {(id) => {
                               // The composer ports can run during teardown.
                               // Their identity outlives this selection read.
-                              const initial = pendingCreation()!;
+                              const initial = pane().waiting!;
                               const { sidecarId, directory } = initial.target;
                               const key = sessionKey(sidecarId, id);
                               const pending = () => {
-                                const current = pendingCreation();
+                                const current = pane().waiting;
                                 return current?.id === id ? current : initial;
                               };
                               const unavailable = (): Promise<never> =>
@@ -1220,7 +1220,7 @@ export default function Shell(
                                           }),
                                           subscribe: () => () => {},
                                           run: () => {
-                                            navigation.cancelCreation();
+                                            navigation.cancelCreation(initial);
                                             return Promise.resolve({
                                               kind: "shown",
                                             });
@@ -1232,7 +1232,7 @@ export default function Shell(
                                           }),
                                           subscribe: () => () => {},
                                           run: () => {
-                                            navigation.retryCreation();
+                                            navigation.retryCreation(initial);
                                             return Promise.resolve({
                                               kind: "shown",
                                             });
@@ -1311,18 +1311,13 @@ export default function Shell(
                             )}
                           </Show>
                           <Show
-                            when={!destinationLoad() && !pendingCreation() &&
-                              session.state.selection}
+                            when={pane().session}
                             keyed
                             fallback={
                               <Show
-                                when={!destinationLoad() &&
-                                  !pendingCreation() && project()}
+                                when={pane().project}
                                 fallback={
-                                  <Show
-                                    when={!destinationLoad() &&
-                                      !pendingCreation()}
-                                  >
+                                  <Show when={pane().welcome}>
                                     <div class="otk-welcome">
                                       <PaneState>
                                         <PaneHero

@@ -137,6 +137,8 @@ export interface ShellView {
   finish: number;
   runID?: string;
 }
+type WaitingIdentity = Pick<PendingTaskMember, "id" | "target">;
+
 export interface ShellNavigation {
   state: ShellNavigationState;
   taskNavigation: TaskNavigation;
@@ -149,6 +151,12 @@ export interface ShellNavigation {
     | import("./collection-state.ts").CollectionState
     | "unavailable";
   destinationLoad(): ShellNavigationState["destinationLoad"];
+  pane(): {
+    waiting?: PendingTaskMember;
+    session?: Selection;
+    project?: ProjectSelection;
+    welcome?: true;
+  };
   retryDestination(): void;
   subscribe(listener: (state: ShellNavigationState) => void): () => void;
   navigate(selection: Selection): boolean;
@@ -173,8 +181,8 @@ export interface ShellNavigation {
   dispatchCreate(intent: CreateSessionIntent): Promise<void>;
   canOpenPendingCreation(target?: PendingCreationTarget): boolean;
   openPendingCreation(target: PendingCreationTarget): boolean;
-  retryCreation(): void;
-  cancelCreation(): void;
+  retryCreation(waiting?: WaitingIdentity): void;
+  cancelCreation(waiting?: WaitingIdentity): void;
   createOffer(): { intent: CreateSessionIntent; label: string } | undefined;
   showSettings(): void;
   closeSettings(): void;
@@ -244,8 +252,9 @@ export function createShellNavigation(o: {
     at: number;
     connection?: number;
   } | undefined;
-  const advanceIntent = (): number => {
+  const advanceIntent = (keepWaiting = false): number => {
     const at = ++revision;
+    if (!keepWaiting) taskNavigation.selectWaiting();
     behindSettings = undefined;
     if (pendingRoute) {
       pendingRoute.completion.resolve(false);
@@ -1117,7 +1126,7 @@ export function createShellNavigation(o: {
         at: intent,
       };
       creations.set(key, pending);
-      await runWaiting(pending);
+      await runWaiting(pending, true);
       return;
     }
     try {
@@ -1143,12 +1152,14 @@ export function createShellNavigation(o: {
       } else if (intent === revision) fail(error);
     }
   };
-  const activeCreation = () => {
-    const row = taskNavigation.current().pending;
-    return row && creations.get(pendingCreationKey(row.target));
+  const activeCreation = (
+    row: WaitingIdentity | undefined = taskNavigation.current().pending,
+  ) => {
+    if (!row) return;
+    const pending = creations.get(pendingCreationKey(row.target));
+    return pending?.row.id === row.id ? pending : undefined;
   };
-  const cancelCreation = (pending = activeCreation()) => {
-    if (!pending) return;
+  const cancelCreation = (pending: PendingCreation) => {
     const { target } = pending.row;
     creations.delete(pendingCreationKey(target));
     pending.controller?.abort();
@@ -1161,7 +1172,7 @@ export function createShellNavigation(o: {
     const pending = identity && creations.get(identity.creationKey);
     const row = pending?.row;
     if (
-      !identity || !pending || row?.phase !== "failed" ||
+      !identity || !pending || !row ||
       row.id !== identity.pendingID ||
       row.target.sidecarId !== identity.sidecarId ||
       !resources.server(identity.sidecarId)
@@ -1177,15 +1188,22 @@ export function createShellNavigation(o: {
     const location = pendingLocation(identity);
     if (!location) return false;
     const { pending, target } = location;
-    if (taskNavigation.current().pending?.id !== identity.pendingID) {
+    const follow = taskNavigation.follow();
+    if (
+      !follow || follow.kind === "discovered" ||
+      pendingCreationKey(follow) !== identity.creationKey
+    ) {
       if (!projectPage(presentation(target))) return false;
       taskNavigation.accept(target);
     }
+    // The exact record and its destination are already admitted. The task
+    // projection can be temporarily empty while the project outlet rebinds.
+    pending.at = advanceIntent(true);
+    taskNavigation.selectWaiting(identity.pendingID);
     closeSettings();
-    pending.at = revision;
-    return taskNavigation.current().pending?.id === identity.pendingID;
+    return true;
   };
-  async function runWaiting(pending: PendingCreation) {
+  async function runWaiting(pending: PendingCreation, select = false) {
     const target = pending.row.target;
     const key = pendingCreationKey(target);
     const { sidecarId, directory } = target;
@@ -1196,7 +1214,7 @@ export function createShellNavigation(o: {
     const currentRequest = () =>
       creations.get(key) === pending &&
       !controller.signal.aborted;
-    taskNavigation.waiting(target, pending.row);
+    taskNavigation.waiting(target, pending.row, select);
     try {
       const { session: created, task } = await resources.sidecars.connection(
         sidecarId,
@@ -1437,13 +1455,24 @@ export function createShellNavigation(o: {
     await handoff;
     return true;
   };
+  const destinationLoad = () => {
+    const { destinationLoad: load, project } = store.state;
+    if (
+      project && load?.context && load.phase === "loading" &&
+      resources.projectContents(project) !== "loading"
+    ) return;
+    return load;
+  };
   return {
     taskNavigation,
     canOpenPendingCreation: (target) => !!pendingLocation(target),
     openPendingCreation,
-    cancelCreation,
-    retryCreation() {
-      const pending = activeCreation();
+    cancelCreation(waiting) {
+      const pending = activeCreation(waiting);
+      if (pending) cancelCreation(pending);
+    },
+    retryCreation(waiting) {
+      const pending = activeCreation(waiting);
       if (pending?.row.phase === "failed") void runWaiting(pending);
     },
     composer,
@@ -1469,13 +1498,14 @@ export function createShellNavigation(o: {
         ? resources.projectContents(project)
         : "loading";
     },
-    destinationLoad() {
-      const { destinationLoad: load, project } = store.state;
-      if (
-        project && load?.context && load.phase === "loading" &&
-        resources.projectContents(project) !== "loading"
-      ) return;
-      return load;
+    destinationLoad,
+    pane() {
+      if (destinationLoad()) return {};
+      const waiting = taskNavigation.selectedWaiting();
+      if (waiting) return { waiting };
+      if (session.state.selection) return { session: session.state.selection };
+      if (store.state.project) return { project: store.state.project };
+      return { welcome: true };
     },
     state: store.state,
     subscribe: store.subscribe,
@@ -1626,7 +1656,7 @@ export function createShellNavigation(o: {
       const entry = navigation.current(),
         cause = pendingRoute?.cause ?? "default";
       const resume = store.state.destinationLoad && entry && { entry, cause };
-      advanceIntent();
+      advanceIntent(true);
       behindSettings = resume;
       store.update((draft) => {
         draft.settings = true;
