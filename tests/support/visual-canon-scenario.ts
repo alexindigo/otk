@@ -9,6 +9,7 @@ import type {
   CatalogAgent,
   DirectoryCatalog,
   FormRequest,
+  Message,
   ModelCatalog,
   PermissionRequest,
   QuestionRequest,
@@ -58,7 +59,7 @@ const catalog: ModelCatalog = {
     ],
   }],
 };
-const question: QuestionRequest = {
+const question = {
   id: "visual-question",
   sessionID: VISUAL_CHILD,
   questions: [{
@@ -71,7 +72,7 @@ const question: QuestionRequest = {
     multiple: false,
     custom: true,
   }],
-};
+} satisfies QuestionRequest;
 
 /** An isolated deterministic harness behind the same shipped app and RPCs. */
 export async function visualCanonScenario(rich = false) {
@@ -228,6 +229,24 @@ export async function visualCanonScenario(rich = false) {
       }
     }
   };
+  const childMessages: Message[] = [{
+    id: "visual-child-message",
+    sessionID: VISUAL_CHILD,
+    role: "user",
+    time: { created: VISUAL_TIME - 299_999 },
+    agent: "build",
+    model: selection,
+    variant: "high",
+    parts: [{
+      id: "visual-child-text",
+      kind: "text",
+      synthetic: false,
+      blocks: [{
+        b: "paragraph",
+        inline: [{ i: "text", text: "Transcript for canonical-child" }],
+      }],
+    }],
+  }];
   const f = await inboxBrowserFixture(
     root,
     [],
@@ -251,24 +270,7 @@ export async function visualCanonScenario(rich = false) {
           }],
         }],
       }],
-      [VISUAL_CHILD]: [{
-        id: "visual-child-message",
-        sessionID: VISUAL_CHILD,
-        role: "user",
-        time: { created: VISUAL_TIME - 299_999 },
-        agent: "build",
-        model: selection,
-        variant: "high",
-        parts: [{
-          id: "visual-child-text",
-          kind: "text",
-          synthetic: false,
-          blocks: [{
-            b: "paragraph",
-            inline: [{ i: "text", text: "Transcript for canonical-child" }],
-          }],
-        }],
-      }],
+      [VISUAL_CHILD]: childMessages,
     },
     undefined,
     rich
@@ -431,12 +433,79 @@ export async function visualCanonScenario(rich = false) {
             Promise.resolve(
               asking && sessionID === VISUAL_CHILD ? [question] : [],
             ),
-          answerQuestion: () => Promise.resolve(),
+          answerQuestion: (requestID, answers) => {
+            if (!asking || requestID !== question.id) {
+              return Promise.reject(new Error("Unknown canonical question"));
+            }
+            if (answers) {
+              const created = VISUAL_TIME - 20_000;
+              childMessages.push({
+                id: "visual-question-reply",
+                sessionID: VISUAL_CHILD,
+                role: "assistant",
+                replyTo: "visual-child-message",
+                agent: "build",
+                model: selection,
+                time: { created, completed: created + 10_000 },
+                tokens: {
+                  input: null,
+                  output: null,
+                  reasoning: null,
+                  cache: { read: null, write: null },
+                },
+                cost: null,
+                interrupted: false,
+                parts: [{
+                  id: "visual-question-part",
+                  kind: "tool",
+                  call: {
+                    tool: "question",
+                    callID: question.id,
+                    status: "completed",
+                    time: { start: created + 1_000, end: created + 9_000 },
+                    questions: question.questions.map((item, i) => ({
+                      text: item.text,
+                      options: item.options,
+                      answer: answers[i],
+                    })),
+                  },
+                }, {
+                  id: "visual-question-continuation",
+                  kind: "text",
+                  synthetic: false,
+                  blocks: [{
+                    b: "paragraph",
+                    inline: [{
+                      i: "text",
+                      text: "I will retain the full record.",
+                    }],
+                  }],
+                }],
+              });
+            }
+            setQuestion(false);
+            return Promise.resolve();
+          },
         },
       },
     },
   );
   const entry = f.entries[0];
+  function setQuestion(on: boolean) {
+    asking = on;
+    f.update(VISUAL_CHILD, {}, {
+      permissions: [],
+      inputs: on ? [question.id] : [],
+    });
+    f.publish(
+      VISUAL_CHILD,
+      on ? { op: "question.upsert", request: question } : {
+        op: "question.remove",
+        sessionID: VISUAL_CHILD,
+        requestID: question.id,
+      },
+    );
+  }
   function setPermission(on: boolean) {
     pendingPermission = on;
     f.update(VISUAL_REVIEW, {}, {
@@ -491,6 +560,8 @@ export async function visualCanonScenario(rich = false) {
           };
           return lease;
         case "endTest": {
+          if (asking) setQuestion(false);
+          childMessages.length = 1;
           if (desktop && richMessages.length > 2) {
             richMessages.length = 2;
             f.update(VISUAL_REVIEW, { status: "idle" });
@@ -697,19 +768,7 @@ export async function visualCanonScenario(rich = false) {
               },
             });
           } else if (action === "freeze" || action === "thaw") {
-            asking = action === "freeze";
-            f.update(VISUAL_CHILD, {}, {
-              permissions: [],
-              inputs: asking ? [question.id] : [],
-            });
-            f.publish(
-              VISUAL_CHILD,
-              asking ? { op: "question.upsert", request: question } : {
-                op: "question.remove",
-                sessionID: VISUAL_CHILD,
-                requestID: question.id,
-              },
-            );
+            setQuestion(action === "freeze");
           } else throw new Error("Unknown canonical visual action");
           return null;
         }
