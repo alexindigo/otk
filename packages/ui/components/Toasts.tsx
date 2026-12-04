@@ -9,6 +9,7 @@ import {
   type Element,
   For,
   onCleanup,
+  onSettled,
   Show,
 } from "solid-js";
 import { ActivityIcon, AlertIcon, CheckIcon } from "./ChromeIcons.tsx";
@@ -26,7 +27,11 @@ import {
 } from "@otk/client";
 import { entityKey } from "@otk/protocol";
 import { toastLifetime, type ToastsModel } from "../features/notify/toast.ts";
-import { type StackSlot, stackSlots } from "../features/notify/stack-layout.ts";
+import {
+  newestToastKey,
+  type StackSlot,
+  stackSlots,
+} from "../features/notify/stack-layout.ts";
 import Toast from "./surface/Toast.tsx";
 import RequestAge from "./RequestAge.tsx";
 import { FailureDetailsFacts } from "./FailureContent.tsx";
@@ -39,12 +44,13 @@ import { sessionTargetOpenControl } from "./session-open.ts";
 import StatusLight from "./StatusLight.tsx";
 import { MetaItem, MetaRow } from "./MetaRow.tsx";
 import { ProjectAvatar } from "./ProjectChip.tsx";
-import ScrollRegion from "./ScrollRegion.tsx";
+import ScrollRegion, { type ScrollRegionControl } from "./ScrollRegion.tsx";
 import ServerCheck from "./ServerCheck.tsx";
 
 export default function Toasts(
   props: {
     model: ToastsModel;
+    placement?: "transcript" | "frame";
     detail?(note: Note): Element;
     entities?(sidecar: string): EntityStateStore | undefined;
     server?(sidecar: string): ConnectionInput | undefined;
@@ -74,6 +80,13 @@ export default function Toasts(
     return props.model.remaining();
   });
   const paged = () => remaining().length > 0;
+  let scroll: ScrollRegionControl | undefined;
+  createEffect(
+    () => props.placement === "transcript" && newestToastKey(layout().slots),
+    (newest) => {
+      if (newest) onSettled(() => scroll?.scrollTo(0, 0));
+    },
+  );
   const overflow = () => {
     const items = remaining();
     const failures = items.filter((item) => item.note.kind === "error")
@@ -101,7 +114,10 @@ export default function Toasts(
     <section
       ref={(el) => stack = el}
       tabindex={-1}
-      class={["otk-toasts", { "is-paged": paged() }]}
+      class={["otk-toasts", {
+        "is-paged": paged(),
+        "is-transcript": props.placement === "transcript",
+      }]}
       aria-label="Notifications"
       aria-live="polite"
     >
@@ -109,7 +125,8 @@ export default function Toasts(
         class="otk-toast-stack"
         frameClass="otk-toast-stack-frame"
         axis="y"
-        inactive={!paged()}
+        inactive={!paged() && props.placement !== "transcript"}
+        control={(control) => scroll = control}
       >
         <For
           each={layout().slots}
