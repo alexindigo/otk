@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { browserStorage } from "./browser-storage.ts";
 import { randomID } from "@otk/protocol";
 // Browser history is owned here: cancelling traversal returns to the accepted
 // entry, without replacing (and losing) the destination in the history stack.
@@ -52,13 +53,6 @@ export interface Navigation {
   stop(): void;
 }
 const limit = 50;
-function sessionStorage(): Storage | undefined {
-  try {
-    return globalThis.sessionStorage;
-  } catch {
-    return undefined;
-  }
-}
 function validEntry(value: unknown): value is NavigationEntry {
   if (!value || typeof value !== "object") return false;
   const entry = value as Partial<NavigationEntry>;
@@ -81,7 +75,7 @@ export function createNavigation(
   environment: NavigationEnvironment = {
     history: globalThis.history,
     location: globalThis.location,
-    storage: sessionStorage(),
+    storage: browserStorage("sessionStorage"),
     listen(changed) {
       globalThis.addEventListener("popstate", changed);
       globalThis.addEventListener("hashchange", changed);

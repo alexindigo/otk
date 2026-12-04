@@ -505,7 +505,6 @@ export function terminalIntentCustody(
 ): ReturnType<typeof intentWriteThrough<TerminalMutation>> | undefined {
   if (!connection.requests || typeof document === "undefined") return;
   return intentWriteThrough({
-    storage: localStorage,
     scope: [connection.base.href, "terminal", sessionID],
     clientID: connection.requests.clientID,
     principal: connection.principal,
