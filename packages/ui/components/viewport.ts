@@ -152,6 +152,11 @@ export interface ViewportSnapshot {
   readonly following: boolean;
   readonly history: ViewportHistory;
 }
+interface ViewportPaintMetrics {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}
 export interface ViewportNavigation {
   align?: "center" | "nearest" | "start";
   intent?: "user";
@@ -171,6 +176,7 @@ export interface ViewportPosition {
   /** Reveal the range's caret rectangle in this scrollport, without following. */
   revealCaret(caret: Range): void;
   snapshot(): ViewportSnapshot;
+  paintMetrics(): ViewportPaintMetrics;
   subscribeSnapshot(change: (snapshot: ViewportSnapshot) => void): () => void;
   history(value: ViewportHistory): void;
   latest(ready: (signal: AbortSignal) => Promise<void>): Promise<void>;
@@ -988,6 +994,10 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       else if (rect.bottom > end) input(top + rect.bottom - end, false);
     },
     snapshot: () => snapshot,
+    paintMetrics() {
+      const { top, height, content } = capture();
+      return { scrollTop: top, scrollHeight: content, clientHeight: height };
+    },
     subscribeSnapshot(change) {
       snapshotListeners.add(change);
       return () => snapshotListeners.delete(change);
@@ -1298,11 +1308,13 @@ export function followViewport(
   return {
     following: owner.following,
     snapshot: owner.snapshot,
+    paintMetrics: owner.paintMetrics,
     subscribeSnapshot: owner.subscribeSnapshot,
     history: owner.history,
     latest: owner.latest,
     restore: owner.restore,
     readRevealedWork: owner.keepAnchor,
+    follow: owner.follow,
     acceptedSend: owner.follow,
     dispose() {
       releaseEnd?.();
