@@ -16,7 +16,6 @@ export default function EffortControl(props: {
   choices: readonly PickerItem<string | undefined>[];
   selected: string;
   openIntent?: ComponentProps<typeof ListPicker>["openIntent"];
-  onClose(): void;
   onChoose(value: string | undefined): void;
   onRetry(): void;
   onFocusInput(): void;
@@ -50,7 +49,6 @@ export default function EffortControl(props: {
           />
         }
         openIntent={props.openIntent}
-        onClose={props.onClose}
         onPick={props.onChoose}
         focusAfterPick={props.onFocusInput}
       />

@@ -176,6 +176,7 @@ export default function Popover(props: {
   openIntent?: {
     readonly reason?: PopoverOpenReason;
     request(reason: PopoverOpenReason): void;
+    dismiss(): void;
   };
   onOpen?(reason: PopoverOpenReason): void;
   onClose?(): void;
@@ -228,7 +229,10 @@ export default function Popover(props: {
     afterFocusChange(document, () => {
       for (const release of retained) release();
     });
-    if (notify) props.onClose?.();
+    if (notify) {
+      props.openIntent?.dismiss();
+      props.onClose?.();
+    }
   };
   onCleanup(release);
   const dismiss = (

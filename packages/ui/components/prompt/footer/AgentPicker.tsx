@@ -37,7 +37,6 @@ export default function AgentPicker(props: {
   choices: readonly AgentModelGroup[];
   selected?: string;
   openIntent?: ComponentProps<typeof ListPicker>["openIntent"];
-  onClose(): void;
   onChoose(model: ModelRef): void;
   onStar(model: ModelRef): void;
   onRetry(): void;
@@ -113,7 +112,6 @@ export default function AgentPicker(props: {
           </Show>
         }
         openIntent={props.openIntent}
-        onClose={props.onClose}
         onPick={props.onChoose}
         focusAfterPick={props.onFocusInput}
       />
