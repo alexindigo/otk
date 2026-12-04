@@ -156,6 +156,7 @@ export default function VirtualList(props: {
   measurementKey?(key: string): string;
   anchorable?(key: string): boolean;
   livePrompt?(key: string): boolean;
+  openingReady?: boolean;
   revision?: unknown;
   intrinsic?: boolean;
   overscan?: number;
@@ -279,6 +280,15 @@ export default function VirtualList(props: {
     const offset = model.offset(key);
     return offset === undefined ? undefined : origin() + offset;
   };
+  const matchesMeasuredRow = (key: string, height: number) => {
+    const size = model.size(key);
+    return height > 0 && size > 0 && model.measured(key) &&
+      Math.abs(height - size) <= .01;
+  };
+  createEffect(
+    () => props.openingReady,
+    () => positionOwner?.reconcileAfterDOM(),
+  );
   const anchorable = (key: string) => props.anchorable?.(key) !== false;
   const anchorDistance = (offset: number) => Math.max(0, -offset);
   const scanAnchor = (
@@ -852,10 +862,14 @@ export default function VirtualList(props: {
       trailingRow: props.livePrompt
         ? () => {
           const key = untrack(() => props.keys.at(-1));
-          // A retained old node is not the tail after the source advances.
+          // Only a measured final row can witness optional early compensation.
+          // Do not materialize it for this, or use a retained old tail node.
           if (key === undefined || key !== currentKeys?.at(-1)) return;
           const element = elements.get(key);
-          if (element?.isConnected && container.contains(element)) {
+          if (
+            element?.isConnected && container.contains(element) &&
+            matchesMeasuredRow(key, windowGeometry.bounds(element).height)
+          ) {
             return element;
           }
         }
@@ -867,22 +881,24 @@ export default function VirtualList(props: {
           : undefined;
       },
       openingTop(anchor) {
-        if (!anchor) return currentKeys?.length ? model.total() : undefined;
+        if (!anchor) {
+          return currentKeys && (untrack(() => props.openingReady) ??
+              !!currentKeys.length)
+            ? model.total()
+            : undefined;
+        }
         if (model.offset(anchor.key) === undefined) return;
         return rowStart(anchor.key)! + anchor.offset;
       },
       resolve: (anchor, measured) => {
         const element = elements.get(anchor.key);
         if (!element?.isConnected) return;
-        if (measured) {
-          const { height } = windowGeometry.bounds(element);
-          if (
-            !height || measuring.has(anchor.key) ||
-            !model.measured(anchor.key) ||
-            Math.abs(height - model.size(anchor.key)) > .01
-          ) return;
-        }
-        return rowStart(anchor.key)! + anchor.offset;
+        const bounds = windowGeometry.bounds(element);
+        if (
+          measured && (measuring.has(anchor.key) ||
+            !matchesMeasuredRow(anchor.key, bounds.height))
+        ) return;
+        return rootOffset(bounds.top, viewport()) + anchor.offset;
       },
       retain: (anchor) => pin(anchor.key),
     });
