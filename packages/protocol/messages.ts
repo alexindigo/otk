@@ -72,6 +72,10 @@ export type ClientFrame =
   }
   | ({ t: "view" } & import("./view.ts").ViewLease)
   | { t: "view.settled"; epoch: number; sessionID: string }
+  | {
+    t: "transcript.paint-failed";
+    witness: import("./transcript-paint.ts").TranscriptPaintWitness;
+  }
   | { t: "index.applied"; epoch: number; rev: number }
   | { t: "pong" }
   | { t: "subscribe"; sessionID: string; from?: TranscriptPosition }

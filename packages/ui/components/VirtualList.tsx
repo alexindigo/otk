@@ -4,7 +4,8 @@ import { editableContent } from "../keyboard/ownership.ts";
 import "./VirtualList.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import ContentSlot from "./ContentSlot.tsx";
-import { isCancellation } from "@otk/protocol";
+import { isCancellation, type TranscriptPaintWitness } from "@otk/protocol";
+import { intersectsViewport } from "./transcript-paint.ts";
 import { createWindow, type WindowAnchor } from "@otk/client";
 import {
   acquireViewport,
@@ -39,6 +40,10 @@ export interface VirtualListControl {
     },
   ): Promise<void>;
   anchor(): WindowAnchor | undefined;
+  paint?(): {
+    intersects: boolean;
+    virtualRange: NonNullable<TranscriptPaintWitness["virtualRange"]>;
+  };
 }
 export const LIST_OVERSCAN = 5;
 export const windowPath = (scope: string, parent = "") =>
@@ -161,6 +166,7 @@ export default function VirtualList(props: {
   position?: { scrollTop: number; anchor?: WindowAnchor };
   onPosition?(position: { scrollTop: number; anchor?: WindowAnchor }): void;
   onRange?(keys: readonly string[]): void;
+  onPaintChange?(): void;
   onPins?(keys: readonly string[]): (() => void) | void;
   control?(control: VirtualListControl): void;
 }): Element {
@@ -694,6 +700,11 @@ export default function VirtualList(props: {
       pins(),
     );
   });
+  if (props.onPaintChange) {
+    createEffect(() => ({ range: range(), ready: ready() }), () => {
+      props.onPaintChange?.();
+    });
+  }
   createEffect(
     () => ready() && !!(props.onPosition || props.onRange),
     (reports) => {
@@ -792,10 +803,29 @@ export default function VirtualList(props: {
       setReveals((keys) => keys.filter((id) => id !== key));
     }
   }
+  const paint: NonNullable<VirtualListControl["paint"]> = () => {
+    const root = viewport(), rect = windowGeometry.bounds(root);
+    const top = rect.top + windowGeometry.inset(root);
+    const bounds = {
+      top,
+      left: rect.left,
+      bottom: top + windowGeometry.height(root),
+      right: rect.right,
+    };
+    const { start, end } = range();
+    return {
+      virtualRange: { start, end, mounted: elements.size },
+      intersects: [...elements.values()].some((element) =>
+        element.isConnected &&
+        intersectsViewport(windowGeometry.bounds(element), bounds)
+      ),
+    };
+  };
   props.control?.({
     restore: (anchor) =>
       navigateKey(anchor.key, { align: "start", intent: "user" }, anchor),
     anchor: logicalAnchor,
+    paint,
     reveal: (key, options) =>
       navigateKey(key, options ?? {}, undefined, options?.focus),
   });
