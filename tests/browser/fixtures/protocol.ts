@@ -76,6 +76,7 @@ export class Controller {
     await mkdir(this.root, { recursive: true });
     if (
       this.#container && profile !== "contract-visual-canon" &&
+      profile !== "contract-visual-completion" &&
       profile !== "contract-visual-desktop"
     ) {
       throw new Error(

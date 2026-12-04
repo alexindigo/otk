@@ -50,7 +50,9 @@
     "question-answered",
     "recovered-retry",
     "run-failed",
-    "question-answered-native"
+    "question-answered-native",
+    "completion-mention",
+    "completion-slash"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -545,6 +547,18 @@
     },
     "question-answered-native@600": {
       "transcript": [[48, 87, 504, 575]]
+    },
+    "completion-mention@1280": {
+      "completion-menu": [[389, 439, 666, 240]]
+    },
+    "completion-mention@600": {
+      "completion-menu": [[89, 439, 386, 240]]
+    },
+    "completion-slash@1280": {
+      "completion-menu": [[389, 439, 666, 240]]
+    },
+    "completion-slash@600": {
+      "completion-menu": [[89, 439, 386, 240]]
     }
   }
 }
