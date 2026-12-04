@@ -365,6 +365,15 @@ export async function startApplication(
       undefined,
       undefined,
       inbox.taskCreation.prepareFork,
+      (target, sessionID) => {
+        const scope = target.sessionAdmission;
+        if (scope?.active() && scope.owns(sessionID)) {
+          heldTranscripts.store.purge({
+            instanceID: scope.instanceID,
+            sessionID,
+          });
+        }
+      },
     );
     const preservePromptBranch = registerSavedBranches(
       rpc,

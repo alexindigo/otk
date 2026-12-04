@@ -348,6 +348,19 @@ export function register(
           : undefined;
         const generation = key ? held?.store.generation(key) : undefined;
         const newest = p.before === undefined;
+        const requireCurrent = () => {
+          signal?.throwIfAborted();
+          if (
+            key &&
+            (generation === undefined || !held!.store.current(key, generation))
+          ) {
+            throw new HarnessError(
+              "session",
+              "That session is no longer available.",
+            );
+          }
+        };
+        requireCurrent();
         const items = key && newest ? held?.messages(key) : undefined;
         const load = begin(
           ctx,
@@ -366,7 +379,7 @@ export function register(
           before: p.before,
           retryRecovery: p.retryRecovery,
           publish(page) {
-            signal?.throwIfAborted();
+            requireCurrent();
             if (key && newest && generation !== undefined) {
               held?.newest(key, page, generation);
             }
@@ -386,7 +399,7 @@ export function register(
             });
           },
         }, signal);
-        signal?.throwIfAborted();
+        requireCurrent();
         if (!published && key && newest && generation !== undefined) {
           held?.newest(key, page, generation);
         }
