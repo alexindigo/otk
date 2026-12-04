@@ -157,6 +157,39 @@ Deno.test("session failure placement keeps operation errors and gaps out of dupl
   assertEquals(elsewhere.earlierPage?.kind, "info");
 });
 
+Deno.test("2.229 D105: a terminal diagnostic is not a composer or session failure after its turn leaves the transcript", () => {
+  const target = { sidecarId: "local", sessionID: "opcv1-ses_one" };
+  const terminal: PublicFailure = {
+    ...value,
+    code: "native.execution",
+    facts: { ...value.facts, runVerdict: true, target },
+  };
+  const placement = (failure: PublicFailure, messageIDs: string[]) =>
+    sessionFailurePlacement({
+      target,
+      diagnostics: {
+        revision: 1,
+        observations: [{
+          id: failure.diagnosticID,
+          message: "Failure",
+          source: "event",
+          failure,
+        }],
+      },
+      transcript: { messageIDs },
+    });
+  for (const ids of [["record-one"], []]) {
+    const result = placement(terminal, ids);
+    assertEquals(result.composerRecord, undefined);
+    assertEquals(result.sessionRecord, undefined);
+  }
+  assertEquals(
+    placement(value, ["record-one"]).composerRecord?.failure?.reference
+      ?.messageID,
+    "record-one",
+  );
+});
+
 Deno.test("retained composer feedback is a displayed current target projection, never a phantom or replacement for local feedback", () => {
   const view = { sidecarId: "server", sessionID: "opcv1-ses_one" };
   const observation = {

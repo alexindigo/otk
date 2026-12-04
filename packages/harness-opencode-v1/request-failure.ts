@@ -115,6 +115,7 @@ export function requestFailureRecord(
     ...failure,
     facts: {
       ...failure.facts,
+      ...(terminal ? { runVerdict: true as const } : {}),
       record: {
         messageID: id,
         label: failure.facts?.action === "session.prompt" &&

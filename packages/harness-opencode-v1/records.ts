@@ -116,7 +116,14 @@ export function recordPart(part: RawPart): ExternalPart {
     kind: "external" as const,
     id: part.id,
     name: `opencode-v1/${part.type}`,
-    ...(part.type === "retry" ? { runAttempt: true as const } : {}),
+    ...(part.type === "retry"
+      ? {
+        runAttempt: retryAttempt(
+          part.attempt,
+          nativeError(Reflect.get(part, "error")),
+        ),
+      }
+      : {}),
     data: source.preview,
     source,
     // Native text is the record's message content; other kinds are bookkeeping.
@@ -304,6 +311,17 @@ function requestSummary(
 }
 
 /** V1 event records remain plugin-owned, including outcome keys and copy. */
+function retryAttempt(
+  number: unknown,
+  cause: unknown,
+): ExternalPart["runAttempt"] {
+  return typeof number === "number" && Number.isSafeInteger(number) &&
+      number > 0 &&
+      typeof cause === "string"
+    ? { number, cause }
+    : true;
+}
+
 export function eventRecord(
   sessionID: string,
   id: string,
@@ -374,7 +392,9 @@ export function eventRecord(
       kind: "external",
       id: `${id}:record`,
       name: `opencode-v1/${type}`,
-      ...(retry ? { runAttempt: true as const } : {}),
+      ...(retry
+        ? { runAttempt: retryAttempt(data.attempt, data.message) }
+        : {}),
       source,
       activity: {
         kindLabel: retry ? "retry" : permission ? "permission" : "question",

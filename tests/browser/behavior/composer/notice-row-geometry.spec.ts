@@ -8,107 +8,6 @@ import { openSession, wire } from "../../fixtures/wire.ts";
 
 test.use({ profile: "isolated", viewport: { width: 1280, height: 800 } });
 
-async function geometry(notice: Locator, compact: boolean) {
-  const facts = await notice.evaluate((frame) => {
-    const ruler = document.createElement("span");
-    ruler.style.position = "absolute";
-    frame.append(ruler);
-    const token = (name: string) => {
-      ruler.style.inlineSize = `var(${name})`;
-      return ruler.getBoundingClientRect().width;
-    };
-    const control = token("--control-size");
-    const padding = token("--space-1");
-    const gap = token("--space-2");
-    ruler.remove();
-    const box = frame.getBoundingClientRect();
-    const headline = frame.querySelector(".otk-composer-notice-row")!
-      .getBoundingClientRect();
-    const details = frame.querySelector(".otk-failure-details button")
-      ?.getBoundingClientRect();
-    const detailsIcon = frame.querySelector(".otk-disclosure-icon")
-      ?.getBoundingClientRect();
-    const detailsLabel = frame.querySelector(".otk-disclosure-label")
-      ?.getBoundingClientRect();
-    const label = frame.querySelector(".otk-record-row-label")
-      ?.getBoundingClientRect();
-    const icon = frame.querySelector(".otk-composer-notice-icon")
-      ?.getBoundingClientRect();
-    const artwork = frame.querySelector(".otk-composer-notice-icon svg")
-      ?.getBoundingClientRect();
-    const actions = Array.from(
-      frame.querySelectorAll(".otk-record-row-actions button"),
-    ).map((button) => button.getBoundingClientRect()).filter((r) => r.width);
-    const input = document.querySelector(".otk-prompt-input")!;
-    const css = getComputedStyle(input);
-    const textLeft = input.getBoundingClientRect().left +
-      parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft);
-    const center = (r: DOMRect) => r.top + r.height / 2;
-    return {
-      control,
-      padding,
-      height: headline.height,
-      hasSlots: !!(label && icon && artwork),
-      actionCount: actions.length,
-      startPadding: headline.top - box.top,
-      endPadding: box.bottom - (details ?? headline).bottom,
-      details: details && detailsIcon && detailsLabel && label && icon && {
-        height: details.height,
-        rowGap: details.top - headline.bottom,
-        iconDelta: Math.abs(detailsIcon.left - icon.left),
-        labelDelta: Math.abs(detailsLabel.left - label.left),
-      },
-      axis: label && icon
-        ? [icon, ...actions].map((r) => Math.abs(center(r) - center(label)))
-        : [],
-      insetDelta: icon && actions.length
-        ? Math.abs(icon.left - box.left - (box.right - actions.at(-1)!.right))
-        : undefined,
-      artworkPadded: artwork && icon && artwork.left > icon.left &&
-        artwork.right < icon.right && artwork.top > icon.top &&
-        artwork.bottom < icon.bottom,
-      textDelta: icon ? Math.abs(icon.left - textLeft) : undefined,
-      gapDelta: icon && label
-        ? Math.abs(label.left - icon.right - gap)
-        : undefined,
-      columns: { textarea: textLeft, icon: icon?.left, label: label?.left },
-    };
-  });
-  // Issue 2.114 WP3: the headline keeps its original one-control height;
-  // only an owned Details trigger gets a second track, below the headline.
-  expect.soft(Math.abs(facts.height - facts.control), "one-control headline")
-    .toBeLessThanOrEqual(1);
-  for (const inset of [facts.startPadding, facts.endPadding]) {
-    expect.soft(Math.abs(inset - facts.padding)).toBeLessThanOrEqual(1);
-  }
-  expect.soft(facts.actionCount).toBe(compact ? 0 : 1);
-  if (compact) {
-    expect.soft(facts.details, "Details has its own track").toBeTruthy();
-    if (facts.details) {
-      expect.soft(Math.abs(facts.details.height - facts.control))
-        .toBeLessThanOrEqual(1);
-      expect.soft(Math.abs(facts.details.rowGap - facts.padding))
-        .toBeLessThanOrEqual(1);
-      expect.soft(facts.details.iconDelta).toBeLessThanOrEqual(1);
-      expect.soft(facts.details.labelDelta).toBeLessThanOrEqual(1);
-    }
-  } else {
-    expect.soft(facts.details).toBeUndefined();
-  }
-  expect.soft(facts.hasSlots, "notice uses the record grid slots").toBe(true);
-  if (!facts.hasSlots) return;
-  for (const offset of facts.axis) expect.soft(offset).toBeLessThanOrEqual(1);
-  if (!compact) expect.soft(facts.insetDelta).toBeLessThanOrEqual(1);
-  expect.soft(facts.artworkPadded).toBe(true);
-  // WP5 notice-padding amendment: align the icon slot, not the label, to
-  // the fixed textarea text edge; keep the shared record-row gap.
-  expect.soft(facts.textDelta, "icon slot starts at the textarea text edge")
-    .toBeLessThanOrEqual(1);
-  expect.soft(facts.gapDelta, "label follows the icon slot by --space-2")
-    .toBeLessThanOrEqual(1);
-  return facts.columns;
-}
-
 async function revertGeometry(group: Locator) {
   const facts = await group.evaluate((el) => {
     const box = (selector: string) =>
@@ -131,7 +30,7 @@ async function revertGeometry(group: Locator) {
   expect(facts.rightDelta).toBeLessThanOrEqual(0.5);
 }
 
-test("composer.notice-row-aligns-pointer-and-retained-failure", {
+test("composer.2.229 D105: failure and Details stay in the reply footer", {
   tag: ["@composer", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {
   test.setTimeout(120_000);
@@ -157,11 +56,13 @@ test("composer.notice-row-aligns-pointer-and-retained-failure", {
   const input = promptBox(page);
   const sent = "Check which settings are required for deployment";
   const notice = page.locator(".otk-composer-notice");
-  const record = page.locator('[data-native-record$="/request-failure"]');
-  const reference = notice.locator(".otk-failure-reference");
-  type Stage = "no-notice" | "pointer" | "compact";
+  const record = page.locator(
+    '.otk-reply-end [role="alert"][aria-label^="Failed:"]',
+  );
+  const details = record.getByRole("button", { name: "Details", exact: true });
+  const detailBody = record.locator(".otk-failure-detail-body");
+  type Stage = "before" | "failed" | "reverted";
   const columns = new Map<string, Partial<Record<Stage, number>>>();
-  const noticeColumns = new Map<string, Awaited<ReturnType<typeof geometry>>>();
 
   async function matrix(name: Stage) {
     for (
@@ -214,19 +115,20 @@ test("composer.notice-row-aligns-pointer-and-retained-failure", {
         const values = columns.get(key) ?? {};
         values[name] = left;
         columns.set(key, values);
-        if (name !== "no-notice") {
+        await expect(notice).toHaveCount(0);
+        if (name !== "before") {
           expect.soft(
-            Math.abs(left - values["no-notice"]!),
+            Math.abs(left - values.before!),
             `${key}: ${name} moved the textarea text`,
           ).toBeLessThanOrEqual(1);
-          noticeColumns.set(
-            `${key} ${name}`,
-            await geometry(notice, name === "compact"),
-          );
         }
-        if (name === "compact") {
+        if (name === "failed") {
+          await expect(record).toHaveCount(1);
+          await expect(record).toBeVisible();
+          await expect(details).toBeVisible();
+        } else if (name === "reverted") {
           await revertGeometry(page.locator(".otk-revert-group"));
-          await expect(reference).toHaveCount(0);
+          await expect(record).toHaveCount(0);
         }
       }
     }
@@ -242,18 +144,25 @@ test("composer.notice-row-aligns-pointer-and-retained-failure", {
 
   await expect(notice).toHaveCount(0);
   await input.fill(sent);
-  await matrix("no-notice");
+  await matrix("before");
   await input.press("Enter");
   await expect(record).toHaveCount(1);
-  await expect(reference).toBeVisible();
-  await matrix("pointer");
-  await expect.soft(reference).toHaveText("Show error");
-  expect.soft(
-    await reference.evaluate((el) => getComputedStyle(el).textDecorationLine),
-  )
-    .toBe("none");
-  await reference.click();
-  await expect(record.locator("xpath=ancestor::article")).toBeFocused();
+  await matrix("failed");
+  await details.click();
+  await expect(details).toHaveAttribute("aria-expanded", "true");
+  await expect(detailBody.locator(".otk-failure-disclosed-reason"))
+    .toContainText("scripte");
+  await expect(detailBody).toContainText("Diagnostic ID");
+  const disclosed = await record.evaluate((el) => {
+    const box = (selector: string) =>
+      el.querySelector(selector)!.getBoundingClientRect();
+    const heading = box(".otk-failure-heading");
+    const reason = box(".otk-failure-detail-body");
+    return reason.top >= heading.bottom;
+  });
+  expect(disclosed).toBe(true);
+  await details.click();
+  await expect(detailBody).toHaveCount(0);
 
   // End 1.19.3's still-busy native run without withdrawing the test prompt.
   if (info.project.name === "oc-1.19.3") {
@@ -273,56 +182,9 @@ test("composer.notice-row-aligns-pointer-and-retained-failure", {
     "Reverted from",
   );
   await expect(record).toHaveCount(0);
-  await expect(reference).toHaveCount(0);
-  await expect(notice.locator(".otk-failure-heading")).toHaveText(
-    "Running session failed",
-  );
-  await matrix("compact");
+  await matrix("reverted");
   console.log(
     "COMPOSER TEXT LEFT",
     JSON.stringify(Object.fromEntries(columns)),
   );
-  console.log(
-    "NOTICE COLUMN GEOMETRY",
-    JSON.stringify(Object.fromEntries(noticeColumns)),
-  );
-  await expect.soft(notice.locator(".otk-failure-signal")).toHaveCount(0);
-  const details = notice.getByRole("button", { name: "Details", exact: true });
-  await details.click();
-  await expect(details).toHaveAttribute("aria-expanded", "true");
-  const detailBody = notice.locator(".otk-failure-detail-body");
-  await expect(detailBody).toContainText(
-    "Diagnostic ID",
-  );
-  const disclosed = await notice.evaluate((el) => {
-    const box = (selector: string) =>
-      el.querySelector(selector)!
-        .getBoundingClientRect();
-    const label = box(".otk-record-row-label");
-    const reason = box(".otk-failure-disclosed-reason");
-    return {
-      below: reason.top >= label.bottom,
-      inset: Math.abs(reason.left - label.left),
-    };
-  });
-  expect(disclosed.below).toBe(true);
-  expect(disclosed.inset).toBeLessThanOrEqual(1);
-  if (info.project.name === "oc-2.2.6") {
-    for (
-      const [theme, id] of [["dark", "otk-dark"], ["linen", "otk-light"], [
-        "stone",
-        "otk-light-stone",
-      ]] as const
-    ) {
-      await state.product("prefs.set", { key: "theme", value: id });
-      await expect(page.locator("html")).toHaveAttribute("data-otk-theme", id);
-      await page.screenshot({
-        path: info.outputPath(`details-${theme}-1280-100.png`),
-        animations: "disabled",
-        fullPage: true,
-      });
-    }
-  }
-  await details.click();
-  await expect(detailBody).toHaveCount(0);
 });

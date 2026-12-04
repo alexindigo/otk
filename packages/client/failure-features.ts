@@ -603,9 +603,10 @@ export function isRunFailureRecord(
   status: import("@otk/protocol").RunStatus | undefined,
   part: import("@otk/protocol").Part,
 ): boolean {
-  return status?.state === "failed" && !!status.failure &&
-    part.kind === "external" &&
-    part.failure?.diagnosticID === status.failure.diagnosticID;
+  return part.kind === "external" && !!part.failure &&
+    (part.failure.facts?.runVerdict === true ||
+      status?.state === "failed" &&
+        part.failure.diagnosticID === status.failure?.diagnosticID);
 }
 /**
  * A session view's composer-origin pointer: its own composer feedback, or the
@@ -721,6 +722,9 @@ export function sessionFailurePlacement(input: {
   const observations = (diagnostics?.observations ?? []).filter((item) => {
     if (item.cleared || item.source !== "event" || !item.failure) return false;
     const { facts, diagnosticID } = item.failure;
+    // 2.229 / D105: a verdict's diagnostic cannot grow a second outlet even
+    // when its turn is reverted, paged out, or not yet acquired.
+    if (facts?.runVerdict) return false;
     const row = facts?.record &&
       transcript.messagesByID?.[facts.record.messageID];
     if (

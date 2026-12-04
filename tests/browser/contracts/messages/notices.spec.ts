@@ -2,11 +2,7 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import {
-  openLatestWork,
-  openWork,
-  revealAcquired,
-} from "../../pages/transcript.ts";
+import { openWork, revealAcquired } from "../../pages/transcript.ts";
 test.describe("V1 records", () => {
   test.use({ profile: "contract-messages-v1-notices" });
   test("messages.running-record-progress-survives-queued-prompt", {
@@ -82,20 +78,14 @@ test.describe("V1 records", () => {
       "The usage limit has been reached",
     );
     const reply = page.locator('[data-message="reply"]');
-    await expect(reply.getByRole("alert")).toHaveCount(2);
-    for (
-      const name of [
+    await expect(reply.getByRole("alert")).toHaveCount(1);
+    await expect(reply.getByRole("alert", {
+      name:
         "Inspect retained records failed: Subagent failed: The usage limit has been reached",
-        "Running session failed: The usage limit has been reached.",
-      ]
-    ) {
-      await expect(
-        reply.getByRole("alert", { name, exact: true })
-          .locator(
-            ".otk-failure-summary-reason, .otk-failure-main-reason .otk-failure-reason",
-          ),
-      ).toContainText("The usage limit has been reached");
-    }
+      exact: true,
+    })).toContainText("The usage limit has been reached");
+    await expect(reply.locator(".otk-reply-end [aria-label^='Failed:']"))
+      .toHaveCount(0);
     await revealAcquired(page, '[data-message="summary"]');
     await expect(page.locator('[data-message="summary"]')).toHaveAttribute(
       "data-role",
@@ -119,10 +109,19 @@ test.describe("V1 records", () => {
     ).toHaveText(
       "Verification: Run the focused checks?",
     );
-    const retry = page.locator('[data-message="retry:retained"]');
-    await revealAcquired(page, '[data-message="retry:retained"]');
+    await expect(page.locator('[data-message="retry:retained"]')).toHaveCount(
+      0,
+    );
+    const work = await openWork(page.locator('[data-message="reply"]'));
+    const retry = work.getByRole("group", { name: "Run attempts" });
     await expect(retry).toContainText("Free usage exceeded");
-    await retry.getByRole("button", { name: /Retry 1/ }).click();
+    const attempt = retry.getByRole("button", {
+      name: "Attempt 1",
+      exact: true,
+    });
+    if (await attempt.getAttribute("aria-expanded") === "false") {
+      await attempt.click();
+    }
     await expect(retry.getByRole("link", { name: "subscribe" }))
       .toHaveAttribute(
         "href",
@@ -238,10 +237,15 @@ test.describe("V2 records", () => {
     await expect(compaction.locator("strong")).toHaveText("Compaction summary");
     await expect(page.locator('[data-native-record="opencode-v2/retry"]'))
       .toHaveCount(0);
-    await openLatestWork(page);
-    await expect(
-      page.locator('[data-native-record="opencode-v2/active-retry"]'),
-    ).toContainText("Provider temporarily unavailable");
+    await page.locator('[aria-label="Retrying (attempt 2)"]')
+      .getByRole("button", { name: "Work log", exact: true }).click();
+    const attempt = page.getByRole("group", { name: "Run attempts" });
+    await expect(attempt.getByRole("button", { name: "Attempt 1" }))
+      .toBeVisible();
+    await expect(attempt).toContainText("Provider temporarily unavailable");
+    await expect(attempt.locator("[data-native-record]")).toHaveCount(1);
+    await expect(attempt.locator('[data-native-record="opencode-v2/retry"]'))
+      .toBeVisible();
     await expect(page.locator(".otk-response-progress")).toHaveCount(1);
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
@@ -340,11 +344,12 @@ test.describe("V2 records", () => {
       await expect(source.locator(".otk-native-preview")).toBeVisible();
       await expect(source).toContainText("bytes");
       await expect(
-        page.locator(".otk-message").getByRole("alert", {
-          name: "Running session failed: The usage limit has been reached.",
-          exact: true,
-        }).locator(".otk-failure-main-reason .otk-failure-reason"),
-      ).toHaveText("The usage limit has been reached");
+        page.locator(
+          '[data-message="msg_parent"] .otk-reply-end [role="alert"]',
+        ),
+      ).toHaveCount(0);
+      await expect(page.locator('[data-native-record="opencode-v2/idle"]'))
+        .toContainText("The usage limit has been reached");
       await expect(page.locator('[data-native-record="opencode-v2/shell"]'))
         .toContainText("Exited with code 7");
       await revealAcquired(

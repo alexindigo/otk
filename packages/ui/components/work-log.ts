@@ -91,6 +91,10 @@ export interface WorkRuns {
   failed: WorkRun[];
   live?: WorkRun;
   bookkeeping: Part[];
+  attempts: WorkAttempt[];
+  attempt(id: string): WorkAttempt | undefined;
+  showStrip: boolean;
+  selectable: boolean;
   trailingThoughts: string[];
   trailingRecords: Part[];
   summary: string;
@@ -109,6 +113,12 @@ export interface WorkRuns {
   recordedActivity(part: Part): Activity | undefined;
   runOf(partID: string): string | undefined;
 }
+interface WorkAttempt {
+  messageID: string;
+  part: Extract<Part, { kind: "external" }> & { activity: Activity };
+  label: string;
+  cause: string;
+}
 export const WORK_STRIP_MAX_SEGMENTS = 60;
 
 export const workRunKey = (key: string) => `run:${key}`;
@@ -118,6 +128,8 @@ interface RunInput {
   presentation: (part: Part) => PartPresentation;
   terminal: boolean;
   segments?: TranscriptReply["segments"];
+  retryEvidence?: TranscriptReply["retryEvidence"];
+  runStatus?: TranscriptReply["runStatus"];
   panelPresentation?: (part: Part) => PartPresentation;
   prepareTool?: (part: Part) => PreparedWorkTool | undefined;
 }
@@ -150,7 +162,10 @@ export function createWorkModel(
   >();
   const runs = (key: string) => {
     const reply = input.reply(key);
-    if (reply?.message.role !== "assistant") return;
+    if (
+      !reply || (reply.message.role !== "assistant" &&
+        reply.runStatus?.state !== "failed")
+    ) return;
     const presentation = input.presentationRevision?.();
     const cached = cache.get(reply);
     if (
@@ -163,6 +178,8 @@ export function createWorkModel(
         presentation: input.presentation,
         terminal: isAssistantTerminal(reply.message),
         segments: reply.segments,
+        retryEvidence: reply.retryEvidence,
+        runStatus: reply.runStatus,
         panelPresentation: input.panelPresentation,
         prepareTool: input.prepareTool,
       },
@@ -184,9 +201,7 @@ export function createWorkModel(
         revision !== undefined && turnList?.revision === revision &&
         Object.is(turnList.presentation, presentation)
       ) return turnList.keys;
-      const keys = input.replyKeys().filter((key) =>
-        !!runs(key)?.segments.length
-      );
+      const keys = input.replyKeys().filter((key) => runs(key)?.selectable);
       if (revision !== undefined) turnList = { revision, presentation, keys };
       return keys;
     },
@@ -202,12 +217,77 @@ interface WorkRecord {
   position: number;
 }
 
+/** The native scheduled observation retains the action and Source. A newer
+ * assistant snapshot can repeat it; that does not create another attempt. */
+export function workAttempts(
+  evidence: NonNullable<RunInput["retryEvidence"]>,
+  status?: RunInput["runStatus"],
+): WorkAttempt[] {
+  const byNumber = new Map<number, typeof evidence[number]>();
+  for (const item of evidence) {
+    if (!byNumber.has(item.number) || item.scheduled) {
+      byNumber.set(item.number, item);
+    }
+  }
+  const ordered = [...byNumber.values()].sort((a, b) => a.number - b.number);
+  const rows = ordered.map(({ number, cause, part, messageID }) =>
+    workAttempt(number, cause, part, messageID)
+  );
+  if (status?.state === "failed") {
+    rows.push(workAttempt(
+      (ordered.at(-1)?.number ?? 0) + 1,
+      status.cause,
+      {
+        id: `run-attempt:${status.turnID}:terminal`,
+        kind: "external",
+        name: "run-attempt",
+      },
+      status.failure?.facts?.record?.messageID ?? status.turnID,
+    ));
+  }
+  return rows;
+}
+
+function workAttempt(
+  number: number,
+  cause: string,
+  part: Extract<Part, { kind: "external" }>,
+  messageID: string,
+): WorkAttempt {
+  const label = `Attempt ${number}`;
+  const body = part.activity?.body ?? [{
+    b: "paragraph" as const,
+    inline: [{ i: "text" as const, text: cause }],
+  }];
+  return {
+    label,
+    cause,
+    messageID,
+    part: {
+      ...part,
+      activity: {
+        ...part.activity,
+        kindLabel: "Attempt",
+        title: label,
+        detail: cause,
+        body,
+        state: undefined,
+        layout: "row",
+        category: "record",
+        tone: "normal",
+      },
+    },
+  };
+}
+
 function deriveWorkRuns(
   {
     parts,
     presentation,
     terminal,
     segments: sources,
+    retryEvidence = [],
+    runStatus,
     panelPresentation,
     prepareTool,
   }: RunInput,
@@ -220,6 +300,13 @@ function deriveWorkRuns(
   const sourceByID = new Map<string, string>();
   for (const source of sources ?? []) {
     for (const part of source.parts) sourceByID.set(part.id, source.messageID);
+  }
+  const attempts = workAttempts(retryEvidence, runStatus);
+  const attemptsByID = new Map(
+    attempts.map((attempt) => [attempt.part.id, attempt]),
+  );
+  for (const { part, messageID } of attempts) {
+    sourceByID.set(part.id, messageID);
   }
   const recorded = new Map<string, Activity | undefined>();
   const partFacts = new Map<string, PartPresentation>();
@@ -238,11 +325,7 @@ function deriveWorkRuns(
     byID.set(part.id, part);
     partFacts.set(part.id, value);
     const kind = workLogBookkeeping(part);
-    if (isRunAttemptRecord(part)) {
-      bookkeeping.push(part);
-      recorded.set(part.id, presentPanel(part).activity);
-      continue;
-    }
+    if (isRunAttemptRecord(part)) continue;
     if (kind || passiveRecord(value.activity)) {
       if (value.hidden) continue;
       bookkeeping.push(part);
@@ -465,11 +548,16 @@ function deriveWorkRuns(
     failed,
     live,
     bookkeeping,
+    attempts,
+    attempt: (id) => attemptsByID.get(id),
+    showStrip: segments.length > 0 ||
+      retryEvidence.length > 0 && runStatus?.state === "done",
+    selectable: segments.length > 0 || attempts.length > 0,
     trailingThoughts: thinking.map((thought) => thought.key),
     trailingRecords: thinking.map((thought) => byID.get(thought.key)!),
-    summary: `Work log: ${count}${
-      labels.length ? `. ${labels.join("; ")}` : ""
-    }`,
+    summary: !segments.length && attempts.length
+      ? "Work log: Run attempts"
+      : `Work log: ${count}${labels.length ? `. ${labels.join("; ")}` : ""}`,
     actionText,
     failedText,
     retainTime: () => live ? retainClock?.() : undefined,
@@ -477,6 +565,7 @@ function deriveWorkRuns(
     row: readRow,
     runAt: (key) => virtualRuns.get(key),
     virtualKeys: [
+      ...(attempts.length ? ["run-attempts"] : []),
       ...virtualRuns.keys(),
       ...(thinking.length ? ["thoughts"] : []),
       ...(bookkeeping.length ? ["bookkeeping"] : []),

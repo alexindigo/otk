@@ -19,6 +19,7 @@ import { retainStreamMessage } from "./stream-last-good.ts";
 import type { CoverageGap } from "./acquired-range.ts";
 import type { SessionRevertState } from "./session-revert.ts";
 import type { PendingSend } from "./pending-send.ts";
+import { isRunAttemptRecord } from "./record-folds.ts";
 import {
   createRecordProjection,
   type RecordProjection,
@@ -39,9 +40,17 @@ export interface TranscriptReply {
   }[];
   message: Message;
   runStatus?: RunStatus;
+  retryEvidence?: readonly RetryEvidence[];
   pending?: boolean;
   send?: PendingSend;
   revision: number;
+}
+export interface RetryEvidence {
+  messageID: string;
+  part: Extract<Part, { kind: "external" }>;
+  number: number;
+  cause: string;
+  scheduled: boolean;
 }
 export interface TranscriptProjectionState {
   /** New canonical tail rows, independent of paging, geometry and part edits. */
@@ -121,6 +130,26 @@ const runObservation = (message: Message | undefined) =>
   message?.role === "assistant" || message?.role === "context"
     ? message.runStatus
     : undefined;
+
+/** Retry context can be a separate retained message, not a reply segment. */
+function runEvidence(message: Message, status: RunStatus): RetryEvidence[] {
+  return message.parts.flatMap((part) => {
+    if (part.kind !== "external" || !isRunAttemptRecord(part)) return [];
+    const retry = typeof part.runAttempt === "object"
+      ? part.runAttempt
+      : status.state === "retrying" && status.attempt > 1
+      ? { number: status.attempt - 1, cause: status.cause }
+      : undefined;
+    return retry
+      ? [{
+        ...retry,
+        messageID: message.id,
+        part,
+        scheduled: message.role === "context",
+      }]
+      : [];
+  });
+}
 
 /** A settled execution cannot be reopened by a retained attempt observation. */
 function latestRunStatus(statuses: Iterable<RunStatus>): RunStatus | undefined {
@@ -309,13 +338,28 @@ export function createTranscriptProjection(): TranscriptProjection {
   const boundaries = new Map<string, ReplyBoundary>();
   const lastHeaders = new Map<string, Message>();
   const assistantHeaders = new Map<string, AssistantMessage>();
-  const runObservations = new Map<string, Map<string, RunStatus>>();
+  type Observation = { status: RunStatus; evidence: RetryEvidence[] };
+  const runObservations = new Map<string, Map<string, Observation>>();
+  const runFacts = (turn: string) => {
+    const facts = [...(runObservations.get(turn)?.values() ?? [])];
+    return {
+      runStatus: latestRunStatus(facts.map(({ status }) => status)),
+      retryEvidence: facts.flatMap(({ evidence }) => evidence),
+    };
+  };
   const updateRun = (
     previous: Message | undefined,
     next: Message | undefined,
   ) => {
     const before = runObservation(previous), after = runObservation(next);
-    if (before === after) return;
+    if (!before && !after) return;
+    const oldEvidence = before &&
+      runObservations.get(before.turnID)?.get(previous!.id)?.evidence;
+    const evidence = after ? runEvidence(next!, after) : [];
+    if (
+      before === after && evidence.length === (oldEvidence?.length ?? 0) &&
+      evidence.every((item, index) => item.part === oldEvidence?.[index].part)
+    ) return;
     if (before) {
       const facts = runObservations.get(before.turnID);
       facts?.delete(previous!.id);
@@ -324,23 +368,18 @@ export function createTranscriptProjection(): TranscriptProjection {
     if (after) {
       let facts = runObservations.get(after.turnID);
       if (!facts) runObservations.set(after.turnID, facts = new Map());
-      facts.set(next!.id, after);
+      facts.set(next!.id, { status: after, evidence });
     }
     for (const turn of new Set([before?.turnID, after?.turnID])) {
       if (!turn) continue;
       const key = state.repliesByID[`reply:${turn}`] ? `reply:${turn}` : turn;
       const reply = state.repliesByID[key];
       if (!reply || reply.message.role === "user") continue;
-      const runStatus = latestRunStatus(
-        runObservations.get(turn)?.values() ?? [],
-      );
-      if (runStatus !== reply.runStatus) {
-        state.repliesByID[key] = {
-          ...reply,
-          runStatus,
-          revision: reply.revision + 1,
-        };
-      }
+      state.repliesByID[key] = {
+        ...reply,
+        ...runFacts(turn),
+        revision: reply.revision + 1,
+      };
     }
   };
   const segmentByID = new Map<string, TranscriptReply["segments"][number]>();
@@ -607,13 +646,14 @@ export function createTranscriptProjection(): TranscriptProjection {
       messageIDs: ids,
       segments,
       message,
-      runStatus: message.role === "user"
-        ? undefined
-        : previous?.runStatus ?? latestRunStatus(
-          runObservations.get(
-            key.startsWith("reply:") ? key.slice(6) : first.id,
-          )?.values() ?? [],
-        ),
+      ...(message.role !== "user"
+        ? previous
+          ? {
+            runStatus: previous.runStatus,
+            retryEvidence: previous.retryEvidence,
+          }
+          : runFacts(key.startsWith("reply:") ? key.slice(6) : first.id)
+        : {}),
       pending: previous?.pending,
       send: sends.get(first.id),
       revision: (previous?.revision ?? 0) + 1,

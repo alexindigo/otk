@@ -383,7 +383,11 @@ export interface ExternalPart {
   data?: string;
   activity?: Activity;
   /** Run retry evidence is inspected in Work log, not a transcript record. */
-  runAttempt?: true;
+  runAttempt?: true | {
+    /** The failed attempt that caused the retry, not the next attempt. */
+    number: number;
+    cause: string;
+  };
   /** Producer-selected failure facts, rendered by the shared failure owner. */
   failure?: PublicFailure;
   source?: NativeSource;
