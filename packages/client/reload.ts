@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { createState, type StateFactory } from "./state.ts";
+
 /** Each feature exports only its unsaved state, never credentials or server caches. */
 export interface ReloadOwner {
   snapshot(): unknown;
@@ -126,6 +128,7 @@ function decode(
 export interface Reload {
   register(key: string, owner: ReloadOwner): () => void;
   readonly ready: Promise<void>;
+  readonly state: Readonly<{ pending: boolean }>;
   checkpoint(): void;
   run(): Promise<void>;
 }
@@ -138,6 +141,7 @@ export function createReload(options: {
   reachable?(): Promise<boolean>;
   owners?: Record<string, ReloadOwner>;
   files?: ReloadFiles;
+  factory?: StateFactory;
 }): Reload {
   const key = options.key ?? "otk.reload.v1";
   const owners = new Map<string, ReloadOwner>();
@@ -218,18 +222,27 @@ export function createReload(options: {
       );
     }
   };
-  return {
-    register,
-    ready,
-    checkpoint,
-    async run() {
-      await ready;
-      await options.files?.flush();
-      checkpoint();
-      if (options.reachable && !(await options.reachable())) {
-        throw new ReloadRefused("Still unreachable. Page not reloaded.");
-      }
-      options.navigate();
-    },
-  };
+  const { state, update } = (options.factory ?? createState)({
+    pending: false,
+  });
+  let work: Promise<void> | undefined;
+  async function perform() {
+    await ready;
+    await options.files?.flush();
+    checkpoint();
+    if (options.reachable && !(await options.reachable())) {
+      throw new ReloadRefused("Still unreachable. Page not reloaded.");
+    }
+    options.navigate();
+  }
+  function run(): Promise<void> {
+    if (work) return work;
+    work = Promise.resolve().then(perform).finally(() => {
+      work = undefined;
+      update((draft) => draft.pending = false);
+    });
+    update((draft) => draft.pending = true);
+    return work;
+  }
+  return { register, ready, checkpoint, state, run };
 }

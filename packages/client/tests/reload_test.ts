@@ -270,6 +270,41 @@ Deno.test("unreadable checkpoint leaves startup usable and blocks overwriting re
   assertEquals(writes, 0);
 });
 
+Deno.test("Reload publishes one shared pending checkpoint and releases it on refusal", async () => {
+  const saved = new Map<string, string>();
+  const entered = Promise.withResolvers<void>();
+  const health = Promise.withResolvers<boolean>();
+  let writes = 0, navigations = 0;
+  const reload = createReload({
+    storage: {
+      getItem: (key) => saved.get(key) ?? null,
+      setItem(key, value) {
+        writes++;
+        saved.set(key, value);
+      },
+    },
+    reachable() {
+      entered.resolve();
+      return health.promise;
+    },
+    navigate() {
+      navigations++;
+    },
+  });
+  assertEquals(reload.state.pending, false);
+  const first = reload.run();
+  assertEquals(reload.state.pending, true);
+  await entered.promise;
+  assertEquals(reload.run() === first, true);
+  assertEquals(writes, 1);
+  health.resolve(false);
+  await assertRejects(() => first, ReloadRefused);
+  assertEquals(reload.state.pending, false);
+  assertEquals(navigations, 0);
+  await assertRejects(() => reload.run(), ReloadRefused);
+  assertEquals(writes, 2);
+});
+
 Deno.test("Reload retains pending-send payload and its original custody identity, without a new send", async () => {
   const data = new Map<string, string>();
   const storage = {

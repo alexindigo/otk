@@ -452,6 +452,7 @@ export function createShellState(
     },
   });
   const reload = createReload({
+    factory: solidState,
     key: `otk.reload.v1:${o.api.href}`,
     storage: tabStorage,
     files: drafts.reloadFiles,
