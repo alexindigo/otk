@@ -10,6 +10,11 @@ import { checksAnsweredQuestionInWorkLog } from "../../support/visual-answered-d
 import type { TestState } from "../fixtures/test-state.ts";
 import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
 import { contextMenu, pick, rightClick } from "../pages/menus.ts";
+import {
+  compactionBoundary,
+  expectCompactionBetween,
+  scrollTranscript,
+} from "../pages/transcript.ts";
 import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
@@ -618,6 +623,56 @@ async function captureCanonical(
       await expect(hidden ? reopen : dock).toBeHidden();
       return;
     }
+    case "transcript-compaction":
+      return await shot(["transcript"], async () => {
+        await state.controller.call("scenario", {
+          lease: state.lease.lease,
+          action: "seed-visual-compaction",
+        });
+        await openParent();
+        await open(child);
+        await page.getByRole("button", {
+          name: "Join the conversation",
+          exact: true,
+        }).click();
+        await expect(promptBox(page)).toBeVisible();
+        const reply = transcript(page);
+        const before = "I reviewed the release checklist.";
+        const after = "What should we keep for the handoff?";
+        await expectCompactionBetween(state, page, before, after);
+        const firstPrompt = reply.getByText("Transcript for canonical-child", {
+          exact: true,
+        });
+        await expect(firstPrompt).toBeInViewport();
+        const row = reply.locator(compactionBoundary(state).selector);
+        const plate = row.getByRole("button", {
+          name: "Context compacted",
+          exact: true,
+        });
+        const summary = row.getByText(
+          "The checklist passed. Keep the rollback notes.",
+          { exact: true },
+        );
+        await expect(plate).toHaveAttribute("aria-expanded", "false");
+        await expect(summary).toBeHidden();
+        await plate.click();
+        await expect(plate).toHaveAttribute("aria-expanded", "true");
+        await plate.blur();
+        await scrollTranscript(page, true);
+        // The expanded summary uses more than the narrow viewport; frame the
+        // preceding reply, boundary and newest turn at the tail.
+        for (
+          const text of [
+            before,
+            after,
+            "Keep the checklist and rollback notes.",
+          ]
+        ) {
+          await expect(reply.getByText(text, { exact: true })).toBeInViewport();
+        }
+        await expect(plate).toBeInViewport();
+        await expect(summary).toBeInViewport();
+      });
     case "recovered-retry":
       return await shot(["reply-footer", "records"], async () => {
         await state.controller.call("scenario", {

@@ -33,6 +33,7 @@ import {
   VISUAL_TIME,
 } from "./visual-canon-content.ts";
 import { VISUAL_DISCOVERED, VISUAL_REVIEW } from "./visual-canon-ids.ts";
+import { compactedMessages } from "./visual-compaction.ts";
 import { seedRecoveredRetry } from "./visual-recovered-retry.ts";
 import { failedRunMessages } from "./visual-run-failed.ts";
 import {
@@ -662,6 +663,14 @@ export async function visualCanonScenario(
           return { demands: [...demands] };
         case "scenario": {
           const action = frame.params.action;
+          if (action === "seed-visual-compaction") {
+            childMessages.splice(
+              0,
+              childMessages.length,
+              ...compactedMessages(VISUAL_CHILD),
+            );
+            return null;
+          }
           if (frame.params.sessionID === VISUAL_CHILD && action === "succeed") {
             await seedRecoveredRetry(
               client,
