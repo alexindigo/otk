@@ -14,6 +14,7 @@ import {
   CommandHub,
   operationFailure,
 } from "@otk/client";
+import { type ActionHandler, actionHandler } from "./action-handler.ts";
 import { type CommandPorts, observeCommandHints } from "./command-hints.ts";
 import type { FailureFacts } from "@otk/protocol";
 import type { SelectionFocusGroup } from "./focus.ts";
@@ -102,10 +103,7 @@ type OwnedCommand<A, R> = {
 /** Independently mountable controls get isolated, owner-scoped action IDs. */
 export function ownedAction<A = void, R = void>(
   name: string,
-  run: (
-    args: A,
-    context: import("@otk/client").CommandContext,
-  ) => R | Promise<R>,
+  handler: ActionHandler<A, R>,
   ...configuration: [NoInfer<A>] extends [void] ? [
       options?: Pick<
         Command<NoInfer<A>, R>,
@@ -141,6 +139,6 @@ export function ownedAction<A = void, R = void>(
     title: name,
     category: "Controls",
     ...options,
-    run: (context, args: A) => run(args, context),
+    run: actionHandler(handler),
   } as CommandDefinition<A, R>);
 }

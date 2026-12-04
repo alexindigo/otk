@@ -210,8 +210,10 @@ function ProjectExecution(
   });
   const save = ownedAction(
     "Save execution",
-    function saveExecution(_, { published }) {
-      return editor.save(published);
+    {
+      run({ published }) {
+        return editor.save(published);
+      },
     },
     { enabled: () => editor.canSave },
   );
