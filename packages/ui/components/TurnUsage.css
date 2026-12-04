@@ -127,19 +127,6 @@
   grid-column: 2;
   grid-row: 1;
 }
-.otk-usage-context-bar {
-  grid-column: 1;
-  grid-row: 1;
-  width: 100%;
-  height: calc(4 * var(--otk-unit));
-  flex: none;
-  background: var(--otk-border);
-}
-.otk-usage-context-bar > span {
-  display: block;
-  height: 100%;
-  background: var(--otk-fg-2);
-}
 .otk-usage-notes {
   flex: none;
   display: flex;

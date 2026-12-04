@@ -1,0 +1,30 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+:is(.otk-context-bar, .otk-usage-context-bar) {
+  display: flex;
+  flex: none;
+  background: var(--otk-border);
+}
+.otk-scalar-fill {
+  /* A sole flex item with growth below one takes that fraction of the track. */
+  flex: 0 0 0px;
+  flex-grow: clamp(0, calc(var(--scalar-percent) / 100), 1);
+  height: 100%;
+}
+.otk-context-bar {
+  width: 44px;
+  height: 3px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.otk-context-bar > .otk-scalar-fill {
+  background: var(--otk-fg-3);
+}
+.otk-usage-context-bar {
+  grid-column: 1;
+  grid-row: 1;
+  width: 100%;
+  height: calc(4 * var(--otk-unit));
+}
+.otk-usage-context-bar > .otk-scalar-fill {
+  background: var(--otk-fg-2);
+}
