@@ -382,6 +382,8 @@ export interface ExternalPart {
   name: string;
   data?: string;
   activity?: Activity;
+  /** Run retry evidence is inspected in Work log, not a transcript record. */
+  runAttempt?: true;
   /** Producer-selected failure facts, rendered by the shared failure owner. */
   failure?: PublicFailure;
   source?: NativeSource;

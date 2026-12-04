@@ -5,6 +5,7 @@ import { agentSwatch } from "../theme/agent-color.ts";
 import {
   countLabel,
   elapsed,
+  isRunAttemptRecord,
   metaList,
   passiveRecord,
   segmentDuration,
@@ -237,6 +238,11 @@ function deriveWorkRuns(
     byID.set(part.id, part);
     partFacts.set(part.id, value);
     const kind = workLogBookkeeping(part);
+    if (isRunAttemptRecord(part)) {
+      bookkeeping.push(part);
+      recorded.set(part.id, presentPanel(part).activity);
+      continue;
+    }
     if (kind || passiveRecord(value.activity)) {
       if (value.hidden) continue;
       bookkeeping.push(part);

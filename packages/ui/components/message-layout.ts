@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Message, Part } from "@otk/protocol";
 import type { TranscriptReply } from "@otk/client";
+import { isRunAttemptRecord } from "@otk/client";
 import type { PartPresentation } from "../registries/renderers.ts";
 
 interface PartGroup {
@@ -35,6 +36,7 @@ export function partFrames(
 ): PartFrame[] {
   const frames: PartFrame[] = [];
   for (const part of parts) {
+    if (isRunAttemptRecord(part)) continue;
     const value = presentation(part);
     if (value.hidden) continue;
     if (workProjectedSeparately && value.work) continue;
