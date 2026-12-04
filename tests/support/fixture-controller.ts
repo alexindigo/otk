@@ -887,6 +887,7 @@ try {
           const id = crypto.randomUUID();
           const script = {
             chunks: frame.params.chunks,
+            ...(frame.params.failure ? { failure: frame.params.failure } : {}),
             ...(frame.params.failHelper
               ? {
                 forPrompt: "Run the provider error fixture",

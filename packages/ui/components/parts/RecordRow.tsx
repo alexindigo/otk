@@ -133,7 +133,11 @@ export function RecordRow(props: PartProps): import("solid-js").Element {
                 class="otk-tool-row"
                 heading={{ class: "otk-tool-state" }}
                 ref={frame}
-                trigger={{ variant: "span", element: trigger, hasBox: details }}
+                trigger={{
+                  variant: props.row?.fullLabel ? "full" : "span",
+                  element: trigger,
+                  hasBox: details,
+                }}
                 outgoing={activity()?.direction === "outgoing"
                   ? true
                   : undefined}

@@ -563,29 +563,50 @@ export function presentFailure(
   return shipped.present(failure, placement);
 }
 
-/** A retained native execution record owns these facts once per logical reply.
- * Keep a legacy assistant error only when no such record is available. Tool or
- * command failures do not spend this session-execution fallback. */
-export function replyErrorFeedback(
-  message: import("@otk/protocol").Message,
-  failures: readonly PublicFailure[],
-  target?: FailureTarget,
+/** The reply line presents only the verdict published by the harness. */
+export function runStatusFeedback(
+  status: import("@otk/protocol").RunStatus | undefined,
+  openWork?: () => void,
 ): Feedback | undefined {
-  if (message.role !== "assistant" || message.interrupted || !message.error) {
-    return;
+  if (status?.state === "retrying") {
+    return {
+      kind: "pending",
+      text: `Retrying (attempt ${status.attempt})`,
+      action: openWork ? { label: "Work log", run: openWork } : undefined,
+    };
   }
-  if (
-    failures.some((failure) =>
-      (failure.code === "native.execution" ||
-        failure.code === "session.failure") &&
-      failure.facts?.record &&
-      failure.facts.target?.sessionID === message.sessionID
-    )
-  ) return;
-  return errorFeedback(message.error.message, {
-    actionLabel: "Running session",
-    target,
-  });
+  if (status?.state !== "failed") return;
+  const text = `Failed: ${status.cause}`;
+  const described = presentFailure(
+    status.failure ?? {
+      code: "native.execution",
+      retry: "none",
+      diagnosticID: "validation",
+      facts: { reason: status.cause },
+    },
+  );
+  return {
+    ...described,
+    text,
+    action: undefined,
+    failure: described.failure && {
+      ...described.failure,
+      heading: text,
+      reference: undefined,
+      target: { label: "" },
+    },
+  };
+}
+
+/** Keep the native record for Source and Details, but paint it only once. */
+export function isRunFailureRecord(
+  status: import("@otk/protocol").RunStatus | undefined,
+  part: import("@otk/protocol").Part,
+): boolean {
+  return part.kind === "external" && !!part.failure &&
+    (part.failure.facts?.runVerdict === true ||
+      status?.state === "failed" &&
+        part.failure.diagnosticID === status.failure?.diagnosticID);
 }
 /**
  * A session view's composer-origin pointer: its own composer feedback, or the
@@ -687,6 +708,7 @@ export function sessionFailurePlacement(input: {
   diagnostics?: SessionErrorState;
   local?: Feedback;
   transcript: Pick<TranscriptState, "messageIDs" | "retryOlderPage"> & {
+    messagesByID?: TranscriptState["messagesByID"];
     gaps?: readonly { failure?: FailureValue }[];
   };
   pageFailure?: string | FailureValue;
@@ -700,6 +722,15 @@ export function sessionFailurePlacement(input: {
   const observations = (diagnostics?.observations ?? []).filter((item) => {
     if (item.cleared || item.source !== "event" || !item.failure) return false;
     const { facts, diagnosticID } = item.failure;
+    // 2.229 / D105: a verdict's diagnostic cannot grow a second outlet even
+    // when its turn is reverted, paged out, or not yet acquired.
+    if (facts?.runVerdict) return false;
+    const row = facts?.record &&
+      transcript.messagesByID?.[facts.record.messageID];
+    if (
+      row?.role === "context" && row.runStatus?.state === "failed" &&
+      row.runStatus.failure?.diagnosticID === diagnosticID
+    ) return false;
     return (!facts?.target?.sessionID ||
       facts.target.sessionID === target.sessionID) &&
       (!facts?.target?.sidecarId ||

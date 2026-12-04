@@ -7,6 +7,8 @@ export interface WorkTime {
 /** Alternate headings can borrow the existing record body and disclosure. */
 export interface PartRowSlots {
   label: string;
+  /** Use the whole heading track when the detail has its own row. */
+  fullLabel?: boolean;
   required?: () => boolean;
   tone?: "danger";
   trail?: () => Element;

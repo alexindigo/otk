@@ -145,14 +145,22 @@ test.describe("native accepted failure", () => {
       exact: true,
     });
     const failure = transcript.locator(
-      '[data-native-record$="/request-failure"]',
+      '.otk-reply-end [role="alert"][aria-label^="Failed:"]',
     );
     await expect(failure).toHaveCount(1);
     for (const row of await failure.all()) {
       await expect(row).toBeVisible();
-      await expect(row).toContainText("Running session failed");
       await expect(row).toContainText("scripte");
     }
+    await expect(transcript.locator('[data-native-record$="/request-failure"]'))
+      .toHaveCount(0);
+    const details = failure.getByRole("button", {
+      name: "Details",
+      exact: true,
+    });
+    await expect(details).toBeVisible();
+    await expect(failure.getByRole("button", { name: /retry|resend/i }))
+      .toHaveCount(0);
     const reasons = await failure.allTextContents();
     await expect(transcript.locator('[data-role="user"]')).toContainText(
       "This prompt was accepted by the native",
@@ -168,8 +176,14 @@ test.describe("native accepted failure", () => {
       promptBox!.y + promptBox!.height - 1,
     );
     if (state.controller.info!.version.startsWith("1.")) {
+      if (await details.getAttribute("aria-expanded") === "false") {
+        await details.click();
+      }
       await expect(failure).toContainText("scripted");
       await expect(failure).toContainText("gpt-scripted");
+      if (await details.getAttribute("aria-expanded") === "true") {
+        await details.click();
+      }
     }
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });

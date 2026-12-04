@@ -129,7 +129,12 @@ export class OpencodeV1Adapter implements Harness {
   #failureAttempts = new FailureAttempts();
   #failureTurns = new Map<
     string,
-    { candidate?: string; prompt?: string; created?: number }
+    {
+      candidate?: string;
+      prompt?: string;
+      created?: number;
+      retryRecord?: string;
+    }
   >();
   storage(storage: import("@otk/harness").PluginStorage): void {
     this.#retention.bind(storage);
@@ -1265,6 +1270,29 @@ export class OpencodeV1Adapter implements Harness {
     });
   }
   #terminals = new Map<string, TerminalEvidence>();
+  #resumeRetry(sessionID: string): void {
+    const turn = this.#failureTurns.get(sessionID);
+    if (!turn?.retryRecord) return;
+    const record = this.#retention.get(sessionID, turn.retryRecord);
+    turn.retryRecord = undefined;
+    const retry = record?.message?.runStatus;
+    if (!record?.message || retry?.state !== "retrying") return;
+    const resumed = {
+      ...record.message,
+      runStatus: {
+        state: "running" as const,
+        turnID: retry.turnID,
+        at: Math.max(Date.now(), retry.at + 1),
+      },
+    };
+    this.#retention.put({ ...record, message: resumed });
+    if (this.buffers.subscribed(sessionID)) {
+      this.#sink?.content(sessionID, {
+        op: "message.upsert",
+        message: recordReference(resumed),
+      });
+    }
+  }
   #deliveries?: DeliveryBackfill;
   #deliveryJoin?: DeliveryJoin;
   #applyDelivered(
@@ -2762,14 +2790,25 @@ export class OpencodeV1Adapter implements Harness {
           created,
           "session.retry",
           status,
+          undefined,
+          this.#failureTurns.get(sessionID)?.prompt ??
+            (previous?.message?.role === "context"
+              ? previous.message.runStatus?.turnID
+              : undefined),
         );
         this.#retention.put({ id: key, sessionID, created, message });
+        const turn = this.#failureTurns.get(sessionID);
+        if (turn && message.runStatus?.state === "retrying") {
+          turn.retryRecord = key;
+        }
         if (this.buffers.subscribed(sessionID)) {
           sink.content(sessionID, {
             op: "message.upsert",
             message: recordReference(message),
           });
         }
+      } else if (status.type === "busy") {
+        this.#resumeRetry(sessionID);
       }
       if (entry) {
         if (status.type === "idle") this.#idle.set(sessionID, this.#connection);
@@ -2841,12 +2880,16 @@ export class OpencodeV1Adapter implements Harness {
         `request:failure:${failure.diagnosticID}`,
         event.payload.id,
       );
+      // Overflow may request a compaction and continue. The assistant header,
+      // not this notification, distinguishes disabled compaction.
+      const terminal = error?.name !== "ContextOverflowError";
       const message = requestFailureRecord(
         sessionID,
         failure,
         this.#failureCreated(sessionID, recordID),
         this.#failureTurns.get(sessionID)?.prompt,
         recordID,
+        terminal,
       );
       const previous = this.#retention.get(sessionID, message.id);
       const priorPart = previous?.message?.parts.find((part) =>
@@ -2877,6 +2920,7 @@ export class OpencodeV1Adapter implements Harness {
         previous?.created ?? message.time.created,
         previous?.message ? previous.message.replyTo : message.replyTo,
         recordID,
+        terminal,
       );
       const retainedPart = retained.parts[0];
       const retainedFailure = retainedPart.kind === "external"
@@ -3220,6 +3264,8 @@ export class OpencodeV1Adapter implements Harness {
               info!,
               info!.role === "user" || info!.summary ? native.parts : [],
               completedOutput ?? this.buffers.outputTime(info!.id),
+              undefined,
+              native.parts,
             ),
             colors = this.#colors.peek(this.#directory(sessionID), sessionID);
           if (!this.#current(controller)) return;

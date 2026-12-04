@@ -109,11 +109,13 @@ export function requestFailureRecord(
   created = Date.now(),
   replyTo?: string,
   id = `request:failure:${failure.diagnosticID}`,
+  terminal = failure.code === "native.execution",
 ): ContextMessage {
   failure = {
     ...failure,
     facts: {
       ...failure.facts,
+      ...(terminal ? { runVerdict: true as const } : {}),
       record: {
         messageID: id,
         label: failure.facts?.action === "session.prompt" &&
@@ -131,6 +133,17 @@ export function requestFailureRecord(
     // retained row's observation clock is ordering, not native outcome proof.
     outcomeTime: outcomeTime({}),
     ...(replyTo ? { replyTo } : {}),
+    ...(terminal
+      ? {
+        runStatus: {
+          state: "failed",
+          turnID: replyTo ?? id,
+          at: created,
+          cause: failure.facts?.reason ?? "Native execution failed",
+          failure,
+        },
+      }
+      : {}),
     time: { created },
     parts: [{
       kind: "external",

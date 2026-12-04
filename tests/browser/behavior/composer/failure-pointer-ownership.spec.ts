@@ -8,7 +8,7 @@ test.use({ profile: "composer-request-failure" });
 
 test.describe("accepted send", () => {
   test.use({ profile: "isolated" });
-  test("composer.revert-removes-pointer-but-keeps-the-failure", {
+  test("composer.2.229 D105: revert removes the footer verdict with its turn", {
     tag: ["@composer", "@revert", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
     const source = await state.native<{ id: string }>("/session", "POST", {
@@ -32,9 +32,21 @@ test.describe("accepted send", () => {
     await input.fill("Revert from this failed prompt");
     await input.press("Enter");
     const notice = page.locator(".otk-composer-notice");
-    const record = page.locator('[data-native-record$="/request-failure"]');
+    const record = page.locator(
+      '.otk-reply-end [role="alert"][aria-label^="Failed:"]',
+    );
     await expect(record).toHaveCount(1);
-    await expect(notice.locator(".otk-failure-reference")).toHaveCount(1);
+    await expect(record).toBeVisible();
+    await expect(notice).toHaveCount(0);
+    const details = record.getByRole("button", {
+      name: "Details",
+      exact: true,
+    });
+    await details.click();
+    await expect(record.locator(".otk-failure-detail-body")).toContainText(
+      "scripte",
+    );
+    await details.click();
 
     // 1.19.3 leaves the native run busy after the invalid-model error. End
     // that run without the composer Stop action withdrawing the test prompt.
@@ -57,13 +69,21 @@ test.describe("accepted send", () => {
       "Reverted from",
     );
     await expect(record).toHaveCount(0);
-    await expect(notice.locator(".otk-failure-reference")).toHaveCount(0);
-    await expect(notice.locator(".otk-failure-heading")).toHaveText(
-      "Running session failed",
-    );
-    await expect(page.getByText("Running session failed", { exact: true }))
-      .toHaveCount(1);
-    await info.attach("reverted-failure-without-pointer", {
+    await expect(notice).toHaveCount(0);
+    await page.reload();
+    await expect(page.locator(".otk-revert-group")).toBeVisible();
+    await expect(record).toHaveCount(0);
+    await expect(notice).toHaveCount(0);
+    const archive = page.locator(".otk-revert-group");
+    const toggle = archive.locator(".otk-record-group-toggle");
+    if (await toggle.getAttribute("aria-expanded") === "false") {
+      await toggle.click();
+    }
+    await expect(archive).toContainText("Revert from this failed prompt");
+    await expect(archive.locator('[data-native-record$="/request-failure"]'))
+      .toHaveCount(0);
+    await expect(record).toHaveCount(0);
+    await info.attach("reverted-turn-without-verdict", {
       body: await page.screenshot({ fullPage: true }),
       contentType: "image/png",
     });

@@ -183,6 +183,7 @@ export interface Commands {
     lease: string;
     chunks: string[];
     failHelper?: true;
+    failure?: { status: 503 | 403; message: string; retryAfter?: number };
     reasoning?: string[];
     gate?: "held" | "stepped";
     delay?: number;
@@ -316,6 +317,7 @@ export function request(value: unknown): ControlRequest {
       "lease",
       "chunks",
       "failHelper",
+      "failure",
       "reasoning",
       "gate",
       "delay",
@@ -379,6 +381,20 @@ export function request(value: unknown): ControlRequest {
           p.gate !== "held" || p.target || !Array.isArray(p.chunks) ||
           p.chunks.length)
       ) throw new Error("Invalid failed-helper provider script");
+      if (p.failure !== undefined) {
+        const failure = object(p.failure);
+        keys(failure, ["status", "message", "retryAfter"]);
+        text(failure.message);
+        if (
+          (failure.status !== 503 && failure.status !== 403) ||
+          (failure.retryAfter !== undefined &&
+            (typeof failure.retryAfter !== "number" ||
+              !Number.isSafeInteger(failure.retryAfter) ||
+              failure.retryAfter < 0)) ||
+          p.failHelper || p.tool || p.gate || p.target ||
+          !Array.isArray(p.chunks) || p.chunks.length
+        ) throw new Error("Invalid run-status provider script");
+      }
       if (
         p.reasoning !== undefined &&
         (!Array.isArray(p.reasoning) ||

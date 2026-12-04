@@ -121,19 +121,27 @@ export async function v1NoticesScenario() {
         question: "Run the focused checks?",
       }],
     }),
-    eventRecord("fixture", "retry:retained", 7500, "session.retry", {
-      attempt: 1,
-      message: "Free usage exceeded, subscribe to Go",
-      next: 8000,
-      action: {
-        reason: "free_tier_limit",
-        provider: "fixture",
-        title: "Free limit reached",
-        message: "Subscribe to continue",
-        label: "subscribe",
-        link: "https://opencode.ai/go",
+    eventRecord(
+      "fixture",
+      "retry:retained",
+      7500,
+      "session.retry",
+      {
+        attempt: 1,
+        message: "Free usage exceeded, subscribe to Go",
+        next: 8000,
+        action: {
+          reason: "free_tier_limit",
+          provider: "fixture",
+          title: "Free limit reached",
+          message: "Subscribe to continue",
+          label: "subscribe",
+          link: "https://opencode.ai/go",
+        },
       },
-    }),
+      undefined,
+      "prompt",
+    ),
   ].map((message) => ({ ...message, sessionID })));
   const progressID = "tstv1-atmosphera";
   const progress: Message[] = [
