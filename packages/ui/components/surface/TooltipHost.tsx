@@ -2,7 +2,7 @@
 import { createSignal, type Element, onSettled, Show } from "solid-js";
 import { hoverIntent } from "../hover-intent.ts";
 import type { HelpFacts } from "../tooltip.ts";
-import { retainsHelpPointer } from "./help-pointer.ts";
+import { retainsHelpPointer, TRANSIENT_HELP } from "./help-pointer.ts";
 import Popover, {
   cancelHelpOnOpen,
   canShowHelp,
@@ -77,6 +77,7 @@ export default function TooltipHost(): Element {
       updates.disconnect();
       candidate = next;
       intent = next && hoverIntent(next, {
+        closeOn: TRANSIENT_HELP.closeOn,
         open: (reason) => {
           if (
             !canShowHelp(next) || visible ||
@@ -144,6 +145,7 @@ export default function TooltipHost(): Element {
     <Popover
       label="Control help"
       tooltipOnly
+      helpPlacement={TRANSIENT_HELP.place}
       onClose={closed}
       control={(control) => surface = control}
     >
