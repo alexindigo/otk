@@ -31,8 +31,10 @@ export function observeTranscriptPaint(
   request = requestAnimationFrame,
   cancel = cancelAnimationFrame,
 ): () => void {
+  let active = true;
   let previous: string | undefined;
-  const inspect = () => {
+  function inspect() {
+    if (!active) return;
     const current = sample();
     if (!current) return;
     const key = JSON.stringify(current);
@@ -42,7 +44,10 @@ export function observeTranscriptPaint(
     }
     previous = key;
     frame = request(inspect);
-  };
+  }
   let frame = request(inspect);
-  return () => cancel(frame);
+  return function dispose() {
+    active = false;
+    cancel(frame);
+  };
 }

@@ -4,11 +4,10 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
 import { pick, rightClick } from "../../pages/menus.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
+import type { Page } from "@playwright/test";
 
-test.use({ profile: "revert-native" });
-test("revert.saved-view-does-not-acknowledge-unseen-live-finishes", {
-  tag: ["@revert", "@messages", "@isolated"],
-}, async ({ isolatedState: state, page }) => {
+async function replaceConversation(state: TestState, page: Page) {
   const source = await state.native<{ id: string }>("/session", "POST", {
     title: "Live work behind saved branch",
   });
@@ -34,6 +33,14 @@ test("revert.saved-view-does-not-acknowledge-unseen-live-finishes", {
     "data-state",
     "none",
   );
+  return row;
+}
+
+test.use({ profile: "revert-native" });
+test("revert.saved-view-does-not-acknowledge-unseen-live-finishes", {
+  tag: ["@revert", "@messages", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const row = await replaceConversation(state, page);
   await rightClick(page, ".otk-messages");
   await pick(page, "Saved conversation copies (1)");
   await state.queue(["New live finish not yet read."]);
@@ -60,4 +67,33 @@ test("revert.saved-view-does-not-acknowledge-unseen-live-finishes", {
     "data-state",
     "none",
   );
+});
+
+test("revert.saved-view-retires-the-live-paint-failure", {
+  tag: ["@revert", "@messages", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  await replaceConversation(state, page);
+  const live = page.locator(".otk-messages");
+  const failed = page.getByText("Messages couldn't be shown", { exact: true });
+  // Reproduce a real paint witness without touching the acquired live data.
+  const fault = await page.addStyleTag({
+    content:
+      ".otk-message-flow [data-virtual-key] { display: none !important; }",
+  });
+  await expect(failed).toBeVisible();
+  await rightClick(page, ".otk-messages");
+  await pick(page, "Saved conversation copies (1)");
+  const saved = page.getByRole("region", {
+    name: "Saved earlier branch",
+    exact: true,
+  });
+  await expect(saved).toContainText("Earlier reply.");
+  await fault.evaluate((style) => style.parentNode!.removeChild(style));
+  await saved.getByRole("button", {
+    name: "Back to live conversation",
+    exact: true,
+  }).click();
+  await expect(live.getByText("Replacement reply.", { exact: true }))
+    .toBeInViewport();
+  await expect(failed).toHaveCount(0);
 });
