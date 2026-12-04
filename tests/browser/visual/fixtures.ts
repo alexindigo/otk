@@ -14,27 +14,45 @@ import type { TestLease } from "../../support/fixture-control.ts";
 import { registry, visualRun } from "./artifacts.ts";
 import type { Rect, Regions } from "./regions.ts";
 
-export async function measureComposerSubmit(
+export async function measureButtonRegions(
   page: Page,
   registered: Regions,
   bounds: Record<string, Rect>,
 ) {
-  const region = registered["composer-submit"];
-  if (!region) return;
-  const button = page.locator(
-    ".otk-composer-submit [data-primary-action]:visible",
-  );
-  await expect(button).toHaveCount(1);
-  const box = await button.boundingBox();
-  if (!box) throw new Error("Missing composer submit bounds");
-  const left = Math.floor(box.x), top = Math.floor(box.y);
-  expect(region).toEqual([[
-    left,
-    top,
-    Math.ceil(box.x + box.width) - left,
-    Math.ceil(box.y + box.height) - top,
-  ]]);
-  bounds["composer-submit"] = [box.x, box.y, box.width, box.height];
+  for (const [key, locate] of Object.entries(buttonRegions)) {
+    const region = registered[key];
+    if (!region) continue;
+    const control = locate(page);
+    await expect(control).toHaveCount(1);
+    const box = await control.boundingBox();
+    if (!box) throw new Error(`Missing bounds for ${key}`);
+    const left = Math.floor(box.x), top = Math.floor(box.y);
+    expect(region).toEqual([[
+      left,
+      top,
+      Math.ceil(box.x + box.width) - left,
+      Math.ceil(box.y + box.height) - top,
+    ]]);
+    bounds[key] = [box.x, box.y, box.width, box.height];
+  }
+}
+
+const buttonRegions: Record<string, (page: Page) => Locator> = {
+  "composer-submit": (page) =>
+    page.locator(".otk-composer-submit [data-primary-action]:visible"),
+  "save-templates": (page) =>
+    page.getByRole("button", { name: "Save templates", exact: true }),
+  "reload-cta": (page) =>
+    page.locator(".otk-toast").getByRole("button", {
+      name: "Reload",
+      exact: true,
+    }),
+  "request-cta": (page) =>
+    page.locator("[data-primary-action]:not(.otk-composer-submit *):visible"),
+};
+
+export function surfaceRegion(id: string): boolean {
+  return !Object.hasOwn(buttonRegions, id);
 }
 
 function renderer(chromium: string) {
