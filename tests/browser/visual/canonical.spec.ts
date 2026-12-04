@@ -9,6 +9,7 @@ import {
 import { checksAnsweredQuestionInWorkLog } from "../../support/visual-answered-driver.ts";
 import type { TestState } from "../fixtures/test-state.ts";
 import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
+import { contextMenu, pick, rightClick } from "../pages/menus.ts";
 import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import type { Rect } from "./regions.ts";
@@ -149,6 +150,8 @@ async function captureCanonical(
     "settings-header": () => settings(page).locator(":scope > header"),
     "settings-rows": () =>
       settings(page).getByRole("region", { name: "Appearance settings" }),
+    "display-dialog": () =>
+      page.getByRole("dialog", { name: "Display preferences", exact: true }),
     "project-settings": () =>
       settings(page).getByRole("region", {
         name: "Project settings",
@@ -260,6 +263,17 @@ async function captureCanonical(
     );
   const projectVisit = () => projectRow().locator(".otk-project-visit time");
   switch (scene) {
+    case "display-dialog":
+      return await shot(["display-dialog"], async () => {
+        await open(parent);
+        await rightClick(page, ".otk-project-chip-trigger");
+        await pick(page, "Display preferences");
+        const dialog = regions["display-dialog"]();
+        await expect(contextMenu(page)).toBeHidden();
+        await expect(dialog.getByRole("checkbox", { name: "Show cost" }))
+          .toBeChecked();
+        await page.mouse.move(0, registry.height - 1);
+      });
     case "model-picker":
       return await shot([
         "model-menu",
