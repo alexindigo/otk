@@ -1,9 +1,113 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { createDirectoryCatalogs } from "../directory-catalogs.ts";
 import { createCatalogCodecs } from "@otk/protocol";
-import { catalogPending } from "../catalog-resource.ts";
+import { catalogPending, catalogReadFeedback } from "../catalog-resource.ts";
 import type { CatalogChunk, CatalogPublication } from "@otk/protocol";
+
+Deno.test("catalog Retry ignores a superseded unavailable read", async () => {
+  const unavailable = (revision: number): CatalogPublication => ({
+    instance: "host",
+    directory: "/p",
+    generation: "g",
+    revision,
+    paths: { style: "posix", separator: "/" },
+    values: { commands: { state: "unavailable", revision } },
+  });
+  const refreshes: unknown[] = [];
+  const owner = createDirectoryCatalogs({
+    watch: () => ({ result: Promise.resolve(unavailable(1)), release() {} }),
+    demand: () => Promise.resolve(),
+    refresh: (_directory, kinds) => {
+      refreshes.push(kinds);
+      return Promise.resolve();
+    },
+    codecs: createCatalogCodecs(),
+  });
+  const lease = owner.acquire("/p");
+  const commands = lease.view("commands");
+  try {
+    await lease.ready();
+    assertEquals(lease.view("files").state.tag, "unsupported");
+    assertEquals(catalogReadFeedback(lease.view("files"), "files"), undefined);
+    const stale = catalogReadFeedback(commands, "commands")?.action;
+    owner.receive({ t: "catalog.snapshot", catalog: unavailable(2) });
+    stale!.run();
+    await Promise.resolve();
+    assertEquals(refreshes, []);
+    const latest = catalogReadFeedback(commands, "commands")?.action;
+    latest!.run();
+    await Promise.resolve();
+    assertEquals(refreshes, [["commands"]]);
+  } finally {
+    lease.release();
+    owner.stop();
+  }
+});
+
+Deno.test("catalog Retry replays the failed demand without refreshing other kinds", async () => {
+  const kinds = { commands: { state: "digesting", revision: 0 } } as const;
+  const header: CatalogPublication = {
+    instance: "host",
+    directory: "/p",
+    generation: "g",
+    revision: 0,
+    paths: { style: "posix", separator: "/" },
+    values: kinds,
+  };
+  const calls: unknown[] = [];
+  const owner = createDirectoryCatalogs({
+    watch: () => ({ result: Promise.resolve(header), release() {} }),
+    demand(directory, selected, intent) {
+      calls.push({ directory, selected, intent });
+      if (calls.length === 1) {
+        return Promise.reject(new Error("Native read rejected"));
+      }
+      owner.receive({
+        t: "catalog.snapshot",
+        catalog: {
+          ...header,
+          revision: 1,
+          values: { commands: { state: "ready", revision: 1, value: [] } },
+        },
+      });
+      return Promise.resolve();
+    },
+    refresh: () => Promise.reject(new Error("Unexpected refresh")),
+    codecs: createCatalogCodecs(),
+  });
+  const lease = owner.acquire("/p");
+  const commands = lease.view("commands");
+  try {
+    await lease.ready();
+    assertEquals(catalogReadFeedback(commands, "commands")?.kind, "pending");
+    await assertRejects(() => commands.settle(), Error, "Native read rejected");
+    assertEquals(commands.state.tag, "failed");
+    assertEquals((await commands.settle()).tag, "failed");
+    assertEquals(calls.length, 1);
+    const ready = Promise.withResolvers<void>();
+    const stop = commands.subscribe((state) => {
+      if (state.tag === "ready") ready.resolve();
+    });
+    try {
+      const retry = catalogReadFeedback(commands, "commands")?.action;
+      assertEquals(retry?.label, "Retry");
+      retry!.run();
+      await ready.promise;
+      assertEquals(commands.state, { tag: "ready", value: [] });
+      assertEquals(catalogReadFeedback(commands, "commands"), undefined);
+      assertEquals(calls, [
+        { directory: "/p", selected: ["commands"], intent: "consumer" },
+        { directory: "/p", selected: ["commands"], intent: "consumer" },
+      ]);
+    } finally {
+      stop();
+    }
+  } finally {
+    lease.release();
+    owner.stop();
+  }
+});
 
 Deno.test("choice state distinguishes capability, header, complete value and failure", async () => {
   const header: CatalogPublication = {

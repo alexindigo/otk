@@ -85,7 +85,7 @@ test("composer.completion-reveals-keyboard-selection-without-moving-focus", {
 
 test("composer.completion-keeps-selection-when-a-held-catalog-arrives", {
   tag: ["@composer", "@isolated"],
-}, async ({ isolatedState: state, page }) => {
+}, async ({ isolatedState: state, page }, info) => {
   const transport = await wire(page);
   transport.hold((frame) =>
     frame.t === "catalog.chunk" && frame.kind === "files"
@@ -98,11 +98,17 @@ test("composer.completion-keeps-selection-when-a-held-catalog-arrives", {
   )
     .toBe(true);
   await expect(menu.getByRole("option", { name: /candidate-/ })).toHaveCount(0);
+  await expect(
+    page.locator(".otk-autocomplete").getByRole("status").filter({
+      hasText: "Loading files",
+    }),
+  ).toBeVisible();
   await expect.poll(() => options.count()).toBeGreaterThan(1);
   const selected = await options.nth(1).textContent();
   await input.press("ArrowDown");
   const active = menu.getByRole("option", { selected: true });
   await expect(active).toHaveText(selected!);
+  await page.screenshot({ path: info.outputPath("mention-loading.png") });
   transport.release();
   await expect.poll(() =>
     menu.getByRole("option", { name: /candidate-/ }).count()
@@ -111,4 +117,46 @@ test("composer.completion-keeps-selection-when-a-held-catalog-arrives", {
   await expect(active).toHaveText(selected!);
   await expect.poll(() => fullyVisible(active)).toBe(true);
   await expect(input).toBeFocused();
+});
+
+test("composer.completion-retries-only-the-rejected-file-read", {
+  tag: ["@composer", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  let rejected = false;
+  const transport = await wire(page, (frame) => {
+    if (
+      !rejected && frame.method === "catalogs.demand" &&
+      JSON.stringify(frame.params?.kinds) === '["files"]'
+    ) {
+      rejected = true;
+      // Exercise the real RPC rejection while leaving the catalog watch live.
+      return { ...frame, params: { ...frame.params, intent: "invalid" } };
+    }
+    return frame;
+  });
+  const menu = await openLargeMenu(state, page);
+  const retry = page.locator(".otk-autocomplete").getByRole("button", {
+    name: "Retry",
+  });
+  await expect(retry).toBeVisible();
+  expect(rejected).toBe(true);
+  await expect.poll(() => menu.getByRole("option").count()).toBeGreaterThan(0);
+  await expect(menu.getByRole("option", { name: /candidate-/ })).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("mention-failed-retry.png") });
+  const before = transport.sent.length;
+  await retry.click();
+  await expect.poll(() =>
+    menu.getByRole("option", { name: /candidate-/ }).count()
+  )
+    .toBeGreaterThan(10);
+  await expect(retry).toHaveCount(0);
+  expect(
+    transport.sent.slice(before).filter(({ frame }) =>
+      frame.method === "catalogs.demand" || frame.method === "catalogs.refresh"
+    ).map(({ frame }) => ({
+      method: frame.method,
+      kinds: frame.params?.kinds,
+    })),
+  )
+    .toEqual([{ method: "catalogs.demand", kinds: ["files"] }]);
 });

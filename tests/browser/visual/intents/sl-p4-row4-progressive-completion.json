@@ -1,0 +1,31 @@
+{
+  "schema": 2,
+  "issue": "Snow Leopard packet 4 row 4",
+  "reason": "Give completion read feedback a place inside the menu but outside the scrolling listbox. The shared menu frame now owns the border and corners.",
+  "changes": [
+    {
+      "scene": "completion-mention",
+      "width": 1280,
+      "region": "completion-menu",
+      "expect": "The inset scrollbar and menu edges follow the shared frame; row positions and the selected file stay unchanged."
+    },
+    {
+      "scene": "completion-mention",
+      "width": 600,
+      "region": "completion-menu",
+      "expect": "The inset scrollbar and menu edges follow the shared frame in the narrow menu without changing the selected file."
+    },
+    {
+      "scene": "completion-slash",
+      "width": 1280,
+      "region": "completion-menu",
+      "expect": "The frame paints the menu edges around the independent command listbox with the same command rows."
+    },
+    {
+      "scene": "completion-slash",
+      "width": 600,
+      "region": "completion-menu",
+      "expect": "The frame paints the narrow menu edges around the independent command listbox with the same command rows."
+    }
+  ]
+}

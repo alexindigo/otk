@@ -64,6 +64,7 @@ export interface ShellPorts {
   filePaths?: FilePathPorts;
   connection(id: string): SidecarConnection;
   inbox(id: string): InboxModel;
+  visibleCommands?: import("@otk/client").ServerResources["visibleCommands"];
   approvals(id: string): ApprovalModel;
   reportFailure?(cause: unknown): void;
   openProject(project: ProjectSelection): void;

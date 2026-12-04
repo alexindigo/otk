@@ -28,7 +28,7 @@ const trigger = (value: string, caret: number) =>
     ? { start: 0, end: caret, query: value.slice(1, caret) }
     : undefined;
 
-Deno.test("completion keeps the selected ID when the same query is reranked", async () => {
+Deno.test("completion follows the top rank until navigation locks an ID", async () => {
   let rows = options;
   const owner = client.createPromptCompletion({
     sources: [{ trigger, options: () => Promise.resolve(rows), select() {} }],
@@ -37,44 +37,89 @@ Deno.test("completion keeps the selected ID when the same query is reranked", as
     },
   });
   try {
-    await owner.update(input());
-    owner.move(1);
-    rows = [options[2], options[0], options[1]];
-    await owner.update(input());
-    assertEquals(owner.state.options[owner.state.choice].id, "file");
-    assertEquals(owner.state.choice, 2);
-  } finally {
-    owner.dispose();
-  }
-});
-
-Deno.test("completion falls back to the nearest rank when the selected ID disappears", async () => {
-  let rows = options;
-  const owner = client.createPromptCompletion({
-    sources: [{ trigger, options: () => Promise.resolve(rows), select() {} }],
-    fail: (error) => {
-      throw error;
-    },
-  });
-  try {
-    await owner.update(input());
-    owner.move(1);
-    rows = [options[0], options[2]];
-    await owner.update(input());
-    assertEquals(owner.state.options[owner.state.choice].id, "agent");
-    rows = [options[0]];
-    await owner.update(input());
+    const value = input();
+    await owner.update({ ...value, revisions: [1] });
     assertEquals(owner.state.options[owner.state.choice].id, "directory");
+    rows = [options[2], options[0], options[1]];
+    await owner.update({ ...value, revisions: [2] });
+    assertEquals(owner.state.options[owner.state.choice].id, "agent");
+    assertEquals(owner.state.choice, 0);
+
+    owner.move(2);
+    rows = options;
+    await owner.update({ ...value, revisions: [3] });
+    assertEquals(owner.state.options[owner.state.choice].id, "file");
+    assertEquals(owner.state.choice, 1);
   } finally {
     owner.dispose();
   }
 });
 
-Deno.test("a new completion query resets the selection even if the selected ID remains", async () => {
+Deno.test("choosing a row locks its ID if the source refreshes the same input", async () => {
+  const value = input();
+  let rows = options;
+  let refresh: Promise<void> | undefined;
   const owner = client.createPromptCompletion({
     sources: [{
       trigger,
-      options: () => Promise.resolve(options),
+      options: () => Promise.resolve(rows),
+      select: () => {
+        rows = [options[0], options[2], options[1]];
+        refresh = owner.update({ ...value, revisions: [2] });
+      },
+    }],
+    fail: (error) => {
+      throw error;
+    },
+  });
+  try {
+    await owner.update({ ...value, revisions: [1] });
+    owner.choose(2);
+    assertEquals(owner.state.choice, 2);
+    await refresh;
+    assertEquals(owner.state.options[owner.state.choice].id, "agent");
+    assertEquals(owner.state.choice, 1);
+  } finally {
+    owner.dispose();
+  }
+});
+
+Deno.test("completion falls back to the nearest rank when a catalog refresh removes the selected ID", async () => {
+  const extra = { id: "extra", label: "Extra" };
+  let rows = [...options, extra];
+  const owner = client.createPromptCompletion({
+    sources: [{ trigger, options: () => Promise.resolve(rows), select() {} }],
+    fail: (error) => {
+      throw error;
+    },
+  });
+  try {
+    const value = input();
+    await owner.update({ ...value, revisions: [1] });
+    owner.move(2);
+    rows = [options[0], options[1], extra];
+    await owner.update({ ...value, revisions: [2] });
+    assertEquals(owner.state.options[owner.state.choice].id, "extra");
+    assertEquals(owner.state.choice, 2);
+    rows = [options[0], options[1]];
+    await owner.update({ ...value, revisions: [3] });
+    assertEquals(owner.state.options[owner.state.choice].id, "file");
+    assertEquals(owner.state.choice, 1);
+  } finally {
+    owner.dispose();
+  }
+});
+
+Deno.test("typing more selects the newly ranked top completion even if the selected ID remains", async () => {
+  const owner = client.createPromptCompletion({
+    sources: [{
+      trigger,
+      options: (token) => {
+        const rows = token.query === "readm"
+          ? [options[2], options[0], options[1]]
+          : options;
+        return Promise.resolve(rows);
+      },
       select() {},
     }],
     fail: (error) => {
@@ -84,8 +129,37 @@ Deno.test("a new completion query resets the selection even if the selected ID r
   try {
     await owner.update(input());
     owner.move(1);
-    await owner.update(input("@new"));
-    assertEquals(owner.state.options[owner.state.choice].id, "directory");
+    assertEquals(owner.state.options[owner.state.choice].id, "file");
+    await owner.update(input("@readm"));
+    assertEquals(owner.state.options[owner.state.choice].id, "agent");
+    assertEquals(owner.state.choice, 0);
+  } finally {
+    owner.dispose();
+  }
+});
+
+Deno.test("editing text outside the completion token resets the selection to the top", async () => {
+  let rows = options;
+  const owner = client.createPromptCompletion({
+    sources: [{ trigger, options: () => Promise.resolve(rows), select() {} }],
+    fail: (error) => {
+      throw error;
+    },
+  });
+  try {
+    const caret = "@read".length;
+    await owner.update({ ...input("@read draft"), caret });
+    const token = owner.state.token;
+    owner.move(1);
+    assertEquals(owner.state.options[owner.state.choice].id, "file");
+
+    rows = [options[2], options[0], options[1]];
+    const edited = owner.update({ ...input("@read final"), caret });
+    assertEquals(owner.state.token, token);
+    assertEquals(owner.state.choice, 0);
+    await edited;
+    assertEquals(owner.state.options[owner.state.choice].id, "agent");
+    assertEquals(owner.state.choice, 0);
   } finally {
     owner.dispose();
   }
