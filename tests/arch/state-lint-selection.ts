@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { rules } from "./styles.ts";
+import { cssTree, rules, selectorAlternatives } from "./styles.ts";
 
 // Outside the primitive, a selection-state selector may control layout (e.g.
 // compact step labels), but cannot supply its own choice paint. Vertical
@@ -33,6 +33,27 @@ const primitive = new Set([
   ":root [data-otk-selection=horizontal].is-selected::after",
 ]);
 
+function positivelyVertical(selector: string): boolean {
+  return selectorAlternatives(selector).every((branch) => {
+    const parsed = cssTree.parse(branch, { context: "selector" });
+    if (parsed.type !== "Selector") return false;
+    let vertical = false;
+    for (const node of parsed.children.toArray()) {
+      if (node.type === "Combinator") vertical = false;
+      if (node.type !== "AttributeSelector" || node.matcher !== "=") continue;
+      const value = node.value?.type === "String"
+        ? node.value.value
+        : node.value?.name;
+      if (node.name.name === "role" && value === "tab") return false;
+      if (node.name.name === "data-otk-selection") {
+        if (value === "horizontal") return false;
+        if (value === "vertical") vertical = true;
+      }
+    }
+    return vertical;
+  });
+}
+
 export function horizontalSelectionPaint(path: string, css: string): string[] {
   return rules(css).flatMap(({ selector, declarations }) => {
     if (path === "packages/ui/theme.css" && primitive.has(selector)) return [];
@@ -42,8 +63,7 @@ export function horizontalSelectionPaint(path: string, css: string): string[] {
     ) return [];
     if (verticalComposite.get(path)?.test(selector)) return [];
     if (
-      /\[data-otk-selection=vertical\]/.test(selector) &&
-      !/horizontal|\[role=tab\]/.test(selector)
+      !/horizontal|\[role=tab\]/.test(selector) && positivelyVertical(selector)
     ) return [];
     return [selector];
   });
