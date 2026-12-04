@@ -9,35 +9,43 @@ import { focusNotifications, toast } from "../../pages/notifications.ts";
 
 test.use({ profile: "contract-attention-native" });
 
-async function exposedTerminalPoints(card: Locator, terminal: Locator) {
-  const button = await terminal.boundingBox();
-  if (!button) throw new Error("Terminal button not rendered");
-  return await card.evaluate((surface, button) => {
-    const rect = surface.getBoundingClientRect();
-    const left = Math.max(rect.left, button.x);
-    const top = Math.max(rect.top, button.y);
-    const width = Math.min(rect.right, button.x + button.width) - left;
-    const height = Math.min(rect.bottom, button.y + button.height) - top;
-    if (width <= 0 || height <= 0) return [];
-    return [0.2, 0.5, 0.8].flatMap((row) =>
-      [0.2, 0.5, 0.8].map((column) => ({
-        x: left + width * column,
-        y: top + height * row,
-      }))
-    ).filter(({ x, y }) =>
-      !Array.from(surface.querySelectorAll("button, a[href]")).some(
-        (element) => {
-          const r = element.getBoundingClientRect();
-          return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        },
-      )
-    );
-  }, button);
-}
-
-async function clickPoints(page: Page, points: { x: number; y: number }[]) {
-  for (const { x, y } of points) await page.mouse.click(x, y);
-}
+test("attention.transient-help-releases-the-neighboring-control", {
+  tag: ["@attention", "@menus", "@isolated"],
+}, async ({ isolatedState: state, page }, info) => {
+  const current = await seed(state, "Transient help next to Add project");
+  await openSession(state, page, current.id);
+  const search = page.getByRole("button", { name: "Search commands" });
+  const add = page.getByRole("button", { name: "Add project", exact: true });
+  const help = page.locator(".otk-popover-tooltip:popover-open");
+  await search.hover();
+  await expect(help).toBeVisible();
+  const neighbor = (await add.boundingBox())!;
+  const anchor = (await search.boundingBox())!;
+  const surface = (await help.boundingBox())!;
+  expect(
+    Math.max(
+      0,
+      surface.y - anchor.y - anchor.height,
+      anchor.y - surface.y - surface.height,
+    ),
+    "help stays at its anchor, not midway down the screen",
+  ).toBeLessThan(anchor.height);
+  expect(
+    Math.min(neighbor.x + neighbor.width, surface.x + surface.width) <=
+        Math.max(neighbor.x, surface.x) ||
+      Math.min(neighbor.y + neighbor.height, surface.y + surface.height) <=
+        Math.max(neighbor.y, surface.y),
+    "painted help is beside, not on the neighboring control",
+  ).toBe(true);
+  await page.screenshot({
+    path: info.outputPath("help-beside-add-project.png"),
+  });
+  await page.mouse.move(neighbor.x + neighbor.width / 2, neighbor.y + 2);
+  await expect(help).toBeHidden();
+  await page.mouse.click(neighbor.x + neighbor.width / 2, neighbor.y + 2);
+  await expect(page.getByRole("dialog", { name: "Add project", exact: true }))
+    .toBeVisible();
+});
 
 async function watchUnderlay(card: Locator, inFlow = false) {
   return await card.evaluate((surface, inFlow) => {
@@ -96,7 +104,7 @@ async function watchUnderlay(card: Locator, inFlow = false) {
 
 async function probeCard(page: Page, card: Locator, options: {
   inFlow?: boolean;
-  beforeClick?(): Promise<void>;
+  beforeClick?(point: { x: number; y: number }): Promise<void>;
   uncover(): Promise<void>;
 }) {
   await expect(card).toBeVisible();
@@ -105,7 +113,7 @@ async function probeCard(page: Page, card: Locator, options: {
   const underlay = page.locator("#surface-click-witness");
   try {
     for (const point of points) {
-      await options.beforeClick?.();
+      await options.beforeClick?.(point);
       await expect(card).toBeVisible();
       await page.mouse.click(point.x, point.y);
     }
@@ -169,18 +177,24 @@ test("attention.floating-surfaces-own-clicks-on-their-copy-and-padding", {
   const tooltip = page.locator(
     ".otk-popover-tooltip:popover-open .otk-surface",
   );
-  const help = async () => {
-    if (await tooltip.isVisible()) return;
+  await test.step("passive tooltip", async () => {
     await search.hover();
     await expect(tooltip).toBeVisible();
-  };
-  await test.step("passive tooltip", async () => {
-    await help();
     await page.screenshot({
       path: info.outputPath("help-over-conversation.png"),
     });
     await probeCard(page, tooltip, {
-      beforeClick: help,
+      // 2.239: painted help owns its clicks. The transient-surface rule
+      // closes hover help when the pointer leaves its anchor, so park the
+      // pointer before opening this same help by keyboard focus.
+      beforeClick: async ({ x, y }) => {
+        await page.keyboard.press("Escape");
+        await search.evaluate((button) => button.blur());
+        await page.mouse.move(x, y);
+        await search.evaluate((button) =>
+          button.focus({ focusVisible: true } as FocusOptions)
+        );
+      },
       uncover: async () => {
         await page.keyboard.press("Escape");
         await expect(tooltip).toBeHidden();
@@ -350,7 +364,7 @@ test("attention.toast-card-does-not-open-the-terminal-under-it", {
     "data-right-collapsed",
     "true",
   );
-  // An empty conversation centers the composer instead of docking it.
+  // With a live transcript, the composer occupies its bottom dock.
   await state.queue(["Ready for the next instruction"]);
   await state.product("session.prompt", {
     sessionID: current.id,
@@ -363,16 +377,6 @@ test("attention.toast-card-does-not-open-the-terminal-under-it", {
   const terminalSlot = page.locator(".otk-composer-terminal-slot");
   const terminal = terminalSlot.getByRole("button", { name: "Open terminal" });
   await expect(terminal).toBeVisible();
-  await terminal.evaluate((button) => {
-    document.body.dataset.terminalClicks = "0";
-    button.addEventListener("click", (event) => {
-      if (event.isTrusted) {
-        document.body.dataset.terminalClicks = String(
-          Number(document.body.dataset.terminalClicks) + 1,
-        );
-      }
-    });
-  });
   await tool(state, "question", { questions: [questions[0]] });
   await state.queue(["Question resolved"]);
   await state.product("session.prompt", {
@@ -385,40 +389,45 @@ test("attention.toast-card-does-not-open-the-terminal-under-it", {
   await expect(dismiss).toBeVisible();
   const card = notice.locator(".otk-surface").first();
   try {
-    let points: Awaited<ReturnType<typeof exposedTerminalPoints>> = [];
+    // 2.242 keeps notifications above the composer, so Terminal must work
+    // with a toast still visible. 2.239 protects clicks on the painted card;
+    // put the test button behind the toast instead of covering real Terminal.
     const geometry = [];
     for (const width of [900, 720, 600, 440]) {
       await page.setViewportSize({ width, height: 860 });
-      points = await exposedTerminalPoints(card, terminal);
-      geometry.push({
-        width,
-        card: await card.boundingBox(),
-        terminal: await terminal.boundingBox(),
-        points,
-      });
-      if (points.length > 1) break;
+      await expect(card).toBeVisible();
+      const toastBox = (await card.boundingBox())!;
+      const terminalBox = (await terminal.boundingBox())!;
+      geometry.push({ width, toast: toastBox, terminal: terminalBox });
+      expect.soft(
+        toastBox.y + toastBox.height,
+        `${width}px: toast above Terminal`,
+      )
+        .toBeLessThanOrEqual(terminalBox.y);
     }
-    await info.attach("overlap-geometry", {
+    await info.attach("placement-geometry", {
       body: JSON.stringify(geometry),
       contentType: "application/json",
     });
-    expect(points.length, "card copy or padding over the terminal")
-      .toBeGreaterThan(1);
-    await page.screenshot({ path: info.outputPath("covered-terminal.png") });
-    await clickPoints(page, points);
-    await expect(page.locator("body")).toHaveAttribute(
-      "data-terminal-clicks",
-      "0",
+    const terminalBox = (await terminal.boundingBox())!;
+    await page.mouse.click(
+      terminalBox.x + terminalBox.width / 2,
+      terminalBox.y + terminalBox.height / 2,
     );
+    const hideTerminal = terminalSlot.getByRole("button", {
+      name: "Hide terminal",
+    });
+    await expect(hideTerminal).toBeVisible();
+    await expect(card).toBeVisible();
+    await hideTerminal.click();
     await expect(terminal).toBeVisible();
-    await expect(notice).toBeVisible();
-    await dismiss.click();
-    await expect(notice).toHaveCount(0);
-    // The same coordinates must still reach the real terminal control through
-    // the empty stack. This also proves the overlap on the protected side.
-    await page.mouse.click(points[0].x, points[0].y);
-    await expect(terminalSlot.getByRole("button", { name: "Hide terminal" }))
-      .toBeVisible();
+    await page.setViewportSize({ width: 900, height: 860 });
+    await probeCard(page, card, {
+      uncover: async () => {
+        await dismiss.click();
+        await expect(notice).toHaveCount(0);
+      },
+    });
   } finally {
     await answerQuestion(state, background.id);
   }

@@ -111,7 +111,11 @@
   font-weight: 500;
 }
 .otk-toast-project-name {
-  display: var(--meta-label-full, inline);
+  display: block;
+  max-inline-size: 24ch;
+}
+.otk-meta-item.is-compact .otk-toast-project-name {
+  max-inline-size: 8ch;
 }
 .otk-toast-location .otk-toast-target {
   display: inline-block;
