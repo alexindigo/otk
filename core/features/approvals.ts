@@ -116,15 +116,27 @@ export class PermissionFeature implements FrameSource {
         ),
       );
     const decisions: Record<string, ApprovalDecision> = {};
+    const projectFallbacks: Record<string, boolean> = {};
     for (const id of ids) {
       const decision = this.decision(id);
       if (decision.scope !== "default") decisions[id] = decision;
+      if (
+        this.index.hierarchy.identity(id) &&
+        !this.index.getMetadata(id)?.deleted
+      ) {
+        projectFallbacks[id] = this.#resolveDecision(id, false).enabled;
+      }
     }
-    if (view.selected) decisions[view.selected] = this.decision(view.selected);
+    if (view.selected) {
+      decisions[view.selected] = this.decision(view.selected);
+      projectFallbacks[view.selected] =
+        this.#resolveDecision(view.selected, false).enabled;
+    }
     return {
       ...snapshot,
       enabled: snapshot.enabled.filter((id) => ids.has(id)),
       decisions,
+      projectFallbacks,
     };
   }
   open(
@@ -332,6 +344,9 @@ export class PermissionFeature implements FrameSource {
   /** Native allow/block never enter the request inventory. Resolve only asks.
    * Missing/cyclic ancestry cannot authorize a project fallback. */
   decision(id: string): ApprovalDecision {
+    return this.#resolveDecision(id, true);
+  }
+  #resolveDecision(id: string, useSessionOverride: boolean): ApprovalDecision {
     const instance = this.#instance(id);
     if (instance === undefined) return defaultDecision;
     const projectID = this.index.getMetadata(id)?.projectID;
@@ -341,7 +356,9 @@ export class PermissionFeature implements FrameSource {
       seen.add(current);
       const identity = this.index.hierarchy.identity(current);
       if (this.index.getMetadata(current)?.deleted) break;
-      const session = this.#policies.session.get(current);
+      const session = useSessionOverride
+        ? this.#policies.session.get(current)
+        : undefined;
       if (session !== undefined) {
         return { scope: "session", id: current, enabled: session };
       }

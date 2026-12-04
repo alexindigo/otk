@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.is-unsettled {
+  --unsettled-from: currentColor;
+  --unsettled-to: currentColor;
+  animation: otk-unsettled-pulse 2s ease-in-out infinite;
+}
+
+@keyframes otk-unsettled-pulse {
+  0%,
+  100% {
+    color: var(--unsettled-to);
+  }
+  50% {
+    color: var(--unsettled-from);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .is-unsettled {
+    animation: none;
+    box-shadow: inset 0 0 0 1px var(--unsettled-to);
+  }
+}
+
+[data-otk-animations-off] .is-unsettled {
+  animation: none;
+  box-shadow: inset 0 0 0 1px var(--unsettled-to, currentColor);
+}

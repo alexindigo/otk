@@ -6,6 +6,7 @@ import Popover, {
   type PopoverOpenReason,
 } from "./Popover.tsx";
 import { focusControl, hasLayoutBox } from "../../keyboard/focus.ts";
+import type { UnsettledPaint } from "../Unsettled.tsx";
 
 export default function Menu(props: {
   label: string;
@@ -18,6 +19,7 @@ export default function Menu(props: {
   trigger?: Element;
   triggerClass?: string;
   triggerOn?: boolean;
+  triggerUnsettled?: UnsettledPaint;
   class?: string;
   control?(control: PopoverControl): void;
   dismissOnAction?: boolean;
@@ -99,6 +101,7 @@ export default function Menu(props: {
       trigger={props.trigger}
       triggerClass={props.triggerClass}
       triggerOn={props.triggerOn}
+      triggerUnsettled={props.triggerUnsettled}
       size={props.size ?? "content"}
       place={props.place}
       density="menu"
