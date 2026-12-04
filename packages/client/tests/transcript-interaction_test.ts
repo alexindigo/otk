@@ -3,6 +3,17 @@ import { assertEquals } from "@std/assert";
 import { createDisclosures } from "../disclosure.ts";
 import { createTranscriptInteraction } from "../transcript-interaction.ts";
 
+Deno.test("rebuilding the transcript window drops only geometry measurements", () => {
+  const interaction = createTranscriptInteraction();
+  interaction.anchor({ key: "reply", offset: 12 });
+  interaction.measurements("root").set("reply", 44);
+  interaction.measurements("root/reply").set("part", 22);
+  interaction.resetMeasurements();
+  assertEquals(interaction.measurements("root").size, 0);
+  assertEquals(interaction.measurements("root/reply").size, 0);
+  assertEquals(interaction.anchor(), { key: "reply", offset: 12 });
+});
+
 Deno.test("binding another disclosure of the same kind does not lose an explicit choice", () => {
   const interaction = createTranscriptInteraction();
   const first = interaction.disclosure("record", "first", "1");
