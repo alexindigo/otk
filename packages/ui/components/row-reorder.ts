@@ -12,6 +12,13 @@ export type RowDrop<S> =
   | { section: S; before?: string; target: ProjectMoveTarget; onto?: never }
   | { section: S; onto: string; before?: never; target?: never };
 
+/** The visible marker owns clicks, but cannot become its own drop target. */
+export function rowDropElement<T extends Pick<Element, "closest">>(
+  hits: readonly T[],
+): T | undefined {
+  return hits.find((hit) => !hit.closest(".otk-project-drop"));
+}
+
 /** Pointer intent only. The published project order never changes here. */
 export function createRowReorder<S extends string>(options: {
   items(section: S): Row[];
@@ -48,7 +55,7 @@ export function createRowReorder<S extends string>(options: {
   function candidate(): RowDrop<S> | undefined {
     const g = gesture, scroller = options.scroller();
     if (!g || !scroller) return;
-    const hit = document.elementFromPoint(g.x, g.y);
+    const hit = rowDropElement(document.elementsFromPoint(g.x, g.y));
     if (!hit || hit.closest(".otk-project-archive")) return;
     const source = options.items(g.section).find((row) => row.key === g.key);
     if (!source) return;
