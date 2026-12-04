@@ -53,6 +53,11 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     presentation: "feature-owned",
   },
   "session.outbox.input": { kind: "read", pending: "Loading queued input" },
+  "session.outbox.consent": {
+    kind: "mutation",
+    pending: "Confirming Send anyway",
+    presentation: "feature-owned",
+  },
   "session.outbox.stopped": {
     kind: "read",
     pending: "Loading stopped prompts",
@@ -361,6 +366,10 @@ export interface RpcMethods
     result: import("./prompt-outbox.ts").OutboxPrompt | null;
   };
   "session.outbox.stopped": { params: { sessionID: string }; result: string[] };
+  "session.outbox.consent": {
+    params: import("./prompt-outbox.ts").OutboxID & { boundary: string };
+    result: { queued: boolean };
+  };
   "session.shell": { params: ShellInput; result: SubmissionReceipt };
   "shell.terminate": {
     params: { sessionID: string; shellID: string };

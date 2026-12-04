@@ -17,6 +17,47 @@ import type { SendOutcome } from "../send-outcome.ts";
 import { createDrafts, type Draft } from "../drafts.ts";
 import { createSessionSubmission } from "../session-submission.ts";
 
+Deno.test("a durable branch hold publishes Send anyway bound to this ID and boundary, and Edit recalls the ID", async () => {
+  const calls: string[][] = [];
+  const owner = createSessionDelivery({
+    target: { sidecarId: "server", sessionID: "session" },
+    title: () => undefined,
+    transcript: () => undefined,
+    consentOutbox(id, boundary) {
+      calls.push([id, boundary]);
+      return Promise.resolve(true);
+    },
+    recallOutbox(id) {
+      calls.push([id]);
+      return Promise.resolve(true);
+    },
+  });
+  const hold = {
+    messageID: "prompt",
+    createdAt: 1,
+    parts: [],
+    state: "needs-consent" as const,
+    intent: "queue" as const,
+    consentBoundary: "exact",
+  };
+  owner.outbox([hold]);
+  const notice = owner.presentation("prompt")?.consent;
+  assertEquals(notice?.actions.map(({ label }) => label), [
+    "Send anyway",
+    "Edit",
+  ]);
+  notice?.actions[0].run();
+  assertEquals(owner.presentation("prompt")?.consent?.actions, []);
+  await Promise.resolve();
+  await Promise.resolve();
+  owner.presentation("prompt")?.consent?.actions[1].run();
+  assertEquals(calls, [["prompt", "exact"], ["prompt"]]);
+  owner.outbox([]);
+  notice?.actions[0].run();
+  assertEquals(calls, [["prompt", "exact"], ["prompt"]]);
+  owner.stop();
+});
+
 function fixture(
   committed?: (message: UserMessage) => void,
   withdraw?: (id: string) => Promise<{ state: "withdrawn" }>,

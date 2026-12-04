@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import { type OperationContext, OperationFailure } from "@otk/protocol";
+import {
+  type OperationContext,
+  OperationFailure,
+  promptPost,
+} from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 import { V2Client, V2HttpFailure, V2MissingSession } from "../client.ts";
 const service = {
@@ -490,5 +494,44 @@ Deno.test("V2 generation loss during the effect fence is unavailable and never d
   release.resolve();
   assertEquals((await rejected).outcome, "unavailable");
   assertEquals(calls, 0);
+  await client.join();
+});
+
+Deno.test("V2 last prompt check can read native state without dispatching the prompt or reentering its hook", async () => {
+  const signal = new AbortController().signal;
+  let reads = 0, checks = 0, attempts = 0;
+  const client = new V2Client(service, 1000, signal, () => {
+    reads++;
+    return Promise.resolve(Response.json({}));
+  });
+  const operation = {
+    signal,
+    key: { key: "key", clientID: "client", window: "window" },
+    progress() {
+      attempts++;
+    },
+    beforeEffect: () => Promise.resolve(),
+    async beforePrompt() {
+      checks++;
+      assertEquals(checks, 1);
+      await client.read((api) => api.session.active(), signal, "control");
+      throw new OperationFailure(
+        "rejected",
+        "revert.boundary-changed",
+        undefined,
+      );
+    },
+    checkpoint: () => Promise.resolve(),
+  };
+  const failure = await assertRejects(
+    () =>
+      client.effect(
+        (api) => api.session.update({ sessionID: "ses_one", title: "One" }),
+        promptPost(operation),
+      ),
+    OperationFailure,
+  );
+  assertEquals(failure.code, "revert.boundary-changed");
+  assertEquals([reads, checks, attempts], [1, 1, 0]);
   await client.join();
 });

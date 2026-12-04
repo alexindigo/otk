@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { randomID } from "@otk/protocol";
+import {
+  type OutboxPrompt,
+  promptBranchBoundary,
+  randomID,
+} from "@otk/protocol";
 import { createSavedBranchRepository } from "./saved-branch-repository.ts";
 import { isRealPrompt, MESSAGE_PAGE_SIZE } from "@otk/protocol";
 import type {
@@ -81,6 +85,7 @@ export interface BranchSendPermit {
   target: Selection;
   record?: Pick<RevertInfo, "boundaryID" | "messageIDs">;
   discard?: boolean;
+  consentBoundary?: string;
 }
 export interface BranchHistory {
   readonly state: BranchHistoryState;
@@ -101,6 +106,7 @@ export interface BranchHistory {
     draft?: Draft,
   ): Promise<void>;
   beforeSend(target: Selection, captured?: Draft): Promise<BranchSendPermit>;
+  outboxScope(target: Selection): OutboxPrompt["branchScope"];
   saveCopy(target?: Selection): Promise<void>;
   retryCopy(): Promise<void>;
   refreshSaved(target: Selection): void;
@@ -382,14 +388,22 @@ export function createBranchHistory(options: {
         messageIDs: [...pending.record.messageIDs],
       },
     };
-    if (!matchesPermit(t, permit, (await options.session(t)).revert)) {
+    const session = await options.session(t);
+    if (!matchesPermit(t, permit, session.revert)) {
       rejectSend(pending);
       return;
     }
     if (!retireSend(pending)) return;
     clearFailure(t);
     clearRecovery(t);
-    pending.wait.resolve(permit);
+    pending.wait.resolve(
+      discard
+        ? {
+          ...permit,
+          consentBoundary: promptBranchBoundary(session) ?? undefined,
+        }
+        : permit,
+    );
   };
   const clearFailure = (t: Selection) => {
     retireFailureReport(t);
@@ -1327,6 +1341,12 @@ export function createBranchHistory(options: {
       }
     },
     prepare,
+    outboxScope(t) {
+      const profile = options.archive?.(t).profileID?.();
+      if (!profile) return;
+      const boundaryID = options.current?.(t)?.revert?.boundaryID;
+      return { profile, ...(boundaryID ? { boundaryID } : {}) };
+    },
     async beforeCommit(
       t,
       label: string = branchDraftLabels.beforeSending,

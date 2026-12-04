@@ -9,12 +9,19 @@ import {
   type OutboxFrame,
   type OutboxID,
   type OutboxPrompt,
+  promptBranchBoundary,
   type PromptOutboxState,
   requestFingerprint,
   type ServerFrame,
+  sha256,
   type ViewLease,
 } from "@otk/protocol";
-import { type OutboxRecord, PromptOutbox, type StoreWrite } from "@otk/store";
+import {
+  type BranchScope,
+  type OutboxRecord,
+  PromptOutbox,
+  type StoreWrite,
+} from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import type { RequestCoordinator } from "../requests/coordinator.ts";
 import {
@@ -25,15 +32,22 @@ import {
 } from "../requests/policies.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import type { RpcRegistry } from "../ws/registry.ts";
+import type { RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import { promptParts } from "./prompt-parts.ts";
 import { capability } from "./session-capability.ts";
+import {
+  assertPromptBranchCurrent,
+  decidePromptBranch,
+  promptBranchChanged,
+} from "./prompt-outbox-branch.ts";
+import type { PreservePromptBranch } from "./saved-branches.ts";
 
 const states = new Set<unknown>([
   "queued",
   "forwarding",
   "uncertain",
   "rejected",
+  "needs-consent",
   "forwarded",
   "recalled",
 ]);
@@ -76,6 +90,8 @@ function prompt(p: Record<string, unknown>): OutboxPrompt {
   }
   const model = p.model === undefined ? undefined : object(p.model);
   const agent = text(p, "agent", true), variant = text(p, "variant", true);
+  const branchScope = parseBranchScope(p.branchScope);
+  const branchConsent = text(p, "branchConsent", true);
   return {
     ...identity(p),
     mode: "normal",
@@ -83,6 +99,8 @@ function prompt(p: Record<string, unknown>): OutboxPrompt {
     delivery: p.delivery === "steer" ? "steer" : "queue",
     ...(agent === undefined ? {} : { agent }),
     ...(variant === undefined ? {} : { variant }),
+    ...(branchScope ? { branchScope } : {}),
+    ...(branchConsent ? { branchConsent } : {}),
     ...(model
       ? {
         model: {
@@ -92,6 +110,16 @@ function prompt(p: Record<string, unknown>): OutboxPrompt {
       }
       : {}),
   };
+}
+function parseBranchScope(value: unknown): OutboxPrompt["branchScope"] {
+  if (value === undefined) return;
+  const input = object(value);
+  const profile = text(input, "profile")!;
+  const boundaryID = text(input, "boundaryID", true);
+  if (!/^[a-f\d-]{36}$/.test(profile) || (boundaryID?.length ?? 0) > 4096) {
+    throw new HarnessError("params", "Invalid saved-branch scope");
+  }
+  return { profile, ...(boundaryID === undefined ? {} : { boundaryID }) };
 }
 const scope = ({ sessionID }: OutboxID) => ({ sessionID });
 const unpack = (row: OutboxRecord) => JSON.parse(row.payload) as OutboxPrompt;
@@ -123,6 +151,7 @@ export class PromptDeliveryOutbox implements FrameSource {
     readonly rpc: RpcRegistry,
     readonly index: IndexStore,
     readonly diagnostic: (cause: unknown) => void = console.error,
+    readonly preserveBranch?: PreservePromptBranch,
   ) {
     this.#store = new PromptOutbox(rpc.context.store);
     this.#store.recoverInterrupted();
@@ -197,6 +226,9 @@ export class PromptDeliveryOutbox implements FrameSource {
             : part
         ),
         ...(row.reason ? { reason: row.reason } : {}),
+        ...(row.blockedBoundary
+          ? { consentBoundary: row.blockedBoundary }
+          : {}),
         ...(row.state === "uncertain" && ready &&
             this.#absent.has(row.messageID)
           ? { notConfirmed: true }
@@ -234,8 +266,14 @@ export class PromptDeliveryOutbox implements FrameSource {
             throw new HarnessError("session", "That session is not available.");
           }
         }
-        const payload = canonicalRequest(input);
-        const fingerprint = await requestFingerprint(payload);
+        const { branchScope, branchConsent, ...body } = input;
+        const payload = canonicalRequest(body);
+        const fingerprint = await requestFingerprint(canonicalRequest(input));
+        const owner = branchScope && {
+          ...branchScope,
+          principal: ctx.execution?.principal ?? this.#principal,
+          profile: await sha256(branchScope.profile),
+        };
         return localWrite(ctx, (tx) => {
           const state = this.#store.enqueue({
             ...scope(input),
@@ -244,6 +282,8 @@ export class PromptDeliveryOutbox implements FrameSource {
             createdAt: Date.now(),
             payload,
             fingerprint,
+            branchScope: owner,
+            consentBoundary: branchConsent,
           }, tx);
           if (!state) {
             throw new HarnessError(
@@ -255,6 +295,24 @@ export class PromptDeliveryOutbox implements FrameSource {
           return { messageID: input.messageID, state };
         }, enqueued);
       },
+    });
+    rpc.register("session.outbox.consent", {
+      legacyCapability: "prompt",
+      params(p) {
+        return { ...identity(p), boundary: text(p, "boundary")! };
+      },
+      execution: localExecution(scope, retried),
+      handler: (ctx, target) =>
+        localWrite(ctx, (tx) => {
+          const queued = this.#store.consent(
+            target.sessionID,
+            target.messageID,
+            target.boundary,
+            tx,
+          );
+          if (queued) this.#after(tx, target.sessionID);
+          return { queued };
+        }, retried),
     });
     rpc.register("session.outbox.input", {
       legacyCapability: "prompt",
@@ -336,11 +394,11 @@ export class PromptDeliveryOutbox implements FrameSource {
   stopPending(id: string): void {
     this.#store.db.write((tx) => {
       for (const row of this.#store.active(id)) {
-        if (row.state === "queued") {
+        if (row.state === "queued" || row.state === "needs-consent") {
           this.#store.change(
             id,
             row.messageID,
-            "queued",
+            row.state,
             "rejected",
             tx,
             "Stopped before it started.",
@@ -357,6 +415,7 @@ export class PromptDeliveryOutbox implements FrameSource {
   }
   #recallable(row: OutboxRecord): boolean {
     return row.state === "queued" || row.state === "rejected" ||
+      row.state === "needs-consent" ||
       row.state === "uncertain" &&
         this.#idle(row.sessionID) && this.#absent.has(row.messageID);
   }
@@ -379,7 +438,7 @@ export class PromptDeliveryOutbox implements FrameSource {
   }
   #change(
     row: OutboxRecord,
-    to: Exclude<PromptOutboxState, "recalled">,
+    to: Exclude<PromptOutboxState, "recalled" | "needs-consent">,
     reason?: string,
   ): boolean {
     const changed = this.#store.change(
@@ -400,6 +459,52 @@ export class PromptDeliveryOutbox implements FrameSource {
       );
     }
     return changed;
+  }
+
+  async #checkBranch(
+    row: OutboxRecord,
+    target: SessionTarget,
+    wait: <T>(result: Promise<T>) => Promise<T>,
+    signal: AbortSignal,
+  ): Promise<{ boundary: string | null } | undefined> {
+    const core = target.harness.core;
+    const session = await wait(core.getSession(row.sessionID, signal, "send"));
+    const owner = row.branchScope
+      ? JSON.parse(row.branchScope) as BranchScope
+      : undefined;
+    const verdict = await decidePromptBranch(
+      session,
+      row.consentBoundary,
+      async (revert) => {
+        if (!owner || !this.preserveBranch) return false;
+        try {
+          return await this.preserveBranch(owner, row.sessionID, revert, {
+            target,
+            signal,
+            wait,
+          });
+        } catch (cause) {
+          signal.throwIfAborted();
+          if (
+            cause instanceof OperationFailure && cause.outcome === "unavailable"
+          ) throw cause;
+          this.diagnostic(cause);
+          return false;
+        }
+      },
+    );
+    signal.throwIfAborted();
+    if (verdict.kind === "forward") {
+      return { boundary: promptBranchBoundary(session) };
+    }
+    if (
+      this.#store.requireConsent(
+        row.sessionID,
+        row.messageID,
+        verdict.boundary,
+        "Earlier conversation not saved. Send anyway or Edit.",
+      )
+    ) this.#publish(row.sessionID);
   }
   #pulse(id: string): void {
     if (!this.#lane || !this.#sessions.has(id) || this.#stop.signal.aborted) {
@@ -460,19 +565,34 @@ export class PromptDeliveryOutbox implements FrameSource {
       row.intent === "steer" &&
       !!target.harness.capabilities.promptDelivery &&
       this.index.getMetadata(id)?.status === "busy";
-    const next = ready()
-      ? queue.find((row) => row.state === "queued")
-      : queue.find((row) => row.state === "queued" && steer(row));
-    if (next) {
+    const next = queue.find((row) =>
+      row.state === "needs-consent" ||
+      row.state === "queued" && (ready() || steer(row))
+    );
+    if (next && (ready() || steer(next))) {
       await this.#lane!.sessionEffect(
         this.#principal,
         id,
         signal,
         async (wait) => {
           if (!ready() && !steer(next)) return;
+          if (this.#entry(next)?.state !== next.state) return;
+          const checked = await this.#checkBranch(next, target, wait, signal);
+          if (!checked || !ready() && !steer(next)) return;
           if (!this.#change(next, "forwarding")) return;
           const forwarding = { ...next, state: "forwarding" as const };
           const port = capability(target, "prompt");
+          let attempted = false;
+          function observePrompt(progress: { code?: string }): void {
+            if (progress.code === "prompt-attempted") attempted = true;
+          }
+          async function checkAtPost(): Promise<void> {
+            await assertPromptBranchCurrent(
+              checked!.boundary,
+              () => target.harness.core.getSession(id, signal, "send"),
+              signal,
+            );
+          }
           try {
             const work = port.prompt({
               ...unpack(next),
@@ -485,8 +605,9 @@ export class PromptDeliveryOutbox implements FrameSource {
                 window: "outbox",
                 origin: "composer",
               },
-              progress() {},
+              progress: observePrompt,
               beforeEffect: () => Promise.resolve(signal.throwIfAborted()),
+              beforePrompt: checkAtPost,
               checkpoint: () => Promise.resolve(),
             });
             const receipt = await wait(work);
@@ -502,6 +623,15 @@ export class PromptDeliveryOutbox implements FrameSource {
             }
           } catch (cause) {
             if (signal.aborted) return;
+            if (
+              !attempted && cause instanceof OperationFailure &&
+              (cause.code === promptBranchChanged ||
+                cause.outcome === "unavailable")
+            ) {
+              this.#change(forwarding, "queued");
+              if (cause.code === promptBranchChanged) this.#pulse(id);
+              return;
+            }
             if (
               cause instanceof OperationFailure && cause.outcome === "rejected"
             ) {

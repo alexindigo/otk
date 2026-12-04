@@ -42,6 +42,10 @@ export interface SendPresentation {
   readonly recall?: () => void;
   readonly sendAgain?: () => void;
   readonly recalling?: boolean;
+  readonly consent?: {
+    text: string;
+    actions: readonly { key: string; label: string; run(): void }[];
+  };
 }
 export type SendNotice = Feedback & { secondaryAction?: Feedback["action"] };
 type Notice = (id: string, feedback?: SendNotice) => void;
@@ -163,6 +167,7 @@ export function createSessionDelivery(input: {
   withdraw?(messageID: string): Promise<WithdrawReceipt>;
   recallOutbox?(messageID: string): Promise<boolean>;
   retryOutbox?(messageID: string): Promise<boolean>;
+  consentOutbox?(messageID: string, boundary: string): Promise<boolean>;
   interruptLateStart?(): void;
   committed?(message: UserMessage): void;
   notice?: Notice;
@@ -977,19 +982,45 @@ export function createSessionDelivery(input: {
       if (row && !record?.awaitingOutbox) {
         const recallable = row.state === "queued" || row.state === "rejected" ||
           row.notConfirmed;
-        const action = (run: (messageID: string) => Promise<boolean>) => () => {
-          if (recalling.has(messageID) || serverRows.get(messageID) !== row) {
-            return;
-          }
-          recalling.add(messageID);
-          changed();
-          void run(messageID).catch((cause) => {
-            input.reportOperation?.(operationFailure(cause));
-          }).finally(() => {
-            recalling.delete(messageID);
+        function action(run: (messageID: string) => Promise<boolean>) {
+          return function runOutboxAction() {
+            if (recalling.has(messageID) || serverRows.get(messageID) !== row) {
+              return;
+            }
+            recalling.add(messageID);
             changed();
-          });
-        };
+            void run(messageID).catch((cause) => {
+              input.reportOperation?.(operationFailure(cause));
+            }).finally(() => {
+              recalling.delete(messageID);
+              changed();
+            });
+          };
+        }
+        const boundary = row.consentBoundary;
+        if (
+          row.state === "needs-consent" && boundary && input.consentOutbox &&
+          input.recallOutbox
+        ) {
+          const confirm = input.consentOutbox, edit = input.recallOutbox;
+          function sendAnyway(id: string) {
+            return confirm(id, boundary!);
+          }
+          return {
+            phase: "queued",
+            consent: {
+              text: "Earlier conversation not saved",
+              actions: recalling.has(messageID) ? [] : [
+                {
+                  key: "send-anyway",
+                  label: "Send anyway",
+                  run: action(sendAnyway),
+                },
+                { key: "edit", label: "Edit", run: action(edit) },
+              ],
+            },
+          };
+        }
         return {
           phase: row.state === "rejected" ? "failed" : "queued",
           label: row.state === "queued"

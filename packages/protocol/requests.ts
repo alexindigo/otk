@@ -221,6 +221,8 @@ export interface OperationContext {
   readonly key: Readonly<IntentIdentity>;
   progress(value: RequestProgress): void;
   beforeEffect(): Promise<void>;
+  /** A prompt-only fence, after preparation and immediately before admission. */
+  beforePrompt?(): Promise<void>;
   checkpoint(kind: string, receipt: ReceiptData): Promise<void>;
   /** Yield execution/interactive pressure, then re-queue when readiness/I/O settles. */
   wait?<T>(readiness: Promise<T>): Promise<T>;
@@ -235,6 +237,7 @@ export function promptPost(
     ...operation,
     async beforeEffect() {
       await operation.beforeEffect();
+      if (operation.beforePrompt) await operation.beforePrompt();
       operation.progress({ phase: "running", code: "prompt-attempted" });
     },
   };
