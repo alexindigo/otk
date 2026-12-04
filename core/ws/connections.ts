@@ -10,6 +10,7 @@ import {
   requestFingerprint,
   requestRef,
   SIDECAR_VERSION,
+  transcriptPaintWitness,
   transcriptPosition,
 } from "@otk/protocol";
 import type {
@@ -103,6 +104,7 @@ export class Connections {
   #connections = new Set<Connection>();
   #counts = new Map<string, number>();
   #bound = new Map<string, HarnessCore>();
+  #paintWitnesses = new Set<string>();
   /** Last-subscriber transport handover; explicit unsubscribe is immediate. */
   #handovers = new Map<string, ReturnType<typeof setTimeout>>();
   harnessState: HarnessState = "connecting";
@@ -705,6 +707,21 @@ export class Connections {
           return;
         }
         if (frame.t === "pong") return;
+        if (frame.t === "transcript.paint-failed") {
+          const witness = transcriptPaintWitness(raw.witness);
+          if (
+            witness && witness.sessionID === c.view.selected &&
+            (c.sessions.has(witness.sessionID) ||
+              this.index.get(witness.sessionID)) &&
+            !this.#paintWitnesses.has(witness.sessionID)
+          ) {
+            this.#paintWitnesses.add(witness.sessionID);
+            console.warn(
+              `Transcript paint invariant violated ${JSON.stringify(witness)}`,
+            );
+          }
+          return;
+        }
         if (frame.t === "view.settled") {
           if (
             !Number.isSafeInteger(frame.epoch) || !isSessionID(frame.sessionID)

@@ -45,6 +45,7 @@ export interface TranscriptInteraction {
   generation(identity: string): string;
   retireIdentity(identity: string): void;
   measurements(window: string): Map<string, number>;
+  resetMeasurements(): void;
   anchor(): TranscriptAnchor | undefined;
   anchor(value: TranscriptAnchor | null): void;
   clear(): void;
@@ -116,6 +117,7 @@ export function createTranscriptInteraction(
       }
       return sizes;
     },
+    resetMeasurements: () => windows.clear(),
     anchor(value?: TranscriptAnchor | null) {
       if (value === null) anchor = undefined;
       if (value) {

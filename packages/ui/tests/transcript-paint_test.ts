@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import type { TranscriptPaintWitness } from "@otk/protocol";
+import {
+  intersectsViewport,
+  observeTranscriptPaint,
+  transcriptPaintFailed,
+} from "../components/transcript-paint.ts";
+
+Deno.test("settled populated transcript requires an intersecting row", () => {
+  const ready = {
+    messageCount: 1,
+    settled: true,
+    loading: false,
+    paging: false,
+    intersects: false,
+  };
+  assertEquals(transcriptPaintFailed(ready), true);
+  for (
+    const exception of [
+      { messageCount: 0 },
+      { settled: false },
+      { loading: true },
+      { paging: true },
+      { intersects: true },
+    ]
+  ) {
+    assertEquals(transcriptPaintFailed({ ...ready, ...exception }), false);
+  }
+});
+
+Deno.test("edge contact, zero area and offscreen rows do not intersect", () => {
+  const viewport = { left: 0, right: 100, top: 0, bottom: 100 };
+  assertEquals(
+    intersectsViewport({ ...viewport, top: 98, bottom: 102 }, viewport),
+    true,
+  );
+  assertEquals(
+    intersectsViewport({ ...viewport, left: 30, right: 30 }, viewport),
+    false,
+  );
+  assertEquals(
+    intersectsViewport({ ...viewport, top: 100, bottom: 120 }, viewport),
+    false,
+  );
+  assertEquals(
+    intersectsViewport({ ...viewport, left: 105, right: 110 }, viewport),
+    false,
+  );
+});
+
+Deno.test("paint witness waits for an unchanged blank layout and cancels on invalidation", () => {
+  const frames = new Map<number, FrameRequestCallback>();
+  let id = 0;
+  const request = (frame: FrameRequestCallback) => {
+    frames.set(++id, frame);
+    return id;
+  };
+  const cancel = (id: number) => frames.delete(id);
+  const paint = () => {
+    const batch = [...frames.values()];
+    frames.clear();
+    for (const frame of batch) frame(0);
+  };
+  let blank: TranscriptPaintWitness | undefined = {
+    sessionID: "opcv2-ses_paint",
+    temperature: "screen",
+    messageCount: 1,
+    groupedKeysCount: 0,
+    virtualRange: null,
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+  };
+  const reports: TranscriptPaintWitness[] = [];
+  const observe = () =>
+    observeTranscriptPaint(
+      () => blank,
+      (value) => reports.push(value),
+      request,
+      cancel,
+    );
+  const stop = observe();
+  paint();
+  blank = { ...blank, scrollHeight: 101 };
+  paint();
+  assertEquals(reports, []);
+  stop();
+  paint();
+  assertEquals(reports, []);
+  observe();
+  paint();
+  paint();
+  paint();
+  assertEquals(reports, [blank]);
+  observe();
+  paint();
+  blank = undefined;
+  paint();
+  assertEquals(reports.length, 1);
+});

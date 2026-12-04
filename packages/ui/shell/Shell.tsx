@@ -1555,6 +1555,20 @@ export default function Shell(
                                       label={selectedSidecar()?.label ||
                                         "Server"}
                                       transcript={session.transcript}
+                                      onPaintFailure={resources.connected(
+                                          target.sidecarId,
+                                        )
+                                        ? (witness) => {
+                                          const connection = sidecars
+                                            .connection(target.sidecarId);
+                                          if (connection.connected) {
+                                            connection.send({
+                                              t: "transcript.paint-failed",
+                                              witness,
+                                            });
+                                          }
+                                        }
+                                        : undefined}
                                       latestPrompt={session.state.latestPrompt}
                                       continuity={session.state.continuity}
                                       usageOwner={session.usage}
@@ -1665,7 +1679,9 @@ export default function Shell(
                                       target,
                                     )}
                                   onProject={(project) => {
-                                    if (!project.directory) return;
+                                    if (!project.directory) {
+                                      return;
+                                    }
                                     void openExecutionSettings({
                                       sidecarId: LOCAL_SIDECAR,
                                       directory: project.directory,
