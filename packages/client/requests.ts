@@ -395,11 +395,29 @@ export class RequestTracker {
       return true;
     } catch (cause) {
       // An owner failing to keep the original authority must not dispatch.
-      item.settled = true;
-      item.reject(cause instanceof Error ? cause : new Error(String(cause)));
-      item.operation.release();
+      this.#retireLocally(
+        item,
+        cause instanceof Error ? cause : new Error(String(cause)),
+      );
       return false;
     }
+  }
+  #retireLocally(item: Pending, cause = new RequestReleased()): void {
+    item.state = { ...item.state, phase: "released" };
+    if (!item.settled) {
+      item.settled = true;
+      item.reject(cause);
+    }
+    item.cleanup();
+    item.params = undefined;
+    item.canonical = undefined;
+    this.#publish(item);
+  }
+  #rejectChoiceAuthority(item: Pending): void {
+    this.#retireLocally(
+      item,
+      new RequestReleased("Request released: choice belongs to another user"),
+    );
   }
   #defer(frame: RequestControl): void {
     if (frame.t !== "request.release" && frame.t !== "request.received") return;
@@ -425,6 +443,7 @@ export class RequestTracker {
     state: OperationState,
     params?: unknown,
     canonical?: string,
+    track = true,
   ): Pending {
     let resolve!: (value: unknown) => void, reject!: (cause: Error) => void;
     const result = new Promise<unknown>((yes, no) => {
@@ -459,7 +478,7 @@ export class RequestTracker {
         return () => item.listeners.delete(listener);
       },
       retry: () => {
-        if (active(item.state)) {
+        if (active(item.state) && item.principal === this.#principal) {
           this.#send({
             t: "request.resume",
             items: [{ ref: item.state.ref, after: item.state.seq }],
@@ -470,7 +489,7 @@ export class RequestTracker {
         const lease = this.options.kind?.(item.state.method) === "lease" &&
           item.state.phase === "succeeded";
         if (!active(item.state) && !lease) return;
-        if (item.submitted) {
+        if (item.submitted && item.principal === this.#principal) {
           this.#send({ t: "request.release", refs: [item.state.ref] });
         }
         if (
@@ -480,18 +499,10 @@ export class RequestTracker {
           item.cleanup();
           return;
         }
-        item.state = { ...item.state, phase: "released" };
-        if (!item.settled) {
-          item.settled = true;
-          item.reject(new RequestReleased());
-        }
-        item.cleanup();
-        item.params = undefined;
-        item.canonical = undefined;
-        this.#publish(item);
+        this.#retireLocally(item);
       },
     };
-    this.#pending.set(state.ref.key, item);
+    if (track) this.#pending.set(state.ref.key, item);
     return item;
   }
   failureFacts(
@@ -545,6 +556,8 @@ export class RequestTracker {
       ? options.choice
       : undefined;
     const admission = choice?.admission;
+    const foreign = admission !== undefined &&
+      admission.principal !== this.#principal;
     const prior = this.#pending.get(intent.key);
     const ref: RequestRef = {
       clientID: intent.clientID,
@@ -560,11 +573,12 @@ export class RequestTracker {
     };
     const canonical = canonicalRequest(params);
     if (
-      prior && prior.state.ref.clientID === ref.clientID &&
+      !foreign && prior && prior.principal === this.#principal &&
+      prior.state.ref.clientID === ref.clientID &&
       prior.state.ref.window === ref.window && prior.state.method === method &&
       prior.canonical === canonical && prior.state.ref.origin === ref.origin
     ) return prior.operation;
-    if (prior) {
+    if (!foreign && prior) {
       const failure: PublicFailure = {
         code: "request.conflict",
         retry: "none",
@@ -602,15 +616,16 @@ export class RequestTracker {
       },
       JSON.parse(canonical),
       canonical,
+      !foreign,
     );
+    if (foreign) {
+      this.#rejectChoiceAuthority(item);
+      return item.operation;
+    }
     item.choice = choice;
     if (admission) {
       item.submitted = true;
       item.principal = admission.principal;
-      if (item.principal !== this.#principal) {
-        item.operation.release();
-        return item.operation;
-      }
     }
     // Reservation precedes publication and transport, including synchronous receivers.
     const release = () => item.operation.release();
@@ -696,8 +711,11 @@ export class RequestTracker {
     }
     for (const item of this.#pending.values()) {
       if (active(item.state) && item.principal !== principal) {
-        item.state = { ...item.state, connection: "authentication-required" };
-        this.#publish(item);
+        if (item.choice) this.#rejectChoiceAuthority(item);
+        else {
+          item.state = { ...item.state, connection: "authentication-required" };
+          this.#publish(item);
+        }
       }
     }
     const pending = [...this.#pending.values()].filter((item) =>
