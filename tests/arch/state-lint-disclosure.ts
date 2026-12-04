@@ -32,6 +32,51 @@ const buttonProps =
 type Field = { site: t.Node; value?: t.Node };
 type Fields = Map<string, Field>;
 
+function terminalProducer(source: ViewSource) {
+  const fn = source.all.find((n) =>
+    n.type === "FunctionDeclaration" &&
+    source.functionName(n) === "bindComposerFooter"
+  );
+  if (!fn) return;
+  const [returned, extra] = source.output(fn);
+  const ref = source.ref(returned);
+  if (extra || ref?.keys.length !== 0 || ref.node.type !== "ObjectExpression") {
+    return;
+  }
+  const matches = ref.node.properties.filter((p) =>
+    p.type !== "SpreadElement" &&
+    (p.computed ? source.staticKey(p.key) : property(p.key)) === "terminal"
+  );
+  if (
+    matches.length !== 1 ||
+    ref.node.properties.some((p) => p.type === "SpreadElement")
+  ) return;
+  return matches[0];
+}
+
+function isDockTarget(
+  source: ViewSource,
+  n: t.Node | undefined,
+  box: t.Node | undefined,
+): boolean {
+  if (
+    n?.type !== "ConditionalExpression" || !call(n.test) || !box ||
+    source.localFunction(n.test.callee) !== box ||
+    !call(n.consequent) || n.consequent.arguments.length !== 1 ||
+    property(n.alternate) !== "undefined"
+  ) return false;
+  const region = source.importOrigin(n.consequent.callee);
+  const id = n.consequent.arguments[0];
+  const session = call(id) && source.ref(id.callee);
+  const boxDeclaration = source.parent.get(box);
+  return region?.module === `${ui}features/terminal/Terminal.tsx` &&
+    region.name === "terminalDockID" &&
+    !!session && session.keys.join(".") === "sessionID" &&
+    session.node.type === "Identifier" &&
+    !!boxDeclaration &&
+    source.origin(session.node)?.scope === source.function(boxDeclaration);
+}
+
 function injectedTerminal(s: ViewSource, port: Fields): boolean {
   const view = s.files.get(`${footer}ComposerFooter.tsx`);
   const binding = s.files.get(footerBinder);
@@ -64,10 +109,7 @@ function injectedTerminal(s: ViewSource, port: Fields): boolean {
     !prop(s, portRead("target"), "target") ||
     !prop(s, portRead("setExpanded"), "onToggle")
   ) return false;
-  const producer = source.all.find((n) =>
-    n.type === "ObjectProperty" &&
-    property(n.key) === "terminal" && n.value.type === "ConditionalExpression"
-  );
+  const producer = terminalProducer(source);
   if (
     producer?.type !== "ObjectProperty" ||
     producer.value.type !== "ConditionalExpression" ||
@@ -99,6 +141,12 @@ function injectedTerminal(s: ViewSource, port: Fields): boolean {
     return false;
   }
   const box = source.localFunction(mode.object.callee);
+  const target = fields.find((n) =>
+    n.type === "ObjectMethod" && property(n.key) === "target"
+  );
+  if (!target || !isDockTarget(source, source.output(target)[0], box)) {
+    return false;
+  }
   const boxPort = box && source.output(box)[0];
   if (
     !call(boxPort) || !member(boxPort.callee) ||
