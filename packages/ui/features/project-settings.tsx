@@ -7,13 +7,14 @@ import type {
   ProjectSettingConflict,
 } from "@otk/client";
 import type { ProjectSettingField as ProjectEditField } from "@otk/client";
-import { SettingsToggle } from "../components/PreferenceControls.tsx";
+import {
+  ExclusiveSegment,
+  SettingsToggle,
+} from "../components/PreferenceControls.tsx";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
 import Form, { FormInput, FormTextarea } from "../components/Form.tsx";
 import { nativeFilePicker } from "../components/native-attributes.ts";
 import { ProjectAvatar } from "../components/ProjectChip.tsx";
-import { selection } from "../components/selection.ts";
-import SelectionContent from "../components/SelectionContent.tsx";
 import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import "./project-settings.css" with { type: "text" };
 import { retainForReload } from "../state/reload.tsx";
@@ -523,41 +524,27 @@ function NativeProjectSettings(
             >
               <legend>Color</legend>
               <div class="otk-control-row">
-                <button
-                  {...tooltip("Project color - use the default color.")}
-                  type="button"
-                  data-otk-selection="horizontal"
-                  {...selection({
-                    selected: !editor.state.values.color,
-                    kind: "pressed",
-                  })}
-                  onClick={() => editor.edit("color", "")}
+                <ExclusiveSegment
+                  tooltip="Project color - use the default color."
+                  selected={!editor.state.values.color}
+                  onChoose={() => editor.edit("color", "")}
                 >
-                  <SelectionContent>Default</SelectionContent>
-                </button>
+                  Default
+                </ExclusiveSegment>
                 <For each={editor.state.colors} keyed={(color) => color.value}>
                   {(color) => (
-                    <button
-                      {...tooltip(
-                        `Project color - use ${color().label} for this project.`,
-                      )}
-                      type="button"
-                      data-otk-selection="horizontal"
-                      {...selection({
-                        selected: editor.state.values.color === color().value,
-                        kind: "pressed",
-                        class: "otk-project-color",
-                      })}
-                      aria-label={`${color().label} color`}
-                      onClick={() => editor.edit("color", color().value)}
+                    <ExclusiveSegment
+                      tooltip={`Project color - use ${color().label} for this project.`}
+                      selected={editor.state.values.color === color().value}
+                      class="otk-project-color"
+                      label={`${color().label} color`}
+                      onChoose={() => editor.edit("color", color().value)}
                     >
-                      <SelectionContent>
-                        <span
-                          class="otk-project-color-swatch"
-                          style={{ "--project-swatch": color().color }}
-                        />
-                      </SelectionContent>
-                    </button>
+                      <span
+                        class="otk-project-color-swatch"
+                        style={{ "--project-swatch": color().color }}
+                      />
+                    </ExclusiveSegment>
                   )}
                 </For>
               </div>

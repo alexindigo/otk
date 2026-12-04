@@ -6,6 +6,74 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { chips, reply } from "../../pages/composer.ts";
 
+test(
+  "transport.reload checkpoint is shared by the badge and stable toast",
+  {
+    tag: ["@transport", "@isolated"],
+  },
+  async ({ isolatedState: state, page }) => {
+    let client: WebSocketRoute | undefined;
+    await page.routeWebSocket("**/api/ws", (socket) => {
+      client = socket;
+      socket.connectToServer();
+    });
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Held Reload checkpoint",
+    });
+    await openSession(state, page, session.id);
+    const prompt = promptBox(page);
+    await prompt.fill("Retained while Reload is pending");
+    client!.send(JSON.stringify({
+      t: "error",
+      code: "protocol",
+      reason: "client-outdated",
+      protocol: 999,
+      build: "next-test-build",
+    }));
+    const card = page.locator('.otk-toast[data-kind="server"]');
+    const toast = card.getByRole("button", { name: "Reload", exact: true });
+    const badge = page.locator(".otk-server-connections").getByRole("button", {
+      name: "Reload",
+      exact: true,
+    });
+    await expect(toast).toBeEnabled();
+    await expect(badge).toBeEnabled();
+    const before = (await card.boundingBox())!;
+    let entered!: () => void;
+    let release!: () => void;
+    const checking = new Promise<void>((resolve) => entered = resolve);
+    const held = new Promise<void>((resolve) => release = resolve);
+    let checks = 0;
+    await page.route("**/api/health", async (route) => {
+      checks++;
+      entered();
+      await held;
+      await route.fulfill({ status: 503 });
+    });
+    try {
+      await toast.click();
+      await checking;
+      for (const control of [toast, badge]) {
+        await expect(control).toBeDisabled();
+        await expect(control).toHaveAttribute("aria-busy", "true");
+      }
+      await badge.dispatchEvent("click");
+      await expect(card.locator(".otk-server-check-screen")).toHaveCount(0);
+      expect((await card.boundingBox())!.width).toBe(before.width);
+    } finally {
+      release();
+    }
+    await expect(card).toContainText("Still unreachable. Page not reloaded.");
+    await expect(toast).toBeEnabled();
+    await expect(badge).toBeEnabled();
+    expect(checks).toBe(1);
+    const after = (await card.boundingBox())!;
+    expect(after.width).toBe(before.width);
+    expect(after.x).toBe(before.x);
+    await expectPrompt(prompt, "Retained while Reload is pending");
+  },
+);
+
 for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
   test(`transport.version-skew-reload preserves unsent work ${theme}`, {
     tag: ["@transport", "@isolated", "@composer"],

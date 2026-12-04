@@ -3,6 +3,8 @@ import "./Toast.css" with { type: "text" };
 import { type Element, onSettled } from "solid-js";
 import Surface from "./Surface.tsx";
 import { bindToastHold } from "../../features/notify/hold.ts";
+import { CloseIcon } from "../ChromeIcons.tsx";
+import { tooltip } from "../tooltip.ts";
 
 export default function Toast(props: {
   id: string;
@@ -13,10 +15,24 @@ export default function Toast(props: {
   systemLabel?: string;
   vacant?: boolean;
   onHold?(held: boolean): void;
-  children: Element;
+  onDismiss(event: MouseEvent & { currentTarget: HTMLButtonElement }): void;
+  onDismissPointerDown(): void;
+  content(dismiss: () => Element): Element;
 }): Element {
   let card!: HTMLElement;
   onSettled(() => bindToastHold(card, (held) => props.onHold?.(held)));
+  const dismiss = () => (
+    <button
+      {...tooltip("This notification - remove it from the stack.")}
+      type="button"
+      class="otk-icon-button otk-toast-close"
+      aria-label="Dismiss notification"
+      onPointerDown={props.onDismissPointerDown}
+      onClick={props.onDismiss}
+    >
+      <CloseIcon />
+    </button>
+  );
   return (
     <article
       class={props.vacant ? "otk-toast-gap" : "otk-toast"}
@@ -35,7 +51,7 @@ export default function Toast(props: {
         staticChildren
         signal={props.signal}
       >
-        {props.children}
+        {props.content(dismiss)}
       </Surface>
     </article>
   );

@@ -9,6 +9,7 @@
 .otk-toast-gap {
   visibility: hidden;
 }
+/* Update and outage content share one stable, viewport-bounded card width. */
 :is(.otk-toast, .otk-toast-gap)[data-variant=system] {
   display: grid;
   grid-template-columns: minmax(0, var(--toast-system-width));

@@ -7,6 +7,12 @@ export function ReloadProvider(
 ): Element {
   return <Context value={props.owner ?? null}>{props.children}</Context>;
 }
+
+/** Render the tab's single checkpoint lifetime; reachability has its own owner. */
+export function useReloadPending(): () => boolean {
+  const reload = useContext(Context);
+  return () => reload?.state.pending ?? false;
+}
 /** A feature contributes its own unsaved state, without consumer DOM inspection. */
 export function retainForReload(key: string, owner: ReloadOwner): void {
   const reload = useContext(Context);
