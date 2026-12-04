@@ -14,7 +14,7 @@ import {
   text as terminalText,
   viewport as terminalViewport,
 } from "../pages/terminal.ts";
-import type { Rect } from "./regions.ts";
+import { type Rect, withRegisteredTaskStrip } from "./regions.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import { hiddenRequest, hideRequest, viewConversation } from "./fixtures.ts";
 import { holdChoice } from "./hold-choice.ts";
@@ -120,6 +120,12 @@ export async function desktopScene(
     regions: Record<string, Locator>,
     ready: () => Promise<void>,
   ) => {
+    const registered = registry.frames[`${scene}@${width}`];
+    const measured = withRegisteredTaskStrip(
+      registered,
+      regions,
+      () => page.locator(".otk-task-strip"),
+    );
     await test.step("Capture and compare", async () => {
       const start = performance.now();
       const bounds: Record<string, Rect> = {};
@@ -128,9 +134,9 @@ export async function desktopScene(
         await ready();
         await settle(page);
         await expect(page.locator(".is-scrolling")).toHaveCount(0);
-        expect(Object.keys(registry.frames[`${scene}@${width}`]).sort())
-          .toEqual(Object.keys(regions).sort());
-        for (const [id, locator] of Object.entries(regions)) {
+        expect(Object.keys(registered).sort())
+          .toEqual(Object.keys(measured).sort());
+        for (const [id, locator] of Object.entries(measured)) {
           await expect(locator).toBeInViewport();
           const { x, y, width, height } = (await locator.boundingBox())!;
           bounds[id] = [x, y, width, height];
@@ -399,7 +405,7 @@ export async function desktopScene(
           .toBeVisible();
         await expect(sidebar.getByText("Release engineering", { exact: true }))
           .toBeVisible();
-        await expect(page.locator(".otk-discovered-label")).toBeVisible();
+        await expect(tab(/\bDiscovered 1$/)).toBeVisible();
         await expect(sidebar.getByRole("img", { name: "Working", exact: true }))
           .toBeVisible();
       });

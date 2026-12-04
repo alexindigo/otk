@@ -312,6 +312,7 @@
       ]
     },
     "composer-model@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "composer-toolbar": [
         [372, 753, 736, 28],
         [372, 735, 105, 18],
@@ -325,6 +326,7 @@
       ]
     },
     "composer-agent@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "composer-toolbar": [
         [372, 753, 736, 28],
         [372, 735, 37, 18],
@@ -338,6 +340,7 @@
       ]
     },
     "composer-variant@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "composer-toolbar": [
         [372, 753, 736, 28],
         [372, 735, 263, 18],
@@ -351,6 +354,7 @@
       ]
     },
     "composer-draft@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "composer-toolbar": [
         [372, 735, 736, 46]
       ],
@@ -379,6 +383,7 @@
       ]
     },
     "terminal-dock@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "task-crumbs": [[248, 52, 984, 35]],
       "terminal-dock": [
         [372, 350, 736, 240]
@@ -391,42 +396,49 @@
       ]
     },
     "panel-sessions@1280": {
+      "task-strip": [[248, 0, 712, 52]],
       "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-timeline@1280": {
+      "task-strip": [[248, 0, 712, 52]],
       "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-work-collapsed@1280": {
+      "task-strip": [[248, 0, 712, 52]],
       "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-work-expanded@1280": {
+      "task-strip": [[248, 0, 712, 52]],
       "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-images-yours@1280": {
+      "task-strip": [[248, 0, 712, 52]],
       "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "panel-images-agent@1280": {
+      "task-strip": [[248, 0, 712, 52]],
       "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "image-dialog@1280": {
+      "task-strip": [[248, 0, 65, 52]],
       "task-crumbs": [[248, 52, 65, 35]],
       "image-dialog": [
         [313, 0, 654, 710]
@@ -443,18 +455,21 @@
       "display-dialog": [[0, 0, 600, 676]]
     },
     "permission-dock@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "task-crumbs": [[248, 52, 984, 35]],
       "permission-dock": [
         [372, 500, 736, 280]
       ]
     },
     "panel-activity@1280": {
+      "task-strip": [[248, 0, 712, 52]],
       "task-crumbs": [[248, 52, 712, 35]],
       "right-panel": [
         [960, 0, 320, 800]
       ]
     },
     "transcript-running@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "task-crumbs": [[248, 52, 984, 35]],
       "transcript": [
         [248, 110, 984, 480]
@@ -467,6 +482,7 @@
       ]
     },
     "transcript-error@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "task-crumbs": [[248, 52, 984, 35]],
       "transcript": [
         [248, 110, 984, 383]
@@ -485,6 +501,7 @@
     },
     "settings-execution@1280": { "settings-dialog": [[0, 0, 1280, 800]] },
     "form-dock@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "task-crumbs": [[248, 52, 984, 35]],
       "transcript": [[248, 110, 984, 345]],
       "form-dock": [
@@ -516,6 +533,7 @@
       "right-rail": [[552, 0, 48, 800]]
     },
     "permission-hidden@1280": {
+      "task-strip": [[248, 0, 984, 52]],
       "collapsed-takeover": [[360, 590, 760, 80]],
       "composer-toolbar": [[372, 735, 736, 45]],
       "composer-input": [[372, 670, 736, 65]],
@@ -524,6 +542,7 @@
       "right-rail": [[1232, 0, 48, 800]]
     },
     "permission-hidden@600": {
+      "task-strip": [[48, 0, 504, 52]],
       "collapsed-takeover": [[60, 590, 480, 80]],
       "composer-toolbar": [[72, 735, 456, 45]],
       "composer-input": [[72, 670, 456, 65]],
@@ -608,9 +627,11 @@
       "program-execution": [[73, 620, 454, 81]]
     },
     "settings-project-execution-held@1280": {
+      "task-strip": [[248, 0, 984, 16]],
       "settings-dialog": [[16, 16, 1248, 768]]
     },
     "settings-project-execution-held@600": {
+      "task-strip": [[48, 0, 504, 16]],
       "settings-dialog": [[16, 16, 568, 768]]
     },
     "project-inactive-held@1280": {

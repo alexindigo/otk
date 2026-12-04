@@ -2,6 +2,18 @@
 
 export type Rect = readonly [x: number, y: number, w: number, h: number];
 export type Regions = Readonly<Record<string, readonly Rect[]>>;
+
+/** Borrow the desktop's common strip locator only for frames that register it. */
+export function withRegisteredTaskStrip<T>(
+  registered: Regions,
+  locators: Record<string, T>,
+  locate: () => T,
+): Record<string, T> {
+  return registered["task-strip"] && !Object.hasOwn(locators, "task-strip")
+    ? { ...locators, "task-strip": locate() }
+    : locators;
+}
+
 export interface Frame {
   width: number;
   height: number;
