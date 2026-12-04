@@ -103,7 +103,6 @@
   display: contents;
 }
 .otk-popover-panel.otk-popover-tooltip {
-  pointer-events: none;
   position-visibility: anchors-visible;
   min-height: 0;
   width: max-content;
