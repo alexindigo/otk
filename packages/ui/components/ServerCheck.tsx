@@ -18,7 +18,7 @@ import { focusControl } from "../keyboard/focus.ts";
 import ActionSlot from "./ActionSlot.tsx";
 import { ReloadIcon } from "./ChromeIcons.tsx";
 import ConnectionLight from "./ConnectionLight.tsx";
-import { ControlIcon } from "./ControlValue.tsx";
+import ServerIdentity from "./ServerIdentity.tsx";
 import DotRail from "./DotRail.tsx";
 import PrimaryAction from "./PrimaryAction.tsx";
 import TimeText from "./TimeText.tsx";
@@ -85,6 +85,10 @@ export default function ServerCheck(props: {
   const reload = () =>
     props.notice.kind === "update" || check()?.kind === "back";
   const leading = () => check() && props.connection;
+  const lamp = () => {
+    const connection = leading();
+    return connection && <ConnectionLight connection={connection} />;
+  };
   let button: HTMLButtonElement | undefined;
   let status: { focus(): void } | undefined;
   createEffect(pending, (checking) => {
@@ -97,17 +101,13 @@ export default function ServerCheck(props: {
       class={["otk-server-check", { "has-leading": !!leading() }]}
       data-check={check()?.kind ?? "updated"}
     >
-      <div class="otk-server-check-head">
-        <Show when={leading()}>
-          {(connection) => (
-            <ControlIcon>
-              <ConnectionLight connection={connection()} />
-            </ControlIcon>
-          )}
-        </Show>
-        <h3 class="otk-control-label" id={props.titleId}>{props.title}</h3>
-        {props.close()}
-      </div>
+      <ServerIdentity
+        variant="check"
+        label={props.title}
+        labelId={props.titleId}
+        leading={lamp()}
+        actions={props.close()}
+      />
       <Show when={check()}>
         {(fact) => <ReachabilityReadout check={fact()} />}
       </Show>
