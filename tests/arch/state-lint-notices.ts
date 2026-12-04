@@ -6,7 +6,7 @@ const notice =
   /(?:^|[-_])(?:status|notice|hint|banner|pending|progress|unavailable|feedback)(?:$|[-_])/i;
 const modifiers = /^(?:has|is)-(?:status|notice|hint|banner|feedback)$/;
 const primitives =
-  /^(?:ComposerNotice(?:Row)?|FeedbackStatus|ProgressStatus|OperationFeedback|TitleFeedback|SavedBranchNotice|DraftRecoveryNotice)$/;
+  /^(?:(?:ComposerNotice|Notice)(?:Frame|Row)?|FeedbackStatus|ProgressStatus|OperationFeedback|TitleFeedback|SavedBranchNotice|DraftRecoveryNotice)$/;
 const overlay =
   /\/surface\/(?:Popover|Menu|Tooltip|Dialog)\.tsx$|\/Toast\.tsx$/;
 const boundary =
