@@ -57,6 +57,9 @@ export async function contractScenario(profile: Profile) {
   }
   if (profile === "contract-visual-inbox") return await visualScenario();
   if (profile === "contract-visual-canon") return await visualCanonScenario();
+  if (profile === "contract-visual-cta") {
+    return await visualCanonScenario("cta");
+  }
   if (profile === "contract-visual-completion") {
     return await visualCanonScenario("completion");
   }

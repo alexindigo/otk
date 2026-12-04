@@ -25,6 +25,8 @@ export async function inboxBrowserFixture(
     ): Promise<readonly import("@otk/harness").ProjectSeed[]>;
     now(): number;
     environment?: Readonly<Record<string, string>>;
+    auth?: Partial<ReturnType<typeof cfg>["auth"]>;
+    port?: number;
     programContainers?:
       import("../../core/features/program-container-runtime.ts").ProgramContainerRuntime;
   },
@@ -224,8 +226,8 @@ export async function inboxBrowserFixture(
     },
   };
   const settings = cfg();
-  settings.auth.type = "none";
-  settings.server.port = 0;
+  settings.auth = { ...settings.auth, type: "none", ...setup?.auth };
+  settings.server.port = setup?.port ?? 0;
   settings.server.origins = origins;
   settings.state.path = join(root, "state");
   let staticRoot = fromFileUrl(new URL("../../web/dist/", import.meta.url));
