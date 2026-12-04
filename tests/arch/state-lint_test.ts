@@ -330,6 +330,151 @@ Deno.test("S9 admits non-fold relationships and the one real Popover publication
   );
 });
 
+Deno.test("S9 proves shared search input bindings at each caller", () => {
+  const root = "packages/ui/components/";
+  const field = `${root}SearchField.tsx`;
+  const lookup = `${root}Lookup.tsx`;
+  const input = `export default function SearchField(props) {
+    return <input
+      role={props.combobox ? "combobox" : undefined}
+      aria-controls={props.combobox?.controls}
+      aria-activedescendant={props.combobox?.active}
+      aria-expanded={props.combobox
+        ? props.combobox.expanded ? "true" : "false"
+        : undefined}
+      aria-autocomplete={props.combobox ? "list" : undefined}
+    />;
+  }`;
+  const owner = `import { createSignal, createUniqueId } from "solid-js";
+    import Popover from "./surface/Popover.tsx";
+    import LookupInput from "./lookup-input.ts";
+    import VirtualList from "./VirtualList.tsx";
+    export default function Lookup() {
+      const [handle, bind] = createSignal();
+      const opened = () => handle()?.expanded() ?? false;
+      const id = createUniqueId();
+      return <Popover control={(control) => { bind(control); }}>
+        <LookupInput combobox={{ controls: id, expanded: opened() }} />
+        <VirtualList id={id} listRole="listbox" />
+      </Popover>;
+    }
+    export const plain = <LookupInput />;`;
+  function findings(caller: string, leaf = input) {
+    return inspect(
+      new Map([
+        [field, leaf],
+        [lookup, caller],
+        [
+          `${root}lookup-input.ts`,
+          'export { default } from "./SearchField.tsx";',
+        ],
+      ]),
+    ).filter(({ rule }) => rule === "S9");
+  }
+
+  assertEquals(findings(owner), []);
+  assertEquals(
+    findings(
+      owner.replace(
+        'listRole="listbox"',
+        'listRole="listbox" role={() => "item"}',
+      ),
+    ),
+    [],
+  );
+  assertEquals(
+    findings(
+      owner.replace(
+        "return <Popover control={(control)",
+        "const port = { controls: id, get expanded() { return opened(); } }; return <Popover control={(control)",
+      ).replace(
+        "combobox={{ controls: id, expanded: opened() }}",
+        "combobox={port}",
+      ),
+    ),
+    [],
+  );
+  const mirror = `${owner}
+    export function MirroredLookup() {
+      const [, bind] = createSignal();
+      const [mirror, setMirror] = createSignal(false);
+      const id = createUniqueId();
+      return <Popover control={bind}
+        onOpen={() => setMirror(true)} onClose={() => setMirror(false)}>
+        <LookupInput combobox={{ controls: id, expanded: mirror() }} />
+        <div id={id} role="listbox" />
+      </Popover>;
+    }`;
+  assert(
+    findings(mirror).some(({ path, operation }) =>
+      path === lookup && operation === "unowned search combobox"
+    ),
+  );
+  for (
+    const mutant of [
+      owner.replace("controls: id", 'controls: "other"'),
+      owner.replace("control={(control)", "onOpen={(control)"),
+      owner.replace(
+        "return <Popover",
+        "bind({expanded: () => true}); return <Popover",
+      ),
+      owner.replace(
+        '<VirtualList id={id} listRole="listbox" />',
+        '<Popover><div id={id} role="listbox" /></Popover>',
+      ),
+      owner.replace('listRole="listbox"', 'listRole="listbox" listRole="menu"'),
+      owner.replace(
+        'listRole="listbox"',
+        'listRole="listbox" /><div id={id} role="listbox"',
+      ),
+      owner.replace(
+        '<VirtualList id={id} listRole="listbox" />',
+        '<Unknown id={id} role="listbox" />',
+      ),
+      owner.replace(
+        "<LookupInput combobox=",
+        "<LookupInput {...unknown} combobox=",
+      ),
+      owner + "\nconst escaped = register(LookupInput);",
+      owner.replace(
+        "<LookupInput combobox=",
+        '<LookupInput role="button" combobox=',
+      ),
+      owner.replace(
+        "return <Popover",
+        "const port = { controls: id, expanded: opened() }; return <Popover",
+      )
+        .replace(
+          "combobox={{ controls: id, expanded: opened() }}",
+          "combobox={port}",
+        ),
+      owner.replace(
+        "const id = createUniqueId();",
+        "const id = createUniqueId(); const [other, bindOther] = createSignal();",
+      )
+        .replace(
+          "expanded: opened()",
+          "expanded: other()?.expanded() ?? false",
+        ) +
+      "\n<Popover control={bindOther} />;",
+    ]
+  ) {
+    assert(findings(mutant).some(({ path }) => path === lookup), mutant);
+  }
+  assert(
+    findings(
+      owner,
+      input.replace('props.combobox.expanded ? "true" : "false"', '"true"'),
+    )
+      .some(({ path }) => path === field),
+  );
+  assert(
+    findings(owner.replace("./lookup-input.ts", "./lookalike.ts")).some((
+      { path },
+    ) => path === field),
+  );
+});
+
 Deno.test("S9 rejects a second body choice even alongside a genuine surface owner", () => {
   const terminal =
     `import {SurfaceDisclosure as Trigger} from './Disclosure.tsx';
