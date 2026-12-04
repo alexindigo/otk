@@ -11,8 +11,7 @@ import {
   connectionState,
   serverReload,
 } from "./connection-light.ts";
-import { ControlIcon } from "./ControlValue.tsx";
-import { tooltip } from "./tooltip.ts";
+import ServerIdentity from "./ServerIdentity.tsx";
 export default function ConnectionBadge(props: {
   sidecar: SidecarState;
   label?: boolean;
@@ -36,43 +35,19 @@ export default function ConnectionBadge(props: {
     return { ...control, command: undefined };
   });
   const heading = () => (
-    <Show
-      when={props.onSettings}
-      fallback={
-        <div
-          class="otk-connection-heading"
-          data-connection={props.sidecar.id}
-          title={connectionLabel(props.sidecar)}
-        >
-          {identity()}
-        </div>
-      }
-    >
-      <button
-        type="button"
-        class="otk-connection-heading otk-server-status"
-        data-connection={props.sidecar.id}
-        aria-label={connectionLabel(props.sidecar)}
-        {...tooltip(
-          `${props.sidecar.label} connection - open server settings. ${
-            connectionLabel(props.sidecar)
-          }.`,
-        )}
-        onClick={() => props.onSettings?.()}
-      >
-        {identity()}
-      </button>
-    </Show>
-  );
-  const identity = () => (
-    <>
-      <ControlIcon>
-        <ConnectionLight small connection={props.sidecar} />
-      </ControlIcon>
-      <Show when={!collapsed()}>
-        <span class="otk-server-label">{props.sidecar.label}</span>
-      </Show>
-    </>
+    <ServerIdentity
+      variant="connection"
+      id={props.sidecar.id}
+      description={connectionLabel(props.sidecar)}
+      help={props.onSettings
+        ? `${props.sidecar.label} connection - open server settings. ${
+          connectionLabel(props.sidecar)
+        }.`
+        : undefined}
+      onOpen={props.onSettings}
+      leading={<ConnectionLight small connection={props.sidecar} />}
+      label={collapsed() ? undefined : props.sidecar.label}
+    />
   );
   return (
     <div
