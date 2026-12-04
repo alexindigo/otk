@@ -31,7 +31,9 @@ export function SidebarFrame(
         props.frame.ref?.(element);
       }}
       {...selection({
-        class: `otk-sidebar-frame ${props.frame.class}${paint() ? ` ${paint()!.class}` : ""}`,
+        class: `otk-sidebar-frame ${props.frame.class}${
+          paint() ? ` ${paint()!.class}` : ""
+        }`,
         kind: "current",
         selected: props.frame.selected,
       })}

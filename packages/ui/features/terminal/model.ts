@@ -284,7 +284,10 @@ export function createTerminalPanel(
     }
     // A rejected create leaves the same list. Its result publishes refusal
     // before another queued Run can request a fresh shell.
-    if (!createEnded || terminals.state.list.some((row) => row.status === "running")) drain();
+    if (
+      !createEnded ||
+      terminals.state.list.some((row) => row.status === "running")
+    ) drain();
   });
   const stopRuns = box?.subscribe(drain);
   const stopTheme = theme.subscribe(() => {
@@ -302,7 +305,9 @@ export function createTerminalPanel(
     return terminals.create(80, 24, target)
       .then(
         (info) => {
-          if (alive && info && terminals.state.selected === info.id) prepare(info.id, focus);
+          if (alive && info && terminals.state.selected === info.id) {
+            prepare(info.id, focus);
+          }
         },
       ).catch((cause) => {
         fail(cause, "Creating terminal");
@@ -336,7 +341,11 @@ export function createTerminalPanel(
   return {
     terminals,
     get state() {
-      return { ...store.state, creating: !!terminals.state.creating, closing: terminals.state.closing };
+      return {
+        ...store.state,
+        creating: !!terminals.state.creating,
+        closing: terminals.state.closing,
+      };
     },
     title,
     select,
@@ -374,7 +383,10 @@ export function createTerminalPanel(
       if (!alive) return;
       started = true;
       if (terminals.state.read.tag === "failed") return;
-      if (terminals.state.read.tag === "empty" && !recovering && !terminals.state.creating) {
+      if (
+        terminals.state.read.tag === "empty" && !recovering &&
+        !terminals.state.creating
+      ) {
         await create(false);
       }
       drain();

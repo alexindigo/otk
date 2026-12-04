@@ -286,6 +286,84 @@ test("sessions.discovered-add-and-move-subtree", { tag }, async ({
     .toBeVisible();
 });
 
+test("sessions.task-move-receipt-paints-with-streams-held", { tag }, async ({
+  isolatedState: state,
+  page,
+}) => {
+  const control = await seed(state, "Foreground");
+  const root = await seed(state, "Move this root");
+  const child = await seed(state, "Its helper", root.nativeID);
+  await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Foreground task",
+    sessions: [control.id],
+  });
+  const source = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Source task",
+    sessions: [root.id],
+  });
+  const frames = await wire(page);
+  await openSession(state, page, control.id);
+  await expect(row(page, root.id)).toBeVisible();
+  await expect(tab(page)).toHaveCount(0);
+  await rightClick(page, row(page, root.id));
+  await pick(page, "Move to task...");
+  frames.hold((frame, request) =>
+    frame.t.startsWith("inbox.") || frame.t.startsWith("index.") ||
+    frame.t === "sessions.changed" || frame.t === "request.result" &&
+      (request?.method === "sessions.list" ||
+        request?.method === "tasks.moveSession")
+  );
+  try {
+    await choose(page, "Discovered");
+    await expect(row(page, root.id)).toHaveAttribute("aria-busy", "true");
+    await expect.poll(() =>
+      frames.held.some(({ request }) => request?.method === "tasks.moveSession")
+    ).toBe(true);
+    const receiptAt = frames.held.findIndex(({ request }) =>
+      request?.method === "tasks.moveSession"
+    );
+    frames.held.splice(receiptAt, 1)[0].deliver();
+    const result = () => {
+      const key = frames.sent.find(({ frame }) =>
+        frame.method === "tasks.moveSession"
+      )?.frame.ref?.key;
+      return key &&
+        frames.received.find((frame) =>
+          frame.t === "request.result" && frame.ref?.key === key
+        );
+    };
+    await expect.poll(() => !!result()).toBe(true);
+    const outcome = (result() as Extract<
+      import("@otk/protocol").RequestEvent,
+      { t: "request.result" }
+    >).outcome;
+    expect(outcome?.ok).toBe(true);
+    if (outcome?.ok) {
+      expect(outcome.result).toBeNull();
+      expect(outcome.taskProjection?.inbox.tasks).toEqual([
+        expect.objectContaining({ id: source.id, sessions: [] }),
+      ]);
+      expect(outcome.taskProjection?.index.families.map(({ id }) => id))
+        .toEqual(
+          expect.arrayContaining([root.id, child.id]),
+        );
+      expect(
+        outcome.taskProjection?.inbox.entities.some(({ value }) =>
+          value?.discovered?.roster?.some((entry) => entry.id === root.id)
+        ),
+      ).toBe(true);
+    }
+    await expect(tab(page)).toContainText(/Discovered\s*1/);
+    expect(frames.held.some(({ frame }) => frame.t === "inbox.patch")).toBe(
+      true,
+    );
+  } finally {
+    frames.release();
+  }
+});
+
 for (const assigned of [false, true]) {
   test(`sessions.discovered-new-task-from-${assigned ? "move" : "add"}`, {
     tag,

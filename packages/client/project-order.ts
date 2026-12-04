@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProjectMove, ProjectOrderEntry, ServerFrame } from "@otk/protocol";
+import type {
+  ProjectMove,
+  ProjectOrderEntry,
+  ServerFrame,
+} from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import type { SidecarConnection } from "./connection.ts";
-import { admittedIntent, advanceIntent, type HeldIntent, type IntentFlight, intentWriteThrough, publishIntent } from "./publish-intent.ts";
+import {
+  admittedIntent,
+  advanceIntent,
+  type HeldIntent,
+  type IntentFlight,
+  intentWriteThrough,
+  publishIntent,
+} from "./publish-intent.ts";
 
-export function moveProjectEntries(rows: readonly ProjectOrderEntry[], move: ProjectMove) {
+export function moveProjectEntries(
+  rows: readonly ProjectOrderEntry[],
+  move: ProjectMove,
+) {
   const target = "before" in move ? move.before : move.after;
   if (target === move.id) return rows;
   const moved = rows.find((row) => row.id === move.id);
@@ -17,15 +31,20 @@ export function moveProjectEntries(rows: readonly ProjectOrderEntry[], move: Pro
 
 function decodeProjectMove(value: unknown): ProjectMove {
   const move = value as ProjectMove;
-  if (!move || typeof move.id !== "string" ||
+  if (
+    !move || typeof move.id !== "string" ||
     !(("before" in move && typeof move.before === "string") ||
-      ("after" in move && typeof move.after === "string"))) {
+      ("after" in move && typeof move.after === "string"))
+  ) {
     throw new Error("Invalid saved project move");
   }
   return move;
 }
 
-type ProjectFlight = HeldIntent<ProjectMove> & { done?: PromiseWithResolvers<void>; started?: true };
+type ProjectFlight = HeldIntent<ProjectMove> & {
+  done?: PromiseWithResolvers<void>;
+  started?: true;
+};
 
 interface Slot {
   id: string;
@@ -45,11 +64,16 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
   let storage: ReturnType<typeof intentWriteThrough<ProjectMove>> | undefined;
   let identity: string | undefined;
   function publish() {
-    const rows = [...choices.values()].reduce((rows, { flight, queued }) =>
-      moveProjectEntries(rows, (queued ?? flight).value), accepted);
+    const rows = [...choices.values()].reduce(
+      (rows, { flight, queued }) =>
+        moveProjectEntries(rows, (queued ?? flight).value),
+      accepted,
+    );
     const slots = new Map<string, Slot>();
     rows.forEach(({ id, directories }, rank) => {
-      directories.forEach((directory, ordinal) => slots.set(directory, { id, rank, ordinal }));
+      directories.forEach((directory, ordinal) =>
+        slots.set(directory, { id, rank, ordinal })
+      );
     });
     of = slots;
     clock.update((state) => state.edits++);
@@ -66,7 +90,13 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
     if (key === identity) return;
     identity = key;
     choices.clear();
-    storage = intentWriteThrough({ storage: localStorage, scope, clientID, principal: conn.principal, decode: decodeProjectMove });
+    storage = intentWriteThrough({
+      storage: localStorage,
+      scope,
+      clientID,
+      principal: conn.principal,
+      decode: decodeProjectMove,
+    });
     try {
       for (const [key, pair] of storage.load()) choices.set(key, pair);
     } catch (cause) {
@@ -85,7 +115,11 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
     if (!io || choices.get(key) !== pair) return;
     const flight = pair.flight;
     try {
-      const result = await io.connection().rpc.call("projects.move", flight.value, admittedIntent(flight, remember));
+      const result = await io.connection().rpc.call(
+        "projects.move",
+        flight.value,
+        admittedIntent(flight, remember),
+      );
       if (choices.get(key) !== pair) return;
       if (result.projection?.order) order.receive(result.projection.order);
       else await order.settled(result.revision);
@@ -143,12 +177,16 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
       const queued = previous?.queued;
       try {
         publishIntent(choices, [[value.id, { value, intent, done }]], {
-          admit: (_key, next) => next, remember, publish, pump,
+          admit: (_key, next) => next,
+          remember,
+          publish,
+          pump,
         });
         queued?.done?.resolve();
       } catch (cause) {
-        if (previous) choices.set(value.id, { flight: previous.flight, queued });
-        else choices.delete(value.id);
+        if (previous) {
+          choices.set(value.id, { flight: previous.flight, queued });
+        } else choices.delete(value.id);
         done.reject(cause);
       }
       return done.promise;

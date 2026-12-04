@@ -41,7 +41,10 @@ import { contextTarget } from "../../components/context-target.ts";
 import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
 import { focusControl } from "../../keyboard/focus.ts";
 import { solidState } from "../../state/binding.ts";
-import { sessionTerminalTarget, terminalSessionFor } from "../../terminal/connections.ts";
+import {
+  sessionTerminalTarget,
+  terminalSessionFor,
+} from "../../terminal/connections.ts";
 import { terminalFrame } from "../../terminal/effects.ts";
 import {
   createTerminalPanel,
@@ -319,7 +322,9 @@ function TerminalContent(
     const target = model.terminals.state.creating;
     if (!target) return;
     return {
-      label: target === "container" ? "Opening container terminal" : "Opening terminal",
+      label: target === "container"
+        ? "Opening container terminal"
+        : "Opening terminal",
       paint: terminalIntentPaint,
     };
   };
@@ -363,9 +368,10 @@ function TerminalContent(
               onSelect={model.selectIndex}
               closeAction={close}
               pendingTab={pendingTab()}
-              unsettled={(tab) => tab.id && model.state.closing.includes(tab.id)
-                ? terminalIntentPaint
-                : undefined}
+              unsettled={(tab) =>
+                tab.id && model.state.closing.includes(tab.id)
+                  ? terminalIntentPaint
+                  : undefined}
             />
           </>
         }
@@ -544,9 +550,14 @@ function OpenTerminal(
     reportOperation && { target, report: reportOperation },
     shell.containerTerminal &&
       (() => shell.containerTerminal?.(props.sidecarId, props.sessionID)),
-    terminalSessionFor(props.connection, props.sessionID, reportOperation && {
-      target, report: reportOperation,
-    }),
+    terminalSessionFor(
+      props.connection,
+      props.sessionID,
+      reportOperation && {
+        target,
+        report: reportOperation,
+      },
+    ),
   );
   onSettled(() => {
     void model.start();

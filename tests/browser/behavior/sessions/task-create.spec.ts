@@ -38,25 +38,21 @@ test("sessions.task-create-receipt-before-publication", {
         JSON.stringify(frame).includes("Publication-safe task")
       )
     ).toBe(true);
-    await page.evaluate(() =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      )
-    );
     await expect(page.locator("dialog [role=alert]")).toHaveCount(0);
-    await expect(page.locator("dialog")).toHaveCount(1);
+    // D98/D112: the receipt confirms optimistic paint. The real task must
+    // be selected before held Inbox publication or a recovery read arrives.
+    await expect(page.locator("dialog")).toHaveCount(0);
+    const task =
+      (await state.product("tasks.list", { directory: state.directory })).find((
+        task,
+      ) => task.name === "Publication-safe task")!;
+    await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   } finally {
     transport.release();
   }
-  await expect(page.locator("dialog")).toHaveCount(0);
-  const task =
-    (await state.product("tasks.list", { directory: state.directory })).find((
-      task,
-    ) => task.name === "Publication-safe task")!;
-  await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
   const path = info.outputPath("task-create-after.png");
   await page.screenshot({ path, fullPage: true });
   await info.attach("task-create-after", { path, contentType: "image/png" });

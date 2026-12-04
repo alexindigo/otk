@@ -839,7 +839,10 @@ Deno.test("terminal create paints its receipt while a terminal list response is 
     try {
       assertEquals(owner.state.list.map(({ id }) => id), ["1", "7"]);
       assertEquals(owner.state.selected, "7");
-      assertEquals(f.calls.filter(({ method }) => method === "terminal.list").length, 1);
+      assertEquals(
+        f.calls.filter(({ method }) => method === "terminal.list").length,
+        1,
+      );
     } finally {
       held.resolve([info("1"), info("7")]);
       await creating;

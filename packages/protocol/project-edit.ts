@@ -87,5 +87,6 @@ export const projectEditRequestMetadata: Readonly<
     kind: "mutation",
     pending: "Saving project settings",
     presentation: "feature-owned",
+    choiceCustody: true,
   },
 };

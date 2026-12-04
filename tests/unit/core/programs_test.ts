@@ -6,7 +6,11 @@ import {
   assertRejects,
   assertThrows,
 } from "@std/assert";
-import { entityKey, type ExecutionState, type ProgramsFrame } from "@otk/protocol";
+import {
+  entityKey,
+  type ExecutionState,
+  type ProgramsFrame,
+} from "@otk/protocol";
 import {
   OtkDb,
   programsMigrations,
@@ -75,8 +79,10 @@ test("program delete receipts witness both D84 membership outcomes", async () =>
     programs.register(rpc, () => "u", () => 0);
     const manual = programs.create("u", { name: "Manual", projects: [a] });
     programs.setAuto("u", true);
-    const remove = (id: string) => rpc.dispatch("programs.delete", { id }) as
-      Promise<{ projection?: { programs: ProgramsFrame } }>;
+    const remove = (id: string) =>
+      rpc.dispatch("programs.delete", { id }) as Promise<
+        { projection?: { programs: ProgramsFrame } }
+      >;
     const ordinary = (await remove(manual)).projection?.programs;
     assertEquals(ordinary, programs.frame("u"));
     const zeta = ordinary!.programs.find((row) => row.owner === "zeta")!;
@@ -99,18 +105,29 @@ test("program assignment receipt carries the same membership and rank owners pub
     const orderFrame = () => ({
       t: "projects.order" as const,
       revision: orderRevision,
-      projects: order.list("u").map(({ id, directories }) => ({ id, directories })),
+      projects: order.list("u").map(({ id, directories }) => ({
+        id,
+        directories,
+      })),
     });
     programs.register(rpc, () => "u", () => orderRevision, orderFrame);
     const id = programs.create("u", { name: "Destination", projects: [c] });
     try {
-      const receipt = await rpc.dispatch("programs.assign", { project: a, program: id, after: c });
+      const receipt = await rpc.dispatch("programs.assign", {
+        project: a,
+        program: id,
+        after: c,
+      });
       assertEquals(receipt, {
         revision: programs.frame("u").revision,
         orderRevision,
         projection: { programs: programs.frame("u"), order: orderFrame() },
       });
-      assertEquals(orderFrame().projects.map((project) => project.id), [b, c, a]);
+      assertEquals(orderFrame().projects.map((project) => project.id), [
+        b,
+        c,
+        a,
+      ]);
     } finally {
       unlisten();
     }

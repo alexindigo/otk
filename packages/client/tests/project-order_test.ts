@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { createProjectOrder, moveProjectEntries, orderProjectRows } from "../project-order.ts";
+import {
+  createProjectOrder,
+  moveProjectEntries,
+  orderProjectRows,
+} from "../project-order.ts";
 
 Deno.test("project move projects the requested anchor without altering the accepted rows", () => {
   const rows = ["a", "b", "c"].map((id) => ({ id, directories: [`/${id}`] }));

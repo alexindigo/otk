@@ -39,6 +39,8 @@ export class InboxPublisher {
   #scheduled = false;
   #generation = crypto.randomUUID();
   #revision = 0;
+  taskRevision = 0;
+  entityRevision = 0;
   #pending = new Map<string, InboxPublication>();
   #openedEchoes: OpenedEcho[] = [];
   #summaryPending = new Map<string, ProjectSummary | null>();
@@ -81,6 +83,8 @@ export class InboxPublisher {
   reset(): void {
     this.#generation = crypto.randomUUID();
     this.#revision = 0;
+    this.taskRevision = 0;
+    this.entityRevision = 0;
     this.#pending.clear();
     this.#openedEchoes = [];
     this.#summaryPending.clear();
@@ -185,6 +189,8 @@ export class InboxPublisher {
           generation,
           revision: this.#revision,
           summaryRevision: this.#summaryRevision,
+          taskRevision: this.taskRevision,
+          entityRevision: this.entityRevision,
           inbox,
         };
       } finally {
@@ -264,6 +270,8 @@ export class InboxPublisher {
       generation: this.#generation,
       from,
       revision: this.#revision,
+      taskRevision: this.taskRevision,
+      entityRevision: this.entityRevision,
       ops,
     };
     for (const listener of this.#listeners) listener(structuredClone(frame));

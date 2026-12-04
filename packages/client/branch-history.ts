@@ -18,7 +18,13 @@ import { hasDraftContent } from "./draft-content.ts";
 import { historyDraft } from "./prompt-history.ts";
 import { RequestFailure } from "./failures.ts";
 import type { ClientIntent } from "./requests.ts";
-import { admittedIntent, type HeldIntent, type IntentFlight, intentWriteThrough, publishIntent } from "./publish-intent.ts";
+import {
+  admittedIntent,
+  type HeldIntent,
+  type IntentFlight,
+  intentWriteThrough,
+  publishIntent,
+} from "./publish-intent.ts";
 import {
   type FailureValue,
   failureValue,
@@ -547,18 +553,20 @@ export function createBranchHistory(options: {
     const previous = new Map(load(t).map((b) => [b.id, b]));
     archiveRows.set(
       draftKey(t),
-      rows.filter(({ id }) => !removed.get(draftKey(t))?.has(id)).map((summary) => {
-        const old = previous.get(summary.id);
-        return old?.summary?.records === summary.records
-          ? {
-            ...old,
-            summary,
-            pending: summary.pending,
-            committedAt: summary.committedAt,
-            bytes: summary.bytes,
-          }
-          : fromSummary(summary);
-      }),
+      rows.filter(({ id }) => !removed.get(draftKey(t))?.has(id)).map(
+        (summary) => {
+          const old = previous.get(summary.id);
+          return old?.summary?.records === summary.records
+            ? {
+              ...old,
+              summary,
+              pending: summary.pending,
+              committedAt: summary.committedAt,
+              bytes: summary.bytes,
+            }
+            : fromSummary(summary);
+        },
+      ),
     );
     refresh(t);
   };
@@ -634,7 +642,9 @@ export function createBranchHistory(options: {
     const pending = deletions.get(key);
     if (!pending?.size) return;
     refresh(target);
-    for (const [id, pair] of pending) runDelete(target, id, pending, pair.flight, custody);
+    for (const [id, pair] of pending) {
+      runDelete(target, id, pending, pair.flight, custody);
+    }
   }
   function runDelete(
     target: Selection,
@@ -656,10 +666,12 @@ export function createBranchHistory(options: {
         owner.fail(cause);
       }
     };
-    void Promise.resolve().then(() => options.archive!(target).remove(
-      id,
-      custody && admittedIntent(flight, remember),
-    )).then(() => {
+    void Promise.resolve().then(() =>
+      options.archive!(target).remove(
+        id,
+        custody && admittedIntent(flight, remember),
+      )
+    ).then(() => {
       let retired = removed.get(key);
       if (!retired) removed.set(key, retired = new Set());
       retired.add(id);
@@ -667,9 +679,16 @@ export function createBranchHistory(options: {
       settle();
     }, (cause) => {
       settle();
-      const failure = failureValue(cause, { actionLabel: "Deleting saved branch", target });
+      const failure = failureValue(cause, {
+        actionLabel: "Deleting saved branch",
+        target,
+      });
       if (failure) options.reportOperation?.(operationFailure(failure));
-      if (same(selected, target)) store.update((s) => { s.error = failure; });
+      if (same(selected, target)) {
+        store.update((s) => {
+          s.error = failure;
+        });
+      }
     });
   }
   const save = async (
@@ -1661,7 +1680,10 @@ export function createBranchHistory(options: {
         if (!pending) deletions.set(key, pending = new Map());
         if (pending.has(id) || removed.get(key)?.has(id)) return;
         const custody = options.deleteCustody?.(target);
-        const flight = { value: id, intent: custody?.intent() ?? { clientID: "", key: randomID() } };
+        const flight = {
+          value: id,
+          intent: custody?.intent() ?? { clientID: "", key: randomID() },
+        };
         try {
           publishIntent(pending, [[id, flight]], {
             admit: (_id, choice) => choice,
@@ -1753,7 +1775,9 @@ export function connectBranchHistory(options: {
           clientID: connection.requests.clientID,
           principal: connection.principal,
           decode(value): string {
-            if (typeof value !== "string" || !value) throw new TypeError("Invalid saved copy intent");
+            if (typeof value !== "string" || !value) {
+              throw new TypeError("Invalid saved copy intent");
+            }
             return value;
           },
         }),

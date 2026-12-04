@@ -537,6 +537,7 @@ export function createShellState(
   };
   const rename = createSessionRename({
     rename: actions.rename,
+    pendingWrites: actions.pendingWrites,
     reportOperation: o.reportOperation,
     title: (target) =>
       resources.entry(target.sidecarId, target.sessionID)?.title,

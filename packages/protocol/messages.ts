@@ -149,6 +149,8 @@ type ServerMessage =
   }
   | {
     t: "inbox.patch";
+    taskRevision?: number;
+    entityRevision?: number;
     generation: string;
     from: number;
     revision: number;

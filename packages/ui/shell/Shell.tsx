@@ -640,6 +640,10 @@ export default function Shell(
           ? info()?.archived
           : undefined),
     archive: actions.archive,
+    forking: (target, through) =>
+      actions.pendingWrites?.(target).some(
+        (change) => change.kind === "fork" && change.through === through,
+      ) ?? false,
     savedCopies: (target) => branchHistory.finished(target).length,
     openSavedCopies: (target) => {
       const newest = branchHistory.finished(target)[0];

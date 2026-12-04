@@ -176,11 +176,17 @@ export default function SavedBranches(
 ) {
   const branch = () =>
     props.owner.state.branches.find((b) => b.id === props.owner.state.opened);
-  const deleting = () => props.owner.state.deleting?.includes(branch()?.id ?? "") ?? false;
-  const deletePaint = () => unsettled(deleting() ? {
-    settled: "var(--otk-muted, currentColor)",
-    requested: "currentColor",
-  } : undefined);
+  const deleting = () =>
+    props.owner.state.deleting?.includes(branch()?.id ?? "") ?? false;
+  const deletePaint = () =>
+    unsettled(
+      deleting()
+        ? {
+          settled: "var(--otk-muted, currentColor)",
+          requested: "currentColor",
+        }
+        : undefined,
+    );
   const committed = createMemo(() => {
     const saved = branch();
     return saved && isReplaced(saved)

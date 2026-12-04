@@ -788,6 +788,7 @@ test("real metadata actions settle with their writes and replay original results
   async function execute<M extends RpcMethod>(
     method: M,
     params: RpcParams<M>,
+    projection?: (facts: import("@otk/protocol").TaskProjectionReceipt) => void,
   ): Promise<RpcResult<M>> {
     const ref = {
       id: crypto.randomUUID(),
@@ -833,6 +834,10 @@ test("real metadata actions settle with their writes and replay original results
       });
     }
     const original = result.outcome.result;
+    if (projection) {
+      assert(result.outcome.taskProjection);
+      projection(result.outcome.taskProjection);
+    }
     await coordinator.stop();
     coordinator = f.coordinator();
     await coordinator.start();
@@ -845,6 +850,10 @@ test("real metadata actions settle with their writes and replay original results
     const replay = events.at(-1);
     assert(replay?.t === "request.result" && replay.outcome.ok, method);
     assertEquals(replay.outcome.result, original, method);
+    if (projection) {
+      assert(replay.outcome.taskProjection);
+      projection(replay.outcome.taskProjection);
+    }
     active = undefined;
     return original as RpcResult<M>;
   }
@@ -862,7 +871,56 @@ test("real metadata actions settle with their writes and replay original results
     });
     await execute("tasks.sessions", { id: task.id, sessions: ["tstv1-two"] });
     await execute("tasks.reorder", { directory: "/p", ids: [task.id] });
-    await execute("tasks.close", { id: task.id });
+    const destination = await execute("tasks.create", {
+      directory: "/p",
+      name: "Destination",
+    });
+    let movedRevision = -1;
+    const moved = await execute("tasks.moveSession", {
+      id: task.id,
+      sessionID: "tstv1-two",
+      destination: { kind: "task", id: destination.id },
+    }, ({ inbox, index }) => {
+      assert(inbox.generation);
+      assert(inbox.revision > 0);
+      movedRevision = inbox.revision;
+      assertEquals(inbox.tasks, [
+        f.stores.tasks.get(task.id),
+        f.stores.tasks.get(destination.id),
+      ]);
+      assertEquals(inbox.tasks.map(({ sessions }) => sessions), [[], [
+        "tstv1-two",
+      ]]);
+      assert(index.revision > 0);
+      assert(inbox.entityRevision >= 0);
+      assertEquals(
+        inbox.entities.find(({ key }) => key === "task:discovered//p")?.value,
+        null,
+      );
+      assertEquals(
+        index.families.map(({ id, hierarchy }) => [id, hierarchy.membership]),
+        [
+          ["tstv1-two", {
+            kind: "assigned",
+            rootID: "tstv1-two",
+            taskID: destination.id,
+            taskDirectory: "/p",
+          }],
+        ],
+      );
+    });
+    assertEquals(moved?.id, destination.id);
+    const closed = await execute(
+      "tasks.close",
+      { id: destination.id },
+      ({ inbox, index }) => {
+        assert(inbox.revision > movedRevision);
+        assertEquals(inbox.tasks, [f.stores.tasks.get(destination.id)]);
+        assertEquals(inbox.tasks[0]?.closed, true);
+        assertEquals(index.families.map(({ id }) => id), ["tstv1-two"]);
+      },
+    );
+    assertEquals(closed, null);
     await execute("projects.inactive", { directory: "/p", inactive: true });
     await execute("projects.visit", { directory: "/p", active: true });
     await execute("projects.templates", { templates: ["/p/{project}"] });
@@ -894,7 +952,8 @@ test("real metadata actions settle with their writes and replay original results
     assertEquals(
       f.stores.tasks.list().map((row) => [row.id, row.sessions, row.closed]),
       [
-        [task.id, ["tstv1-two"], true],
+        [task.id, [], undefined],
+        [destination.id, ["tstv1-two"], true],
       ],
     );
   } finally {

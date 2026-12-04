@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
+import { unsettled } from "./Unsettled.tsx";
 import "./MessageActions.css" with { type: "text" };
 import {
   createSignal,
@@ -58,6 +59,12 @@ export default function MessageActions(props: {
   const run = async (action: ContextAction) => {
     if (pending() || action.unavailable) return;
     const { id } = action;
+    if (id === "reply.fork") {
+      if (!action.unsettled) {
+        void ports.commands.runContext(action).catch(() => {});
+      }
+      return;
+    }
     setPending(id);
     try {
       await ports.commands.runContext(action);
@@ -77,10 +84,19 @@ export default function MessageActions(props: {
       <span class="otk-message-actions">
         <For each={available()} keyed={(action) => action.id}>
           {(action) => {
+            const paint = () =>
+              unsettled(
+                action().unsettled
+                  ? {
+                    settled: "var(--otk-muted, currentColor)",
+                    requested: "currentColor",
+                  }
+                  : undefined,
+              );
             return (
               <button
                 type="button"
-                class={["otk-icon-button", {
+                class={["otk-icon-button", paint()?.class, {
                   "otk-copy-message": action().id === "reply.copy",
                   "is-done": copied() === action().id,
                 }]}
@@ -92,7 +108,9 @@ export default function MessageActions(props: {
                   [hints.tooltip(action().id), action().unavailable]
                     .filter(Boolean).join(" "),
                 )}
-                aria-busy={pending() === action().id ? "true" : undefined}
+                aria-busy={paint()?.["aria-busy"] ??
+                  (pending() === action().id ? "true" : undefined)}
+                style={paint()?.style}
                 onClick={() => void run(action())}
               >
                 <Switch fallback={<CopyIcon />}>

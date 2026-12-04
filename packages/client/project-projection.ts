@@ -40,6 +40,10 @@ export function createProjectProjection(o: {
   labelChanged?(directory: string, label: string | undefined): void;
   /** The connection's entity states: the only source of row attention. */
   entities?(): EntityStateStore;
+  requestedName?(
+    directory: string,
+    published: string | undefined,
+  ): string | undefined;
 }) {
   const clock = (o.factory ?? createState)({
     revision: 0,
@@ -86,7 +90,8 @@ export function createProjectProjection(o: {
     return summaries[directory];
   };
   const label = (directory: string) =>
-    checkoutLabel(directory, facts(directory));
+    o.requestedName?.(directory, facts(directory)?.presentation?.name) ??
+      checkoutLabel(directory, facts(directory));
   const scopes = (directory: string): readonly string[] => {
     void clock.state.keys[directory];
     const p = projects.get(directory);
@@ -219,7 +224,10 @@ export function createProjectProjection(o: {
     const canonical = root && root !== leaf ? facts(root) : undefined;
     const color = (canonical ?? summary)?.presentation?.color;
     return {
-      name: canonical ? label(root!) : projectLabel(leaf, summary),
+      name: canonical
+        ? label(root!)
+        : o.requestedName?.(leaf, summary?.presentation?.name) ??
+          projectLabel(leaf, summary),
       ...(color && { color }),
     };
   };
@@ -427,6 +435,10 @@ export function createProjectProjection(o: {
       const p = projects.get(directory);
       if (!p) return undefined;
       const summary = p.summary;
+      const displayName = o.requestedName?.(
+        directory,
+        summary?.presentation?.name,
+      );
       const parent = summary?.topology?.parentDirectory;
       const parentLabel = parent ? label(parent) : undefined;
       const summaryReady = summary !== undefined;
@@ -459,7 +471,7 @@ export function createProjectProjection(o: {
         p.row.status !== status ||
         p.row.section !== placement.section ||
         p.row.unread !== unread || p.row.dependencies !== dependencies ||
-        p.row.parentLabel !== parentLabel
+        p.row.parentLabel !== parentLabel || p.row.displayName !== displayName
       ) {
         p.ids ??= [...p.members.keys()].join(" ");
         p.row = {
@@ -486,6 +498,7 @@ export function createProjectProjection(o: {
           sessionIDs: p.ids,
           sessionCount: p.summary ? p.summary.sessionCount : p.members.size,
           summary: p.summary,
+          ...(displayName !== undefined ? { displayName } : {}),
           topology: p.summary?.topology,
           availability: p.summary?.availability,
           ...(parent ? { depth: 1, parentLabel } : {}),

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ReadState } from "./collection-state.ts";
-import { type FailureTarget, randomID, type TerminalInfo, type TerminalTarget } from "@otk/protocol";
+import {
+  type FailureTarget,
+  randomID,
+  type TerminalInfo,
+  type TerminalTarget,
+} from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
 import {
   type FailureValue,
@@ -9,7 +14,14 @@ import {
   type OperationReportPort,
 } from "./failure-features.ts";
 import { createState, type StateFactory } from "./state.ts";
-import { admittedIntent, advanceIntent, type HeldIntent, type IntentFlight, intentWriteThrough, publishIntent } from "./publish-intent.ts";
+import {
+  admittedIntent,
+  advanceIntent,
+  type HeldIntent,
+  type IntentFlight,
+  intentWriteThrough,
+  publishIntent,
+} from "./publish-intent.ts";
 
 export interface TerminalMeta {
   title?: string;
@@ -475,15 +487,22 @@ type TerminalFlight = HeldIntent<TerminalMutation> & {
 
 function decodeTerminalMutation(value: unknown): TerminalMutation {
   const mutation = value as TerminalMutation;
-  if (mutation?.kind === "create" &&
+  if (
+    mutation?.kind === "create" &&
     (mutation.target === "host" || mutation.target === "container") &&
-    Number.isInteger(mutation.cols) && Number.isInteger(mutation.rows)) return mutation;
-  if (mutation?.kind === "close" && typeof mutation.id === "string" &&
-    (mutation.startedAt === undefined || Number.isFinite(mutation.startedAt))) return mutation;
+    Number.isInteger(mutation.cols) && Number.isInteger(mutation.rows)
+  ) return mutation;
+  if (
+    mutation?.kind === "close" && typeof mutation.id === "string" &&
+    (mutation.startedAt === undefined || Number.isFinite(mutation.startedAt))
+  ) return mutation;
   throw new Error("Invalid saved terminal intent");
 }
 
-export function terminalIntentCustody(connection: SidecarConnection, sessionID: string) {
+export function terminalIntentCustody(
+  connection: SidecarConnection,
+  sessionID: string,
+): ReturnType<typeof intentWriteThrough<TerminalMutation>> | undefined {
   if (!connection.requests || typeof document === "undefined") return;
   return intentWriteThrough({
     storage: localStorage,
@@ -508,7 +527,8 @@ function applyWitnesses(
       }
     } else if (
       index >= 0 &&
-      (witness.closedAt === undefined || list[index].startedAt === witness.closedAt)
+      (witness.closedAt === undefined ||
+        list[index].startedAt === witness.closedAt)
     ) list = list.filter((row) => row.id !== id);
   }
   return list;
@@ -653,11 +673,21 @@ export class SessionTerminals {
     rows: number,
     target: TerminalTarget = "host",
   ): Promise<TerminalInfo> {
-    return this.#choose("create", { kind: "create", target, cols, rows }) as Promise<TerminalInfo>;
+    return this.#choose("create", {
+      kind: "create",
+      target,
+      cols,
+      rows,
+    }) as Promise<TerminalInfo>;
   }
   close(id: string, published?: () => void): Promise<void> {
-    const startedAt = this.#current.read.value?.find((item) => item.id === id)?.startedAt;
-    return this.#choose(`close:${id}`, { kind: "close", id, startedAt }, published)
+    const startedAt = this.#current.read.value?.find((item) => item.id === id)
+      ?.startedAt;
+    return this.#choose(
+      `close:${id}`,
+      { kind: "close", id, startedAt },
+      published,
+    )
       .then(() => {});
   }
   recover(): boolean {
@@ -694,32 +724,49 @@ export class SessionTerminals {
         (queued ?? flight).value
       );
       state.creating = values.find((value) => value.kind === "create")?.target;
-      state.closing = values.flatMap((value) => value.kind === "close" ? [value.id] : []);
+      state.closing = values.flatMap((value) =>
+        value.kind === "close" ? [value.id] : []
+      );
     });
   }
   #choose(key: string, value: TerminalMutation, published?: () => void) {
-    if (!this.#alive) return Promise.reject(new Error("Session terminals are disposed"));
+    if (!this.#alive) {
+      return Promise.reject(new Error("Session terminals are disposed"));
+    }
     const prior = this.#choices.get(key);
     const current = prior?.queued ?? prior?.flight;
     if (current && JSON.stringify(current.value) === JSON.stringify(value)) {
       return (current.done ??= Promise.withResolvers()).promise;
     }
     const done = Promise.withResolvers<TerminalInfo | undefined>();
-    const selection = value.kind === "create" ? ++this.#selection : this.#selection;
+    const selection = value.kind === "create"
+      ? ++this.#selection
+      : this.#selection;
     try {
       publishIntent(this.#choices, [[key, {
-        value, selection, done, published,
-        intent: this.custody ? this.conn.rpc.intent() : { clientID: "terminal", key: randomID() },
+        value,
+        selection,
+        done,
+        published,
+        intent: this.custody
+          ? this.conn.rpc.intent()
+          : { clientID: "terminal", key: randomID() },
       }]], {
         admit: (_key, choice) => choice,
         remember: () => this.#remember(),
         publish: () => this.#publishChoices(),
         pump: () => this.#pump(),
       });
-      if (current && prior?.flight !== current) current.done?.resolve(undefined);
+      if (current && prior?.flight !== current) {
+        current.done?.resolve(undefined);
+      }
     } catch (cause) {
-      if (prior) this.#choices.set(key, { flight: prior.flight, queued: prior.flight === current ? undefined : current });
-      else this.#choices.delete(key);
+      if (prior) {
+        this.#choices.set(key, {
+          flight: prior.flight,
+          queued: prior.flight === current ? undefined : current,
+        });
+      } else this.#choices.delete(key);
       done.reject(cause);
     }
     return done.promise;
@@ -731,10 +778,15 @@ export class SessionTerminals {
       queueMicrotask(() => void this.#sendChoice(key, pair));
     }
   }
-  async #sendChoice(key: string, pair: IntentFlight<TerminalFlight>): Promise<void> {
+  async #sendChoice(
+    key: string,
+    pair: IntentFlight<TerminalFlight>,
+  ): Promise<void> {
     if (!this.#alive || this.#choices.get(key) !== pair) return;
     const flight = pair.flight;
-    const choice = this.custody ? admittedIntent(flight, () => this.#remember()) : undefined;
+    const choice = this.custody
+      ? admittedIntent(flight, () => this.#remember())
+      : undefined;
     try {
       const result = flight.value.kind === "create"
         ? await this.#create(flight.value, flight.selection, choice)
@@ -742,13 +794,21 @@ export class SessionTerminals {
       flight.done?.resolve(result);
     } catch (cause) {
       if (flight.done) flight.done.reject(cause);
-      else this.#reportChoice(cause, flight.value.kind === "create" ? "Creating terminal" : "Closing terminal");
+      else {this.#reportChoice(
+          cause,
+          flight.value.kind === "create"
+            ? "Creating terminal"
+            : "Closing terminal",
+        );}
     } finally {
       this.#finishChoice(key, pair);
     }
   }
   #finishChoice(key: string, pair: IntentFlight<TerminalFlight>): void {
-    if (!this.#alive || !advanceIntent(this.#choices, key, pair, (_key, next) => next)) return;
+    if (
+      !this.#alive ||
+      !advanceIntent(this.#choices, key, pair, (_key, next) => next)
+    ) return;
     try {
       this.#remember();
     } catch (cause) {
@@ -772,10 +832,15 @@ export class SessionTerminals {
       const witness = { created: info };
       if (this.#read) this.#readWitnesses.set(info.id, witness);
       this.#update((state) => {
-        const value = applyWitnesses(state.read.value ?? [], new Map([[info.id, witness]]));
+        const value = applyWitnesses(
+          state.read.value ?? [],
+          new Map([[info.id, witness]]),
+        );
         state.read = { tag: "ready", value };
         const created = value.find((row) => row.id === info.id);
-        if (selection === this.#selection && created?.startedAt === info.startedAt) {
+        if (
+          selection === this.#selection && created?.startedAt === info.startedAt
+        ) {
           state.selected = info.id;
         }
       });
