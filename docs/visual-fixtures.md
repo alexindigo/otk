@@ -78,3 +78,4 @@ this draft or opening the panel is local to the listed scene.
 | 19 | `settings-programs`    | Fail the follow-up, open Settings and scroll to Programs.                                                                                              |
 | 20 | `settings-execution`   | Fail the follow-up, visit the project, seed a second discovered session and configure project Host over program Container, then open project settings. |
 | 21 | `form-dock`            | Prepare the same execution backdrop as `settings-execution`, then publish the form and reload.                                                         |
+| 22 | `discovered-working`   | Hold the discovered nightly session working while the `Release review` task is selected. Capture the task strip at both widths.                        |
