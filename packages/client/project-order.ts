@@ -91,7 +91,6 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
     identity = key;
     choices.clear();
     storage = intentWriteThrough({
-      storage: localStorage,
       scope,
       clientID,
       principal: conn.principal,
