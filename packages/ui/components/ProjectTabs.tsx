@@ -5,7 +5,6 @@ import { sessionSummary } from "@otk/client";
 import {
   createInlineRename,
   createTaskPickerIntent,
-  DISCOVERED_TAB,
   exactCount,
   folderName,
   lamp,
@@ -41,8 +40,11 @@ import {
   type InboxTab,
   type MergedEntry,
   type ProjectSelection,
+  type ProjectStripTab,
+  projectTabStrip,
   type SessionRename,
   summaryMeter,
+  tabFace,
   type TaskActions,
 } from "@otk/client";
 import StatusLight from "./StatusLight.tsx";
@@ -84,6 +86,89 @@ import type { ListPickerControl } from "./ListPicker.tsx";
 import { solidState } from "../state/binding.ts";
 interface TaskContextTarget extends ProjectSelection {
   taskID: string;
+}
+
+/** The project strip uses the same face for every projected item. */
+function Tab(props: {
+  item: () => ProjectStripTab;
+  selected: boolean;
+  description: string;
+  openSession?: string;
+  editor?: Element;
+  menu?: (node: HTMLElement) => void;
+  onFocus(home: () => HTMLElement | undefined): (node: HTMLElement) => void;
+  onSelect(): void;
+}): Element {
+  let control: HTMLElement | undefined;
+  const focus = props.onFocus(() => props.editor ? undefined : control);
+  const item = props.item;
+  const face = createMemo(() => tabFace(item()));
+  const paint = () => {
+    const row = item();
+    return unsettled(
+      row.kind === "task" && row.unsettled
+        ? {
+          settled: "var(--otk-muted, currentColor)",
+          requested: "currentColor",
+        }
+        : undefined,
+    );
+  };
+  const disabled = () => {
+    const row = item();
+    return row.kind === "task" && row.placeholder;
+  };
+  return (
+    <div
+      class={["otk-tab", paint()?.class]}
+      aria-busy={paint()?.["aria-busy"]}
+      style={paint()?.style}
+      ref={[focus, (node) => props.menu?.(node)]}
+      data-kind={item().kind}
+    >
+      <Show when={!props.editor} fallback={props.editor}>
+        <button
+          ref={(node) => control = node}
+          type="button"
+          role="tab"
+          disabled={disabled()}
+          {...selection({
+            class: "otk-tab-open",
+            kind: "selected",
+            selected: props.selected,
+          })}
+          data-otk-selection="horizontal"
+          {...tooltip(props.description)}
+          aria-label={face().label}
+          data-tab={item().id}
+          data-open-session={props.openSession}
+          onClick={props.onSelect}
+        >
+          <SelectionContent
+            class="otk-session-selection"
+            leading={
+              <StatusLight
+                small
+                dependencies={item().dependencies}
+                state={lamp(item().lamp)}
+              />
+            }
+          >
+            <span class="otk-tab-text">
+              <span class="otk-control-label otk-tab-title">
+                <TitleLabel>{face().title}</TitleLabel>
+              </span>
+              <Show when={face().count}>
+                {(value) => (
+                  <ChromeMeta class="otk-tab-count">{value()}</ChromeMeta>
+                )}
+              </Show>
+            </span>
+          </SelectionContent>
+        </button>
+      </Show>
+    </div>
+  );
 }
 
 /** Presentation and injected actions only. */
@@ -346,15 +431,19 @@ export default function ProjectTabs(props: {
       title: title(id),
     },
   });
-  const taskTabs = createMemo(() => {
-    const rows = props.model.taskTabs();
-    return (props.actions.tabs?.(rows) ?? rows) as ReturnType<
-      NonNullable<TaskActions["tabs"]>
-    >;
-  });
+  const strip = createMemo(() =>
+    projectTabStrip(props.model.tabs(), props.actions.tabs)
+  );
+  const taskTabs = () => strip().tasks;
   const discovered = createMemo(() => props.model.discovered());
+  const tabs = () => strip().tabs;
   const discoveredSelected = () =>
     props.model.state.selected?.kind === "discovered";
+  function tabSelected(item: InboxTab) {
+    return item.kind === "discovered"
+      ? discoveredSelected()
+      : active()?.id === item.id;
+  }
   const separateTitle = createMemo(() => {
     const model = props.model, id = model.state.sessionID;
     const current = id
@@ -497,47 +586,32 @@ export default function ProjectTabs(props: {
             ),
           }}
         >
-          <For each={taskTabs()} keyed={(tab) => tab.id}>
+          <For each={tabs()} keyed={(tab) => tab.id}>
             {(tab) => {
               const editing = () => nameEditor.state.editing?.id === tab().id;
-              const paint = () =>
-                unsettled(
-                  tab().unsettled
-                    ? {
-                      settled: "var(--otk-muted, currentColor)",
-                      requested: "currentColor",
-                    }
-                    : undefined,
-                );
-              let control: HTMLElement | undefined;
-              const selected = () => active()?.id === tab().id;
-              const bindFocus = selectionFocus("tab", selected, () =>
-                editing() ? undefined : control);
+              const selected = () => tabSelected(tab());
+              const menu = contextTarget<TaskContextTarget>(() => ({
+                kind: "task",
+                data: {
+                  ...props.project,
+                  directory: tasks().find((task) => task.id === tab().id)
+                    ?.directory ?? props.project.directory,
+                  taskID: tab().id,
+                },
+              }));
               return (
-                <div
-                  class={["otk-tab", paint()?.class]}
-                  aria-busy={paint()?.["aria-busy"]}
-                  style={paint()?.style}
-                  ref={[
-                    bindFocus,
-                    contextTarget<TaskContextTarget>(
-                      () => ({
-                        kind: "task",
-                        data: {
-                          ...props.project,
-                          directory:
-                            tasks().find((task) => task.id === tab().id)
-                              ?.directory ?? props.project.directory,
-                          taskID: tab().id,
-                        },
-                      }),
-                    ),
-                  ]}
-                  data-kind={tab().kind}
-                >
-                  <Show
-                    when={!editing()}
-                    fallback={
+                <Tab
+                  item={tab}
+                  selected={selected()}
+                  description={tab().kind === "task"
+                    ? `Task ${tab().title} - switch to this task and open its session.`
+                    : "Discovered - sessions OTK found that aren't in a task."}
+                  openSession={tab().kind === "task" && !separateTitle() &&
+                      selected()
+                    ? props.model.state.sessionID
+                    : undefined}
+                  editor={editing()
+                    ? (
                       <div class="otk-tab-open is-editing">
                         <TitleEditor
                           owner={nameEditor}
@@ -545,89 +619,21 @@ export default function ProjectTabs(props: {
                           maxLength={MAX_SESSION_TITLE}
                         />
                       </div>
-                    }
-                  >
-                    <button
-                      ref={(node) =>
-                        control = node}
-                      type="button"
-                      role="tab"
-                      disabled={tab().placeholder}
-                      {...selection({
-                        class: "otk-tab-open",
-                        kind: "selected",
-                        selected: selected(),
-                      })}
-                      data-otk-selection="horizontal"
-                      {...tooltip(
-                        `Task ${tab().title} - switch to this task and open its session.`,
-                      )}
-                      aria-label={tab().title || "Session"}
-                      data-tab={tab().id}
-                      data-open-session={!separateTitle() && selected()
-                        ? props.model.state.sessionID
-                        : undefined}
-                      onClick={() =>
-                        run(select(tab()), "Changing session tabs", tab().id)}
-                    >
-                      <SelectionContent
-                        class="otk-session-selection"
-                        leading={
-                          <StatusLight
-                            small
-                            dependencies={tab().dependencies}
-                            state={lamp(tab().lamp)}
-                          />
-                        }
-                      >
-                        <span class="otk-tab-text">
-                          <span class="otk-control-label otk-tab-title">
-                            <TitleLabel>{tab().title || "Task"}</TitleLabel>
-                          </span>
-                        </span>
-                      </SelectionContent>
-                    </button>
-                  </Show>
-                </div>
+                    )
+                    : undefined}
+                  menu={tab().kind === "task" ? menu : undefined}
+                  onFocus={(home) => selectionFocus("tab", selected, home)}
+                  onSelect={() => {
+                    const item = tab();
+                    if (item.kind === "discovered") {
+                      run(select(item), "Opening Discovered sessions");
+                    } else run(select(item), "Changing session tabs", item.id);
+                  }}
+                />
               );
             }}
           </For>
         </ScrollRegion>
-        <Show when={discovered()}>
-          {(tab) => (
-            <div class="otk-tab is-discovered" data-kind="discovered">
-              <button
-                type="button"
-                role="tab"
-                {...selection({
-                  class: "otk-tab-open",
-                  kind: "selected",
-                  selected: discoveredSelected(),
-                })}
-                data-otk-selection="horizontal"
-                data-tab={DISCOVERED_TAB}
-                {...tooltip(
-                  "Discovered - sessions OTK found that aren't in a task.",
-                )}
-                onClick={() =>
-                  run(select(tab()), "Opening Discovered sessions")}
-              >
-                <SelectionContent
-                  leading={
-                    <StatusLight
-                      small
-                      dependencies={tab().dependencies}
-                      state={lamp(tab().lamp)}
-                    />
-                  }
-                >
-                  <span class="otk-discovered-label">Discovered</span>
-                  <ChromeMeta>{tab().count}</ChromeMeta>
-                </SelectionContent>
-              </button>
-            </div>
-          )}
-        </Show>
         <Show when={props.ready}>
           <Show when={separateTitle()}>
             {(title) => (

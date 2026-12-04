@@ -183,7 +183,7 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/ProjectChip.tsx": 2,
   "packages/ui/components/ProjectInbox.tsx": 4,
   "packages/ui/components/ProjectSessions.tsx": 1,
-  "packages/ui/components/ProjectTabs.tsx": 3,
+  "packages/ui/components/ProjectTabs.tsx": 2,
   "packages/ui/components/QuestionDock.tsx": 2,
   "packages/ui/components/RequestDismiss.tsx": 2,
   "packages/ui/components/RevertGroup.tsx": 2,
