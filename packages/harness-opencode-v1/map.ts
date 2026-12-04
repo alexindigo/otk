@@ -5,11 +5,18 @@ import type {
   Message,
   Part,
   PermissionRequest,
+  RunStatus,
 } from "@otk/protocol";
 import type { SessionMetadata } from "@otk/protocol";
 import { markdown, parseDiff } from "@otk/content";
 import { mapTool } from "./map-tools.ts";
-import { isPrompt, nativeSource, recordPart, sourceRef } from "./records.ts";
+import {
+  isPrompt,
+  nativeError,
+  nativeSource,
+  recordPart,
+  sourceRef,
+} from "./records.ts";
 import {
   fileImagePartID,
   outcomeTime,
@@ -85,6 +92,41 @@ export function mapMessage(
     deriveMessage(info, parts, observed, partMapper, evidence),
     (path) => sourceRef({ origin: "message", id: info.id, path }),
   );
+}
+
+/** V1 reports execution errors separately, through session.error. A finished
+ * tool step is not the end of its run, even with a provider finish reason. */
+export function nativeRunStatus(
+  info: Info,
+  parts: readonly RawPart[],
+): RunStatus | undefined {
+  if (info.role !== "assistant" || info.summary) return;
+  const turn = {
+    turnID: info.parentID ?? info.id,
+    at: info.time.completed ?? info.time.created,
+  };
+  // The overflow notification can precede automatic compaction. Only the
+  // native header written with automatic compaction disabled carries this error.
+  if (info.error?.name === "ContextOverflowError" && info.finish === "error") {
+    return {
+      ...turn,
+      state: "failed",
+      cause: nativeError(info.error) ?? info.error.name,
+    };
+  }
+  const done = info.error?.name === "MessageAbortedError" ||
+    !info.error && !!info.finish &&
+      !["tool-calls", "unknown", "error", "content-filter"].includes(
+        info.finish,
+      ) &&
+      !parts.some((part) =>
+        part.type === "tool" &&
+        part.metadata?.providerExecuted !== true
+      );
+  return {
+    ...turn,
+    state: done ? "done" : "running",
+  };
 }
 /** The exact derivation a Source read repeats to reach one referenced source. */
 export function deriveMessage(
@@ -257,6 +299,7 @@ export function deriveMessage(
   return {
     ...common,
     role: "assistant",
+    runStatus: nativeRunStatus(info, evidence),
     ...(assistantSettled(info)
       ? {
         outcomeTime: outcomeTime({

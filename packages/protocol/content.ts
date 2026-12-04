@@ -414,6 +414,18 @@ export interface UserMessage {
   variant?: string;
   parts: Part[];
 }
+/** A verdict from the harness, attached to a causal turn, not a tool verdict. */
+export type RunStatus =
+  & {
+    turnID: string;
+    at: number;
+  }
+  & (
+    | { state: "running" | "done" }
+    | { state: "retrying"; attempt: number; cause: string }
+    | { state: "failed"; cause: string; failure?: PublicFailure }
+  );
+
 export interface AssistantMessage {
   /** Native settlement is a fact even when its exact clock was lost. */
   terminal?: boolean;
@@ -423,6 +435,7 @@ export interface AssistantMessage {
   role: "assistant";
   source?: NativeSource;
   sourceOrder?: number;
+  runStatus?: RunStatus;
   time: { created: number; completed?: number; lastOutput?: number };
   agent: string;
   agentColor?: AgentColor;
@@ -446,6 +459,7 @@ export interface ContextMessage {
   /** Native turn association, without making a context record a prompt anchor. */
   replyTo?: string;
   sourceOrder?: number;
+  runStatus?: RunStatus;
   source?: NativeSource;
   time: { created: number };
   parts: Part[];

@@ -310,6 +310,7 @@ export function eventRecord(
   type: string,
   data: Record<string, unknown>,
   request?: Record<string, unknown>,
+  turnID?: string,
 ): ContextMessage {
   const permission = type.startsWith("permission.");
   const retry = type === "session.retry";
@@ -354,6 +355,19 @@ export function eventRecord(
     sessionID: ids.encode(sessionID),
     role: "context",
     time: { created },
+    ...(retry && turnID &&
+        Number.isSafeInteger(data.attempt) && typeof data.message === "string"
+      ? {
+        runStatus: {
+          turnID,
+          at: created,
+          state: "retrying",
+          // Native V1 reports retry number, not the total attempt ordinal.
+          attempt: Number(data.attempt) + 1,
+          cause: data.message,
+        },
+      }
+      : {}),
     source,
     parts: [{
       kind: "external",
