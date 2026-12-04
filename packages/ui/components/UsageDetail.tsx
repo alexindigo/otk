@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import ScalarMeter from "./ScalarMeter.tsx";
 import "./TurnUsage.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { For, Show } from "solid-js";
@@ -119,21 +120,13 @@ export default function UsageDetail(
                       <td>
                         <span class="otk-usage-context">
                           <span>{count(call().context)}</span>
-                          <span
-                            class="otk-usage-context-bar"
-                            aria-hidden="true"
-                          >
-                            <span
-                              style={{
-                                width: `${
-                                  usage().contextPeak && call().context !== null
-                                    ? call().context! / usage().contextPeak! *
-                                      100
-                                    : 0
-                                }%`,
-                              }}
-                            />
-                          </span>
+                          <ScalarMeter
+                            variant="usage"
+                            percent={usage().contextPeak &&
+                                call().context !== null
+                              ? call().context! / usage().contextPeak! * 100
+                              : 0}
+                          />
                         </span>
                       </td>
                       <For
