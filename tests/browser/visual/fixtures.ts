@@ -142,8 +142,12 @@ type VisualWorker = {
   run: Awaited<ReturnType<typeof visualRun>>;
 };
 
-export const test = base.extend<{ state: TestState }, VisualWorker>({
+export const test = base.extend<{
+  state: TestState;
+  completion: boolean;
+}, VisualWorker>({
   desktop: [false, { scope: "worker", option: true }],
+  completion: [false, { option: true }],
   controller: [async ({ desktop }, use, info) => {
     const controller = await new Controller(
       `visual-${info.workerIndex}`,
@@ -158,15 +162,25 @@ export const test = base.extend<{ state: TestState }, VisualWorker>({
   run: [async ({ browser }, use) => {
     await use(await visualRun(renderer(browser.version())));
   }, { scope: "worker" }],
-  state: async ({ controller }, use, info) => {
-    const lease = await controller.call<TestLease>("beginTest", {
-      identity: info.testId,
-    });
-    const state = new TestState(controller, lease);
+  state: async ({ controller, completion }, use, info) => {
+    const active = completion
+      ? await new Controller(
+        `visual-completion-${info.workerIndex}`,
+        info.project.metadata.nativeVersion,
+      ).start("contract-visual-completion")
+      : controller;
     try {
-      await use(state);
+      const lease = await active.call<TestLease>("beginTest", {
+        identity: info.testId,
+      });
+      const state = new TestState(active, lease);
+      try {
+        await use(state);
+      } finally {
+        await finishState(state, info);
+      }
     } finally {
-      await finishState(state, info);
+      if (completion) await active.stop();
     }
   },
 });
