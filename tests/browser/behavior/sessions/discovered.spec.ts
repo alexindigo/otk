@@ -10,7 +10,7 @@ import {
 } from "../../pages/crumbs.ts";
 import { pick, rightClick } from "../../pages/menus.ts";
 import { visibleOnScreen } from "../../pages/sessions.ts";
-import { taskTab } from "../../pages/task-strip.ts";
+import { taskTab, taskTabList } from "../../pages/task-strip.ts";
 
 test.use({ profile: "sessions-tasks" });
 const tag = ["@sessions", "@contracts", "@isolated"];
@@ -22,6 +22,60 @@ const choose = (page: Page, name: string) =>
     name === "Discovered" || name === "New task..." ? "button" : "option",
     { name, exact: true },
   ).click();
+
+test("sessions.discovered-is-the-last-regular-task-tab", { tag }, async ({
+  isolatedState: state,
+  page,
+}) => {
+  const resident = await seed(state, "Assigned root");
+  const task = await state.product("tasks.create", {
+    directory: state.directory,
+    name: "Assigned task",
+    sessions: [resident.id],
+  });
+  await openSession(state, page, resident.id);
+  const assigned = taskTab(page, task.id);
+  const discovered = tab(page);
+  await expect(assigned).toHaveAttribute("aria-selected", "true");
+  await expect(discovered).toHaveCount(0);
+
+  const external = await seed(state, "External investigation");
+  const { gate } = await state.queue(["Investigation complete."], "held");
+  try {
+    await state.product("session.prompt", {
+      sessionID: external.id,
+      mode: "normal",
+      parts: [{ kind: "text", text: "Investigate the reconnect." }],
+    });
+    await expect(discovered).toContainText(/Discovered\s*1/);
+    await expect(discovered.locator(".otk-status-light")).toHaveAttribute(
+      "data-state",
+      "working",
+    );
+    const lane = taskTabList(page).locator(".otk-task-list");
+    await expect(lane.getByRole("tab").last()).toHaveAttribute(
+      "data-tab",
+      "discovered",
+    );
+    await assigned.focus();
+    await page.keyboard.press("Tab");
+    await expect(discovered).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(discovered).toHaveAttribute("aria-selected", "true");
+    const pane = page.getByRole("navigation", { name: "Discovered sessions" });
+    await expect(pane.getByText("External investigation", { exact: true }))
+      .toBeVisible();
+    await page.reload();
+    await expect(pane).toBeVisible();
+    await expect(discovered).toHaveAttribute("aria-selected", "true");
+  } finally {
+    await state.release(gate);
+  }
+  await expect(discovered.locator(".otk-status-light")).toHaveAttribute(
+    "data-state",
+    "finished",
+  );
+});
 
 test(
   "sessions.discovered-shows-known-roots-before-directory-page",
@@ -66,7 +120,7 @@ test(
   },
 );
 
-test("sessions.discovered-pinned-count-page-and-history", { tag }, async ({
+test("sessions.discovered-count-overflow-page-and-history", { tag }, async ({
   isolatedState: state,
   page,
 }) => {
@@ -82,32 +136,51 @@ test("sessions.discovered-pinned-count-page-and-history", { tag }, async ({
   const external = await seed(state, "Terminal investigation");
   await expect(tab(page)).toBeVisible();
   await expect(tab(page)).toContainText(/Discovered\s*1/);
-  const equalPadding = async () => {
-    const { left, right, minimum, whiteSpace } = await tab(page).evaluate(
-      (node) => {
-        const tab = node.getBoundingClientRect();
-        const content = node.querySelector(".otk-selection-content")!;
-        return {
-          left: content.firstElementChild!.getBoundingClientRect().left -
-            tab.left,
-          right: tab.right -
-            content.lastElementChild!.getBoundingClientRect().right,
-          minimum: parseFloat(getComputedStyle(content).paddingInlineStart),
-          whiteSpace:
-            getComputedStyle(node.querySelector(".otk-discovered-label")!)
-              .whiteSpace,
-        };
-      },
-    );
-    expect(Math.abs(left - right)).toBeLessThanOrEqual(1);
-    expect(Math.min(left, right)).toBeGreaterThanOrEqual(minimum - 1);
-    expect(whiteSpace).toBe("nowrap");
+  const assertSameTabLayout = async () => {
+    const read = (node: Element) => {
+      const content = getComputedStyle(
+        node.querySelector(".otk-selection-content")!,
+      );
+      const label = getComputedStyle(node.querySelector(".otk-tab-title")!);
+      return {
+        start: content.paddingInlineStart,
+        end: content.paddingInlineEnd,
+        whiteSpace: label.whiteSpace,
+      };
+    };
+    const expected = await taskTab(page, task.id).evaluate(read);
+    expect(expected.whiteSpace).toBe("nowrap");
+    expect(await tab(page).evaluate(read)).toEqual(expected);
+    const layout = await tab(page).evaluate((node) => {
+      const tab = node.getBoundingClientRect();
+      const content = node.querySelector(".otk-selection-content")!;
+      const css = getComputedStyle(content);
+      const lamp = content.firstElementChild!.getBoundingClientRect();
+      const text = content.querySelector(".otk-tab-title")!
+        .getBoundingClientRect();
+      const count = content.querySelector(".otk-chrome-meta")!
+        .getBoundingClientRect();
+      return {
+        start: lamp.left - tab.left,
+        end: tab.right - count.right,
+        minStart: parseFloat(css.paddingInlineStart),
+        minEnd: parseFloat(css.paddingInlineEnd),
+        centerDelta: Math.abs(
+          (text.top + text.bottom - count.top - count.bottom) / 2,
+        ),
+        countGap: count.left - text.right,
+      };
+    });
+    expect(layout.start).toBeGreaterThanOrEqual(layout.minStart - 1);
+    expect(layout.end).toBeGreaterThanOrEqual(layout.minEnd - 1);
+    expect(layout.centerDelta).toBeLessThanOrEqual(1);
+    expect(layout.countGap).toBeGreaterThan(0);
   };
-  await equalPadding();
+  await assertSameTabLayout();
   await tab(page).hover();
-  await equalPadding();
+  await assertSameTabLayout();
   await tab(page).focus();
-  await equalPadding();
+  await assertSameTabLayout();
   for (let i = 0; i < 12; i++) {
     await state.product("tasks.create", {
       directory: state.directory,
@@ -121,20 +194,20 @@ test("sessions.discovered-pinned-count-page-and-history", { tag }, async ({
   });
   await page.setViewportSize({ width: 520, height: 850 });
   await expect(page.locator(".otk-tab[data-kind=task]")).toHaveCount(13);
-  await visibleOnScreen(tab(page));
-  expect(await tab(page).evaluate((node) => !node.closest(".otk-task-list")))
-    .toBe(true);
-  const pinned = await tab(page).boundingBox();
+  const lane = taskTabList(page).locator(".otk-task-list");
+  await expect(lane.getByRole("tab").last()).toHaveAttribute(
+    "data-tab",
+    "discovered",
+  );
   await taskTab(
     page,
     (await state.product("tasks.list", { directory: state.directory })).find((
       { name },
     ) => name === "Additional task number 12")!.id,
   ).click();
-  await visibleOnScreen(tab(page));
-  expect((await tab(page).boundingBox())?.x).toBe(pinned?.x);
   await tab(page).click();
-  await equalPadding();
+  await visibleOnScreen(tab(page));
+  await assertSameTabLayout();
   const pageTitle = page.locator(".otk-discovered-crumb");
   await expect(pageTitle).toBeVisible();
   const main = page.locator(".otk-discovered-page");

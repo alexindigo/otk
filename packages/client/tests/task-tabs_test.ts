@@ -9,6 +9,8 @@ import {
   createEntityStateStore,
   createTabs as canonicalTabs,
   presentedEntity,
+  projectTabStrip,
+  tabFace,
 } from "@otk/client";
 import {
   createTabs,
@@ -23,6 +25,27 @@ import {
   taskEntityID,
   type TaskRecord,
 } from "@otk/protocol";
+
+Deno.test("tab faces expose the same title with an accessible count when supplied", () => {
+  assertEquals(tabFace({ kind: "task", title: "Release" }), {
+    title: "Release",
+    count: undefined,
+    label: "Release",
+  });
+  assertEquals(tabFace({ kind: "task", title: "" }), {
+    title: "Task",
+    count: undefined,
+    label: "Session",
+  });
+  assertEquals(
+    tabFace({ kind: "discovered", title: "Discovered", count: 12 }),
+    {
+      title: "Discovered",
+      count: 12,
+      label: "Discovered 12",
+    },
+  );
+});
 
 const entry = (id: string, timeUpdated = 1, parentID?: string): IndexEntry => ({
   id,
@@ -60,6 +83,32 @@ const model = () =>
   createTabs(() => {
     throw Error("No promotion");
   });
+
+Deno.test("the task preview keeps pending and renamed tasks before Discovered", () => {
+  const tabs = model();
+  tabs.update({
+    directory: "/p",
+    entries: [entry("external")],
+    inbox: inbox([task("existing", [])]),
+  });
+  const items = tabs.tabs();
+  const discovered = items.find((item) => item.kind === "discovered");
+  assert(discovered);
+  const result = projectTabStrip(items, (rows) => {
+    assertEquals(rows.map((row) => row.id), ["existing"]);
+    return [{ ...rows[0], title: "Requested name", unsettled: true }, {
+      ...rows[0],
+      id: "pending",
+      unsettled: true,
+      placeholder: true,
+    }];
+  });
+  assertEquals(result.tasks.map((row) => row.id), ["existing", "pending"]);
+  assertEquals(result.tasks[0].title, "Requested name");
+  assertEquals(result.tasks[1].placeholder, true);
+  assertEquals(result.tabs, [...result.tasks, discovered]);
+  assertEquals(projectTabStrip(result.tasks).tabs, result.tasks);
+});
 
 Deno.test("task readiness joins canonical project publication without weakening selection", async () => {
   const tabs = model(),
