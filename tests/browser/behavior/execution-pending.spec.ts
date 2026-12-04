@@ -77,8 +77,12 @@ test("sessions.execution-waits-and-retries-without-falling-back", {
       session.id,
     ]);
   };
+  // Acceptance and progress are only a prefix. Wait for the server's result
+  // before delivering the create replies in their original wire order.
   await expect.poll(() =>
-    stream.held.filter(({ request }) => createReply(request)).length
+    stream.held.filter(({ frame, request }) =>
+      createReply(request) && frame.t === "request.result"
+    ).length
   ).toBeGreaterThan(0);
   for (
     const reply of stream.held.filter(({ request }) => createReply(request))
@@ -201,7 +205,9 @@ test("sessions.execution-pending-does-not-hide-an-explicit-selection", {
     stream.held.filter(({ request }) =>
       request?.method === "tasks.createSession"
     );
-  await expect.poll(() => replies().length).toBeGreaterThan(0);
+  await expect.poll(() =>
+    replies().filter(({ frame }) => frame.t === "request.result").length
+  ).toBeGreaterThan(0);
   for (const reply of replies()) reply.deliver();
   await expect(pending).toHaveAttribute("data-execution-waiting", "failed");
   await expect(selected).toHaveAttribute("aria-current", "page");
