@@ -527,12 +527,22 @@ Deno.test({
         target = await native.createSession();
       const app = await SidecarTest.start(native), ws = new WsClient(app.url);
       await ws.connect();
-      const inbox = await ws.rpc<InboxBaseline>("inbox.get", {});
+      // D124: HTTP and welcome precede native inventory; this case starts with
+      // the authoritative summary, not the startup preview.
+      const inbox = await waitFor(
+        () => ws.rpc<InboxBaseline>("inbox.get", {}),
+        ({ inbox }) =>
+          inbox.summaries?.[native.directory]?.authority === "current",
+      );
       assertEquals(inbox.inbox.summaries?.[native.directory].sessionCount, 1);
-      const page = await ws.rpc<SessionListPage>("sessions.list", {
-        directory: native.directory,
-        parentID: null,
-      });
+      const page = await waitFor(
+        () =>
+          ws.rpc<SessionListPage>("sessions.list", {
+            directory: native.directory,
+            parentID: null,
+          }),
+        ({ load }) => load.state === "complete",
+      );
       assertEquals(page.load.state, "complete");
       assertEquals(page.items.map((row) => row.id), [target.id]);
       assertEquals(page.older, null);

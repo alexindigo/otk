@@ -233,6 +233,37 @@ export class SessionReads {
   listSessions: HarnessCore["listSessions"] = (input, signal) =>
     this.list(input).read(signal);
 
+  /** A startup preview is a bounded read of the existing owner, never native I/O. */
+  async retainedList(
+    input: SessionListInput,
+    signal: AbortSignal,
+  ): Promise<SessionListResult | undefined> {
+    const instances = this.instances;
+    if (!instances || input.before) return;
+    const pending = () => instances.default.initialInventoryPending;
+    if (!pending()) return;
+    const sources = typeof input.parentID === "string"
+      ? [resolveSessionInstance(instances, this.ownership!, input.parentID)]
+        .filter((owner) => owner !== undefined)
+      : [...instances.values()];
+    const pages = await Promise.all(sources.map(async (owner) => {
+      const { admission } = this.#source(owner);
+      const items = await owner.digest?.bridge.retainedList(input, signal) ??
+        [];
+      if (!admission?.active()) return [];
+      return items.filter((item) => admission.claim(item.id, item.parentID))
+        .map((item) => owned(item, admission));
+    }));
+    signal.throwIfAborted();
+    // Do not send an unsettled result after the only refresh event was sent.
+    if (!pending()) return;
+    return {
+      items: pages.flat().sort(order).slice(0, input.limit ?? 20),
+      older: null,
+      generation: "pending",
+    };
+  }
+
   list(input: SessionListInput): {
     key: string;
     read(signal?: AbortSignal): Promise<SessionListResult>;

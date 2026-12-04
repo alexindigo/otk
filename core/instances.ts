@@ -88,6 +88,7 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     return this.#providerGeneration;
   }
   #generation = 0;
+  #initialInventory = false;
   #publicationsRetired = false;
   #status: InstanceStatus = "idle";
   #resources = new Map<
@@ -107,6 +108,13 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   }
   get status(): InstanceStatus {
     return this.#status;
+  }
+  get initialInventoryPending(): boolean {
+    return !!this.digest && !this.#initialInventory;
+  }
+
+  inventoryComplete(): void {
+    this.#initialInventory = true;
   }
   resourceStatus(name: string): ResourceStatus | undefined {
     return this.#resources.get(name)?.status;

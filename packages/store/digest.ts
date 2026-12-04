@@ -229,6 +229,34 @@ export class DigestStore implements DigestPersistence {
       "SELECT * FROM digest_sessions WHERE provider=? AND id>? ORDER BY id LIMIT ?",
     ).all(provider, after, limit) as unknown as DigestSessionRecord[];
   }
+  /** The persisted preview never asserts completeness of native inventory. */
+  retainedPage(
+    provider: string,
+    input: {
+      directory: string;
+      parentID?: string | null;
+      query?: string;
+      limit?: number;
+    },
+  ): DigestSessionRecord[] {
+    const limit = input.limit ?? 20;
+    limitRows(limit);
+    const parent = input.parentID;
+    const query = input.query?.trim() ?? "";
+    return this.db.connection.prepare(
+      `SELECT * FROM digest_sessions WHERE provider=? AND deleted_at IS NULL AND archived=0
+       AND ${typeof parent === "string" ? "parent_id=?" : "directory=?"}
+       ${parent === null ? "AND parent_id IS NULL" : ""}
+       AND (?='' OR instr(lower(title),lower(?))>0)
+       ORDER BY time_updated DESC,id DESC LIMIT ?`,
+    ).all(
+      provider,
+      parent ?? input.directory,
+      query,
+      query,
+      limit,
+    ) as unknown as DigestSessionRecord[];
+  }
   summary(ids: readonly string[]): DigestSessionRecord[] {
     return this.db.connection.prepare(
       "SELECT * FROM digest_sessions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",

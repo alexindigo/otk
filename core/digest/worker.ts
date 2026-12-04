@@ -1357,6 +1357,11 @@ function handle(message: ToWorker): void {
                 } finally {
                   for (const reserved of changed.values()) reserved.release();
                 }
+              } else if (message.t === "retained.list") {
+                signal.throwIfAborted();
+                const items = store!.retainedPage(sink!.identity, message.input)
+                  .map((row) => snapshot(row).metadata);
+                post({ t: "retained.list", run: run!, id: message.id, items });
               } else if (message.t === "read") {
                 // The selected contribution owns its reader/codec; dispatch has no kind switch.
                 try {

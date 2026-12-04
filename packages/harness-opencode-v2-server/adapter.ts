@@ -134,6 +134,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     fetcher: typeof fetch = fetch,
     reads?: ProviderReadPort,
     dispatch?: (pressure: import("@otk/harness").EventDispatchPressure) => void,
+    readonly phase?: (phase: string) => void,
   ) {
     const digest = this.digest = reads && "start" in reads
       ? reads as DigestPort
@@ -159,6 +160,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         event: (event, client, signal, generation) =>
           this.#event(event, client, signal, generation),
         connected: (client, generation) => {
+          this.phase?.("v2-generation-ready");
           this.#activityCurrent = true;
           this.#version = client.service.version;
           this.#generation = generation;
@@ -210,7 +212,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       digest?.admission?.bind(digest),
     );
     this.transcript = new Transcript({
-      client: () => this.stream.client,
+      client: () => this.stream.readClient,
       policy: config.messages,
       digest,
       content: (id, event, clock) => this.#sink?.content(id, event, clock),
@@ -528,6 +530,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         sink.connection("connecting");
         try {
           await digest?.start();
+          this.phase?.("digest-worker-online");
           await this.stream.start();
         } catch (error) {
           await this.stream.stop();
@@ -617,15 +620,16 @@ export class OpencodeV2ServerAdapter implements Harness {
           );
           return await revertSession(client, raw, signal);
         }
+        const client = this.stream.readClient;
         const raw = await readSessionActivity(
-          this.stream.client,
+          client,
           native,
           signal,
           "interactive",
         );
         this.transcript.observe(raw);
         return this.#sessionErrors(
-          await revertSession(this.stream.client, raw, signal),
+          await revertSession(client, raw, signal),
         );
       },
       listSessions: async (input, signal = new AbortController().signal) => {
@@ -1300,6 +1304,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     generation: number,
     reconnect = true,
   ): Promise<() => Promise<void>> {
+    this.phase?.("v2-resync-start");
     if (reconnect) {
       await this.#activityReview;
       await this.#refresh?.stop();
@@ -1342,6 +1347,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       locations.map((location) => location.directory),
     );
     const projects = await this.digest?.projects?.(generation, signal);
+    this.phase?.("v2-projects-and-shells-read");
     const inventories: (() => void)[] = [];
     const coverage = new Set<string>();
     const errors = new Map<string, { code: string; message: string }>();
@@ -1432,6 +1438,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     // that ends before its owner snapshot is covered by this later history read;
     // one ending after that snapshot has an owned identity for buffered replay.
     if (reconnect && this.digest) {
+      this.phase?.("v2-terminal-inventory-start");
       let after = "";
       for (;;) {
         let rows: SessionMetadata[];
@@ -1455,6 +1462,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         }
         after = rows.at(-1)!.id;
       }
+      this.phase?.("v2-terminal-inventory-read");
     }
     const sessions: SessionFacts[] = [];
     const hydrated = new Set<string>();
@@ -1494,6 +1502,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const transcriptCommit = reconnect
       ? await this.transcript.resync(client, signal)
       : undefined;
+    this.phase?.("v2-owner-and-transcript-resync-read");
     return async () => {
       signal.throwIfAborted();
       this.#generation = generation;
@@ -1535,6 +1544,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.pending.retainLocations(directories);
       this.pending.uncertain(protectedRequests("form"));
       for (const apply of inventories) apply();
+      this.phase?.("v2-pending-locations-committed");
       this.#pendingAttention.replace(
         [...this.pending.routes()].filter((row) => row.sessionID !== "global")
           .map((row) => {
@@ -1552,8 +1562,10 @@ export class OpencodeV2ServerAdapter implements Harness {
       if (reconnect) {
         await transcriptCommit?.();
       }
+      this.phase?.("v2-transcript-resync-committed");
       this.#sink?.projectSeeds?.(projects?.projects ?? []);
       this.#sink?.projectAuthority?.("current");
+      this.phase?.("v2-project-seeds-published");
       await applyStartupChunks(
         sessions,
         this.config.digest?.publishrows ?? 64,
@@ -1604,6 +1616,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         }
       }
       for (const rows of historical) {
+        this.phase?.("v2-historical-publication-start");
         signal.throwIfAborted();
         this.#index.publicationPacket(() => {
           for (const row of rows) {
@@ -1615,10 +1628,12 @@ export class OpencodeV2ServerAdapter implements Harness {
         });
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
+      this.phase?.("v2-historical-publication-complete");
       // Request ownership still changes when its session metadata read is
       // unavailable or its native location disappears from the loaded inventory.
       for (const id of changedOwners) this.#refreshAttention(id);
       for (const error of errors.values()) this.#sink?.error?.(error);
+      this.phase?.("v2-inventory-idle");
     };
   }
   async #event(

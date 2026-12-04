@@ -4,6 +4,39 @@ import { join } from "@std/path";
 import { DigestDb, digestMigrations, DigestStore, OtkDb } from "@otk/store";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 
+test("retained startup page reads only matching visible rows without native inventory", async () => {
+  const root = await tempDir("retained-page-");
+  const db = new DigestDb(root, [digestMigrations], { busyms: 100 });
+  try {
+    db.connection.exec(`INSERT INTO digest_sessions
+       (id,provider,parent_id,directory,project_id,title,time_created,time_updated,archived,state,deleted_at,deleted_how)
+       VALUES ('one','test',NULL,'/p','p','Shared One',1,2,0,'ready',NULL,NULL),
+              ('two','test',NULL,'/p','p','Shared Two',1,2,0,'ready',NULL,NULL),
+              ('child','test','one','/other','p','Child',1,3,0,'ready',NULL,NULL),
+              ('dead','test',NULL,'/p','p','Shared Deleted',1,9,0,'ready',9,'otk'),
+              ('archive','test',NULL,'/p','p','Shared Archive',1,8,1,'ready',NULL,NULL),
+              ('foreign','other',NULL,'/p','p','Shared Foreign',1,8,0,'ready',NULL,NULL)`);
+    assertEquals(
+      new DigestStore(db).retainedPage("test", {
+        directory: "/p",
+        parentID: null,
+        query: "shared",
+        limit: 1,
+      }).map(({ id }) => id),
+      ["two"],
+    );
+    assertEquals(
+      new DigestStore(db).retainedPage("test", {
+        directory: "/p",
+        parentID: "one",
+      }).map(({ id }) => id),
+      ["child"],
+    );
+  } finally {
+    db.close();
+  }
+});
+
 test("digest storage is separate, private, metadata-only and independently durable", async () => {
   const root = await tempDir("digest-");
   const user = new OtkDb(root, [], { busyms: 5000 });
