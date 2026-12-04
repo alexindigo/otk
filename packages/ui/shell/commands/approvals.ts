@@ -45,9 +45,13 @@ export function registerApprovalCommands(commands: CommandHub, ports: {
       }
       const enabled = input?.choice !== undefined
         ? input.choice
-        : !target.model.owner(target.sessionID);
-      if (enabled !== false && !await ports.beforeEnable(target)) return;
-      await target.model.setAuto(target.sessionID, enabled);
+        : !(target.model.policy(target.sessionID).requested?.on ??
+          target.model.owner(target.sessionID));
+      if (enabled !== false) {
+        const consent = ports.beforeEnable(target);
+        if (!(typeof consent === "boolean" ? consent : await consent)) return;
+      }
+      target.model.setAuto(target.sessionID, enabled);
     },
   });
 }

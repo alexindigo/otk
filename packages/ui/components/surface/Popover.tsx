@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./Popover.css" with { type: "text" };
+import { unsettled, type UnsettledPaint } from "../Unsettled.tsx";
 import {
   createEffect,
   createMemo,
@@ -141,6 +142,7 @@ export default function Popover(props: {
   /** Caller-owned style on the trigger, without selecting its internal wrapper. */
   triggerClass?: string;
   triggerOn?: boolean;
+  triggerUnsettled?: UnsettledPaint;
   triggerAttributes?: Pick<
     ComponentProps<"button">,
     "name" | "aria-describedby" | "aria-invalid"
@@ -500,6 +502,7 @@ export default function Popover(props: {
   const faceStyle = () => ({
     "anchor-name": point() || props.anchorName ? undefined : anchor,
     "--control-color": props.triggerColor,
+    ...unsettled(props.triggerUnsettled)?.style,
   });
   return (
     <span
@@ -517,7 +520,11 @@ export default function Popover(props: {
               port={popupPort}
               label={triggerLabel()}
               hint={hint()}
-              class={triggerClass(props.triggerClass)}
+              class={triggerClass(
+                `${props.triggerClass ?? ""} ${
+                  unsettled(props.triggerUnsettled)?.class ?? ""
+                }`,
+              )}
               ref={(element) => {
                 trigger = element;
               }}
@@ -528,7 +535,7 @@ export default function Popover(props: {
                   ? anchor
                   : props.triggerAttributes?.["aria-describedby"],
                 applied: !!props.applied,
-                busy: props.busy,
+                busy: !!unsettled(props.triggerUnsettled) || props.busy,
                 on: props.triggerOn,
                 preview: props.preview,
                 style: faceStyle(),
