@@ -125,6 +125,7 @@ export function createShellState(
     factory: solidState,
     error: (error) => navigation.fail(error),
     reportOperation: o.reportOperation,
+    approvalStorage: storage,
     layoutStorage: {
       key: `otk.pending-layout.v1:${o.api.href}`,
       area: browserStorage("sessionStorage"),

@@ -33,6 +33,7 @@ const continuousMotionOwners = new Set([
   "components/StatusLight.css",
   "components/ActivityIndicator.css",
   "components/ResponseProgress.css",
+  "components/Unsettled.css",
 ]);
 
 /** Both shared rules cover elements and their pseudo-elements, with priority. */

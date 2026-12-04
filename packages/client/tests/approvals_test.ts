@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { createApprovals, type InboxRpc } from "@otk/client";
+import { approvalPolicy } from "../approvals.ts";
+import type { RequestOptions } from "../requests.ts";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import type {
   PermissionActivity,
@@ -123,12 +125,13 @@ Deno.test("approval resource follows authoritative policy, coalesces activity an
     2,
     "Reactive selection re-delivery must not create another resource read",
   );
-  const setting = model.setAuto("root", false);
+  model.setAuto("root", false);
+  assertEquals(model.policy("root").requested, { choice: false, on: false });
   assertEquals(model.owner("root"), "root", "No optimistic policy mutation");
   await tick();
   model.receive({ t: "approvals", approvals: { enabled: [], revision: 4 } });
   reads[2].value.resolve({ enabled: ["root"], revision: 3 });
-  await setting;
+  await tick();
   assertEquals(
     model.owner("root"),
     undefined,
@@ -155,6 +158,119 @@ Deno.test("approval resource follows authoritative policy, coalesces activity an
   assertEquals(model.state.activity.value?.before, undefined);
   assertEquals(model.owner("other"), "other");
   model.stop();
+});
+
+Deno.test("shield projects requested appearance for all three choices", () => {
+  const root = "tstv1-root";
+  const snapshot = {
+    enabled: [root],
+    revision: 1,
+    decisions: { [root]: enabledBy(root) },
+    projectFallbacks: { [root]: false },
+  };
+  assertEquals(approvalPolicy(snapshot, root).requested, undefined);
+  for (
+    const [choice, on] of [[true, true], [false, false], [null, false]] as const
+  ) {
+    assertEquals(approvalPolicy(snapshot, root, choice), {
+      on: true,
+      selected: true,
+      requested: { choice, on },
+    });
+  }
+  snapshot.projectFallbacks[root] = true;
+  assertEquals(approvalPolicy(snapshot, root, null).requested, {
+    choice: null,
+    on: true,
+  });
+});
+
+Deno.test("shield restores an unsaved choice by original identity or settles from the first proof", async () => {
+  const root = "tstv1-root";
+  for (const alreadySaved of [false, true]) {
+    const local = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => local.get(key) ?? null,
+      setItem: (key: string, value: string) => local.set(key, value),
+      removeItem: (key: string) => local.delete(key),
+    } as unknown as Storage;
+    const intent = { clientID: "tab", key: "my-choice" };
+    const sent: RequestOptions[] = [];
+    const calls: PromiseWithResolvers<unknown>[] = [];
+    const failures: unknown[] = [];
+    const rpc = {
+      call: ((method: string, params: unknown, options: RequestOptions) => {
+        assertEquals([method, params], ["permission.auto", {
+          sessionID: root,
+          enabled: true,
+        }]);
+        assertEquals(local.size, 1, "storage is written before transport");
+        sent.push(options);
+        options.choice?.dispatched({
+          window: "original-window",
+          principal: "A",
+        });
+        const call = Promise.withResolvers<unknown>();
+        calls.push(call);
+        return call.promise;
+      }) as InboxRpc["call"],
+    };
+    const make = () =>
+      createApprovals(rpc, () => ({}), undefined, undefined, {
+        storage,
+        key: "fixture",
+        clientID: "tab",
+        principal: () => "A",
+        intent: () => intent,
+        failed: (_id, cause) => failures.push(cause),
+      });
+    const frame = (enabled: boolean): ServerFrame => {
+      return {
+        t: "approvals",
+        approvals: {
+          enabled: enabled ? [root] : [],
+          revision: enabled ? 2 : 1,
+          decisions: {
+            [root]: enabled
+              ? enabledBy(root)
+              : { scope: "default", enabled: false },
+          },
+          projectFallbacks: { [root]: false },
+        },
+      };
+    };
+    const first = make();
+    first.receive(welcome);
+    first.receive(frame(false));
+    first.setAuto(root, true);
+    assertEquals(first.policy(root).requested, { choice: true, on: true });
+    assertEquals(sent.length, 0);
+    await tick();
+    assertEquals(sent.length, 1);
+    first.stop();
+    const next = make();
+    next.receive(welcome);
+    next.receive(frame(alreadySaved));
+    await tick();
+    if (alreadySaved) assertEquals(sent.length, 1);
+    else {
+      assertEquals(next.policy(root).requested, { choice: true, on: true });
+      assertEquals(sent.length, 2);
+      assertEquals(sent[1].intent, intent);
+      assertEquals(sent[1].choice?.admission, {
+        window: "original-window",
+        principal: "A",
+      });
+      calls[1].resolve({ enabled: [root], revision: 2 });
+      await tick();
+      assertEquals(next.policy(root).requested, { choice: true, on: true });
+      next.receive(frame(true));
+    }
+    assertEquals(next.policy(root), { on: true, selected: true });
+    assertEquals(local.size, 0);
+    assertEquals(failures, []);
+    next.stop();
+  }
 });
 
 Deno.test("activity invalidation is family-scoped and independent of policy revision", async () => {

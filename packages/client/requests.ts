@@ -129,6 +129,16 @@ interface Pending {
 const active = (state: OperationState) =>
   !["succeeded", "failed", "released"].includes(state.phase);
 
+/** Feature-owned write-through choices restore payload and admission together. */
+function hasChoiceCustody(
+  method: string,
+  params: unknown,
+  presentation: RequestOptions["presentation"],
+): boolean {
+  return method === "permission.auto" && presentation === "feature-owned" ||
+    isGuardedLayoutChoice(method, params);
+}
+
 /** One long-lived sidecar owner. It never turns elapsed time into a result. */
 export class RequestTracker {
   #clientID: string;
@@ -182,7 +192,10 @@ export class RequestTracker {
             ].includes(item.phase)
           ) continue;
           if (item.phase === "failed" || item.phase === "released") continue;
-          if (!this.#hasReloadCustody(item.method)) continue;
+          if (
+            !this.#hasReloadCustody(item.method) ||
+            hasChoiceCustody(item.method, undefined, item.presentation)
+          ) continue;
           const restored = this.#create({
             ref,
             method: item.method,
@@ -218,7 +231,11 @@ export class RequestTracker {
         clientID: this.clientID,
         operations: [...this.#pending.values()].filter((item) =>
           active(item.state) && this.#hasReloadCustody(item.state.method) &&
-          !isGuardedLayoutChoice(item.state.method, item.params)
+          !hasChoiceCustody(
+            item.state.method,
+            item.params,
+            item.state.presentation,
+          )
         ).map(({ state, principal }) => ({
           principal,
           ref: { ...state.ref },
@@ -241,7 +258,11 @@ export class RequestTracker {
       operations: [...this.#pending.values()].filter((item) =>
         item.state.phase !== "released" &&
         this.#hasReloadCustody(item.state.method) &&
-        !isGuardedLayoutChoice(item.state.method, item.params) &&
+        !hasChoiceCustody(
+          item.state.method,
+          item.params,
+          item.state.presentation,
+        ) &&
         !requestMetadata.get(item.state.method)?.privatePayload
       ).map(({ state, params, principal, submitted }) => ({
         state,
@@ -278,7 +299,13 @@ export class RequestTracker {
         throw new Error("Reload request custody belongs to another tab");
       }
       if (!this.#hasReloadCustody(saved.state.method)) continue;
-      if (isGuardedLayoutChoice(saved.state.method, saved.params)) continue;
+      if (
+        hasChoiceCustody(
+          saved.state.method,
+          saved.params,
+          saved.state.presentation,
+        )
+      ) continue;
       const item = this.#pending.get(saved.state.ref.key) ??
         this.#create({ ...saved.state, connection: "reconnecting" });
       item.state = { ...saved.state, connection: "reconnecting" };
@@ -500,7 +527,7 @@ export class RequestTracker {
     options: RequestOptions = {},
   ): Operation<unknown> {
     const intent = options.intent ?? this.intent();
-    const choice = isGuardedLayoutChoice(method, params)
+    const choice = hasChoiceCustody(method, params, options.presentation)
       ? options.choice
       : undefined;
     const admission = choice?.admission;
