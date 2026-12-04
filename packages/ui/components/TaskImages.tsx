@@ -25,7 +25,7 @@ import Clock from "./Clock.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import ImageAction, { ImageSegment } from "./ImageAction.tsx";
 import ImageThumbnail from "./ImageThumbnail.tsx";
-import { tooltip } from "./tooltip.ts";
+import SearchField from "./SearchField.tsx";
 import { imageVisibility } from "./image-visibility.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
@@ -155,14 +155,13 @@ export default function TaskImages(props: {
             )}
           </For>
         </div>
-        <input
-          type="search"
-          aria-label="Filter by file name"
+        <SearchField
+          label="Filter by file name"
           placeholder="Filter by file name"
-          maxlength={255}
+          maxLength={255}
           value={props.state.filter}
-          {...tooltip("Filter by file name - narrow the current image list.")}
-          onInput={(ev) => props.onFilter(ev.currentTarget.value)}
+          tooltip="Filter by file name - narrow the current image list."
+          onQuery={props.onFilter}
         />
       </div>
       <ScrollRegion

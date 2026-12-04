@@ -6,6 +6,7 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import PaneState from "./PaneState.tsx";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import { type CatalogOwner, catalogReadFeedback } from "@otk/client";
+import SearchField from "./SearchField.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
@@ -58,14 +59,15 @@ export default function Palette(
   };
   return (
     <>
-      <input
+      <SearchField
+        textInput
         name="command-search"
-        aria-label="Find a command"
+        label="Find a command"
         placeholder="Find a command..."
         autofocus
-        ref={(control) => props.initialFocus?.(control)}
+        inputRef={(control) => props.initialFocus?.(control)}
         value={query()}
-        onInput={(event) => setQuery(event.currentTarget.value)}
+        onQuery={setQuery}
         onKeyDown={(event) => {
           if (event.key === "Enter") {
             event.preventDefault();
