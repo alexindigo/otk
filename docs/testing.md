@@ -132,9 +132,12 @@ undeclared PNG rewrite or a candidate PNG not matching its capture fails the
 gate. The frame remainder is always checked and cannot be declared.
 
 Each `scene@width` is its own Playwright test with the same 65 s timeout. The
-project runs with one worker at a time and no retries. Each worker reuses its
-profile's server and browser; each frame gets a fresh context. `outcomes.json`
-records per-test timings, and `visual.json` still accounts for the full frame
+project runs with one worker at a time and no retries. Workers reuse Chromium,
+but each frame gets a fresh browser context, controller, harness and database.
+The ordinary full-frame comparison therefore catches a missing fixture seed even
+when no worker restarts. See the [scene fixture inventory](visual-fixtures.md)
+for the shared starting facts and the state each scene prepares. `outcomes.json`
+records per-test timings, and `visual.json` accounts for the full frame
 inventory in one receipt. A missing, duplicate or failed frame blocks the run.
 
 In the assigned DigitalOcean guest, sync the draft with unchanged `ride` goldens
