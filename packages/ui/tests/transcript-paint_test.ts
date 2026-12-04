@@ -99,3 +99,30 @@ Deno.test("paint witness waits for an unchanged blank layout and cancels on inva
   paint();
   assertEquals(reports.length, 1);
 });
+
+Deno.test("a retired viewport cannot publish an already dispatched blank paint", () => {
+  const frames: FrameRequestCallback[] = [];
+  const reports: TranscriptPaintWitness[] = [];
+  const witness: TranscriptPaintWitness = {
+    sessionID: "opcv2-ses_retired",
+    temperature: "screen",
+    messageCount: 1,
+    groupedKeysCount: 1,
+    virtualRange: { start: 0, end: 0, mounted: 0 },
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+  };
+  const dispose = observeTranscriptPaint(
+    () => witness,
+    (value) => reports.push(value),
+    (frame) => frames.push(frame),
+    () => {},
+  );
+  frames.shift()!(0);
+  const dispatched = frames.shift()!;
+  dispose();
+  dispatched(0);
+  assertEquals(reports, []);
+  assertEquals(frames, []);
+});
