@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import {
   advanceIntent,
   type IntentFlight,
+  intentWriteThrough,
   publishIntent,
 } from "../publish-intent.ts";
 
@@ -58,4 +59,37 @@ Deno.test("advanceIntent retains only the latest successor and fences stale sett
     true,
   );
   assertEquals(pending.size, 0);
+});
+
+Deno.test("blocked collection custody does not prevent restoring or publishing an intent", () => {
+  const blocked = () => {
+    throw new DOMException("Blocked", "SecurityError");
+  };
+  const where = {
+    scope: ["server", "test"],
+    clientID: "client",
+    principal: "principal",
+    decode: String,
+  };
+  const custody = intentWriteThrough({
+    ...where,
+    storage: { getItem: blocked, setItem: blocked, removeItem: blocked },
+  });
+  const pending = custody.load();
+  const flight = { value: "new", intent: { clientID: "client", key: "id" } };
+  const effects: string[] = [];
+  publishIntent(pending, [["item", flight]], {
+    admit: (_key, choice) => choice,
+    remember: () => custody.save(pending),
+    publish: () => effects.push("publish"),
+    pump: () => effects.push("pump"),
+  });
+  assertEquals(pending.get("item")?.flight, flight);
+  assertEquals(effects, ["publish", "pump"]);
+  custody.save([]);
+  const corrupt = intentWriteThrough({
+    ...where,
+    storage: { getItem: () => "{", setItem() {}, removeItem() {} },
+  });
+  assertThrows(() => corrupt.load(), SyntaxError);
 });

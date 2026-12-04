@@ -4,6 +4,7 @@ import { entityKey, errorMessage, randomID } from "@otk/protocol";
 import {
   type BranchHistory,
   browserStorage,
+  browserStorageNotice,
   type ClientSession,
   connectBranchHistory,
   createCurrentClient,
@@ -29,7 +30,9 @@ import {
   type InputGuard,
   keyedReload,
   type ListInteraction,
+  onBrowserStorageUnavailable,
   operationFailure,
+  operationNotice,
   permissionActivityDisclosureScope,
   permissionTool,
   type ProjectSelection,
@@ -46,6 +49,7 @@ import {
   type ShellNavigation,
   toolWaitingForPermission,
   type TranscriptOwner,
+  tryStorageOperation,
   WorkPanel,
 } from "@otk/client";
 import {
@@ -111,13 +115,14 @@ export function createShellState(
 ): ShellState {
   const index = createIndex();
   const storage = browserStorage();
+  onCleanup(
+    onBrowserStorageUnavailable((area) =>
+      o.reportOperation(operationNotice("info", browserStorageNotice(area)))
+    ),
+  );
   const textSize = createTextSize({
     storage,
     legacySeed: o.legacyTextSize,
-    diagnostic: (cause) =>
-      o.reportOperation(operationFailure(cause, {
-        facts: { actionLabel: "Saving Text size", reason: errorMessage(cause) },
-      })),
   });
   onCleanup(textSize.watch(window));
   const resources = createServerResources({
@@ -423,15 +428,15 @@ export function createShellState(
   };
   const hasServer = (id: string) =>
     sidecars.state.list.some((server) => server.id === id);
-  let tabStorage: Storage | null = null;
+  const tabStorage = browserStorage("sessionStorage");
   let attachmentScope = randomID();
-  try {
-    tabStorage = globalThis.sessionStorage;
+  tryStorageOperation(() => {
+    if (!tabStorage) return;
     const key = `otk.reload-files.v1:${o.api.href}`;
     const stored = tabStorage.getItem(key);
     if (stored) attachmentScope = stored;
     else tabStorage.setItem(key, attachmentScope);
-  } catch { /* Reload will refuse visibly. */ }
+  }, "sessionStorage");
   const drafts = createDrafts(solidState, {
     scope: attachmentScope,
     unavailable(file) {
