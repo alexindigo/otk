@@ -105,6 +105,12 @@ for (const theme of ["otk-dark", "otk-light"]) {
         await page.getByRole("button", { name: "New terminal", exact: true })
           .click();
         await expect(terminals(page)).toHaveCount(2);
+        // The opening placeholder is also a tab. Only the owner selecting the
+        // new shell makes the active canvas the destination for this command.
+        await expect(terminals(page).nth(1)).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
         await command(page, "printf 'review-%s\\n' checkout; sleep 300");
         await expect(viewport(page)).toHaveAttribute(
           "aria-label",
