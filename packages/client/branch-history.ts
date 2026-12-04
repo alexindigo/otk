@@ -17,6 +17,14 @@ import { sessionKey } from "./index.ts";
 import { hasDraftContent } from "./draft-content.ts";
 import { historyDraft } from "./prompt-history.ts";
 import { RequestFailure } from "./failures.ts";
+import type { ClientIntent } from "./requests.ts";
+import {
+  admittedIntent,
+  type HeldIntent,
+  type IntentFlight,
+  intentWriteThrough,
+  publishIntent,
+} from "./publish-intent.ts";
 import {
   type FailureValue,
   failureValue,
@@ -58,6 +66,7 @@ export interface BranchHistoryState {
   opened?: string;
   pending: boolean;
   opening?: string;
+  deleting?: readonly string[];
   error?: FailureValue;
   choice?: { branchID: string; label: string; draft: Draft };
   permanence?: {
@@ -225,6 +234,10 @@ export function createBranchHistory(options: {
   archive?(
     target: Selection,
   ): ReturnType<ReturnType<typeof createSavedBranchRepository>>;
+  deleteCustody?(target: Selection): {
+    intent(): ClientIntent;
+    storage: ReturnType<typeof intentWriteThrough<string>>;
+  } | undefined;
   storage:
     | Pick<
       Storage,
@@ -269,6 +282,9 @@ export function createBranchHistory(options: {
   let selectionLoad: AbortController | undefined;
   let opening: AbortController | undefined;
   const archiveRows = new Map<string, SavedBranch[]>();
+  type Deletion = HeldIntent<string> & { started?: true };
+  const deletions = new Map<string, Map<string, IntentFlight<Deletion>>>();
+  const removed = new Map<string, Set<string>>();
   const captures = new Map<
     string,
     {
@@ -537,22 +553,25 @@ export function createBranchHistory(options: {
     const previous = new Map(load(t).map((b) => [b.id, b]));
     archiveRows.set(
       draftKey(t),
-      rows.map((summary) => {
-        const old = previous.get(summary.id);
-        return old?.summary?.records === summary.records
-          ? {
-            ...old,
-            summary,
-            pending: summary.pending,
-            committedAt: summary.committedAt,
-            bytes: summary.bytes,
-          }
-          : fromSummary(summary);
-      }),
+      rows.filter(({ id }) => !removed.get(draftKey(t))?.has(id)).map(
+        (summary) => {
+          const old = previous.get(summary.id);
+          return old?.summary?.records === summary.records
+            ? {
+              ...old,
+              summary,
+              pending: summary.pending,
+              committedAt: summary.committedAt,
+              bytes: summary.bytes,
+            }
+            : fromSummary(summary);
+        },
+      ),
     );
     refresh(t);
   };
   const refreshSaved = (target: Selection) => {
+    resumeDeletes(target);
     selectionLoad?.abort();
     const controller = selectionLoad = new AbortController();
     void refreshSelected(target, controller.signal).catch((cause) => {
@@ -603,12 +622,75 @@ export function createBranchHistory(options: {
     const branches = load(t);
     store.update((s) => {
       s.branches = branches;
+      s.deleting = [...deletions.get(draftKey(t))?.keys() ?? []];
       if (!branches.some((b) => b.id === s.opened)) s.opened = undefined;
       if (!branches.some((b) => b.id === s.choice?.branchID)) {
         s.choice = undefined;
       }
     });
   };
+  function resumeDeletes(target: Selection): void {
+    const custody = options.deleteCustody?.(target);
+    const key = draftKey(target);
+    if (!deletions.has(key) && custody) {
+      try {
+        deletions.set(key, custody.storage.load());
+      } catch (cause) {
+        owner.fail(cause);
+      }
+    }
+    const pending = deletions.get(key);
+    if (!pending?.size) return;
+    refresh(target);
+    for (const [id, pair] of pending) {
+      runDelete(target, id, pending, pair.flight, custody);
+    }
+  }
+  function runDelete(
+    target: Selection,
+    id: string,
+    pending: Map<string, IntentFlight<Deletion>>,
+    flight: Deletion,
+    custody: ReturnType<NonNullable<typeof options.deleteCustody>>,
+  ): void {
+    if (flight.started) return;
+    flight.started = true;
+    const key = draftKey(target);
+    const remember = () => custody?.storage.save(pending);
+    const settle = () => {
+      pending.delete(id);
+      refresh(target);
+      try {
+        remember();
+      } catch (cause) {
+        owner.fail(cause);
+      }
+    };
+    void Promise.resolve().then(() =>
+      options.archive!(target).remove(
+        id,
+        custody && admittedIntent(flight, remember),
+      )
+    ).then(() => {
+      let retired = removed.get(key);
+      if (!retired) removed.set(key, retired = new Set());
+      retired.add(id);
+      archiveRows.set(key, load(target).filter((branch) => branch.id !== id));
+      settle();
+    }, (cause) => {
+      settle();
+      const failure = failureValue(cause, {
+        actionLabel: "Deleting saved branch",
+        target,
+      });
+      if (failure) options.reportOperation?.(operationFailure(failure));
+      if (same(selected, target)) {
+        store.update((s) => {
+          s.error = failure;
+        });
+      }
+    });
+  }
   const save = async (
     t: Selection,
     input: SavedBranch,
@@ -1592,13 +1674,28 @@ export function createBranchHistory(options: {
       if (!selected) return;
       const target = selected;
       if (options.archive) {
-        void options.archive(target).remove(id).then(() => {
-          archiveRows.set(
-            draftKey(target),
-            load(target).filter((branch) => branch.id !== id),
-          );
+        resumeDeletes(target);
+        const key = draftKey(target);
+        let pending = deletions.get(key);
+        if (!pending) deletions.set(key, pending = new Map());
+        if (pending.has(id) || removed.get(key)?.has(id)) return;
+        const custody = options.deleteCustody?.(target);
+        const flight = {
+          value: id,
+          intent: custody?.intent() ?? { clientID: "", key: randomID() },
+        };
+        try {
+          publishIntent(pending, [[id, flight]], {
+            admit: (_id, choice) => choice,
+            remember: () => custody?.storage.save(pending),
+            publish: () => refresh(target),
+            pump: () => runDelete(target, id, pending, flight, custody),
+          });
+        } catch (cause) {
+          pending.delete(id);
           refresh(target);
-        }).catch(owner.fail);
+          owner.fail(cause);
+        }
         return;
       }
       try {
@@ -1667,6 +1764,25 @@ export function connectBranchHistory(options: {
   const owner = createBranchHistory({
     storage: null,
     archive: (target) => repository(serverURL(target), rpc(target)),
+    deleteCustody(target) {
+      const connection = resources.sidecars.connection(target.sidecarId);
+      if (!options.storage || !connection.principal) return;
+      return {
+        intent: () => connection.rpc.intent(),
+        storage: intentWriteThrough({
+          storage: options.storage,
+          scope: [serverURL(target), "saved-copy-delete", target.sessionID],
+          clientID: connection.requests.clientID,
+          principal: connection.principal,
+          decode(value): string {
+            if (typeof value !== "string" || !value) {
+              throw new TypeError("Invalid saved copy intent");
+            }
+            return value;
+          },
+        }),
+      };
+    },
     drafts: options.drafts,
     attachments: options.attachments,
     factory: options.factory,

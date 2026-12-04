@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { knownDerived } from "@otk/protocol";
 import { join } from "@std/path";
+import { CheckoutRepositories } from "@otk/harness";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { fixture } from "./config.ts";
 import { resources } from "./resources.ts";
@@ -26,6 +27,63 @@ import type {
   TestLease,
 } from "./fixture-control.ts";
 
+async function seedProgramOwners(root: string): Promise<void> {
+  const projects = [
+    ["otk", "primary-owner"],
+    ["atmosphera", "foreign-owner"],
+  ];
+  for (const [name, owner] of projects) {
+    const directory = join(root, "projects", name);
+    await Deno.mkdir(directory, { recursive: true });
+    const repo = await new Deno.Command("git", {
+      args: ["init", "--quiet", directory],
+      stderr: "piped",
+      stdout: "null",
+    }).output();
+    if (!repo.success) throw new Error(new TextDecoder().decode(repo.stderr));
+    const remote = await new Deno.Command("git", {
+      args: [
+        "-C",
+        directory,
+        "remote",
+        "add",
+        "origin",
+        `https://github.com/${owner}/${name}.git`,
+      ],
+      stderr: "piped",
+      stdout: "null",
+    }).output();
+    if (!remote.success) {
+      throw new Error(new TextDecoder().decode(remote.stderr));
+    }
+  }
+}
+
+async function programOwnerSeeds(
+  entries: import("@otk/protocol").IndexEntry[],
+) {
+  const roots = entries.slice(0, 2);
+  const repositories = await CheckoutRepositories.discover(
+    roots.map(({ directory }) => directory),
+  );
+  return await repositories.seeds(
+    roots.map(({ directory, projectID }) => ({
+      directory,
+      authority: "current" as const,
+      sessionCount: 1,
+      lastActivity: 1,
+      presentation: { id: projectID!, name: projectID! },
+      identities: [{
+        source: "native",
+        repoID: projectID!,
+        recordedRoot: directory,
+        canonicalRoot: directory,
+      }],
+    })),
+    AbortSignal.timeout(5000),
+  );
+}
+
 /** Original external-backend compositions, with bounded scenario controls. */
 export async function sessionsScenario(profile: Profile) {
   if (
@@ -38,6 +96,9 @@ export async function sessionsScenario(profile: Profile) {
     ].includes(profile)
   ) return await sessionsCoreScenario(profile);
   const root = await fixture();
+  if (profile === "contract-sessions-program-owners") {
+    await seedProgramOwners(root);
+  }
   const messages: Record<string, Message[]> =
     profile === "contract-sessions-tabs"
       ? {
@@ -66,6 +127,14 @@ export async function sessionsScenario(profile: Profile) {
     messages,
     profile === "contract-sessions-panel"
       ? await consumerAssets("panel")
+      : undefined,
+    undefined,
+    profile === "contract-sessions-program-owners"
+      ? {
+        capabilities: {},
+        projectSeeds: programOwnerSeeds,
+        now: Date.now,
+      }
       : undefined,
   );
   const c = new WsClient(f.url);

@@ -54,7 +54,14 @@ export default function Dialog(props: {
           : undefined,
       };
       if (ports.keyboard) {
-        ports.keyboard.focusOwner.surfaceClosed(origin, true, options);
+        // A closed dialog can retain its active input until DOM removal.
+        // That input belongs to the closing surface, not a newer editor.
+        ports.keyboard.focusOwner.surfaceClosed(
+          origin,
+          true,
+          options,
+          dialog.contains(document.activeElement),
+        );
       } else focusControl(origin, options);
     };
   });

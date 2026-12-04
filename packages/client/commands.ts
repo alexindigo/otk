@@ -80,6 +80,7 @@ export interface Command<A = unknown, R = unknown> extends CommandMetadata {
     & {
       kind: string | readonly string[];
       title?(args: A): string;
+      unsettled?(args: A): boolean;
       confirm?(args: A): string;
       destructive?: boolean;
       group?: string;
@@ -489,6 +490,9 @@ export class CommandHub {
           args: item.args,
           destructive: command.context?.destructive ?? false,
           group: contribution?.group,
+          ...(contribution?.unsettled?.(item.args)
+            ? { unsettled: true as const }
+            : {}),
           ...(!availability.available
             ? { unavailable: availability.reason }
             : {}),
@@ -588,6 +592,7 @@ export interface ContextAction {
   group?: string;
   unavailable?: string;
   confirm?: string;
+  unsettled?: true;
 }
 /** Two innermost thing groups, then the nearest area; app only without a thing. */
 export function contextGroups(

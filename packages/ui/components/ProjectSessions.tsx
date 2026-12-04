@@ -231,7 +231,12 @@ export default function ProjectSessions(
         (props.page
           ? { id: key, sidecarId: props.project!.sidecarId }
           : undefined);
-    const title = () => entry()?.title ?? row().title;
+    const target = () => ({
+      sidecarId: props.project!.sidecarId,
+      sessionID: key,
+    });
+    const title = () =>
+      props.rename?.requestedTitle?.(target()) ?? entry()?.title ?? row().title;
     const parent = () => {
       const value = row();
       return value.kind === "session" ? value.parentID : undefined;
@@ -302,6 +307,14 @@ export default function ProjectSessions(
               frame={({ class: surface, children }) => (
                 <SidebarFrame
                   frame={{
+                    unsettled:
+                      (row().kind === "session" && "unsettled" in row() ||
+                          props.rename?.pendingWrites?.(target()).length)
+                        ? {
+                          settled: "var(--otk-muted, currentColor)",
+                          requested: "currentColor",
+                        }
+                        : undefined,
                     selected: selected(),
                     class: `${surface} otk-session-row ${
                       entry() ? sessionState(entry()!) : ""

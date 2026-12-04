@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProjectMoveTarget } from "./project-order.ts";
+import type { ProjectMoveTarget, ProjectOrderFrame } from "./project-order.ts";
 
 /** Aggregate identity of the final, unassigned section ("Other"). */
 export const OTHER_PROGRAM_ID = "none";
@@ -129,6 +129,14 @@ export interface Program {
 export interface ProgramMembership {
   program: string | null;
   by: "user" | "auto";
+}
+
+/** A mutation can carry the same owner publication without an extra read. */
+export interface CollectionProjectionReceipt {
+  projection?: {
+    programs?: ProgramsFrame;
+    order?: ProjectOrderFrame;
+  };
 }
 export interface ProgramsFrame {
   t: "programs";

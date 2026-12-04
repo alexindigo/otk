@@ -2,11 +2,12 @@
 import {
   isSessionID,
   type TaskDestination,
+  type TaskProjectionReceipt,
   type TaskRecord,
   type ViewLease,
 } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
-import type { Seen, Tasks } from "@otk/store";
+import type { RequestRecord, Seen, Tasks } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import {
   localExecution,
@@ -33,10 +34,19 @@ export function registerInboxTasks(
   o: {
     index: IndexStore;
     tasks: ReadonlyMap<string, TaskRecord>;
+    taskProjection(ids: string[], roots: string[]): TaskProjectionReceipt;
     opened: ReadonlyMap<string, ReadonlyMap<string, number | null>>;
     directory(view: ViewLease): string | undefined;
   },
 ): void {
+  function projectTask(record: Readonly<RequestRecord>): TaskProjectionReceipt {
+    const task = taskReceipt.restore(record);
+    return o.taskProjection(
+      [task.id],
+      o.tasks.get(task.id)?.sessions ?? task.sessions,
+    );
+  }
+
   async function taskDestination(
     ctx: RpcContext,
     id: string,
@@ -238,10 +248,13 @@ export function registerInboxTasks(
     },
   });
   rpc.register("tasks.promote", {
-    execution: preparedLocalExecution(
-      (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
-      taskReceipt,
-    ),
+    execution: {
+      ...preparedLocalExecution(
+        (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+        taskReceipt,
+      ),
+      taskProjection: projectTask,
+    },
     params: (p) => ({
       sessionID: sessionID(p)!,
       name: text(p, "name", true),
@@ -271,10 +284,13 @@ export function registerInboxTasks(
     },
   });
   rpc.register("tasks.rename", {
-    execution: localExecution(
-      (p: { id: string }) => ({ resource: p.id }),
-      taskReceipt,
-    ),
+    execution: {
+      ...localExecution(
+        (p: { id: string }) => ({ resource: p.id }),
+        taskReceipt,
+      ),
+      taskProjection: projectTask,
+    },
     params: (p) => ({ id: text(p, "id")!, name: text(p, "name")! }),
     handler: (ctx, p) =>
       localWrite(ctx, (tx) => s.tasks.rename(p.id, p.name, tx), taskReceipt),
@@ -296,11 +312,19 @@ export function registerInboxTasks(
       ),
   });
   rpc.register("tasks.close", {
-    execution: localResultExecution(
-      (id: string) => ({ resource: id }),
-      closedReceipt,
-      () => null,
-    ),
+    execution: {
+      ...localResultExecution(
+        (id: string) => ({ resource: id }),
+        closedReceipt,
+        () => null,
+      ),
+      taskProjection(record) {
+        const id = record.scope_resource;
+        return id
+          ? o.taskProjection([id], o.tasks.get(id)?.sessions ?? [])
+          : undefined;
+      },
+    },
     params: (p) => text(p, "id")!,
     handler: (ctx, id) => {
       localWrite(ctx, (tx) => {
@@ -333,6 +357,7 @@ export function registerInboxTasks(
         taskReceipt,
       ),
       ordering: "target",
+      taskProjection: projectTask,
     },
     params: member,
     handler: async (ctx, p) => {
@@ -378,6 +403,15 @@ export function registerInboxTasks(
         movedTaskReceipt,
       ),
       ordering: "target",
+      taskProjection(record) {
+        const id = record.scope_resource, root = record.scope_session;
+        if (!id || !root) return;
+        const result = movedTaskReceipt.restore(record);
+        return o.taskProjection(
+          result && result.id !== id ? [id, result.id] : [id],
+          [root],
+        );
+      },
     },
     params(p): Move {
       const target = object(p.destination);

@@ -7,6 +7,7 @@ import { ProjectAvatar } from "./ProjectChip.tsx";
 import { selection } from "./selection.ts";
 import { MetaRow } from "./MetaRow.tsx";
 import { TitleLabel } from "./TitleEditor.tsx";
+import { unsettled, type UnsettledPaint } from "./Unsettled.tsx";
 import "./SidebarRow.css" with { type: "text" };
 
 type Frame = {
@@ -14,6 +15,7 @@ type Frame = {
   class: string;
   ref?: (el: HTMLElement) => void;
   attributes?: Record<string, unknown>;
+  unsettled?: UnsettledPaint;
 };
 
 /** The selection surface borrows its layout from Tree, or flows in Timeline. */
@@ -21,6 +23,7 @@ export function SidebarFrame(
   props: { frame: Frame; children: Element },
 ): Element {
   const native = nativeAttributes(() => props.frame.attributes ?? {});
+  const paint = () => unsettled(props.frame.unsettled);
   return (
     <div
       ref={(element) => {
@@ -28,11 +31,15 @@ export function SidebarFrame(
         props.frame.ref?.(element);
       }}
       {...selection({
-        class: `otk-sidebar-frame ${props.frame.class}`,
+        class: `otk-sidebar-frame ${props.frame.class}${
+          paint() ? ` ${paint()!.class}` : ""
+        }`,
         kind: "current",
         selected: props.frame.selected,
       })}
       data-otk-selection="vertical"
+      aria-busy={paint()?.["aria-busy"]}
+      style={paint()?.style}
       data-otk-selection-mark="external"
       {...native.attributes}
     >

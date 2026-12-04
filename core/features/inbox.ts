@@ -258,6 +258,7 @@ export class InboxFeature implements FrameSource {
     return {
       ...entry,
       hierarchy: this.index.hierarchy.node(entry.id),
+      hierarchyRevision: this.index.hierarchy.revision,
     };
   }
   open(
@@ -274,6 +275,8 @@ export class InboxFeature implements FrameSource {
       views: this.#views,
       publications: this.#publication.publications,
       generation: () => this.#publication.generation,
+      taskRevision: () => this.#publication.taskRevision,
+      entityRevision: () => this.#publication.entityRevision,
       summaryRevision: () => this.#publication.summaryRevision,
       listedTasks: (view) => this.#listedTasks(view),
       directory: (view) => this.#directory(view),
@@ -304,6 +307,32 @@ export class InboxFeature implements FrameSource {
   #rankRetry: ReturnType<typeof setTimeout> | undefined;
   #rankRetryQueued = false;
   #tasks = new Map<string, TaskRecord>();
+  #taskProjection(
+    ids: readonly string[],
+    roots: readonly string[],
+  ): import("@otk/protocol").TaskProjectionReceipt {
+    const index = this.index.taskFamilies(roots);
+    const keys = new Set(ids.map((id) => entityKey("task", id)));
+    for (const id of roots) {
+      const directory = this.index.hierarchy.directory(id);
+      if (directory) {
+        keys.add(entityKey("task", taskEntityID("discovered", directory)));
+      }
+    }
+    return {
+      inbox: {
+        generation: this.#publication.generation,
+        revision: this.#publication.taskRevision,
+        tasks: ids.flatMap((id) => this.#tasks.get(id) ?? []),
+        entityRevision: this.#publication.entityRevision,
+        entities: [...keys].map((key) => ({
+          key,
+          value: this.states.get(key) ?? null,
+        })),
+      },
+      index,
+    };
+  }
   #templates: string[] = [];
   #closed = false;
   #discovered: string[] = [];
@@ -416,6 +445,7 @@ export class InboxFeature implements FrameSource {
     upserts: readonly EntityState[],
     removals: readonly string[],
   ): void {
+    this.#publication.entityRevision++;
     for (const value of upserts) {
       const key = entityKey(value.kind, value.id);
       if (
@@ -479,6 +509,7 @@ export class InboxFeature implements FrameSource {
       () => this.user,
       (directory, tx) => this.activate(directory, tx),
       requests,
+      (ids, roots) => this.#taskProjection(ids, roots),
     );
     this.supervision = new SessionSupervision((id) =>
       index.projectInstance(id)
@@ -725,6 +756,7 @@ export class InboxFeature implements FrameSource {
         }
       }),
       stores.tasks.listen((change) => {
+        this.#publication.taskRevision++;
         this.index.hierarchy.invalidate();
         const changedRoots = new Set<string>();
         for (const task of change.upsert) {
@@ -1249,8 +1281,16 @@ export class InboxFeature implements FrameSource {
       params: () => undefined,
       handler: () => s.projects.list(user()),
     });
-    const savedOrder = () => ({ revision: this.projectOrder.revision });
-    this.programs?.register(rpc, user, () => this.projectOrder.revision);
+    const savedOrder = () => {
+      const order = this.projectOrder.frame(user());
+      return { revision: order.revision, projection: { order } };
+    };
+    this.programs?.register(
+      rpc,
+      user,
+      () => this.projectOrder.revision,
+      () => this.projectOrder.frame(user()),
+    );
     rpc.register("projects.move", {
       execution: localResultExecution(
         (p: ProjectMove) => ({ resource: `project-order:${p.id}` }),
@@ -1416,6 +1456,7 @@ export class InboxFeature implements FrameSource {
     registerInboxTasks(rpc, s, user, strings, {
       index: this.index,
       tasks: this.#tasks,
+      taskProjection: (ids, roots) => this.#taskProjection(ids, roots),
       opened: this.#opened,
       directory: (view) => this.#directory(view),
     });

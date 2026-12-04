@@ -71,8 +71,9 @@ export function createTerminalPanel(
   rendererFactory = createTerminalRenderer,
   operations?: { target: FailureTarget; report: OperationReportPort },
   containerStatus?: () => ContainerTerminalStatus | undefined,
+  sharedTerminals?: SessionTerminals,
 ) {
-  const terminals = new SessionTerminals(
+  const terminals = sharedTerminals ?? new SessionTerminals(
     terminalSocketFor(connection),
     connection,
     sessionID,
@@ -82,9 +83,7 @@ export function createTerminalPanel(
   const store = factory({
     preparing: "",
     selection: "",
-    creating: false,
     containerTerminal: undefined as ContainerTerminalStatus | undefined,
-    closing: [] as string[],
     error: "" as FailureValue,
   });
   const panes = new Map<string, Pane>();
@@ -97,9 +96,9 @@ export function createTerminalPanel(
   let alive = true,
     started = false,
     wasLoading = false,
+    wasCreating = false,
     intent: { id: string; focus: boolean } | undefined,
-    observed: string | undefined,
-    creating: Promise<void> | undefined;
+    observed: string | undefined;
   const fail = (
     cause: unknown,
     actionLabel: string,
@@ -131,7 +130,7 @@ export function createTerminalPanel(
   const drain = () => {
     if (
       !alive || !started || !box?.runs.waiting || box.mode === "closed" ||
-      box.unavailable || creating ||
+      box.unavailable || terminals.state.creating ||
       terminals.state.read.tag === "loading" ||
       terminals.state.read.tag === "failed"
     ) return;
@@ -240,8 +239,10 @@ export function createTerminalPanel(
   };
   const select = (id: string) => prepare(id, true);
   const unlisten = terminals.subscribe(() => {
-    const { read } = terminals.state;
+    const { read, creating } = terminals.state;
     const loading = read.tag === "loading";
+    const createEnded = wasCreating && !creating;
+    wasCreating = !!creating;
     if (read.tag === "ready" || read.tag === "empty") {
       box?.runs.present(
         terminals.state.list.filter((item) => item.status === "running").map((
@@ -281,7 +282,12 @@ export function createTerminalPanel(
         box.markUnavailable(undefined);
       }
     }
-    drain();
+    // A rejected create leaves the same list. Its result publishes refusal
+    // before another queued Run can request a fresh shell.
+    if (
+      !createEnded ||
+      terminals.state.list.some((row) => row.status === "running")
+    ) drain();
   });
   const stopRuns = box?.subscribe(drain);
   const stopTheme = theme.subscribe(() => {
@@ -293,28 +299,21 @@ export function createTerminalPanel(
     focus: boolean,
     target: TerminalTarget = "host",
   ): Promise<void> => {
-    if (creating) return creating;
     store.update((state) => {
-      state.creating = true;
       state.error = "";
     });
-    creating = Promise.resolve().then(() => terminals.create(80, 24, target))
+    return terminals.create(80, 24, target)
       .then(
         (info) => {
-          if (alive) prepare(info.id, focus);
+          if (alive && info && terminals.state.selected === info.id) {
+            prepare(info.id, focus);
+          }
         },
       ).catch((cause) => {
         fail(cause, "Creating terminal");
       }).finally(() => {
-        creating = undefined;
-        if (alive) {
-          store.update((state) => {
-            state.creating = false;
-          });
-          drain();
-        }
+        if (alive) drain();
       });
-    return creating;
   };
   const pendingRun = () => box?.runs.pending;
   const readyForRun = (id?: string) =>
@@ -341,7 +340,13 @@ export function createTerminalPanel(
   };
   return {
     terminals,
-    state: store.state,
+    get state() {
+      return {
+        ...store.state,
+        creating: !!terminals.state.creating,
+        closing: terminals.state.closing,
+      };
+    },
     title,
     select,
     create: (focus = true) => create(focus),
@@ -373,11 +378,15 @@ export function createTerminalPanel(
       if (info) return this.close(info.id, published);
     },
     async start() {
+      const recovering = terminals.recover();
       await terminals.refresh();
       if (!alive) return;
       started = true;
       if (terminals.state.read.tag === "failed") return;
-      if (terminals.state.read.tag === "empty") {
+      if (
+        terminals.state.read.tag === "empty" && !recovering &&
+        !terminals.state.creating
+      ) {
         await create(false);
       }
       drain();
@@ -430,32 +439,16 @@ export function createTerminalPanel(
       };
     },
     async close(id: string, published?: () => void) {
-      if (store.state.closing.includes(id)) return;
+      if (terminals.state.closing.includes(id)) return;
       store.update((state) => {
-        state.closing.push(id);
         state.error = "";
       });
-      let finished = false;
-      function finish() {
-        if (finished) return;
-        finished = true;
-        if (alive) {
-          store.update((state) => {
-            state.closing = state.closing.filter((key) => key !== id);
-          });
-        }
-      }
       try {
-        await terminals.close(id, () => {
-          finish();
-          published?.();
-        });
+        await terminals.close(id, published);
       } catch (cause) {
         const error = fail(cause, "Closing terminal", undefined, !published);
         // Controls get the same failure, but only their consumer reports it.
         if (published) throw error ?? cause;
-      } finally {
-        finish();
       }
     },
     addSelection() {
@@ -472,7 +465,7 @@ export function createTerminalPanel(
       if (stopContainerStatus) stopContainerStatus();
       stopRuns?.();
       stopTheme();
-      terminals.dispose();
+      if (!sharedTerminals) terminals.dispose();
       for (const pane of panes.values()) {
         pane.alive = false;
         pane.detachRun?.();

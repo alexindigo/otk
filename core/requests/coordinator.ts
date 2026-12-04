@@ -52,7 +52,13 @@ interface Entry {
   controller: AbortController;
   recipients: Map<RequestRecipient, RequestRef>;
   bytes: number;
-  result?: { value: unknown; bytes: number };
+  result?: {
+    outcome: Extract<
+      Extract<RequestEvent, { t: "request.result" }>["outcome"],
+      { ok: true }
+    >;
+    bytes: number;
+  };
   work?: Promise<void>;
   timer?: ReturnType<typeof setTimeout>;
   turn?: { ready: Promise<void>; release(): void };
@@ -467,7 +473,7 @@ export class RequestCoordinator {
           t: "request.result",
           ref,
           seq: record.seq,
-          outcome: { ok: true, result: entry.result.value },
+          outcome: entry.result.outcome,
         });
       } else if (!terminal(record)) {
         recipient.send({
@@ -1142,7 +1148,13 @@ export class RequestCoordinator {
         ...(receipt ? this.#receipt(receipt) : {}),
       });
     }
-    const size = bytes(result);
+    const taskProjection = entry.policy.taskProjection?.(entry.record);
+    const outcome = {
+      ok: true as const,
+      result,
+      ...(taskProjection && { taskProjection }),
+    };
+    const size = bytes(result) + (taskProjection ? bytes(taskProjection) : 0);
     this.#dropResult(entry);
     if (size <= this.options.policy.resultbytes) {
       for (const other of this.#entries.values()) {
@@ -1150,14 +1162,14 @@ export class RequestCoordinator {
         this.#dropResult(other);
         this.#retire(other);
       }
-      entry.result = { value: result, bytes: size };
+      entry.result = { outcome, bytes: size };
       this.#resultBytes += size;
     }
     this.#emit(entry, {
       t: "request.result",
       ref: entry.ref,
       seq: entry.record.seq,
-      outcome: { ok: true, result },
+      outcome,
     });
   }
   #retire(entry: Entry): void {

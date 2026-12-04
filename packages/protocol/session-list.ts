@@ -88,6 +88,7 @@ export type SessionListRow =
     group: string;
     title: string;
     id: string;
+    unsettled?: true;
     depth: number;
     parentID?: string;
     position: number;

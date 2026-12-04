@@ -105,6 +105,7 @@ export interface ProjectRow extends ProjectProjectionRow {
   label: string;
   otkProjectID?: string;
   program?: ReturnType<ServerResources["projects"]>[number]["program"];
+  unsettled?: boolean;
 }
 export default function ProjectInbox<T extends ProjectRow>(props: {
   disclosure: Disclosures;
@@ -574,27 +575,28 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     );
   let picker: ListPickerControl | undefined;
   const pickerLabel = "Move to program";
-  const assign = async (
+  const assign = (
     row: Assignable,
     id: string | null,
     position?: ProjectMoveTarget,
   ) => {
-    if (!props.mutateProgram) return;
+    if (!props.mutateProgram) return Promise.resolve();
     orderStatus.begin();
-    await props.mutateProgram(row.sidecarId, "programs.assign", {
+    return props.mutateProgram(row.sidecarId, "programs.assign", {
       project: row.otkProjectID,
       program: id,
       ...position,
+    }).then(() => {
+      const label = id
+        ? getProgram({ sidecarId: row.sidecarId, id })?.name
+        : OTHER_PROGRAM;
+      if (label) {
+        orderStatus.assigned(
+          row.displayName ?? checkoutLabel(row.directory, row.summary),
+          label,
+        );
+      }
     });
-    const label = id
-      ? getProgram({ sidecarId: row.sidecarId, id })?.name
-      : OTHER_PROGRAM;
-    if (label) {
-      orderStatus.assigned(
-        row.displayName ?? checkoutLabel(row.directory, row.summary),
-        label,
-      );
-    }
   };
   ownedCommand<ProjectSelection>(ports, {
     id: "project.moveToProgram",
@@ -1071,7 +1073,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
       programEditor.state.editing?.sidecarId === sidecarId &&
       programEditor.state.editing?.id === program;
     const editable = () =>
-      program !== OTHER_PROGRAM_ID && !!props.mutateProgram && !collapsed();
+      program !== OTHER_PROGRAM_ID && !program.startsWith("pending:") &&
+      !!props.mutateProgram && !collapsed();
     onCleanup(() => {
       programHeadings.delete(key);
       programButtons.delete(key);
@@ -1103,6 +1106,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           status={state()}
           light={() => <StatusLight state={state()} />}
           auto={section.value.auto}
+          unsettled={props.programs?.(sidecarId).unsettledProgram?.(program)
+            ? {
+              settled: "var(--otk-fg-2)",
+              requested: "var(--otk-fg)",
+            }
+            : undefined}
           ref={(element) => {
             programHeadings.set(key, element);
             if (program !== OTHER_PROGRAM_ID) contextTarget(context)(element);
@@ -1345,6 +1354,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                     project().depth ? " is-subproject" : ""
                   }`,
                   selected: selected(),
+                  unsettled: project().unsettled
+                    ? {
+                      settled: "var(--otk-fg-2)",
+                      requested: "var(--otk-fg)",
+                    }
+                    : undefined,
                   attributes: {
                     "data-project": project().directory,
                     "data-server": project().sidecarId,
@@ -1733,16 +1748,17 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             );
           }
         }}
-        onCreate={async (name) => {
+        onCreate={(name) => {
           const row = pickerRow();
-          if (!row || !props.mutateProgram) return;
-          await props.mutateProgram(row.sidecarId, "programs.create", {
+          if (!row || !props.mutateProgram) return Promise.resolve();
+          return props.mutateProgram(row.sidecarId, "programs.create", {
             name,
             projects: [row.otkProjectID],
-          });
-          orderStatus.assigned(
-            row.displayName ?? checkoutLabel(row.directory, row.summary),
-            name,
+          }).then(() =>
+            orderStatus.assigned(
+              row.displayName ?? checkoutLabel(row.directory, row.summary),
+              name,
+            )
           );
         }}
       />

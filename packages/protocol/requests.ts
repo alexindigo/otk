@@ -129,7 +129,13 @@ export type RequestEvent<R = unknown> =
     t: "request.result";
     ref: RequestRef;
     seq: number;
-    outcome: { ok: true; result: R } | { ok: false; error: PublicFailure };
+    outcome:
+      | {
+        ok: true;
+        result: R;
+        taskProjection?: import("./inbox.ts").TaskProjectionReceipt;
+      }
+      | { ok: false; error: PublicFailure };
   }
   | { t: "request.rejected"; ref: RequestRef; error: PublicFailure };
 export type RequestControl =

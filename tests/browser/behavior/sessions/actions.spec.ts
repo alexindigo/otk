@@ -43,7 +43,22 @@ for (const placement of ["discovered", "assigned", "closed"] as const) {
       await state.product("tasks.close", { id: task!.id });
       await expect(page.locator(`[data-tab="${task!.id}"]`)).toHaveCount(0);
     }
-    await sessionContext(page, `[data-session="${source.id}"]`, "session.fork");
+    frames.hold((frame, request) =>
+      frame.t === "request.result" && request?.method === "session.fork"
+    );
+    try {
+      await sessionContext(
+        page,
+        `[data-session="${source.id}"]`,
+        "session.fork",
+      );
+      await expect(
+        page.locator(`.otk-session-row[data-session="${source.id}"]`).first(),
+      ).toHaveAttribute("aria-busy", "true");
+      await expect.poll(() => frames.held.length).toBe(1);
+    } finally {
+      frames.release();
+    }
     await expect(page).toHaveURL(/#\/local\//);
     await expect(page).not.toHaveURL(new RegExp(`${source.id}$`));
     const forkID = new URL(page.url()).hash.split("/").at(-1)!;
