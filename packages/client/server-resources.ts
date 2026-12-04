@@ -152,6 +152,11 @@ export interface ServerResources {
   ): string;
   sidecars: ClientSidecars;
   inbox(id: string): InboxModel;
+  visibleCommands?():
+    | import("./catalog-resource.ts").CatalogOwner<
+      import("@otk/protocol").CommandOption[]
+    >
+    | undefined;
   directoryCatalog(
     id: string,
     directory: string,
@@ -1312,6 +1317,7 @@ export function createServerResources(o: {
     projectDirectory: (sidecar, directory, repoID) =>
       projectOwner(sidecar).resolve(directory, repoID),
     inbox,
+    visibleCommands: catalogs.visibleCommands,
     fileFacts,
     directoryCatalog: (id, directory, sessionID) => {
       live();

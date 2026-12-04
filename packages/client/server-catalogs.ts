@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type CapabilityName,
+  type CommandOption,
   createCatalogCodecs,
   LEGACY_CATALOG_INSTANCE,
   type ServerFrame,
@@ -11,6 +12,7 @@ import type { ProjectSelection } from "./project-navigation.ts";
 import type { Selection } from "./session.ts";
 import type { SidecarState } from "./sidecars.ts";
 import type { StateFactory } from "./state.ts";
+import type { CatalogOwner } from "./catalog-resource.ts";
 import { instance } from "./harnesses.ts";
 import {
   type ClientDirectoryCatalogs,
@@ -38,6 +40,11 @@ export function createServerCatalogs(o: {
   selection(): Selection | undefined;
 }) {
   const { factory, server, catalogTarget, declares } = o;
+  const visibleRevision = factory({ value: 0 });
+  const notifyVisible = () =>
+    visibleRevision.update((r) => {
+      r.value++;
+    });
   const catalogs = new Map<string, Map<string, ClientDirectoryCatalogs>>();
   const frecencies = new Map<
     string,
@@ -47,6 +54,7 @@ export function createServerCatalogs(o: {
     key: string;
     directory: DirectoryCatalogLease;
     frecency: FrecencyCatalogLease;
+    commands: CatalogOwner<CommandOption[]>;
     stopReady?: () => void;
   } | undefined;
   const directoryOwner = (id: string, target: string) => {
@@ -66,7 +74,8 @@ export function createServerCatalogs(o: {
           const capabilities = value?.roster
             ? instance(value.roster, target || undefined)?.capabilities
             : value?.capabilities;
-          return capabilities?.includes(kind) ?? false;
+          return capabilities?.some((capability) => capability === kind) ??
+            false;
         },
         watch: (directory) =>
           o.connection(id).rpc.start("catalogs.watch", {
@@ -129,11 +138,13 @@ export function createServerCatalogs(o: {
     visibleCatalog?.frecency.release();
     visibleCatalog = undefined;
     if (project && key !== undefined && target !== undefined) {
+      const directory = directoryOwner(project.sidecarId, target).acquire(
+        project.directory,
+      );
       visibleCatalog = {
         key,
-        directory: directoryOwner(project.sidecarId, target).acquire(
-          project.directory,
-        ),
+        directory,
+        commands: directory.view("commands"),
         frecency: frecencyOwner(project.sidecarId).acquire(project.directory),
       };
       const lease = visibleCatalog.directory;
@@ -149,11 +160,16 @@ export function createServerCatalogs(o: {
       );
       if (stopReady) visibleCatalog.stopReady = stopReady;
     }
+    notifyVisible();
   };
   return {
     directoryOwner,
     frecencyOwner,
     bindVisibleCatalog,
+    visibleCommands() {
+      void visibleRevision.state.value;
+      return visibleCatalog?.commands;
+    },
     receive(id: string, frame: ServerFrame) {
       const partition = catalogs.get(id);
       if (frame.t === "welcome") {
@@ -180,6 +196,7 @@ export function createServerCatalogs(o: {
       visibleCatalog?.directory.release();
       visibleCatalog?.frecency.release();
       visibleCatalog = undefined;
+      notifyVisible();
     },
     stop() {
       for (const partition of catalogs.values()) {

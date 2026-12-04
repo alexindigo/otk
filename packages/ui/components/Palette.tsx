@@ -4,12 +4,18 @@ import { tooltip } from "./tooltip.ts";
 import "./Palette.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import PaneState from "./PaneState.tsx";
+import FeedbackStatus from "./FeedbackStatus.tsx";
+import { type CatalogOwner, catalogReadFeedback } from "@otk/client";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { useCommandPorts } from "../keyboard/context.tsx";
 export default function Palette(
-  props: { onClose(): void },
+  props: {
+    onClose(): void;
+    catalog?(): CatalogOwner<unknown> | undefined;
+    report?(cause: unknown): void;
+  },
 ): import("solid-js").Element {
   const ports = useCommandPorts();
   const { commands } = ports;
@@ -28,6 +34,8 @@ export default function Palette(
     revision();
     return commands.availableCommands();
   });
+  const status = () =>
+    catalogReadFeedback(props.catalog?.(), "commands", props.report);
   // Search existing rows; changing the query does not recheck availability.
   const rows = createMemo(() => {
     const term = query().toLowerCase();
@@ -94,7 +102,10 @@ export default function Palette(
           )}
         </For>
       </ScrollRegion>
-      <Show when={!rows().length}>
+      <Show when={status()}>
+        {(value) => <FeedbackStatus feedback={value()} compact />}
+      </Show>
+      <Show when={!rows().length && !status()}>
         <PaneState message="No matching commands." />
       </Show>
     </>
