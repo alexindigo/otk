@@ -151,7 +151,6 @@
   align-items: center;
   block-size: 0;
   padding-inline-start: var(--tree-indent);
-  pointer-events: none;
   position: relative;
   z-index: 1;
 }
