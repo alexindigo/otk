@@ -123,6 +123,7 @@ export const profiles = {
   "transport-reconnect": "v1",
   "transport-parked-send": "v1",
   "transport-bootstrap": "v1",
+  "held-native-lanes": "v1",
   "transport-errors-http": "v1",
   "transport-errors-late": "v1",
   "transport-enrichment": "v1",
@@ -247,6 +248,8 @@ export interface Commands {
       | "question-answered-native"
       | "delayed-native-read"
       | "delayed-native-agents"
+      | "native-inventory"
+      | "native-digest"
       | "delivery-helpers"
       | "foreign-helper-project"
       | "header-shells"
@@ -510,6 +513,8 @@ export function request(value: unknown): ControlRequest {
           "question-answered-native",
           "delayed-native-read",
           "delayed-native-agents",
+          "native-inventory",
+          "native-digest",
         ]
           .includes(
             String(p.target),
