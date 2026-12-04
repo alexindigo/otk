@@ -31,6 +31,7 @@ export interface OutboxFrame {
   t: "session.outbox";
   sessionID: string | null;
   items: OutboxItem[];
+  settled?: readonly { messageID: string; state: "forwarded" | "recalled" }[];
 }
 export interface OutboxWriteReceipt {
   messageID: string;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type OutboxItem,
+  type OutboxWriteReceipt,
   type PromptDelivery,
   type PromptInput,
   type PublicFailure,
@@ -12,7 +14,7 @@ import { createState, type StateFactory } from "./state.ts";
 import type { TranscriptOwner } from "./transcript.ts";
 import type { Selection } from "./session.ts";
 import { RequestFailure } from "./failures.ts";
-import type { PendingSend } from "./pending-send.ts";
+import { pendingMessage, type PendingSend } from "./pending-send.ts";
 import { refusedSend, type SendOutcome } from "./send-outcome.ts";
 import type { ClientIntent, Operation } from "./requests.ts";
 import type { DraftRecovery } from "./drafts.ts";
@@ -38,11 +40,13 @@ export interface SendPresentation {
   readonly phase: Phase;
   readonly label?: string;
   readonly recall?: () => void;
+  readonly sendAgain?: () => void;
   readonly recalling?: boolean;
 }
 export type SendNotice = Feedback & { secondaryAction?: Feedback["action"] };
 type Notice = (id: string, feedback?: SendNotice) => void;
 export interface SendCustody {
+  admittedByServer?(): void;
   admit?(messageID: string, check: () => void, intent?: ClientIntent): void;
   outcome(value: SendOutcome): boolean | void;
   recovery?(): DraftRecovery | undefined;
@@ -53,9 +57,13 @@ export interface SendDispatch {
     operation: Operation<SubmissionReceipt | null>,
   ): Promise<SubmissionReceipt | null>;
 }
-type Action = (dispatch: SendDispatch) => Promise<SubmissionReceipt | null>;
+export type SubmissionResult = SubmissionReceipt | {
+  outbox: OutboxWriteReceipt;
+} | null;
+type Action = (dispatch: SendDispatch) => Promise<SubmissionResult>;
 const waitForIdle = Symbol("wait for native idle");
 export interface QueueAdmission {
+  readonly server?: true;
   readonly prompt: PromptInput;
   /** Current facts, not the selected tab or any later editable input. */
   ready(): "wait" | "runnable" | "steer" | "unknown" | "unavailable";
@@ -71,6 +79,7 @@ export interface DeliveryReceipt {
   entry?: boolean;
 }
 export interface SavedSend {
+  awaitingOutbox?: true;
   id: string;
   messageID?: string;
   entry?: PendingSend;
@@ -108,6 +117,10 @@ type Withdrawal = {
   restored?: true;
 };
 export interface SessionDelivery {
+  outbox(
+    items: readonly OutboxItem[],
+    settled?: import("@otk/protocol").OutboxFrame["settled"],
+  ): void;
   readonly state: {
     receipts: readonly DeliveryReceipt[];
     follow: number;
@@ -148,6 +161,8 @@ export function createSessionDelivery(input: {
   title(): string | undefined;
   transcript(): TranscriptOwner | undefined;
   withdraw?(messageID: string): Promise<WithdrawReceipt>;
+  recallOutbox?(messageID: string): Promise<boolean>;
+  retryOutbox?(messageID: string): Promise<boolean>;
   interruptLateStart?(): void;
   committed?(message: UserMessage): void;
   notice?: Notice;
@@ -161,6 +176,8 @@ export function createSessionDelivery(input: {
   };
 }): SessionDelivery {
   const records = new Map<string, Record>();
+  const serverRows = new Map<string, OutboxItem>();
+  const recalling = new Set<string>();
   const binding = (input.factory ?? createState)({ revision: 0 });
   const changed = () => binding.update((value) => value.revision++);
   const clock = input.clock ?? {
@@ -175,6 +192,17 @@ export function createSessionDelivery(input: {
 
   const current = (record: Record) =>
     !stopped && records.get(record.id) === record;
+  const serverEntry = (row: OutboxItem): PendingSend => ({
+    intent: transcript?.projection.entry(row.messageID)?.send?.intent ?? {
+      key: row.messageID,
+      clientID: "outbox",
+    },
+    phase: "pending",
+    message: {
+      ...pendingMessage(row.messageID, input.target.sessionID, row.parts),
+      time: { created: row.createdAt },
+    },
+  });
   const disconnectObservation = (record: Record) => {
     if (record.timer !== undefined) clock.clear(record.timer);
     record.timer = undefined;
@@ -446,7 +474,7 @@ export function createSessionDelivery(input: {
     for (const record of records.values()) {
       if (record.phase === "withdrawn") continue;
       const message = nativePrompt(record);
-      if (message) confirm(record, message);
+      if (message && !record.awaitingOutbox) confirm(record, message);
       if (record.phase === "started" && input.working?.()) {
         record.busyWitness = true;
       }
@@ -467,6 +495,11 @@ export function createSessionDelivery(input: {
     if (next !== transcript) {
       releaseTranscript?.();
       transcript = next;
+      for (const row of serverRows.values()) {
+        if (!next?.projection.committed(row.messageID)) {
+          next?.send?.(serverEntry(row));
+        }
+      }
       for (const record of records.values()) {
         if (
           record.entry && record.phase !== "withdrawn" &&
@@ -490,6 +523,7 @@ export function createSessionDelivery(input: {
   const blocks = (record: Record) =>
     !terminal(record) && (record.phase !== "started" || !settledTurn(record));
   const eligibility = (record: Record): ReturnType<QueueAdmission["ready"]> => {
+    if (record.awaitingOutbox) return "runnable";
     const ready = record.queue?.ready() ?? "runnable";
     if (ready === "unavailable") return ready;
     if (ready === "wait" || ready === "unknown" && record.phase === "queued") {
@@ -549,6 +583,12 @@ export function createSessionDelivery(input: {
         throw new Error("The send is no longer pending.");
       }
       if (record.forwarded) return;
+      if (record.awaitingOutbox) {
+        record.intent = intent ?? record.entry?.intent;
+        record.phase = "dispatching";
+        changed();
+        return;
+      }
       const ready = record.queue?.ready();
       if (ready === "unavailable") {
         interruptedBeforeDispatch(record, "The session is unavailable.");
@@ -583,6 +623,28 @@ export function createSessionDelivery(input: {
       try {
         const result = await action(dispatch);
         record.exchangeFinished = true;
+        if (result && "outbox" in result) {
+          if (!current(record) || terminal(record)) return;
+          if (record.messageID !== result.outbox.messageID) {
+            throw new Error(
+              "The server returned a receipt for a different prompt.",
+            );
+          }
+          disconnectObservation(record);
+          const id = result.outbox.messageID;
+          record.custody?.admittedByServer?.();
+          record.custody?.outcome({ kind: "started", messageID: id });
+          record.custody = undefined;
+          record.awaitingOutbox = undefined;
+          record.prompt = undefined;
+          record.queue = undefined;
+          record.forwarded = true;
+          record.phase = "dispatching";
+          record.done.resolve({ kind: "accepted", messageID: id });
+          changed();
+          inspect();
+          return;
+        }
         record.result = result;
         if (!current(record) || terminal(record)) return;
         if (result && result.state !== "unconfirmed" && !record.entry) {
@@ -878,13 +940,17 @@ export function createSessionDelivery(input: {
           forwarded: false,
           attempted: false,
           prompt: queue?.prompt,
+          awaitingOutbox: queue?.server,
           mode: queue?.prompt.delivery === "steer" ? "steer" : undefined,
         },
         custody,
         action,
         queue,
       );
-      if (queue && eligibility(record) === "wait" && record.messageID) {
+      if (
+        queue && !queue.server && eligibility(record) === "wait" &&
+        record.messageID
+      ) {
         try {
           take(record);
           record.phase = "queued";
@@ -907,17 +973,50 @@ export function createSessionDelivery(input: {
       const record = [...records.values()].find((r) =>
         r.messageID === messageID
       );
+      const row = serverRows.get(messageID);
+      if (row && !record?.awaitingOutbox) {
+        const recallable = row.state === "queued" || row.state === "rejected" ||
+          row.notConfirmed;
+        const action = (run: (messageID: string) => Promise<boolean>) => () => {
+          if (recalling.has(messageID) || serverRows.get(messageID) !== row) {
+            return;
+          }
+          recalling.add(messageID);
+          changed();
+          void run(messageID).catch((cause) => {
+            input.reportOperation?.(operationFailure(cause));
+          }).finally(() => {
+            recalling.delete(messageID);
+            changed();
+          });
+        };
+        return {
+          phase: row.state === "rejected" ? "failed" : "queued",
+          label: row.state === "queued"
+            ? "Queued"
+            : row.state === "forwarding"
+            ? row.intent === "steer" ? "Steering" : "Sending"
+            : row.state === "rejected"
+            ? `Not sent: ${row.reason ?? "Rejected before delivery"}`
+            : row.notConfirmed
+            ? "Not confirmed"
+            : "Checking whether this was sent",
+          recalling: recalling.has(messageID),
+          ...(recallable && input.recallOutbox
+            ? { recall: action(input.recallOutbox) }
+            : {}),
+          ...(row.notConfirmed && input.retryOutbox
+            ? { sendAgain: action(input.retryOutbox) }
+            : {}),
+        };
+      }
       if (!record || record.phase === "withdrawn") return;
       const recallable = record.phase === "queued" && !record.forwarded &&
         !!record.custody;
       return {
         phase: record.phase,
         label: record.phase === "queued"
-          ? !record.forwarded || record.mode !== "steer"
-            ? "Queued"
-            : record.queue?.prompt.delivery === "steer"
-            ? "Steering"
-            : "Sending"
+          ? !record.forwarded || record.mode !== "steer" ? "Queued" : "Steering"
           : record.phase === "preparing" || record.phase === "dispatching"
           ? "Sending"
           : record.phase === "failed"
@@ -937,6 +1036,37 @@ export function createSessionDelivery(input: {
           }
           : {}),
       };
+    },
+    outbox(items, settled) {
+      bind();
+      const ids = new Set(items.map((item) => item.messageID));
+      for (const id of serverRows.keys()) {
+        if (ids.has(id)) continue;
+        serverRows.delete(id);
+        const record = [...records.values()].find((record) =>
+          record.messageID === id
+        );
+        if (
+          !record?.awaitingOutbox &&
+          settled?.some((row) =>
+            row.messageID === id && row.state === "recalled"
+          )
+        ) {
+          if (record && !transcript?.projection.committed(id)) {
+            records.delete(record.id);
+          }
+          transcript?.cancelSend?.(id);
+        } else if (!record) {
+          transcript?.cancelSend?.(id);
+        }
+      }
+      for (const item of items) {
+        serverRows.set(item.messageID, item);
+        if (!transcript?.projection.committed(item.messageID)) {
+          transcript?.send?.(serverEntry(item));
+        }
+      }
+      changed();
     },
     ownsFailure(diagnosticID) {
       void binding.state.revision;
@@ -1011,18 +1141,22 @@ export function createSessionDelivery(input: {
       [...records.values()].flatMap((r) =>
         // A definite outcome has already settled draft custody. Keep its
         // live notice, never a send to restore or a notification to replay.
-        r.phase === "started" || terminal(r) ? [] : [{
-          id: r.id,
-          messageID: r.messageID,
-          entry: r.entry,
-          prompt: r.prompt,
-          forwarded: r.forwarded,
-          attempted: r.attempted,
-          phase: r.phase,
-          mode: r.mode,
-          intent: r.intent,
-          failure: r.failure,
-        }]
+        r.phase === "started" || terminal(r) ||
+          r.forwarded && serverRows.has(r.messageID ?? "")
+          ? []
+          : [{
+            id: r.id,
+            messageID: r.messageID,
+            entry: r.entry,
+            prompt: r.prompt,
+            awaitingOutbox: r.awaitingOutbox,
+            forwarded: r.forwarded,
+            attempted: r.attempted,
+            phase: r.phase,
+            mode: r.mode,
+            intent: r.intent,
+            failure: r.failure,
+          }]
       ),
     presented() {
       bind();
@@ -1038,7 +1172,8 @@ export function createSessionDelivery(input: {
       bind();
       return Promise.all(
         [...records.values()].filter((r) =>
-          r.messageID && !terminal(r) && r.phase !== "started"
+          r.messageID && !r.awaitingOutbox && !serverRows.has(r.messageID) &&
+          !terminal(r) && r.phase !== "started"
         ).map((r) => withdrawOne(r, false)),
       );
     },

@@ -109,7 +109,9 @@ export class PromptDeliveryOutbox implements FrameSource {
   readonly #store: PromptOutbox;
   readonly #stop = new AbortController();
   readonly #sessions = new Set<string>();
-  readonly #listeners = new Set<(sessionID: string) => void>();
+  readonly #listeners = new Set<
+    (sessionID: string, settled?: OutboxFrame["settled"]) => void
+  >();
   readonly #runs = new Map<string, boolean>();
   readonly #absent = new Set<string>();
   readonly #connections = new Map<string, HarnessState>();
@@ -162,8 +164,10 @@ export class PromptDeliveryOutbox implements FrameSource {
     return {
       snapshot: () => this.frame(view().selected ?? null),
       listen: (listener) => {
-        const send = (id: string) => {
-          if (id === view().selected) listener(this.frame(id));
+        const send = (id: string, settled?: OutboxFrame["settled"]) => {
+          if (id === view().selected) {
+            listener({ ...this.frame(id), ...(settled ? { settled } : {}) });
+          }
         };
         this.#listeners.add(send);
         return () => this.#listeners.delete(send);
@@ -261,17 +265,49 @@ export class PromptDeliveryOutbox implements FrameSource {
         return row && this.#recallable(row) ? unpack(row) : null;
       },
     });
+    rpc.register("session.outbox.stopped", {
+      legacyCapability: "prompt",
+      params: (p) => ({ sessionID: sessionID(p)! }),
+      execution: readExecution(({ sessionID }) => ({ sessionID })),
+      handler: (_, { sessionID }) =>
+        this.#store.active(sessionID)
+          .filter((row) => row.state === "rejected")
+          .map(({ messageID }) => messageID),
+    });
     rpc.register("session.outbox.recall", {
       legacyCapability: "prompt",
-      params: identity,
+      params: (p) => {
+        const target = identity(p);
+        if (p.additional !== undefined && !Array.isArray(p.additional)) {
+          throw new HarnessError("params", "Invalid recall identities");
+        }
+        const additional = (p.additional ?? []).map((messageID: unknown) =>
+          identity({ sessionID: target.sessionID, messageID }).messageID
+        );
+        return {
+          ...target,
+          messages: [...new Set([target.messageID, ...additional])],
+        };
+      },
       execution: localExecution(scope, recalled),
       handler: (ctx, target) =>
         localWrite(ctx, (tx) => {
-          const row = this.#entry(target);
-          const changed = !!row && this.#recallable(row) &&
-            this.#store.recall(target.sessionID, target.messageID, tx);
-          if (changed) this.#after(tx, target.sessionID);
-          return { recalled: changed };
+          const rows = this.#store.active(target.sessionID).filter((row) =>
+            target.messages.includes(row.messageID)
+          );
+          if (
+            rows.length !== target.messages.length ||
+            rows.some((row) => !this.#recallable(row))
+          ) return { recalled: false };
+          for (const row of rows) {
+            this.#store.recall(target.sessionID, row.messageID, tx);
+          }
+          this.#after(
+            tx,
+            target.sessionID,
+            rows.map(({ messageID }) => ({ messageID, state: "recalled" })),
+          );
+          return { recalled: true };
         }, recalled),
     });
     rpc.register("session.outbox.retry", {
@@ -295,6 +331,25 @@ export class PromptDeliveryOutbox implements FrameSource {
     });
     if (db.availability.status().degraded) this.storageRecovered();
   }
+  /** Retire dispatch eligibility before the native abort can publish idle.
+   * Leave the input available for the normal durable Recall handoff. */
+  stopPending(id: string): void {
+    this.#store.db.write((tx) => {
+      for (const row of this.#store.active(id)) {
+        if (row.state === "queued") {
+          this.#store.change(
+            id,
+            row.messageID,
+            "queued",
+            "rejected",
+            tx,
+            "Stopped before it started.",
+          );
+        }
+      }
+      this.#after(tx, id);
+    });
+  }
   #entry(target: OutboxID): OutboxRecord | undefined {
     return this.#store.active(target.sessionID).find((row) =>
       row.messageID === target.messageID
@@ -310,17 +365,17 @@ export class PromptDeliveryOutbox implements FrameSource {
         "connected" &&
       idle(this.index.getMetadata(id));
   }
-  #after(tx: StoreWrite, id: string): void {
+  #after(tx: StoreWrite, id: string, settled?: OutboxFrame["settled"]): void {
     this.#store.db.afterCommit(tx, () => {
-      this.#publish(id);
+      this.#publish(id, settled);
       this.#pulse(id);
     });
   }
-  #publish(id: string): void {
+  #publish(id: string, settled?: OutboxFrame["settled"]): void {
     if (this.#stop.signal.aborted) return;
     if (this.#store.active(id).length) this.#sessions.add(id);
     else this.#sessions.delete(id);
-    for (const listener of this.#listeners) listener(id);
+    for (const listener of this.#listeners) listener(id, settled);
   }
   #change(
     row: OutboxRecord,
@@ -337,7 +392,12 @@ export class PromptDeliveryOutbox implements FrameSource {
     );
     if (changed) {
       this.#absent.delete(row.messageID);
-      this.#publish(row.sessionID);
+      this.#publish(
+        row.sessionID,
+        to === "forwarded"
+          ? [{ messageID: row.messageID, state: to }]
+          : undefined,
+      );
     }
     return changed;
   }

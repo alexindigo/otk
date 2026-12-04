@@ -53,6 +53,10 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     presentation: "feature-owned",
   },
   "session.outbox.input": { kind: "read", pending: "Loading queued input" },
+  "session.outbox.stopped": {
+    kind: "read",
+    pending: "Loading stopped prompts",
+  },
   "session.shell": { kind: "mutation", pending: "Running command" },
   "shell.terminate": { kind: "mutation", pending: "Terminating shell" },
   "session.command": { kind: "mutation", pending: "Running command" },
@@ -345,7 +349,7 @@ export interface RpcMethods
     result: import("./prompt-outbox.ts").OutboxWriteReceipt;
   };
   "session.outbox.recall": {
-    params: import("./prompt-outbox.ts").OutboxID;
+    params: import("./prompt-outbox.ts").OutboxID & { additional?: string[] };
     result: { recalled: boolean };
   };
   "session.outbox.retry": {
@@ -356,6 +360,7 @@ export interface RpcMethods
     params: import("./prompt-outbox.ts").OutboxID;
     result: import("./prompt-outbox.ts").OutboxPrompt | null;
   };
+  "session.outbox.stopped": { params: { sessionID: string }; result: string[] };
   "session.shell": { params: ShellInput; result: SubmissionReceipt };
   "shell.terminate": {
     params: { sessionID: string; shellID: string };
@@ -405,7 +410,10 @@ export interface RpcMethods
     params: { sessionID: string; path: string };
     result: null;
   };
-  "session.abort": { params: { sessionID: string }; result: null };
+  "session.abort": {
+    params: { sessionID: string; recoverOutbox?: true };
+    result: null;
+  };
   "session.withdraw": {
     params: { sessionID: string; messageID: string };
     result: WithdrawReceipt;

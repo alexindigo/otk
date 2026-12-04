@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   ascendingID,
+  type OutboxItem,
   type Part,
-  type PromptPart,
   promptTextBlocks,
   type UserMessage,
 } from "@otk/protocol";
@@ -28,7 +28,7 @@ export function pendingMessageID(_intent: ClientIntent): string {
 export function pendingMessage(
   id: string,
   sessionID: string,
-  parts: readonly PromptPart[],
+  parts: readonly OutboxItem["parts"][number][],
 ): UserMessage {
   return {
     id,

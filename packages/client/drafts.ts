@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type ModelRef, type PromptPart, randomID } from "@otk/protocol";
+import {
+  type ModelRef,
+  type OutboxPrompt,
+  type PromptPart,
+  randomID,
+} from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { createDraftReverts, type DraftReverts } from "./draft-revert.ts";
 import type { SendOutcome } from "./send-outcome.ts";
@@ -16,6 +21,7 @@ import { sessionKey } from "./index.ts";
 
 export interface DraftSendCapture {
   readonly draft: Draft;
+  accept?(): void;
   readonly activation?: string;
   recovery?(messageID: string): DraftRecovery | undefined;
   take(
@@ -190,6 +196,14 @@ export interface Drafts {
     release?: () => void,
   ): void;
   captureSend(key: string, draft: Draft): DraftSendCapture;
+  recall(
+    key: string,
+    prompts: readonly OutboxPrompt[],
+    missing: ReadonlySet<string>,
+    persist: () => Promise<void>,
+    remove: () => Promise<boolean>,
+    stop?: boolean,
+  ): Promise<{ accepted: boolean; recovery?: DraftRecovery }>;
   pendingSends(): { key: string; messageID: string; intent?: ClientIntent }[];
   resumeSend(key: string, messageID: string, check: () => void):
     | ((outcome: SendOutcome) => boolean | void)
@@ -647,6 +661,14 @@ export function createDrafts(
       let taken = false;
       return {
         draft: captured,
+        accept() {
+          if (
+            taken || !owner || values.get(key) !== owner ||
+            owner.writer !== writerIdentity
+          ) return;
+          taken = true;
+          if (revision === owner.revision) writer(key)(clearDraft(owner.draft));
+        },
         recovery: (id) => owner?.captures.get(id)?.recovery,
         take(id, check, intent) {
           if (
@@ -664,6 +686,75 @@ export function createDrafts(
           return resumeSend(key, id, check);
         },
       };
+    },
+    async recall(key, prompts, missing, persist, remove, stop) {
+      const first = prompts[0];
+      if (!first) return { accepted: false };
+      const owner = values.get(key) ?? newOwner(emptyDraft());
+      values.set(key, owner);
+      const id = `recall:${first.messageID}`;
+      const draft: Draft = {
+        ...emptyDraft(),
+        agent: first.agent,
+        model: first.model,
+        variant: first.variant,
+      };
+      for (const [index, prompt] of prompts.entries()) {
+        if (
+          index && draft.input &&
+          prompt.parts.some((part) =>
+            part.kind === "text" && !!part.text || part.mention
+          )
+        ) draft.input += "\n\n";
+        for (const part of prompt.parts) {
+          if (part.kind === "text") draft.input += part.text;
+          else {
+            const start = part.mention ? draft.input.length : undefined;
+            if (part.mention) draft.input += part.mention.text;
+            const label = part.kind === "file" && part.source === "path"
+              ? part.label ?? part.path
+              : part.name;
+            draft.chips.push({
+              id: randomID(),
+              label,
+              part,
+              ...(start !== undefined
+                ? { start, end: draft.input.length }
+                : {}),
+              ...(part.kind === "file" && part.source === "path" &&
+                  missing.has(part.path)
+                ? {
+                  error: failureValue(
+                    new RequestFailure({
+                      code: "attachment.unavailable",
+                      diagnosticID: randomID(),
+                      retry: "new-intent",
+                      facts: {
+                        reason: `Attach ${label} again before sending.`,
+                      },
+                    }),
+                  ),
+                }
+                : {}),
+            });
+          }
+        }
+      }
+      // The recovery record is written and read back before the server is
+      // permitted to erase its copy. A lost response still leaves this copy.
+      const recovery: Capture = { saved: { draft, waiting: false } };
+      owner.captures.set(id, recovery);
+      offer(key, owner, id, recovery, "recoverable");
+      await persist();
+      const recalled = await remove();
+      if (recalled && stop && draftHasInput(owner.draft)) {
+        return { accepted: true, recovery: recovery.recovery };
+      }
+      if (owner.captures.get(id) === recovery) owner.captures.delete(id);
+      if (recalled) {
+        writer(key)((current) => mergeRecalledDraft(current, draft));
+      } else changed();
+      return { accepted: recalled };
     },
     pendingSends: () =>
       [...values].flatMap(([key, owner]) =>
