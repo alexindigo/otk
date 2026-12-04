@@ -28,6 +28,10 @@ export function taskCreate(
   principal: () => string,
   activate: (directory: string, tx: StoreWrite) => void,
   requests?: Requests,
+  taskProjection?: (
+    ids: string[],
+    roots: string[],
+  ) => import("@otk/protocol").TaskProjectionReceipt,
 ) {
   const reservations = new Set(requests?.taskCreateReservations());
   const pending = (root: HierarchySession): boolean => {
@@ -131,6 +135,10 @@ export function taskCreate(
             placedTaskCreate,
           ),
           checkpoint: pendingTaskCreate.validate,
+          taskProjection(record) {
+            const result = placedTaskCreate.restore(record);
+            return taskProjection?.([result.task.id], [result.session.id]);
+          },
           async recover(ctx, record, execution) {
             if (record.receipt_kind === placedTaskCreate.kind) {
               return {

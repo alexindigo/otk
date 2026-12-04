@@ -2,6 +2,39 @@
 import type { ClientTabs, CommandHub, TaskActions } from "@otk/client";
 import type { FailureFacts, TaskRecord } from "@otk/protocol";
 
+export function chooseSessionTask(input: {
+  source?: string;
+  sessionID: string;
+  title: string;
+  destination: { kind: "task"; id: string } | { kind: "discovered" } | {
+    kind: "new";
+  };
+  actions: Partial<Pick<TaskActions, "move" | "addToNewTask" | "addToTask">>;
+  signal: AbortSignal;
+  added(task: TaskRecord): void;
+  follow(task: TaskRecord | null): void | Promise<void>;
+}): Promise<void> {
+  const { source, sessionID, destination, actions, title } = input;
+  const result = source
+    ? actions.move?.({
+      id: source,
+      sessionID,
+      destination: destination.kind === "new"
+        ? { ...destination, name: title }
+        : destination,
+    })
+    : destination.kind === "new"
+    ? actions.addToNewTask?.(sessionID, title)
+    : destination.kind === "task"
+    ? actions.addToTask?.(sessionID, destination.id)
+    : undefined;
+  return Promise.resolve(result).then((task) => {
+    if (input.signal.aborted) return;
+    if (!source && task) input.added(task);
+    return input.follow(task ?? null);
+  });
+}
+
 /** Task control handlers outlive any particular menu or button presentation. */
 export function createTaskControls(ports: {
   commands: Pick<CommandHub, "run">;

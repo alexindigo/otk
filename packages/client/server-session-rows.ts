@@ -28,6 +28,12 @@ import type { ClientTabs, TabInput } from "./tabs.ts";
 const noSessionRows: SessionListRow[] = [];
 
 export function createServerSessionRows(o: {
+  preview?(
+    project: ProjectSelection,
+    entries: ReadonlyMap<string, SessionStructure>,
+    tasks: readonly import("@otk/protocol").TaskRecord[],
+    roster: ReadonlyMap<string, import("@otk/protocol").DiscoveredRoot>,
+  ): ReturnType<typeof import("./task-actions.ts").previewTaskMembership>;
   listOwner(id: string): ReturnType<typeof createSessionLists>;
   listsFor(
     project: ProjectSelection,
@@ -169,17 +175,26 @@ export function createServerSessionRows(o: {
       }
     }
     const directories = projectOwner(p.sidecarId).scopes(input.directory);
-    const membership = discoveredMembership(entities, scopes);
+    const published = discoveredMembership(entities, scopes);
+    const preview = o.preview?.(p, entries, input.inbox.tasks, published);
+    const membership = preview?.roster ?? published;
     // The roster owns grouping, not acquisition, order or viewport size.
-    const rows = model.orderRows(tree.rows(
-      [...entries.values()],
-      input.inbox.tasks,
+    const ordered = model.orderRows(tree.rows(
+      [...(preview?.entries ?? entries).values()],
+      preview?.tasks ?? input.inbox.tasks,
       p.directory,
       query,
       directories,
       taskOrder,
       membership,
     ));
+    const rows = preview
+      ? ordered.map((row) =>
+        row.kind === "session" && preview.pending.has(row.id)
+          ? { ...row, unsettled: true as const }
+          : row
+      )
+      : ordered;
     let facts = rowFacts.get(rows);
     if (!facts) {
       const ungrouped = rows.some((row) =>

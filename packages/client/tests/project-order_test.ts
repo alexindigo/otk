@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { createProjectOrder, orderProjectRows } from "../project-order.ts";
+import {
+  createProjectOrder,
+  moveProjectEntries,
+  orderProjectRows,
+} from "../project-order.ts";
+
+Deno.test("project move projects the requested anchor without altering the accepted rows", () => {
+  const rows = ["a", "b", "c"].map((id) => ({ id, directories: [`/${id}`] }));
+  const moving = (target: { before: string } | { after: string }) =>
+    moveProjectEntries(rows, { id: "a", ...target }).map(({ id }) => id);
+  assertEquals(moving({ after: "c" }), ["b", "c", "a"]);
+  assertEquals(moving({ before: "c" }), ["b", "a", "c"]);
+  assertEquals(moving({ after: "missing" }), ["a", "b", "c"]);
+  assertEquals(rows.map(({ id }) => id), ["a", "b", "c"]);
+});
 
 Deno.test("project-order replica applies rank and ordinal atomically and waits for the server revision", async () => {
   const order = createProjectOrder();

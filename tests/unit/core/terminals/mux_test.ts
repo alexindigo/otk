@@ -53,13 +53,17 @@ test("terminal methods contribute metadata through the public protocol compositi
     kind: "read",
     pending: "Loading terminals",
   });
+  // D98/D112: paint the unsettled choice first; custody lets the same
+  // terminal choice rejoin its confirming receipt across reload (D117).
   assertEquals(metadata.get("terminal.create"), {
     kind: "mutation",
     pending: "Creating terminal",
+    choiceCustody: true,
   });
   assertEquals(metadata.get("terminal.close"), {
     kind: "mutation",
     pending: "Closing terminal",
+    choiceCustody: true,
   });
 });
 class Subscription {

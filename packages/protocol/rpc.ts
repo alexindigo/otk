@@ -74,6 +74,7 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     kind: "mutation",
     pending: "Deleting saved branch",
     presentation: "feature-owned",
+    choiceCustody: true,
   },
   "savedBranches.cancel": {
     kind: "mutation",

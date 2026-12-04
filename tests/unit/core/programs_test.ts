@@ -6,7 +6,11 @@ import {
   assertRejects,
   assertThrows,
 } from "@std/assert";
-import { entityKey, type ExecutionState } from "@otk/protocol";
+import {
+  entityKey,
+  type ExecutionState,
+  type ProgramsFrame,
+} from "@otk/protocol";
 import {
   OtkDb,
   programsMigrations,
@@ -67,6 +71,70 @@ async function setup(runtime?: ProgramContainerRuntime) {
 
 const other = { kind: "other", id: "other" } as const;
 const mode = ["inherit", "host", "container"] as const;
+
+test("program delete receipts witness both D84 membership outcomes", async () => {
+  const { programs, db, a, b, close } = await setup();
+  try {
+    const rpc = new RpcRegistry(stub(), db);
+    programs.register(rpc, () => "u", () => 0);
+    const manual = programs.create("u", { name: "Manual", projects: [a] });
+    programs.setAuto("u", true);
+    const remove = (id: string) =>
+      rpc.dispatch("programs.delete", { id }) as Promise<
+        { projection?: { programs: ProgramsFrame } }
+      >;
+    const ordinary = (await remove(manual)).projection?.programs;
+    assertEquals(ordinary, programs.frame("u"));
+    const zeta = ordinary!.programs.find((row) => row.owner === "zeta")!;
+    assertEquals(ordinary!.members[a], { program: zeta.id, by: "auto" });
+    programs.assign("u", { project: b, program: zeta.id });
+    const automatic = (await remove(zeta.id)).projection?.programs;
+    assertEquals(automatic, programs.frame("u"));
+    assertEquals(automatic!.members[b], { program: null, by: "user" });
+  } finally {
+    close();
+  }
+});
+
+test("program assignment receipt carries the same membership and rank owners publish", async () => {
+  const { programs, order, db, a, b, c, close } = await setup();
+  try {
+    const rpc = new RpcRegistry(stub(), db);
+    let orderRevision = 1;
+    const unlisten = order.listen(() => orderRevision++);
+    const orderFrame = () => ({
+      t: "projects.order" as const,
+      revision: orderRevision,
+      projects: order.list("u").map(({ id, directories }) => ({
+        id,
+        directories,
+      })),
+    });
+    programs.register(rpc, () => "u", () => orderRevision, orderFrame);
+    const id = programs.create("u", { name: "Destination", projects: [c] });
+    try {
+      const receipt = await rpc.dispatch("programs.assign", {
+        project: a,
+        program: id,
+        after: c,
+      });
+      assertEquals(receipt, {
+        revision: programs.frame("u").revision,
+        orderRevision,
+        projection: { programs: programs.frame("u"), order: orderFrame() },
+      });
+      assertEquals(orderFrame().projects.map((project) => project.id), [
+        b,
+        c,
+        a,
+      ]);
+    } finally {
+      unlisten();
+    }
+  } finally {
+    close();
+  }
+});
 
 test("execution publishes owner kind even when the explicit setting equals its default", async () => {
   const { programs, store, a, b, close } = await setup();

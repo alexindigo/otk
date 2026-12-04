@@ -268,6 +268,16 @@ export class IndexStore extends SessionIndex {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
+  taskFamilies(
+    roots: readonly string[],
+  ): import("@otk/protocol").TaskProjectionReceipt["index"] {
+    const ids = new Set(roots.flatMap((id) => [...this.descendants(id)]));
+    const families = [...ids].flatMap((id) => {
+      const hierarchy = this.hierarchy.node(id);
+      return hierarchy ? [{ id, hierarchy }] : [];
+    });
+    return { revision: this.hierarchy.revision, families };
+  }
   snapshot(): Extract<ServerFrame, { t: "index.snapshot" }> {
     const start = performance.now();
     // A replacement baseline must never precede a queued patch it already covers.

@@ -12,17 +12,45 @@ export type TaskCreateCorrelation =
   | { kind: "identity"; key: string }
   | { kind: "marker"; key: string };
 export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
-  "tasks.createSession": { kind: "mutation", pending: "Creating session" },
+  "tasks.createSession": {
+    kind: "mutation",
+    pending: "Creating session",
+    choiceCustody: true,
+  },
   "inbox.get": { kind: "read", pending: "Loading projects" },
   "projects.list": { kind: "read", pending: "Loading projects" },
   "projects.add": { kind: "mutation", pending: "Creating project session" },
   "projects.inactive": { kind: "mutation", pending: "Saving project" },
-  "projects.move": { kind: "mutation", pending: "Saving project order" },
-  "programs.create": { kind: "mutation", pending: "Creating program" },
-  "programs.rename": { kind: "mutation", pending: "Renaming program" },
-  "programs.delete": { kind: "mutation", pending: "Deleting program" },
-  "programs.move": { kind: "mutation", pending: "Saving program order" },
-  "programs.assign": { kind: "mutation", pending: "Moving project" },
+  "projects.move": {
+    kind: "mutation",
+    pending: "Saving project order",
+    choiceCustody: true,
+  },
+  "programs.create": {
+    kind: "mutation",
+    pending: "Creating program",
+    choiceCustody: true,
+  },
+  "programs.rename": {
+    kind: "mutation",
+    pending: "Renaming program",
+    choiceCustody: true,
+  },
+  "programs.delete": {
+    kind: "mutation",
+    pending: "Deleting program",
+    choiceCustody: true,
+  },
+  "programs.move": {
+    kind: "mutation",
+    pending: "Saving program order",
+    choiceCustody: true,
+  },
+  "programs.assign": {
+    kind: "mutation",
+    pending: "Moving project",
+    choiceCustody: true,
+  },
   "programs.auto": { kind: "mutation", pending: "Saving setting" },
   "execution.get": { kind: "read", pending: "Loading execution setting" },
   "execution.set": { kind: "mutation", pending: "Saving execution setting" },
@@ -58,12 +86,29 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     kind: "mutation",
     pending: "Saving session as a task",
     presentation: "bookkeeping",
+    choiceCustody: true,
   },
-  "tasks.rename": { kind: "mutation", pending: "Renaming task" },
+  "tasks.rename": {
+    kind: "mutation",
+    pending: "Renaming task",
+    choiceCustody: true,
+  },
   "tasks.reorder": { kind: "mutation", pending: "Saving task order" },
-  "tasks.close": { kind: "mutation", pending: "Closing task" },
-  "tasks.addSession": { kind: "mutation", pending: "Adding to task" },
-  "tasks.moveSession": { kind: "mutation", pending: "Moving session" },
+  "tasks.close": {
+    kind: "mutation",
+    pending: "Closing task",
+    choiceCustody: true,
+  },
+  "tasks.addSession": {
+    kind: "mutation",
+    pending: "Adding to task",
+    choiceCustody: true,
+  },
+  "tasks.moveSession": {
+    kind: "mutation",
+    pending: "Moving session",
+    choiceCustody: true,
+  },
   "tasks.removeSession": { kind: "mutation", pending: "Removing from task" },
   "tasks.sessions": { kind: "mutation", pending: "Saving task sessions" },
   "sessions.seen": {
@@ -268,10 +313,27 @@ export interface InboxVersion {
   generation: string;
   revision: number;
 }
+/** Affected rows only. These owner revisions do not advance either view stream. */
+export interface TaskProjectionReceipt {
+  inbox: InboxVersion & {
+    tasks: TaskRecord[];
+    entityRevision: number;
+    entities: { key: string; value: EntityState | null }[];
+  };
+  index: {
+    revision: number;
+    families: {
+      id: string;
+      hierarchy: import("./session-hierarchy.ts").SessionHierarchyNode;
+    }[];
+  };
+}
 export interface InboxBaseline extends InboxVersion {
   epoch?: number;
   inbox: InboxSnapshot;
   summaryRevision?: number;
+  taskRevision?: number;
+  entityRevision?: number;
 }
 export type InboxOp =
   | { op: "entity.upsert"; value: EntityState }
@@ -303,27 +365,39 @@ export interface InboxRpcMethods {
   };
   "projects.move": {
     params: import("./project-order.ts").ProjectMove;
-    result: { revision: number };
+    result:
+      & { revision: number }
+      & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.create": {
     params: import("./programs.ts").ProgramCreate;
-    result: { id: string; revision: number };
+    result:
+      & { id: string; revision: number }
+      & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.rename": {
     params: { id: string; name: string };
-    result: { revision: number };
+    result:
+      & { revision: number }
+      & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.delete": {
     params: { id: string };
-    result: { revision: number };
+    result:
+      & { revision: number }
+      & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.move": {
     params: import("./programs.ts").ProgramMove;
-    result: { revision: number };
+    result:
+      & { revision: number }
+      & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.assign": {
     params: import("./programs.ts").ProgramAssign;
-    result: { revision: number; orderRevision: number };
+    result:
+      & { revision: number; orderRevision: number }
+      & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.auto": {
     params: { value: boolean };
