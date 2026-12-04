@@ -23,6 +23,7 @@ import {
   projectsMigrations,
   ProjectTemplates,
   projectTemplatesMigrations,
+  promptOutboxMigrations,
   readRetiredPreference,
   Requests,
   requestsMigrations,
@@ -46,6 +47,7 @@ import {
   type InstanceRegistry,
   LocalFiles,
   prefsOptions,
+  PromptDeliveryOutbox,
   protectedConfigPaths,
   registerAgents,
   registerCommands,
@@ -165,6 +167,7 @@ export async function startApplication(
       sessionReferenceMigrations,
       sessionOwnersMigrations,
       requestsMigrations,
+      promptOutboxMigrations,
       pluginStorageMigrations,
       savedBranchesMigrations,
       catalogSnapshotsMigrations,
@@ -354,14 +357,31 @@ export async function startApplication(
       undefined,
       inbox.taskCreation.prepareFork,
     );
-    registerPrompt(rpc);
+    const preservePromptBranch = registerSavedBranches(
+      rpc,
+      backend,
+      new SavedBranches(store),
+    );
+    const promptOutbox = new PromptDeliveryOutbox(
+      rpc,
+      index,
+      (cause) =>
+        operationDiagnostic(
+          diagnostic,
+          "prompt.outbox",
+          crypto.randomUUID(),
+          cause,
+        ),
+      preservePromptBranch,
+    );
+    registerPrompt(rpc, undefined, (id) => promptOutbox.stopPending(id));
+    sources.push(promptOutbox);
     registerProjectEdit(rpc, backend);
     registerProviders(rpc, backend);
     registerShell(rpc);
     registerCommands(rpc);
     registerHistory(rpc);
     registerTaskImages(rpc);
-    registerSavedBranches(rpc, backend, new SavedBranches(store));
     registerFiles(rpc);
     registerAgents(rpc);
     registerModels(rpc);
@@ -496,6 +516,11 @@ export async function startApplication(
       ownership,
       sources,
       requestHandles,
+      bindRequestEffects: (coordinator, principal) =>
+        promptOutbox.start(coordinator, principal),
+      wakeRequestEffects: (harnessID, generation) =>
+        promptOutbox.wake(harnessID, generation),
+      requestStorageRecovered: () => promptOutbox.storageRecovered(),
       projectOrder: inbox.projectOrder,
       programs: inbox.programs,
       diagnostics: options.diagnostics,

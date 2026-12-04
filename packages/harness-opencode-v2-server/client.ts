@@ -75,6 +75,36 @@ export class V2Client {
     }).catch(() => {});
     return task;
   }
+  /** Wait for already admitted mutations without making the read their successor. */
+  async observeAfterEffects<T>(
+    sessionID: string,
+    signal: AbortSignal,
+    read: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const current = AbortSignal.any([
+      this.signal,
+      signal,
+      AbortSignal.timeout(this.requestms),
+    ]);
+    current.throwIfAborted();
+    const prior = this.#tails.get(sessionID);
+    if (prior) {
+      const ready = Promise.withResolvers<void>();
+      const abort = () => ready.reject(current.reason);
+      current.addEventListener("abort", abort, { once: true });
+      const settled = () => ready.resolve();
+      void prior.then(settled, settled);
+      try {
+        await this.wait(ready.promise);
+      } finally {
+        current.removeEventListener("abort", abort);
+      }
+    }
+    current.throwIfAborted();
+    const value = await read(current);
+    current.throwIfAborted();
+    return value;
+  }
   #own<T>(pending: Promise<T>): Promise<T> {
     this.#pending.add(pending);
     void pending.then(
@@ -302,7 +332,11 @@ export class V2Client {
     try {
       const value = await this.#own(this.readiness.run(
         AbortSignal.any([this.signal, ...(signal ? [signal] : [])]),
-        () => this.#reads.run(context, () => run(this.#api)),
+        // A read issued by an effect fence is not part of that effect's POST.
+        () =>
+          this.#effects.exit(() =>
+            this.#reads.run(context, () => run(this.#api))
+          ),
         true,
         lane,
       ));

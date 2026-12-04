@@ -250,7 +250,7 @@ test.describe("native selected values", () => {
       await expect(page.locator(`[data-session="${session.id}"]`))
         .toHaveAttribute("data-status", "idle");
       const sent = traffic.sent.filter(({ frame }) =>
-        frame.method === "session.prompt" &&
+        frame.method === "session.outbox.enqueue" &&
         frame.params?.sessionID === session.id
       ).at(-1)!.frame.params!;
       expect(sent.variant).toBe("high");

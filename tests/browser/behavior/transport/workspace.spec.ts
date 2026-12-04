@@ -241,7 +241,9 @@ isolatedTest.describe("native stream recovery", () => {
     }).toBe("connected");
     await sendPrompt(page);
     await expect.poll(() =>
-      frames.sent.filter(({ frame }) => frame.method === "session.prompt")
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      )
         .length
     ).toBe(1);
     await state.release(gate.gate);

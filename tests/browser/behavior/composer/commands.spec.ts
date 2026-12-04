@@ -182,7 +182,9 @@ for (const origin of ["keyboard", "button"] as const) {
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
       frame.t === "request.result" &&
-        ["session.prompt", "session.messages"].includes(request?.method ?? "")
+        ["session.outbox.enqueue", "session.messages"].includes(
+          request?.method ?? "",
+        )
     );
     await input.fill(first);
     await expect(send).toBeEnabled();
@@ -192,7 +194,8 @@ for (const origin of ["keyboard", "button"] as const) {
       else await send.click();
       await expect.poll(() =>
         frames.held.some(({ frame, request }) =>
-          frame.t === "request.result" && request?.method === "session.prompt"
+          frame.t === "request.result" &&
+          request?.method === "session.outbox.enqueue"
         )
       ).toBe(true);
       // D106: an admitted request with no new draft shows the single Stop face.
@@ -237,9 +240,10 @@ for (const origin of ["keyboard", "button"] as const) {
       const effects = () =>
         frames.sent.filter(({ frame }) =>
           frame.params?.sessionID === target.id &&
-          ["session.prompt", "session.shell", "session.command"].includes(
-            frame.method ?? "",
-          )
+          ["session.outbox.enqueue", "session.shell", "session.command"]
+            .includes(
+              frame.method ?? "",
+            )
         );
       expect(effects()).toHaveLength(1);
       frames.release();

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { randomID } from "@otk/protocol";
+import {
+  type OutboxPrompt,
+  promptBranchBoundary,
+  randomID,
+} from "@otk/protocol";
 import { createSavedBranchRepository } from "./saved-branch-repository.ts";
 import { isRealPrompt, MESSAGE_PAGE_SIZE } from "@otk/protocol";
 import type {
@@ -81,6 +85,7 @@ export interface BranchSendPermit {
   target: Selection;
   record?: Pick<RevertInfo, "boundaryID" | "messageIDs">;
   discard?: boolean;
+  consentBoundary?: string;
 }
 export interface BranchHistory {
   readonly state: BranchHistoryState;
@@ -101,6 +106,7 @@ export interface BranchHistory {
     draft?: Draft,
   ): Promise<void>;
   beforeSend(target: Selection, captured?: Draft): Promise<BranchSendPermit>;
+  outboxScope(target: Selection): OutboxPrompt["branchScope"];
   saveCopy(target?: Selection): Promise<void>;
   retryCopy(): Promise<void>;
   refreshSaved(target: Selection): void;
@@ -382,14 +388,22 @@ export function createBranchHistory(options: {
         messageIDs: [...pending.record.messageIDs],
       },
     };
-    if (!matchesPermit(t, permit, (await options.session(t)).revert)) {
+    const session = await options.session(t);
+    if (!matchesPermit(t, permit, session.revert)) {
       rejectSend(pending);
       return;
     }
     if (!retireSend(pending)) return;
     clearFailure(t);
     clearRecovery(t);
-    pending.wait.resolve(permit);
+    pending.wait.resolve(
+      discard
+        ? {
+          ...permit,
+          consentBoundary: promptBranchBoundary(session) ?? undefined,
+        }
+        : permit,
+    );
   };
   const clearFailure = (t: Selection) => {
     retireFailureReport(t);
@@ -796,6 +810,7 @@ export function createBranchHistory(options: {
     drafts: CaptureDrafts,
     record: RevertInfo,
     restoring: boolean,
+    stage?: string,
   ) => {
     signal.throwIfAborted();
     if (!supportsHistory(t)) return;
@@ -860,6 +875,7 @@ export function createBranchHistory(options: {
           variants,
           signal,
           restoring ? record.messageIDs : undefined,
+          stage,
         );
         const view = fromSummary(summary);
         view.capturedIDs = [...record.messageIDs];
@@ -1205,8 +1221,20 @@ export function createBranchHistory(options: {
       };
     records.set(key, { record, drafts, restoring });
     const captureRecord = record;
+    const latest = options.current?.(t);
+    const stage = !restoring && latest?.revert?.boundaryID === boundary
+      ? promptBranchBoundary(latest) ?? undefined
+      : undefined;
     const promise = Promise.resolve().then(() =>
-      capture(t, boundary, controller.signal, drafts, captureRecord, restoring)
+      capture(
+        t,
+        boundary,
+        controller.signal,
+        drafts,
+        captureRecord,
+        restoring,
+        stage,
+      )
     ).catch((cause) => {
       if (controller.signal.aborted) return;
       const error = !options.archive && cause instanceof RequestFailure
@@ -1266,6 +1294,19 @@ export function createBranchHistory(options: {
     }
     options.drafts.writer(draftKey(t))(cloneDraft(value));
   };
+  function outboxScope(t: Selection): OutboxPrompt["branchScope"] {
+    let profile: string | undefined;
+    try {
+      profile = options.archive?.(t).profileID?.();
+    } catch {
+      // The server can admit input without this optional scope. A staged
+      // revert cannot be preserved without it, so forwarding requires consent.
+      return;
+    }
+    if (!profile) return;
+    const boundaryID = options.current?.(t)?.revert?.boundaryID;
+    return { profile, ...(boundaryID ? { boundaryID } : {}) };
+  }
   const owner: BranchHistory = {
     state: store.state,
     viewingLive: () => !store.state.opened && !store.state.opening,
@@ -1327,6 +1368,7 @@ export function createBranchHistory(options: {
       }
     },
     prepare,
+    outboxScope,
     async beforeCommit(
       t,
       label: string = branchDraftLabels.beforeSending,

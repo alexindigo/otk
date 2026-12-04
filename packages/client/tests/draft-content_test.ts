@@ -5,11 +5,41 @@ import {
   draftSegments,
   editDraft,
   insertChip,
+  recalledChip,
   reconcileInput,
   removeChip,
   serialize,
 } from "../draft-content.ts";
 import { emptyDraft } from "../drafts.ts";
+
+Deno.test("Recall uses the original wire mention text and offsets, and leaves unmatched data independent", () => {
+  const input = "Review @file.txt";
+  const part = {
+    kind: "file",
+    source: "path",
+    path: "file.txt",
+    mention: { start: 7, end: 16, text: "@file.txt" },
+  } as const;
+  const offset = "Earlier\n\n".length;
+  const chip = recalledChip(part, input, offset);
+  assertEquals([chip.label, chip.start, chip.end], [
+    "@file.txt",
+    offset + 7,
+    offset + 16,
+  ]);
+  assertEquals(
+    serialize({
+      ...emptyDraft(),
+      input,
+      chips: [recalledChip(part, input, 0)],
+    }),
+    [
+      { kind: "text", text: input },
+      part,
+    ],
+  );
+  assertEquals(recalledChip(part, "Other", 0).start, undefined);
+});
 
 Deno.test("an edit inside an inline chip removes its entire label and moves later chips", () => {
   const first = insertChip(

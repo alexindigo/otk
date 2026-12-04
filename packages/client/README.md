@@ -1238,13 +1238,35 @@ elsewhere cannot recover content this browser never captured.
 Prompt-history absence is a separate capability result, not an exception-based
 fallback. Revert still proceeds without archive reads or writes, while
 `preservationWarning()` supplies the visible in-flow limitation after reload.
-Before Send enters SessionDelivery, `beforeSend` captures the target, draft and
-staged boundary/IDs. An unsaved stage presents Save copy, Send anyway or Cancel.
-Save copy retries preservation; only Send anyway grants explicit discard
-consent. The invocation-scoped BranchSendPermit is revalidated after attachment
-preparation, including continued copy existence unless discard was explicitly
-chosen. Restore cancels a waiting Send. Failed saving keeps both the draft and
-choice.
+Normal Send durably moves the same prompt ID to `sending` before clearing its
+composer. D116/D117 keep only that bubble visible while the browser owns the
+body. `sendPromptRecord` admits it to the outbox without a browser branch read;
+only unresolved recalled attachment bodies may be read before enqueue. Its
+receipt removes the browser record. On reload, `restorePrompt` asks for status
+by that exact ID before offering recovery on proven absence. For an active item,
+the reply carries the same redacted outbox row as the subscription.
+`adoptOutboxItem` replaces the existing projection in the receipt transition,
+before publication of the browser record's removal; it does not replace the
+session's queue or replay Send.
+
+Under addenda 7 and 8, normal Send no longer uses the browser `beforeSend` or
+`BranchSendPermit` to gate enqueue. That path remains for command and Compact.
+For normal Send, `decidePromptBranch` checks the exact native stage after
+admission. The archive owner (`preservePromptBranch` and `finishCapture`)
+publishes or reuses one saved copy for that stage. Otherwise the bubble offers
+Send anyway or Edit. `sameBranchAdmission` and `assertPromptBranchCurrent` fence
+changes during preservation and before POST, respectively. A retired stage
+leaves the earlier hold editable; Restore does not start a replacement Send.
+Direct native clients are not serialized by the OTK lane.
+
+D113 coverage for this move: `prompt-outbox-branch_test.ts` tests preservation,
+exact consent, restaging, Restore and the pre-POST fence;
+`branch-history_test.ts` keeps the command/Compact permit and archive-scope
+checks. `prompt-record_test.ts` tests the local handoff, receipt removal,
+exact-ID absence and Recall write fence. `session-delivery_test.ts` observes the
+handoff before the subscription publishes. The `send-queue.spec.ts` and
+`archive-ownership.spec.ts` browser journeys observe those transitions through
+the composer and transcript.
 
 The capture owner keeps its exact ID record and retained drafts independently of
 the worker lifetime. Restore recapture requires that record and cannot fall back
@@ -1255,10 +1277,8 @@ copy. Background failures use those same controls if the reverted group is
 dismissed or no longer present. Neither choice clears the current draft or
 bypasses the separate Send consent gate.
 
-Pre-publication Send admission borrows an acquired, connected transcript
-baseline instead of adding an unconditional native read before the local pending
-entry. Native state and exact permit identities are still revalidated at
-dispatch.
+Normal Send uses the acquired transcript for its immediate local bubble, not as
+an admission check. The outbox revalidates native state at forwarding.
 
 Copies live in the target server's `otk.db`. The browser keeps only a small
 profile reference for each exact configured server. Clearing site data loses

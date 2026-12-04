@@ -62,7 +62,7 @@ test(
         model: { providerID: "fake2", modelID: "scripted", variant },
       });
       const frame = frames.sent.find(({ frame }) =>
-        frame.method === "session.prompt" &&
+        frame.method === "session.outbox.enqueue" &&
         (frame.params!.parts as { text?: string }[]).some((p) =>
           p.text === text
         )

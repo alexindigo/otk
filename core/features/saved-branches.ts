@@ -11,8 +11,10 @@ import {
   MESSAGE_PAGE_SIZE,
   type MessagePage,
   type NativeSource,
+  promptBranchBoundary,
   type PromptPart,
   type RequestReceipts,
+  type RevertInfo,
   SAVED_BRANCH_CHUNK,
   SAVED_BRANCH_LIST_PAGE,
   type SavedBranchSummary,
@@ -29,7 +31,7 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
 
 declare module "@otk/protocol" {
   interface RequestReceipts {
@@ -72,6 +74,54 @@ const wait = <T>(ctx: RpcContext, result: Promise<T>) =>
 const yieldWork = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const sameIDs = (a: readonly string[], b?: readonly string[]) =>
   a.length === b?.length && a.every((id, i) => id === b[i]);
+
+interface BranchCaptureWork {
+  target: SessionTarget;
+  signal?: AbortSignal;
+  wait<T>(result: Promise<T>): Promise<T>;
+}
+
+export type PreservePromptBranch = (
+  owner: BranchScope,
+  sessionID: string,
+  revert: RevertInfo,
+  work: BranchCaptureWork,
+) => Promise<boolean>;
+
+/** Join an admitted archive capture before making an automatic copy. Only
+ * active work is joined; abandoned provisional rows cannot hold the outbox. */
+export function createBranchCaptureFlights() {
+  const active = new Map<string, Set<Promise<unknown>>>();
+
+  function captureKey(owner: BranchScope, session: string, boundary: string) {
+    return JSON.stringify([owner.principal, owner.profile, session, boundary]);
+  }
+
+  async function track<T>(
+    owner: BranchScope,
+    session: string,
+    boundary: string,
+    capture: () => Promise<T>,
+  ): Promise<T> {
+    const key = captureKey(owner, session, boundary);
+    const group = active.get(key) ?? new Set();
+    const job = Promise.resolve().then(capture);
+    group.add(job);
+    active.set(key, group);
+    try {
+      return await job;
+    } finally {
+      group.delete(job);
+      if (!group.size) active.delete(key);
+    }
+  }
+
+  function current(owner: BranchScope, session: string, boundary: string) {
+    return [...(active.get(captureKey(owner, session, boundary)) ?? [])];
+  }
+
+  return { track, current };
+}
 
 const summary = metadataReceipt(
   "savedBranches.capture",
@@ -122,7 +172,8 @@ export function registerSavedBranches(
   rpc: RpcRegistry,
   harness: Harness,
   store: SavedBranches,
-): void {
+): PreservePromptBranch {
+  const captures = createBranchCaptureFlights();
   if (harness.capabilities.history && harness.core.snapshotMessages) {
     rpc.capabilities.add("savedBranches");
   }
@@ -350,6 +401,7 @@ export function registerSavedBranches(
         boundary,
         created: integer(p.created),
         restoredIDs: ids as string[] | undefined,
+        stage: text(p, "stage", true),
       };
     },
     execution: preparedLocalExecution(globalScope, written),
@@ -365,6 +417,19 @@ export function registerSavedBranches(
         core.getSession(p.sessionID, ctx.execution?.signal),
       );
       const pending = !p.restoredIDs;
+      const alreadySaved = pending && p.stage &&
+        store.stageWitness(owner, p.sessionID, p.boundary, p.stage);
+      if (alreadySaved) {
+        return localWrite(ctx, (tx) => {
+          store.begin(owner, {
+            ...p,
+            session: p.sessionID,
+            pending,
+            witness: alreadySaved,
+          }, tx);
+          return null;
+        }, written);
+      }
       if (
         pending ? current.revert?.boundaryID !== p.boundary : !!current.revert
       ) {
@@ -386,6 +451,7 @@ export function registerSavedBranches(
         throw stale();
       }
       const witness = JSON.stringify({
+        stage: pending ? promptBranchBoundary(current) ?? undefined : undefined,
         boundary: p.boundary,
         epoch: capture.clock.epoch,
         ids,
@@ -472,12 +538,12 @@ export function registerSavedBranches(
     },
   });
 
-  const materialize = async (
-    ctx: RpcContext,
+  async function materialize(
+    work: BranchCaptureWork,
     source: Harness["capabilities"]["source"],
     session: string,
     message: Message,
-  ) => {
+  ) {
     const holders: { source?: NativeSource }[] = [message];
     for (const part of message.parts) {
       if ("source" in part) holders.push(part);
@@ -499,13 +565,156 @@ export function registerSavedBranches(
       }
       holder.source = {
         ...safe,
-        ...await wait(
-          ctx,
-          source.getSource(session, ref, ctx.execution?.signal),
+        ...await work.wait(
+          source.getSource(session, ref, work.signal),
         ),
       };
     }
-  };
+  }
+
+  async function capturePrepared(
+    owner: BranchScope,
+    p: { id: string; sessionID: string; drafts: number },
+    work: BranchCaptureWork,
+    publish: (ordinal: number) => SavedBranchSummary,
+  ): Promise<SavedBranchSummary> {
+    const staged = store.provisional(owner, p.id);
+    if (
+      !staged || staged.session !== p.sessionID || staged.records !== p.drafts
+    ) throw stale();
+    const witness = JSON.parse(staged.witness) as SavedBranchWitness;
+    const { signal, target } = work;
+    const valid = (page: MessagePage, ids: string[]) => {
+      if (
+        page.clock.epoch !== witness.epoch ||
+        page.session.revert?.boundaryID !==
+          (staged.pending ? witness.boundary : undefined) ||
+        ids.some((id) =>
+          !Number.isSafeInteger(witness.revisions[id]) ||
+          witness.revisions[id] !== page.revisions?.[id]
+        )
+      ) throw stale();
+    };
+    let ordinal = p.drafts;
+    const put = async (type: string, value: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(value));
+      for (
+        let offset = 0;
+        offset < bytes.length;
+        offset += SAVED_BRANCH_CHUNK
+      ) {
+        signal?.throwIfAborted();
+        const end = Math.min(offset + SAVED_BRANCH_CHUNK, bytes.length);
+        store.append(
+          owner,
+          p.id,
+          ordinal,
+          type,
+          offset,
+          bytes.subarray(offset, end),
+          end === bytes.length,
+        );
+        await work.wait(yieldWork());
+      }
+      ordinal++;
+    };
+    const turnIDs = new Set<string>();
+    async function finish() {
+      signal?.throwIfAborted();
+      const saved = publish(ordinal);
+      if (saved.id !== p.id) {
+        while (store.reclaim(owner, p.id)) await work.wait(yieldWork());
+      }
+      return saved;
+    }
+    try {
+      if (staged.pending && store.exactCopy(owner, p.sessionID, witness)) {
+        return await finish();
+      }
+      const history = capability(target, "history");
+      const { core, capabilities: { source } } = target.harness;
+      const snapshot = core.snapshotMessages?.bind(core) ??
+        unsupported("savedBranches.capture");
+      for (let i = 0; i < witness.ids.length; i += MESSAGE_PAGE_SIZE) {
+        const ids = witness.ids.slice(i, i + MESSAGE_PAGE_SIZE);
+        const page = await work.wait(
+          snapshot(p.sessionID, { scope: { messageIDs: ids } }, signal),
+        );
+        valid(page, ids);
+        if (!i) await put("session", page.session);
+        for (const id of ids) {
+          const found = page.items.find((row) => row.id === id);
+          if (!found) throw stale();
+          const message = structuredClone(found);
+          await materialize(work, source, p.sessionID, message);
+          if (isRealPrompt(message)) {
+            const entry = await work.wait(
+              history.entry(p.sessionID, id, signal),
+            );
+            if (!entry) throw stale();
+            const parts: PromptPart[] = [];
+            for (const part of entry.parts) {
+              if (part.kind === "file" && part.source === "history") {
+                const upload = await work.wait(
+                  history.attachment({
+                    messageID: part.messageID,
+                    partID: part.partID,
+                  }, signal),
+                );
+                parts.push(upload);
+                const preview = message.parts.find((value) =>
+                  value.id === part.partID
+                );
+                if (preview?.kind === "file") {
+                  preview.url =
+                    `data:${upload.mime};base64,${upload.dataBase64}`;
+                }
+              } else parts.push(part);
+            }
+            await put("prompt", {
+              messageID: id,
+              entry: { ...entry, parts },
+            });
+          }
+          await put("message", message);
+        }
+        for (const [turnID, turn] of Object.entries(page.turns)) {
+          if (turnIDs.has(turnID)) continue;
+          turnIDs.add(turnID);
+          await put("turn", [turnID, turn]);
+        }
+      }
+      for (let i = 0; i < witness.ids.length; i += MESSAGE_PAGE_SIZE) {
+        const ids = witness.ids.slice(i, i + MESSAGE_PAGE_SIZE);
+        valid(
+          await work.wait(
+            snapshot(p.sessionID, {
+              scope: { messageIDs: ids, validate: true },
+            }, signal),
+          ),
+          ids,
+        );
+      }
+      const current = await work.wait(core.getSession(p.sessionID, signal));
+      if (
+        staged.pending
+          ? current.revert?.boundaryID !== witness.boundary ||
+            !sameIDs(witness.ids, current.revert?.messageIDs)
+          : !!current.revert
+      ) throw stale();
+      signal?.throwIfAborted();
+      return await finish();
+    } catch (cause) {
+      signal?.throwIfAborted();
+      if (staged.pending && store.exactCopy(owner, p.sessionID, witness)) {
+        return await finish();
+      }
+      if (store.retire(owner, p.id, false)) {
+        while (store.reclaim(owner, p.id)) await work.wait(yieldWork());
+      }
+      throw cause;
+    }
+  }
 
   register("savedBranches.capture", {
     params: (p) => ({
@@ -517,133 +726,22 @@ export function registerSavedBranches(
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
       const staged = store.provisional(owner, p.id);
-      if (
-        !staged || staged.session !== p.sessionID || staged.records !== p.drafts
-      ) throw stale();
-      const witness = JSON.parse(staged.witness) as SavedBranchWitness;
-      const signal = ctx.execution?.signal;
-      const valid = (page: MessagePage, ids: string[]) => {
-        if (
-          page.clock.epoch !== witness.epoch ||
-          page.session.revert?.boundaryID !==
-            (staged.pending ? witness.boundary : undefined) ||
-          ids.some((id) =>
-            !Number.isSafeInteger(witness.revisions[id]) ||
-            witness.revisions[id] !== page.revisions?.[id]
-          )
-        ) throw stale();
-      };
-      let ordinal = p.drafts;
-      const put = async (type: string, value: unknown) => {
-        const bytes = new TextEncoder().encode(JSON.stringify(value));
-        for (
-          let offset = 0;
-          offset < bytes.length;
-          offset += SAVED_BRANCH_CHUNK
-        ) {
-          signal?.throwIfAborted();
-          const end = Math.min(offset + SAVED_BRANCH_CHUNK, bytes.length);
-          store.append(
-            owner,
-            p.id,
-            ordinal,
-            type,
-            offset,
-            bytes.subarray(offset, end),
-            end === bytes.length,
-          );
-          await wait(ctx, yieldWork());
-        }
-        ordinal++;
-      };
-      const turnIDs = new Set<string>();
-      try {
-        const target = ctx.sessionTarget(p.sessionID);
-        const history = capability(target, "history");
-        const { core, capabilities: { source } } = target.harness;
-        const snapshot = core.snapshotMessages?.bind(core) ??
-          unsupported("savedBranches.capture");
-        for (let i = 0; i < witness.ids.length; i += MESSAGE_PAGE_SIZE) {
-          const ids = witness.ids.slice(i, i + MESSAGE_PAGE_SIZE);
-          const page = await wait(
+      if (!staged || staged.session !== p.sessionID) throw stale();
+      function capture() {
+        return capturePrepared(owner, p, {
+          target: ctx.sessionTarget(p.sessionID),
+          signal: ctx.execution?.signal,
+          wait: (result) => wait(ctx, result),
+        }, (ordinal) =>
+          localWrite(
             ctx,
-            snapshot(p.sessionID, { scope: { messageIDs: ids } }, signal),
-          );
-          valid(page, ids);
-          if (!i) await put("session", page.session);
-          for (const id of ids) {
-            const found = page.items.find((row) => row.id === id);
-            if (!found) throw stale();
-            const message = structuredClone(found);
-            await materialize(ctx, source, p.sessionID, message);
-            if (isRealPrompt(message)) {
-              const entry = await wait(
-                ctx,
-                history.entry(p.sessionID, id, signal),
-              );
-              if (!entry) throw stale();
-              const parts: PromptPart[] = [];
-              for (const part of entry.parts) {
-                if (part.kind === "file" && part.source === "history") {
-                  const upload = await wait(
-                    ctx,
-                    history.attachment({
-                      messageID: part.messageID,
-                      partID: part.partID,
-                    }, signal),
-                  );
-                  parts.push(upload);
-                  const preview = message.parts.find((value) =>
-                    value.id === part.partID
-                  );
-                  if (preview?.kind === "file") {
-                    preview.url =
-                      `data:${upload.mime};base64,${upload.dataBase64}`;
-                  }
-                } else parts.push(part);
-              }
-              await put("prompt", {
-                messageID: id,
-                entry: { ...entry, parts },
-              });
-            }
-            await put("message", message);
-          }
-          for (const [turnID, turn] of Object.entries(page.turns)) {
-            if (turnIDs.has(turnID)) continue;
-            turnIDs.add(turnID);
-            await put("turn", [turnID, turn]);
-          }
-        }
-        for (let i = 0; i < witness.ids.length; i += MESSAGE_PAGE_SIZE) {
-          const ids = witness.ids.slice(i, i + MESSAGE_PAGE_SIZE);
-          valid(
-            await wait(
-              ctx,
-              snapshot(p.sessionID, {
-                scope: { messageIDs: ids, validate: true },
-              }, signal),
-            ),
-            ids,
-          );
-        }
-        const current = await wait(ctx, core.getSession(p.sessionID, signal));
-        if (
-          staged.pending
-            ? current.revert?.boundaryID !== witness.boundary ||
-              !sameIDs(witness.ids, current.revert?.messageIDs)
-            : !!current.revert
-        ) throw stale();
-        signal?.throwIfAborted();
-        return localWrite(
-          ctx,
-          (tx) => store.finalize(owner, p.id, ordinal, tx),
-          summary,
-        );
-      } catch (cause) {
-        if (store.retire(owner, p.id, false)) await reclaim(ctx, owner, p.id);
-        throw cause;
+            (tx) => store.finishCapture(owner, p.id, ordinal, p.drafts, tx),
+            summary,
+          ));
       }
+      return await (staged.pending
+        ? captures.track(owner, p.sessionID, staged.boundary, capture)
+        : capture());
     },
   });
   for (
@@ -666,4 +764,46 @@ export function registerSavedBranches(
       },
     });
   }
+
+  return async function preservePromptBranch(owner, sessionID, revert, work) {
+    const { target, signal } = work;
+    const core = target.harness.core;
+    if (!target.harness.capabilities.history || !core.snapshotMessages) {
+      return false;
+    }
+    const admitted = captures.current(owner, sessionID, revert.boundaryID);
+    if (admitted.length) await work.wait(Promise.allSettled(admitted));
+    signal?.throwIfAborted();
+    const page = await work.wait(core.snapshotMessages(sessionID, {
+      scope: { messageIDs: revert.messageIDs, validate: true },
+    }, signal));
+    // Validate-only pages return revisions for the exact requested IDs, but
+    // V2 deliberately omits the expanded revert tail from this cheap read.
+    if (page.session.revert?.boundaryID !== revert.boundaryID) return false;
+    const witness: SavedBranchWitness = {
+      stage: promptBranchBoundary({ ...page.session, revert }) ?? undefined,
+      boundary: revert.boundaryID,
+      epoch: page.clock.epoch,
+      ids: revert.messageIDs,
+      revisions: page.revisions ?? {},
+    };
+    if (store.exactCopy(owner, sessionID, witness)) return true;
+    signal?.throwIfAborted();
+    const id = crypto.randomUUID();
+    store.begin(owner, {
+      id,
+      session: sessionID,
+      boundary: revert.boundaryID,
+      created: Date.now(),
+      pending: true,
+      witness: JSON.stringify(witness),
+    });
+    await capturePrepared(
+      owner,
+      { id, sessionID, drafts: 0 },
+      work,
+      (ordinal) => store.finishCapture(owner, id, ordinal, 0),
+    );
+    return true;
+  };
 }

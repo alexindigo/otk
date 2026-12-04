@@ -31,7 +31,9 @@ test("smoke.native-agent-identities-retain-display-labels", {
     "Agent identity reached the provider.",
   );
   expect(
-    traffic.sent.filter(({ frame }) => frame.method === "session.prompt").at(
+    traffic.sent.filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    ).at(
       -1,
     )!
       .frame.params!.agent,

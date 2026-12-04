@@ -2,6 +2,7 @@
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { receivedPrompt } from "../../fixtures/provider.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   prompt,
@@ -18,7 +19,8 @@ import {
   rightClick,
 } from "../../pages/menus.ts";
 import type { Locator, Page } from "@playwright/test";
-import { archiveFault, heldSend } from "./archive-fixture.ts";
+import { archiveFault } from "./archive-fixture.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 
 const plainReason = "The earlier conversation couldn't be saved.";
 const archiveFailure = (page: Page) =>
@@ -415,43 +417,24 @@ test(
       (await state.product("session.get", { sessionID: source.id })).revert,
     ).toBeTruthy();
     // Preservation gates destructive Send, not reversible Revert dispatch.
+    // Addendum 8: a failed browser capture alone does not stop the server
+    // preserving the branch. Take away its capture scope for the consent case.
+    archive.omitSendScope();
     const input = promptBox(page);
     await input.fill("Replacement blocked by quota");
     await input.press("Enter");
-    const choice = heldSend(page);
+    const choice = page.locator('[data-role="user"]').filter({
+      hasText: "Replacement blocked by quota",
+    });
     await expect(choice).toHaveCount(1);
     await expect(choice).toContainText("Earlier conversation not saved");
-    await expect(choice).toContainText(
-      "Replacement not sent; your draft is still here.",
-    );
-    const details = choice.getByRole("button", {
-      name: "Details",
-      exact: true,
-    });
-    const instructions = choice.locator(
-      ".otk-toast-details",
-    );
-    await expect(instructions).toHaveCount(0);
-    await details.click();
-    await expect(instructions).toContainText(
-      "Retry, Send anyway, or Cancel.",
-    );
-    await expect(choice).not.toContainText(plainReason);
-    await details.click();
-    await choice.getByRole("button", { name: "Retry", exact: true })
-      .click();
-    await expect(choice.getByRole("button", { name: "Retry", exact: true }))
-      .toBeEnabled();
-    await details.click();
-    await expect(instructions).toContainText(
-      "Retry, Send anyway, or Cancel.",
-    );
-    await expect(choice).not.toContainText(plainReason);
-    await expect(choice.getByRole("button", { name: "Retry", exact: true }))
+    const identity = await choice.getAttribute("data-message");
+    await expectPrompt(input, "");
+    await page.reload();
+    await expect(choice).toHaveAttribute("data-message", identity!);
+    await expect(await deliveryNoticeAction(choice, "Send anyway"))
       .toBeVisible();
-    await expect(page.getByRole("button", { name: "Send anyway", exact: true }))
-      .toBeVisible();
-    await expectPrompt(input, "Replacement blocked by quota");
+    await page.keyboard.press("Escape");
     expect(
       (await state.product("session.get", { sessionID: source.id })).revert,
     ).toBeTruthy();
@@ -469,6 +452,9 @@ test(
         )
       ),
     ).toBe(false);
+    await (await deliveryNoticeAction(choice, "Edit")).click();
+    await expect(choice).toHaveCount(0);
+    await expectPrompt(input, "Replacement blocked by quota");
   },
 );
 
@@ -671,14 +657,33 @@ test("revert.dismissed-background-failure-keeps-recovery-and-send-consent", {
   }).click();
   expect((await state.product("session.get", { sessionID: source.id })).revert)
     .toBeTruthy();
+  // Addendum 8: browser capture failure does not fault the server's capture.
+  // With no usable capture scope, the forward step must instead hold the send.
+  archive.omitSendScope();
   const input = promptBox(page);
-  await input.fill("Explicit consent is still required");
+  const text = "Explicit consent is still required";
+  await input.fill(text);
   await input.press("Enter");
-  const choice = heldSend(page);
-  await expect(choice.getByRole("button", { name: "Send anyway", exact: true }))
-    .toBeVisible();
-  await choice.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expectPrompt(input, "Explicit consent is still required");
+  const choice = page.locator('[data-role="user"]').filter({ hasText: text });
+  await expect(choice).toHaveCount(1);
+  await expect(choice).toContainText("Earlier conversation not saved");
+  await expect(await deliveryNoticeAction(choice, "Send anyway")).toBeVisible();
+  // Close the overflow menu if it was opened to inspect Send anyway. Edit
+  // may live in the same menu and the helper expects its trigger closed.
+  if (await page.getByRole("menu").isVisible()) {
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+  }
+  await expectPrompt(input, "");
+  const { requests } = await state.observe<{ requests: unknown[] }>({
+    fields: ["requests"],
+  });
+  expect(receivedPrompt(requests, text)).toBe(false);
+  await (await deliveryNoticeAction(choice, "Edit")).click();
+  await expect(choice).toHaveCount(0);
+  await expectPrompt(input, text);
+  expect((await state.product("session.get", { sessionID: source.id })).revert)
+    .toBeTruthy();
 });
 
 test(

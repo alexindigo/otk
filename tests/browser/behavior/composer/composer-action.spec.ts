@@ -46,7 +46,9 @@ for (const source of ["enter", "click"] as const) {
         }
       };
       const sends = () =>
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt");
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        );
       const stops = () =>
         frames.sent.filter(({ frame }) => frame.method === "session.abort");
       const refusal = async (reason: string) => {
@@ -93,7 +95,9 @@ for (const source of ["enter", "click"] as const) {
       const { gate } = await state.queue(["Held provider reply"], "held");
       await state.queue(["Second draft received"]);
       frames.hold((frame, request) =>
-        frame.t === "request.result" && request?.method === "session.prompt"
+        frame.t === "request.result" &&
+        request?.method === "session.outbox.enqueue" &&
+        frame.ref?.key === sends()[0]?.frame.ref?.key
       );
       try {
         await activate();
@@ -108,6 +112,8 @@ for (const source of ["enter", "click"] as const) {
           expect(sends()).toHaveLength(1);
           expect(stops()).toHaveLength(0);
         }
+        // D117: join the local custody handoff, but keep native work held.
+        frames.release();
         await input.fill("Second draft while receipt is held");
         await expect(button).toHaveAccessibleName("Send");
         await expect(button).toBeEnabled();
@@ -117,7 +123,10 @@ for (const source of ["enter", "click"] as const) {
             hasText: "Second draft while receipt is held",
           }).getByText("Queued", { exact: true }),
         ).toBeVisible();
-        expect(sends()).toHaveLength(1);
+        // Packet 1 holds the second prompt in the durable outbox, not the tab.
+        expect(sends()).toHaveLength(2);
+        expect(JSON.stringify(await messages(state, parent.id)))
+          .not.toContain("Second draft while receipt is held");
         expect(stops()).toHaveLength(0);
         await expectPrompt(input, "");
       } finally {
@@ -146,7 +155,9 @@ for (const source of ["enter", "click"] as const) {
     const activation = () =>
       source === "enter" ? input.press("Enter") : button.click();
     const sends = () =>
-      frames.sent.filter(({ frame }) => frame.method === "session.prompt");
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      );
     const receipt = async (count: number) => {
       await expect.poll(() => sends().length).toBe(count);
       const key = sends()[count - 1].frame.ref!.key;
@@ -186,7 +197,9 @@ for (const source of ["enter", "click"] as const) {
         hasText: "New message during native delegation",
       }).getByText("Queued", { exact: true }),
     ).toBeVisible();
-    expect(sends()).toHaveLength(1);
+    expect(sends()).toHaveLength(2);
+    expect(JSON.stringify(await messages(state, parent.id)))
+      .not.toContain("New message during native delegation");
     expect(frames.sent.some(({ frame }) => frame.method === "session.abort"))
       .toBe(false);
     await expectPrompt(input, "");
@@ -217,7 +230,8 @@ for (const source of ["enter", "click"] as const) {
     ).toBe(true);
     await state.release(held.gate);
     await expect(status(parent.id)).toHaveAttribute("data-status", "idle");
-    await state.queue(["Response after Stop"]);
+    const resumedReply = "Response after Stop";
+    await state.queue([resumedReply]);
     await input.fill("Send after Stop worked");
     await expect(button).toBeEnabled();
     await activation();
@@ -226,5 +240,8 @@ for (const source of ["enter", "click"] as const) {
       JSON.stringify(await messages(state, parent.id))
     )
       .toContain("Send after Stop worked");
+    // The user header proves commitment, not completion. Keep the provider
+    // lease alive until the post-Stop reply has actually arrived.
+    await reply(state, page, parent.id, resumedReply);
   });
 }

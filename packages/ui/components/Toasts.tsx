@@ -206,7 +206,9 @@ export default function Toasts(
                 : failure()?.heading ?? note().title;
             const body = () => {
               const text = failure()?.reason ??
-                (!targetOpen() ? note().body : undefined);
+                (note().referenceOnly || !targetOpen()
+                  ? note().body
+                  : undefined);
               return text !== heading() ? text : undefined;
             };
             const preview = () => {
@@ -438,45 +440,47 @@ export default function Toasts(
                             {locationLine()}
                           </Show>
                         </div>
-                        <div class="otk-toast-disclosure">
-                          <Popover
-                            label="Details"
-                            trigger={
-                              <span class="otk-control-label">Details</span>
-                            }
-                            triggerClass="otk-toast-details-button"
-                            anchorName={anchor}
-                            place="beside"
-                            restoreOnLightDismiss
-                            control={bindDetails}
-                            onOpen={hold}
-                            onClose={hold}
-                          >
-                            <Show when={detailsOpen()}>
-                              <div class="otk-toast-details">
-                                <p>{detailsLocation()}</p>
-                                <p>{body() ?? heading()}</p>
-                                <Show when={failure()}>
-                                  {(value) => (
-                                    <>
-                                      <Show when={value().recovery}>
-                                        {(text) => <p>{text()}</p>}
-                                      </Show>
-                                      <FailureDetailsFacts
-                                        failure={value()}
-                                        shownReason={body() ?? heading()}
-                                      />
-                                    </>
-                                  )}
-                                </Show>
-                                {detail()}
-                                <Show when={note().createdAt}>
-                                  {(time) => <Clock at={time()} />}
-                                </Show>
-                              </div>
-                            </Show>
-                          </Popover>
-                        </div>
+                        <Show when={!note().referenceOnly}>
+                          <div class="otk-toast-disclosure">
+                            <Popover
+                              label="Details"
+                              trigger={
+                                <span class="otk-control-label">Details</span>
+                              }
+                              triggerClass="otk-toast-details-button"
+                              anchorName={anchor}
+                              place="beside"
+                              restoreOnLightDismiss
+                              control={bindDetails}
+                              onOpen={hold}
+                              onClose={hold}
+                            >
+                              <Show when={detailsOpen()}>
+                                <div class="otk-toast-details">
+                                  <p>{detailsLocation()}</p>
+                                  <p>{body() ?? heading()}</p>
+                                  <Show when={failure()}>
+                                    {(value) => (
+                                      <>
+                                        <Show when={value().recovery}>
+                                          {(text) => <p>{text()}</p>}
+                                        </Show>
+                                        <FailureDetailsFacts
+                                          failure={value()}
+                                          shownReason={body() ?? heading()}
+                                        />
+                                      </>
+                                    )}
+                                  </Show>
+                                  {detail()}
+                                  <Show when={note().createdAt}>
+                                    {(time) => <Clock at={time()} />}
+                                  </Show>
+                                </div>
+                              </Show>
+                            </Popover>
+                          </div>
+                        </Show>
                         {close()}
                         <Show
                           when={note().operation || subject() || preview() ||

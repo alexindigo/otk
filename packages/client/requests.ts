@@ -223,6 +223,7 @@ export class RequestTracker {
     // Reads belong to their consumer and leases to their connection. Only
     // durable operations hand off to a new document, not bootstrap work.
     return !method.startsWith("bootstrap.") &&
+      requestMetadata.get(method)?.reloadCustody !== "feature" &&
       (this.options.kind?.(method) ?? "mutation") === "mutation";
   }
   #save(): void {

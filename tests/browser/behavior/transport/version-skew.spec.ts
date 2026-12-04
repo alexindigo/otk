@@ -4,7 +4,8 @@ import type { WebSocketRoute } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { chips, reply } from "../../pages/composer.ts";
+import { chips } from "../../pages/composer.ts";
+import { expectForwardedPromptHandoff } from "./forwarded-prompt.ts";
 
 test(
   "transport.reload checkpoint is shared by the badge and stable toast",
@@ -185,7 +186,13 @@ for (const outcome of ["rejected", "preparing"] as const) {
     const session = await state.native<{ id: string }>("/session", "POST", {
       title: "Reload custody",
     });
-    const frames = await wire(page);
+    const frames = await wire(
+      page,
+      (frame) =>
+        outcome === "rejected" && frame.method === "session.outbox.enqueue"
+          ? { ...frame, params: { ...frame.params, sessionID: "" } }
+          : frame,
+    );
     await openSession(state, page, session.id);
     frames.hold((frame, request) =>
       outcome === "preparing"
@@ -196,9 +203,8 @@ for (const outcome of ["rejected", "preparing"] as const) {
           frame.t === "load.chunk" &&
             (frame.data as { kind?: string })?.kind === "message-page" ||
           request?.method === "session.messages" ||
-          request?.method === "session.prompt"
+          request?.method === "session.outbox.enqueue"
     );
-    if (outcome === "rejected") await state.queue(["Held native send"]);
     const prompt = promptBox(page);
     if (outcome === "preparing") {
       await prompt.press("ArrowUp");
@@ -211,13 +217,10 @@ for (const outcome of ["rejected", "preparing"] as const) {
     const id = await pending.getAttribute("data-message");
     if (outcome === "rejected") {
       await expect.poll(() =>
-        frames.sent.some(({ frame }) => frame.method === "session.prompt")
-      ).toBe(true);
-      await expect.poll(async () =>
-        JSON.stringify(
-          await state.native<unknown>(`/session/${session.id}/message`),
+        frames.held.some(({ request }) =>
+          request?.method === "session.outbox.enqueue"
         )
-      ).toContain("Held native send");
+      ).toBe(true);
     } else {
       await expect.poll(() =>
         frames.held.some(({ request }) =>
@@ -225,48 +228,29 @@ for (const outcome of ["rejected", "preparing"] as const) {
         )
       ).toBe(true);
       expect(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        ),
       ).toHaveLength(0);
     }
     await prompt.fill("Newer draft stays independent");
+    frames.held.splice(0);
     await page.reload();
     const entry = page.locator(`[data-message="${id}"]`);
     await expect(entry).toContainText(original);
     await expectPrompt(prompt, "Newer draft stays independent");
     await expect(page.locator('[data-connection-state="connected"]').first())
       .toBeVisible();
-    if (outcome === "rejected") {
-      const request = frames.sent.find(({ frame }) =>
-        frame.method === "session.prompt"
-      )!.frame;
-      frames.fault({
-        t: "request.rejected",
-        ref: request.ref,
-        error: {
-          code: "native.rejected",
-          diagnosticID: "reload-rejected",
-          retry: "new-intent",
-          facts: { reason: "Native refused the restored send" },
-        },
-      });
-      await expect(
-        page.locator(".otk-toast").filter({
-          hasText: "Native refused the restored send",
-        }),
-      ).toHaveCount(1);
-      await expect(entry).not.toContainText("Native refused the restored send");
-    } else {
-      await expect(
-        page.locator(".otk-toast").filter({
-          hasText: "before this message was sent",
-        }),
-      ).toHaveCount(1);
-      await expect(entry).not.toContainText("before this message was sent");
-      expect(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
-      ).toHaveLength(0);
-    }
+    // D116/D117: a reload does not resume preparation or replay a lost
+    // admission result. The exact absent ID owns one Not sent bubble.
     await expect(entry).toHaveAttribute("data-send-state", "failed");
+    await expect(entry).toContainText("This prompt did not reach the server");
+    await expect(entry).toHaveCount(1);
+    expect(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ),
+    ).toHaveLength(outcome === "rejected" ? 1 : 0);
     await expectPrompt(prompt, "Newer draft stays independent");
   });
 }
@@ -283,25 +267,36 @@ test(
     const frames = await wire(page);
     await openSession(state, page, session.id);
     frames.hold((frame, request) =>
-      frame.t === "content" && frame.sessionID === session.id ||
+      (frame.t === "content" || frame.t === "session.outbox") &&
+        frame.sessionID === session.id ||
       frame.t === "load.chunk" &&
         (frame.data as { kind?: string })?.kind === "message-page" ||
       request?.method === "session.messages" ||
-      request?.method === "session.prompt" && frame.t === "request.result"
+      (request?.method === "session.outbox.enqueue" ||
+          request?.method === "session.outbox.status") &&
+        frame.t === "request.result"
     );
-    await state.queue(["One native send survived Reload."]);
+    const text = "Original pending send, preserve its identity and bytes";
+    const answer = "One native send survived Reload.";
+    await state.queue([answer]);
     const prompt = promptBox(page);
-    await prompt.fill("Original pending send, preserve its identity and bytes");
+    await prompt.fill(text);
     await page.getByRole("button", { name: "Send", exact: true }).click();
     const pending = page.locator('[data-send-state="pending"]');
     await expect(pending).toBeInViewport();
-    const id = await pending.getAttribute("data-message");
+    const id = (await pending.getAttribute("data-message"))!;
     const key = await pending.getAttribute("data-send-key");
     await expect.poll(async () =>
       JSON.stringify(
         await state.native<unknown>(`/session/${session.id}/message`),
       )
-    ).toContain("One native send survived Reload.");
+    ).toContain(answer);
+    await expect.poll(() =>
+      state.product("session.outbox.status", {
+        sessionID: session.id,
+        messageID: id,
+      })
+    ).toMatchObject({ state: "forwarded" });
     await prompt.fill("Newer unsent draft must survive too");
     frames.fault({
       t: "error",
@@ -316,19 +311,23 @@ test(
       exact: true,
     }).click();
     await expectPrompt(prompt, "Newer unsent draft must survive too");
-    const entry = page.locator(`[data-message="${id}"]`);
-    await expect(entry).toHaveAttribute("data-send-key", key!);
-    await expect(entry).toContainText("Original pending send");
-    frames.release();
-    await reply(state, page, session.id, "One native send survived Reload.");
-    await expect(entry).toHaveAttribute("data-send-state", "committed");
-    await expect(entry).toHaveCount(1);
+    await expectForwardedPromptHandoff(
+      state,
+      page,
+      frames,
+      session.id,
+      id,
+      text,
+      answer,
+    );
     await expectPrompt(prompt, "Newer unsent draft must survive too");
     expect(
       new Set(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt")
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        )
           .map(({ frame }) => frame.ref!.key),
-      ).size,
-    ).toBe(1);
+      ),
+    ).toEqual(new Set([key]));
   },
 );

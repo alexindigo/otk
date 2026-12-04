@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { InboxModel } from "./inbox.ts";
 import type { IntentGroup, RequestOptions } from "./requests.ts";
-import {
-  ascendingID,
-  type RequestOrigin,
-  type SubmissionReceipt,
-} from "@otk/protocol";
+import { ascendingID, type RequestOrigin } from "@otk/protocol";
 import type {
   QueueAdmission,
   SavedSend,
   SendCustody,
   SendDispatch,
   SessionDelivery,
+  SubmissionResult,
 } from "./session-delivery.ts";
 import type { PendingSend } from "./pending-send.ts";
 import { refusedSend, type SendOutcome } from "./send-outcome.ts";
@@ -31,7 +28,7 @@ export interface SessionSubmission {
       dispatch: () => void,
       messageID: string,
       track?: SendDispatch["track"],
-    ) => Promise<SubmissionReceipt | null>,
+    ) => Promise<SubmissionResult>,
     origin?: RequestOrigin | RestoredSubmission,
     entry?: PendingSend,
     capture?: DraftSendCapture,
@@ -74,7 +71,7 @@ export function createSessionSubmission({
     origin: RequestOrigin,
     activation?: string,
     restored?: RestoredSubmission["saved"],
-  ): Promise<SubmissionReceipt | null> => {
+  ): Promise<SubmissionResult> => {
     const intent = restored ? undefined : group?.();
     const send = {
       ...(restored
@@ -107,7 +104,9 @@ export function createSessionSubmission({
     );
     sendDiagnostic("receipt", {
       ...trace,
-      state: result?.state ?? "unconfirmed",
+      state: result && "outbox" in result
+        ? result.outbox.state
+        : result?.state ?? "unconfirmed",
     });
     void bookkeep().then((path) => {
       if (path !== undefined) return inbox.visit(path, visit);
@@ -146,6 +145,13 @@ export function createSessionSubmission({
       entry,
       messageID,
       capture && {
+        admittedByServer: () => {
+          if (capture.accept) capture.accept();
+          else {capture.take(messageID, () => {})?.({
+              kind: "started",
+              messageID,
+            });}
+        },
         admit(id, check, intent) {
           settle = capture.take(id, check, intent);
           if (!settle) {

@@ -331,3 +331,40 @@ Deno.test("reload storage retains only identity metadata and never resubmits a m
   assertEquals(sent.some((frame) => frame.t === "request"), false);
   restored.stop();
 });
+
+Deno.test("D117: an outbox enqueue is not in either generic request checkpoint", () => {
+  let saved: unknown;
+  const storage = {
+    load: () => saved,
+    save(value: unknown) {
+      saved = structuredClone(value);
+    },
+  };
+  const tracker = new RequestTracker({ send() {}, storage });
+  const window = { id: crypto.randomUUID(), expiresAt: Date.now() + 10_000 };
+  tracker.connect(window, 2);
+  const operation = tracker.capture("session.outbox.enqueue", {
+    sessionID: "opcv1-ses_test",
+    messageID: "msg_12345678901234567890",
+    mode: "normal",
+    parts: [{ kind: "text", text: "Feature owned input" }],
+  });
+  const snapshot = tracker.snapshot();
+  for (const record of [saved, snapshot]) {
+    assertEquals(
+      JSON.stringify(record).includes(operation.state.ref.key),
+      false,
+    );
+    assertEquals(JSON.stringify(record).includes("Feature owned input"), false);
+  }
+  const sent: RequestControl[] = [];
+  const resumed = new RequestTracker({
+    send: (frame) => sent.push(frame),
+    storage,
+  });
+  resumed.restore(snapshot);
+  resumed.connect(window, 2);
+  assertEquals(sent, []);
+  resumed.stop();
+  tracker.stop();
+});

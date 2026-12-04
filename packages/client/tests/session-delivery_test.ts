@@ -8,19 +8,181 @@ import { createTranscriptProjection } from "../transcript-projection.ts";
 import type { TranscriptOwner } from "../transcript.ts";
 import type {
   AssistantMessage,
+  PromptEvidence,
   PromptReceipt,
   UserMessage,
+  WithdrawReceipt,
 } from "@otk/protocol";
 import { RequestFailure } from "../failures.ts";
 import { pendingMessage } from "../pending-send.ts";
 import type { SendOutcome } from "../send-outcome.ts";
-import { createDrafts, type Draft } from "../drafts.ts";
+import { createDrafts, type Draft, emptyDraft } from "../drafts.ts";
+import {
+  createPromptRecords,
+  type LocalPromptRecord,
+} from "../prompt-record.ts";
 import { createSessionSubmission } from "../session-submission.ts";
+
+Deno.test("Stop availability includes shared unstarted outbox items, not forwarding or failed items", () => {
+  const { owner } = fixture();
+  const states = [
+    "queued",
+    "needs-consent",
+    "forwarding",
+    "uncertain",
+    "rejected",
+  ] as const;
+  owner.outbox(states.map((state, i) => ({
+    messageID: state,
+    state,
+    createdAt: i,
+    intent: "queue",
+    parts: [],
+  })));
+  assertEquals(owner.state.unstarted.map(({ messageID }) => messageID), [
+    "queued",
+    "needs-consent",
+  ]);
+  owner.outbox([]);
+  assertEquals(owner.state.unstarted, []);
+  owner.stop();
+});
+
+Deno.test("a durable branch hold publishes Send anyway bound to this ID and boundary, and Edit recalls the ID", async () => {
+  const calls: string[][] = [];
+  const owner = createSessionDelivery({
+    target: { sidecarId: "server", sessionID: "session" },
+    title: () => undefined,
+    transcript: () => undefined,
+    consentOutbox(id, boundary) {
+      calls.push([id, boundary]);
+      return Promise.resolve(true);
+    },
+    recallOutbox(id) {
+      calls.push([id]);
+      return Promise.resolve(true);
+    },
+  });
+  const hold = {
+    messageID: "prompt",
+    createdAt: 1,
+    parts: [],
+    state: "needs-consent" as const,
+    intent: "queue" as const,
+    consentBoundary: "exact",
+  };
+  owner.outbox([hold]);
+  const notice = owner.presentation("prompt")?.consent;
+  assertEquals(notice?.actions.map(({ label }) => label), [
+    "Send anyway",
+    "Edit",
+  ]);
+  notice?.actions[0].run();
+  assertEquals(owner.presentation("prompt")?.consent?.actions, []);
+  await Promise.resolve();
+  await Promise.resolve();
+  owner.presentation("prompt")?.consent?.actions[1].run();
+  assertEquals(calls, [["prompt", "exact"], ["prompt"]]);
+  owner.outbox([]);
+  notice?.actions[0].run();
+  assertEquals(calls, [["prompt", "exact"], ["prompt"]]);
+  owner.stop();
+});
+
+Deno.test("D87 reports a rejection only in the tab that submitted that ID", () => {
+  const { owner } = fixture();
+  owner.outbox([{
+    messageID: "another-tab",
+    state: "rejected",
+    parts: [],
+    createdAt: 1,
+    intent: "queue",
+    reason: "Invalid selection",
+  }]);
+  assertEquals(owner.submitted("another-tab"), false);
+  assertEquals(owner.presentation("another-tab")?.phase, "failed");
+  owner.stop();
+});
+
+Deno.test("D117 moves the restored Sending bubble to the status row without a gap or browser mirror", async () => {
+  const local: LocalPromptRecord = {
+    session: "server/opcv2-root",
+    messageID: "restored",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "Kept input" },
+  };
+  let durable = [local.messageID];
+  const published: Array<[boolean, string | undefined, string[]]> = [];
+  const prompts = createPromptRecords({
+    save(rows) {
+      durable = rows.map((row) => row.messageID);
+    },
+    publish() {
+      observe();
+    },
+  });
+  const { owner, projection } = fixture(
+    undefined,
+    undefined,
+    "normal",
+    (id) => {
+      const row = prompts.get(id);
+      return row?.phase === "merged" ? undefined : row;
+    },
+  );
+  function observe() {
+    published.push([
+      !!projection.entry(local.messageID)?.send,
+      owner.presentation(local.messageID)?.label,
+      durable,
+    ]);
+  }
+  prompts.restore([local]);
+  owner.localPrompt(local);
+  assertEquals(owner.presentation(local.messageID)?.label, "Sending");
+  assertEquals(
+    projection.entry(local.messageID)?.send?.message.id,
+    local.messageID,
+  );
+  // The hydration publication precedes acquisition of the transcript view.
+  published.length = 0;
+  const stop = owner.subscribe(observe);
+  try {
+    await prompts.reconcile(local.messageID, () =>
+      Promise.resolve({
+        handoff() {
+          owner.adoptOutboxItem({
+            messageID: local.messageID,
+            state: "queued",
+            intent: "queue",
+            createdAt: 1,
+            parts: [{ kind: "text", text: local.content.input }],
+          });
+        },
+      }));
+    owner.clearLocalPrompt(local.messageID);
+    assertEquals(prompts.get(local.messageID), undefined);
+    assert(published.length > 0);
+    for (const snapshot of published) {
+      assertEquals(snapshot, [true, "Queued", []]);
+    }
+    owner.outbox([], [{ messageID: local.messageID, state: "forwarded" }]);
+    assertEquals(
+      projection.entry(local.messageID)?.send?.message.id,
+      local.messageID,
+    );
+  } finally {
+    stop();
+    owner.stop();
+  }
+});
 
 function fixture(
   committed?: (message: UserMessage) => void,
-  withdraw?: (id: string) => Promise<{ state: "withdrawn" }>,
+  withdraw?: (id: string) => Promise<WithdrawReceipt>,
   observation: "normal" | "missing" | "no-entry" = "normal",
+  localRecord?: (id: string) => LocalPromptRecord | undefined,
+  checkSubmission?: (id: string) => Promise<PromptEvidence>,
 ) {
   const projection = createTranscriptProjection();
   const listeners = new Set<() => void>(),
@@ -69,7 +231,7 @@ function fixture(
       if (feedback) notices.set(id, feedback);
       else notices.delete(id);
     },
-    ...{ withdraw },
+    ...{ withdraw, localRecord, checkSubmission },
     clock: {
       set(run, ms) {
         assertEquals(ms, SEND_OBSERVATION_MS);
@@ -372,6 +534,47 @@ Deno.test("Stop waits for a dispatched receipt and never guesses an unconfirmed 
   assertEquals((await send).kind, "withdrawn");
   assertEquals(calls, ["native-id"]);
   assertEquals(unstarted(), []);
+});
+
+Deno.test("D113: Stop uses the held shell's started receipt instead of withdrawing a prompt", async () => {
+  const calls: string[] = [];
+  const { owner, counts, notices } = fixture(undefined, (id) => {
+    calls.push(id);
+    return Promise.resolve({ state: "absent" });
+  });
+  const messageID = "shell-id";
+  const started = { state: "started", messageID } as const;
+  const receipt = Promise.withResolvers<PromptReceipt>();
+  const outcomes: SendOutcome[] = [];
+  const send = owner.send(
+    (dispatch) => {
+      dispatch();
+      return receipt.promise;
+    },
+    undefined,
+    messageID,
+    {
+      outcome(value) {
+        outcomes.push(value);
+      },
+    },
+  );
+  try {
+    const stop = owner.withdraw();
+    assertEquals(owner.state.unstarted[0]?.stopping, true);
+    receipt.resolve(started);
+    assertEquals(await stop, [{ ...started, custody: true }]);
+    assertEquals(calls, []);
+    const outcome = { kind: "started", messageID } as const;
+    assertEquals(await send, outcome);
+    assertEquals(outcomes, [outcome]);
+    assertEquals(owner.state.unstarted, []);
+    assertEquals(counts().timers, 0);
+    assertEquals(notices.size, 0);
+  } finally {
+    receipt.resolve(started);
+    owner.stop();
+  }
 });
 
 for (const hasEntry of [true, false]) {
@@ -922,6 +1125,143 @@ Deno.test("unacknowledged send publishes one notice; Check send observes without
   await sending;
   f.owner.stop();
 });
+
+Deno.test("2.240 legacy uncertainty does not fence a newer send; exact absence keeps a recoverable draft", async () => {
+  const check = Promise.withResolvers<PromptEvidence>();
+  const observed = Promise.withResolvers<string>();
+  const f = fixture(undefined, undefined, "normal", undefined, (id) => {
+    observed.resolve(id);
+    return check.promise;
+  });
+  const drafts = createDrafts(), key = "server/opcv2-root";
+  drafts.writer(key)({ ...emptyDraft(), input: "old text" });
+  const capture = drafts.captureSend(key, drafts.current(key));
+  const settle = capture.take("old", () => {})!;
+  settle({ kind: "unconfirmed", reason: "Prior handoff interrupted" });
+  const posts: string[] = [];
+  try {
+    void f.owner.restore(
+      {
+        id: "legacy-old",
+        messageID: "old",
+        prompt: { mode: "normal", sessionID: "opcv2-root", parts: [] },
+        entry: {
+          intent: { clientID: "tab", key: "legacy-old" },
+          message: pendingMessage("old", "opcv2-root", [{
+            kind: "text",
+            text: "old text",
+          }]),
+          phase: "pending",
+        },
+        phase: "unconfirmed",
+        forwarded: true,
+        attempted: true,
+        failure: {
+          code: "send.unconfirmed",
+          diagnosticID: "legacy-old",
+          retry: "none",
+        },
+      },
+      undefined,
+      { outcome: settle, recovery: () => capture.recovery?.("old") },
+    );
+    drafts.writer(key)({ ...emptyDraft(), input: "new draft" });
+    const began = Promise.withResolvers<void>();
+    void f.owner.restore(
+      {
+        id: "legacy-new",
+        messageID: "new",
+        phase: "queued",
+        forwarded: false,
+        attempted: false,
+      },
+      undefined,
+      undefined,
+      (dispatch) => {
+        dispatch();
+        posts.push("new");
+        began.resolve();
+        return Promise.resolve({ messageID: "new", state: "started" });
+      },
+      {
+        ready: () => "runnable",
+        prompt: { mode: "normal", sessionID: "opcv2-root", parts: [] },
+      },
+    );
+    await Promise.resolve();
+    assertEquals(posts, ["new"]);
+    await began.promise;
+    const checked = f.notices.get("legacy-old")?.action;
+    assertEquals(checked?.label, "Check send");
+    checked?.run();
+    assertEquals(await observed.promise, "old");
+    assertEquals(f.owner.presentation("old")?.phase, "unconfirmed");
+    check.resolve({ state: "absent" });
+    await check.promise;
+    const result = f.owner.presentation("old")?.consent;
+    assertEquals(result?.text, "Not sent");
+    assertEquals(result?.actions.map(({ label }) => label), ["Recover draft"]);
+    assertEquals(drafts.current(key).input, "new draft");
+    assertEquals(
+      f.owner.snapshot().some(({ messageID }) => messageID === "old"),
+      true,
+    );
+    result?.actions[0].run();
+    assertEquals(drafts.current(key).input, "old text\n\nnew draft");
+    assertEquals(f.owner.presentation("old"), undefined);
+    assertEquals(f.projection.entry("old")?.send, undefined);
+    assertEquals(posts, ["new"]);
+  } finally {
+    f.owner.stop();
+  }
+});
+
+for (const state of ["absent", "unconfirmed", "started"] as const) {
+  Deno.test(`2.240 legacy withdrawal honors native ${state} verdict`, async () => {
+    const calls: string[] = [];
+    const { owner } = fixture(undefined, (id) => {
+      calls.push(id);
+      return Promise.resolve({ state });
+    });
+    const outcomes: SendOutcome[] = [];
+    try {
+      const send = owner.restore(
+        {
+          id: "previous",
+          messageID: "same-id",
+          phase: "queued",
+          forwarded: true,
+          attempted: true,
+          entry: {
+            intent: { clientID: "tab", key: "previous" },
+            message: pendingMessage("same-id", "opcv2-root", []),
+            phase: "pending",
+          },
+        },
+        undefined,
+        {
+          outcome: (outcome) => {
+            outcomes.push(outcome);
+          },
+        },
+      );
+      assertEquals(await owner.withdraw(), [{
+        messageID: "same-id",
+        state,
+        custody: true,
+      }]);
+      assertEquals(calls, ["same-id"]);
+      const expected = state === "absent" ? "withdrawn" : state;
+      assertEquals((await send).kind, expected);
+      assertEquals(outcomes.map(({ kind }) => kind), [expected]);
+      if (state === "absent") {
+        assertEquals(owner.presentation("same-id"), undefined);
+      }
+    } finally {
+      owner.stop();
+    }
+  });
+}
 
 Deno.test("a local pending body cannot satisfy native admission or suppress read-only recovery", async () => {
   const f = fixture();

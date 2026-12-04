@@ -32,6 +32,64 @@ function attachmentDB() {
   };
 }
 
+Deno.test("reload hydrates prompt and legacy attachment owners before reclaiming their bytes", async () => {
+  const data = new Map<string, string>();
+  const storage = {
+    get length() {
+      return data.size;
+    },
+    getItem: (key: string) => data.get(key) ?? null,
+    key: (index: number) => [...data.keys()][index] ?? null,
+    setItem: (key: string, value: string) => data.set(key, value),
+  };
+  const db = attachmentDB();
+  function open() {
+    const drafts = createDrafts(undefined, {
+      scope: db,
+      unavailable() {},
+      savePrompts(records) {
+        reload.writeInput("prompts", records);
+      },
+    });
+    const reload = createReload({
+      storage,
+      files: drafts.reloadFiles,
+      navigate() {},
+      owners: { drafts, prompts: drafts.promptReload! },
+    });
+    return { drafts, reload };
+  }
+  const key = "local/saved-branch";
+  const chip = {
+    id: "image",
+    label: "earlier.png",
+    part: {
+      kind: "file" as const,
+      source: "upload" as const,
+      name: "earlier.png",
+      mime: "image/png",
+      dataBase64: "AAAA",
+    },
+  };
+  const first = open();
+  await first.reload.ready;
+  first.drafts.writer(key)({
+    input: "Reuse saved prompt",
+    chips: [chip],
+    mode: "normal",
+  });
+  await first.reload.persist();
+  const id = first.drafts.prompts!.draft(key)?.messageID;
+  const second = open();
+  await second.reload.ready;
+  assertEquals(second.drafts.prompts!.draft(key)?.messageID, id);
+  assertEquals(second.drafts.current(key).chips[0].part, chip.part);
+  await second.reload.persist();
+  const third = open();
+  await third.reload.ready;
+  assertEquals(third.drafts.current(key).chips[0].part, chip.part);
+});
+
 Deno.test("Reload checkpoints before probing and stays put when unreachable", async () => {
   const steps: string[] = [];
   let saved: string | null = null;
@@ -51,6 +109,42 @@ Deno.test("Reload checkpoints before probing and stays put when unreachable", as
   });
   await assertRejects(() => reload.run(), ReloadRefused);
   assertEquals(steps, ["checkpoint", "probe"]);
+});
+
+Deno.test("input writes through before unload and its owner can retry an interrupted write", async () => {
+  const values = new Map<string, string>();
+  let denied = false;
+  let writes = 0;
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem(key: string, value: string) {
+      if (denied) throw new DOMException("No space", "QuotaExceededError");
+      writes++;
+      values.set(key, value);
+    },
+  };
+  const drafts = createDrafts();
+  const reload = createReload({ storage, navigate() {}, owners: { drafts } });
+  await reload.ready;
+  const release = reload.observeInput("drafts", drafts.subscribe);
+  const write = drafts.writer("local/session");
+  write((draft) => ({ ...draft, input: "one" }));
+  write((draft) => ({ ...draft, input: "two" }));
+  await Promise.resolve();
+  assertEquals(writes, 1);
+  denied = true;
+  write((draft) => ({ ...draft, input: "kept in memory" }));
+  await Promise.resolve();
+  assertEquals(reload.failure()?.reason.includes("No space"), true);
+  denied = false;
+  reload.failure()?.retry();
+  assertEquals(reload.failure(), undefined);
+  denied = true;
+  const restored = createDrafts();
+  await createReload({ storage, navigate() {}, owners: { drafts: restored } })
+    .ready;
+  assertEquals(restored.current("local/session").input, "kept in memory");
+  release();
 });
 
 Deno.test("reload restores a definitive rejection as the same settled receipt", async () => {

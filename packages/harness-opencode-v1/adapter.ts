@@ -1918,13 +1918,20 @@ export class OpencodeV1Adapter implements Harness {
       (values) => sink.projectSeeds?.(values),
     );
     if (seeds) sink.projectSeeds?.(seeds.projects);
-    if (seeds && this.#target.retainedSessions?.length) {
+    const retained = this.#target.retainedSessions ?? [];
+    // A connected generation must refresh both the pending server queue and
+    // open transcripts, which can submit a held draft as soon as it connects.
+    const demanded = new Set(retained);
+    for (const entry of this.#index.snapshotEntries()) {
+      if (this.buffers.subscribed(entry.id)) demanded.add(entry.id);
+    }
+    if (seeds && demanded.size) {
       await this.digest?.hydrate?.(
-        this.#target.retainedSessions,
+        [...demanded],
         controller.signal,
         true,
       );
-      for (const id of this.#target.retainedSessions) {
+      for (const id of demanded) {
         const entry = this.#index.getMetadata(id);
         if (entry) entries.set(id, entry);
       }
@@ -2055,6 +2062,11 @@ export class OpencodeV1Adapter implements Harness {
     // directory whose work was already observed on the preceding connection.
     for (const id of this.#liveWork.keys()) {
       const directory = this.#index.getMetadata(id)?.directory;
+      if (directory) directories.add(directory);
+    }
+    for (const id of demanded) {
+      const directory = (entries.get(id) ?? this.#index.getMetadata(id))
+        ?.directory;
       if (directory) directories.add(directory);
     }
     await each(entries.values(), (entry) => {

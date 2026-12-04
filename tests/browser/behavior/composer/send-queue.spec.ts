@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
-import { expectPrompt } from "../../support/prompt.ts";
+import { expectPrompt, promptValue } from "../../support/prompt.ts";
+import { assertPromptCustody } from "../../../support/prompt-custody.ts";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
@@ -51,7 +52,8 @@ async function expectParentPromptReceipt(
 ) {
   await expect.poll(() => {
     const key = frames.sent.find(({ frame }) =>
-      frame.method === "session.prompt" && frame.params?.sessionID === id
+      frame.method === "session.outbox.enqueue" &&
+      frame.params?.sessionID === id
     )?.frame.ref?.key;
     return key &&
       frames.received.find((frame) =>
@@ -181,30 +183,24 @@ for (const surface of ["bubble", "menu"] as const) {
         }
         if (surface === "bubble") {
           const parentID = frames.sent.find(({ frame }) =>
-            frame.method === "session.prompt" && frame.params?.sessionID === id
+            frame.method === "session.outbox.enqueue" &&
+            frame.params?.sessionID === id
           )?.frame.params?.messageID;
           if (typeof parentID !== "string") {
             throw new Error("Missing parent prompt identity");
           }
           const parentInCustody = () =>
             page.evaluate((id) => {
-              // Take the real reload checkpoint without navigating away.
-              globalThis.dispatchEvent(new Event("beforeunload"));
-              const checkpoint = Object.entries(sessionStorage).find(([key]) =>
-                key.startsWith("otk.reload.v1:")
-              )?.[1];
-              if (!checkpoint) throw new Error("Missing reload checkpoint");
-              // The reload format tags every array, object and scalar.
-              const entries = JSON.parse(checkpoint)[1] as [
-                string,
-                [[string, string], [string, [string, unknown][]]],
-              ][];
-              const drafts = entries.find(([, [key]]) => key[1] === "drafts");
-              const sends = drafts?.[1][1][1].find(([key]) => key === "sends");
-              if (!sends) throw new Error("Missing Draft custody checkpoint");
-              return JSON.stringify(sends[1]).includes(
-                JSON.stringify(["value", id]),
-              );
+              // D117: inspect the write-through records, not the old drafts.sends
+              // list, without asking the page to checkpoint first.
+              return [
+                ...Object.entries(sessionStorage),
+                ...Object.entries(localStorage),
+              ]
+                .some(([key, value]) =>
+                  key.startsWith("otk.reload.v1:") &&
+                  value.includes(JSON.stringify(["value", id]))
+                );
             }, parentID);
           await input(page).fill(text);
           const time = new Date();
@@ -213,9 +209,10 @@ for (const surface of ["bubble", "menu"] as const) {
           try {
             await sendPrompt(page);
             await page.clock.runFor(100);
-            expect(await parentInCustody()).toBe(true);
-            // Native start retires the parent's Draft custody without changing
-            // the follow-up. Deliver it while the 250 ms Enter is still pending.
+            // Packet 1 / 2.222: the durable receipt already retired browser
+            // custody, even while the parent transcript is held.
+            expect(await parentInCustody()).toBe(false);
+            // Release native start while the 250 ms Enter guard is pending.
             frames.release();
             await expect.poll(parentInCustody, {
               timeout: 30_000,
@@ -232,9 +229,11 @@ for (const surface of ["bubble", "menu"] as const) {
         await expect(bubble.getByText("Queued", { exact: true })).toBeVisible();
         await expect(bubble).toHaveCount(1);
         expect(
-          frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
+          frames.sent.filter(({ frame }) =>
+            frame.method === "session.outbox.enqueue"
+          ),
         )
-          .toHaveLength(1);
+          .toHaveLength(surface === "menu" ? 3 : 2);
         await expectPrompt(input(page), "");
         if (surface === "menu") {
           await input(page).fill("Also check the rollback instructions.");
@@ -272,7 +271,7 @@ for (const surface of ["bubble", "menu"] as const) {
         await expectPrompt(
           input(page),
           surface === "menu"
-            ? `${text}\n\nAlso check the rollback instructions.`
+            ? `Also check the rollback instructions.\n\n${text}` // D116/addendum 5: append to the open draft.
             : text,
         );
         if (surface === "menu") {
@@ -456,10 +455,13 @@ test(
     const messageID = await row.getAttribute("data-message");
     const attempts = () =>
       frames.sent.filter(({ frame }) =>
-        frame.method === "session.prompt" &&
+        frame.method === "session.outbox.enqueue" &&
         frame.params?.messageID === messageID
       ).length;
     const originalAttempts = attempts();
+    // Snow Leopard packet 1 / 2.222: the server, not the reload checkpoint,
+    // owns an item once the bubble publishes Queued.
+    expect(originalAttempts).toBe(1);
     const checkpoint = () =>
       page.evaluate(() => ({
         checkpoint: Object.entries(sessionStorage).find(([key]) =>
@@ -479,13 +481,14 @@ test(
     await expect(restoredFirst.getByText("Queued", { exact: true }))
       .toBeVisible();
     const saved = await checkpoint();
-    expect(saved.checkpoint).toContain(first);
-    expect(saved.checkpoint).toContain(text);
-    expect(saved.checkpoint).toContain("queued-proof.png");
+    expect(saved.checkpoint ?? "").not.toContain(first);
+    expect(saved.checkpoint ?? "").not.toContain(text);
+    expect(saved.checkpoint ?? "").not.toContain("queued-proof.png");
     expect(saved.storage).not.toContain(bytes);
     await input(page).fill("Draft typed after reload");
     await recall.click();
-    await expectPrompt(input(page), `${text}\n\nDraft typed after reload`);
+    // D116/addendum 5: Recall appends to the open draft, preserving its identity.
+    await expectPrompt(input(page), `Draft typed after reload\n\n${text}`);
     await expect(readyChips(page)).toHaveCount(1);
     await expect(readyChips(page).locator("img")).toHaveAttribute("src", image);
     await expect(status).toHaveAttribute("data-status", "busy");
@@ -601,10 +604,11 @@ test("composer.unavailable-send-reload-notice-once", tags, async ({
   await expect(input(page)).toBeAttached();
   // Leaving the other notice open is not permission to publish it again.
   await expect(notices).toHaveCount(0);
+  // D117: preserve the legacy recovery witness in the new write-through owner.
   const checkpoint = await page.evaluate(() =>
-    Object.entries(sessionStorage).find(([key]) =>
-      key.startsWith("otk.reload.v1:")
-    )?.[1]
+    [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
+      .filter(([key]) => key.startsWith("otk.reload.v1:"))
+      .map(([, value]) => value).join("\n")
   );
   expect(checkpoint).toContain(text);
   expect(checkpoint).not.toContain("stale-unavailable-send");
@@ -615,8 +619,7 @@ test("composer.unavailable-send-reload-notice-once", tags, async ({
 test("composer.native-client-wins-idle-handoff", tags, async ({
   isolatedState: state,
   page,
-}, info) => {
-  const v2 = state.controller.info!.version === "2.2.6";
+}) => {
   const { id } = await state.native<{ id: string }>("/session", "POST", {
     title: "Competing native send",
   });
@@ -643,36 +646,30 @@ test("composer.native-client-wins-idle-handoff", tags, async ({
   const row = page.locator("[data-message][data-role=user]").filter({
     hasText: text,
   });
-  if (v2) await state.queue(["The same queued input ran once."]);
+  // 2.150 and Snow Leopard packet 1: a busy session keeps the input in
+  // the outbox. A readiness check that never posts is not a failed send.
+  await state.queue(["The same queued input ran once."]);
   await prompt(page, text);
-  await expect(
-    row.getByText(v2 ? "Queued" : "Not sent: session busy", { exact: true }),
-  ).toBeVisible();
-  await expect(row.getByRole("button", { name: "Recall", exact: true }))
-    .toHaveCount(0);
+  await expect(row.getByText("Queued", { exact: true })).toBeVisible();
   const messageID = await row.getAttribute("data-message");
-  if (!v2) {
-    await expectPrompt(input(page), text);
-    await captureStates(state, page, info, "rejected");
-  }
+  expect(messageID).toBeTruthy();
+  await expectPrompt(input(page), "");
+  expect(
+    (await messages(state, id)).filter(({ info }) => info.id === messageID),
+  ).toHaveLength(0);
   frames.release();
   await state.release(held.gate);
-  await settledNativeReply(
-    state,
-    id,
-    v2
-      ? "The same queued input ran once."
-      : "The other client's turn finished.",
-  );
+  await settledNativeReply(state, id, "The same queued input ran once.");
   await expect(status).toHaveAttribute("data-status", "idle");
   expect(
     frames.sent.filter(({ frame }) =>
-      frame.method === "session.prompt" && frame.params?.messageID === messageID
+      frame.method === "session.outbox.enqueue" &&
+      frame.params?.messageID === messageID
     ),
   ).toHaveLength(1);
   expect(
     (await messages(state, id)).filter(({ info }) => info.id === messageID),
-  ).toHaveLength(v2 ? 1 : 0);
+  ).toHaveLength(1);
 });
 
 test.describe("V2 native delivery options", () => {
@@ -724,14 +721,21 @@ test.describe("V2 native delivery options", () => {
     if (v2) expect((await native()).agent).toBe("build");
     const changes = () =>
       frames.sent.filter(({ frame }) =>
-        frame.method === "session.prompt" && frame.params?.agent === "plan"
+        frame.method === "session.outbox.enqueue" &&
+        frame.params?.agent === "plan"
       );
-    expect(changes()).toHaveLength(0);
+    // 2.222: plan input is durably queued, not a native selection change.
+    expect(changes()).toHaveLength(1);
     await state.release(held.gate);
     await expect(queued(next)).toHaveCount(0);
     await expect(queued(changed)).toBeVisible();
     if (v2) expect((await native()).agent).toBe("build");
-    expect(changes()).toHaveLength(0);
+    expect(changes()).toHaveLength(1);
+    expect(
+      (await providerRequests(state, true)).some((body) =>
+        body.includes(changed)
+      ),
+    ).toBe(false);
     await state.release(first.gate);
     await settledNativeReply(state, id, "Plan queue item finished.");
     if (v2) expect((await native()).agent).toBe("plan");
@@ -801,9 +805,23 @@ test(
         await expect(row.getByText("Steering", { exact: true })).toBeVisible();
         await expect(row.getByRole("button", { name: "Recall", exact: true }))
           .toHaveCount(0);
+        // The outbox publishes Steering before the final native POST fence.
+        // Release the helper only after native has admitted the steer.
+        const messageID = await row.getAttribute("data-message");
+        await expect.poll(() =>
+          frames.received.some((frame) =>
+            frame.t === "session.outbox" && frame.sessionID === id &&
+            (frame.settled as
+              | { messageID: string; state: string }[]
+              | undefined)
+              ?.some((item) =>
+                item.messageID === messageID && item.state === "forwarded"
+              )
+          )
+        ).toBe(true);
         expect(
           frames.sent.filter(({ frame }) =>
-            frame.method === "session.prompt" &&
+            frame.method === "session.outbox.enqueue" &&
             frame.params?.delivery === "steer"
           ),
         ).toHaveLength(1);
@@ -825,7 +843,9 @@ test(
     if (!v2) {
       await expectPrompt(input(page), next);
       expect(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
+        frames.sent.filter(({ frame }) =>
+          frame.method === "session.outbox.enqueue"
+        ),
       )
         .toHaveLength(1);
     } else {
@@ -952,88 +972,206 @@ for (const width of [1280, 800]) {
   });
 }
 
-for (const late of [false, true]) {
+// 2.222 / Snow Leopard packet 1: lost browser delivery of an enqueue result
+// is not uncertain native execution. Verify receipt custody independently.
+test("composer.enqueue-receipt-lost-before-reload", tags, async ({
+  isolatedState: state,
+  page,
+}) => {
+  await readyQueueProvider(state);
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Reload before seeing the queue receipt",
+  });
+  const frames = await wire(page);
+  await openSession(state, page, id);
+  const held = await state.queue([reply], "held");
+  const text = "The queued follow-up whose receipt was lost.";
+  const answer = "The recovered queue item ran once.";
+  const row = page.locator("[data-message][data-role=user]").filter({
+    hasText: text,
+  });
+  try {
+    await prompt(page, turn);
+    await expectParentPromptReceipt(frames, id);
+    await expectProviderUserInput(state, turn);
+    await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
+      "data-status",
+      "busy",
+    );
+    const before = frames.sent.length;
+    frames.hold((frame, request) =>
+      frame.t === "session.outbox" && frame.sessionID === id ||
+      frame.t === "request.result" &&
+        request?.method === "session.outbox.enqueue"
+    );
+    await state.queue([answer]);
+    await prompt(page, text);
+    await expect(row.getByText("Sending", { exact: true })).toBeVisible();
+    const messageID = await row.getAttribute("data-message");
+    expect(messageID).toBeTruthy();
+    const browserOwnsPrompt = () =>
+      page.evaluate(
+        (id) =>
+          [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
+            .some(([key, value]) =>
+              key.startsWith("otk.reload.v1:") &&
+              value.includes(JSON.stringify(["value", id]))
+            ),
+        messageID,
+      );
+    await expect.poll(() =>
+      frames.held.some(({ frame, request }) =>
+        request?.params?.messageID === messageID &&
+        (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      )
+    ).toBe(true);
+    expect(await browserOwnsPrompt()).toBe(true);
+    assertPromptCustody({
+      composer: (await promptValue(input(page))).includes(text),
+      bubbles: await row.count(),
+      browser: await browserOwnsPrompt(),
+      serverReceipt: false,
+    });
+
+    // Drop the first document's receipt and publication. Hold the new outbox
+    // view until we observe the exact-ID lookup, not a replacement Send.
+    frames.held.splice(0);
+    frames.hold((frame, request) =>
+      frame.t === "session.outbox" && frame.sessionID === id ||
+      frame.t === "request.result" &&
+        request?.method === "session.outbox.status"
+    );
+    await page.reload();
+    await expect.poll(() =>
+      frames.held.some(({ frame, request }) =>
+        request?.method === "session.outbox.status" &&
+        request.params?.sessionID === id &&
+        request.params.messageID === messageID &&
+        (frame.outcome as { ok?: boolean } | undefined)?.ok === true
+      )
+    ).toBe(true);
+    await expect(row.getByText("Sending", { exact: true })).toBeVisible();
+    expect(await browserOwnsPrompt()).toBe(true);
+    const statusIndex = frames.held.findIndex(({ request }) =>
+      request?.method === "session.outbox.status" &&
+      request.params?.messageID === messageID
+    );
+    const original = await row.elementHandle();
+    // Deliver only the exact-ID reply. The subscription cannot supply the row.
+    frames.held.splice(statusIndex, 1)[0].deliver();
+    await expect(row.getByText("Queued", { exact: true })).toBeVisible();
+    await expect(row).toHaveAttribute("data-message", messageID!);
+    expect(await row.evaluate((node, initial) => node === initial, original))
+      .toBe(true);
+    await expect.poll(browserOwnsPrompt).toBe(false);
+    assertPromptCustody({
+      composer: (await promptValue(input(page))).includes(text),
+      bubbles: await row.count(),
+      browser: await browserOwnsPrompt(),
+      serverReceipt: true,
+    });
+    const enqueues = frames.sent.slice(before).filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    );
+    expect(enqueues).toHaveLength(1);
+    expect(enqueues[0].frame.params?.messageID).toBe(messageID);
+  } finally {
+    frames.release();
+    await state.release(held.gate);
+  }
+  await settledNativeReply(state, id, answer);
+  const native = (await messages(state, id)).filter(({ info, parts }) =>
+    info.role === "user" && parts.some((part) => part.text === text)
+  );
+  await expect(row).toHaveAttribute("data-send-state", "committed");
+  expect(native.map(({ info }) => info.id)).toEqual([
+    await row.getAttribute("data-message"),
+  ]);
+});
+
+for (const reconnect of [false, true]) {
   test(
-    late
-      ? "composer.late-send-observation-retires-failure"
-      : "composer.send-loss-reported-once",
+    reconnect
+      ? "composer.enqueue-receipt-recovers-after-socket-loss"
+      : "composer.held-enqueue-receipt-keeps-the-sending-bubble",
     tags,
     async ({ isolatedState: state, page }, info) => {
       const { id } = await state.native<{ id: string }>("/session", "POST", {
         title: "Observe the original send",
       });
-      const frames = await wire(
-        page,
-        (frame) =>
-          !late && frame.method === "session.prompt"
-            ? {
-              ...frame,
-              params: {
-                ...frame.params,
-                messageID: "msg_0123456789abcdefghijkl",
-              },
-            }
-            : frame,
-      );
+      const frames = await wire(page);
       await openSession(state, page, id);
       const text = "Confirm this exact send identity.";
       const answer = "I received the prompt.";
       await state.queue([answer]);
-      const hold = (frame: { t: string }, request?: { method?: string }) =>
+      frames.hold((frame, request) =>
         frame.t === "content" || frame.t === "load.chunk" ||
         frame.t === "request.result" &&
-          [
-            "session.prompt",
-            "session.messages",
-            "messages.list",
-            "history.messages",
-          ].includes(request?.method ?? "");
-      frames.hold(hold);
+          request?.method === "session.outbox.enqueue"
+      );
       await prompt(page, text);
       await settledNativeReply(state, id, answer);
-      const request = frames.sent.find(({ frame }) =>
-        frame.method === "session.prompt"
-      )?.frame;
-      const sawNativeEffect = () =>
-        frames.received.filter((frame) => frame.ref?.key === request?.ref?.key);
-      await expect.poll(() => sawNativeEffect().map((frame) => frame.progress))
-        .toContainEqual(expect.objectContaining({ code: "prompt-attempted" }));
-      const notice = page.getByRole("alert", {
-        name: /^Checking whether sending prompt finished\b/,
-      });
-      const check = page.getByRole("button", {
-        name: "Check send",
-        exact: true,
-      });
-      await expect(notice).toHaveCount(1, { timeout: 20_000 });
-      await expect(check).toHaveCount(1);
-      if (!late) await captureStates(state, page, info, "unconfirmed");
-      if (late) {
-        // Keep the transport result held. Native content alone must retire the notice.
-        const results = frames.held.filter(({ frame, request }) =>
-          frame.t === "request.result" && request?.method === "session.prompt"
+      const row = page.locator("[data-role=user]").filter({ hasText: text });
+      await expect(row.getByText("Sending", { exact: true })).toBeVisible();
+      // D116 supersedes the old before-receipt composer assertion. The same
+      // unsettled message renders only in its bubble after the synchronous write.
+      await expectPrompt(input(page), "");
+      await expect(row).toHaveCount(1);
+      const messageID = await row.getAttribute("data-message");
+      const browserOwnsPrompt = () =>
+        page.evaluate(
+          (id) =>
+            [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
+              .some(([key, value]) =>
+                key.startsWith("otk.reload.v1:") &&
+                value.includes(JSON.stringify(["value", id]))
+              ),
+          messageID,
         );
-        for (const result of results) {
-          frames.held.splice(frames.held.indexOf(result), 1);
-        }
-        frames.release();
-        frames.hold((frame, request) =>
-          frame.t === "request.result" && request?.method === "session.prompt"
-        );
-        await expect(notice).toHaveCount(0);
-        await expect(check).toHaveCount(0);
-        await expect(page.getByText(answer, { exact: true })).toBeVisible();
-        await captureStates(state, page, info, "late-resolved");
-        expect(results.length).toBeGreaterThan(0);
-        for (const result of results) result.deliver();
-      } else {
-        await check.click();
-        await expect(notice).toHaveCount(1);
+      const retained = await page.evaluate(
+        ({ id, text }) =>
+          [...Object.entries(sessionStorage), ...Object.entries(localStorage)]
+            .some(([key, value]) =>
+              key.includes('/input/["prompts",') &&
+              value.includes(JSON.stringify(["value", id])) &&
+              value.includes(JSON.stringify(["value", "sending"])) &&
+              value.includes(JSON.stringify(["value", text]))
+            ),
+        { id: messageID, text },
+      );
+      expect(retained).toBe(true);
+      assertPromptCustody({
+        composer: (await promptValue(input(page))).includes(text),
+        bubbles: await row.count(),
+        browser: await browserOwnsPrompt(),
+        serverReceipt: false,
+      });
+      await captureStates(state, page, info, "enqueue-receipt-pending");
+      if (reconnect) {
+        frames.held.splice(0);
+        frames.close();
       }
-      expect(
-        frames.sent.filter(({ frame }) => frame.method === "session.prompt"),
-      ).toHaveLength(1);
       frames.release();
+      await expectPrompt(input(page), "");
+      await expect(row).toHaveAttribute("data-message", messageID!);
+      await expect(page.getByText(answer, { exact: true })).toBeVisible();
+      await expect.poll(browserOwnsPrompt).toBe(false);
+      assertPromptCustody({
+        composer: (await promptValue(input(page))).includes(text),
+        bubbles: await row.count(),
+        browser: await browserOwnsPrompt(),
+        serverReceipt: true,
+      });
+      expect(
+        new Set(
+          frames.sent.filter(({ frame }) =>
+            frame.method === "session.outbox.enqueue"
+          ).map(({ frame }) => frame.ref?.key),
+        ).size,
+      ).toBe(1);
+      expect(
+        (await messages(state, id)).filter(({ info }) => info.id === messageID),
+      ).toHaveLength(1);
     },
   );
 }
