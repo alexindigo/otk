@@ -662,6 +662,7 @@ export async function desktopScene(
     case "form-dock":
       return await shot({
         "task-crumbs": crumbs,
+        transcript: reviewTranscript(),
         "form-dock": page.getByRole("region", {
           name: "Pending form",
           exact: true,
