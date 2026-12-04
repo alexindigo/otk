@@ -80,12 +80,12 @@ Deno.test("insertComposerNewline replaces the active selection", () => {
 Deno.test("submitFace uses the Stop marker only on the Stop face", () => {
   assertEquals(submitFace(false, true), {
     kind: "stop",
-    class: "otk-primary otk-stop-button",
+    class: "otk-stop-button",
     action: "stop",
   });
   assertEquals(submitFace(false, false), {
     kind: "send",
-    class: "otk-primary otk-send-button",
+    class: "otk-send-button",
     action: undefined,
   });
   assertEquals(submitFace(true, true).kind, "join");

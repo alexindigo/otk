@@ -70,11 +70,12 @@
 }
 .otk-server-check-action[aria-disabled=true] {
   cursor: default;
+}
+.otk-server-check-action[aria-disabled=true]:where(:not(.otk-primary)) {
   color: var(--otk-fg-3);
 }
 .otk-server-check-action.otk-primary {
   background: color-mix(in oklab, var(--otk-action) 72%, var(--otk-bg));
-  color: var(--otk-action-on);
 }
 .otk-server-check-meaning,
 .otk-server-check-foot.otk-server-check-update-foot {

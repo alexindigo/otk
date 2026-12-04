@@ -108,15 +108,10 @@
 }
 .otk-terminal-run {
   background: var(--otk-accent);
-  color: var(--otk-accent-on);
 }
 .otk-terminal-run-icon {
   inline-size: var(--icon-compact);
   block-size: var(--icon-compact);
-}
-.otk-terminal-run:focus {
-  outline: 2px solid var(--control-focus);
-  outline-offset: var(--otk-unit);
 }
 .otk-terminal-run:hover:not(:disabled) {
   background: color-mix(in srgb, var(--otk-accent) 88%, var(--otk-fg));

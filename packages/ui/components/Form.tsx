@@ -17,6 +17,7 @@ import { ownedAction, useOperationReporter } from "../keyboard/context.tsx";
 import { afterFocusChange } from "../keyboard/focus.ts";
 import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
+import ButtonFace from "./ButtonFace.tsx";
 import Select, { type SelectProps } from "./Select.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { pendingFormFieldValue } from "./form-submission.ts";
@@ -165,17 +166,15 @@ export default function Form(
             if (button.isConnected) button.focus();
           }}
         >
-          <button
-            class="otk-primary"
+          <ButtonFace
+            appearance="primary"
             ref={(element) => button = element}
             type="submit"
             disabled={props.submitDisabled}
-            {...tooltip(
-              props.tooltip ?? `${props.submitLabel} - submit this form.`,
-            )}
+            help={props.tooltip ?? `${props.submitLabel} - submit this form.`}
           >
             {props.submitLabel}
-          </button>
+          </ButtonFace>
         </ActionSlot>
         <Show when={pending() && props.onCancel}>
           <button

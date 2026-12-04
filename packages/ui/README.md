@@ -1734,14 +1734,17 @@ inside the shared Dialog; preview cleanup restores the latest committed paint.
 OTK preserves its anthracite Dark default and Phosphor Orange identity. Linen
 (`otk-light`, default System light) uses warm beige, Stone (`otk-light-stone`)
 uses warm grey. The feature-owned `systemLightTheme` preference is edited in the
-theme picker and follows the serving host's persistence/broadcast flow. Primary
-fills remain `#ff4d00`, with contrast-safe CTA labels and separate
-accent-text/focus slots. Existing CSS names are aliases, not another palette.
-Shiki's genuine css-variable token categories alias semantic code slots;
-categories shared by Shiki retain their shared mapping (constant includes
-numbers/types; foreground covers variables). Switching only changes paint, never
-source, grammar, worker lifecycle or cache. Hosts must select/apply a theme; the
-UI provider does not install concrete data.
+theme picker and follows the serving host's persistence/broadcast flow. The
+brand accent remains `#ff4d00`. `ButtonFace` owns the native primary button
+face, while forms and action owners keep their existing activation semantics.
+`theme.css` supplies the white outlined label and interaction states. Primary,
+destructive, reduced-color and local fills retain their existing theme roles.
+Accent text and focus remain separate theme roles. Shiki's genuine css-variable
+token categories alias semantic code slots; categories shared by Shiki retain
+their shared mapping (constant includes numbers/types; foreground covers
+variables). Switching only changes paint, never source, grammar, worker
+lifecycle or cache. Hosts must select/apply a theme; the UI provider does not
+install concrete data.
 
 `StatusLight` takes a state (`blocked`, `working`, `finished`, `none`), optional
 small sizing and an event identity. Rows use 10px marbles, small lights 8px;

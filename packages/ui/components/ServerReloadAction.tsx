@@ -32,6 +32,9 @@ export default function ServerReloadAction(props: {
     <ActionButton
       action={control}
       status="owner-tooltip"
+      appearance={props.kind === "reload" && props.face === "label"
+        ? "primary"
+        : undefined}
       busy={props.pending}
       label={props.label}
       class={props.class}

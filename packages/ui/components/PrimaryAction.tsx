@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Element } from "solid-js";
 import type { PrimaryActionState } from "@otk/client";
-import { tooltip } from "./tooltip.ts";
 import { primaryIsBusy } from "./prompt/composer-rules.ts";
+import ButtonFace from "./ButtonFace.tsx";
 
 /** Persistent primary control. Callers supply state and an owner-bound intent. */
 export default function PrimaryAction(props: {
@@ -21,7 +21,8 @@ export default function PrimaryAction(props: {
   onInvoke(): void;
 }): Element {
   return (
-    <button
+    <ButtonFace
+      appearance="primary"
       type={props.type ?? "button"}
       form={props.form}
       ref={props.ref}
@@ -32,14 +33,11 @@ export default function PrimaryAction(props: {
       aria-label={props.state.label}
       aria-disabled={props.state.available ? "false" : "true"}
       aria-busy={primaryIsBusy(props.state)}
-      {...tooltip(
-        [
-          props.tooltip ?? props.title,
-          props.state.reason ? undefined : props.description,
-          props.state.reason,
-        ]
-          .filter(Boolean).join(" "),
-      )}
+      help={[
+        props.tooltip ?? props.title,
+        props.state.reason ? undefined : props.description,
+        props.state.reason,
+      ].filter(Boolean).join(" ")}
       onClick={(event) => {
         // aria-disabled preserves focus, but does not suppress activation.
         if (!props.state.available) event.preventDefault();
@@ -47,6 +45,6 @@ export default function PrimaryAction(props: {
       }}
     >
       {props.children ?? props.state.label}
-    </button>
+    </ButtonFace>
   );
 }
