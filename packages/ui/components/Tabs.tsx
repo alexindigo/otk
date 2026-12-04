@@ -8,6 +8,7 @@ import ActionButton from "./ActionButton.tsx";
 import type { ActionControl } from "@otk/client";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
+import { unsettled, type UnsettledPaint } from "./Unsettled.tsx";
 
 interface TabPanelsProps {
   tabs: {
@@ -26,8 +27,26 @@ interface TabStripProps extends TabPanelsProps {
   label: string;
   onSelect(index: number): void;
   closeAction?(id: string): ActionControl;
+  unsettled?(tab: TabPanelsProps["tabs"][number]): UnsettledPaint | undefined;
+  pendingTab?: { label: string; paint: UnsettledPaint };
   compact?: boolean;
   variant?: "steps";
+}
+
+function tabStripRows(props: TabStripProps) {
+  const rows = props.tabs.map((tab, index) => ({
+    key: tab.id ?? index,
+    tab,
+    pending: false,
+    paint: props.unsettled?.(tab),
+  }));
+  if (props.pendingTab) rows.push({
+    key: -1,
+    tab: { label: props.pendingTab.label, panel: () => undefined },
+    pending: true,
+    paint: props.pendingTab.paint,
+  });
+  return rows;
 }
 
 /** Item navigation and per-item close controls; the frame owns its actions. */
@@ -48,22 +67,28 @@ export function TabStrip(props: TabStripProps): Element {
         aria-label={props.label}
       >
         <For
-          each={props.tabs}
-          keyed={(tab) => tab.id ?? props.tabs.indexOf(tab)}
+          each={tabStripRows(props)}
+          keyed={(row) => row.key}
         >
-          {(tab, i) => (
+          {(row, i) => {
+            const tab = () => row().tab;
+            const paint = () => unsettled(row().paint);
+            return (
             <div class="otk-tabs-item" role="presentation">
               <button
                 type="button"
                 role="tab"
+                disabled={row().pending}
+                aria-busy={paint()?.["aria-busy"]}
+                style={paint()?.style}
                 aria-label={props.variant === "steps" ? tab().label : undefined}
                 data-otk-selection="horizontal"
                 {...selection({
                   kind: "selected",
                   selected: props.selected === i(),
-                  class: props.variant === "steps" && i() < props.selected
+                  class: paint()?.class ?? (props.variant === "steps" && i() < props.selected
                     ? "is-past"
-                    : undefined,
+                    : undefined),
                 })}
                 onClick={() => props.onSelect(i())}
                 {...tooltip(
@@ -74,7 +99,7 @@ export function TabStrip(props: TabStripProps): Element {
                   when={props.variant === "steps"}
                   fallback={
                     <SelectionContent>
-                      {props.marker?.(tab())}
+                      {row().pending ? undefined : props.marker?.(tab())}
                       <span class="otk-control-label">{tab().label}</span>
                     </SelectionContent>
                   }
@@ -103,7 +128,8 @@ export function TabStrip(props: TabStripProps): Element {
                 )}
               </Show>
             </div>
-          )}
+            );
+          }}
         </For>
       </ScrollRegion>
     </div>

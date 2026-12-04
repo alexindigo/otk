@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ReadState } from "./collection-state.ts";
-import type { FailureTarget, TerminalInfo } from "@otk/protocol";
+import { type FailureTarget, randomID, type TerminalInfo, type TerminalTarget } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
 import {
   type FailureValue,
@@ -9,6 +9,7 @@ import {
   type OperationReportPort,
 } from "./failure-features.ts";
 import { createState, type StateFactory } from "./state.ts";
+import { admittedIntent, advanceIntent, type HeldIntent, type IntentFlight, intentWriteThrough, publishIntent } from "./publish-intent.ts";
 
 export interface TerminalMeta {
   title?: string;
@@ -443,6 +444,8 @@ export interface SessionTerminalsState {
   selected?: string;
   retained: string[];
   disconnected: string[];
+  creating?: TerminalTarget;
+  closing: readonly string[];
   read: ReadState<readonly TerminalInfo[]> & { error?: FailureValue };
 }
 
@@ -459,17 +462,73 @@ function liveInfo(info: TerminalInfo, change?: TerminalMeta): TerminalInfo {
   };
 }
 
+type TerminalWitness = { created: TerminalInfo } | { closedAt?: number };
+type TerminalMutation =
+  | { kind: "create"; target: TerminalTarget; cols: number; rows: number }
+  | { kind: "close"; id: string; startedAt?: number };
+type TerminalFlight = HeldIntent<TerminalMutation> & {
+  done?: PromiseWithResolvers<TerminalInfo | undefined>;
+  selection: number;
+  published?: () => void;
+  started?: true;
+};
+
+function decodeTerminalMutation(value: unknown): TerminalMutation {
+  const mutation = value as TerminalMutation;
+  if (mutation?.kind === "create" &&
+    (mutation.target === "host" || mutation.target === "container") &&
+    Number.isInteger(mutation.cols) && Number.isInteger(mutation.rows)) return mutation;
+  if (mutation?.kind === "close" && typeof mutation.id === "string" &&
+    (mutation.startedAt === undefined || Number.isFinite(mutation.startedAt))) return mutation;
+  throw new Error("Invalid saved terminal intent");
+}
+
+export function terminalIntentCustody(connection: SidecarConnection, sessionID: string) {
+  if (!connection.requests || typeof document === "undefined") return;
+  return intentWriteThrough({
+    storage: localStorage,
+    scope: [connection.base.href, "terminal", sessionID],
+    clientID: connection.requests.clientID,
+    principal: connection.principal,
+    decode: decodeTerminalMutation,
+  });
+}
+
+/** Preserve receipts that arrived after a list was requested, not future reads. */
+function applyWitnesses(
+  list: readonly TerminalInfo[],
+  witnesses: ReadonlyMap<string, TerminalWitness>,
+): readonly TerminalInfo[] {
+  for (const [id, witness] of witnesses) {
+    const index = list.findIndex((row) => row.id === id);
+    if ("created" in witness) {
+      if (index < 0) list = [...list, witness.created];
+      else if (list[index].startedAt < witness.created.startedAt) {
+        list = list.with(index, witness.created);
+      }
+    } else if (
+      index >= 0 &&
+      (witness.closedAt === undefined || list[index].startedAt === witness.closedAt)
+    ) list = list.filter((row) => row.id !== id);
+  }
+  return list;
+}
+
 /** Session-owned list and four renderer leases; disposal leaves shells running. */
 export class SessionTerminals {
   #current: Omit<SessionTerminalsState, "list"> = {
     retained: [],
     disconnected: [],
+    closing: [],
     read: { tag: "loading" },
   };
   #store;
   #alive = true;
   #read?: AbortController;
   #readChanges = new Map<string, TerminalMeta>();
+  #readWitnesses = new Map<string, TerminalWitness>();
+  #selection = 0;
+  #choices = new Map<string, IntentFlight<TerminalFlight>>();
   #show = 0;
   #unlisten: () => void;
   #retained = new Map<
@@ -482,6 +541,7 @@ export class SessionTerminals {
     readonly sessionID: string,
     factory: StateFactory = createState,
     private operations?: { target: FailureTarget; report: OperationReportPort },
+    private custody?: ReturnType<typeof terminalIntentCustody>,
   ) {
     this.#store = factory({ revision: 0 });
     this.#unlisten = socket.subscribe((event) => {
@@ -518,15 +578,17 @@ export class SessionTerminals {
     const current = () =>
       this.#alive && this.#read === read && !read.signal.aborted;
     const changes = this.#readChanges = new Map();
+    const witnesses = this.#readWitnesses = new Map();
     this.#update((state) => {
       state.read = { tag: "loading", value: state.read.value };
     });
     try {
       if (!current()) return;
-      const list = await this.conn.rpc.call("terminal.list", {
+      const acquired = await this.conn.rpc.call("terminal.list", {
         sessionID: this.sessionID,
       }, read.signal);
       if (!current()) return;
+      const list = applyWitnesses(acquired, witnesses);
       const ids = new Set(list.map((item) => item.id));
       for (const [id, lease] of [...this.#retained]) {
         if (!current()) return;
@@ -582,41 +644,156 @@ export class SessionTerminals {
       if (this.#alive && this.#read === read) {
         this.#read = undefined;
         this.#readChanges.clear();
+        this.#readWitnesses.clear();
       }
     }
   }
-  async create(
+  create(
     cols: number,
     rows: number,
-    target: import("@otk/protocol").TerminalTarget = "host",
+    target: TerminalTarget = "host",
   ): Promise<TerminalInfo> {
-    if (!this.#alive) throw new Error("Session terminals are disposed");
+    return this.#choose("create", { kind: "create", target, cols, rows }) as Promise<TerminalInfo>;
+  }
+  close(id: string, published?: () => void): Promise<void> {
+    const startedAt = this.#current.read.value?.find((item) => item.id === id)?.startedAt;
+    return this.#choose(`close:${id}`, { kind: "close", id, startedAt }, published)
+      .then(() => {});
+  }
+  recover(): boolean {
+    if (this.#choices.size) return true;
+    if (!this.custody) return false;
+    try {
+      for (const [key, pair] of this.custody.load()) {
+        this.#choices.set(key, {
+          flight: { ...pair.flight, selection: this.#selection },
+          queued: pair.queued && { ...pair.queued, selection: this.#selection },
+        });
+      }
+      this.#publishChoices();
+      this.#pump();
+      return this.#choices.size > 0;
+    } catch (cause) {
+      this.#reportChoice(cause);
+      // An unreadable saved intent is not a license to run a new create.
+      return true;
+    }
+  }
+  #reportChoice(cause: unknown, label = "Restoring terminals"): void {
+    if (!this.operations) return;
+    this.operations.report(operationFailure(cause, {
+      facts: { actionLabel: label, target: this.operations.target },
+    }));
+  }
+  #remember(): void {
+    this.custody?.save(this.#choices);
+  }
+  #publishChoices(): void {
+    this.#update((state) => {
+      const values = [...this.#choices.values()].map(({ flight, queued }) =>
+        (queued ?? flight).value
+      );
+      state.creating = values.find((value) => value.kind === "create")?.target;
+      state.closing = values.flatMap((value) => value.kind === "close" ? [value.id] : []);
+    });
+  }
+  #choose(key: string, value: TerminalMutation, published?: () => void) {
+    if (!this.#alive) return Promise.reject(new Error("Session terminals are disposed"));
+    const prior = this.#choices.get(key);
+    const current = prior?.queued ?? prior?.flight;
+    if (current && JSON.stringify(current.value) === JSON.stringify(value)) {
+      return (current.done ??= Promise.withResolvers()).promise;
+    }
+    const done = Promise.withResolvers<TerminalInfo | undefined>();
+    const selection = value.kind === "create" ? ++this.#selection : this.#selection;
+    try {
+      publishIntent(this.#choices, [[key, {
+        value, selection, done, published,
+        intent: this.custody ? this.conn.rpc.intent() : { clientID: "terminal", key: randomID() },
+      }]], {
+        admit: (_key, choice) => choice,
+        remember: () => this.#remember(),
+        publish: () => this.#publishChoices(),
+        pump: () => this.#pump(),
+      });
+      if (current && prior?.flight !== current) current.done?.resolve(undefined);
+    } catch (cause) {
+      if (prior) this.#choices.set(key, { flight: prior.flight, queued: prior.flight === current ? undefined : current });
+      else this.#choices.delete(key);
+      done.reject(cause);
+    }
+    return done.promise;
+  }
+  #pump(): void {
+    for (const [key, pair] of this.#choices) {
+      if (pair.flight.started) continue;
+      pair.flight.started = true;
+      queueMicrotask(() => void this.#sendChoice(key, pair));
+    }
+  }
+  async #sendChoice(key: string, pair: IntentFlight<TerminalFlight>): Promise<void> {
+    if (!this.#alive || this.#choices.get(key) !== pair) return;
+    const flight = pair.flight;
+    const choice = this.custody ? admittedIntent(flight, () => this.#remember()) : undefined;
+    try {
+      const result = flight.value.kind === "create"
+        ? await this.#create(flight.value, flight.selection, choice)
+        : await this.#close(flight.value, flight.published, choice);
+      flight.done?.resolve(result);
+    } catch (cause) {
+      if (flight.done) flight.done.reject(cause);
+      else this.#reportChoice(cause, flight.value.kind === "create" ? "Creating terminal" : "Closing terminal");
+    } finally {
+      this.#finishChoice(key, pair);
+    }
+  }
+  #finishChoice(key: string, pair: IntentFlight<TerminalFlight>): void {
+    if (!this.#alive || !advanceIntent(this.#choices, key, pair, (_key, next) => next)) return;
+    try {
+      this.#remember();
+    } catch (cause) {
+      this.#reportChoice(cause);
+    }
+    this.#publishChoices();
+    this.#pump();
+  }
+  async #create(
+    { cols, rows, target }: Extract<TerminalMutation, { kind: "create" }>,
+    selection: number,
+    choice?: import("./requests.ts").RequestOptions,
+  ): Promise<TerminalInfo> {
     const info = await this.conn.rpc.call("terminal.create", {
       sessionID: this.sessionID,
       cols,
       rows,
       ...(target === "container" ? { target } : {}),
-    });
-    await this.refresh();
+    }, choice);
     if (this.#alive) {
+      const witness = { created: info };
+      if (this.#read) this.#readWitnesses.set(info.id, witness);
       this.#update((state) => {
-        state.selected = info.id;
+        const value = applyWitnesses(state.read.value ?? [], new Map([[info.id, witness]]));
+        state.read = { tag: "ready", value };
+        const created = value.find((row) => row.id === info.id);
+        if (selection === this.#selection && created?.startedAt === info.startedAt) {
+          state.selected = info.id;
+        }
       });
     }
     return info;
   }
-  async close(id: string, published?: () => void): Promise<void> {
-    if (!this.#alive) throw new Error("Session terminals are disposed");
-    const startedAt = this.#current.read.value?.find((item) => item.id === id)
-      ?.startedAt;
+  async #close(
+    { id, startedAt }: Extract<TerminalMutation, { kind: "close" }>,
+    published?: () => void,
+    choice?: import("./requests.ts").RequestOptions,
+  ): Promise<undefined> {
     await this.conn.rpc.call("terminal.close", {
       sessionID: this.sessionID,
       terminalID: id,
-    });
+    }, choice);
     if (this.#alive) this.#publishClose(id, startedAt);
-    // The mutation owns the close. A list read only reconciles other changes.
     published?.();
-    await this.refresh();
+    return undefined;
   }
   #publishClose(id: string, startedAt: number | undefined): void {
     const current = this.#current.read.value?.find((item) => item.id === id);
@@ -624,6 +801,7 @@ export class SessionTerminals {
     if (current && startedAt !== undefined && current.startedAt !== startedAt) {
       return;
     }
+    if (this.#read) this.#readWitnesses.set(id, { closedAt: startedAt });
     this.#release(id, (state) => {
       const read = state.read;
       const value = read.value?.filter((item) => item.id !== id);
@@ -650,6 +828,7 @@ export class SessionTerminals {
   }
   show(id: string, sink: TerminalSink): TerminalAttachment {
     if (!this.#alive) throw new Error("Session terminals are disposed");
+    if (this.#current.selected !== id) this.#selection++;
     const show = ++this.#show;
     let lease = this.#retained.get(id);
     if (lease && (lease.sink !== sink || !lease.attachment.retained)) {
@@ -709,6 +888,7 @@ export class SessionTerminals {
     this.#alive = false;
     this.#read?.abort();
     this.#readChanges.clear();
+    this.#readWitnesses.clear();
     this.#unlisten();
     for (const id of this.#retained.keys()) this.#release(id);
   }

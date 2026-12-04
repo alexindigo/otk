@@ -37,8 +37,16 @@ export const terminalRequestMetadata: Readonly<
   Record<string, RequestMetadata>
 > = {
   "terminal.list": { kind: "read", pending: "Loading terminals" },
-  "terminal.create": { kind: "mutation", pending: "Creating terminal" },
-  "terminal.close": { kind: "mutation", pending: "Closing terminal" },
+  "terminal.create": {
+    kind: "mutation",
+    pending: "Creating terminal",
+    choiceCustody: true,
+  },
+  "terminal.close": {
+    kind: "mutation",
+    pending: "Closing terminal",
+    choiceCustody: true,
+  },
 };
 
 export interface TerminalRpcMethods {

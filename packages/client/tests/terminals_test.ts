@@ -826,6 +826,30 @@ Deno.test("terminal close publishes the removed row and released lease before li
   }
 });
 
+Deno.test("terminal create paints its receipt while a terminal list response is held", async () => {
+  const f = fixture();
+  const owner = new SessionTerminals(f.socket, f.conn, "tstv1-a");
+  const held = Promise.withResolvers<TerminalInfo[]>();
+  try {
+    f.setList([info("1")]);
+    await owner.refresh();
+    f.setRead(() => held.promise);
+    const creating = owner.create(80, 24);
+    await flush();
+    try {
+      assertEquals(owner.state.list.map(({ id }) => id), ["1", "7"]);
+      assertEquals(owner.state.selected, "7");
+      assertEquals(f.calls.filter(({ method }) => method === "terminal.list").length, 1);
+    } finally {
+      held.resolve([info("1"), info("7")]);
+      await creating;
+    }
+  } finally {
+    owner.dispose();
+    f.socket.stop();
+  }
+});
+
 Deno.test("an older close receipt does not remove a replacement shell with the same ID", async () => {
   const f = fixture(),
     owner = new SessionTerminals(f.socket, f.conn, "tstv1-a");

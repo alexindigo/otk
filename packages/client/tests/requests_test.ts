@@ -1,7 +1,75 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import { RequestFailure, RequestTracker, Rpc } from "../mod.ts";
+import {
+  type ChoiceAdmission,
+  RequestFailure,
+  RequestTracker,
+  Rpc,
+} from "../mod.ts";
 import type { RequestControl } from "@otk/protocol";
+
+for (const method of ["terminal.create", "terminal.close"] as const) {
+  Deno.test(`${method} captures its request window before dispatch and resumes the same intent once`, async () => {
+    const params = method === "terminal.create"
+      ? { sessionID: "tstv1-a", cols: 80, rows: 24 }
+      : { sessionID: "tstv1-a", terminalID: "42" };
+    const sent: RequestControl[] = [];
+    let admission: ChoiceAdmission | undefined;
+    const tracker = new RequestTracker({
+      principal: "principal",
+      send(frame) {
+        assertEquals(admission?.window, "original-window");
+        sent.push(frame);
+      },
+    });
+    tracker.connect({ id: "original-window", expiresAt: 10 }, 2);
+    const intent = tracker.intent();
+    const original = tracker.capture(method, params, {
+      intent,
+      presentation: "feature-owned",
+      choice: { dispatched: (value) => admission = value },
+    });
+    assertEquals(sent.map(({ t }) => t), ["request"]);
+    assertEquals(admission, { window: "original-window", principal: "principal" });
+    assertEquals((tracker.snapshot() as { operations: unknown[] }).operations, []);
+    tracker.stop();
+
+    const resumed: RequestControl[] = [];
+    const reload = new RequestTracker({
+      clientID: intent.clientID,
+      principal: "principal",
+      send: (frame) => resumed.push(frame),
+    });
+    reload.connect({ id: "replacement-window", expiresAt: 20 }, 2);
+    const options = {
+      intent,
+      presentation: "feature-owned" as const,
+      choice: {
+        admission,
+        dispatched() {
+          throw new Error("The original admission must be reused");
+        },
+      },
+    };
+    const restoring = reload.capture(method, params, options);
+    assertEquals(reload.capture(method, params, options), restoring);
+    assertEquals(restoring.state.ref.key, original.state.ref.key);
+    assertEquals(restoring.state.ref.window, original.state.ref.window);
+    assertEquals(resumed, [{
+      t: "request.resume",
+      items: [{ ref: restoring.state.ref, after: 0 }],
+    }]);
+    reload.receive({
+      t: "request.result",
+      ref: restoring.state.ref,
+      seq: 1,
+      outcome: { ok: true, result: null },
+    });
+    await restoring.result;
+    assertEquals(resumed.some(({ t }) => t === "request"), false);
+    reload.stop();
+  });
+}
 
 Deno.test("tracker preserves captured intent across disconnect, replay and same-key retry", async () => {
   const sent: RequestControl[] = [];

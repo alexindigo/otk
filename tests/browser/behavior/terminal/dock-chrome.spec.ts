@@ -8,7 +8,7 @@ import type {
 import { expect, test } from "../../fixtures/evidence.ts";
 import { patchHarnessCapabilities } from "../../fixtures/harness-roster.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
-import type { Frame } from "../../fixtures/wire.ts";
+import { type Frame, openSession } from "../../fixtures/wire.ts";
 import {
   cleanup,
   observe,
@@ -25,6 +25,87 @@ const closeShell = (page: Page) =>
   frame(page).locator(".otk-tabs-item").first().getByRole("button", {
     name: /^Close /,
   }).click();
+
+for (const held of ["submission", "receipt"] as const) {
+  test(`terminal.dock-chrome.reload-held-create-${held}`, {
+    tag: "@terminal",
+  }, async ({ state, page }) => {
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: `Terminal create reload (${held})`,
+    });
+    let original: { key: string; window: string } | undefined;
+    let restarting = false;
+    let capture!: () => void;
+    const captured = new Promise<void>((resolve) => capture = resolve);
+    const creates: string[] = [];
+    const resumes: string[] = [];
+    await page.routeWebSocket("**/api/ws", (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((message) => {
+        const request = JSON.parse(message.toString());
+        if (request.t === "request" && request.method === "terminal.create") {
+          creates.push(request.ref.key);
+          if (!original) {
+            original = request.ref;
+            if (held === "submission") {
+              capture();
+              return;
+            }
+          }
+        } else if (request.t === "request.resume" && restarting) {
+          for (const { ref } of request.items) {
+            if (ref.key === original?.key) resumes.push(ref.window);
+          }
+        }
+        server.send(message);
+      });
+      server.onMessage((message) => {
+        const result = JSON.parse(message.toString()) as ServerFrame;
+        if (
+          !restarting && held === "receipt" && result.t === "request.result" &&
+          result.ref.key === original?.key && result.outcome.ok
+        ) {
+          capture();
+          return;
+        }
+        socket.send(message);
+      });
+    });
+    const openDock = () =>
+      page.getByRole("button", { name: "Open terminal", exact: true }).click();
+    try {
+      await openSession(state, page, session.id);
+      await openDock();
+      await captured;
+      await expect(page.getByRole("tab", { name: "Opening terminal" }))
+        .toHaveAttribute("aria-busy", "true");
+      const before = await state.product("terminal.list", { sessionID: session.id });
+      expect(before).toHaveLength(held === "receipt" ? 1 : 0);
+      restarting = true;
+      await page.reload();
+      await openDock();
+      await expect(tabs(page)).toHaveCount(1);
+      await expect(viewport(page)).toBeVisible();
+      const after = await state.product("terminal.list", { sessionID: session.id });
+      expect(after).toHaveLength(1);
+      if (held === "receipt") expect(after[0].id).toBe(before[0].id);
+      expect(resumes).toEqual([original!.window]);
+      expect(creates).toEqual(held === "receipt"
+        ? [original!.key]
+        : [original!.key, original!.key]);
+
+      // A second reload after confirmation is a normal list read, not replay.
+      await page.reload();
+      await openDock();
+      await expect(tabs(page)).toHaveCount(1);
+      expect(resumes).toEqual([original!.window]);
+      expect(await state.product("terminal.list", { sessionID: session.id }))
+        .toHaveLength(1);
+    } finally {
+      await cleanup(state, session.id);
+    }
+  });
+}
 
 async function chrome(page: Page, count: number, expanded: boolean) {
   const terminal = frame(page);
@@ -218,8 +299,11 @@ test(
       publishStatus!({ available: true });
       await expect(control).toBeEnabled();
       await control.click();
+      // D98/D112: the optimistic tab can paint before the receipt. Check
+      // that the confirmed tab is enabled and carries the container marker.
+      await expect.poll(() => containerID).toBeTruthy();
       await expect(tabs(page)).toHaveCount(2);
-      expect(containerID).toBeTruthy();
+      await expect(tabs(page).nth(1)).toBeEnabled();
       await expect(tabs(page).nth(1).locator("svg")).toBeVisible();
       for (
         const [theme, name] of [["otk-dark", "dark"], ["otk-light", "linen"]]
