@@ -24,6 +24,10 @@ export class SessionHierarchy {
   #identity = new ProjectIdentity();
   #identityRevision = -1;
   #admissions = new Set<Set<string>>();
+  #revision = 0;
+  get revision(): number {
+    return this.#revision;
+  }
   configure(
     identity: ProjectIdentity,
     tasks: () => readonly TaskRecord[],
@@ -38,6 +42,7 @@ export class SessionHierarchy {
   }
   /** Task record changes and full resets retire both derived views. */
   invalidate(): void {
+    this.#revision++;
     this.#taskIndex = undefined;
     this.#bulkProjection = undefined;
   }
@@ -69,6 +74,7 @@ export class SessionHierarchy {
       projectID,
       taskCreateMarker: entry.taskCreateMarker ?? before?.taskCreateMarker,
     });
+    this.#revision++;
     this.#bulkProjection = undefined;
   }
   reset(entries: readonly HierarchySession[]): void {
@@ -79,7 +85,7 @@ export class SessionHierarchy {
   }
   remove(id: string): void {
     for (const admission of this.#admissions) admission.delete(id);
-    this.#entries.delete(id);
+    if (this.#entries.delete(id)) this.#revision++;
     this.#bulkProjection = undefined;
   }
   ancestors(id: string): string[] {

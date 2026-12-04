@@ -282,6 +282,10 @@ test(
       await page.getByRole("button", { name: "New terminal", exact: true })
         .click();
       await expect(tabs(page)).toHaveCount(2);
+      // D98/D112: the optimistic tab counts toward the strip. Only the
+      // receipt can select the new shell so it can start accepting input.
+      await expect(tabs(page).nth(1)).toHaveAttribute("aria-selected", "true");
+      await expect(viewport(page)).toHaveAttribute("aria-label", /\$\s*$/);
       await command(page, "printf 'terminal-%s\\n' two");
       await expect(viewport(page)).toHaveAttribute(
         "aria-label",

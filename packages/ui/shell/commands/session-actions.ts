@@ -25,6 +25,7 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
   remove(target: Selection): Promise<boolean>;
   current(): SessionContextTarget | undefined;
   fork(target: Selection & { title?: string }, through?: string): Promise<void>;
+  forking?(target: Selection, through?: string): boolean;
   revert?: SessionRevert;
   revertAvailable?(
     target: Selection,
@@ -164,7 +165,12 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
     arguments: { type: "object", optional: true },
     title: "Fork session",
     category: "Session",
-    context: { kind: "session", order: 30 },
+    context: {
+      kind: "session",
+      order: 30,
+      unsettled: (target?: SessionContextTarget) =>
+        !!target && !!ports.forking?.(target),
+    },
     enabled: (_ctx, input?: SessionContextTarget) => {
       const target = input ?? ports.current();
       return !!target && ports.available(target);
@@ -184,7 +190,16 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
         lastID: { type: "string" },
       },
     },
-    context: { kind: "reply", order: 5 },
+    context: {
+      kind: "reply",
+      order: 5,
+      unsettled: (target?: ContentTarget) =>
+        !!target?.sidecarId && !!target.sessionID &&
+        !!ports.forking?.({
+          sidecarId: target.sidecarId,
+          sessionID: target.sessionID,
+        }, target.lastID),
+    },
     enabled: (_ctx, target?: ContentTarget) =>
       !!target?.sidecarId && !!target.sessionID && !!target.lastID &&
       !!target.completed &&

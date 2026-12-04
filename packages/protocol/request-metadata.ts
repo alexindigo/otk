@@ -7,6 +7,8 @@ export interface RequestMetadata {
   readonly presentation?: "bookkeeping" | "feature-owned";
   /** Typed input can contain credentials and is never checkpointed in the browser. */
   readonly privatePayload?: true;
+  /** An opted-in feature can restore its own payload and dispatch admission. */
+  readonly choiceCustody?: true;
   /** Native request class this mutation settles, identified by `requestID`.
    * One connection admits one settlement per request, from any caller. */
   readonly settles?: "permission" | "input";

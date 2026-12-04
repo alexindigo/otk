@@ -135,7 +135,9 @@ function hasChoiceCustody(
   params: unknown,
   presentation: RequestOptions["presentation"],
 ): boolean {
-  return method === "permission.auto" && presentation === "feature-owned" ||
+  return presentation === "feature-owned" &&
+      (method === "permission.auto" ||
+        requestMetadata.get(method)?.choiceCustody === true) ||
     isGuardedLayoutChoice(method, params);
 }
 
@@ -375,8 +377,8 @@ export class RequestTracker {
           : this.#window?.id ?? "";
         item.state = { ...item.state, ref: { ...item.state.ref, window } };
         frame = { ...frame, ref: item.state.ref };
+        if (!this.#bindChoiceAdmission(item, window)) return;
         item.submitted = true;
-        item.choice?.dispatched({ window, principal: item.principal });
       }
     }
     try {
@@ -385,6 +387,18 @@ export class RequestTracker {
       this.options.diagnostic?.(cause);
       this.disconnect();
       this.#defer(frame);
+    }
+  }
+  #bindChoiceAdmission(item: Pending, window: string): boolean {
+    try {
+      item.choice?.dispatched({ window, principal: item.principal });
+      return true;
+    } catch (cause) {
+      // An owner failing to keep the original authority must not dispatch.
+      item.settled = true;
+      item.reject(cause instanceof Error ? cause : new Error(String(cause)));
+      item.operation.release();
+      return false;
     }
   }
   #defer(frame: RequestControl): void {
@@ -604,7 +618,10 @@ export class RequestTracker {
     item.cleanup = () => options.signal?.removeEventListener("abort", release);
     this.#save();
     if (options.signal?.aborted) item.operation.release();
-    else this.#send({ t: "request", ref, method, params: item.params });
+    else if (admission && requestMetadata.get(method)?.choiceCustody) {
+      if (this.#connected) item.operation.retry();
+      // While disconnected, connect joins this same tracked operation.
+    } else this.#send({ t: "request", ref, method, params: item.params });
     this.#publish(item);
     return item.operation;
   }

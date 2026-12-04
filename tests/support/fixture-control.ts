@@ -56,6 +56,7 @@ export const profiles = {
   "attention-orphaned-jobs": "v1",
   "sessions-discovery": "v1",
   "contract-sessions-inbox": "neutral",
+  "contract-sessions-program-owners": "neutral",
   "contract-sessions-panel": "neutral",
   "contract-sessions-memory": "neutral",
   "contract-sessions-default": "neutral",

@@ -31,6 +31,8 @@ export function openInboxView(
     views: Map<string, () => InboxBaseline>;
     publications: Set<(changes: readonly InboxPublication[]) => void>;
     generation(): string;
+    taskRevision(): number;
+    entityRevision(): number;
     summaryRevision(): number;
     listedTasks(view: ViewLease): Iterable<string>;
     directory(view: ViewLease): string | undefined;
@@ -160,6 +162,8 @@ export function openInboxView(
       from,
       revision,
       ops,
+      taskRevision: o.taskRevision(),
+      entityRevision: o.entityRevision(),
       ...(admitted ? { admitted: true as const } : {}),
     });
   };
@@ -194,6 +198,8 @@ export function openInboxView(
       revision,
       epoch: view().epoch,
       summaryRevision: o.summaryRevision(),
+      taskRevision: o.taskRevision(),
+      entityRevision: o.entityRevision(),
       inbox,
     };
   };
