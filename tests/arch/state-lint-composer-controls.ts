@@ -200,6 +200,8 @@ function cssShape(
             if (
               /^grid(?:$|-auto|-template|-column|-row|-area)|^flex(?:-flow|-wrap)$|^order$/
                 .test(key) ||
+              Object.hasOwn(declarations, "flex") &&
+                /^flex(?:-(?:basis|grow|shrink))?$/.test(key) ||
               key === "all" ||
               key === "display" && ["none", "contents"].includes(val) ||
               key === "display" && Object.hasOwn(declarations, key) ||
@@ -222,6 +224,18 @@ function cssShape(
       }
     }
   }
+}
+
+function persistentRow(s: ViewSource, row: t.JSXElement): boolean {
+  const owner = s.function(row);
+  if (!owner) return false;
+  const output = s.output(owner);
+  if (output.length !== 1) return false;
+  for (let node: t.Node | undefined = row; node; node = s.parent.get(node)) {
+    if (node !== row && node.type !== "JSXFragment") return false;
+    if (node === output[0]) return true;
+  }
+  return false;
 }
 
 export function interactionRow(
@@ -353,7 +367,10 @@ function composerRow(
   if (!root && !controls) return;
   const cls = root ? row : controlsRow;
   const rows = jsx.filter((n) => baseClass(s, n.openingElement) === cls);
-  if (rows.length !== 1 || badAttribute(rows[0].openingElement)) {
+  if (
+    rows.length !== 1 || badAttribute(rows[0].openingElement) ||
+    !persistentRow(s, rows[0])
+  ) {
     emit(s.all[0], `Mount one persistent ${cls} row`);
     return;
   }
@@ -393,7 +410,7 @@ function composerRow(
       const condition = attr(s, branch.openingElement, "when");
       if (
         !member(condition) || property(condition.object) !== "props" ||
-        property(condition.property) !== (i === 0 ? "attach" : "terminal")
+        s.key(condition) !== (i === 0 ? "attach" : "terminal")
       ) return true;
       const [render] = children(branch);
       if (
