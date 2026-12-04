@@ -7,6 +7,11 @@ export interface StackSlot {
   vacant: boolean;
 }
 
+/** Reveal a newly placed first card, not updates to an existing card. */
+export function newestToastKey(slots: readonly StackSlot[]) {
+  return slots.find((slot) => !slot.vacant)?.item.note.id;
+}
+
 /** Keep the intrinsic space of a removed card while a survivor sits above it.
  * An explicit page change starts a fresh layout. */
 export function stackSlots(

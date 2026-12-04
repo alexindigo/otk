@@ -46,12 +46,13 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
   await expect(permission).toContainText("Permission needed");
   const cards = page.locator(".otk-toast");
   const frame = page.locator(".otk-app");
+  const transcript = page.locator(".otk-transcript-stage");
   const stack = page.getByRole("region", { name: "Notifications" });
   const dock = page.locator(".otk-composer-dock");
   const assertBottom = async (key: string, count: number) => {
     await expect(cards).toHaveCount(count);
     const gutter = await cssLength(frame, "--overlay-gutter");
-    const edge = await frame.evaluate((el) => {
+    const edge = await transcript.evaluate((el) => {
       const { bottom, right } = el.getBoundingClientRect();
       return { bottom, right };
     });
@@ -61,19 +62,26 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
     });
     for (const axis of ["bottom", "right"] as const) {
       expect.soft(
-        Math.abs(edge[axis] - gutter - anchor[axis]),
-        `${key}: frame ${axis}`,
+        Math.abs(edge[axis] - anchor[axis]),
+        `${key}: transcript ${axis}`,
       )
         .toBeLessThanOrEqual(0.5);
     }
+    await expect(cards.first()).toBeInViewport({ ratio: 1 });
     for (const card of await cards.all()) {
+      // At large text sizes the transcript may need to scroll the stack.
+      await card.scrollIntoViewIfNeeded();
       await expect(card).toBeInViewport({ ratio: 1 });
       const right = await card.evaluate((el) =>
         el.getBoundingClientRect().right
       );
-      expect.soft(Math.abs(right - anchor.right), `${key}: trailing edge`)
+      expect.soft(
+        Math.abs(right - (anchor.right - gutter)),
+        `${key}: trailing edge`,
+      )
         .toBeLessThanOrEqual(0.5);
     }
+    await cards.first().scrollIntoViewIfNeeded();
   };
   await assertBottom("one toast", 1);
   frames.fault({

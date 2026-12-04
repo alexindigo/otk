@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import { Source, uiSources } from "./analysis.ts";
 import { nodes, property } from "./syntax.ts";
+import { rules } from "./styles.ts";
 
 function toastMarkup(text: string, path: string): string[] {
   const source = new Source(text, path);
@@ -47,6 +48,74 @@ Deno.test("D85: reject a copied system card and dismiss button, not injected con
     toastMarkup("<Toast content={serverNotice} />", "Fixture.tsx"),
     [],
   );
+});
+
+function transcriptOverlayOwned(text: string): boolean {
+  const source = new Source(text, "SessionView.tsx");
+  const uses = source.all.filter((node) =>
+    node.type === "MemberExpression" &&
+    node.object.type === "Identifier" && node.object.name === "props" &&
+    property(node.property) === "transcriptOverlay"
+  );
+  return uses.length === 1 && uses.every((use) => {
+    const expression = source.parent.get(use);
+    const stage = expression && source.parent.get(expression);
+    const classes = stage?.type === "JSXElement"
+      ? source.attr(stage.openingElement, "class")
+      : undefined;
+    return expression?.type === "JSXExpressionContainer" &&
+      !!classes && [...nodes(classes)].some((part) =>
+        source.string(part) === "otk-transcript-stage"
+      );
+  });
+}
+
+Deno.test("D85: the toast host consumes an overlay slot in the transcript, not the composer", async () => {
+  const sources = await uiSources();
+  const component = sources.get("packages/ui/components/SessionView.tsx")!;
+  assertEquals(transcriptOverlayOwned(component), true);
+  const shell = new Source(
+    sources.get("packages/ui/shell/Shell.tsx")!,
+    "Shell.tsx",
+  );
+  const slot = shell.all.find((node) =>
+    node.type === "JSXAttribute" && property(node.name) === "transcriptOverlay"
+  );
+  const consumer = slot && shell.parent.get(slot);
+  assertEquals(
+    !!slot && consumer?.type === "JSXOpeningElement" &&
+      property(consumer.name) === "SessionView" &&
+      [...nodes(slot)].some((part) =>
+        part.type === "JSXOpeningElement" &&
+        property(part.name) === "TranscriptToastSlot"
+      ),
+    true,
+  );
+  const styles = rules(sources.get("packages/ui/components/Toasts.css")!);
+  assertEquals(
+    styles.find((rule) => rule.selector === ".otk-toasts.is-transcript")
+      ?.declarations.get("position"),
+    "static",
+  );
+  const placement = rules(sources.get("packages/ui/shell/Shell.css")!)
+    .find((rule) => rule.selector === ".otk-transcript-notifications")
+    ?.declarations;
+  assertEquals(placement?.get("display"), "grid");
+  assertEquals(placement?.get("contain"), "size");
+});
+
+Deno.test("D85: reject a toast overlay at the session root or inside the composer", () => {
+  const slot = "{props.transcriptOverlay}";
+  assertEquals(
+    transcriptOverlayOwned(`<div class="otk-transcript-stage">${slot}</div>`),
+    true,
+  );
+  for (const parent of ["otk-session-view", "otk-composer-dock"]) {
+    assertEquals(
+      transcriptOverlayOwned(`<div class="${parent}">${slot}</div>`),
+      false,
+    );
+  }
 });
 
 function hasServerReloadCopy(text: string, path: string): boolean {
