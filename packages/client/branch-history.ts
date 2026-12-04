@@ -810,6 +810,7 @@ export function createBranchHistory(options: {
     drafts: CaptureDrafts,
     record: RevertInfo,
     restoring: boolean,
+    stage?: string,
   ) => {
     signal.throwIfAborted();
     if (!supportsHistory(t)) return;
@@ -874,6 +875,7 @@ export function createBranchHistory(options: {
           variants,
           signal,
           restoring ? record.messageIDs : undefined,
+          stage,
         );
         const view = fromSummary(summary);
         view.capturedIDs = [...record.messageIDs];
@@ -1219,8 +1221,20 @@ export function createBranchHistory(options: {
       };
     records.set(key, { record, drafts, restoring });
     const captureRecord = record;
+    const latest = options.current?.(t);
+    const stage = !restoring && latest?.revert?.boundaryID === boundary
+      ? promptBranchBoundary(latest) ?? undefined
+      : undefined;
     const promise = Promise.resolve().then(() =>
-      capture(t, boundary, controller.signal, drafts, captureRecord, restoring)
+      capture(
+        t,
+        boundary,
+        controller.signal,
+        drafts,
+        captureRecord,
+        restoring,
+        stage,
+      )
     ).catch((cause) => {
       if (controller.signal.aborted) return;
       const error = !options.archive && cause instanceof RequestFailure

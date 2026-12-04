@@ -185,7 +185,7 @@ Deno.test("submission policy covers recursive production sources including all t
     const text = sources.get(file)!;
     const bypass = file.includes("session-actions")
       ? text.replace(
-        "submission(target, fresh?.group)",
+        /submission\(target, fresh\?\.group(?:, true)?\)/,
         "counterfeit(target, fresh?.group)",
       )
       : text.replace(/ctx\.submit\(/g, "counterfeit(");

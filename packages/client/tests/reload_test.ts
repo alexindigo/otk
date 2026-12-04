@@ -32,6 +32,64 @@ function attachmentDB() {
   };
 }
 
+Deno.test("reload hydrates prompt and legacy attachment owners before reclaiming their bytes", async () => {
+  const data = new Map<string, string>();
+  const storage = {
+    get length() {
+      return data.size;
+    },
+    getItem: (key: string) => data.get(key) ?? null,
+    key: (index: number) => [...data.keys()][index] ?? null,
+    setItem: (key: string, value: string) => data.set(key, value),
+  };
+  const db = attachmentDB();
+  function open() {
+    const drafts = createDrafts(undefined, {
+      scope: db,
+      unavailable() {},
+      savePrompts(records) {
+        reload.writeInput("prompts", records);
+      },
+    });
+    const reload = createReload({
+      storage,
+      files: drafts.reloadFiles,
+      navigate() {},
+      owners: { drafts, prompts: drafts.promptReload! },
+    });
+    return { drafts, reload };
+  }
+  const key = "local/saved-branch";
+  const chip = {
+    id: "image",
+    label: "earlier.png",
+    part: {
+      kind: "file" as const,
+      source: "upload" as const,
+      name: "earlier.png",
+      mime: "image/png",
+      dataBase64: "AAAA",
+    },
+  };
+  const first = open();
+  await first.reload.ready;
+  first.drafts.writer(key)({
+    input: "Reuse saved prompt",
+    chips: [chip],
+    mode: "normal",
+  });
+  await first.reload.persist();
+  const id = first.drafts.prompts!.draft(key)?.messageID;
+  const second = open();
+  await second.reload.ready;
+  assertEquals(second.drafts.prompts!.draft(key)?.messageID, id);
+  assertEquals(second.drafts.current(key).chips[0].part, chip.part);
+  await second.reload.persist();
+  const third = open();
+  await third.reload.ready;
+  assertEquals(third.drafts.current(key).chips[0].part, chip.part);
+});
+
 Deno.test("Reload checkpoints before probing and stays put when unreachable", async () => {
   const steps: string[] = [];
   let saved: string | null = null;

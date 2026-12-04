@@ -1013,16 +1013,16 @@ export function createSessionDelivery(input: {
         return { phase: "queued", label: "Recalling", recalling: true };
       }
       if (!row && local?.phase === "not-sent") {
-        function edit() {
+        const edit = function () {
           input.editPrompt?.(messageID);
-        }
-        function sendAgain() {
+        };
+        const sendAgain = function () {
           void input.retryPrompt?.(messageID)?.then((outcome) => {
             if (outcome.kind === "refused" && outcome.failure) {
               input.reportOperation?.(operationFailure(outcome.failure));
             }
           });
-        }
+        };
         return {
           phase: "failed",
           label: local.reason ? `Not sent: ${local.reason}` : "Not sent",
@@ -1040,7 +1040,7 @@ export function createSessionDelivery(input: {
       if (row && !record?.awaitingOutbox) {
         const recallable = row.state === "queued" || row.state === "rejected" ||
           row.notConfirmed;
-        function action(run: (messageID: string) => Promise<boolean>) {
+        const action = function (run: (messageID: string) => Promise<boolean>) {
           return function runOutboxAction() {
             if (recalling.has(messageID) || serverRows.get(messageID) !== row) {
               return;
@@ -1054,16 +1054,16 @@ export function createSessionDelivery(input: {
               changed();
             });
           };
-        }
+        };
         const boundary = row.consentBoundary;
         if (
           row.state === "needs-consent" && boundary && input.consentOutbox &&
           input.recallOutbox
         ) {
           const confirm = input.consentOutbox, edit = input.recallOutbox;
-          function sendAnyway(id: string) {
+          const sendAnyway = function (id: string) {
             return confirm(id, boundary!);
-          }
+          };
           return {
             phase: "queued",
             consent: {

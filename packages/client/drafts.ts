@@ -242,6 +242,7 @@ export function createDrafts(
     : attachments?.scope;
   type StoredFile = { ref: ReloadFile; bytes: string; persisted: boolean };
   const files = new Map<string, StoredFile>();
+  let restoringFiles = false;
   const notices = new Set<string>();
   const operations = new Set<Promise<void>>();
   const missing = (file: ReloadFile) => {
@@ -366,7 +367,7 @@ export function createDrafts(
   function syncFiles(
     next = prompts?.snapshot() as readonly PromptRecord[] | undefined,
   ) {
-    if (!database) return;
+    if (!database || restoringFiles) return;
     const live = new Set<string>();
     const retain = (key: string, draft?: Draft) => {
       for (const chip of draft?.chips ?? []) {
@@ -432,6 +433,7 @@ export function createDrafts(
       return { draft: "", attachment: "", name: part.name, mime: part.mime };
     },
     async load(refs) {
+      restoringFiles = true;
       const unique = new Map(
         refs.filter((ref) => ref.draft && ref.attachment).map((ref) => [
           draftAttachmentKey(ref.draft, ref.attachment),
@@ -451,6 +453,10 @@ export function createDrafts(
       await database.sweep(new Set([...unique.keys(), ...files.keys()])).catch(
         () => {},
       );
+    },
+    restored() {
+      restoringFiles = false;
+      syncFiles();
     },
     read: (ref) =>
       files.get(draftAttachmentKey(ref.draft, ref.attachment))?.bytes,

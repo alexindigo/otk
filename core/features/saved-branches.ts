@@ -11,6 +11,7 @@ import {
   MESSAGE_PAGE_SIZE,
   type MessagePage,
   type NativeSource,
+  promptBranchBoundary,
   type PromptPart,
   type RequestReceipts,
   type RevertInfo,
@@ -87,6 +88,41 @@ export type PreservePromptBranch = (
   work: BranchCaptureWork,
 ) => Promise<boolean>;
 
+/** Join an admitted archive capture before making an automatic copy. Only
+ * active work is joined; abandoned provisional rows cannot hold the outbox. */
+export function createBranchCaptureFlights() {
+  const active = new Map<string, Set<Promise<unknown>>>();
+
+  function captureKey(owner: BranchScope, session: string, boundary: string) {
+    return JSON.stringify([owner.principal, owner.profile, session, boundary]);
+  }
+
+  async function track<T>(
+    owner: BranchScope,
+    session: string,
+    boundary: string,
+    capture: () => Promise<T>,
+  ): Promise<T> {
+    const key = captureKey(owner, session, boundary);
+    const group = active.get(key) ?? new Set();
+    const job = Promise.resolve().then(capture);
+    group.add(job);
+    active.set(key, group);
+    try {
+      return await job;
+    } finally {
+      group.delete(job);
+      if (!group.size) active.delete(key);
+    }
+  }
+
+  function current(owner: BranchScope, session: string, boundary: string) {
+    return [...(active.get(captureKey(owner, session, boundary)) ?? [])];
+  }
+
+  return { track, current };
+}
+
 const summary = metadataReceipt(
   "savedBranches.capture",
   (value): RequestReceipts["savedBranches.capture"] => {
@@ -137,6 +173,7 @@ export function registerSavedBranches(
   harness: Harness,
   store: SavedBranches,
 ): PreservePromptBranch {
+  const captures = createBranchCaptureFlights();
   if (harness.capabilities.history && harness.core.snapshotMessages) {
     rpc.capabilities.add("savedBranches");
   }
@@ -364,6 +401,7 @@ export function registerSavedBranches(
         boundary,
         created: integer(p.created),
         restoredIDs: ids as string[] | undefined,
+        stage: text(p, "stage", true),
       };
     },
     execution: preparedLocalExecution(globalScope, written),
@@ -379,6 +417,19 @@ export function registerSavedBranches(
         core.getSession(p.sessionID, ctx.execution?.signal),
       );
       const pending = !p.restoredIDs;
+      const alreadySaved = pending && p.stage &&
+        store.stageWitness(owner, p.sessionID, p.boundary, p.stage);
+      if (alreadySaved) {
+        return localWrite(ctx, (tx) => {
+          store.begin(owner, {
+            ...p,
+            session: p.sessionID,
+            pending,
+            witness: alreadySaved,
+          }, tx);
+          return null;
+        }, written);
+      }
       if (
         pending ? current.revert?.boundaryID !== p.boundary : !!current.revert
       ) {
@@ -400,6 +451,7 @@ export function registerSavedBranches(
         throw stale();
       }
       const witness = JSON.stringify({
+        stage: pending ? promptBranchBoundary(current) ?? undefined : undefined,
         boundary: p.boundary,
         epoch: capture.clock.epoch,
         ids,
@@ -567,7 +619,18 @@ export function registerSavedBranches(
       ordinal++;
     };
     const turnIDs = new Set<string>();
+    async function finish() {
+      signal?.throwIfAborted();
+      const saved = publish(ordinal);
+      if (saved.id !== p.id) {
+        while (store.reclaim(owner, p.id)) await work.wait(yieldWork());
+      }
+      return saved;
+    }
     try {
+      if (staged.pending && store.exactCopy(owner, p.sessionID, witness)) {
+        return await finish();
+      }
       const history = capability(target, "history");
       const { core, capabilities: { source } } = target.harness;
       const snapshot = core.snapshotMessages?.bind(core) ??
@@ -640,8 +703,12 @@ export function registerSavedBranches(
           : !!current.revert
       ) throw stale();
       signal?.throwIfAborted();
-      return publish(ordinal);
+      return await finish();
     } catch (cause) {
+      signal?.throwIfAborted();
+      if (staged.pending && store.exactCopy(owner, p.sessionID, witness)) {
+        return await finish();
+      }
       if (store.retire(owner, p.id, false)) {
         while (store.reclaim(owner, p.id)) await work.wait(yieldWork());
       }
@@ -658,16 +725,23 @@ export function registerSavedBranches(
     execution: preparedLocalExecution(globalScope, summary),
     async handler(ctx, p) {
       const owner = await scope(ctx, p.profile);
-      return await capturePrepared(owner, p, {
-        target: ctx.sessionTarget(p.sessionID),
-        signal: ctx.execution?.signal,
-        wait: (result) => wait(ctx, result),
-      }, (ordinal) =>
-        localWrite(
-          ctx,
-          (tx) => store.finalize(owner, p.id, ordinal, tx),
-          summary,
-        ));
+      const staged = store.provisional(owner, p.id);
+      if (!staged || staged.session !== p.sessionID) throw stale();
+      function capture() {
+        return capturePrepared(owner, p, {
+          target: ctx.sessionTarget(p.sessionID),
+          signal: ctx.execution?.signal,
+          wait: (result) => wait(ctx, result),
+        }, (ordinal) =>
+          localWrite(
+            ctx,
+            (tx) => store.finishCapture(owner, p.id, ordinal, p.drafts, tx),
+            summary,
+          ));
+      }
+      return await (staged.pending
+        ? captures.track(owner, p.sessionID, staged.boundary, capture)
+        : capture());
     },
   });
   for (
@@ -697,6 +771,9 @@ export function registerSavedBranches(
     if (!target.harness.capabilities.history || !core.snapshotMessages) {
       return false;
     }
+    const admitted = captures.current(owner, sessionID, revert.boundaryID);
+    if (admitted.length) await work.wait(Promise.allSettled(admitted));
+    signal?.throwIfAborted();
     const page = await work.wait(core.snapshotMessages(sessionID, {
       scope: { messageIDs: revert.messageIDs, validate: true },
     }, signal));
@@ -704,29 +781,13 @@ export function registerSavedBranches(
     // V2 deliberately omits the expanded revert tail from this cheap read.
     if (page.session.revert?.boundaryID !== revert.boundaryID) return false;
     const witness: SavedBranchWitness = {
+      stage: promptBranchBoundary({ ...page.session, revert }) ?? undefined,
       boundary: revert.boundaryID,
       epoch: page.clock.epoch,
       ids: revert.messageIDs,
       revisions: page.revisions ?? {},
     };
-    for (let after;;) {
-      const rows = store.list(owner, sessionID, SAVED_BRANCH_LIST_PAGE, after);
-      for (const row of rows) {
-        if (!row.pending || row.boundary !== witness.boundary) continue;
-        const saved = store.witness(owner, row.id);
-        if (!saved || saved === "legacy") continue;
-        const item = JSON.parse(saved) as SavedBranchWitness;
-        if (
-          item.epoch === witness.epoch && sameIDs(item.ids, witness.ids) &&
-          witness.ids.every((id) =>
-            Number.isSafeInteger(witness.revisions[id]) &&
-            item.revisions[id] === witness.revisions[id]
-          )
-        ) return true;
-      }
-      if (rows.length < SAVED_BRANCH_LIST_PAGE) break;
-      after = rows.at(-1);
-    }
+    if (store.exactCopy(owner, sessionID, witness)) return true;
     signal?.throwIfAborted();
     const id = crypto.randomUUID();
     store.begin(owner, {
@@ -741,7 +802,7 @@ export function registerSavedBranches(
       owner,
       { id, sessionID, drafts: 0 },
       work,
-      (ordinal) => store.finalize(owner, id, ordinal),
+      (ordinal) => store.finishCapture(owner, id, ordinal, 0),
     );
     return true;
   };

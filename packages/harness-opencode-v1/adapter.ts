@@ -2065,7 +2065,8 @@ export class OpencodeV1Adapter implements Harness {
       if (directory) directories.add(directory);
     }
     for (const id of demanded) {
-      const directory = (entries.get(id) ?? this.#index.getMetadata(id))?.directory;
+      const directory = (entries.get(id) ?? this.#index.getMetadata(id))
+        ?.directory;
       if (directory) directories.add(directory);
     }
     await each(entries.values(), (entry) => {
