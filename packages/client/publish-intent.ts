@@ -4,6 +4,7 @@ import type {
   ClientIntent,
   RequestOptions,
 } from "./requests.ts";
+import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 
 /** Per owner/key: keep the admitted flight and only the latest successor. */
 export interface IntentFlight<T> {
@@ -64,12 +65,13 @@ export interface IntentCustody<T> {
 
 /** A feature supplies its own payload schema; the tracker only receives its admission. */
 export function intentWriteThrough<T>(options: {
-  storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
   scope: readonly string[];
   clientID: string;
   principal: string | undefined;
   decode(value: unknown): T;
 }): IntentCustody<T> {
+  const storage = options.storage ?? browserStorage();
   const key = JSON.stringify([
     "otk.intent.v1",
     ...options.scope,
@@ -89,7 +91,7 @@ export function intentWriteThrough<T>(options: {
   }
   function load(): Map<string, Pair> {
     const saved: [string, Pair][] = JSON.parse(
-      options.storage.getItem(key) ?? "[]",
+      tryStorageOperation(() => storage?.getItem(key)) ?? "[]",
     );
     return new Map(saved.map(([id, pair]) => [id, {
       flight: decodeHeld(pair.flight),
@@ -101,8 +103,10 @@ export function intentWriteThrough<T>(options: {
       flight: persistedIntent(pair.flight),
       queued: pair.queued && persistedIntent(pair.queued),
     }]);
-    if (records.length) options.storage.setItem(key, JSON.stringify(records));
-    else options.storage.removeItem(key);
+    if (records.length) {
+      const bytes = JSON.stringify(records);
+      tryStorageOperation(() => storage?.setItem(key, bytes));
+    } else tryStorageOperation(() => storage?.removeItem(key));
   }
   return { load, save };
 }
