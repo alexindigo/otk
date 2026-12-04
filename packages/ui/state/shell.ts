@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { downloadCheckpoint } from "../download.ts";
 import { entityKey, errorMessage, randomID } from "@otk/protocol";
 import {
   type BranchHistory,
@@ -492,6 +493,36 @@ export function createShellState(
     },
   });
   onCleanup(reload.observeInput("prompts", drafts.subscribe));
+  let retireQuarantine: void | (() => void);
+  function publishQuarantine() {
+    retireQuarantine?.();
+    const saved = reload.quarantined();
+    retireQuarantine = saved && o.reportOperation(operationNotice(
+      "warning",
+      "Unreadable tab checkpoint saved separately",
+      {
+        cause: new Error("Unreadable tab checkpoint"),
+        occurrence: saved.id,
+        facts: {
+          reason:
+            "You can keep editing. Export the saved data before discarding it if you want a copy.",
+        },
+        recover: {
+          label: "Export",
+          run: () => saved.exportTo(downloadCheckpoint),
+        },
+        discard: {
+          label: "Discard",
+          run() {
+            saved.discard();
+            publishQuarantine();
+          },
+        },
+      },
+    ));
+  }
+  void reload.ready.then(publishQuarantine);
+  onCleanup(() => retireQuarantine?.());
   let retireInputFailure: void | (() => void);
   function publishInputSaveFailure() {
     retireInputFailure?.();

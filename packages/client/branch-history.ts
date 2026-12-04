@@ -647,8 +647,25 @@ export function createBranchHistory(options: {
     const custody = options.deleteCustody?.(target);
     const key = draftKey(target);
     if (!deletions.has(key) && custody) {
+      const pending = new Map<string, IntentFlight<Deletion>>();
+      deletions.set(key, pending);
       try {
-        deletions.set(key, custody.storage.load());
+        custody.storage.restore((slot, pair) => {
+          if (deletions.get(key) !== pending || pending.has(slot)) return false;
+          pending.set(slot, pair);
+          return true;
+        }, () => {
+          if (deletions.get(key) !== pending) return;
+          try {
+            custody.storage.save(pending);
+          } catch (cause) {
+            owner.fail(cause);
+          }
+          refresh(target);
+          for (const [id, pair] of pending) {
+            runDelete(target, id, pending, pair.flight, custody);
+          }
+        });
       } catch (cause) {
         owner.fail(cause);
       }
@@ -1798,6 +1815,10 @@ export function connectBranchHistory(options: {
   const rpc = (target: Selection) =>
     resources.sidecars.connection(target.sidecarId).rpc;
   const repository = createSavedBranchRepository(options.storage);
+  const journals = new Map<
+    string,
+    ReturnType<typeof intentWriteThrough<string>>
+  >();
   const serverURL = (target: Selection) =>
     new URL(
       resources.server(target.sidecarId)?.baseUrl || options.api.href,
@@ -1809,21 +1830,34 @@ export function connectBranchHistory(options: {
     deleteCustody(target) {
       const connection = resources.sidecars.connection(target.sidecarId);
       if (!options.storage || !connection.principal) return;
-      return {
-        intent: () => connection.rpc.intent(),
-        storage: intentWriteThrough({
+      const key = JSON.stringify([
+        serverURL(target),
+        target.sessionID,
+        connection.requests.clientID,
+        connection.principal,
+      ]);
+      let storage = journals.get(key);
+      if (!storage) {
+        storage = intentWriteThrough({
           storage: options.storage,
           scope: [serverURL(target), "saved-copy-delete", target.sessionID],
           clientID: connection.requests.clientID,
           principal: connection.principal,
+          check: connection.requests,
+          identify: () => ({
+            method: "savedBranches.delete",
+            sessionID: target.sessionID,
+          }),
           decode(value): string {
             if (typeof value !== "string" || !value) {
               throw new TypeError("Invalid saved copy intent");
             }
             return value;
           },
-        }),
-      };
+        });
+        journals.set(key, storage);
+      }
+      return { intent: () => connection.rpc.intent(), storage };
     },
     drafts: options.drafts,
     attachments: options.attachments,

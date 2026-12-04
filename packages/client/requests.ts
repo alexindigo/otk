@@ -156,6 +156,12 @@ export class RequestTracker {
   }
   #pending = new Map<string, Pending>();
   #stored = new Set<Pending>();
+  #storageChecks = new Set<{
+    principal: string | undefined;
+    probes: readonly StorageProbe[];
+    apply: (lookup: StorageLookup) => void;
+  }>();
+  #storageChanged?: () => void;
   #listeners = new Set<() => void>();
   #operationListeners = new Set<(state: Readonly<OperationState>) => void>();
   #window?: RequestWindow;
@@ -900,12 +906,42 @@ export class RequestTracker {
       (owner === undefined || item.state.owner === owner)
     ).map((item) => item.operation);
   }
-  storageOwner(sidecar: string): PersistedOwner {
+  /** Late-mounted journals join the same generation-bound pass as requests. */
+  stageStorage(
+    probes: readonly StorageProbe[],
+    apply: (lookup: StorageLookup) => void,
+  ): boolean {
+    if (!this.options.reconcileStorage || !probes.length) return false;
+    this.#storageChecks.add({ principal: this.#principal, probes, apply });
+    this.#storageChanged?.();
+    return true;
+  }
+  storageOwner(sidecar: string, changed?: () => void): PersistedOwner {
+    this.#storageChanged = changed;
     return {
       records: () =>
-        [...this.#stored].filter((item) => item.principal === this.#principal)
-          .map((item) => ({ sidecar, probe: storedRequestProbe(item) })),
-      reconcile: (lookup) => this.#reconcileStored(lookup),
+        [
+          [...this.#stored].filter((item) => item.principal === this.#principal)
+            .map((item) => ({ sidecar, probe: storedRequestProbe(item) })),
+          [...this.#storageChecks].filter(({ principal }) =>
+            principal === this.#principal
+          )
+            .flatMap(({ probes }) =>
+              probes.map((probe) => ({ sidecar, probe }))
+            ),
+        ].flat(),
+      reconcile: (lookup) => {
+        this.#reconcileStored(lookup);
+        if (!this.#connected) return;
+        for (const check of this.#storageChecks) {
+          if (
+            check.principal !== this.#principal ||
+            check.probes.some((probe) => lookup(probe).state === "unavailable")
+          ) continue;
+          this.#storageChecks.delete(check);
+          check.apply(lookup);
+        }
+      },
     };
   }
   #reconcileStored(lookup: StorageLookup): void {

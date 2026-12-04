@@ -364,6 +364,7 @@ export function createServerResources(o: {
   const shellLayout = createShellLayout({
     factory,
     storage: o.layoutStorage,
+    checkStorage: () => sidecars.connection(LOCAL_SIDECAR).requests,
     failed: o.reportOperation && ((cause, retry, field) => {
       const tree = field.startsWith("tree:") || field.startsWith("project:") ||
         field === "discoveredCollapsed";
@@ -725,6 +726,7 @@ export function createServerResources(o: {
           clientID: connection.requests.clientID,
           principal: () => connection.principal,
           intent: () => connection.rpc.intent(),
+          check: connection.requests,
           failed: (sessionID, cause) =>
             o.reportOperation?.(operationFailure(cause, {
               facts: {

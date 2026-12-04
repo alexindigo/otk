@@ -93,11 +93,25 @@ export function createTaskIntents(o: {
       principal,
       clientID,
       decode: decodeTaskChoice,
+      check: connection.requests,
+      identify: ({ method }) => ({ method }),
     });
     try {
-      for (const [id, pair] of storage.load()) {
-        if (!pending.has(id)) pending.set(id, pair);
-      }
+      const journal = storage;
+      journal.restore((id, pair) => {
+        if (storage !== journal || pending.has(id)) return false;
+        pending.set(id, pair);
+        return true;
+      }, () => {
+        if (storage !== journal) return;
+        try {
+          remember();
+        } catch (cause) {
+          o.failed?.(cause);
+        }
+        changed();
+        pump();
+      });
     } catch (cause) {
       o.failed?.(cause);
     }

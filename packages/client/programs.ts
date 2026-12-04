@@ -201,9 +201,25 @@ export function createPrograms(
       clientID,
       principal: connection.principal,
       decode: decodeProgramChoice,
+      check: connection.requests,
+      identify: ({ method }) => ({ method }),
     });
     try {
-      for (const [key, pair] of storage.load()) pending.set(key, pair);
+      const journal = storage;
+      journal.restore((key, pair) => {
+        if (storage !== journal || pending.has(key)) return false;
+        pending.set(key, pair);
+        return true;
+      }, () => {
+        if (storage !== journal) return;
+        try {
+          remember();
+        } catch (cause) {
+          reportSaved(cause);
+        }
+        changed();
+        pump();
+      });
     } catch (cause) {
       reportSaved(cause);
     }

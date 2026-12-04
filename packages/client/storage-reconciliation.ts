@@ -69,15 +69,25 @@ export function connectStorageReconciliation(
     })
   );
   const requestOwners = new Map<string, () => void>();
+  const scheduled = new Set<string>();
   return {
     ...owner,
     welcome(sidecar) {
       requestOwners.get(sidecar)?.();
+      const connection = sidecars.connection(sidecar);
+      function changed() {
+        if (scheduled.has(sidecar)) return;
+        scheduled.add(sidecar);
+        queueMicrotask(() => {
+          scheduled.delete(sidecar);
+          if (connection.connected) void owner.reconcile(sidecar);
+        });
+      }
       requestOwners.set(
         sidecar,
         owner.register(
           `requests:${sidecar}`,
-          sidecars.connection(sidecar).requests.storageOwner(sidecar),
+          connection.requests.storageOwner(sidecar, changed),
         ),
       );
       return owner.reconcile(sidecar);

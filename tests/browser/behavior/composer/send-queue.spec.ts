@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { readFile } from "node:fs/promises";
 import { expect } from "../../fixtures/evidence.ts";
 import { expectPrompt, promptValue } from "../../support/prompt.ts";
 import { assertPromptCustody } from "../../../support/prompt-custody.ts";
@@ -756,6 +757,51 @@ test(
         )
       ),
     ).toEqual([]);
+  },
+);
+
+test(
+  "composer.quarantined-checkpoint-exports-without-blocking-new-drafts",
+  tags,
+  async ({
+    isolatedState: state,
+    page,
+  }) => {
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Checkpoint recovery",
+    });
+    await openSession(state, page, id);
+    const raw = ' \r\n["incomplete saved draft\u0000';
+    await page.addInitScript(({ origin, raw }) => {
+      const marker = "test-seeded-opaque-checkpoint";
+      if (sessionStorage.getItem(marker)) return;
+      sessionStorage.setItem(marker, "yes");
+      sessionStorage.setItem(`otk.reload.v1:${new URL("/api/", origin)}`, raw);
+    }, { origin: state.url, raw });
+    const notice = page.getByText(
+      "Unreadable tab checkpoint saved separately",
+      {
+        exact: true,
+      },
+    );
+    await page.reload();
+    await expect(notice).toHaveCount(1);
+    await input(page).fill("New draft after quarantine");
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByRole("button", { name: "Export", exact: true }).click(),
+    ]);
+    expect(download.suggestedFilename()).toMatch(
+      /^otk-checkpoint-\d{4}-\d{2}-\d{2}\.bin$/,
+    );
+    expect(await readFile(await download.path(), "utf8")).toBe(raw);
+    await page.reload();
+    await expect(notice).toHaveCount(1);
+    await expectPrompt(input(page), "New draft after quarantine");
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
+    await page.reload();
+    await expect(notice).toHaveCount(0);
+    await expectPrompt(input(page), "New draft after quarantine");
   },
 );
 
