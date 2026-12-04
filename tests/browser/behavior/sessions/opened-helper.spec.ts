@@ -410,6 +410,41 @@ test("sessions.opened-helpers-are-ordered-crumbs-until-closed", tags, async ({
   await expect(button(cold, "Check outputs")).toHaveCount(0);
 });
 
+test("sessions.server-reopen-survives-a-lost-close-echo", tags, async ({
+  isolatedState: state,
+  page,
+}) => {
+  const root = await seed(state, "Review plan");
+  const helper = await seed(state, "Check inputs", root.nativeID);
+  await state.product("tasks.create", {
+    name: "Review",
+    directory: state.directory,
+    sessions: [root.id],
+  });
+  for (const sessionID of [root.id, helper.id]) {
+    await state.product("sessions.opened", { sessionID, opened: true });
+  }
+  const frames = await wire(page);
+  await openSession(state, page, root.id);
+  const crumb = taskCrumb(page, helper.id);
+  await expect(crumb).toBeVisible();
+  frames.hold((frame) => frame.t === "inbox.opened");
+  await sessionContext(page, `[data-crumb="${helper.id}"]`, "session.close");
+  await expect(crumb).toHaveCount(0);
+  await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+  await state.product("sessions.opened", {
+    sessionID: helper.id,
+    opened: true,
+  });
+  // Neither Open nor Close sends an echo to this document. Its accepted inbox
+  // must still show the retained helper while the parent stays selected.
+  await expect(crumb).toBeVisible();
+  await expect(taskCrumb(page, root.id)).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+});
+
 test(
   "sessions.opened-helper-survives-navigation-and-parent-turn",
   tags,
