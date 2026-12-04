@@ -77,7 +77,7 @@ test.describe("native picker choices", () => {
     await prompt(page).press("Enter");
     await reply(state, page, session.id, "Candidate selected.");
     const sent = frames.sent.filter(({ frame }) =>
-      frame.method === "session.prompt"
+      frame.method === "session.outbox.enqueue"
     );
     expect(sent).toHaveLength(1);
     expect(sent[0].frame.params?.variant).toBe("low");
@@ -169,7 +169,7 @@ test.describe("native picker choices", () => {
     await prompt(page).press("Enter");
     await reply(state, page, session.id, "Selected provider replied.");
     const normal = frames.sent.find(({ frame }) =>
-      frame.method === "session.prompt"
+      frame.method === "session.outbox.enqueue"
     )!.frame.params!;
     expect({
       agent: normal.agent,
@@ -409,7 +409,7 @@ test.describe("applied choices", () => {
     await prompt(page).press("Enter");
     await reply(state, page, session.id, "Applied high arrived.");
     const sent = frames.sent.filter(({ frame }) =>
-      frame.method === "session.prompt"
+      frame.method === "session.outbox.enqueue"
     ).at(-1)!.frame.params!;
     expect(Object.hasOwn(sent, "variant")).toBe(false);
     expect(sent.model).toEqual({ provider: "fake2", model: "scripted" });
@@ -461,7 +461,9 @@ test.describe("applied choices", () => {
     await prompt(page).press("Enter");
     await reply(state, page, session.id, "Explicit low arrived.");
     expect(
-      frames.sent.filter(({ frame }) => frame.method === "session.prompt").at(
+      frames.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      ).at(
         -1,
       )!.frame.params!.variant,
     ).toBe("low");
@@ -530,7 +532,7 @@ test.describe("history choices", () => {
         await composerSend(page).click();
         await reply(state, page, target.id, "Reply from chosen history model");
         const frame = frames.sent.filter(({ frame }) =>
-          frame.method === "session.prompt"
+          frame.method === "session.outbox.enqueue"
         ).at(-1)!.frame.params!;
         expect(frame.model).toEqual({ provider: "selected", model: "chosen" });
         expect(frame.variant).toBe(variant);

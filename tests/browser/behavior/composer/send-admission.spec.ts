@@ -44,7 +44,9 @@ test("composer.send-admission-independent-of-phantom-promotion", {
         .map(({ frame }) => frame.params?.sessionID),
     ).toEqual([session.id]);
     expect(
-      wireState.sent.filter(({ frame }) => frame.method === "session.prompt")
+      wireState.sent.filter(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      )
         .map(({ frame }) => frame.params?.sessionID),
     ).toEqual([session.id]);
     expect(

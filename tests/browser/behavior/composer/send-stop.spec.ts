@@ -18,6 +18,30 @@ async function waitForProvider(state: TestState, prompt: string) {
   }).toBe(true);
 }
 
+async function invokeStop(
+  page: import("@playwright/test").Page,
+  via: "button" | "escape" | "slash" | "palette",
+) {
+  const input = promptBox(page);
+  if (via === "button") {
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+  } else if (via === "escape") {
+    await input.press("Escape");
+    await input.press("Escape");
+  } else if (via === "slash") {
+    await input.fill("/interrupt");
+    await expect(
+      page.locator(".otk-autocomplete").getByText("/interrupt", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await input.press("Enter");
+  } else {
+    await page.keyboard.press("Control+k");
+    await page.getByText("Interrupt session", { exact: true }).click();
+  }
+}
+
 for (const activation of ["button", "escape", "slash", "palette"] as const) {
   test(`composer.stop-running-${activation}`, {
     tag: ["@composer", "@messages"],
@@ -46,22 +70,7 @@ for (const activation of ["button", "escape", "slash", "palette"] as const) {
       .toHaveLength(1);
     expect(frames.sent.filter(({ frame }) => frame.method === "session.abort"))
       .toHaveLength(0);
-    if (activation === "button") await stop.click();
-    else if (activation === "escape") {
-      await input.press("Escape");
-      await input.press("Escape");
-    } else if (activation === "slash") {
-      await input.fill("/interrupt");
-      await expect(
-        page.locator(".otk-autocomplete").getByText("/interrupt", {
-          exact: true,
-        }),
-      ).toBeVisible();
-      await input.press("Enter");
-    } else {
-      await page.keyboard.press("Control+k");
-      await page.getByText("Interrupt session", { exact: true }).click();
-    }
+    await invokeStop(page, activation);
     await expect.poll(() =>
       frames.sent.filter(({ frame }) => frame.method === "session.abort").length
     ).toBeGreaterThan(0);
@@ -75,40 +84,47 @@ for (const activation of ["button", "escape", "slash", "palette"] as const) {
   });
 }
 
-test("composer.stop-recovers-the-shared-queue-in-the-invoking-tab", {
-  tag: ["@composer", "@messages"],
-}, async ({ state, page, context }) => {
-  const { id } = await state.native<{ id: string }>("/session", "POST", {
-    title: "Two-tab Stop custody",
-  });
-  const other = await context.newPage();
-  const text = "Queued in a different tab";
-  const row = (tab: typeof page) =>
-    tab.locator("[data-role=user]").filter({
-      hasText: text,
-    });
-  const held = await state.queue(["a held reply"], "held");
-  try {
-    await openSession(state, page, id);
-    await promptBox(page).fill("Start the held run");
-    await page.getByRole("button", { name: "Send", exact: true }).click();
-    await waitForProvider(state, "Start the held run");
-    await openSession(state, other, id);
-    await promptBox(other).fill(text);
-    await promptBox(other).press("Enter");
-    for (const tab of [page, other]) {
-      await expect(row(tab).getByText("Queued", { exact: true })).toBeVisible();
-    }
-    await page.locator('button[data-action="stop"]').click();
-    await expectPrompt(promptBox(page), text);
-    await expectPrompt(promptBox(other), "");
-    await expect(row(other)).toHaveCount(0);
-    expect(JSON.stringify(await messages(state, id))).not.toContain(text);
-  } finally {
-    await state.release(held.gate);
-    await other.close();
-  }
-});
+for (const activation of ["button", "escape", "slash"] as const) {
+  test(
+    `composer.stop-recovers-the-shared-queue-in-the-invoking-tab-${activation}`,
+    {
+      tag: ["@composer", "@messages"],
+    },
+    async ({ state, page, context }) => {
+      const { id } = await state.native<{ id: string }>("/session", "POST", {
+        title: "Two-tab Stop custody",
+      });
+      const other = await context.newPage();
+      const text = "Queued in a different tab";
+      const row = (tab: typeof page) =>
+        tab.locator("[data-role=user]").filter({
+          hasText: text,
+        });
+      const held = await state.queue(["a held reply"], "held");
+      try {
+        await openSession(state, page, id);
+        await promptBox(page).fill("Start the held run");
+        await page.getByRole("button", { name: "Send", exact: true }).click();
+        await waitForProvider(state, "Start the held run");
+        await openSession(state, other, id);
+        await promptBox(other).fill(text);
+        await promptBox(other).press("Enter");
+        for (const tab of [page, other]) {
+          await expect(row(tab).getByText("Queued", { exact: true }))
+            .toBeVisible();
+        }
+        await invokeStop(page, activation);
+        await expectPrompt(promptBox(page), text);
+        await expectPrompt(promptBox(other), "");
+        await expect(row(other)).toHaveCount(0);
+        expect(JSON.stringify(await messages(state, id))).not.toContain(text);
+      } finally {
+        await state.release(held.gate);
+        await other.close();
+      }
+    },
+  );
+}
 
 for (const newer of [false, true]) {
   test(

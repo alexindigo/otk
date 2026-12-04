@@ -912,6 +912,34 @@ export function createSessionDelivery(input: {
     changed();
     return record;
   };
+  function unstarted() {
+    const result = new Map<
+      string,
+      SessionDelivery["state"]["unstarted"][number]
+    >();
+    for (const record of records.values()) {
+      if (
+        record.messageID && !terminal(record) && record.phase !== "started" &&
+        !serverRows.has(record.messageID)
+      ) {
+        result.set(record.messageID, {
+          id: record.id,
+          messageID: record.messageID,
+          stopping: !!record.withdrawal,
+        });
+      }
+    }
+    for (const row of serverRows.values()) {
+      if (row.state === "queued" || row.state === "needs-consent") {
+        result.set(row.messageID, {
+          id: row.messageID,
+          messageID: row.messageID,
+          stopping: false,
+        });
+      }
+    }
+    return [...result.values()];
+  }
   const owner: SessionDelivery = {
     get state() {
       void binding.state.revision;
@@ -920,15 +948,7 @@ export function createSessionDelivery(input: {
         receipts: [...records.values()].filter((r) => !terminal(r)).map(
           receipt,
         ),
-        unstarted: [...records.values()].flatMap((record) =>
-          record.messageID && !terminal(record) && record.phase !== "started"
-            ? [{
-              id: record.id,
-              messageID: record.messageID,
-              stopping: !!record.withdrawal,
-            }]
-            : []
-        ),
+        unstarted: unstarted(),
       };
     },
     subscribe: binding.subscribe,
