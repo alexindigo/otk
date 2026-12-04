@@ -263,6 +263,40 @@ for (const duringRead of [false, true]) {
   });
 }
 
+Deno.test("a permission with newly known ancestry survives the older inventory", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const child = { ...permission, id: "unrouted", sessionID: "helper" };
+  owner.receive({ op: "permission.upsert", request: child });
+  const entries = new Map<string, ReturnType<typeof permissionEntry>>();
+  const entry = (id: string) => entries.get(id);
+  assertEquals(owner.permissions(scope, entry), []);
+
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const fresh = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const read = owner.readPermissions(scope, entry, (signal) => {
+    signals.push(signal);
+    return signals.length === 1 ? held.promise : fresh.promise;
+  }, { replayops: 8, replaybytes: 8192 });
+  const helper = { ...permissionEntry(child.sessionID), parentID: scope };
+  entries.set(child.sessionID, helper);
+  owner.observePermissionScopes({
+    generation: "index",
+    revision: 2,
+    baseline: false,
+    changes: [{ id: child.sessionID, before: undefined, after: helper }],
+  }, entry);
+
+  // Even if the original load ignores abort, its omission cannot retire child.
+  held.resolve([]);
+  await Promise.resolve();
+  assertEquals(owner.permissions(scope, entry), [child]);
+  assertEquals(signals.map((signal) => signal.aborted), [true, false]);
+  fresh.resolve([child]);
+  assertEquals(await read, [child]);
+});
+
 Deno.test("moving a permission re-derives both covering scopes", async () => {
   const owner = new RequestLifetimes();
   const before = permission.sessionID;
@@ -342,6 +376,40 @@ Deno.test("a stale scope read cannot move a live permission back to its old sess
   fresh.resolve([]);
   assertEquals(await read, []);
   assertEquals(owner.permissions(moved.sessionID, entry), [moved]);
+});
+
+Deno.test("a permission first observed outside a scope wins over its older inventory row", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const entry = () => ({});
+  const destination = { ...permission, sessionID: "new-session" };
+  const fresh = { ...permission, id: "inventory-only" };
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const budget = { replayops: 1, replaybytes: 8192 };
+  const read = owner.readPermissions(scope, entry, (signal) => {
+    signals.push(signal);
+    return held.promise;
+  }, budget);
+
+  owner.receive({ op: "permission.upsert", request: destination });
+  owner.receive({
+    op: "permission.upsert",
+    request: { ...destination, id: "unrelated" },
+  });
+  assertEquals(owner.get("permission", permission.id)?.permission, destination);
+  assertEquals(signals.map((signal) => signal.aborted), [false]);
+  held.resolve([permission, fresh]);
+
+  assertEquals(await read, [fresh]);
+  assertEquals(owner.permissions(scope, entry), [fresh]);
+  assertEquals(owner.get("permission", permission.id)?.permission, destination);
+  assertEquals(
+    await owner.readPermissions(scope, entry, () => {
+      throw new Error("the unrelated inventory row remains cacheable");
+    }, budget),
+    [fresh],
+  );
 });
 
 function permissionEntry(id: string): import("@otk/protocol").IndexEntry {
