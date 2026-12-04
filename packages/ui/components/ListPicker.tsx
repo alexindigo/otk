@@ -19,19 +19,11 @@ import Popover, {
 } from "./surface/Popover.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
-import ControlValue from "./ControlValue.tsx";
-import { ChevronDownIcon, SearchIcon } from "./ChromeIcons.tsx";
+import PickerTrigger from "./PickerTrigger.tsx";
+import { SearchIcon } from "./ChromeIcons.tsx";
 
 const pickerClass = (extra?: string) => `otk-list-picker ${extra ?? ""}`;
 const triggerClass = (extra?: string) => `otk-control-trigger ${extra ?? ""}`;
-
-function PickerValue(props: { children: Element }): Element {
-  return (
-    <ControlValue accessory={<ChevronDownIcon />}>
-      {props.children}
-    </ControlValue>
-  );
-}
 
 /** The trigger's intrinsic geometry without its interactive lifetime. */
 export function ListPickerFace(props: {
@@ -44,7 +36,7 @@ export function ListPickerFace(props: {
       class={pickerClass(props.class)}
       triggerClass={triggerClass(props.triggerClass)}
     >
-      <PickerValue>{props.children}</PickerValue>
+      <PickerTrigger kind="list">{props.children}</PickerTrigger>
     </PopoverFace>
   );
 }
@@ -255,7 +247,7 @@ export default function ListPicker<T = string>(props: {
       triggerColor={props.triggerColor}
       trigger={props.trigger === undefined
         ? undefined
-        : <PickerValue>{props.trigger}</PickerValue>}
+        : <PickerTrigger kind="list">{props.trigger}</PickerTrigger>}
       triggerClass={triggerClass(props.triggerClass)}
       triggerAttributes={props.triggerAttributes}
       class={pickerClass(props.class)}
