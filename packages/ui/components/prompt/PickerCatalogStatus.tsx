@@ -1,38 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { Match, Show, Switch } from "solid-js";
+import { Show } from "solid-js";
 import { PickerStatus } from "../ListPicker.tsx";
 import { tooltip } from "../tooltip.ts";
+import { pickerCatalogStatus, type PickerPhase } from "./composer-rules.ts";
 
-export type PickerPhase =
-  | "unsupported"
-  | "first-loading"
-  | "ready"
-  | "refreshing"
-  | "failed";
+export type { PickerPhase } from "./composer-rules.ts";
 export function PickerCatalogStatus(props: {
   phase: PickerPhase;
   loadingCopy: string;
   selectable: boolean;
   onRetry(): void;
 }) {
-  const progress = () =>
-    props.phase === "first-loading"
-      ? props.loadingCopy
-      : props.phase === "refreshing" && props.selectable
-      ? "Updating..."
-      : undefined;
+  const status = () =>
+    pickerCatalogStatus(props.phase, props.selectable, props.loadingCopy);
   return (
-    <PickerStatus role={progress() ? "status" : undefined}>
-      <Switch>
-        <Match when={progress()}>{progress()}</Match>
-        <Match when={props.phase !== "unsupported"}>
-          <Show when={!props.selectable}>
-            <span>
-              {props.phase === "failed"
-                ? "Choices unavailable"
-                : "No choices reported"}
-            </span>
-          </Show>
+    <PickerStatus>
+      <span role="status" hidden={!status().text}>{status().text}</span>
+      <Show when={status().action}>
+        {(action) => (
           <button
             type="button"
             {...tooltip(
@@ -40,10 +25,10 @@ export function PickerCatalogStatus(props: {
             )}
             onClick={props.onRetry}
           >
-            {props.selectable ? "Refresh" : "Retry"}
+            {action()}
           </button>
-        </Match>
-      </Switch>
+        )}
+      </Show>
     </PickerStatus>
   );
 }
