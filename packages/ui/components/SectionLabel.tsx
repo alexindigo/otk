@@ -7,6 +7,7 @@ import AutoMark from "./AutoMark.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
 import { BoundDisclosure } from "./Disclosure.tsx";
 import type { DisclosureState } from "@otk/client";
+import { unsettled, type UnsettledPaint } from "./Unsettled.tsx";
 
 export const OTHER_PROGRAM = "Other";
 
@@ -33,9 +34,11 @@ export default function SectionLabel(props: {
   lift?: boolean;
   deferTouchMenu?: boolean;
   dropTarget?: boolean;
+  unsettled?: UnsettledPaint;
 }) {
   const open = () => !!props.binding?.open();
   const native = nativeAttributes(() => props.reorder ?? {});
+  const paint = () => unsettled(props.unsettled);
   return (
     <div
       ref={(element) => {
@@ -43,12 +46,14 @@ export default function SectionLabel(props: {
         props.ref?.(element);
       }}
       {...native.attributes}
-      class={["otk-section-label", {
+      class={["otk-section-label", paint()?.class, {
         "is-compact": props.compact,
         "is-lifted": props.lift,
         "otk-surface-lifted": props.lift,
         "is-drop-target": props.dropTarget,
       }]}
+      aria-busy={paint()?.["aria-busy"]}
+      style={paint()?.style}
       data-program={props.id}
       data-program-key={props.programKey}
       data-defer-touch-menu={props.deferTouchMenu ? "" : undefined}

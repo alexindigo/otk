@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Locator, Page, WebSocketRoute } from "@playwright/test";
 import type {
+  CollectionProjectionReceipt,
   EntityState,
   ProjectOrderFrame,
   ProjectSummary,
@@ -45,6 +46,82 @@ const members = (page: Page, id: string) =>
   program(page, id).locator("..").locator(
     ".otk-project-row[data-group=active]:not(.is-subproject)",
   );
+
+test.describe("D84 receipt projection", () => {
+  test.use({ profile: "contract-sessions-program-owners" });
+for (const variant of ["manual-fallback", "automatic-dismissal"] as const) {
+  test(`sessions.programs-delete-receipt-${variant}`, tags, async ({
+    page,
+    isolatedState: state,
+  }) => {
+    await state.product("layout.patch", { leftCollapsed: false });
+    let release: (() => void) | undefined;
+    let heldKey: string | undefined;
+    let receipted = false;
+    let receipt: CollectionProjectionReceipt | undefined;
+    let programsFrame: Extract<ServerFrame, { t: "programs" }> | undefined;
+    await page.routeWebSocket("**/ws", (browser) => {
+      const serving = browser.connectToServer();
+      browser.onMessage((message) => {
+        const request = JSON.parse(String(message));
+        if (request.t === "request" && request.method === "programs.delete") {
+          heldKey = request.ref.key;
+          release = () => serving.send(message);
+        } else serving.send(message);
+      });
+      serving.onMessage((message) => {
+        const frame = JSON.parse(String(message)) as ServerFrame;
+        if (frame.t === "programs") {
+          if (heldKey) return; // Receipt alone must paint the new projects.
+          programsFrame = frame;
+        }
+        if (frame.t === "request.result" && frame.ref.key === heldKey) {
+          receipted = frame.outcome.ok;
+          if (frame.outcome.ok) receipt = frame.outcome.result as CollectionProjectionReceipt;
+        }
+        browser.send(message);
+      });
+    });
+    const order = listen(page);
+    await page.goto(state.url);
+    const primary = () => order().find((row) => row.directories.includes(state.directory));
+    const foreignPath = state.directory.replace(/\/otk$/, "/atmosphera");
+    const foreign = () => order().find((row) => row.directories.includes(foreignPath));
+    await expect.poll(() => !!primary() && !!foreign()).toBe(true);
+    await state.product("programs.auto", { value: true });
+    const automatic = () => programsFrame?.programs.find((row) => row.owner === "primary-owner");
+    await expect.poll(() => !!automatic()).toBe(true);
+    const fallbackID = automatic()!.id;
+    const id = variant === "manual-fallback"
+      ? (await state.product("programs.create", { name: "Temporary", projects: [primary()!.id] })).id
+      : fallbackID;
+    const checkout = variant === "manual-fallback" ? state.directory : foreignPath;
+    if (variant === "automatic-dismissal") {
+      // Other is rendered as a section only while some program remains.
+      await state.product("programs.create", { name: "Unrelated program" });
+      await state.product("programs.assign", { project: foreign()!.id, program: id });
+    }
+    const group = program(page, id);
+    const row = project(page, checkout);
+    await expect(group.locator("..").locator(row)).toBeVisible();
+    await group.getByRole("button", { name: /^Program menu for / }).click();
+    await page.getByRole("menuitem", { name: "Delete program..." }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Delete program", exact: true }).click();
+    await expect.poll(() => Boolean(release)).toBe(true);
+    await expect(group).toHaveAttribute("aria-busy", "true");
+    await expect(group.locator("..").locator(row)).toBeVisible();
+    release!();
+    await expect.poll(() => receipted).toBe(true);
+    await expect(group).toHaveCount(0);
+    const destination = variant === "manual-fallback" ? fallbackID : "none";
+    const projectID = variant === "manual-fallback" ? primary()!.id : foreign()!.id;
+    expect(receipt?.projection?.programs?.members[projectID]).toEqual(variant === "manual-fallback"
+      ? { program: fallbackID, by: "auto" }
+      : { program: null, by: "user" });
+    await expect(program(page, destination).locator("..").locator(row)).toBeVisible();
+  });
+}
+});
 
 test("sessions.programs-labels-and-collapsed-lamp", tags, async ({
   page,

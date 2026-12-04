@@ -17,12 +17,12 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "projects.list": { kind: "read", pending: "Loading projects" },
   "projects.add": { kind: "mutation", pending: "Creating project session" },
   "projects.inactive": { kind: "mutation", pending: "Saving project" },
-  "projects.move": { kind: "mutation", pending: "Saving project order" },
-  "programs.create": { kind: "mutation", pending: "Creating program" },
-  "programs.rename": { kind: "mutation", pending: "Renaming program" },
-  "programs.delete": { kind: "mutation", pending: "Deleting program" },
-  "programs.move": { kind: "mutation", pending: "Saving program order" },
-  "programs.assign": { kind: "mutation", pending: "Moving project" },
+  "projects.move": { kind: "mutation", pending: "Saving project order", choiceCustody: true },
+  "programs.create": { kind: "mutation", pending: "Creating program", choiceCustody: true },
+  "programs.rename": { kind: "mutation", pending: "Renaming program", choiceCustody: true },
+  "programs.delete": { kind: "mutation", pending: "Deleting program", choiceCustody: true },
+  "programs.move": { kind: "mutation", pending: "Saving program order", choiceCustody: true },
+  "programs.assign": { kind: "mutation", pending: "Moving project", choiceCustody: true },
   "programs.auto": { kind: "mutation", pending: "Saving setting" },
   "execution.get": { kind: "read", pending: "Loading execution setting" },
   "execution.set": { kind: "mutation", pending: "Saving execution setting" },
@@ -303,27 +303,27 @@ export interface InboxRpcMethods {
   };
   "projects.move": {
     params: import("./project-order.ts").ProjectMove;
-    result: { revision: number };
+    result: { revision: number } & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.create": {
     params: import("./programs.ts").ProgramCreate;
-    result: { id: string; revision: number };
+    result: { id: string; revision: number } & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.rename": {
     params: { id: string; name: string };
-    result: { revision: number };
+    result: { revision: number } & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.delete": {
     params: { id: string };
-    result: { revision: number };
+    result: { revision: number } & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.move": {
     params: import("./programs.ts").ProgramMove;
-    result: { revision: number };
+    result: { revision: number } & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.assign": {
     params: import("./programs.ts").ProgramAssign;
-    result: { revision: number; orderRevision: number };
+    result: { revision: number; orderRevision: number } & import("./programs.ts").CollectionProjectionReceipt;
   };
   "programs.auto": {
     params: { value: boolean };

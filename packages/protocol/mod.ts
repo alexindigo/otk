@@ -83,6 +83,6 @@ export {
   type ProgramsFrame,
   type ProgramTemplate,
 } from "./programs.ts";
-export type { ProgramContainerAction } from "./programs.ts";
+export type { CollectionProjectionReceipt, ProgramContainerAction } from "./programs.ts";
 export * from "./saved-branches.ts";
 export * from "./branch-archive-codec.ts";

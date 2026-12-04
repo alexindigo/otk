@@ -588,11 +588,21 @@ export class ProjectPrograms {
     rpc: RpcRegistry,
     user: () => string,
     orderRevision: () => number,
+    orderFrame?: () => import("@otk/protocol").ProjectOrderFrame,
   ): void {
     const saved = () => ({ revision: this.frame(user()).revision });
-    const assigned = () => ({ ...saved(), orderRevision: orderRevision() });
+    const projected = () => {
+      const programs = this.frame(user());
+      return { revision: programs.revision, projection: { programs } };
+    };
+    const assigned = () => {
+      const result = projected();
+      const order = orderFrame?.();
+      return { ...result, orderRevision: order?.revision ?? orderRevision(),
+        projection: { ...result.projection, order } };
+    };
     const scope = () => ({ resource: "programs" });
-    const createdResult = (id: string) => ({ id, ...saved() });
+    const createdResult = (id: string) => ({ id, ...projected() });
     const requireScope = (owner: string, target: ExecutionScope) => {
       if (
         target.kind === "program" && !this.store.hasActive(owner, target.id)
@@ -665,29 +675,29 @@ export class ProjectPrograms {
         ),
     });
     rpc.register("programs.rename", {
-      execution: localResultExecution(scope, changed, saved),
+      execution: localResultExecution(scope, changed, projected),
       params: (p) => ({ id: text(p, "id")!, name: text(p, "name")! }),
       handler: (ctx, p) => {
         localWrite(ctx, (tx) => {
           this.rename(user(), p.id, p.name, tx);
           return true as const;
         }, changed);
-        return saved();
+        return projected();
       },
     });
     rpc.register("programs.delete", {
-      execution: localResultExecution(scope, changed, saved),
+      execution: localResultExecution(scope, changed, projected),
       params: (p) => text(p, "id")!,
       handler: (ctx, id) => {
         localWrite(ctx, (tx) => {
           this.delete(user(), id, tx);
           return true as const;
         }, changed);
-        return saved();
+        return projected();
       },
     });
     rpc.register("programs.move", {
-      execution: localResultExecution(scope, changed, saved),
+      execution: localResultExecution(scope, changed, projected),
       params(p): ProgramMove {
         const target = moveTarget(p);
         if (!target) {
@@ -700,7 +710,7 @@ export class ProjectPrograms {
           this.move(user(), p.id, p, tx);
           return true as const;
         }, changed);
-        return saved();
+        return projected();
       },
     });
     rpc.register("programs.assign", {

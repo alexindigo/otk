@@ -1249,8 +1249,12 @@ export class InboxFeature implements FrameSource {
       params: () => undefined,
       handler: () => s.projects.list(user()),
     });
-    const savedOrder = () => ({ revision: this.projectOrder.revision });
-    this.programs?.register(rpc, user, () => this.projectOrder.revision);
+    const savedOrder = () => {
+      const order = this.projectOrder.frame(user());
+      return { revision: order.revision, projection: { order } };
+    };
+    this.programs?.register(rpc, user, () => this.projectOrder.revision,
+      () => this.projectOrder.frame(user()));
     rpc.register("projects.move", {
       execution: localResultExecution(
         (p: ProjectMove) => ({ resource: `project-order:${p.id}` }),

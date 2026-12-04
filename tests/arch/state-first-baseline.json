@@ -85,12 +85,6 @@
   },
   {
     "rule": "B",
-    "line": 1728,
-    "site": "onPick:props.mutateProgram",
-    "path": "packages/ui/components/ProjectInbox.tsx"
-  },
-  {
-    "rule": "B",
     "line": 768,
     "site": "onPick:actions.move",
     "path": "packages/ui/components/ProjectTabs.tsx"
