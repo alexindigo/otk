@@ -7,6 +7,9 @@
   anchor-name: --otk-popover-bounds;
   anchor-scope: --otk-popover-bounds;
 }
+.otk-popover-block-start:not([hidden]) {
+  anchor-name: --otk-transcript-content-start;
+}
 .otk-popover-panel {
   position: absolute;
   position-try-fallbacks:
@@ -82,6 +85,7 @@
   position-try-order: normal;
 }
 .otk-popover-panel.otk-popover-bounds-end {
+  --popover-block-start: anchor(--otk-transcript-content-start top, 0px);
   --popover-inline-start: var(--popover-bound-left);
   --popover-block-end: anchor(--otk-popover-bounds top,
     max(var(--popover-gutter), anchor(top)));
@@ -144,5 +148,34 @@
 }
 @position-try --otk-popover-above-card {
   position-area: top span-all;
+  justify-self: end;
+}
+.otk-popover-tooltip[data-help-placement="clear-of-controls"] {
+  --popover-block-start: auto;
+  --popover-block-end: auto;
+  --popover-inline-start: auto;
+  --popover-inline-end: auto;
+  position-try-fallbacks: none;
+  align-self: center;
+  justify-self: start;
+  margin: var(--popover-gutter);
+}
+.otk-popover-tooltip[data-help-side="above"] {
+  position-area: top span-inline-end;
+  align-self: end;
+}
+.otk-popover-tooltip[data-help-side="below"] {
+  position-area: bottom span-inline-end;
+  align-self: start;
+}
+.otk-popover-tooltip[data-help-side="after"] {
+  --popover-inline-start: anchor(right);
+  --popover-block-start: anchor(bottom);
+  align-self: start;
+}
+.otk-popover-tooltip[data-help-side="before"] {
+  --popover-inline-end: anchor(left);
+  --popover-block-start: anchor(bottom);
+  align-self: start;
   justify-self: end;
 }

@@ -78,6 +78,16 @@
 .otk-transcript-stage > * {
   grid-area: 1 / 1;
 }
+/* A protected inline action or dock popover and the notices use separate
+   tracks. The notice track is capped so conversation controls retain room. */
+.otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-stage,
+.otk-transcript-stage[data-inline-confirmation] {
+  grid-template-rows: fit-content(50%) minmax(0, 1fr);
+}
+.otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-stage > .otk-transcript-viewport,
+.otk-transcript-stage[data-inline-confirmation] > .otk-transcript-viewport {
+  grid-row: 2;
+}
 .otk-transcript-stage.has-bounded-viewport > .otk-transcript-viewport {
   /* A live transcript's demand comes from its viewport. Its rows cannot
      size that viewport, even when no notification layer is mounted. */
