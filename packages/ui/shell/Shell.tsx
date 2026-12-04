@@ -114,6 +114,7 @@ import Settings from "../components/Settings.tsx";
 import Setup from "../components/Setup.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
 import Toasts from "../components/Toasts.tsx";
+import { mountToastLayer, toastPlacement } from "./toast-placement.ts";
 import VisualSettings from "../components/VisualSettings.tsx";
 import PreferenceControls from "../components/PreferenceControls.tsx";
 import TranscriptSettings from "../components/TranscriptSettings.tsx";
@@ -141,6 +142,14 @@ import { contextTarget } from "../components/context-target.ts";
 import { insertChip } from "../components/prompt/model.ts";
 import { createTerminalConnectionOwner } from "../terminal/connections.ts";
 import { confirmAction } from "../features/dialogs.tsx";
+
+function TranscriptToastSlot(props: {
+  mount(element: HTMLDivElement): () => void;
+}) {
+  let element!: HTMLDivElement;
+  onSettled(() => props.mount(element));
+  return <div class="otk-transcript-notifications" ref={element} />;
+}
 
 /** Reusable application shell; web/src selects modules and the API address. */
 export default function Shell(
@@ -259,6 +268,7 @@ export default function Shell(
   const [dialog, setDialog] = createSignal("");
   const now = sidebarTime(30_000);
   const [modalLayer, setModalLayer] = createSignal<HTMLDialogElement>();
+  const [transcriptLayer, setTranscriptLayer] = createSignal<HTMLDivElement>();
   const [root, setRoot] = createSignal<HTMLDivElement>();
   const [leftRail, setLeftRail] = createSignal<HTMLElement>();
   const layout = () => resources.shellLayout();
@@ -273,6 +283,17 @@ export default function Shell(
   }));
   const textSizeControl = { value: size, set: textSize.set };
   const sheet = () => presentation.mode() === "sheet";
+  const toastLayer = createMemo(() =>
+    toastPlacement<HTMLElement>({
+      root: root(),
+      modal: modalLayer(),
+      transcript: transcriptLayer(),
+      sheet: sheet(),
+    })
+  );
+  function mountTranscriptLayer(element: HTMLDivElement) {
+    return mountToastLayer(element, setTranscriptLayer);
+  }
   const panelToggleTitle = () =>
     sheet()
       ? "Back to conversation"
@@ -1502,6 +1523,11 @@ export default function Shell(
                                 >
                                   <SessionProvider ports={ports}>
                                     <SessionView
+                                      transcriptOverlay={
+                                        <TranscriptToastSlot
+                                          mount={mountTranscriptLayer}
+                                        />
+                                      }
                                       executionOwner={resources.executionOwner(
                                         target.sidecarId,
                                         actions.selectedEntry() ?? info(),
@@ -1831,10 +1857,10 @@ export default function Shell(
               />
             </div>
             <Show when={root()}>
-              {/* Native modal inertness changes custody, not the fixed frame anchor. */}
-              <Portal mount={modalLayer() ?? root()}>
+              <Portal mount={toastLayer().mount}>
                 <Toasts
                   model={notifications.toast}
+                  placement={toastLayer().placement}
                   server={(id) =>
                     sidecars.state.list.find((entry) => entry.id === id)}
                   entities={resources.entities}

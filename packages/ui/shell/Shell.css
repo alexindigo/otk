@@ -79,3 +79,11 @@
   place-content: center;
   padding-inline: var(--lane-gutter);
 }
+.otk-transcript-notifications {
+  contain: size;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.otk-transcript-notifications > div {
+  display: contents;
+}
