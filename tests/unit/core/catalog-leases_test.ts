@@ -150,7 +150,11 @@ test("native retained identities are partitioned at startup and refreshed for th
     );
     await startInstance(runtime, index, ownership, transport, sources);
     assertEquals(calls, [["host", ["tstv1-host"]], ["other", ["tstv1-other"]]]);
-    assert(ownership.scope(instances.default.publication()).claim("tstv1-queued-later"));
+    assert(
+      ownership.scope(instances.default.publication()).claim(
+        "tstv1-queued-later",
+      ),
+    );
     retained.push("tstv1-queued-later");
     assertEquals(readHostDemand?.(), ["tstv1-host", "tstv1-queued-later"]);
   } finally {

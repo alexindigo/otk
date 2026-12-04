@@ -31,6 +31,7 @@ export interface OutboxInput {
   fingerprint: string;
   branchScope?: BranchScope & { boundaryID?: string };
   consentBoundary?: string | null;
+  afterRecall?: string;
 }
 export interface OutboxRecord
   extends Omit<OutboxInput, "branchScope" | "payload"> {
@@ -73,16 +74,52 @@ export class PromptOutbox {
     ).all().map((row) => String(row.session_id));
   }
 
+  status(
+    sessionID: string,
+    messageID: string,
+  ): { state: OutboxState; afterRecall?: string } | null {
+    const row = this.db.connection.prepare(
+      "SELECT state, fingerprint FROM prompt_outbox WHERE session_id=? AND message_id=?",
+    ).get(sessionID, messageID);
+    if (!row) return null;
+    const state = row.state as OutboxState;
+    return state === "recalled"
+      ? { state, afterRecall: String(row.fingerprint) }
+      : { state };
+  }
+
   enqueue(input: OutboxInput, tx?: StoreWrite): OutboxState | undefined {
     return this.db.write(() => {
       const existing = this.db.connection.prepare(
         "SELECT state, fingerprint FROM prompt_outbox WHERE session_id=? AND message_id=?",
       ).get(input.sessionID, input.messageID);
       if (existing) {
+        if (
+          existing.state === "recalled" &&
+          input.afterRecall === existing.fingerprint &&
+          input.fingerprint !== existing.fingerprint
+        ) {
+          this.db.connection.prepare(`
+            UPDATE prompt_outbox SET position=(SELECT COALESCE(MAX(position),0)+1 FROM prompt_outbox),
+              intent=?, created_at=?, fingerprint=?, payload=?, state='queued',
+              branch_scope=?, consent_boundary=? WHERE session_id=? AND message_id=?
+          `).run(
+            input.intent,
+            input.createdAt,
+            input.fingerprint,
+            this.#files.write(input.payload),
+            input.branchScope ? JSON.stringify(input.branchScope) : null,
+            input.consentBoundary ?? null,
+            input.sessionID,
+            input.messageID,
+          );
+          return "queued";
+        }
         return existing.fingerprint === input.fingerprint
           ? existing.state as OutboxState
           : undefined;
       }
+      if (input.afterRecall !== undefined) return;
       this.db.connection.prepare(`
          INSERT INTO prompt_outbox(session_id,message_id,intent,created_at,fingerprint,payload,state,branch_scope,consent_boundary)
          VALUES(?,?,?,?,?,?,'queued',?,?)
