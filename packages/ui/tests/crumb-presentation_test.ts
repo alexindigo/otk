@@ -10,6 +10,7 @@ import {
   crumbPresentation,
   crumbRowPresentation,
   crumbTitle,
+  showCompactCrumbTitle,
 } from "../components/crumb-presentation.ts";
 
 const child: CrumbItem = {
@@ -82,21 +83,45 @@ Deno.test("crumb row protects the current item and editor without reordering", (
   });
 });
 
-Deno.test("crumb coordinator binds matched chip rename, tooltip and current retry", () => {
+Deno.test("a pending crumb uses the busy label even when the row is compact", () => {
+  assertEquals(showCompactCrumbTitle(child, true, false), true);
+  assertEquals(showCompactCrumbTitle(child, false, false), false);
+  assertEquals(showCompactCrumbTitle(child, true, true), false);
+  assertEquals(
+    showCompactCrumbTitle({ pendingTitle: "Saving title" }, true, false),
+    false,
+  );
+});
+
+Deno.test("crumb coordinator binds matched chip rename, tooltip and current retry", async () => {
   if (!("sessionID" in child)) throw new Error("session fixture required");
-  const target = { sidecarId: "local", sessionID: "child", title: child.title };
+  const project = { sidecarId: "local", directory: "/project" };
+  const target = { ...project, sessionID: "child", title: child.title };
   const rename = createSessionRename({ rename: () => Promise.resolve() });
   const retry = { attempt: 2, next: 5000 };
-  const row = { ...child, actions: { ...child.actions, retry } };
+  const row = { ...child, actions: { ...child.actions, sidecarId: "", retry } };
   const now = () => 2000;
   rename.start(target, "row");
-  assertEquals(bindCrumbItem(row, "/project", rename, now).editing, undefined);
+  assertEquals(bindCrumbItem(row, project, rename, now).editing, undefined);
+  rename.start({ ...target, sidecarId: "other" }, "chip");
+  assertEquals(bindCrumbItem(row, project, rename, now).editing, undefined);
   rename.start(target, "chip");
   rename.edit("New title");
-  const bound = bindCrumbItem(row, "/project", rename, now);
+  const bound = bindCrumbItem(row, project, rename, now);
   assertEquals(bound.editing?.input, "New title");
   assertEquals(bound.tooltip, `${child.title} · /project`);
   assertEquals(bound.href, hashFor(target));
   assertEquals(bound.retryLabel, retryTimingLabel(retry, now()));
   assertEquals(currentCrumbRetry({ ...row, current: false }), undefined);
+
+  const commit = rename.commit("New title");
+  const pending = bindCrumbItem(row, project, rename, now);
+  assertEquals(pending.editing, undefined);
+  assertEquals(pending.pendingTitle, "New title");
+  const otherProject = { ...project, sidecarId: "other" };
+  assertEquals(
+    bindCrumbItem(row, otherProject, rename, now).pendingTitle,
+    undefined,
+  );
+  await commit;
 });
