@@ -1,34 +1,24 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-trail {
   min-inline-size: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
 }
-.otk-trail-floor {
-  visibility: hidden;
-  block-size: 0;
-  overflow: clip;
-}
-.otk-trail-link,
-.otk-trail-measure {
-  display: flex;
-  align-items: center;
-  gap: 0;
+.otk-task-member {
   min-inline-size: 0;
-}
-.otk-trail-link {
   inline-size: 100%;
 }
-/* The same box is measured, linked and edited. Its inset also gives the
-   shared focus ring room and spaces either side of each separator. */
-.otk-session-crumb {
+.otk-trail-link {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+}
+.otk-session-crumb,
+.otk-crumb-more {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
   min-inline-size: 0;
   block-size: var(--control-size);
-  padding-block: var(--space-1);
-  padding-inline: var(--trail-crumb-inset, var(--space-2));
+  padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-control);
   color: var(--otk-fg-3);
   text-decoration: none;
@@ -38,16 +28,29 @@
   color: var(--otk-fg);
   font-weight: 500;
 }
+.otk-session-crumb:is(:hover, :focus-visible) {
+  color: var(--otk-fg);
+}
+.otk-session-crumb:is(:hover, :focus-visible) .otk-crumb-title {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.otk-crumb-title {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .otk-trail-separator {
   display: flex;
   align-items: center;
   flex: none;
   color: var(--otk-fg-3);
-  padding-inline: var(--trail-separator-inset, 0);
 }
-.otk-trail-separator > svg {
+.otk-trail-separator > svg,
+.otk-crumb-more > svg {
   inline-size: var(--icon-compact);
   block-size: var(--icon-compact);
+  flex: none;
 }
 .otk-trail-compact-title {
   display: flex;
@@ -55,18 +58,9 @@
   min-inline-size: 0;
   overflow: hidden;
 }
-.otk-trail-title {
-  text-underline-offset: 0.2em;
-}
-.otk-session-crumb.is-current .otk-trail-title {
-  min-inline-size: calc-size(min-content, min(size, var(--row-title-min)));
-}
-.otk-trail-title-floor {
-  display: block;
-  max-inline-size: var(--row-title-min);
-}
 .otk-trail-first,
-.otk-trail-ellipsis {
+.otk-trail-ellipsis,
+.otk-trail-tail > span {
   flex: none;
 }
 .otk-trail-ellipsis {
@@ -78,15 +72,6 @@
   min-inline-size: 0;
   overflow: hidden;
   flex: 1 1 auto;
-}
-.otk-trail-tail > span {
-  flex: none;
-}
-a.otk-session-crumb:is(:hover, :focus-visible) {
-  color: var(--otk-fg);
-}
-a.otk-session-crumb:is(:hover, :focus-visible) .otk-trail-title {
-  text-decoration: underline;
 }
 .otk-trail-link.is-paged {
   inline-size: max-content;

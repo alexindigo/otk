@@ -128,10 +128,6 @@
   flex: none;
   max-inline-size: none;
 }
-.otk-overflow-item[data-grow=true],
-.otk-overflow-row.is-progressive.is-compact .otk-overflow-items > .otk-overflow-item[data-grow=true] {
-  flex-grow: 1;
-}
 .otk-overflow-row.is-paged > .otk-overflow-lane {
   grid-template-rows: auto var(--space-2);
 }

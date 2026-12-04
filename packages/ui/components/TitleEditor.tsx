@@ -6,6 +6,12 @@ import FieldFeedback from "./FieldFeedback.tsx";
 import { focusControl } from "../keyboard/focus.ts";
 
 type TitleOwner = InlineRenameField<{ title: string; origin?: string }>;
+export type TitleFieldData = TitleOwner["state"];
+export type TitleFieldEvents = {
+  onEdit(value: string): void;
+  onCancel(): void;
+  onCommit(value: string, trigger?: "blur"): void | Promise<void>;
+};
 
 /** The pending title is the submitted request, never a replacement index fact. */
 export function TitleLabel(props: { pending?: string; children: Element }) {
@@ -37,17 +43,29 @@ export function TitleFeedback(
   );
 }
 export default function TitleEditor(
-  props: {
-    owner: TitleOwner;
-    label: string;
-    maxLength?: number;
-    feedbackID?: string;
-    placeholder?: string;
-    cancelOnBlur?: boolean;
-  },
+  props:
+    & ({ owner: TitleOwner } | {
+      field: TitleFieldData;
+      events: TitleFieldEvents;
+    })
+    & {
+      label: string;
+      maxLength?: number;
+      feedbackID?: string;
+      placeholder?: string;
+      cancelOnBlur?: boolean;
+    },
 ) {
-  const title = () =>
-    props.owner.state.input ?? props.owner.state.editing!.title;
+  const state = () => "owner" in props ? props.owner.state : props.field;
+  const title = () => state().input ?? state().editing!.title;
+  const edit = (value: string) =>
+    "owner" in props ? props.owner.edit(value) : props.events.onEdit(value);
+  const cancel = () =>
+    "owner" in props ? props.owner.cancel() : props.events.onCancel();
+  const commit = (trigger?: "blur") =>
+    "owner" in props
+      ? props.owner.commit(title(), trigger)
+      : props.events.onCommit(title(), trigger);
   const errorID = props.feedbackID ?? createUniqueId();
   let input!: HTMLInputElement;
   onSettled(() => {
@@ -57,7 +75,7 @@ export default function TitleEditor(
   return (
     <span
       class="otk-title-editor"
-      data-origin={props.owner.state.editing?.origin}
+      data-origin={state().editing?.origin}
       onClick={(event) => event.stopPropagation()}
       onDblClick={(event) => event.stopPropagation()}
     >
@@ -66,27 +84,28 @@ export default function TitleEditor(
         aria-label={props.label}
         title={props.label}
         placeholder={props.placeholder}
-        readonly={props.owner.state.pendingTitle !== undefined}
+        readonly={state().pendingTitle !== undefined}
         aria-describedby={errorID}
-        aria-invalid={props.owner.state.invalid ? "true" : undefined}
+        aria-invalid={state().invalid ? "true" : undefined}
         maxlength={props.maxLength}
         value={title()}
-        onInput={(event) => props.owner.edit(event.currentTarget.value)}
+        onInput={(event) => edit(event.currentTarget.value)}
         onBlur={() => {
-          const editing = props.owner.state.editing;
+          const editing = state().editing;
           // Keyed moves can natively blur a connected editor. Let rendering and
           // its retained-focus owner settle before treating that as departure.
           onSettled(() =>
             queueMicrotask(() => {
               if (
-                input.isConnected && document.activeElement !== input &&
-                props.owner.state.editing === editing
+                editing && input.isConnected &&
+                document.activeElement !== input &&
+                state().editing === editing
               ) {
                 if (props.cancelOnBlur) {
-                  if (props.owner.state.pendingTitle === undefined) {
-                    props.owner.cancel();
+                  if (state().pendingTitle === undefined) {
+                    cancel();
                   }
-                } else void props.owner.commit(title(), "blur");
+                } else void commit("blur");
               }
             })
           );
@@ -96,17 +115,17 @@ export default function TitleEditor(
           if (event.isComposing) return;
           if (event.key === "Escape") {
             event.preventDefault();
-            props.owner.cancel();
+            cancel();
           } else if (event.key === "Enter") {
             event.preventDefault();
-            void props.owner.commit(title());
+            void commit();
           }
         }}
       />
       <Show when={!props.feedbackID}>
-        <TitleFeedback
-          owner={props.owner}
+        <FieldFeedback
           id={errorID}
+          validation={state().invalid}
         />
       </Show>
     </span>

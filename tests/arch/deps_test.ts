@@ -1249,7 +1249,7 @@ Deno.test("task actions and reported context usage stay in framework-free public
   );
   assert(ui.includes("props.model.taskTabs()"));
   assert(ui.includes("props.model.discovered()"));
-  assert(ui.includes("props.model.trail()"));
+  assert(!ui.includes("props.model.trail()"));
   assert(ui.includes("props.model.taskNavigation()"));
   assert(!ui.includes("props.model.tabs()"));
   assert(ui.includes("summaryMeter(props.entry, props.catalog)"));
