@@ -31,6 +31,7 @@ export * from "./usage.ts";
 export * from "./prefs.ts";
 export * from "./preferences.ts";
 export * from "./rpc.ts";
+export * from "./prompt-outbox.ts";
 export * from "./session-tree.ts";
 export * from "./session-hierarchy.ts";
 export * from "./tab-groups.ts";

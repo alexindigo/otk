@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { HarnessError } from "@otk/harness";
+import {
+  canonicalRequest,
+  type HarnessState,
+  type IndexMetadata,
+  type MessageCursor,
+  OperationFailure,
+  type OutboxFrame,
+  type OutboxID,
+  type OutboxPrompt,
+  type PromptOutboxState,
+  requestFingerprint,
+  type ServerFrame,
+  type ViewLease,
+} from "@otk/protocol";
+import { type OutboxRecord, PromptOutbox, type StoreWrite } from "@otk/store";
+import type { IndexStore } from "../index/store.ts";
+import type { RequestCoordinator } from "../requests/coordinator.ts";
+import {
+  localExecution,
+  localWrite,
+  metadataReceipt,
+  readExecution,
+} from "../requests/policies.ts";
+import type { FrameSource } from "../ws/connections.ts";
+import { object, sessionID, text } from "../ws/params.ts";
+import type { RpcRegistry } from "../ws/registry.ts";
+import { promptParts } from "./prompt-parts.ts";
+import { capability } from "./session-capability.ts";
+
+const states = new Set<unknown>([
+  "queued",
+  "forwarding",
+  "uncertain",
+  "rejected",
+  "forwarded",
+  "recalled",
+]);
+const enqueued = metadataReceipt("prompt-outbox-enqueued", (value) => {
+  const row = object(value);
+  if (!states.has(row.state)) throw new TypeError("Invalid outbox receipt");
+  return {
+    messageID: text(row, "messageID")!,
+    state: row.state as PromptOutboxState,
+  };
+});
+const recalled = metadataReceipt("prompt-outbox-recalled", (value) => {
+  const row = object(value);
+  if (typeof row.recalled !== "boolean") {
+    throw new TypeError("Invalid recall receipt");
+  }
+  return { recalled: row.recalled };
+});
+const retried = metadataReceipt("prompt-outbox-retried", (value) => {
+  const row = object(value);
+  if (typeof row.queued !== "boolean") {
+    throw new TypeError("Invalid resend receipt");
+  }
+  return { queued: row.queued };
+});
+function identity(p: Record<string, unknown>): OutboxID {
+  const messageID = text(p, "messageID")!;
+  if (!/^msg_[a-zA-Z0-9]{20,40}$/.test(messageID)) {
+    throw new HarnessError("params", "Invalid prompt message identity");
+  }
+  return { sessionID: sessionID(p)!, messageID };
+}
+function prompt(p: Record<string, unknown>): OutboxPrompt {
+  if (
+    p.mode !== "normal" ||
+    p.delivery !== undefined && p.delivery !== "queue" &&
+      p.delivery !== "steer" && p.delivery !== "idle"
+  ) {
+    throw new HarnessError("params", "Expected normal prompt delivery");
+  }
+  const model = p.model === undefined ? undefined : object(p.model);
+  const agent = text(p, "agent", true), variant = text(p, "variant", true);
+  return {
+    ...identity(p),
+    mode: "normal",
+    parts: promptParts(p.parts),
+    delivery: p.delivery === "steer" ? "steer" : "queue",
+    ...(agent === undefined ? {} : { agent }),
+    ...(variant === undefined ? {} : { variant }),
+    ...(model
+      ? {
+        model: {
+          provider: text(model, "provider")!,
+          model: text(model, "model")!,
+        },
+      }
+      : {}),
+  };
+}
+const scope = ({ sessionID }: OutboxID) => ({ sessionID });
+const unpack = (row: OutboxRecord) => JSON.parse(row.payload) as OutboxPrompt;
+
+function idle(row: IndexMetadata | undefined): boolean {
+  return !!row && !row.deleted && row.activityAuthority !== "stale" &&
+    row.activityAuthority !== "unknown" && row.status === "idle" &&
+    !row.attention.permissions && !row.attention.questions &&
+    !row.activity?.completion?.pending.length &&
+    !row.activity?.completion?.continuation?.length;
+}
+
+/** SQLite owns custody; these sets track work/demand, never the prompt body. */
+export class PromptDeliveryOutbox implements FrameSource {
+  readonly #store: PromptOutbox;
+  readonly #stop = new AbortController();
+  readonly #sessions = new Set<string>();
+  readonly #listeners = new Set<(sessionID: string) => void>();
+  readonly #runs = new Map<string, boolean>();
+  readonly #absent = new Set<string>();
+  readonly #connections = new Map<string, HarnessState>();
+  readonly #unlisten: (() => void)[] = [];
+  #lane?: RequestCoordinator;
+  #principal = "local";
+
+  constructor(
+    readonly rpc: RpcRegistry,
+    readonly index: IndexStore,
+    readonly diagnostic: (cause: unknown) => void = console.error,
+  ) {
+    this.#store = new PromptOutbox(rpc.context.store);
+    this.#store.recoverInterrupted();
+    for (const id of this.#store.sessions()) this.#sessions.add(id);
+    this.#unlisten.push(index.observe((entry, previous, delta) => {
+      if (!delta && this.#sessions.has(entry.id) && entry !== previous) {
+        this.#pulse(entry.id);
+      }
+    }));
+    this.register();
+  }
+
+  retained(): string[] {
+    return [...this.#sessions];
+  }
+  instanceConnection(instance: string, state: HarnessState): void {
+    this.#connections.set(instance, state);
+    for (const id of this.#sessions) {
+      if (this.index.projectInstance(id) === instance) this.#pulse(id);
+    }
+  }
+  start(lane: RequestCoordinator, principal: string): void {
+    this.#lane = lane;
+    this.#principal = principal;
+    for (const id of this.#sessions) this.#pulse(id);
+  }
+  storageRecovered(): void {
+    for (const id of this.#sessions) this.#pulse(id);
+  }
+  close(): void {
+    this.#stop.abort();
+    for (const stop of this.#unlisten) stop();
+    this.#listeners.clear();
+  }
+  listen(_listener: (frame: ServerFrame) => void): () => void {
+    return () => {};
+  }
+  open(view: () => ViewLease): FrameSource {
+    return {
+      snapshot: () => this.frame(view().selected ?? null),
+      listen: (listener) => {
+        const send = (id: string) => {
+          if (id === view().selected) listener(this.frame(id));
+        };
+        this.#listeners.add(send);
+        return () => this.#listeners.delete(send);
+      },
+    };
+  }
+  frame(id: string | null): OutboxFrame {
+    const ready = id ? this.#idle(id) : false;
+    return {
+      t: "session.outbox",
+      sessionID: id,
+      items: (id && this.#sessions.has(id) ? this.#store.active(id) : []).map((
+        row,
+      ) => ({
+        messageID: row.messageID,
+        createdAt: row.createdAt,
+        intent: row.intent,
+        state: row.state,
+        parts: unpack(row).parts.map((part) =>
+          part.kind === "file" && part.source === "upload"
+            ? {
+              kind: "file",
+              source: "queued-upload",
+              name: part.name,
+              mime: part.mime,
+            }
+            : part
+        ),
+        ...(row.reason ? { reason: row.reason } : {}),
+        ...(row.state === "uncertain" && ready &&
+            this.#absent.has(row.messageID)
+          ? { notConfirmed: true }
+          : {}),
+      })),
+    };
+  }
+
+  register(): void {
+    const rpc = this.rpc, db = this.#store.db;
+    rpc.register("session.outbox.enqueue", {
+      legacyCapability: "prompt",
+      execution: localExecution(scope, enqueued),
+      params: prompt,
+      handler: async (ctx, input) => {
+        const target = ctx.sessionTarget(input.sessionID);
+        capability(target, "prompt");
+        // Session IDs are globally owner-qualified. On a cold singleton, prove
+        // the ID rather than letting the queue establish the native owner.
+        if (
+          target.sessionAdmission &&
+          !target.sessionAdmission.owns(input.sessionID)
+        ) {
+          const reading = target.harness.core.identities(
+            [input.sessionID],
+            ctx.execution?.signal,
+          );
+          const rows = await (ctx.execution?.wait?.(reading) ?? reading);
+          if (
+            !rows.some((row) =>
+              row.id === input.sessionID &&
+              target.sessionAdmission!.claim(row.id, row.parentID)
+            )
+          ) {
+            throw new HarnessError("session", "That session is not available.");
+          }
+        }
+        const payload = canonicalRequest(input);
+        const fingerprint = await requestFingerprint(payload);
+        return localWrite(ctx, (tx) => {
+          const state = this.#store.enqueue({
+            ...scope(input),
+            messageID: input.messageID,
+            intent: input.delivery === "steer" ? "steer" : "queue",
+            createdAt: Date.now(),
+            payload,
+            fingerprint,
+          }, tx);
+          if (!state) {
+            throw new HarnessError(
+              "request.conflict",
+              "That prompt identity already has different input.",
+            );
+          }
+          this.#after(tx, input.sessionID);
+          return { messageID: input.messageID, state };
+        }, enqueued);
+      },
+    });
+    rpc.register("session.outbox.input", {
+      legacyCapability: "prompt",
+      params: identity,
+      execution: readExecution(scope),
+      handler: (_, target) => {
+        const row = this.#entry(target);
+        return row && this.#recallable(row) ? unpack(row) : null;
+      },
+    });
+    rpc.register("session.outbox.recall", {
+      legacyCapability: "prompt",
+      params: identity,
+      execution: localExecution(scope, recalled),
+      handler: (ctx, target) =>
+        localWrite(ctx, (tx) => {
+          const row = this.#entry(target);
+          const changed = !!row && this.#recallable(row) &&
+            this.#store.recall(target.sessionID, target.messageID, tx);
+          if (changed) this.#after(tx, target.sessionID);
+          return { recalled: changed };
+        }, recalled),
+    });
+    rpc.register("session.outbox.retry", {
+      legacyCapability: "prompt",
+      params: identity,
+      execution: localExecution(scope, retried),
+      handler: (ctx, target) =>
+        localWrite(ctx, (tx) => {
+          const row = this.#entry(target);
+          const queued = row?.state === "uncertain" && this.#recallable(row) &&
+            this.#store.change(
+              target.sessionID,
+              target.messageID,
+              "uncertain",
+              "queued",
+              tx,
+            );
+          if (queued) this.#after(tx, target.sessionID);
+          return { queued };
+        }, retried),
+    });
+    if (db.availability.status().degraded) this.storageRecovered();
+  }
+  #entry(target: OutboxID): OutboxRecord | undefined {
+    return this.#store.active(target.sessionID).find((row) =>
+      row.messageID === target.messageID
+    );
+  }
+  #recallable(row: OutboxRecord): boolean {
+    return row.state === "queued" || row.state === "rejected" ||
+      row.state === "uncertain" &&
+        this.#idle(row.sessionID) && this.#absent.has(row.messageID);
+  }
+  #idle(id: string): boolean {
+    return this.#connections.get(this.index.projectInstance(id)) ===
+        "connected" &&
+      idle(this.index.getMetadata(id));
+  }
+  #after(tx: StoreWrite, id: string): void {
+    this.#store.db.afterCommit(tx, () => {
+      this.#publish(id);
+      this.#pulse(id);
+    });
+  }
+  #publish(id: string): void {
+    if (this.#stop.signal.aborted) return;
+    if (this.#store.active(id).length) this.#sessions.add(id);
+    else this.#sessions.delete(id);
+    for (const listener of this.#listeners) listener(id);
+  }
+  #change(
+    row: OutboxRecord,
+    to: Exclude<PromptOutboxState, "recalled">,
+    reason?: string,
+  ): boolean {
+    const changed = this.#store.change(
+      row.sessionID,
+      row.messageID,
+      row.state,
+      to,
+      undefined,
+      reason,
+    );
+    if (changed) {
+      this.#absent.delete(row.messageID);
+      this.#publish(row.sessionID);
+    }
+    return changed;
+  }
+  #pulse(id: string): void {
+    if (!this.#lane || !this.#sessions.has(id) || this.#stop.signal.aborted) {
+      return;
+    }
+    if (this.#runs.has(id)) {
+      this.#runs.set(id, true);
+      return;
+    }
+    this.#runs.set(id, false);
+    queueMicrotask(() => {
+      void this.#advance(id).catch((cause) => {
+        if (!this.#stop.signal.aborted) this.diagnostic(cause);
+      }).finally(() => {
+        const dirty = this.#runs.get(id);
+        this.#runs.delete(id);
+        if (dirty) this.#pulse(id);
+      });
+    });
+  }
+
+  async #advance(id: string): Promise<void> {
+    const signal = this.#stop.signal;
+    signal.throwIfAborted();
+    if (this.#connections.get(this.index.projectInstance(id)) !== "connected") {
+      return;
+    }
+    const rows = this.#store.active(id);
+    if (!rows.length) return;
+    const target = this.rpc.context.sessionTarget(id);
+    if (target.available === false) return;
+    for (const row of rows) {
+      if (row.state !== "uncertain" && row.state !== "forwarding") continue;
+      const wasIdle = this.#idle(id);
+      const core = target.harness.core;
+      let before: MessageCursor | undefined;
+      let found = false;
+      do {
+        const opts = { before };
+        const page = await (core.snapshotMessages?.(id, opts, signal) ??
+          core.listMessages(id, opts, signal));
+        signal.throwIfAborted();
+        found = page.items.some((message) =>
+          message.id === row.messageID && message.role === "user"
+        );
+        before = page.older ?? undefined;
+      } while (!found && before);
+      if (found) this.#change(row, "forwarded");
+      else if (row.state === "uncertain" && wasIdle && this.#idle(id)) {
+        this.#absent.add(row.messageID);
+        this.#publish(id);
+      } else if (this.#absent.delete(row.messageID)) this.#publish(id);
+    }
+    const queue = this.#store.active(id);
+    if (queue.some((row) => row.state === "forwarding")) return;
+    const ready = () => this.#idle(id);
+    const steer = (row: OutboxRecord) =>
+      row.intent === "steer" &&
+      !!target.harness.capabilities.promptDelivery &&
+      this.index.getMetadata(id)?.status === "busy";
+    const next = ready()
+      ? queue.find((row) => row.state === "queued")
+      : queue.find((row) => row.state === "queued" && steer(row));
+    if (next) {
+      await this.#lane!.sessionEffect(
+        this.#principal,
+        id,
+        signal,
+        async (wait) => {
+          if (!ready() && !steer(next)) return;
+          if (!this.#change(next, "forwarding")) return;
+          const forwarding = { ...next, state: "forwarding" as const };
+          const port = capability(target, "prompt");
+          try {
+            const work = port.prompt({
+              ...unpack(next),
+              delivery: steer(next) ? "steer" : "idle",
+            }, {
+              signal,
+              key: {
+                key: next.messageID,
+                clientID: "outbox",
+                window: "outbox",
+                origin: "composer",
+              },
+              progress() {},
+              beforeEffect: () => Promise.resolve(signal.throwIfAborted()),
+              checkpoint: () => Promise.resolve(),
+            });
+            const receipt = await wait(work);
+            signal.throwIfAborted();
+            if (
+              receipt?.messageID === next.messageID &&
+              receipt.state !== "accepted"
+            ) {
+              this.#change(forwarding, "forwarded");
+            } else if (!receipt || receipt.messageID !== next.messageID) {
+              this.#change(forwarding, "uncertain");
+              this.#pulse(id);
+            }
+          } catch (cause) {
+            if (signal.aborted) return;
+            if (
+              cause instanceof OperationFailure && cause.outcome === "rejected"
+            ) {
+              this.#change(
+                forwarding,
+                cause.code === "session.busy" ? "queued" : "rejected",
+                cause.code === "session.busy"
+                  ? undefined
+                  : cause.facts?.reason ??
+                    "The prompt was rejected before delivery.",
+              );
+            } else {
+              this.#change(forwarding, "uncertain");
+              this.#pulse(id);
+            }
+          }
+        },
+      );
+    }
+  }
+}

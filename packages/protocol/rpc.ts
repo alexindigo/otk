@@ -37,6 +37,22 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "session.messages": { kind: "read", pending: "Loading messages" },
   "session.create": { kind: "mutation", pending: "Creating session" },
   "session.prompt": { kind: "mutation", pending: "Sending prompt" },
+  "session.outbox.enqueue": {
+    kind: "mutation",
+    pending: "Sending prompt",
+    presentation: "feature-owned",
+  },
+  "session.outbox.recall": {
+    kind: "mutation",
+    pending: "Recalling prompt",
+    presentation: "feature-owned",
+  },
+  "session.outbox.retry": {
+    kind: "mutation",
+    pending: "Sending prompt again",
+    presentation: "feature-owned",
+  },
+  "session.outbox.input": { kind: "read", pending: "Loading queued input" },
   "session.shell": { kind: "mutation", pending: "Running command" },
   "shell.terminate": { kind: "mutation", pending: "Terminating shell" },
   "session.command": { kind: "mutation", pending: "Running command" },
@@ -324,6 +340,22 @@ export interface RpcMethods
     result: ContentSession;
   };
   "session.prompt": { params: PromptInput; result: PromptReceipt | null };
+  "session.outbox.enqueue": {
+    params: import("./prompt-outbox.ts").OutboxPrompt;
+    result: import("./prompt-outbox.ts").OutboxWriteReceipt;
+  };
+  "session.outbox.recall": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: { recalled: boolean };
+  };
+  "session.outbox.retry": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: { queued: boolean };
+  };
+  "session.outbox.input": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: import("./prompt-outbox.ts").OutboxPrompt | null;
+  };
   "session.shell": { params: ShellInput; result: SubmissionReceipt };
   "shell.terminate": {
     params: { sessionID: string; shellID: string };
@@ -445,6 +477,9 @@ export interface CoreRequestReceipts {
     after?: number;
   };
   "prompt-sent": { completed: true; submission?: PromptReceipt };
+  "prompt-outbox-enqueued": import("./prompt-outbox.ts").OutboxWriteReceipt;
+  "prompt-outbox-recalled": { recalled: boolean };
+  "prompt-outbox-retried": { queued: boolean };
   "prompt-selection": {
     sessionID: string;
     agent?: string;
