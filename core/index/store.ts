@@ -81,6 +81,9 @@ export class IndexStore extends SessionIndex {
         ? Object.freeze(this.snapshotEntries().filter(({ id }) => owns(id)))
         : [];
     return {
+      publicationPacket: (apply) => {
+        if (active()) this.publicationPacket(apply);
+      },
       get: (id) => owns(id) ? this.get(id) : undefined,
       getMetadata: (id) => owns(id) ? this.getMetadata(id) : undefined,
       helper: (id) => owns(id) ? this.helper(id) : undefined,
@@ -214,6 +217,17 @@ export class IndexStore extends SessionIndex {
     super();
   }
   #catalogAdmission = new Set<(entries: readonly IndexEntry[]) => void>();
+  #runPacket?: (apply: () => void) => void;
+  batchPublications(run: (apply: () => void) => void): () => void {
+    this.#runPacket = run;
+    return () => {
+      if (this.#runPacket === run) this.#runPacket = undefined;
+    };
+  }
+  override publicationPacket(apply: () => void): void {
+    if (this.#runPacket) this.#runPacket(apply);
+    else super.publicationPacket(apply);
+  }
   /** Durable admission runs before publishing catalog row observations. */
   observeCatalogAdmission(
     listener: (entries: readonly IndexEntry[]) => void,

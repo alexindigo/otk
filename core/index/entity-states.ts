@@ -704,11 +704,34 @@ export class EntityStates {
     tasks.add(task);
   }
 
+  #packetTasks?: Set<string>;
+
+  /** Derive full task/Discovered rosters once per synchronous publication packet. */
+  publicationPacket(apply: () => void): void {
+    if (this.#packetTasks) {
+      apply();
+      return;
+    }
+    const tasks = this.#packetTasks = new Set<string>();
+    try {
+      apply();
+    } finally {
+      this.#packetTasks = undefined;
+      const upserts: EntityState[] = [], removals: string[] = [];
+      this.#refreshTasks(tasks, upserts, removals);
+      if (upserts.length || removals.length) this.publish(upserts, removals);
+    }
+  }
+
   #refreshTasks(
     tasks: Set<string>,
     upserts: EntityState[],
     removals: string[],
   ): void {
+    if (this.#packetTasks) {
+      for (const id of tasks) this.#packetTasks.add(id);
+      return;
+    }
     for (const id of tasks) {
       const discovered = id.startsWith("discovered/");
       const key = entityKey("task", id);

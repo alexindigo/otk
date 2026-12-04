@@ -48,6 +48,27 @@ const base: IndexMetadata = {
 };
 const keys = (...values: string[]) => ({ keys: values, fresh: true });
 
+test("one publication packet derives and publishes one final Discovered roster", () => {
+  const { states, put, published } = owner();
+  states.publicationPacket(() => {
+    put({ ...base, id: "old" });
+    put({ ...base, id: "new" });
+    assertEquals(
+      published.flatMap(({ upserts }) => upserts).filter((state) =>
+        state.discovered
+      ),
+      [],
+    );
+  });
+  const roster = published.flatMap(({ upserts }) => upserts).flatMap((state) =>
+    state.discovered ? [state.discovered] : []
+  );
+  assertEquals(roster.map(({ roots, members }) => ({ roots, members })), [{
+    roots: 2,
+    members: 2,
+  }]);
+});
+
 function owner() {
   const clock = new ManualClock();
   const mature = () => clock.runNext();
