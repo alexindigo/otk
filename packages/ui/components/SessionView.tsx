@@ -151,6 +151,7 @@ export default function SessionView(props: {
   executionOwner?: import("@otk/client").ExecutionIndicator;
   onStartOwner?: import("@otk/client").ActionControl;
   displayMenu?: Element;
+  transcriptOverlay?: Element;
   prefs: Preferences;
   permissions: PermissionRequest[];
   onOpenChild(id: string): void;
@@ -1257,6 +1258,7 @@ export default function SessionView(props: {
                     onJump={jumpToLatest}
                   />
                 </div>
+                {props.transcriptOverlay}
               </div>
               <div class="otk-session-docks" hidden={!auxiliaryVisible()}>
                 <For
