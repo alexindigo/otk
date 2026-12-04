@@ -13,9 +13,9 @@ const trailCrumb = (id: string, depth = 0): TrailCrumb => ({
   status: "none",
 });
 
-Deno.test("only the visible adjacent parent earns a crumb separator", () => {
+Deno.test("crumb snapshots preserve keys across reorder, shrink and empty rows and link only visible parents", () => {
   const project = { sidecarId: "local", directory: "/project" };
-  const task: TaskRecord = {
+  let task: TaskRecord = {
     id: "editor",
     directory: project.directory,
     name: "Editor",
@@ -65,6 +65,24 @@ Deno.test("only the visible adjacent parent earns a crumb separator", () => {
       ["helper", false, false],
       ["other", false, true],
     ]);
+    const retained = view.crumbs[2];
+    assertEquals(facts(view.visibleCrumbs(["helper"])), [[
+      "helper",
+      false,
+      false,
+    ]]);
+    assertEquals(view.visibleCrumbs([]), []);
+    task = { ...task, sessions: ["other", "root"] };
+    assertEquals(facts(navigation.current([trailCrumb("other")]).crumbs), [
+      ["other", false, true],
+      ["root", false, false],
+      ["peer", true, false],
+      ["helper", false, false],
+    ]);
+    assertEquals(retained.key, "helper");
+    assertEquals("sessionID" in retained && retained.sessionID, "helper");
+    navigation.accept(undefined);
+    assertEquals(navigation.current().crumbs, []);
   } finally {
     replica.stop();
   }

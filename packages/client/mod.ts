@@ -61,7 +61,11 @@ export {
   type NativeSources,
   type NativeSourceState,
 } from "./native-sources.ts";
-export { fitOverflow, overflowPreference } from "./overflow.ts";
+export {
+  compactOverflowTitle,
+  fitOverflow,
+  overflowPreference,
+} from "./overflow.ts";
 export * from "./directory-catalogs.ts";
 export * from "./harness-commands.ts";
 export * from "./attachment-batches.ts";

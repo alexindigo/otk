@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fitOverflow } from "@otk/client";
+import { compactOverflowTitle, fitOverflow } from "@otk/client";
 import {
   createMemo,
   createSignal,
@@ -22,8 +22,6 @@ export default function OverflowRow<T extends { key: string }>(props: {
    * key. More belongs in the trailing track. */
   splitAfter?: string;
   afterLeading?: () => Element;
-  /** Item that absorbs spare width without changing its intrinsic measurement. */
-  grow?: string;
   /** Use the sizing face for an item whose live content owns its own fit. */
   fitItem?: string;
   /** Size to the items' intrinsic extent, bounded by the available space. */
@@ -32,6 +30,10 @@ export default function OverflowRow<T extends { key: string }>(props: {
   singleLine?: boolean;
   /** Allow paging required items when even the compact row cannot fit. */
   scrollRequired?: boolean;
+  /** The layout consumer receives visible keys; its owner can link adjacent data. */
+  presented?(visible: readonly string[]): readonly T[];
+  /** Prefer the full width of one item before expanding other compact items. */
+  preserveTitle?: string;
   /** Ordered full -> compact-all -> aggregate fitting, never a partial trail. */
   compactMeasure?(item: T): Element;
   /** Preserve editors without replacing their live keyed control. */
@@ -157,6 +159,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
         required: props.required,
         preferred: props.preferred,
         scrollRequired: props.scrollRequired ?? props.singleLine,
+        preserveTitle: props.preserveTitle,
       });
     const reveal = props.reveal;
     if (reveal) {
@@ -177,6 +180,12 @@ export default function OverflowRow<T extends { key: string }>(props: {
   };
   const fitted = createMemo(fitSnapshot);
   const snapshot = () => gesture() ?? fitted();
+  const presented = createMemo(() =>
+    new Map(
+      props.presented?.(snapshot().visible.map((item) => item.key))
+        .map((item) => [item.key, item]),
+    )
+  );
   const splitPoint = () =>
     props.items.findIndex((item) => item.key === props.splitAfter) + 1;
   const items = (inTrack: () => readonly T[]) => (
@@ -201,7 +210,6 @@ export default function OverflowRow<T extends { key: string }>(props: {
           <div
             class="otk-overflow-item"
             data-overflow-key={key}
-            data-grow={props.grow === key ? "true" : undefined}
             data-fit-item={props.fitItem === key ? "true" : undefined}
             data-pinned={props.required.includes(key) ? "true" : undefined}
             style={{
@@ -223,10 +231,14 @@ export default function OverflowRow<T extends { key: string }>(props: {
             <ContentSlot
               content={() =>
                 props.children(
-                  item,
+                  () => presented().get(key) ?? item(),
                   () =>
-                    snapshot().mode === "compact" ||
-                    snapshot().mode === "collapsed",
+                    compactOverflowTitle(
+                      snapshot().mode,
+                      key,
+                      props.preserveTitle,
+                      props.presented !== undefined,
+                    ),
                   () => snapshot().mode === "scroll",
                 )}
             />

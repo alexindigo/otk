@@ -178,10 +178,14 @@ test.describe("task tabs", () => {
       );
       await expect(helpers.locator(".otk-status-light[data-state=finished]"))
         .toHaveCount(2);
-      // D67: neither helper is on the selected root's ancestry path.
-      await expect(page.locator(
-        `.otk-trail [data-crumb=${helper}], .otk-trail [data-crumb=${nested}]`,
-      )).toHaveCount(0);
+      // D67: the active ancestry is root-only, inside the D104 row of
+      // Open sessions plus the current crumb. D101 retains Open helpers there.
+      const path = page.locator('[data-crumb][data-crumb-path="true"]');
+      await expect.poll(() =>
+        path.evaluateAll((items) =>
+          items.map((item) => item.getAttribute("data-crumb"))
+        )
+      ).toEqual(["tstv1-otk"]);
       // D101: both were explicitly opened above, so each is retained once
       // in the task row, independently of the selected ancestry path.
       const retained = page.locator(
@@ -226,7 +230,8 @@ test.describe("task tabs", () => {
       )
         .toHaveCount(0);
       await newSessionInTask(page).click();
-      await expect(page.locator(".otk-trail [data-crumb]")).toHaveCount(1);
+      await expect(path).toHaveCount(1);
+      await expect(path).toHaveAttribute("aria-current", "page");
       await expect(retained).toHaveCount(2);
       await expect.poll(async () =>
         (await state.product("tasks.list", { directory: state.directory }))

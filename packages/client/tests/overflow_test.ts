@@ -1,6 +1,36 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { fitOverflow, overflowPreference } from "../overflow.ts";
+import {
+  compactOverflowTitle,
+  fitOverflow,
+  overflowPreference,
+} from "../overflow.ts";
+
+Deno.test("D67 compact fitting treats all non-current titles alike", () => {
+  assertEquals(compactOverflowTitle("full", "root", "child"), false);
+  for (const mode of ["compact", "collapsed", "scroll"] as const) {
+    assertEquals(compactOverflowTitle(mode, "root", "child", true), true);
+    assertEquals(compactOverflowTitle(mode, "child", "child", true), false);
+  }
+  assertEquals(compactOverflowTitle("compact", "root"), true);
+  assertEquals(compactOverflowTitle("scroll", "root"), false);
+});
+
+Deno.test("crumb fitting saves room for the current title before expanding others", () => {
+  const fit = fitOverflow({
+    keys: ["root", "child"],
+    widths: new Map([["root", 130], ["child", 221]]),
+    compactWidths: new Map([["root", 117], ["child", 105]]),
+    required: ["root", "child"],
+    available: 310,
+    gap: 4,
+    moreWidth: 28,
+    preserveTitle: "child",
+  });
+  assertEquals(fit.mode, "compact");
+  assertEquals(fit.visible, ["root", "child"]);
+  assertEquals([...fit.widths!], [["root", 117], ["child", 189]]);
+});
 Deno.test("D66 progressive fitting compacts every title before aggregating the whole row", () => {
   const input = {
     keys: ["root", "a", "b"],

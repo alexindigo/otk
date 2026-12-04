@@ -564,7 +564,7 @@ Deno.test("UI convention: composer header accepts in-flow owner styles", () => {
 
 Deno.test("UI convention: breadcrumb trails use one compact overflow row", async () => {
   const component = await Deno.readTextFile(
-    "packages/ui/components/TaskTrail.tsx",
+    "packages/ui/components/CrumbRow.tsx",
   );
   const overflow = await Deno.readTextFile(
     "packages/ui/components/OverflowRow.css",
