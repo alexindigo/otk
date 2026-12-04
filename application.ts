@@ -518,6 +518,8 @@ export async function startApplication(
       requestHandles,
       bindRequestEffects: (coordinator, principal) =>
         promptOutbox.start(coordinator, principal),
+      wakeRequestEffects: (harnessID, generation) =>
+        promptOutbox.wake(harnessID, generation),
       requestStorageRecovered: () => promptOutbox.storageRecovered(),
       projectOrder: inbox.projectOrder,
       programs: inbox.programs,
