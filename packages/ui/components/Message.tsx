@@ -4,13 +4,14 @@ import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
 import {
+  isRunFailureRecord,
   messageOutcomeAt,
   messageTimeValue,
-  replyErrorFeedback,
   runnableText,
   workFailureFeedback,
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
+import ReplyRunStatus from "./ReplyRunStatus.tsx";
 import { createMemo, For, onSettled, Show } from "solid-js";
 import {
   type MessagePresentation,
@@ -89,6 +90,8 @@ export default function Message(
       messageID: string,
     ): import("@otk/protocol").OutcomeTime | undefined;
     segments?: import("@otk/client").TranscriptReply["segments"];
+    runStatus?: import("@otk/protocol").RunStatus;
+    openRunWork?(): void;
     lastID?: string;
     pending?: boolean;
     send?: import("@otk/client").TranscriptReply["send"];
@@ -172,7 +175,12 @@ export default function Message(
       messageLayoutRole(props.message),
       segments(),
       JSON.stringify(props.prefs),
-      (part) => parts.presentation(part, props.prefs),
+      (part) => {
+        const value = parts.presentation(part, props.prefs);
+        return isRunFailureRecord(props.runStatus, part)
+          ? { ...value, hidden: true }
+          : value;
+      },
       props.inlineWork,
     )
   );
@@ -275,19 +283,9 @@ export default function Message(
   const streaming = () => presentation().streaming;
   const progress = () => presentation().progress;
   const outcomeAt = () => messageOutcomeAt(presentation().time);
-  const error = () =>
-    replyErrorFeedback(
-      props.message,
-      (props.segments ?? [{ parts: props.message.parts }]).flatMap((
-        { parts: source },
-      ) =>
-        source.flatMap((part) => {
-          const failure = partFailure(part);
-          return failure ? [failure] : [];
-        })
-      ),
-      identity(),
-    );
+  const runLine = () => (
+    <ReplyRunStatus status={props.runStatus} openWork={props.openRunWork} />
+  );
   return (
     <ContentIdentityProvider value={identity()}>
       <article
@@ -414,7 +412,14 @@ export default function Message(
             </Show>
           </MessageFooter>
         </Show>
-        <Show when={assistant()}>
+        <Show
+          when={assistant()}
+          fallback={
+            <Show when={props.runStatus?.state === "failed"}>
+              <div class="otk-reply-end">{runLine()}</div>
+            </Show>
+          }
+        >
           {(message) => {
             return (
               <ContentWindow
@@ -427,6 +432,7 @@ export default function Message(
                 }}
                 render={() => (
                   <div class="otk-reply-end">
+                    {runLine()}
                     <Show
                       when={props.work && props.work.runs.segments.length > 0 &&
                         props.work}
@@ -555,11 +561,6 @@ export default function Message(
               />
             );
           }}
-        </Show>
-        <Show when={error()}>
-          <FeedbackStatus
-            feedback={error()}
-          />
         </Show>
       </article>
     </ContentIdentityProvider>

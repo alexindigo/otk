@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import type { AssistantMessage, PublicFailure } from "@otk/protocol";
-import { replyErrorFeedback } from "../failure-features.ts";
+import { runStatusFeedback } from "../failure-features.ts";
 
 const message: AssistantMessage = {
   id: "reply",
@@ -32,39 +32,38 @@ const retained: PublicFailure = {
     reason: message.error!.message,
   },
 };
-Deno.test("a retained execution record owns the reply error once, without prose matching", () => {
-  assertEquals(replyErrorFeedback(message, [retained]), undefined);
-  assertEquals(
-    replyErrorFeedback(message, [{
-      ...retained,
-      facts: { ...retained.facts, reason: "Producer-enriched quota reason" },
-    }]),
-    undefined,
-  );
-  assertEquals(
-    replyErrorFeedback(message, [])?.failure?.reason,
-    message.error!.message,
-  );
+Deno.test("published failure retains diagnostic facts and offers no rerun", () => {
+  const feedback = runStatusFeedback({
+    turnID: message.id,
+    at: 2,
+    state: "failed",
+    failure: retained,
+    cause: message.error!.message,
+  }, () => {
+    throw new Error("no action may be offered on failure");
+  });
+  assertEquals(feedback?.text, `Failed: ${message.error!.message}`);
+  assertEquals(feedback?.failure?.value, retained);
+  assertEquals(feedback?.failure?.reference, undefined);
+  assertEquals(feedback?.action, undefined);
 });
-Deno.test("unrelated tool, command or other-session failures never hide the reply's own error", () => {
-  for (
-    const failure of [
-      { ...retained, code: "tool.execution" },
-      { ...retained, code: "action.local" },
-      {
-        ...retained,
-        facts: { ...retained.facts, target: { sessionID: "opcv2-ses_other" } },
-      },
-      { ...retained, facts: { target: retained.facts!.target } },
-    ]
-  ) {
-    assertEquals(
-      replyErrorFeedback(message, [failure])?.failure?.reason,
-      message.error!.message,
-    );
-  }
+Deno.test("only a scheduled retry gets neutral transient feedback", () => {
+  let opened = false;
+  const feedback = runStatusFeedback({
+    turnID: message.id,
+    at: 1,
+    state: "retrying",
+    attempt: 2,
+    cause: "Network closed",
+  }, () => {
+    opened = true;
+  });
+  assertEquals(feedback?.kind, "pending");
+  assertEquals(feedback?.text, "Retrying (attempt 2)");
+  feedback?.action?.run();
+  assertEquals(opened, true);
   assertEquals(
-    replyErrorFeedback({ ...message, interrupted: true }, []),
+    runStatusFeedback({ turnID: message.id, at: 2, state: "done" }),
     undefined,
   );
 });
