@@ -898,6 +898,12 @@ Deno.test("UI convention: composer-owned content never mounts in the transcript 
   );
   assertEquals(
     composerInTranscriptErrors(
+      fixture('<div class="otk-message-flow"><SavedBranchNotice /></div>'),
+    ),
+    ["View.tsx: SavedBranchNotice belongs to the composer, not the transcript"],
+  );
+  assertEquals(
+    composerInTranscriptErrors(
       fixture('<div class="otk-composer-dock"><CopyNotice /></div>'),
     ),
     [],
