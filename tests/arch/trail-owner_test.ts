@@ -163,11 +163,11 @@ Deno.test("D85 task chrome binds ancestry and member slots from their owners", a
   const chrome = await Deno.readTextFile(
     "packages/ui/components/ProjectTabs.tsx",
   );
-  assert(tabs.includes("const path = trail().crumbs"));
+  assert(tabs.includes("const path = ancestry().path"));
   assert(tabs.includes("sources?.taskNavigation?.(path)"));
   assert(tabs.includes("standaloneRoute?.current(path)"));
   assert(resources.includes("taskNavigation?.current(path)"));
-  assert(navigation.includes("new Set(activePath.map(({ id }) => id))"));
+  assert(navigation.includes("new Set(path.map(({ id }) => id))"));
   assert(navigation.includes("if (onPath.has(id)) continue"));
   assert(chrome.includes("model={trail()}"));
   assert(chrome.includes("members={taskNavigation().members}"));
