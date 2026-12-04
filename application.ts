@@ -10,6 +10,7 @@ import {
   finishesMigrations,
   Frecency,
   frecencyMigrations,
+  heldTranscriptsMigrations,
   OtkDb,
   permissionMigrations,
   PermissionStore,
@@ -172,6 +173,7 @@ export async function startApplication(
       pluginStorageMigrations,
       savedBranchesMigrations,
       catalogSnapshotsMigrations,
+      heldTranscriptsMigrations,
     ], {
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
