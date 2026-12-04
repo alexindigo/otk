@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type ActionControl,
   type ConnectionInput,
   type NoteAction,
   observeTime,
@@ -15,12 +16,12 @@ import {
   Show,
 } from "solid-js";
 import { focusControl } from "../keyboard/focus.ts";
+import { useReloadPending } from "../state/reload.tsx";
 import ActionSlot from "./ActionSlot.tsx";
-import { ReloadIcon } from "./ChromeIcons.tsx";
 import ConnectionLight from "./ConnectionLight.tsx";
 import ServerIdentity from "./ServerIdentity.tsx";
 import DotRail from "./DotRail.tsx";
-import PrimaryAction from "./PrimaryAction.tsx";
+import ServerReloadAction from "./ServerReloadAction.tsx";
 import TimeText from "./TimeText.tsx";
 import "./ServerCheck.css" with { type: "text" };
 
@@ -71,9 +72,19 @@ export default function ServerCheck(props: {
   notice: ServerNotice;
   connection?: ConnectionInput;
   action: NoteAction;
-  onAction(): void;
+  onAction(): Promise<void>;
   close(): Element;
 }): Element {
+  const reloadPending = useReloadPending();
+  // Note delivery owns invocation, staleness and error reporting.
+  const action: ActionControl = {
+    availability: () => ({ available: true }),
+    subscribe: () => () => {},
+    async run() {
+      await props.onAction();
+      return { kind: "shown" };
+    },
+  };
   const check = () =>
     props.notice.kind === "reachability" ? props.notice.check : undefined;
   const required = () =>
@@ -89,7 +100,7 @@ export default function ServerCheck(props: {
     const connection = leading();
     return connection && <ConnectionLight connection={connection} />;
   };
-  let button: HTMLButtonElement | undefined;
+  let button: HTMLElement | undefined;
   let status: { focus(): void } | undefined;
   createEffect(pending, (checking) => {
     if (checking && document.activeElement === button) {
@@ -138,24 +149,17 @@ export default function ServerCheck(props: {
             if (button?.isConnected) focusControl(button);
           }}
         >
-          <PrimaryAction
+          <ServerReloadAction
             ref={(element) => button = element}
+            kind={reload() ? "reload" : "check"}
+            face="label"
+            pending={reload() ? reloadPending() : !!pending()}
+            label={props.action.label}
             class={reload()
               ? "otk-server-check-action otk-primary"
               : "otk-server-check-action"}
-            state={{
-              label: props.action.label,
-              visible: true,
-              available: !pending(),
-              pending: !!pending(),
-            }}
-            onInvoke={props.onAction}
-          >
-            <Show when={reload()}>
-              <ReloadIcon />
-            </Show>
-            <span class="otk-control-label">{props.action.label}</span>
-          </PrimaryAction>
+            action={action}
+          />
         </ActionSlot>
       </div>
     </div>

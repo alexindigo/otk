@@ -713,9 +713,22 @@ Deno.test("D89 / 2.184: server status stays in the badge, with a labelled icon f
   );
   assert(source.includes("<ConnectionLight"));
   assert(source.includes("serverReload(props.sidecar)"));
-  assert(source.includes("<ReloadIcon"));
+  assert(
+    source.includes(
+      'import ServerReloadAction from "./ServerReloadAction.tsx"',
+    ),
+  );
+  assert(source.includes("<ServerReloadAction"));
+  assert(source.includes('face="icon"'));
+  assert(source.includes("label={offer().label}"));
+  assert(source.includes("action={reload()}"));
   assert(source.includes("tooltip={offer().tooltip}"));
   assert(!/ConnectionStatus|FeedbackStatus|\.failure/.test(source));
+  const control = await Deno.readTextFile(
+    "packages/ui/components/ServerReloadAction.tsx",
+  );
+  assert(control.includes("<ReloadIcon"));
+  assert(control.includes("label={props.label}"));
 });
 
 Deno.test("UI convention: transcript rhythm supplies the tail gap without a second inset", async () => {
