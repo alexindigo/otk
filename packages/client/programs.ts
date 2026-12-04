@@ -197,7 +197,6 @@ export function createPrograms(
     pending.clear();
     identity = key;
     storage = intentWriteThrough({
-      storage: localStorage,
       scope: [connection.base.href, "programs"],
       clientID,
       principal: connection.principal,

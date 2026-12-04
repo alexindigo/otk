@@ -73,7 +73,6 @@ export function createSessionWrites(o: {
     const storage =
       typeof document !== "undefined" && principal && connection.requests
         ? intentWriteThrough({
-          storage: localStorage,
           scope: [connection.base.href, "session-writes"],
           clientID: connection.requests.clientID,
           principal,

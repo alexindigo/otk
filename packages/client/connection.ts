@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import {
   clientRequestPolicyFrom,
   createRequestMetadata,
@@ -157,18 +158,23 @@ export type RecoveredConnection = {
   instance: string;
   replaced: boolean;
 };
-function browserStorage(server: string): RequestTrackerOptions["storage"] {
-  if (
-    typeof globalThis.document === "undefined" ||
-    typeof globalThis.sessionStorage === "undefined"
-  ) return;
+function requestStorage(server: string): RequestTrackerOptions["storage"] {
+  if (typeof globalThis.document === "undefined") return;
+  const storage = browserStorage("sessionStorage");
+  if (!storage) return;
   const key = `otk.requests.v1:${server}`;
   return {
     load: () => {
-      const value = sessionStorage.getItem(key);
+      const value = tryStorageOperation(
+        () => storage.getItem(key),
+        "sessionStorage",
+      );
       return value ? JSON.parse(value) : undefined;
     },
-    save: (value) => sessionStorage.setItem(key, JSON.stringify(value)),
+    save(value) {
+      const bytes = JSON.stringify(value);
+      tryStorageOperation(() => storage.setItem(key, bytes), "sessionStorage");
+    },
   };
 }
 export class SidecarConnection {
@@ -387,7 +393,7 @@ export class SidecarConnection {
     this.requests = new RequestTracker({
       ...options.requests,
       server: this.base.href,
-      storage: options.requests?.storage ?? browserStorage(this.base.href),
+      storage: options.requests?.storage ?? requestStorage(this.base.href),
       kind: options.requests?.kind ??
         ((method) =>
           metadata.get(method)?.kind ??

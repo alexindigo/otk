@@ -17,7 +17,7 @@ import {
 import { type Feedback, FeedbackFailure } from "./failures.ts";
 import { HttpRequests } from "./http-requests.ts";
 import { reportDiagnostic } from "./diagnostics.ts";
-import { browserStorage } from "./browser-storage.ts";
+import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import type { PublicDefaults } from "./public-defaults.ts";
 import type { ServerContinuity } from "./server-continuity.ts";
 import {
@@ -160,13 +160,12 @@ export function createSidecars(
     });
     return Promise.reject(failure);
   };
-  const persist = () =>
-    storage?.setItem(
-      "otk.sidecars",
-      JSON.stringify(
-        [...specs.values()].filter((spec) => spec.id !== LOCAL_SIDECAR),
-      ),
+  const persist = () => {
+    const bytes = JSON.stringify(
+      [...specs.values()].filter((spec) => spec.id !== LOCAL_SIDECAR),
     );
+    tryStorageOperation(() => storage?.setItem("otk.sidecars", bytes));
+  };
   const install = (spec: SidecarSpec) => {
     const connection = new SidecarConnection(
       spec.baseUrl,

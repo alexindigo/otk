@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { openBrowserDatabase } from "./browser-storage.ts";
 
 export interface DraftAttachmentDB {
   put(draft: string, attachment: string, bytes: string): Promise<void>;
@@ -15,26 +16,23 @@ export function draftAttachmentDB(tab: string): DraftAttachmentDB {
   const name = "attachments";
   let opening: Promise<IDBDatabase> | undefined;
   const open = () =>
-    opening ??= new Promise<IDBDatabase>((resolve, reject) => {
-      const request = globalThis.indexedDB.open("otk.draft-attachments.v1", 1);
-      request.onupgradeneeded = () => request.result.createObjectStore(name);
-      request.onerror = () => reject(request.error);
-      request.onblocked = () =>
-        reject(new Error("Draft attachment storage blocked"));
-      request.onsuccess = () => {
-        const db = request.result;
+    opening ??= openBrowserDatabase("otk.draft-attachments.v1", 1, (db) => {
+      db.createObjectStore(name);
+    }).then(
+      (db) => {
         const retire = () => {
           opening = undefined;
           db.close();
         };
         db.onversionchange = retire;
         db.onclose = retire;
-        resolve(db);
-      };
-    }).catch((error) => {
-      opening = undefined;
-      throw error;
-    });
+        return db;
+      },
+      (error) => {
+        opening = undefined;
+        throw error;
+      },
+    );
   const transaction = async <T>(
     mode: IDBTransactionMode,
     run: (store: IDBObjectStore, value: (result: T) => void) => void,

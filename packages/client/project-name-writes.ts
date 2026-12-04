@@ -56,7 +56,6 @@ export function createProjectNameWrites(o: {
     pending.clear();
     confirmed.clear();
     storage = intentWriteThrough({
-      storage: localStorage,
       scope: [connection.base.href, "project-names"],
       principal,
       clientID,

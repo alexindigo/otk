@@ -89,7 +89,6 @@ export function createTaskIntents(o: {
     if (identity) pending.clear();
     identity = next;
     storage = intentWriteThrough({
-      storage: localStorage,
       scope: [connection.base.href, "task-actions"],
       principal,
       clientID,
