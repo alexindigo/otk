@@ -5,12 +5,12 @@ import type { Draft, DraftRecovery } from "@otk/client";
 import ComposerNotice from "./ComposerNotice.tsx";
 import DraftRecoveryNotice from "./DraftRecoveryNotice.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
-import { For, Show } from "solid-js";
+import { type Element, For, Show } from "solid-js";
 /** Retained facts and local/user-metadata actions only. */
 export default function DeletedSession(props: {
   title: string;
   ref?(element: HTMLElement): void;
-  notice: string;
+  notice: Element;
   facts: { label: string; value: string; description?: string }[];
   draftNotice?: string;
   draft?: Draft;
