@@ -50,6 +50,7 @@ import { MAX_SESSION_TITLE } from "@otk/protocol";
 import EdgeTriangle from "./EdgeTriangle.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import UsageCost from "./UsageCost.tsx";
+import ScalarMeter from "./ScalarMeter.tsx";
 import { ChevronIcon, PlusIcon } from "./ChromeIcons.tsx";
 import {
   commandHints,
@@ -759,25 +760,18 @@ export default function ProjectTabs(props: {
                       exactCount(meter().tokens!),
                     )}
                   </span>
-                  <span
-                    class="otk-context-bar"
-                    role={meter().phase === "known" ? "meter" : undefined}
-                    aria-label={meter().phase === "known"
-                      ? "Context window used"
-                      : undefined}
-                    aria-valuemin={meter().phase === "known" ? 0 : undefined}
-                    aria-valuemax={meter().phase === "known" ? 100 : undefined}
-                    aria-valuenow={meter().fraction === undefined
+                  <ScalarMeter
+                    variant="context"
+                    percent={meter().fraction === undefined
                       ? undefined
                       : meter().fraction! * 100}
-                    aria-valuetext={meter().phase === "known"
-                      ? contextRange()
+                    reading={meter().phase === "known"
+                      ? {
+                        label: "Context window used",
+                        description: contextRange(),
+                      }
                       : undefined}
-                  >
-                    <Show when={meter().fraction !== undefined}>
-                      <span style={{ width: `${meter().fraction! * 100}%` }} />
-                    </Show>
-                  </span>
+                  />
                   <Show when={meter().phase === "pending"}>
                     <span>Limit pending</span>
                   </Show>

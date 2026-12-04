@@ -33,7 +33,12 @@ Deno.test("toggle consumers cannot acquire selection marks; shared checkboxes an
   assert(!/selection\(|data-otk-selection/.test(checkbox));
   assert(!/selection\(|data-otk-selection/.test(binary));
   assert(controls.includes('control().kind === "segmented"'));
-  assert(controls.includes('data-otk-selection="horizontal"'));
+  assert(controls.includes("<ExclusiveSegment"));
+  assert(
+    controls.includes(
+      'data-otk-selection={props.vertical ? "vertical" : "horizontal"}',
+    ),
+  );
   const shell = await read("shell/Shell.tsx");
   for (const match of shell.matchAll(/<button\b[\s\S]*?<\/button>/g)) {
     if (!match[0].includes("aria-expanded=")) continue;

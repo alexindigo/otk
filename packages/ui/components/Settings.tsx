@@ -16,6 +16,7 @@ import TimeText from "./TimeText.tsx";
 import Login from "./Login.tsx";
 import Setup from "./Setup.tsx";
 import ConnectionBadge from "./ConnectionBadge.tsx";
+import ServerIdentity from "./ServerIdentity.tsx";
 import { ownedAction } from "../keyboard/context.tsx";
 export default function Settings(props: {
   sidecars: SidecarState[];
@@ -80,20 +81,23 @@ export default function Settings(props: {
                 class="otk-sidecar-card"
                 data-settings-sidecar={sidecar().id}
               >
-                <header>
-                  <h2>{sidecar().label}</h2>
-                  <Show when={sidecar().id !== LOCAL_SIDECAR}>
-                    <button
-                      {...tooltip(
-                        `Server ${sidecar().label} - remove this connection from OTK.`,
-                      )}
-                      type="button"
-                      onClick={() => void remove(sidecar().id)}
-                    >
-                      Remove server
-                    </button>
-                  </Show>
-                </header>
+                <ServerIdentity
+                  variant="settings"
+                  label={sidecar().label}
+                  actions={
+                    <Show when={sidecar().id !== LOCAL_SIDECAR}>
+                      <button
+                        {...tooltip(
+                          `Server ${sidecar().label} - remove this connection from OTK.`,
+                        )}
+                        type="button"
+                        onClick={() => void remove(sidecar().id)}
+                      >
+                        Remove server
+                      </button>
+                    </Show>
+                  }
+                />
                 <p>{sidecar().baseUrl || "Serving server · relative /api/"}</p>
                 <ConnectionBadge sidecar={sidecar()} label={false} />
                 <Show when={unavailableHarnesses(sidecar())}>
