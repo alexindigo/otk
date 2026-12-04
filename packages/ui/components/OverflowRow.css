@@ -101,7 +101,10 @@
 .otk-overflow-row.is-single-line .otk-overflow-items {
   flex-wrap: nowrap;
 }
-.otk-overflow-row.is-progressive:not(.is-split) {
+.otk-overflow-row.is-progressive:not(.is-split):not(.is-intrinsic),
+.otk-overflow-row.is-progressive.is-intrinsic:not(.is-split) > .otk-overflow-lane {
+  /* Keep the intrinsic measurement outside the paged viewport's sizing
+     containment, so it can size the owning grid track. */
   container-type: inline-size;
 }
 .otk-overflow-lane {
