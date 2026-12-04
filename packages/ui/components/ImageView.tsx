@@ -3,7 +3,7 @@ import "./ImageView.css" with { type: "text" };
 import { createEffect, Show } from "solid-js";
 import { solidState } from "../state/binding.ts";
 import { tooltip } from "./tooltip.ts";
-import ImageAction from "./ImageAction.tsx";
+import ImageAction, { ImageSegment } from "./ImageAction.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { imageFactsLine, type ImageRead } from "@otk/client";
 import ImageThumbnail from "./ImageThumbnail.tsx";
@@ -39,7 +39,7 @@ export default function ImageView(
         )}
       </Show>
       <div class="otk-image-controls" role="group" aria-label="Image zoom">
-        <ImageAction
+        <ImageSegment
           class="otk-image-zoom-button"
           label="Fit"
           selected={zoom.state.scale === null}
@@ -47,7 +47,7 @@ export default function ImageView(
           run={() => zoom.size(null)}
         >
           Fit
-        </ImageAction>
+        </ImageSegment>
         <ImageAction
           class="otk-image-zoom-button otk-icon-button"
           label="Zoom out"
@@ -72,7 +72,7 @@ export default function ImageView(
             <path d="M5 6.5h3m-1.5-1.5v3m3 1.5 4 4" />
           </svg>
         </ImageAction>
-        <ImageAction
+        <ImageSegment
           class="otk-image-zoom-button"
           label="Actual size"
           selected={zoom.state.scale === 1}
@@ -81,7 +81,7 @@ export default function ImageView(
           run={() => zoom.size(1)}
         >
           Actual size
-        </ImageAction>
+        </ImageSegment>
         <Show
           when={zoom.state.tabUrl}
           fallback={
