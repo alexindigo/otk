@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { test } from "../support/resources.ts";
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertMatch,
+  assertNotEquals,
+  assertRejects,
+} from "@std/assert";
 import { join } from "@std/path";
 import {
   createIndex,
@@ -8,7 +14,12 @@ import {
   RequestFailure,
   SidecarConnection,
 } from "@otk/client";
-import type { Preferences, ProgramsFrame, PromptInput } from "@otk/protocol";
+import {
+  ascendingID,
+  type Preferences,
+  type ProgramsFrame,
+  type PromptInput,
+} from "@otk/protocol";
 import { CapabilityRegistry, requireCapability } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { fixture } from "../support/config.ts";
@@ -251,8 +262,19 @@ test("application composition registers only supplied optional capabilities and 
       mode: "normal",
       parts: [{ kind: "text", text: "Caller prompt" }],
     };
+    // D116 / 2.225: admission preserves a caller ID or supplies one for exact recovery.
+    const identified = { ...input, messageID: ascendingID("msg") };
+    await client.connection.rpc.call("session.prompt", identified);
     await client.connection.rpc.call("session.prompt", input);
-    assertEquals(JSON.parse(JSON.stringify(prompts)), [input]);
+    assertEquals(prompts.length, 2);
+    const admittedID = prompts[1].messageID;
+    assert(admittedID);
+    assertMatch(admittedID, /^msg_[a-zA-Z0-9]{20,40}$/);
+    assertNotEquals(admittedID, identified.messageID);
+    assertEquals(JSON.parse(JSON.stringify(prompts)), [
+      identified,
+      { ...input, messageID: admittedID },
+    ]);
     assertEquals(
       await client.connection.rpc.call("find.files", {
         sessionID: "tstv1-core",
