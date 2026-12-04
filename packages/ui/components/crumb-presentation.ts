@@ -22,6 +22,15 @@ export function crumbTitle(value: string, measure: boolean) {
   };
 }
 
+/** The pending request uses the same busy title face at every width. */
+export function showCompactCrumbTitle(
+  item: Pick<CrumbItem, "pendingTitle">,
+  compact: boolean,
+  menu: boolean,
+) {
+  return item.pendingTitle === undefined && !menu && compact;
+}
+
 /** Measurement faces use the same geometry, without the live lamp paint. */
 export function crumbPresentation(
   item: CrumbItem,
