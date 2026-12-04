@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import ChromeMeta from "./ChromeMeta.tsx";
+import { TimeFace } from "./TimeText.tsx";
 
 export function clockText(
   at: number,
@@ -52,13 +53,13 @@ export default function Clock(
   const date = () => new Date(props.at);
   return (
     <ChromeMeta class={props.class}>
-      <time
+      <TimeFace
         datetime={date().toISOString()}
         title={clockTitle(props.at)}
-        data-record-time={props["data-record-time"]}
+        recordTime={props["data-record-time"]}
       >
         {clockText(props.at, props.precise, props.relativeTo)}
-      </time>
+      </TimeFace>
     </ChromeMeta>
   );
 }

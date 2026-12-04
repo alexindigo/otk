@@ -2,6 +2,7 @@
 import { tooltip } from "./tooltip.ts";
 import "./PreferenceControls.css" with { type: "text" };
 import { type Element, For, onCleanup, Show } from "solid-js";
+import type { ActionControl, ActionOutcome } from "@otk/client";
 import {
   type PreferenceKey,
   type PreferenceRegistry,
@@ -14,6 +15,8 @@ import Select from "./Select.tsx";
 import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import Checkbox from "./Checkbox.tsx";
+import ActionButton from "./ActionButton.tsx";
+import { nativeAttributes } from "./native-attributes.ts";
 
 export interface PreferenceControlsProps {
   prefs: Preferences;
@@ -21,6 +24,63 @@ export interface PreferenceControlsProps {
   registry?: PreferenceRegistry;
   status?(key: PreferenceKey): string | undefined;
   onSet(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
+}
+
+/** A segment owns its selection face; activation may be local or a command. */
+export function ExclusiveSegment(props: {
+  selected: boolean;
+  vertical?: boolean;
+  class?: string;
+  label?: string;
+  tooltip?: string;
+  themeChoice?: string;
+  action?: ActionControl;
+  onActionFeedback?(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
+  onChoose?(): void;
+  children: Element;
+}): Element {
+  const state = () =>
+    selection({
+      selected: props.selected,
+      kind: "pressed",
+      class: props.class,
+    });
+  const native = nativeAttributes(state);
+  return (
+    <Show
+      when={props.action}
+      fallback={
+        <button
+          data-theme-choice={props.themeChoice}
+          type="button"
+          aria-label={props.label}
+          data-otk-selection={props.vertical ? "vertical" : "horizontal"}
+          ref={native.ref}
+          {...native.attributes}
+          {...tooltip(props.tooltip)}
+          onClick={props.onChoose}
+        >
+          <SelectionContent>{props.children}</SelectionContent>
+        </button>
+      }
+    >
+      {(action) => (
+        <ActionButton
+          action={action()}
+          label={props.label}
+          tooltip={props.tooltip}
+          attributes={{
+            "data-theme-choice": props.themeChoice,
+            "data-otk-selection": props.vertical ? "vertical" : "horizontal",
+          }}
+          selection={state()}
+          onFeedback={props.onActionFeedback}
+        >
+          <SelectionContent>{props.children}</SelectionContent>
+        </ActionButton>
+      )}
+    </Show>
+  );
 }
 
 /** Shared segmented preference presentation; callers supply selection and intent. */
@@ -41,22 +101,15 @@ export function PreferenceSegments<T extends string>(props: {
       >
         <For each={props.options}>
           {(option) => (
-            <button
-              type="button"
-              data-otk-selection="horizontal"
-              {...selection({
-                selected: props.value === option.value,
-                kind: "pressed",
-              })}
-              {...tooltip(
-                `${props.label} - apply ${option.label} now.${
-                  props.description ? ` ${props.description}` : ""
-                }`,
-              )}
-              onClick={() => props.onValue(option.value)}
+            <ExclusiveSegment
+              selected={props.value === option.value}
+              tooltip={`${props.label} - apply ${option.label} now.${
+                props.description ? ` ${props.description}` : ""
+              }`}
+              onChoose={() => props.onValue(option.value)}
             >
-              <SelectionContent>{option.label}</SelectionContent>
-            </button>
+              {option.label}
+            </ExclusiveSegment>
           )}
         </For>
       </div>
