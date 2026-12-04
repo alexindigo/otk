@@ -36,6 +36,7 @@
     "panel-images-yours",
     "panel-images-agent",
     "image-dialog",
+    "display-dialog",
     "permission-dock",
     "panel-activity",
     "transcript-running",
@@ -426,13 +427,20 @@
       ]
     },
     "image-dialog@1280": {
-      "task-crumbs": [[248, 52, 81, 35], [951, 52, 9, 35]],
+      "task-crumbs": [[248, 52, 65, 35]],
       "image-dialog": [
-        [329, 4, 622, 570]
+        [313, 0, 654, 710]
       ],
       "right-panel": [
-        [960, 0, 320, 800]
+        [967, 0, 313, 710],
+        [960, 710, 320, 90]
       ]
+    },
+    "display-dialog@1280": {
+      "display-dialog": [[313, 0, 654, 676]]
+    },
+    "display-dialog@600": {
+      "display-dialog": [[0, 0, 600, 676]]
     },
     "permission-dock@1280": {
       "task-crumbs": [[248, 52, 984, 35]],
