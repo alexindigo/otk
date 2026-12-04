@@ -34,6 +34,7 @@ import {
 } from "./discovered-membership.ts";
 import {
   createTaskNavigation,
+  emptyTaskNavigation,
   type TaskLocation,
   type TaskNavigationView,
 } from "./task-navigation.ts";
@@ -424,9 +425,9 @@ export function createTabs(
     return visibleTrail = { ...full, crumbs };
   };
   const taskNavigation = (): TaskNavigationView => {
-    const path = trail().crumbs;
+    const path = ancestry().path;
     return sources?.taskNavigation?.(path) ?? standaloneRoute?.current(path) ??
-      { members: [] };
+      emptyTaskNavigation;
   };
   const lookup = (id: string) => {
     prepare();

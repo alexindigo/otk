@@ -257,8 +257,8 @@
       "owners": [
         "packages/client/task-navigation.ts",
         "packages/ui/components/OverflowRow.tsx",
-        "packages/ui/components/TaskTrail.css",
-        "packages/ui/components/TaskTrail.tsx"
+        "packages/ui/components/CrumbRow.css",
+        "packages/ui/components/CrumbRow.tsx"
       ],
       "specs": ["tests/browser/contracts/menus/overflow-intrinsic.spec.ts"]
     },

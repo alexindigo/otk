@@ -186,8 +186,8 @@ Deno.test("shared notice, trail, time and catalog owners select their browser wi
   ]);
   covers([
     "packages/client/task-navigation.ts",
-    "packages/ui/components/TaskTrail.tsx",
-    "packages/ui/components/TaskTrail.css",
+    "packages/ui/components/CrumbRow.tsx",
+    "packages/ui/components/CrumbRow.css",
   ], ["contracts/menus/overflow-intrinsic.spec.ts"]);
   covers([
     "packages/ui/components/MetaRow.tsx",
