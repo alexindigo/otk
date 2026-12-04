@@ -55,6 +55,7 @@
     "completion-mention",
     "completion-slash",
     "composer-shield-held",
+    "composer-stop-held",
     "settings-program-auto-held",
     "settings-templates-held",
     "settings-program-execution-held",
@@ -614,6 +615,12 @@
       "task-crumbs": [[48, 52, 504, 35]],
       "sidebar": [[0, 0, 48, 800]],
       "right-rail": [[552, 0, 48, 800]]
+    },
+    "composer-stop-held@1280": {
+      "composer-toolbar": [[372, 735, 736, 45]]
+    },
+    "composer-stop-held@600": {
+      "composer-toolbar": [[72, 735, 456, 45]]
     },
     "settings-program-auto-held@1280": {
       "project-settings": [[272, 270, 936, 235]]
