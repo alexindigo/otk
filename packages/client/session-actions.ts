@@ -33,7 +33,7 @@ import { familySelection, sessionFamily } from "./session-tree.ts";
 import { IntentGroup, type RequestOptions } from "./requests.ts";
 import type { InboxRpc } from "./inbox.ts";
 import { prepareAttachments } from "./attachment-batches.ts";
-import type { BranchHistory, BranchSendPermit } from "./branch-history.ts";
+import type { BranchHistory } from "./branch-history.ts";
 import {
   createSessionDelivery,
   type QueueAdmission,
@@ -425,7 +425,7 @@ export function createSessionActions(o: {
   const submission = (
     target: Selection,
     captured?: IntentGroup,
-    onPermit?: (permit: BranchSendPermit | undefined) => void,
+    outbox = false,
   ): SessionSubmission =>
     createSessionSubmission({
       sessionID: target.sessionID,
@@ -441,6 +441,7 @@ export function createSessionActions(o: {
       wrap: (action, capture, restored) => {
         const admit = async () => {
           ensureTarget(target);
+          if (outbox) return action();
           const changing = boundaryReady(target);
           if (changing) await changing;
           if (restored) {
@@ -457,7 +458,6 @@ export function createSessionActions(o: {
             allowed,
             capture?.draft,
           );
-          onPermit?.(allowed);
           return await action();
         };
         return o.submitted ? o.submitted(target, admit) : admit();
@@ -581,11 +581,7 @@ export function createSessionActions(o: {
     rpc = resources.sidecars.connection(target.sidecarId).rpc,
   ) => {
     const fresh = "group" in source ? source : undefined;
-    let permit: BranchSendPermit | undefined;
-    function acceptPermit(value: BranchSendPermit | undefined): void {
-      permit = value;
-    }
-    return submission(target, fresh?.group, acceptPermit)(
+    return submission(target, fresh?.group, true)(
       async (options, dispatch, messageID) => {
         for (const part of request.parts) {
           if (
@@ -595,7 +591,22 @@ export function createSessionActions(o: {
             throw new Error(`Attach ${part.name} again before sending.`);
           }
         }
-        const parts = await attachments(request.parts, target.sidecarId);
+        let parts = request.parts;
+        if (parts.some(isPromptAttachment)) {
+          try {
+            parts = await attachments(parts, target.sidecarId);
+          } catch {
+            throw new RequestFailure({
+              code: "attachment.unavailable",
+              retry: "none",
+              diagnosticID: crypto.randomUUID(),
+              facts: {
+                reason:
+                  "Attachment unavailable. Edit the prompt to attach it again.",
+              },
+            });
+          }
+        }
         const transcript = session.transcripts?.get(target);
         const pending = transcript?.projection.entry(messageID)?.send;
         if (pending && pending.phase !== "committed") {
@@ -616,9 +627,6 @@ export function createSessionActions(o: {
           messageID,
           delivery: request.delivery === "steer" ? "steer" : "idle",
           ...(branchScope ? { branchScope } : {}),
-          ...(permit?.consentBoundary
-            ? { branchConsent: permit.consentBoundary }
-            : {}),
         }, {
           ...options,
           presentation: "delivery",
@@ -1024,4 +1032,8 @@ export function createSessionActions(o: {
     },
   };
   return actions;
+}
+
+function isPromptAttachment(part: PromptPart): boolean {
+  return part.kind === "file";
 }
