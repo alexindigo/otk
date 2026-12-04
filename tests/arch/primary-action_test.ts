@@ -3,13 +3,13 @@ import { assert, assertEquals } from "@std/assert";
 import { Source } from "./analysis.ts";
 import { property } from "./syntax.ts";
 
-function hiddenPrimary(text: string): string[] {
+function hiddenPrimary(text: string, component = "PrimaryAction"): string[] {
   const source = new Source(text);
   const errors: string[] = [];
   for (const node of source.all) {
     if (
       node.type !== "JSXElement" ||
-      property(node.openingElement.name) !== "PrimaryAction"
+      property(node.openingElement.name) !== component
     ) continue;
     for (
       let parent = source.parent.get(node);
@@ -17,10 +17,13 @@ function hiddenPrimary(text: string): string[] {
       parent = source.parent.get(parent)
     ) {
       if (
+        parent.type === "IfStatement" ||
         parent.type === "ConditionalExpression" ||
         parent.type === "LogicalExpression" ||
         (parent.type === "JSXElement" &&
-          property(parent.openingElement.name) === "Show")
+          ["Show", "Switch", "Match"].includes(
+            property(parent.openingElement.name) ?? "",
+          ))
       ) {
         errors.push("PrimaryAction cannot be conditionally mounted");
       }
@@ -89,6 +92,12 @@ Deno.test("primary action audit follows nested JSX child render callbacks withou
   ) assertEquals(hiddenPrimary(text), [], text);
 });
 
+Deno.test("the persistent composer action includes its parent mounts", () => {
+  const text = `import ControlsGroup from "./ControlsGroup.tsx";
+    function Footer(props) { return <Show when={!props.busy}><ControlsGroup /></Show>; }`;
+  assert(hiddenPrimary(text, "ControlsGroup").length > 0);
+});
+
 Deno.test("Prompt and takeovers use the persistent shared primary control and owner", async () => {
   for (const name of ["Prompt", "QuestionDock", "PermissionDock", "FormDock"]) {
     const text = await Deno.readTextFile(`packages/ui/components/${name}.tsx`);
@@ -98,13 +107,22 @@ Deno.test("Prompt and takeovers use the persistent shared primary control and ow
       ),
       name,
     );
-    const primary = name === "Prompt"
-      ? await Deno.readTextFile(
-        "packages/ui/components/prompt/footer/SubmitControl.tsx",
-      )
-      : text;
-    assert(primary.includes("<PrimaryAction"), name);
-    assertEquals(hiddenPrimary(primary), [], name);
+    if (name === "Prompt") {
+      const footer = "packages/ui/components/prompt/footer/";
+      let owner = text;
+      for (
+        const child of ["ComposerFooter", "ControlsGroup", "SubmitControl"]
+      ) {
+        assert(owner.includes(`<${child}`), child);
+        assertEquals(hiddenPrimary(owner, child), [], child);
+        owner = await Deno.readTextFile(`${footer}${child}.tsx`);
+      }
+      assert(owner.includes("<PrimaryAction"), name);
+      assertEquals(hiddenPrimary(owner), [], name);
+    } else {
+      assert(text.includes("<PrimaryAction"), name);
+      assertEquals(hiddenPrimary(text), [], name);
+    }
   }
   const text = await Deno.readTextFile(
     "packages/ui/components/PrimaryAction.tsx",
