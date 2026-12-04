@@ -54,9 +54,10 @@ export type ReloadFile = {
 };
 export interface ReloadFiles {
   lookup(part: { name: string; mime: string; dataBase64: string }): ReloadFile;
-  load(files: readonly ReloadFile[]): Promise<void>;
+  load(files: readonly ReloadFile[], complete?: boolean): Promise<void>;
   /** Only reclaim loaded attachments after every referencing owner restores. */
-  restored?(): void;
+  restored?(references: readonly ReloadFile[]): void;
+  saved?(references: readonly ReloadFile[]): void;
   read(file: ReloadFile): string | undefined;
   flush(): Promise<void>;
   retained(): boolean;
@@ -182,6 +183,7 @@ export function createReload(options: {
   let unreadable = false;
   let pending = new Map<string, unknown>();
   let encoded: Encoded | undefined;
+  let filesReady = false;
   const refs: ReloadFile[] = [];
   try {
     saved = storage?.getItem(key);
@@ -247,7 +249,7 @@ export function createReload(options: {
   for (const [key, owner] of Object.entries(options.owners ?? {})) {
     register(key, owner);
   }
-  const ready = options.files?.load(refs).then(() => {
+  const ready = options.files?.load(refs, !unreadable).then(() => {
     if (hydrating) {
       if (encoded) {
         pending = new Map(
@@ -257,7 +259,10 @@ export function createReload(options: {
       hydrating = false;
       for (const [key, owner] of owners) restore(key, owner);
     }
-    if (!unreadable) options.files?.restored?.();
+    if (!unreadable) {
+      filesReady = true;
+      options.files?.restored?.(refs);
+    }
   }, (cause) => {
     hydrating = false;
     unreadable = true;
@@ -297,6 +302,17 @@ export function createReload(options: {
     for (const id of prev.keys()) if (!records.has(id)) save(id, ["undefined"]);
   };
   const retry = () => flush();
+  function retainPersistedFiles() {
+    if (!filesReady || !options.files?.saved) return;
+    const references: ReloadFile[] = [];
+    if (encoded) decode(encoded, undefined, references);
+    for (const entries of durable.values()) {
+      for (const record of entries.values()) {
+        decode(record, undefined, references);
+      }
+    }
+    options.files.saved(references);
+  }
   function writeInput(name: string, value: unknown): void {
     const owner = owners.get(name);
     try {
@@ -304,6 +320,7 @@ export function createReload(options: {
         throw new ReloadRefused("Input storage is unavailable");
       }
       inputs(name, owner, value);
+      retainPersistedFiles();
     } catch (cause) {
       dirty.add(name);
       publishFailure({
@@ -329,8 +346,10 @@ export function createReload(options: {
             "Saved tab work could not be read and has not been overwritten",
           );
         }
-        if (owner.inputs && storage?.key) inputs(name, owner);
-        else checkpoint();
+        if (owner.inputs && storage?.key) {
+          inputs(name, owner);
+          retainPersistedFiles();
+        } else checkpoint();
         dirty.delete(name);
       } catch (cause) {
         publishFailure({
@@ -370,8 +389,10 @@ export function createReload(options: {
       if (owner.inputs && storage?.key) inputs(key, owner);
       else values.set(key, owner.snapshot());
     }
-    const bytes = JSON.stringify(encode([...values], options.files));
-    write(key, bytes);
+    const next = encode([...values], options.files);
+    write(key, JSON.stringify(next));
+    encoded = next;
+    retainPersistedFiles();
     if (options.files?.retained() === false) {
       throw new ReloadRefused(
         "Draft attachments are still in this page. Page not reloaded.",

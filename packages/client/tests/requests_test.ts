@@ -8,6 +8,32 @@ import {
 } from "../mod.ts";
 import type { RequestControl } from "@otk/protocol";
 
+Deno.test("restored operation metadata never supplies a blocking operation without a receipt", () => {
+  const window = { id: crypto.randomUUID(), expiresAt: Date.now() + 10_000 };
+  const original = new RequestTracker({ send() {} });
+  original.connect(window, 2);
+  const prior = original.capture("session.compact", { sessionID: "tstv1-a" });
+  const saved = original.snapshot();
+  original.stop();
+  const sent: RequestControl[] = [];
+  const next = new RequestTracker({
+    reconcileStorage: true,
+    send: (frame) => sent.push(frame),
+  });
+  next.restore(saved);
+  next.connect(window, 2);
+  const owner = next.storageOwner("local");
+  assertEquals([...owner.records()].map(({ probe }) => probe.kind), ["intent"]);
+  assertEquals(next.operations(), []);
+  owner.reconcile(() => ({ state: "unavailable" }), "local");
+  assertEquals(next.operations(), []);
+  assertEquals(sent, []);
+  owner.reconcile(() => ({ state: "current" }), "local");
+  assertEquals(next.operations()[0]?.state.ref.key, prior.state.ref.key);
+  assertEquals(sent.map(({ t }) => t), ["request.resume"]);
+  next.stop();
+});
+
 for (const method of ["terminal.create", "terminal.close"] as const) {
   Deno.test(`${method} captures its request window before dispatch and resumes the same intent once`, async () => {
     const params = method === "terminal.create"

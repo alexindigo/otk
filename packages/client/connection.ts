@@ -169,7 +169,12 @@ function requestStorage(server: string): RequestTrackerOptions["storage"] {
         () => storage.getItem(key),
         "sessionStorage",
       );
-      return value ? JSON.parse(value) : undefined;
+      try {
+        return value ? JSON.parse(value) : undefined;
+      } catch {
+        // A broken payload-free resume index cannot authorize an operation.
+        return undefined;
+      }
     },
     save(value) {
       const bytes = JSON.stringify(value);
