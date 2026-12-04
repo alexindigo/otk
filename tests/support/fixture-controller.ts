@@ -17,6 +17,7 @@ import { pricedMessageProvider } from "./priced-message-provider.ts";
 import { composerProfile } from "./composer-profile.ts";
 import { nativeComposerScenario } from "./native-composer-scenario.ts";
 import { delayedNativeRead } from "./delayed-native-read.ts";
+import { heldNativeLanes } from "./held-native-lanes.ts";
 import { contractScenario } from "./contract-scenario.ts";
 import { transcriptConsumer } from "../reuse/transcript-consumer.ts";
 import {
@@ -132,6 +133,7 @@ try {
           ports: [
             ...extraPorts,
             ...(transport?.port ? [transport.port] : []),
+            ...(heldNative ? [heldNative.port] : []),
             ...owners.flatMap((
               owner,
             ) => [
@@ -161,6 +163,7 @@ try {
     let delayedCatalog:
       | Awaited<ReturnType<typeof delayedNativeRead>>
       | undefined;
+    let heldNative: ReturnType<typeof heldNativeLanes> | undefined;
     let contract: Awaited<ReturnType<typeof contractScenario>> | undefined;
     let bootstrap: {
       busy: { id: string };
@@ -649,6 +652,9 @@ try {
           if (profile === "delayed-native-read") {
             delayedCatalog = await delayedNativeRead(fixture.oc);
           }
+          if (profile === "held-native-lanes") {
+            heldNative = heldNativeLanes(fixture.oc);
+          }
           if (profile === "composer-request-failure") {
             transport = submitFailure = submitFailureScenario(fixture.oc);
           }
@@ -667,7 +673,9 @@ try {
           }
           const server = await bind(() =>
             fixture!.sidecar(
-              delayedCatalog
+              heldNative
+                ? { harness: { url: heldNative.url, ...heldNative.harness } }
+                : delayedCatalog
                 ? {
                   harness: {
                     url: delayedCatalog.url,
@@ -932,8 +940,8 @@ try {
               : null,
             selectedRequests: composer?.selected?.requests ?? [],
             mcpRequests: composer?.mcp?.requests ?? [],
-            transport: delayedCatalog?.observe() ?? transport?.observe() ??
-              null,
+            transport: heldNative?.observe() ?? delayedCatalog?.observe() ??
+              transport?.observe() ?? null,
             bootstrap: bootstrap ?? null,
             operation: operation ?? null,
             cooling: cooling ?? null,
@@ -1169,6 +1177,18 @@ try {
           }
           return null;
         case "scenario":
+          if (
+            frame.params.target === "native-inventory" ||
+            frame.params.target === "native-digest"
+          ) {
+            const { action, target, sessionID } = frame.params;
+            if (!heldNative || (action !== "hold" && action !== "release")) {
+              throw new Error("Expected the isolated native-lane fixture");
+            }
+            if (action === "hold") heldNative.arm(target, sessionID);
+            else heldNative.release();
+            return null;
+          }
           if (
             frame.params.target === "delayed-native-read" ||
             frame.params.target === "delayed-native-agents"
@@ -1507,6 +1527,7 @@ try {
       Deno.removeSignalListener("SIGTERM", terminate);
       Deno.removeSignalListener("SIGINT", terminate);
       transport?.release();
+      heldNative?.release();
       remote?.fake.releaseAll();
       lifecycle?.stop();
       fixture?.fake.releaseAll();
