@@ -46,30 +46,60 @@ test("sessions.header-title-and-usage-fit-on-one-line", {
   await expect(label).toBeVisible();
   expect(await label.evaluate((el) => getComputedStyle(el).textOverflow))
     .toBe("ellipsis");
-  const rects = await header.evaluate((row) => {
-    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-    const rects = [];
-    while (walker.nextNode()) {
-      const node = walker.currentNode;
-      if (
-        !node.textContent?.trim() ||
-        node.parentElement?.closest("[aria-hidden=true]")
-      ) continue;
-      const range = document.createRange();
-      range.selectNode(node);
-      // Ellipsis can split a text range into clipped and visible fragments
-      // on the same line. Count vertical line positions, not fragments.
-      const lines = new Set(
-        Array.from(range.getClientRects(), (box) => box.top),
-      );
-      if (lines.size) {
-        rects.push({ text: node.textContent, lines: lines.size });
-      }
-    }
-    return rects;
+  // Axiom 8, trail-first decision: usage cannot displace navigation. At this
+  // width the long crumb needs the space, so the whole meter yields.
+  await expect(meter).toBeHidden();
+  const usage = page.locator(".otk-turn-usage").getByRole("button", {
+    name: /^Turn usage: 1 model call/,
   });
+  await expect(usage).toBeVisible();
+  await usage.hover();
+  const breakdown = page.getByRole("region", {
+    name: "Model calls",
+    exact: true,
+  });
+  await expect(breakdown).toBeVisible();
+  await expect(breakdown.locator(".otk-usage-breakdown tbody tr")).toHaveCount(
+    1,
+  );
+  await page.keyboard.press("Escape");
+  await expect(breakdown).toBeHidden();
+
+  const narrowLines = await header.evaluate(headerTextLines);
+  expect(narrowLines.length).toBeGreaterThan(0);
+  expect(narrowLines.filter(({ lines }) => lines !== 1)).toEqual([]);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(meter).toBeVisible();
+  await expect(meter).toContainText(/\d+ tokens?/);
+  await expect(meter.locator(".otk-context-bar")).toBeVisible();
+  await expect(meter.locator(".otk-usage-cost")).toBeVisible();
+  const rects = await header.evaluate(headerTextLines);
   expect(rects.length).toBeGreaterThan(1);
   expect(rects.filter(({ lines }) => lines !== 1)).toEqual([]);
   expect(await meter.evaluate((el) => getComputedStyle(el).whiteSpace))
     .toBe("nowrap");
 });
+
+function headerTextLines(row: Element) {
+  const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  const rects = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (
+      !node.textContent?.trim() ||
+      node.parentElement?.closest("[aria-hidden=true]")
+    ) continue;
+    const range = document.createRange();
+    range.selectNode(node);
+    // Ellipsis can split a text range into clipped and visible fragments
+    // on the same line. Count vertical line positions, not fragments.
+    const lines = new Set(
+      Array.from(range.getClientRects(), (box) => box.top),
+    );
+    if (lines.size) {
+      rects.push({ text: node.textContent, lines: lines.size });
+    }
+  }
+  return rects;
+}
