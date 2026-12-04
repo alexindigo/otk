@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import "./ThemePicker.css" with { type: "text" };
-import { selection } from "./selection.ts";
-import SelectionContent from "./SelectionContent.tsx";
+import { ExclusiveSegment } from "./PreferenceControls.tsx";
 import { createSignal, type Element, For, onSettled, Show } from "solid-js";
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
@@ -102,21 +101,15 @@ export default function ThemePicker(props: {
       >
         <For each={choices} keyed={(choice) => choice.id}>
           {(choice) => (
-            <button
-              {...tooltip(
-                `Theme ${choice().label} - preview it without saving.`,
-              )}
-              type="button"
-              data-theme-choice={choice().id}
-              data-otk-selection="vertical"
-              {...selection({
-                kind: "pressed",
-                selected: selected() === choice().id,
-              })}
-              onClick={() => void select(choice().id)}
+            <ExclusiveSegment
+              vertical
+              tooltip={`Theme ${choice().label} - preview it without saving.`}
+              themeChoice={choice().id}
+              selected={selected() === choice().id}
+              onChoose={() => void select(choice().id)}
             >
-              <SelectionContent>{choice().label}</SelectionContent>
-            </button>
+              {choice().label}
+            </ExclusiveSegment>
           )}
         </For>
       </div>

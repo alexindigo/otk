@@ -6,23 +6,18 @@ import {
   useOperationReporter,
 } from "../keyboard/context.tsx";
 import ActionButton from "./ActionButton.tsx";
-import { selection } from "./selection.ts";
-import SelectionContent from "./SelectionContent.tsx";
-import { Show } from "solid-js";
+import { ExclusiveSegment } from "./PreferenceControls.tsx";
 
-/** Image-local intents use the same action and feedback owner as other controls. */
-export default function ImageAction(props: {
+type ImageIntent = {
   label: string;
   description: string;
-  class?: string;
-  id?: string;
-  selected?: boolean;
   enabled?: boolean;
   run(): unknown;
   shown?(): boolean;
-  ref?(element: HTMLElement): void;
-  children: Element;
-}) {
+};
+
+/** Bind an image-local intent to the shared command and feedback owner. */
+function useImageAction(props: ImageIntent) {
   const report = useOperationReporter();
   const action = ownedAction(props.label, () => props.run(), {
     description: props.description,
@@ -38,6 +33,36 @@ export default function ImageAction(props: {
       recovery: "Try the image action again.",
     },
   );
+  return { control, report };
+}
+
+export function ImageSegment(
+  props: ImageIntent & { selected: boolean; class?: string; children: Element },
+) {
+  const { control, report } = useImageAction(props);
+  return (
+    <ExclusiveSegment
+      class={props.class}
+      label={props.label}
+      selected={props.selected}
+      action={control}
+      onActionFeedback={(outcome) => report(outcome.feedback)}
+    >
+      {props.children}
+    </ExclusiveSegment>
+  );
+}
+
+/** Image-local intents use the same action and feedback owner as other controls. */
+export default function ImageAction(
+  props: ImageIntent & {
+    class?: string;
+    id?: string;
+    ref?(element: HTMLElement): void;
+    children: Element;
+  },
+) {
+  const { control, report } = useImageAction(props);
   return (
     <ActionButton
       id={props.id}
@@ -46,18 +71,8 @@ export default function ImageAction(props: {
       action={control}
       onFeedback={(outcome) => report(outcome.feedback)}
       class={props.class}
-      attributes={props.selected !== undefined
-        ? { "data-otk-selection": "horizontal" }
-        : undefined}
-      selection={props.selected === undefined ? undefined : selection({
-        selected: props.selected,
-        kind: "pressed",
-        class: props.class,
-      })}
     >
-      <Show when={props.selected !== undefined} fallback={props.children}>
-        <SelectionContent>{props.children}</SelectionContent>
-      </Show>
+      {props.children}
     </ActionButton>
   );
 }

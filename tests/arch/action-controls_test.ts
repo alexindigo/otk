@@ -195,7 +195,7 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/Sidebar.tsx": 4,
   "packages/ui/components/SidebarRow.tsx": 2, // Includes the existing project lamp action.
   "packages/ui/components/Tabs.tsx": 1,
-  "packages/ui/components/ThemePicker.tsx": 3,
+  "packages/ui/components/ThemePicker.tsx": 2,
   "packages/ui/components/Timeline.tsx": 1,
   "packages/ui/components/Toasts.tsx": 3,
   "packages/ui/components/parts/FilePart.tsx": 1,
@@ -204,7 +204,7 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/prompt/PickerCatalogStatus.tsx": 1,
   "packages/ui/components/surface/Dialog.tsx": 1,
   "packages/ui/features/forms.tsx": 1,
-  "packages/ui/features/project-settings.tsx": 6,
+  "packages/ui/features/project-settings.tsx": 4,
   "packages/ui/features/projects.tsx": 1,
   "packages/ui/features/prompt/approvals.tsx": 1,
   "packages/ui/features/prompt/editor.tsx": 1,

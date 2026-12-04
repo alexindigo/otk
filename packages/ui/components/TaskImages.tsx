@@ -23,7 +23,7 @@ import type { TaskImageItem } from "@otk/protocol";
 import StatusLight from "./StatusLight.tsx";
 import Clock from "./Clock.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
-import ImageAction from "./ImageAction.tsx";
+import ImageAction, { ImageSegment } from "./ImageAction.tsx";
 import ImageThumbnail from "./ImageThumbnail.tsx";
 import { tooltip } from "./tooltip.ts";
 import { imageVisibility } from "./image-visibility.ts";
@@ -31,6 +31,19 @@ import FeedbackStatus from "./FeedbackStatus.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
 import AddImageToPrompt from "./AddImageToPrompt.tsx";
 import PaneState from "./PaneState.tsx";
+
+const imageSources = [
+  {
+    value: "attached",
+    label: "Your images",
+    description: "Your images - show images you attached or pasted.",
+  },
+  {
+    value: "tool",
+    label: "Agent images",
+    description: "Agent images - show images agents read.",
+  },
+] as const;
 
 function ImageTile(
   props: {
@@ -129,22 +142,18 @@ export default function TaskImages(props: {
           role="group"
           aria-label="Image source"
         >
-          <ImageAction
-            label="Your images"
-            selected={props.state.source === "attached"}
-            description="Your images - show images you attached or pasted."
-            run={() => props.onSource("attached")}
-          >
-            Your images
-          </ImageAction>
-          <ImageAction
-            label="Agent images"
-            selected={props.state.source === "tool"}
-            description="Agent images - show images agents read."
-            run={() => props.onSource("tool")}
-          >
-            Agent images
-          </ImageAction>
+          <For each={imageSources}>
+            {(source) => (
+              <ImageSegment
+                selected={props.state.source === source.value}
+                label={source.label}
+                description={source.description}
+                run={() => props.onSource(source.value)}
+              >
+                {source.label}
+              </ImageSegment>
+            )}
+          </For>
         </div>
         <input
           type="search"
