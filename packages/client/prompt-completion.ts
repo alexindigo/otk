@@ -57,6 +57,32 @@ export interface PromptCompletionOwner {
   dispose(): void;
 }
 
+type ActiveCompletion = { token: PromptCompletion; source: PromptSource };
+type CompletionSelection = { id: string; rank: number };
+
+function sameCompletionQuery(
+  current: ActiveCompletion | undefined,
+  next: ActiveCompletion | undefined,
+) {
+  return !!current && !!next && current.source === next.source &&
+    current.token.start === next.token.start &&
+    current.token.query === next.token.query;
+}
+
+function reconcileCompletionSelection(
+  options: CompletionOption[],
+  selection?: CompletionSelection,
+): CompletionSelection | undefined {
+  if (!options.length) return selection;
+  const matched = selection
+    ? options.findIndex((option) => option.id === selection.id)
+    : -1;
+  const rank = matched < 0
+    ? Math.min(selection?.rank ?? 0, options.length - 1)
+    : matched;
+  return { id: options[rank].id, rank };
+}
+
 /** Generic per-prompt completion lifetime. Sources own their feature-specific work. */
 export function createPromptCompletion(config: {
   sources: readonly PromptSource[];
@@ -64,9 +90,10 @@ export function createPromptCompletion(config: {
   factory?: StateFactory;
 }): PromptCompletionOwner {
   const store = (config.factory ?? createState)({ revision: 0 });
-  let alive = true, generation = 0, choice = 0;
+  let alive = true, generation = 0;
   let controller: AbortController | undefined;
-  let completion: { token: PromptCompletion; source: PromptSource } | undefined;
+  let completion: ActiveCompletion | undefined;
+  let selection: CompletionSelection | undefined;
   let release: (() => void) | undefined;
   let previous: CompletionInput | undefined, dismissed = false;
   let options: CompletionOption[] = [];
@@ -81,7 +108,7 @@ export function createPromptCompletion(config: {
     },
     get choice() {
       void store.state.revision;
-      return choice;
+      return options.length ? selection?.rank ?? 0 : 0;
     },
     get visible() {
       void store.state.revision;
@@ -100,7 +127,7 @@ export function createPromptCompletion(config: {
     release?.();
     release = undefined;
     options = [];
-    choice = 0;
+    selection = undefined;
     publish();
   };
   return {
@@ -136,9 +163,12 @@ export function createPromptCompletion(config: {
         release?.();
         release = found?.source.retain?.();
       }
+      const sameQuery = sameCompletionQuery(completion, found);
       completion = found;
-      options = [];
-      choice = 0;
+      if (!sameQuery) {
+        options = [];
+        selection = undefined;
+      }
       publish();
       if (!found || !alive || revision !== generation) return;
       try {
@@ -147,6 +177,7 @@ export function createPromptCompletion(config: {
           controller.signal,
         );
         if (!alive || revision !== generation) return;
+        selection = reconcileCompletionSelection(result, selection);
         options = result;
         publish();
       } catch (error) {
@@ -161,8 +192,9 @@ export function createPromptCompletion(config: {
     },
     move(delta) {
       if (!alive || !state.visible) return;
-      choice = ((choice + delta) % options.length + options.length) %
+      const rank = ((state.choice + delta) % options.length + options.length) %
         options.length;
+      selection = { id: options[rank].id, rank };
       publish();
     },
     choose(index, expand = false) {
