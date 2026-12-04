@@ -9,7 +9,7 @@ const viewport = { left: 0, right: 100, top: 0, bottom: 100 };
 const blocked = { left: 10, right: 20, top: 30, bottom: 40 };
 const clear = { left: 20, right: 40, top: 30, bottom: 40 };
 
-Deno.test("help flips past an obscured control and unavailable viewport side", () => {
+Deno.test("help accepts a clear side and rejects fully blocked placements", () => {
   assertEquals(
     chooseHelpSide(viewport, [blocked], (side) => {
       if (side === "above") return { ...blocked, top: -1 };
@@ -18,6 +18,37 @@ Deno.test("help flips past an obscured control and unavailable viewport side", (
     "after",
   );
   assertEquals(chooseHelpSide(viewport, [blocked], () => blocked), undefined);
+});
+
+Deno.test("help prefers viable inline sides before trying block sides", () => {
+  const faces = {
+    after: { ...clear, left: 90, right: 110 },
+    before: blocked,
+    above: { ...clear, top: 10, bottom: 20 },
+    below: { ...clear, top: 50, bottom: 60 },
+  };
+  const beforeFits = { ...faces, before: clear };
+  const bothFit = { ...beforeFits, after: clear };
+  assertEquals(
+    chooseHelpSide(viewport, [blocked], (side) => bothFit[side]),
+    "after",
+  );
+  assertEquals(
+    chooseHelpSide(viewport, [blocked], (side) => beforeFits[side]),
+    "before",
+  );
+  assertEquals(
+    chooseHelpSide(viewport, [blocked], (side) => faces[side]),
+    "above",
+  );
+  assertEquals(
+    chooseHelpSide(
+      viewport,
+      [blocked, faces.above, faces.below],
+      (side) => faces[side],
+    ),
+    undefined,
+  );
 });
 
 Deno.test("help binds the chosen side and ignores unpainted controls", () => {
