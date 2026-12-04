@@ -5,6 +5,20 @@ import { createState, type StateFactory } from "./state.ts";
 export interface ReloadOwner {
   snapshot(): unknown;
   restore(value: unknown): void;
+  /** Split persisted inputs by their stable owner keys, then rejoin on load. */
+  inputs?: {
+    split(value: unknown): ReadonlyMap<string, unknown>;
+    join(values: ReadonlyMap<string, unknown>): unknown;
+  };
+}
+
+type InputStorage =
+  & Pick<Storage, "getItem" | "setItem">
+  & Partial<Pick<Storage, "length" | "key" | "removeItem">>;
+
+export interface InputSaveFailure {
+  readonly reason: string;
+  retry(): void;
 }
 
 /** Checkpoint keyed owners without mounting detached identities on restore. */
@@ -127,9 +141,17 @@ function decode(
 }
 export interface Reload {
   register(key: string, owner: ReloadOwner): () => void;
+  observeInput(
+    key: string,
+    subscribe: (changed: () => void) => () => void,
+  ): () => void;
+  failure(): InputSaveFailure | undefined;
+  subscribe(listener: () => void): () => void;
   readonly ready: Promise<void>;
   readonly state: Readonly<{ pending: boolean }>;
   checkpoint(): void;
+  /** Write an explicitly prepared input snapshot before publishing its transition. */
+  writeInput(name: string, value: unknown): void;
   persist(): Promise<void>;
   run(): Promise<void>;
 }
@@ -137,7 +159,7 @@ export class ReloadRefused extends Error {}
 /** A tab-local handoff, not a server receipt or permission to resubmit effects. */
 export function createReload(options: {
   key?: string;
-  storage: Pick<Storage, "getItem" | "setItem"> | null;
+  storage: InputStorage | null;
   navigate(): void;
   reachable?(): Promise<boolean>;
   owners?: Record<string, ReloadOwner>;
@@ -146,18 +168,42 @@ export function createReload(options: {
 }): Reload {
   const key = options.key ?? "otk.reload.v1";
   const owners = new Map<string, ReloadOwner>();
+  const storage = options.storage;
+  const prefix = `${key}/input/`;
+  const committed = new Map<string, string>();
+  const durable = new Map<string, Map<string, Encoded>>();
+  const dirty = new Set<string>();
+  const listeners = new Set<() => void>();
+  let failure: InputSaveFailure | undefined;
+  let scheduled = false;
   let saved: string | null | undefined;
   let unreadable = false;
   let pending = new Map<string, unknown>();
   let encoded: Encoded | undefined;
   const refs: ReloadFile[] = [];
   try {
-    saved = options.storage?.getItem(key);
+    saved = storage?.getItem(key);
     if (saved) {
       encoded = JSON.parse(saved);
       pending = new Map(
         decode(encoded!, undefined, refs) as [string, unknown][],
       );
+    }
+    for (let i = 0; i < (storage?.length ?? 0); i++) {
+      const full = storage?.key?.(i);
+      if (!full?.startsWith(prefix)) continue;
+      const [name, id] = JSON.parse(full.slice(prefix.length)) as [
+        string,
+        string,
+      ];
+      const bytes = storage?.getItem(full);
+      if (bytes === null || bytes === undefined) continue;
+      const record = JSON.parse(bytes) as Encoded;
+      decode(record, undefined, refs);
+      committed.set(full, bytes);
+      const inputs = durable.get(name) ?? new Map();
+      inputs.set(id, record);
+      durable.set(name, inputs);
     }
   } catch (cause) {
     unreadable = true;
@@ -165,9 +211,21 @@ export function createReload(options: {
   }
   let hydrating = refs.length > 0 && !!options.files;
   const restore = (key: string, owner: ReloadOwner) => {
-    if (pending.has(key)) {
+    const records = durable.get(key);
+    if (pending.has(key) || records?.size) {
       try {
-        owner.restore(pending.get(key));
+        let saved = pending.get(key);
+        if (records?.size && owner.inputs) {
+          const values = new Map(
+            saved === undefined ? [] : owner.inputs.split(saved),
+          );
+          for (const [id, record] of records) {
+            if (record[0] === "undefined") values.delete(id);
+            else values.set(id, decode(record, options.files));
+          }
+          saved = owner.inputs.join(values);
+        }
+        owner.restore(saved);
         pending.delete(key);
       } catch (cause) {
         unreadable = true;
@@ -189,7 +247,9 @@ export function createReload(options: {
   }
   const ready = options.files?.load(refs).then(() => {
     if (!hydrating) return;
-    pending = new Map(decode(encoded!, options.files) as [string, unknown][]);
+    if (encoded) {
+      pending = new Map(decode(encoded, options.files) as [string, unknown][]);
+    }
     hydrating = false;
     for (const [key, owner] of owners) restore(key, owner);
   }, (cause) => {
@@ -198,6 +258,95 @@ export function createReload(options: {
     console.error("Reload attachment diagnostic", cause);
     for (const [key, owner] of owners) restore(key, owner);
   }) ?? Promise.resolve();
+  const publishFailure = (next?: InputSaveFailure) => {
+    if (next?.reason === failure?.reason) return;
+    failure = next;
+    for (const listener of listeners) listener();
+  };
+  const write = (name: string, text: string) => {
+    if (!storage) throw new Error("Tab storage is unavailable");
+    storage.setItem(name, text);
+    if (storage.getItem(name) !== text) {
+      throw new Error("Tab storage did not retain your work");
+    }
+  };
+  const inputs = (
+    name: string,
+    owner: ReloadOwner,
+    value = owner.snapshot(),
+  ) => {
+    if (!owner.inputs || !storage?.key) return;
+    const records = owner.inputs.split(value);
+    const prev = durable.get(name) ?? new Map<string, Encoded>();
+    durable.set(name, prev);
+    const save = (id: string, record: Encoded) => {
+      const full = prefix + JSON.stringify([name, id]);
+      const text = JSON.stringify(record);
+      if (committed.get(full) === text) return;
+      write(full, text);
+      committed.set(full, text);
+      prev.set(id, record);
+    };
+    for (const [id, value] of records) save(id, encode(value, options.files));
+    for (const id of prev.keys()) if (!records.has(id)) save(id, ["undefined"]);
+  };
+  const retry = () => flush();
+  function writeInput(name: string, value: unknown): void {
+    const owner = owners.get(name);
+    try {
+      if (hydrating || unreadable || !storage?.key || !owner?.inputs) {
+        throw new ReloadRefused("Input storage is unavailable");
+      }
+      inputs(name, owner, value);
+    } catch (cause) {
+      dirty.add(name);
+      publishFailure({
+        reason: `Could not save ${name}: ${
+          cause instanceof Error ? cause.message : "Browser storage failed"
+        }`,
+        retry,
+      });
+      throw cause;
+    }
+  }
+  function flush(): void {
+    if (hydrating || !dirty.size) return;
+    for (const name of dirty) {
+      try {
+        const owner = owners.get(name);
+        if (!owner) {
+          dirty.delete(name);
+          continue;
+        }
+        if (unreadable) {
+          throw new Error(
+            "Saved tab work could not be read and has not been overwritten",
+          );
+        }
+        if (owner.inputs && storage?.key) inputs(name, owner);
+        else checkpoint();
+        dirty.delete(name);
+      } catch (cause) {
+        publishFailure({
+          reason: `Could not save ${name}: ${
+            cause instanceof Error ? cause.message : "Browser storage failed"
+          }`,
+          retry,
+        });
+        return;
+      }
+    }
+    publishFailure();
+  }
+  const schedule = () => {
+    if (scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      flush();
+    });
+  };
+  void ready.then(schedule);
   const checkpoint = () => {
     if (hydrating) throw new ReloadRefused("Still restoring this tab's work");
     if (unreadable) {
@@ -211,12 +360,12 @@ export function createReload(options: {
       );
     }
     const values = new Map(pending);
-    for (const [key, owner] of owners) values.set(key, owner.snapshot());
-    const bytes = JSON.stringify(encode([...values], options.files));
-    options.storage.setItem(key, bytes);
-    if (options.storage.getItem(key) !== bytes) {
-      throw new Error("Tab storage did not retain your work");
+    for (const [key, owner] of owners) {
+      if (owner.inputs && storage?.key) inputs(key, owner);
+      else values.set(key, owner.snapshot());
     }
+    const bytes = JSON.stringify(encode([...values], options.files));
+    write(key, bytes);
     if (options.files?.retained() === false) {
       throw new ReloadRefused(
         "Draft attachments are still in this page. Page not reloaded.",
@@ -255,5 +404,24 @@ export function createReload(options: {
     update((draft) => draft.pending = true);
     return work;
   }
-  return { register, ready, checkpoint, persist, state, run };
+  return {
+    register,
+    observeInput(name, subscribe) {
+      return subscribe(() => {
+        dirty.add(name);
+        schedule();
+      });
+    },
+    failure: () => failure,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    ready,
+    checkpoint,
+    writeInput,
+    persist,
+    state,
+    run,
+  };
 }

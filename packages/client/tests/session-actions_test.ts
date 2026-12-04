@@ -2,12 +2,58 @@
 import { assertEquals, assertMatch, assertRejects } from "@std/assert";
 import * as client from "@otk/client";
 import { entityKey, type PromptPart } from "@otk/protocol";
+import { createPromptRecords } from "../prompt-record.ts";
+import { emptyDraft } from "../drafts.ts";
 import {
   shellEntry,
   shellFixture,
   shellInfo,
   shellTask,
 } from "./shell-fixture.ts";
+
+Deno.test("D117: Send again follows exact absent status and preserves the original ID", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const messageID = "msg_12345678901234567890";
+  const prompts = createPromptRecords({ save() {}, publish() {} });
+  const original = {
+    messageID,
+    session: "local/selected",
+    phase: "sending" as const,
+    content: { ...emptyDraft(), input: "Keep this exact prompt" },
+  };
+  prompts.restore([original]);
+  f.entries("local", [shellEntry("selected")]);
+  const actions = client.createSessionActions({ ...f, prompts });
+  f.reply((_server, method, params) => {
+    if (method === "session.outbox.enqueue") {
+      assertEquals((params as { messageID: string }).messageID, messageID);
+      return Promise.resolve({ messageID, state: "queued" });
+    }
+    return Promise.resolve(null);
+  });
+  try {
+    const bubble = actions.delivery(target);
+    assertEquals(bubble.presentation(messageID)?.consent, undefined);
+    await actions.restorePrompt(target, original);
+    const again = bubble.presentation(messageID)?.consent?.actions[0];
+    assertEquals(again?.label, "Send again");
+    assertEquals(
+      f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
+      0,
+    );
+    again?.run();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(
+      f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
+      1,
+    );
+    assertEquals(prompts.get(messageID), undefined);
+  } finally {
+    actions.dispose();
+    f.resources.stop();
+  }
+});
 
 Deno.test("revert RPC never starts capture; preservation still precedes every shared submission and Compact", async () => {
   const f = shellFixture(), events: string[] = [];
