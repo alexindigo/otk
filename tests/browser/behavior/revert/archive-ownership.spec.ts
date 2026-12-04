@@ -3,8 +3,10 @@ import { randomUUID } from "node:crypto";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { receivedPrompt } from "../../fixtures/provider.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt, revealSaved, wheelViewport } from "../../pages/transcript.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 
 test.use({ profile: "revert-native" });
 test("revert.saved-branch-switch-releases-excluded-reply-borrows", {
@@ -162,19 +164,33 @@ test("revert.blocked-storage-getter-keeps-shell-and-live-history-usable", {
   });
   await expect(restore).toBeVisible();
   const input = promptBox(page);
-  await input.fill("Do not discard my replacement");
+  const replacement = "Do not discard my replacement";
+  await input.fill(replacement);
   await input.press("Enter");
-  const hold = page.locator(".otk-toast").filter({
-    has: page.getByRole("button", { name: "Send anyway", exact: true }),
+  // Addendum 8: preservation failure is now a durable outbox choice.
+  const hold = page.locator('[data-role="user"]').filter({
+    hasText: replacement,
   });
   await expect(hold).toHaveCount(1);
-  await expect(hold.getByRole("button", { name: "Dismiss notification" }))
-    .toBeVisible();
-  await expectPrompt(input, "Do not discard my replacement");
+  await expect(hold).toContainText("Earlier conversation not saved");
+  await expect(await deliveryNoticeAction(hold, "Send anyway")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expectPrompt(input, "");
   expect((await state.product("session.get", { sessionID: source.id })).revert)
     .toBeTruthy();
   await restore.click();
   await expect(page.locator(".otk-messages")).toContainText(
     "Live history survives.",
   );
+  await expect(hold).toContainText(
+    "Not sent: The staged conversation is no longer active.",
+  );
+  await (await deliveryNoticeAction(hold, "Edit")).click();
+  await expectPrompt(input, replacement);
+  await expect(hold).toHaveCount(0);
+  const { requests } = await state.observe<{ requests: unknown[] }>({
+    fields: ["requests"],
+  });
+  expect(receivedPrompt(requests, "Keep live history")).toBe(true);
+  expect(receivedPrompt(requests, replacement)).toBe(false);
 });

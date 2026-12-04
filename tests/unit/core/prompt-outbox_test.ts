@@ -2,10 +2,67 @@
 import { assertEquals } from "@std/assert";
 import { OtkDb, PromptOutbox, promptOutboxMigrations } from "@otk/store";
 import { IndexStore, RpcRegistry } from "../../../core/mod.ts";
-import { PromptDeliveryOutbox } from "../../../core/features/prompt-outbox.ts";
+import {
+  OperationFailure,
+  type OutboxStatus,
+  type PromptEvidence,
+} from "@otk/protocol";
+import {
+  PromptDeliveryOutbox,
+  retainedOutboxRejection,
+} from "../../../core/features/prompt-outbox.ts";
 import { stub } from "./rpc_test.ts";
 import { fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
+
+test("D87 borrows only the reason and identity of a retained rejection", () => {
+  const record = { messageID: "failure-record" };
+  const facts = { reason: "Invalid model", record, details: "Owned by ERR5" };
+  assertEquals(
+    retainedOutboxRejection(
+      new OperationFailure(
+        "rejected",
+        "native.rejected",
+        Error("private"),
+        facts,
+        "diagnostic",
+      ),
+    ),
+    {
+      code: "native.rejected",
+      diagnosticID: "diagnostic",
+      retry: "none",
+      facts: {
+        action: "session.prompt",
+        reason: "Invalid model",
+        record,
+        outcome: "rejected",
+      },
+    },
+  );
+  assertEquals(
+    retainedOutboxRejection(
+      new OperationFailure(
+        "unknown",
+        "native.unknown",
+        Error("private"),
+        facts,
+      ),
+    ),
+    undefined,
+  );
+  assertEquals(
+    retainedOutboxRejection(
+      new OperationFailure(
+        "rejected",
+        "attachment.missing",
+        Error("private"),
+        { reason: "Missing" },
+      ),
+    ),
+    undefined,
+  );
+});
 
 test("the enqueue receipt owns the input before the native send and Recall retires that same identity", async () => {
   const db = new OtkDb(await fixture(), [promptOutboxMigrations], {
@@ -23,20 +80,34 @@ test("the enqueue receipt owns the input before the native send and Recall retir
   const outbox = new PromptDeliveryOutbox(rpc, new IndexStore());
   const sessionID = "tstv1-queued";
   const messageID = "msg_12345678901234567890";
-  const parts = [{ kind: "text" as const, text: "not-yet-sent" }];
+  const parts = [{ kind: "text" as const, text: "not-yet-sent" }, {
+    kind: "file" as const,
+    source: "upload" as const,
+    name: "proof.txt",
+    mime: "text/plain",
+    dataBase64: btoa("Private queued bytes"),
+  }];
   try {
     const payload = { sessionID, messageID, mode: "normal", parts };
     const enqueue = rpc.prepare("session.outbox.enqueue", payload);
     assertEquals(await enqueue.run(), { messageID, state: "queued" });
-    assertEquals(outbox.frame(sessionID).items.map((item) => item.parts), [
-      parts,
-    ]);
+    const [item] = outbox.frame(sessionID).items;
+    const status = () =>
+      rpc.prepare("session.outbox.status", { sessionID, messageID }).run();
+    assertEquals(await status(), { state: "queued", item });
+    assertEquals(item.parts, [parts[0], {
+      kind: "file",
+      source: "queued-upload",
+      name: "proof.txt",
+      mime: "text/plain",
+    }]);
     assertEquals(
       await rpc.prepare("session.outbox.recall", { sessionID, messageID })
         .run(),
       { recalled: true },
     );
     assertEquals(outbox.frame(sessionID).items, []);
+    assertEquals((await status() as OutboxStatus)?.item, undefined);
     assertEquals(await enqueue.run(), { messageID, state: "recalled" });
   } finally {
     outbox.close();
@@ -108,6 +179,72 @@ test("Stop returns only the shared unstarted queue, leaving forwarding, uncertai
       ) => [messageID, state]),
       states.slice(1, 4).map((state, i) => [ids[i + 1], state]),
     );
+  } finally {
+    outbox.close();
+    db.close();
+  }
+});
+
+test("2.240 Check send retains verified absence for Recall, never offers outbox retry", async () => {
+  const db = new OtkDb(await fixture(), [promptOutboxMigrations], {
+    busyms: 5000,
+  });
+  const sessionID = "tstv1-queued", messageID = "msg_12345678901234567890";
+  const target = { sessionID, messageID };
+  const parts = [{ kind: "text" as const, text: "the retained prompt" }];
+  const reads: string[][] = [];
+  let evidence: PromptEvidence = { state: "unavailable" }, mutations = 0;
+  const native = stub({
+    prompt: {
+      prompt: () => {
+        mutations++;
+        throw new Error("Checking cannot send input");
+      },
+      abort: () => Promise.resolve(),
+      checkSubmission: (sessionID, messageID) => {
+        reads.push([sessionID, messageID]);
+        return Promise.resolve(evidence);
+      },
+    },
+  });
+  const rpc = new RpcRegistry(native, db), store = new PromptOutbox(db);
+  const outbox = new PromptDeliveryOutbox(rpc, new IndexStore());
+  const check = () => rpc.prepare("session.outbox.check", target).run();
+  try {
+    await rpc.prepare("session.outbox.enqueue", {
+      ...target,
+      mode: "normal",
+      parts,
+    }).run();
+    store.change(sessionID, messageID, "queued", "uncertain");
+    assertEquals(outbox.frame(sessionID).items[0].checkable, true);
+    assertEquals(await check(), { state: "unavailable" });
+    assertEquals(outbox.frame(sessionID).items[0].state, "uncertain");
+    evidence = { state: "unsupported" };
+    assertEquals(await check(), evidence);
+    assertEquals(outbox.frame(sessionID).items[0].state, "uncertain");
+    evidence = { state: "absent" };
+    assertEquals(await check(), evidence);
+    const [row] = outbox.frame(sessionID).items;
+    assertEquals([row.state, row.recoverDraft, row.notConfirmed], [
+      "rejected",
+      true,
+      undefined,
+    ]);
+    assertEquals(row.parts, parts);
+    assertEquals(await check(), evidence);
+    assertEquals(reads, [[sessionID, messageID], [sessionID, messageID], [
+      sessionID,
+      messageID,
+    ]]);
+    assertEquals(await rpc.prepare("session.outbox.retry", target).run(), {
+      queued: false,
+    });
+    assertEquals(await rpc.prepare("session.outbox.recall", target).run(), {
+      recalled: true,
+    });
+    assertEquals(store.status(sessionID, messageID)?.state, "recalled");
+    assertEquals(mutations, 0);
   } finally {
     outbox.close();
     db.close();

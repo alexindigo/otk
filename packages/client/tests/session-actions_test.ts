@@ -3,6 +3,7 @@ import { assertEquals, assertMatch, assertRejects } from "@std/assert";
 import * as client from "@otk/client";
 import { entityKey, type PromptPart } from "@otk/protocol";
 import { createPromptRecords } from "../prompt-record.ts";
+import { createTranscripts } from "../transcripts.ts";
 import { emptyDraft } from "../drafts.ts";
 import {
   shellEntry,
@@ -10,6 +11,51 @@ import {
   shellInfo,
   shellTask,
 } from "./shell-fixture.ts";
+
+Deno.test("a synchronous prompt write failure prevents enqueue and retains the same draft", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const content = { ...emptyDraft(), input: "Keep the unsaved text" };
+  const key = "local/selected";
+  let writes = 0;
+  const prompts = createPromptRecords({
+    save() {
+      writes++;
+      throw new DOMException("Blocked", "QuotaExceededError");
+    },
+    publish() {},
+  });
+  prompts.updateDraft(key, content, true);
+  const original = prompts.draft(key)!;
+  f.entries("local", [shellEntry("selected")]);
+  const actions = client.createSessionActions({ ...f, prompts });
+  try {
+    const result = await actions.prompt(
+      [{ kind: "text", text: content.input }],
+      {},
+      {
+        draft: content,
+        promptID: original.messageID,
+        take() {
+          throw new Error("Cannot move input without a write");
+        },
+      },
+      "queue",
+      target,
+    );
+    assertEquals(result.kind, "refused");
+    assertEquals(writes, 1);
+    assertEquals(prompts.draft(key), original);
+    assertEquals(prompts.bubbles(key), []);
+    assertEquals(
+      f.calls.filter(([, method]) => method === "session.outbox.enqueue"),
+      [],
+    );
+  } finally {
+    actions.dispose();
+    f.resources.stop();
+  }
+});
 
 Deno.test("D117: Send again follows exact absent status and preserves the original ID", async () => {
   const f = shellFixture();
@@ -51,6 +97,61 @@ Deno.test("D117: Send again follows exact absent status and preserves the origin
     assertEquals(prompts.get(messageID), undefined);
   } finally {
     actions.dispose();
+    f.resources.stop();
+  }
+});
+
+Deno.test("D117: a forwarded status drops browser custody, not the restored projection", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const messageID = "msg_12345678901234567890";
+  const original = {
+    messageID,
+    session: "local/selected",
+    phase: "sending" as const,
+    content: { ...emptyDraft(), input: "Already delivered" },
+  };
+  let saved = [messageID];
+  const prompts = createPromptRecords({
+    save(rows) {
+      saved = rows.map((row) => row.messageID);
+    },
+    publish() {},
+  });
+  prompts.restore([original]);
+  f.entries("local", [shellEntry("selected")]);
+  const transcripts = createTranscripts({
+    connection: (id) => f.resources.sidecars.connection(id),
+    entry: (server, id) => f.resources.entry(server, id),
+  });
+  const actions = client.createSessionActions({
+    ...f,
+    session: { ...f.session, transcripts },
+    prompts,
+  });
+  f.reply((_server, method, params) => {
+    assertEquals(method, "session.outbox.status");
+    assertEquals(params, { sessionID: target.sessionID, messageID });
+    return Promise.resolve({ state: "forwarded" });
+  });
+  try {
+    await actions.restorePrompt(target, original);
+    const projection = transcripts.get(target)!.projection;
+    const entry = projection.entry(messageID)?.send;
+    assertEquals(entry?.message.id, messageID);
+    assertEquals(entry?.phase, "pending");
+    assertEquals(actions.delivery(target).presentation(messageID), undefined);
+    assertEquals(saved, []);
+    assertEquals(prompts.get(messageID), undefined);
+    assertEquals(
+      f.calls.filter(([, method]) => method === "session.outbox.enqueue"),
+      [],
+    );
+    projection.reconcile([entry!.message]);
+    assertEquals(projection.entry(messageID)?.send?.phase, "committed");
+  } finally {
+    actions.dispose();
+    transcripts.stop();
     f.resources.stop();
   }
 });

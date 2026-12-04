@@ -1497,6 +1497,19 @@ export default function Shell(
                                           retained={guard.retained()}
                                           draft={draft()}
                                           recoveries={deletedRecoveries(target)}
+                                          recoveryPending={deletedRecoveries(
+                                              target,
+                                            )
+                                              .some((row) =>
+                                                row.id ===
+                                                  navigation.state
+                                                    .recoveringPrompt
+                                              )
+                                            ? {
+                                              cancel: navigation
+                                                .cancelDeletedRecovery,
+                                            }
+                                            : undefined}
                                           draftNotice={draft().input ||
                                               draft().chips.length ||
                                               draft().editor

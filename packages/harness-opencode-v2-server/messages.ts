@@ -3,6 +3,7 @@ import {
   errorTag,
   type OpenCodeClient,
   type V2Client,
+  V2HttpFailure,
   V2MissingSession,
 } from "./client.ts";
 import {
@@ -191,6 +192,20 @@ type InboxRead =
     items: Awaited<ReturnType<OpenCodeClient["session"]["inbox"]["list"]>>;
   }
   | { state: "unsupported"; diagnosticID: string };
+type ExactMessage =
+  | { state: "available"; message: NativeMessage }
+  | { state: "absent" };
+
+function exactMissingMessage(cause: unknown, sessionID: string, id: string) {
+  const http = cause instanceof OperationFailure ? cause.cause : undefined;
+  if (
+    !(http instanceof V2HttpFailure) || http.status !== 404 ||
+    http._tag !== "MessageNotFoundError"
+  ) return false;
+  const body = http.cause as { sessionID?: string; messageID?: string };
+  return body.sessionID === sessionID && body.messageID === id;
+}
+
 /** One bounded native collection reader. Cursor requests NEVER include order. */
 export class Messages {
   /** Capability absence belongs to one endpoint generation, not one page. */
@@ -321,6 +336,24 @@ export class Messages {
         }),
       signal,
     );
+  }
+  async exact(
+    id: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<ExactMessage> {
+    try {
+      return {
+        state: "available",
+        message: await this.get(id, messageID, signal),
+      };
+    } catch (cause) {
+      signal.throwIfAborted();
+      if (exactMissingMessage(cause, ids.decode(id), messageID)) {
+        return { state: "absent" };
+      }
+      throw cause;
+    }
   }
   async imageMessage(
     id: string,

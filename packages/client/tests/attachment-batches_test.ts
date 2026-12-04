@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
-import { prepareAttachments } from "../attachment-batches.ts";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  prepareAttachments,
+  validateAttachmentBatch,
+} from "../attachment-batches.ts";
 import type { PromptPart } from "@otk/protocol";
 const history = (partID: string, sidecarID?: string): PromptPart => ({
   kind: "file",
@@ -11,6 +14,22 @@ const history = (partID: string, sidecarID?: string): PromptPart => ({
   messageID: "m",
   partID,
   sidecarID,
+});
+Deno.test("ready uploads are checked synchronously as one batch before Send", () => {
+  const file = {
+    kind: "file",
+    source: "upload",
+    name: "file.txt",
+    mime: "text/plain",
+    dataBase64: "YWJj",
+  } as const;
+  const policy = { maxrefs: 2, maxbytes: 4 };
+  assertEquals(validateAttachmentBatch([file], policy), [file]);
+  assertThrows(
+    () => validateAttachmentBatch([file, file], policy),
+    Error,
+    "Combined attachments",
+  );
 });
 Deno.test("attachment preparation batches and deduplicates by original server with exact order", async () => {
   const calls: unknown[] = [];

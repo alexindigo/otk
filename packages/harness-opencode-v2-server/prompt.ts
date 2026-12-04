@@ -8,6 +8,7 @@ import {
   type OperationContext,
   OperationFailure,
   type PromptCapability,
+  type PromptEvidence,
   type PromptInput,
   type PromptPart,
   type PromptReceipt,
@@ -249,18 +250,49 @@ export class V2Prompt implements PromptCapability {
     messageID: string,
     signal: AbortSignal,
   ): Promise<PromptReceipt | undefined> {
+    const evidence = await this.checkSubmission(sessionID, messageID, signal);
+    if (evidence.state === "present") return evidence.receipt;
+  }
+  async checkSubmission(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptEvidence> {
+    try {
+      return await this.client().observeAfterEffects(
+        ids.decode(sessionID),
+        signal,
+        (current) => this.#readSubmission(sessionID, messageID, current),
+      );
+    } catch {
+      signal.throwIfAborted();
+      return { state: "unavailable" };
+    }
+  }
+  async #readSubmission(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<PromptEvidence> {
     // An inbox item can become a history row, so read the inbox first.
-    const inbox = await this.reader.inbox(sessionID, signal);
+    const inbox = await this.reader.inbox(sessionID, signal).catch(() => {
+      signal.throwIfAborted();
+      return { state: "unavailable" as const };
+    });
     if (
       inbox.state === "available" &&
-      inbox.items.some((row) => row.id === messageID)
+      inbox.items.some((row) => row.id === messageID && row.type === "user")
     ) {
-      return { messageID, state: "queued" };
+      return { state: "present", receipt: { messageID, state: "queued" } };
     }
-    const row = await this.reader.get(sessionID, messageID, signal);
-    if (row.type === "user" && row.id === messageID) {
-      return { messageID, state: "started" };
+    const history = await this.reader.exact(sessionID, messageID, signal);
+    if (history.state === "available") {
+      const row = history.message;
+      return row.type === "user" && row.id === messageID
+        ? { state: "present", receipt: { messageID, state: "started" } }
+        : { state: "unavailable" };
     }
+    return { state: inbox.state === "available" ? "absent" : inbox.state };
   }
   #tails = new Map<string, Promise<void>>();
   constructor(
@@ -420,15 +452,16 @@ export class V2Prompt implements PromptCapability {
           return { state: "unconfirmed" };
         }
       }
-      try {
-        await this.reader.get(id, messageID, signal);
-        return { state: "started" };
-      } catch (error) {
-        if (
-          !(error instanceof OperationFailure) || error.facts?.status !== 404
-        ) throw error;
+      const history = await this.reader.exact(id, messageID, signal);
+      if (history.state === "absent") {
         return { state: held ? "withdrawn" : "absent" };
       }
+      return {
+        state:
+          history.message.type === "user" && history.message.id === messageID
+            ? "started"
+            : "unconfirmed",
+      };
     }, operation);
   }
   async stop(): Promise<void> {

@@ -169,6 +169,16 @@ function latestRunStatus(statuses: Iterable<RunStatus>): RunStatus | undefined {
   return latest;
 }
 const dictionary = <T>(): Record<string, T> => Object.create(null);
+/** V1 can publish the header before the native parts that prove a prompt.
+ * It is an activity record for an unknown ID, but cannot reclassify the same
+ * unresolved prompt as an activity group while its native body is arriving. */
+function isIncompletePromptHeader(
+  message: Message,
+  send: PendingSend | undefined,
+): boolean {
+  return message.role === "context" && send?.phase !== "committed" &&
+    send?.message.sessionID === message.sessionID;
+}
 const sameJSON = (a: Message | Part, b: Message | Part): boolean =>
   a === b || canonicalRequest(JSON.parse(JSON.stringify(a))) ===
     canonicalRequest(JSON.parse(JSON.stringify(b)));
@@ -752,9 +762,10 @@ export function createTranscriptProjection(): TranscriptProjection {
     preservePartIndex = false,
     evidence?: "message" | "part",
   ) => {
+    const send = sends.get(message.id);
+    if (isIncompletePromptHeader(message, send)) return;
     const promoted = evidence === "message" &&
       provisional.delete(message.id);
-    const send = sends.get(message.id);
     if (send && evidence && message.role === "user") {
       if (send.phase !== "committed") {
         sends.set(message.id, {

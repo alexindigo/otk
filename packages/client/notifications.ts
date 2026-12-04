@@ -42,6 +42,8 @@ export interface Note {
   readonly location?: NotificationLocation;
   readonly title: string;
   readonly body?: string;
+  /** The linked record, not this notification, supplies disclosure. */
+  readonly referenceOnly?: boolean;
   readonly context?: RequestAgeText;
   /** Native request identity, distinct from the replaceable root note ID. */
   readonly dismissalKey?: string;

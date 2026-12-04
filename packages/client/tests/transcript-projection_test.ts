@@ -120,6 +120,34 @@ Deno.test("cold local input keeps FIFO order after native history arrives", () =
   }
 });
 
+Deno.test("an incomplete native header does not rekey an unresolved exact prompt into an activity group", () => {
+  for (const read of ["live", "page", "reset"] as const) {
+    const projection = createTranscriptProjection();
+    const prompt = pendingMessage("prompt", "tstv1-s", [{
+      kind: "text",
+      text: "Preserve me",
+    }]);
+    projection.send({
+      intent: { clientID: "outbox", key: "original" },
+      message: prompt,
+      phase: "pending",
+    });
+    const { id, sessionID, time } = prompt;
+    const header: Message = { id, sessionID, time, role: "context", parts: [] };
+    if (read === "live") {
+      projection.apply({ op: "message.upsert", message: header });
+    }
+    if (read === "page") projection.reconcile([header]);
+    if (read === "reset") projection.reset([header]);
+    assertEquals(projection.state.records.keys, ["original"]);
+    assertEquals(projection.entry(id)?.message.role, "user");
+    assertEquals(projection.entry(id)?.send?.phase, "pending");
+    projection.apply({ op: "message.upsert", message: prompt });
+    assertEquals(projection.state.records.keys, ["original"]);
+    assertEquals(projection.entry(id)?.send?.phase, "committed");
+  }
+});
+
 Deno.test("reconcile keeps absent and equal rows while updating only changed bodies", () => {
   const p = createTranscriptProjection();
   const held = step("held", "old", 1);

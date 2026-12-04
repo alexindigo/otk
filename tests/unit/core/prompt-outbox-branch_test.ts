@@ -2,9 +2,16 @@
 import { assertEquals, assertNotEquals, assertRejects } from "@std/assert";
 import { createBranchCaptureFlights } from "../../../core/features/saved-branches.ts";
 import {
+  assertPromptBranchCurrent,
   decidePromptBranch,
+  promptBranchChanged,
+  sameBranchAdmission,
 } from "../../../core/features/prompt-outbox-branch.ts";
-import { type ContentSession, promptBranchBoundary } from "@otk/protocol";
+import {
+  type ContentSession,
+  OperationFailure,
+  promptBranchBoundary,
+} from "@otk/protocol";
 
 Deno.test("the outbox can join admitted captures only for its saved branch scope and boundary", async () => {
   const owner = { principal: "owner", profile: "profile" };
@@ -57,10 +64,20 @@ function session(boundaryID = "old", updated = 100): ContentSession {
   };
 }
 
+const fresh = { blockedBoundary: null, consentBoundary: null };
+
+function unavailable(): Promise<boolean> {
+  return Promise.resolve(false);
+}
+
+function forbiddenPreservation(): never {
+  throw new Error("A held prompt must wait for explicit consent");
+}
+
 Deno.test("outbox checks the exact staged branch, not the browser hint, after admission", async () => {
   const current = session();
   const checked: string[] = [];
-  const verdict = await decidePromptBranch(current, null, (revert) => {
+  const verdict = await decidePromptBranch(current, fresh, (revert) => {
     checked.push(revert.boundaryID);
     return Promise.resolve(true);
   });
@@ -68,34 +85,129 @@ Deno.test("outbox checks the exact staged branch, not the browser hint, after ad
   assertEquals(checked, ["old"]);
 });
 
-Deno.test("outbox retains the prompt without forwarding on failure and binds consent to the exact native stage", async () => {
+Deno.test("a failed copy stays held until explicit consent to the exact stage", async () => {
   const current = session();
   const old = promptBranchBoundary(current)!;
-  const unavailable = () => Promise.resolve(false);
-  assertEquals(await decidePromptBranch(current, null, unavailable), {
-    kind: "needs-consent",
-    boundary: old,
-  });
-  assertEquals(await decidePromptBranch(current, old, unavailable), {
-    kind: "forward",
-  });
-  const restaged = session("old", 200);
-  assertNotEquals(promptBranchBoundary(restaged), old);
-  assertEquals(await decidePromptBranch(restaged, old, unavailable), {
-    kind: "needs-consent",
-    boundary: promptBranchBoundary(restaged)!,
-  });
-  const next = session("next");
-  assertEquals(await decidePromptBranch(next, old, unavailable), {
-    kind: "needs-consent",
-    boundary: promptBranchBoundary(next)!,
-  });
+  const hold = { kind: "needs-consent", boundary: old } as const;
+  assertEquals(await decidePromptBranch(current, fresh, unavailable), hold);
   assertEquals(
     await decidePromptBranch(
-      { ...current, revert: undefined },
-      old,
-      unavailable,
+      current,
+      { ...fresh, blockedBoundary: old },
+      forbiddenPreservation,
+    ),
+    hold,
+  );
+  assertEquals(
+    await decidePromptBranch(
+      current,
+      { ...fresh, consentBoundary: old },
+      forbiddenPreservation,
     ),
     { kind: "forward" },
+  );
+});
+
+Deno.test("Restore does not release a held or consented prompt onto the live branch", async () => {
+  const current = session();
+  const old = promptBranchBoundary(current)!;
+  const restored = { ...current, revert: undefined };
+  for (
+    const authority of [
+      { ...fresh, blockedBoundary: old },
+      { ...fresh, consentBoundary: old },
+    ]
+  ) {
+    assertEquals(
+      await decidePromptBranch(restored, authority, forbiddenPreservation),
+      { kind: "retired" },
+    );
+  }
+  assertEquals(
+    await decidePromptBranch(restored, fresh, forbiddenPreservation),
+    { kind: "forward" },
+  );
+});
+
+Deno.test("restaging requires its own explicit consent, even for the same tail", async () => {
+  const old = promptBranchBoundary(session())!;
+  const restaged = session("old", 200);
+  const boundary = promptBranchBoundary(restaged)!;
+  assertNotEquals(boundary, old);
+  for (
+    const authority of [
+      { ...fresh, blockedBoundary: old },
+      { ...fresh, consentBoundary: old },
+    ]
+  ) {
+    assertEquals(
+      await decidePromptBranch(restaged, authority, forbiddenPreservation),
+      { kind: "needs-consent", boundary },
+    );
+  }
+  assertEquals(
+    await decidePromptBranch(
+      restaged,
+      { ...fresh, consentBoundary: boundary },
+      forbiddenPreservation,
+    ),
+    { kind: "forward" },
+  );
+});
+
+Deno.test("the pre-POST fence cannot turn outstanding consent into a fresh Send", async () => {
+  const current = session();
+  const old = promptBranchBoundary(current)!;
+  const authority = { ...fresh, consentBoundary: old };
+  const signal = new AbortController().signal;
+  const restored = { ...current, revert: undefined };
+  const restaged = session("next");
+  await assertPromptBranchCurrent(old, () => Promise.resolve(current), signal);
+  for (const changed of [restored, restaged]) {
+    const failure = await assertRejects(
+      () =>
+        assertPromptBranchCurrent(old, () => Promise.resolve(changed), signal),
+      OperationFailure,
+    );
+    assertEquals(failure.code, promptBranchChanged);
+  }
+  assertEquals(
+    await decidePromptBranch(restored, authority, forbiddenPreservation),
+    { kind: "retired" },
+  );
+  assertEquals(
+    await decidePromptBranch(restaged, authority, forbiddenPreservation),
+    { kind: "needs-consent", boundary: promptBranchBoundary(restaged)! },
+  );
+});
+
+Deno.test("a branch check cannot apply after recall or a concurrent consent transition", () => {
+  const row = {
+    fingerprint: "original",
+    state: "needs-consent" as const,
+    blockedBoundary: promptBranchBoundary(session()),
+    consentBoundary: null,
+  };
+  assertEquals(sameBranchAdmission(row, { ...row }), true);
+  assertEquals(sameBranchAdmission(row, undefined), false);
+  assertEquals(
+    sameBranchAdmission(row, { ...row, fingerprint: "after recall" }),
+    false,
+  );
+  assertEquals(
+    sameBranchAdmission(row, {
+      ...row,
+      state: "queued",
+      blockedBoundary: null,
+      consentBoundary: row.blockedBoundary,
+    }),
+    false,
+  );
+  assertEquals(
+    sameBranchAdmission(row, {
+      ...row,
+      blockedBoundary: promptBranchBoundary(session("old", 200)),
+    }),
+    false,
   );
 });

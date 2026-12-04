@@ -18,8 +18,11 @@ import type { ReloadFile, ReloadFiles } from "./reload.ts";
 import { failureValue } from "./failure-features.ts";
 import { RequestFailure } from "./failures.ts";
 import { sessionKey } from "./index.ts";
+import { recalledChip } from "./draft-content.ts";
 import {
   createPromptRecords,
+  type LocalPromptRecord,
+  promptPartition,
   type PromptRecord,
   promptRecordInputs,
 } from "./prompt-record.ts";
@@ -40,7 +43,11 @@ export interface DraftSendCapture {
 export interface DraftRecovery {
   readonly id: string;
   readonly kind: "uncertain" | "recoverable";
-  readonly cause?: "withdrawn" | "stop-unconfirmed" | "deleted-close";
+  readonly cause?:
+    | "withdrawn"
+    | "stop-unconfirmed"
+    | "deleted-close"
+    | "not-sent";
   readonly draft: Draft;
   run(): void;
   discard(): void;
@@ -193,6 +200,7 @@ export interface Drafts {
   readonly reloadFiles?: ReloadFiles;
   readonly prompts?: ReturnType<typeof createPromptRecords>;
   readonly promptReload?: import("./reload.ts").ReloadOwner;
+  deletedPrompts(key: string): LocalPromptRecord[];
   get(key: string): Draft;
   /** Invocation-current, non-creating read without framework publication tracking. */
   current(key: string): Draft;
@@ -258,7 +266,9 @@ export function createDrafts(
   const store = factory({ revision: 0 });
   const prompts = attachments?.savePrompts && createPromptRecords({
     save(records) {
-      syncFiles(records);
+      // New references must be available to the encoder, but files reachable
+      // from the last checkpoint remain live until the write succeeds.
+      syncFiles(records, false);
       attachments.savePrompts!(records);
     },
     publish: publishPrompts,
@@ -281,8 +291,9 @@ export function createDrafts(
       },
       set draft(next) {
         if (prompts && next.mode === "normal") {
-          fallback = clearDraft(next);
-          prompts.updateDraft(key, next, draftHasInput(next) || !!next.editor);
+          const retain = draftHasInput(next);
+          fallback = retain ? clearDraft(next) : next;
+          prompts.updateDraft(key, next, retain);
         } else {
           fallback = next;
           prompts?.updateDraft(key, next, false);
@@ -366,6 +377,7 @@ export function createDrafts(
   });
   function syncFiles(
     next = prompts?.snapshot() as readonly PromptRecord[] | undefined,
+    prune = true,
   ) {
     if (!database || restoringFiles) return;
     const live = new Set<string>();
@@ -376,10 +388,7 @@ export function createDrafts(
           p.kind !== "file" || p.source !== "upload" || chip.pending ||
           chip.error || typeof p.dataBase64 !== "string"
         ) continue;
-        let file = [...files.values()].find(({ ref, bytes }) =>
-          ref.draft === key && bytes === p.dataBase64 && ref.name === p.name &&
-          ref.mime === p.mime
-        );
+        let file = storedFile(p);
         if (!file) {
           const attachment = files.has(draftAttachmentKey(key, chip.id))
             ? randomID()
@@ -406,13 +415,16 @@ export function createDrafts(
       }
     };
     for (const [key, owner] of values) {
-      retain(key, owner.draft);
+      // The DraftOwner getter projects the canonical prompt; it is not a
+      // second upload owner under the composer's current session key.
+      if (!prompts?.draft(key)) retain(key, owner.draft);
       for (const { saved } of owner.captures.values()) retain(key, saved.draft);
       retain(key, reverts.before(key));
     }
     for (const row of next ?? []) {
-      if (row.phase !== "merged") retain(row.session, row.content);
+      if (row.phase !== "merged") retain(promptPartition(row), row.content);
     }
+    if (!prune) return;
     for (const [id, file] of files) {
       if (live.has(id)) continue;
       files.delete(id);
@@ -421,12 +433,18 @@ export function createDrafts(
       );
     }
   }
+  // Keep exactly the same handle alive that the reload encoder will use.
+  function storedFile(
+    part: { name: string; mime: string; dataBase64: string },
+  ) {
+    return [...files.values()].find(({ ref, bytes }) =>
+      ref.name === part.name && ref.mime === part.mime &&
+      bytes === part.dataBase64
+    );
+  }
   const reloadFiles: ReloadFiles | undefined = database && {
     lookup(part) {
-      const file = [...files.values()].find(({ ref, bytes }) =>
-        ref.name === part.name && ref.mime === part.mime &&
-        bytes === part.dataBase64
-      );
+      const file = storedFile(part);
       if (file) return file.ref;
       // Projections can outlive the draft (e.g. after the native start receipt).
       // Their local preview is optional and cannot become another byte owner.
@@ -492,6 +510,11 @@ export function createDrafts(
         const recovered = value.saved.draft;
         if (!offered() || !recovered) return;
         if (kind === "uncertain") return value.check?.();
+        if (cause === "not-sent") {
+          owner.captures.delete(id);
+          writer(key)((current) => mergeRecalledDraft(current, recovered));
+          return;
+        }
         if (cause === "deleted-close") {
           const current = owner.draft;
           const reading = rotateWriter(owner);
@@ -544,6 +567,8 @@ export function createDrafts(
       if (outcome.kind === "started") {
         owner.captures.delete(id);
         changed();
+      } else if (outcome.kind === "failed" && outcome.verifiedAbsent) {
+        offer(key, owner, id, value, "recoverable", "not-sent");
       } else if (outcome.kind === "unconfirmed" && outcome.stop) {
         offer(key, owner, id, value, "recoverable", "stop-unconfirmed");
       } else if (outcome.kind === "withdrawn" && outcome.recall) {
@@ -594,6 +619,10 @@ export function createDrafts(
   return {
     reloadFiles,
     prompts,
+    deletedPrompts(key) {
+      void store.state.revision;
+      return prompts?.deletedPrompts(key) ?? [];
+    },
     promptReload: prompts && {
       snapshot: prompts.snapshot,
       restore(value) {
@@ -860,25 +889,17 @@ function recalledPromptDraft(
     variant: first.variant,
   };
   for (const [index, prompt] of prompts.entries()) {
-    if (
-      index && draft.input &&
-      prompt.parts.some((part) =>
-        part.kind === "text" && !!part.text || part.mention
-      )
-    ) draft.input += "\n\n";
+    const text = prompt.parts.flatMap((part) =>
+      part.kind === "text" ? [part.text] : []
+    ).join("");
+    if (index && draft.input && text) draft.input += "\n\n";
+    const offset = draft.input.length;
+    draft.input += text;
     for (const part of prompt.parts) {
-      if (part.kind === "text") draft.input += part.text;
-      else {
-        const start = part.mention ? draft.input.length : undefined;
-        if (part.mention) draft.input += part.mention.text;
-        const label = part.kind === "file" && part.source === "path"
-          ? part.label ?? part.path
-          : part.name;
+      if (part.kind !== "text") {
+        const chip = recalledChip(part, text, offset);
         draft.chips.push({
-          id: randomID(),
-          label,
-          part,
-          ...(start !== undefined ? { start, end: draft.input.length } : {}),
+          ...chip,
           ...(part.kind === "file" && part.source === "path" &&
               missing.has(part.path)
             ? {
@@ -887,7 +908,9 @@ function recalledPromptDraft(
                   code: "attachment.unavailable",
                   diagnosticID: randomID(),
                   retry: "new-intent",
-                  facts: { reason: `Attach ${label} again before sending.` },
+                  facts: {
+                    reason: `Attach ${chip.label} again before sending.`,
+                  },
                 }),
               ),
             }

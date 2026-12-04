@@ -6,6 +6,20 @@ import { serialize } from "../draft-content.ts";
 import { prepareAttachments } from "../attachment-batches.ts";
 import type { SendOutcome } from "../send-outcome.ts";
 
+Deno.test("a command refusal can restore its input using the empty draft identity it installed", () => {
+  const drafts = createDrafts(createState, {
+    scope: "empty-command-draft",
+    unavailable() {},
+    savePrompts() {},
+  });
+  const write = drafts.writer("session");
+  const original = write({ ...emptyDraft(), input: "/export" });
+  const prepared = write(emptyDraft());
+  assertStrictEquals(drafts.current("session"), prepared);
+  write((current) => current === prepared ? original : current);
+  assertStrictEquals(drafts.current("session"), original);
+});
+
 Deno.test("committed custody survives until withdrawn or started", () => {
   const drafts = createDrafts();
   const write = drafts.writer("session");

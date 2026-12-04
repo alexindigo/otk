@@ -59,6 +59,11 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     pending: "Checking prompt custody",
     presentation: "feature-owned",
   },
+  "session.outbox.check": {
+    kind: "read",
+    pending: "Checking send",
+    presentation: "feature-owned",
+  },
   "session.outbox.consent": {
     kind: "mutation",
     pending: "Confirming Send anyway",
@@ -233,6 +238,10 @@ export interface PromptReceipt {
   /** Effective native delivery, after any native prompt hook. */
   delivery?: PromptDelivery;
 }
+/** Evidence for one exact session/message pair, never a send instruction. */
+export type PromptEvidence =
+  | { state: "present"; receipt: PromptReceipt }
+  | { state: "absent" | "unsupported" | "unavailable" };
 export interface WithdrawReceipt {
   state: "withdrawn" | "started" | "absent" | "unconfirmed";
 }
@@ -375,6 +384,10 @@ export interface RpcMethods
   "session.outbox.status": {
     params: import("./prompt-outbox.ts").OutboxID;
     result: import("./prompt-outbox.ts").OutboxStatus | null;
+  };
+  "session.outbox.check": {
+    params: import("./prompt-outbox.ts").OutboxID;
+    result: PromptEvidence;
   };
   "session.outbox.consent": {
     params: import("./prompt-outbox.ts").OutboxID & { boundary: string };

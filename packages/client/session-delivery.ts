@@ -3,6 +3,7 @@ import {
   type OutboxItem,
   type OutboxWriteReceipt,
   type PromptDelivery,
+  type PromptEvidence,
   type PromptInput,
   type PublicFailure,
   randomID,
@@ -68,6 +69,7 @@ export type SubmissionResult = SubmissionReceipt | {
 } | null;
 type Action = (dispatch: SendDispatch) => Promise<SubmissionResult>;
 const waitForIdle = Symbol("wait for native idle");
+const absentFailure = "send.native-absent";
 export interface QueueAdmission {
   readonly server?: true;
   readonly prompt: PromptInput;
@@ -109,6 +111,7 @@ interface Record extends SavedSend {
   timer?: unknown;
   untrack?: () => void;
   check?: Promise<void>;
+  exactCheck?: Promise<void>;
   withdrawal?: Promise<Withdrawal>;
   busyWitness?: boolean;
   nativeWait?: boolean;
@@ -125,6 +128,7 @@ type Withdrawal = {
 export interface SessionDelivery {
   localPrompt(row: LocalPromptRecord): void;
   clearLocalPrompt(messageID: string): void;
+  adoptOutboxItem(item: OutboxItem): void;
   outbox(
     items: readonly OutboxItem[],
     settled?: import("@otk/protocol").OutboxFrame["settled"],
@@ -144,7 +148,9 @@ export interface SessionDelivery {
     queue?: QueueAdmission,
   ): Promise<SendOutcome>;
   presentation(messageID: string): SendPresentation | undefined;
+  checkSend(messageID: string): Promise<void>;
   ownsFailure(diagnosticID: string): boolean;
+  submitted(messageID: string): boolean;
   resume(
     saved: PendingSend | { messageID: string },
     result?: Promise<SubmissionReceipt | null>,
@@ -169,6 +175,7 @@ export function createSessionDelivery(input: {
   title(): string | undefined;
   transcript(): TranscriptOwner | undefined;
   withdraw?(messageID: string): Promise<WithdrawReceipt>;
+  checkSubmission?(messageID: string): Promise<PromptEvidence>;
   recallOutbox?(messageID: string): Promise<boolean>;
   retryOutbox?(messageID: string): Promise<boolean>;
   consentOutbox?(messageID: string, boundary: string): Promise<boolean>;
@@ -237,6 +244,22 @@ export function createSessionDelivery(input: {
     }
     changed();
   }
+  function projectOutboxItem(item: OutboxItem): void {
+    serverRows.set(item.messageID, item);
+    if (!transcript?.projection.committed(item.messageID)) {
+      transcript?.send?.(serverEntry(item));
+    }
+  }
+  function adoptOutboxItem(item: OutboxItem): void {
+    bind();
+    // A subscribed row or committed message is already driving the bubble.
+    if (
+      serverRows.has(item.messageID) ||
+      transcript?.projection.committed(item.messageID)
+    ) return;
+    projectOutboxItem(item);
+    changed();
+  }
   const disconnectObservation = (record: Record) => {
     if (record.timer !== undefined) clock.clear(record.timer);
     record.timer = undefined;
@@ -299,7 +322,8 @@ export function createSessionDelivery(input: {
     }
     const shown = presentFailure(record.failure, { surface: "notification" });
     const recovery = record.custody?.recovery?.();
-    const dismiss = record.failure.code === "send.not-submitted"
+    const dismiss = record.failure.code === "send.not-submitted" ||
+        record.failure.code === absentFailure
       ? () => retireFailure(record)
       : undefined;
     const recover = (run: () => void) => () => {
@@ -311,7 +335,7 @@ export function createSessionDelivery(input: {
       }
     };
     const action = record.phase === "unconfirmed" && !record.stopUnconfirmed
-      ? { label: "Check send", run: () => check(record) }
+      ? { label: "Check send", run: () => checkExact(record) }
       : recovery
       ? {
         label: "Recover draft",
@@ -336,15 +360,23 @@ export function createSessionDelivery(input: {
       dismiss: value.dismiss,
     };
     return input.reportOperation(
-      value.failure?.value.code === "send.not-submitted"
-        ? operationNotice("warning", "Prompt not sent", {
-          ...options,
-          cause: value,
-        })
+      value.failure?.value.code === "send.not-submitted" ||
+        value.failure?.value.code === absentFailure
+        ? operationNotice(
+          "warning",
+          value.failure.value.code === absentFailure
+            ? "Not sent"
+            : "Prompt not sent",
+          {
+            ...options,
+            cause: value,
+          },
+        )
         : operationFailure(value, options),
     );
   };
   const publishFailure = (record: Record) => {
+    if (record.failure?.code === absentFailure && record.entry) return;
     const value = feedback(record);
     if (value) {
       record.retractFailure = notifyFailure(record.id, value) ||
@@ -372,6 +404,73 @@ export function createSessionDelivery(input: {
     record.check = work;
     return work;
   };
+  function checkExact(record: Record): Promise<void> {
+    if (!current(record) || record.phase !== "unconfirmed") {
+      return Promise.resolve();
+    }
+    const id = record.messageID, read = input.checkSubmission;
+    // Older commands and shells can have a proposed browser ID that the
+    // native operation never used. Only a normal prompt checkpoint binds it.
+    if (
+      !id || !read || !record.forwarded || record.awaitingOutbox ||
+      record.prompt?.mode !== "normal"
+    ) {
+      return check(record);
+    }
+    if (record.exactCheck) return record.exactCheck;
+    const work = (async () => {
+      // The timeout notice can precede the end of the original exchange.
+      // Only its settled exact identity may prove negative delivery.
+      await record.exchange.promise;
+      if (
+        !current(record) || record.phase !== "unconfirmed" || record.withdrawal
+      ) return;
+      const evidence = await read(id);
+      if (
+        !current(record) || record.phase !== "unconfirmed" || record.withdrawal
+      ) return;
+      applyExactEvidence(record, id, evidence);
+    })().catch(() => {}).finally(() => {
+      if (record.exactCheck === work) record.exactCheck = undefined;
+    });
+    record.exactCheck = work;
+    // Retain V1's positive transcript observation if exact absence is unsupported.
+    void check(record);
+    return work;
+  }
+  function applyExactEvidence(
+    record: Record,
+    id: string,
+    evidence: PromptEvidence,
+  ) {
+    if (evidence.state === "absent") {
+      const reason = "The prompt was not found in the native session.";
+      clearNotice(record);
+      fail(record, {
+        kind: "failed",
+        certainty: "definite",
+        verifiedAbsent: true,
+        reason,
+        failure: sendFailure(record, absentFailure, reason),
+      });
+    } else if (
+      evidence.state === "present" && evidence.receipt.messageID === id
+    ) {
+      if (evidence.receipt.state === "queued") {
+        clearNotice(record);
+        admitQueue(record, evidence.receipt.delivery);
+      } else if (evidence.receipt.state === "started") {
+        disconnectObservation(record);
+        clearNotice(record);
+        record.phase = "started";
+        const outcome = { kind: "started", messageID: id } as const;
+        record.custody?.outcome(outcome);
+        record.done.resolve(outcome);
+        changed();
+        inspect();
+      }
+    }
+  }
   const fail = (
     record: Record,
     value: Extract<
@@ -465,6 +564,15 @@ export function createSessionDelivery(input: {
     record.done.resolve({ kind: "accepted", messageID: record.messageID });
     changed();
   };
+  function settleStarted(record: Record, messageID: string) {
+    record.phase = "started";
+    disconnectObservation(record);
+    clearNotice(record);
+    if (record.withdrawal) input.notice?.(`${record.id}/recall`);
+    const outcome = { kind: "started", messageID } as const;
+    record.custody?.outcome(outcome);
+    record.done.resolve(outcome);
+  }
   const confirm = (record: Record, message: UserMessage) => {
     if (message.inbox) {
       admitQueue(record, message.inbox.delivery);
@@ -555,7 +663,8 @@ export function createSessionDelivery(input: {
         transcript?.projection.finished(record.messageID) === true);
   };
   const blocks = (record: Record) =>
-    !terminal(record) && (record.phase !== "started" || !settledTurn(record));
+    !terminal(record) && record.phase !== "unconfirmed" &&
+    (record.phase !== "started" || !settledTurn(record));
   const eligibility = (record: Record): ReturnType<QueueAdmission["ready"]> => {
     if (record.awaitingOutbox) return "runnable";
     const ready = record.queue?.ready() ?? "runnable";
@@ -567,10 +676,7 @@ export function createSessionDelivery(input: {
       if (previous === record) break;
       if (!blocks(previous)) continue;
       // Only the explicitly requested steer may join a forwarded turn.
-      if (
-        ready === "steer" && previous.forwarded &&
-        previous.phase !== "unconfirmed"
-      ) continue;
+      if (ready === "steer" && previous.forwarded) continue;
       return "wait";
     }
     return ready;
@@ -602,7 +708,7 @@ export function createSessionDelivery(input: {
     record.intent = intent ?? record.entry?.intent;
     record.custody?.admit?.(
       record.messageID,
-      () => void check(record),
+      () => void checkExact(record),
       record.intent,
     );
     record.taken = true;
@@ -696,15 +802,7 @@ export function createSessionDelivery(input: {
           return;
         }
         if (result?.state === "started" && record.messageID) {
-          const outcome = {
-            kind: "started",
-            messageID: record.messageID,
-          } as const;
-          disconnectObservation(record);
-          clearNotice(record);
-          record.phase = "started";
-          record.custody?.outcome(outcome);
-          record.done.resolve(outcome);
+          settleStarted(record, record.messageID);
           changed();
         } else if (
           result?.state === "queued" && result.messageID === record.messageID
@@ -792,9 +890,12 @@ export function createSessionDelivery(input: {
       let state: WithdrawReceipt["state"] = "absent";
       if (!recall && record.forwarded) {
         if (!record.nativeWait) await record.exchange.promise;
+        // A matching started receipt needs no native prompt row (e.g. shell).
         if (
           record.phase === "started" ||
-          transcript?.projection.startedExact(id)
+          transcript?.projection.startedExact(id) ||
+          (record.result?.state === "started" &&
+            record.result.messageID === record.messageID)
         ) state = "started";
         else if (
           record.result?.state === "unconfirmed" ||
@@ -806,7 +907,6 @@ export function createSessionDelivery(input: {
           } catch {
             state = "unconfirmed";
           }
-          if (state === "absent") state = "unconfirmed";
         }
       }
       let restored: boolean | void = undefined;
@@ -849,13 +949,7 @@ export function createSessionDelivery(input: {
         }
       } else if (state === "started") {
         // A cancel racing promotion cannot restore input or stop this reply.
-        record.phase = "started";
-        disconnectObservation(record);
-        clearNotice(record);
-        input.notice?.(`${record.id}/recall`);
-        const outcome = { kind: "started", messageID } as const;
-        record.custody?.outcome(outcome);
-        record.done.resolve(outcome);
+        settleStarted(record, messageID);
       } else {
         record.stopUnconfirmed = true;
         fail(record, {
@@ -1058,9 +1152,9 @@ export function createSessionDelivery(input: {
         };
       }
       if (row && !record?.awaitingOutbox) {
-        const recallable = row.state === "queued" || row.state === "rejected" ||
+        const recallable = row.state === "queued" ||
           row.notConfirmed;
-        const action = function (run: (messageID: string) => Promise<boolean>) {
+        const action = function (run: (messageID: string) => Promise<unknown>) {
           return function runOutboxAction() {
             if (recalling.has(messageID) || serverRows.get(messageID) !== row) {
               return;
@@ -1099,14 +1193,45 @@ export function createSessionDelivery(input: {
             },
           };
         }
+        if (row.state === "rejected") {
+          const recover = row.recoverDraft;
+          return {
+            phase: "failed",
+            consent: {
+              text: recover
+                ? "Not sent"
+                : `Not sent: ${row.reason ?? "Rejected before delivery"}`,
+              actions: recalling.has(messageID) || !input.recallOutbox ? [] : [
+                {
+                  key: recover ? "recover-draft" : "edit",
+                  label: recover ? "Recover draft" : "Edit",
+                  run: action(input.recallOutbox),
+                },
+              ],
+            },
+          };
+        }
+        if (
+          row.state === "uncertain" && row.checkable && input.checkSubmission
+        ) {
+          return {
+            phase: "queued",
+            consent: {
+              text: "Checking whether this was sent",
+              actions: recalling.has(messageID) ? [] : [{
+                key: "check-send",
+                label: "Check send",
+                run: action(input.checkSubmission),
+              }],
+            },
+          };
+        }
         return {
-          phase: row.state === "rejected" ? "failed" : "queued",
+          phase: "queued",
           label: row.state === "queued"
             ? "Queued"
             : row.state === "forwarding"
             ? row.intent === "steer" ? "Steering" : "Sending"
-            : row.state === "rejected"
-            ? `Not sent: ${row.reason ?? "Rejected before delivery"}`
             : row.notConfirmed
             ? "Not confirmed"
             : "Checking whether this was sent",
@@ -1119,7 +1244,26 @@ export function createSessionDelivery(input: {
             : {}),
         };
       }
+      if (!record && local?.phase === "sending") {
+        return { phase: "preparing", label: "Sending" };
+      }
       if (!record || record.phase === "withdrawn") return;
+      if (record.failure?.code === absentFailure && record.entry) {
+        const recovery = feedback(record)?.action;
+        return {
+          phase: "failed",
+          consent: {
+            text: "Not sent",
+            actions: recovery
+              ? [{
+                key: "recover-draft",
+                label: recovery.label,
+                run: () => void recovery.run(),
+              }]
+              : [],
+          },
+        };
+      }
       const recallable = record.phase === "queued" && !record.forwarded &&
         !!record.custody;
       return {
@@ -1148,41 +1292,47 @@ export function createSessionDelivery(input: {
     },
     localPrompt,
     clearLocalPrompt,
+    adoptOutboxItem,
     outbox(items, settled) {
       bind();
       const ids = new Set(items.map((item) => item.messageID));
       for (const id of serverRows.keys()) {
         if (ids.has(id)) continue;
         serverRows.delete(id);
+        const terminal = settled?.find((row) => row.messageID === id)?.state;
         const record = [...records.values()].find((record) =>
           record.messageID === id
         );
         if (
           !record?.awaitingOutbox &&
-          settled?.some((row) =>
-            row.messageID === id && row.state === "recalled"
-          )
+          terminal === "recalled"
         ) {
           if (record && !transcript?.projection.committed(id)) {
             records.delete(record.id);
           }
           transcript?.cancelSend?.(id);
-        } else if (!record) {
+        } else if (!record && terminal !== "forwarded") {
           transcript?.cancelSend?.(id);
         }
       }
-      for (const item of items) {
-        serverRows.set(item.messageID, item);
-        if (!transcript?.projection.committed(item.messageID)) {
-          transcript?.send?.(serverEntry(item));
-        }
-      }
+      for (const item of items) projectOutboxItem(item);
       changed();
+    },
+    checkSend(messageID) {
+      const record = [...records.values()].find((r) =>
+        r.messageID === messageID
+      );
+      return record ? checkExact(record) : Promise.resolve();
     },
     ownsFailure(diagnosticID) {
       void binding.state.revision;
       return [...records.values()].some((record) =>
         record.failure?.diagnosticID === diagnosticID
+      );
+    },
+    submitted(messageID) {
+      return [...records.values()].some((record) =>
+        record.messageID === messageID && !!record.entry
       );
     },
     restore(saved, result, custody, action, queue) {
@@ -1218,6 +1368,16 @@ export function createSessionDelivery(input: {
           record,
           "The page reloaded before this message was sent.",
         );
+      } else if (saved.failure?.code === absentFailure) {
+        record.exchange.resolve();
+        record.done.resolve({
+          kind: "failed",
+          certainty: "definite",
+          verifiedAbsent: true,
+          reason: saved.failure.facts?.reason ?? "Not sent",
+          failure: saved.failure,
+        });
+        publishFailure(record);
       } else {
         if (result) {
           record.action = () => result;
@@ -1250,9 +1410,9 @@ export function createSessionDelivery(input: {
     },
     snapshot: () =>
       [...records.values()].flatMap((r) =>
-        // A definite outcome has already settled draft custody. Keep its
-        // live notice, never a send to restore or a notification to replay.
-        r.phase === "started" || terminal(r) ||
+        // Keep the explicit-recovery record with its legacy draft capture.
+        r.phase === "started" ||
+          terminal(r) && r.failure?.code !== absentFailure ||
           r.forwarded && serverRows.has(r.messageID ?? "")
           ? []
           : [{

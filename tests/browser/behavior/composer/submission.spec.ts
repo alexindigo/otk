@@ -137,7 +137,7 @@ for (const path of ["normal", "shell", "slash", "palette"] as const) {
       const method = path === "shell"
         ? "session.shell"
         : path === "normal"
-        ? "session.prompt"
+        ? "session.outbox.enqueue"
         : "session.command";
       expect(sent.filter((frame) => frame.method === "tasks.promote"))
         .toHaveLength(0);

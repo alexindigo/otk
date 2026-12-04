@@ -10,6 +10,144 @@ import { preparePrompt, V2Prompt } from "../prompt.ts";
 import { selectAction, sessionActions } from "../session-actions.ts";
 import type { NativeSession } from "../messages.ts";
 
+const sessionID = "opcv2-ses_root", messageID = "msg_target";
+function missingMessage(id = messageID) {
+  return Response.json({
+    _tag: "MessageNotFoundError",
+    sessionID: "ses_root",
+    messageID: id,
+    message: `Message not found: ${id}`,
+  }, { status: 404 });
+}
+
+for (
+  const [sample, expected, history] of [
+    ["inbox hit", "present", false],
+    ["history hit", "present", true],
+    ["exact miss", "absent", true],
+    ["unsupported inbox", "unsupported", true],
+    ["failed inbox", "unavailable", true],
+    ["failed history", "unavailable", true],
+    ["generic history 404", "unavailable", true],
+    ["wrong missing identity", "unavailable", true],
+    ["different successful identity", "unavailable", true],
+  ] as const
+) {
+  Deno.test(`2.240 V2 ordered exact evidence: ${sample}`, async () => {
+    const reads: string[] = [];
+    const signal = new AbortController().signal;
+    const client = new V2Client(
+      { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
+      1000,
+      signal,
+      (input, init) => {
+        assertEquals(init?.method, "GET");
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/inbox")) {
+          reads.push("inbox");
+          if (sample === "unsupported inbox" || sample === "failed inbox") {
+            return Promise.resolve(
+              new Response(null, {
+                status: sample === "unsupported inbox" ? 405 : 503,
+              }),
+            );
+          }
+          return Promise.resolve(Response.json({
+            data: sample === "inbox hit"
+              ? [{ id: messageID, type: "user" }]
+              : [],
+          }));
+        }
+        assertEquals(path, `/api/session/ses_root/message/${messageID}`);
+        reads.push("history");
+        if (
+          sample === "history hit" || sample === "different successful identity"
+        ) {
+          return Promise.resolve(Response.json({
+            data: {
+              id: sample === "history hit" ? messageID : "msg_other",
+              type: "user",
+            },
+          }));
+        }
+        if (sample === "failed history" || sample === "generic history 404") {
+          return Promise.resolve(
+            new Response(null, {
+              status: sample === "failed history" ? 503 : 404,
+            }),
+          );
+        }
+        return Promise.resolve(missingMessage(
+          sample === "wrong missing identity" ? "msg_other" : messageID,
+        ));
+      },
+    );
+    const result = await new V2Prompt(() => client).checkSubmission(
+      sessionID,
+      messageID,
+      signal,
+    );
+    assertEquals(result.state, expected);
+    if (result.state === "present") {
+      assertEquals(result.receipt, {
+        messageID,
+        state: history ? "started" : "queued",
+      });
+    }
+    assertEquals(reads, history ? ["inbox", "history"] : ["inbox"]);
+  });
+}
+
+Deno.test("2.240 V2 exact observation waits for the prior mutation but does not hold the next", async () => {
+  const order: string[] = [];
+  const prior = Promise.withResolvers<void>(),
+    reads = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  const signal = new AbortController().signal;
+  const client = new V2Client(
+    { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
+    1000,
+    signal,
+    async (input) => {
+      if (String(input).endsWith("/inbox")) {
+        order.push("inbox");
+        reads.resolve();
+        await releaseRead.promise;
+        return Response.json({ data: [] });
+      }
+      order.push("history");
+      return missingMessage();
+    },
+  );
+  const handoff = client.sequence("ses_root", async () => {
+    await prior.promise;
+    order.push("prior handoff settled");
+  });
+  const observation = new V2Prompt(() => client).checkSubmission(
+    sessionID,
+    messageID,
+    signal,
+  );
+  prior.resolve();
+  await handoff;
+  await reads.promise;
+  try {
+    await client.sequence("ses_root", () => {
+      order.push("independent handoff");
+      return Promise.resolve();
+    });
+  } finally {
+    releaseRead.resolve();
+  }
+  assertEquals(await observation, { state: "absent" });
+  assertEquals(order, [
+    "prior handoff settled",
+    "inbox",
+    "independent handoff",
+    "history",
+  ]);
+});
+
 for (const race of [false, true]) {
   Deno.test(`V2 withdraw confirms inbox cancellation${race ? " versus promotion race" : ""}`, async () => {
     const sessionID = "opcv2-ses_root", messageID = "msg_target";
@@ -40,9 +178,7 @@ for (const race of [false, true]) {
           return Promise.resolve(
             delivered
               ? Response.json({ data: { id: messageID, type: "user" } })
-              : Response.json({ _tag: "MessageNotFoundError" }, {
-                status: 404,
-              }),
+              : missingMessage(),
           );
         }
         throw new Error(`Unexpected fixture request ${path}`);
