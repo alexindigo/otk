@@ -18,6 +18,38 @@ export function catalogChoices<T>(state: CatalogState<T>): T | undefined {
     ? state.value
     : undefined;
 }
+
+/** Read status is independent of the rows that a consumer can already show. */
+export function catalogReadFeedback(
+  read: CatalogOwner<unknown> | undefined,
+  label: string,
+  report?: (cause: unknown) => void,
+): Feedback | undefined {
+  const state = read?.state;
+  if (!read || !state) return;
+  if (catalogPending(state)) {
+    return { kind: "pending", text: `Loading ${label}...` };
+  }
+  if (state.tag === "failed") {
+    return {
+      ...state.cause,
+      action: {
+        label: "Retry",
+        description: `Load ${label} again.`,
+        run: () => {
+          const active = read.state;
+          if (
+            active.tag !== "failed" ||
+            !(active.cause === state.cause ||
+              (state.cause.diagnosticID &&
+                active.cause.diagnosticID === state.cause.diagnosticID))
+          ) return;
+          void read.refresh().catch((cause) => report?.(cause));
+        },
+      },
+    };
+  }
+}
 export interface CatalogConnection {
   key: unknown;
   connected: boolean;

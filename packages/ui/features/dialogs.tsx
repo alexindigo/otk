@@ -90,7 +90,16 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
   dialogs.register({
     id: "palette",
     title: "Commands",
-    component: (props) => <Palette onClose={props.close} />,
+    component: (props) => {
+      const shell = useShellPorts();
+      return (
+        <Palette
+          catalog={shell.visibleCommands}
+          report={shell.reportFailure}
+          onClose={props.close}
+        />
+      );
+    },
   });
   dialogs.register({
     id: "keys",
