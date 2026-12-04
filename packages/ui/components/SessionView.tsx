@@ -21,6 +21,7 @@ import type {
   ModelCatalog,
   PermissionRequest,
   RevertInfo,
+  TranscriptPaintWitness,
 } from "@otk/protocol";
 import Message, { type MessageControl } from "./Message.tsx";
 import SessionBoundary from "./SessionBoundary.tsx";
@@ -98,6 +99,11 @@ import VirtualList, {
 import TranscriptGap from "./TranscriptGap.tsx";
 import { activityRecord } from "./activity-record.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
+import ActionButton from "./ActionButton.tsx";
+import {
+  observeTranscriptPaint,
+  transcriptPaintFailed,
+} from "./transcript-paint.ts";
 /** Acquisition readout, never placed in the message flow. */
 export function transcriptStatus(input: {
   loading?: boolean;
@@ -124,6 +130,7 @@ export default function SessionView(props: {
   messages?: OtkMessage[];
   transcript?: TranscriptOwner;
   latestPrompt?: import("@otk/protocol").LatestPrompt;
+  onPaintFailure?(witness: TranscriptPaintWitness): void;
   catalog?: ModelCatalog;
   usageOwner?: SessionUsageOwner;
   work?: WorkSessionActions;
@@ -206,9 +213,17 @@ export default function SessionView(props: {
   const messageIDs = createMemo(() => new Set(projection().messageIDs));
   const hasRecord = (id: string) => messageIDs().has(id);
   const rollbackState = () => rollbackPresentation().recordState;
-  const revertRecords = createRevertRecordProjection();
+  const [paintAttempt, setPaintAttempt] = createSignal(0);
+  const [paintFailure, setPaintFailure] = createSignal<
+    TranscriptPaintWitness
+  >();
+  const [paintRevision, setPaintRevision] = createSignal(0);
+  const revertRecords = createMemo(() => {
+    paintAttempt();
+    return createRevertRecordProjection();
+  });
   const displayedRecords = createMemo(() =>
-    revertRecords(projection(), rollbackState())
+    revertRecords()(projection(), rollbackState())
   );
   const recordGroups = () => displayedRecords();
   const readMessage = (id: string) => projection().messagesByID[id];
@@ -665,6 +680,63 @@ export default function SessionView(props: {
     }
   });
   const transcriptWindow = "Transcript messages";
+  const samplePaint = (): TranscriptPaintWitness | undefined => {
+    const metrics = following?.paintMetrics();
+    if (
+      !list?.isConnected || !metrics?.clientHeight ||
+      props.branchHistory?.state.opened
+    ) return;
+    const sessionID = props.info?.id;
+    if (!sessionID) return;
+    const temperature = props.transcript?.state.temperature ?? "screen";
+    const paint = temperature === "screen" ? window?.paint?.() : undefined;
+    if (
+      !transcriptPaintFailed({
+        messageCount: count(),
+        loading: props.loading,
+        paging: props.paging,
+        settled: true,
+        intersects: paint?.intersects ?? false,
+      })
+    ) return;
+    return {
+      sessionID,
+      temperature,
+      messageCount: count(),
+      groupedKeysCount: transcriptKeys().length,
+      virtualRange: paint?.virtualRange ?? null,
+      ...metrics,
+    };
+  };
+  const showMessages = () => {
+    interaction.anchor(null);
+    interaction.resetMeasurements();
+    following?.follow();
+    setPaintAttempt((attempt) => attempt + 1);
+    setPaintFailure(undefined);
+    list?.focus({ preventScroll: true });
+  };
+  createEffect(() => ({
+    sessionID: props.info?.id,
+    messageCount: count(),
+    keys: transcriptKeys(),
+    revision: recordGroups().revision,
+    paint: paintRevision(),
+    geometry: geometry()?.revision,
+    temperature: props.transcript?.state.temperature,
+    ready: !props.loading && !props.paging &&
+      !props.branchHistory?.state.opened,
+    failed: !!paintFailure(),
+  }), ({ messageCount, ready, failed }) => {
+    if (!messageCount || !ready || failed) return;
+    return observeTranscriptPaint(samplePaint, setPaintFailure);
+  });
+  createEffect(
+    () => ({ witness: paintFailure(), report: props.onPaintFailure }),
+    ({ witness, report }) => {
+      if (witness) report?.(witness);
+    },
+  );
   const mountViewport = () => {
     onSettled(() => {
       const anchor = props.transcript?.interaction.anchor();
@@ -825,7 +897,7 @@ export default function SessionView(props: {
                       }}
                     >
                       <Show
-                        when={!props.exhausted && count() &&
+                        when={!paintFailure() && !props.exhausted && count() &&
                           !props.paging && !props.loading &&
                           props.continuity !== "missing"}
                       >
@@ -850,9 +922,28 @@ export default function SessionView(props: {
                             revealFailure(cause)
                           )}
                       />
+                      <Show when={paintFailure()}>
+                        <PaneState placement="flow">
+                          <p role="alert">Messages couldn't be shown</p>
+                          <div>
+                            <ActionButton
+                              action={{
+                                availability: () => ({ available: true }),
+                                subscribe: () => () => {},
+                                run: () => {
+                                  showMessages();
+                                  return Promise.resolve({ kind: "shown" });
+                                },
+                              }}
+                            >
+                              Show messages
+                            </ActionButton>
+                          </div>
+                        </PaneState>
+                      </Show>
                       <Show
-                        when={!props.transcript ||
-                          props.transcript.state.temperature === "screen"}
+                        when={!paintFailure() && (!props.transcript ||
+                          props.transcript.state.temperature === "screen")}
                       >
                         {(_screen) => {
                           return (
@@ -884,7 +975,12 @@ export default function SessionView(props: {
                                 .measurements}
                               control={(control) => {
                                 window = control;
+                                onCleanup(() => {
+                                  if (window === control) window = undefined;
+                                });
                               }}
+                              onPaintChange={() =>
+                                setPaintRevision((rev) => rev + 1)}
                               onPosition={(position) => {
                                 if (!following) return;
                                 if (following.following()) {
