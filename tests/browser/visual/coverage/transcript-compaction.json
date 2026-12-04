@@ -1,0 +1,7 @@
+{
+  "issue": "Transcript compaction scene",
+  "frames": {
+    "transcript-compaction@1280": "The transcript shows one completed Context compacted boundary between the preceding reply and the latest prompt. Its expanded Release context summary and the latest reply are visible.",
+    "transcript-compaction@600": "The same boundary and expanded summary fit in the narrow transcript, with the preceding reply and the latest prompt and reply in view."
+  }
+}

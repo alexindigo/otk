@@ -37,6 +37,7 @@ which demands it itself.
 | 17 | `completion-slash`         | Use the same completion profile; enter `/` and wait for the command results.                                                                                            |
 | 18 | `composer-shield-held`     | Open the parent and hold its real Auto-accept request before server settlement. At 1280 px, seed the sidebar project visit.                                             |
 | 19 | `display-dialog`           | Open the parent's app context menu, choose Display preferences, and wait for the modal's published preference values.                                                   |
+| 20 | `transcript-compaction`    | Seed the child's retained V2 compaction between two turns, mark the parent Open, join the child, and expand the summary for capture at both widths.                     |
 
 The held settings scenes use this canonical profile too.
 `settings-program-auto-held` holds Auto group, `settings-templates-held` holds a
