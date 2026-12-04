@@ -828,10 +828,13 @@ export class InboxFeature implements FrameSource {
   approvalAttention(
     permissions: Parameters<SessionSupervision["permissions"]>[0],
     listen: (changed: () => void) => () => void,
+    pending: () => Iterable<string>,
   ): void {
     this.supervision.permissions(permissions);
     const changed = () => {
-      this.summaries.refresh();
+      this.states.publicationPacket(() => {
+        for (const id of pending()) this.summaries.mark(id);
+      });
     };
     changed();
     this.#stops.push(listen(changed));

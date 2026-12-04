@@ -438,6 +438,7 @@ export async function startApplication(
           approvals.listen((frame) => {
             if (frame.t === "approvals") changed();
           }),
+        () => approvals.pendingSessions(),
       );
     }
     approvals?.register(rpc);

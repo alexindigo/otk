@@ -382,6 +382,10 @@ export class PermissionFeature implements FrameSource {
   automatic(id: string): boolean {
     return !!this.#native(id)?.ready && this.decision(id).enabled;
   }
+  /** Only active asks can change supervision when automatic approval changes. */
+  pendingSessions(): Iterable<string> {
+    return this.#asking.values();
+  }
   #instance(id: string): string | undefined {
     if (!this.instances) return this.#default;
     return this.index.sessionInstance(id) ??
