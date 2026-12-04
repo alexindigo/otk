@@ -347,7 +347,78 @@ Deno.test("D85 generic request checkpoints never replay feature-owned guarded la
   restored.stop();
 });
 
-Deno.test("unreadable checkpoint leaves startup usable and blocks overwriting retained work", async () => {
+Deno.test("opaque checkpoints preserve exact bytes without blocking new saves or readable sibling input", async () => {
+  const key = "reload";
+  const opaque = ' \r\n["unsaved α\u0000';
+  const split = `${key}/input/`;
+  const badInput = `${split}["draft","bad"]`;
+  const goodInput = `${split}["draft","good"]`;
+  const data = new Map([
+    [key, opaque],
+    [badInput, "not a tagged value"],
+    [goodInput, '["value","readable draft"]'],
+  ]);
+  const storage = {
+    get length() {
+      return data.size;
+    },
+    key: (i: number) => [...data.keys()][i] ?? null,
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, bytes: string) => {
+      data.set(key, bytes);
+    },
+    removeItem: (key: string) => {
+      data.delete(key);
+    },
+  };
+  let draft = new Map<string, unknown>();
+  function open() {
+    return createReload({
+      key,
+      storage,
+      navigate() {},
+      owners: {
+        draft: {
+          snapshot: () => draft,
+          restore(value) {
+            draft = value as Map<string, unknown>;
+          },
+          inputs: {
+            split: (value) => value as Map<string, unknown>,
+            join: (values) => new Map(values),
+          },
+        },
+      },
+    });
+  }
+  const reload = open();
+  await reload.ready;
+  assertEquals(draft.get("good"), "readable draft");
+  draft.set("new", "Keep editing");
+  reload.writeInput("draft", draft);
+  reload.checkpoint();
+  assertEquals(data.has(badInput), false);
+  assertEquals([...data.values()].filter((value) => value === opaque), [
+    opaque,
+  ]);
+  const reopened = open();
+  await reopened.ready;
+  assertEquals(draft.get("new"), "Keep editing");
+  const saved = reopened.quarantined()!;
+  assertEquals(
+    /^otk-checkpoint-\d{4}-\d{2}-\d{2}\.bin$/.test(saved.filename),
+    true,
+  );
+  const copies: string[] = [];
+  saved.exportTo((_filename, raw) => copies.push(raw));
+  assertEquals(copies, [opaque]);
+  assertEquals(open().quarantined()?.id, saved.id);
+  saved.discard();
+  assertEquals(data.has(saved.id), false);
+  assertEquals(open().quarantined()?.id === saved.id, false);
+});
+
+Deno.test("if storage refuses quarantine, do not overwrite the only copy", async () => {
   let writes = 0;
   const reload = createReload({
     storage: {

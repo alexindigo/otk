@@ -30,6 +30,11 @@ import type {
   HistoryAttachmentRef,
 } from "./capabilities/history.ts";
 export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
+  "storage.reconcile": {
+    kind: "read",
+    pending: "Checking saved browser state",
+    presentation: "feature-owned",
+  },
   "session.get": { kind: "read", pending: "Loading conversation" },
   "session.children": { kind: "read", pending: "Loading sessions" },
   "sessions.list": { kind: "read", pending: "Loading sessions" },
@@ -332,6 +337,10 @@ export interface RpcMethods
     LocalFileRpcMethods,
     FormsRpcMethods,
     SavedBranchesRpcMethods {
+  "storage.reconcile": {
+    params: { probes: import("./storage-reconciliation.ts").StorageProbe[] };
+    result: import("./storage-reconciliation.ts").StorageReconcileState[];
+  };
   "session.get": {
     params: { sessionID: string; purpose?: "send" };
     result: ContentSession & { load: import("./session-list.ts").LoadCoverage };

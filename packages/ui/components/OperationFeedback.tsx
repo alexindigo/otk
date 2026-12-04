@@ -17,6 +17,7 @@ export default function OperationFeedback(
     onReveal?(messageID: string): void;
     onDismiss?(): void;
     dismissLabel?: string;
+    extraActions?: FailureFeedbackRow["actions"];
   },
 ): Element {
   const feedback = createMemo(() => errorFeedback(props.feedback)!);
@@ -55,9 +56,12 @@ export default function OperationFeedback(
           </span>
         ),
         get actions() {
-          return props.feedback.action
-            ? [{ key: "recover", ...props.feedback.action }]
-            : [];
+          return [
+            ...(props.feedback.action
+              ? [{ key: "recover", ...props.feedback.action }]
+              : []),
+            ...(props.extraActions ?? []),
+          ];
         },
       })}
     >

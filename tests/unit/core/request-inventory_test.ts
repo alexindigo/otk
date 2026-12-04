@@ -348,6 +348,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   } as unknown as Harness;
   const rpc = new RpcRegistry(harness, f.db), index = new IndexStore();
   const outbox = new Core.PromptDeliveryOutbox(rpc, index);
+  Core.registerStorageReconciliation(rpc, outbox.storageEvidence);
   const approvals = new PermissionFeature(
     new PermissionStore(f.db),
     index,
@@ -415,6 +416,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   );
   registerTaskImages(rpc);
   const rows = [
+    "storage.reconcile",
     "tasks.create",
     "tasks.createSession",
     "tasks.promote",
@@ -568,7 +570,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 50,
+      read: 51,
       native: 31,
       local: 32,
       "prepared-local": 13,

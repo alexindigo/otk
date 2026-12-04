@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { downloadCheckpoint } from "../download.ts";
 import { entityKey, errorMessage, randomID } from "@otk/protocol";
 import {
   type BranchHistory,
@@ -7,6 +8,7 @@ import {
   browserStorageNotice,
   type ClientSession,
   connectBranchHistory,
+  connectStorageReconciliation,
   createCurrentClient,
   createDisclosures,
   createDrafts,
@@ -14,7 +16,9 @@ import {
   createListScopes,
   createLiveClock,
   createProjectRename,
+  createPromptReloadReconciliation,
   createReload,
+  createReloadSends,
   createServerResources,
   createSessionActions,
   createSessionRename,
@@ -152,6 +156,7 @@ export function createShellState(
           api: o.api,
           page: { build: o.build },
           policy: o.policy,
+          requests: { reconcileStorage: true },
           reload: () => reload.run(),
           retireRequestDisclosures: (scope) => disclosures.retire({ scope }),
         },
@@ -488,6 +493,36 @@ export function createShellState(
     },
   });
   onCleanup(reload.observeInput("prompts", drafts.subscribe));
+  let retireQuarantine: void | (() => void);
+  function publishQuarantine() {
+    retireQuarantine?.();
+    const saved = reload.quarantined();
+    retireQuarantine = saved && o.reportOperation(operationNotice(
+      "warning",
+      "Unreadable tab checkpoint saved separately",
+      {
+        cause: new Error("Unreadable tab checkpoint"),
+        occurrence: saved.id,
+        facts: {
+          reason:
+            "You can keep editing. Export the saved data before discarding it if you want a copy.",
+        },
+        recover: {
+          label: "Export",
+          run: () => saved.exportTo(downloadCheckpoint),
+        },
+        discard: {
+          label: "Discard",
+          run() {
+            saved.discard();
+            publishQuarantine();
+          },
+        },
+      },
+    ));
+  }
+  void reload.ready.then(publishQuarantine);
+  onCleanup(() => retireQuarantine?.());
   let retireInputFailure: void | (() => void);
   function publishInputSaveFailure() {
     retireInputFailure?.();
@@ -673,77 +708,89 @@ export function createShellState(
     reportOperation: o.reportOperation,
   });
   reload.register("helper-composer", navigation.composerReload);
-  reload.register("send-lifecycle", {
+  const reconciliation = connectStorageReconciliation(sidecars);
+  const reloadSends = createReloadSends({
+    drafts,
     snapshot: actions.snapshotSends,
-    restore(value) {
-      for (
-        const { target, sends } of value as ReturnType<
-          SessionActions["snapshotSends"]
-        >
-      ) {
-        if (!hasServer(target.sidecarId)) continue;
-        const key = sessionKey(target.sidecarId, target.sessionID);
-        for (const saved of sends) {
-          const id = saved.messageID;
-          const outcome = id &&
-            drafts.resumeSend(
-              key,
-              id,
-              () => void actions.delivery(target).checkSend(id),
-            );
-          actions.restoreSend(
-            target,
-            saved,
-            outcome
-              ? {
-                outcome,
-                recovery: () =>
-                  drafts.recoveries(key).find((draft) => draft.id === id),
-              }
-              : undefined,
-          );
-        }
+    restore: restoreLifecycleSend,
+    source: (target) =>
+      resources.entry(target.sidecarId, target.sessionID)?.title ??
+        (hasServer(target.sidecarId)
+          ? "a deleted session"
+          : "a removed server"),
+  });
+  onCleanup(reload.register("send-lifecycle", reloadSends));
+  onCleanup(reload.register("transcripts", reloadSends.transcripts));
+  onCleanup(reconciliation.register("send-lifecycle", reloadSends));
+  function restoreLifecycleSend(
+    target: Selection,
+    saved: Parameters<SessionActions["restoreSend"]>[1],
+  ) {
+    if (saved.forwarded && saved.entry) {
+      restoreSend(target, saved.entry, saved.intent);
+      return;
+    }
+    const key = sessionKey(target.sidecarId, target.sessionID);
+    const id = saved.messageID;
+    const outcome = id && drafts.resumeSend(key, id, checkSavedSend);
+    function checkSavedSend() {
+      if (id) void actions.delivery(target).checkSend(id);
+    }
+    function savedRecovery() {
+      return drafts.recoveries(key).find((draft) => draft.id === id);
+    }
+    actions.restoreSend(
+      target,
+      saved,
+      outcome ? { outcome, recovery: savedRecovery } : undefined,
+    );
+  }
+  function onStorageFrame(
+    id: string,
+    frame: import("@otk/protocol").ServerFrame,
+  ) {
+    if (frame.t !== "welcome") return;
+    void reconcileStorage(id).catch(navigation.fail);
+  }
+  async function reconcileStorage(id: string) {
+    await reload.ready;
+    await reconciliation.welcome(id);
+  }
+  onCleanup(resources.observe({ frame: onStorageFrame }));
+  void reload.ready.then(reloadSends.readCaptures);
+  function reconcileRemovedServers() {
+    reconciliation.reconcileRemoved(hasServer);
+  }
+  const reloadPrompts = createPromptReloadReconciliation({
+    snapshot: () => drafts.prompts?.snapshot() ?? [],
+    current: (id) => drafts.prompts?.get(id),
+    project(target, record) {
+      if (hasServer(target.sidecarId)) {
+        actions.projectRestoredPrompt(target, record);
       }
     },
-  });
-  reload.register("transcripts", {
-    snapshot: () => [], // Only old checkpoints carry local sends here.
-    restore(value) {
-      const unavailable = session.transcripts.restore(
-        value,
-        (target, send) => restoreSend(target, send, send.intent),
-        hasServer,
+    orphan(target, record) {
+      drafts.prompts?.parkOrphan(
+        record,
+        resources.entry(target.sidecarId, target.sessionID)?.title ??
+          (hasServer(target.sidecarId)
+            ? "a deleted session"
+            : "a removed server"),
       );
-      if (unavailable) {
-        navigation.fail(
-          new Error(
-            "Saved sends for removed servers are kept in this tab but cannot be checked.",
-          ),
-        );
+      if (hasServer(target.sidecarId)) {
+        actions.delivery(target).clearLocalPrompt(record.messageID);
       }
     },
+    restore: restorePromptFromStorage,
   });
-  void reload.ready.then(() => {
-    for (const record of drafts.prompts?.snapshot() ?? []) {
-      if (record.phase === "draft" || record.phase === "merged") continue;
-      const separator = record.session.indexOf("/");
-      const sidecarId = record.session.slice(0, separator);
-      if (separator < 0 || !hasServer(sidecarId)) continue;
-      void actions.restorePrompt({
-        sidecarId,
-        sessionID: record.session.slice(separator + 1),
-      }, record)
-        .catch(navigation.fail);
-    }
-    for (const { key, messageID, intent } of drafts.pendingSends()) {
-      const separator = key.indexOf("/");
-      const sidecarId = key.slice(0, separator);
-      if (separator < 0 || !hasServer(sidecarId)) continue;
-      restoreSend({ sidecarId, sessionID: key.slice(separator + 1) }, {
-        messageID,
-      }, intent);
-    }
-  });
+  onCleanup(reconciliation.register("prompts", reloadPrompts));
+  void reload.ready.then(reloadPrompts.read);
+  void reload.ready.then(reconcileRemovedServers).catch(navigation.fail);
+  function restorePromptFromStorage(
+    ...args: Parameters<SessionActions["restorePrompt"]>
+  ) {
+    void actions.restorePrompt(...args).catch(navigation.fail);
+  }
   const transcriptScopes = createTranscriptScopes({ resources, session });
   createEffect(() => {
     const { back, forward } = navigation.state.history;

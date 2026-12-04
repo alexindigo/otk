@@ -304,6 +304,37 @@ export class PromptDeliveryOutbox implements FrameSource {
       : status;
   }
 
+  /** Load reconciliation observes existing custody without changing an outbox row. */
+  readonly storageEvidence = {
+    outbox: (id: OutboxID) => this.#status(id),
+    prompt: (id: OutboxID, signal?: AbortSignal) =>
+      this.#storagePromptEvidence(id, signal),
+  };
+  async #storagePromptEvidence(
+    id: OutboxID,
+    signal?: AbortSignal,
+  ): Promise<PromptEvidence> {
+    const current = signal
+      ? AbortSignal.any([signal, this.#stop.signal])
+      : this.#stop.signal;
+    const exact = await this.#exactEvidence(id, current);
+    if (exact.state !== "unsupported") return exact;
+    // V1 can prove a historical user row, but not a negative inbox receipt.
+    try {
+      const receipt = await this.rpc.context.sessionTarget(id.sessionID).harness
+        .capabilities.prompt
+        ?.findSubmission?.(id.sessionID, id.messageID, current);
+      return receipt?.messageID === id.messageID
+        ? { state: "present", receipt }
+        : exact;
+    } catch (error) {
+      current.throwIfAborted();
+      return error instanceof OperationFailure && error.facts?.status === 404
+        ? exact
+        : { state: "unavailable" };
+    }
+  }
+
   register(): void {
     const rpc = this.rpc, db = this.#store.db;
     rpc.register("session.outbox.enqueue", {

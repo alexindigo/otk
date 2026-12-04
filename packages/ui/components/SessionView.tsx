@@ -165,6 +165,7 @@ export default function SessionView(props: {
   onDraft(value: DraftChange): Draft;
   captureSend?: PromptProps["captureSend"];
   draftRecoveries?: readonly import("@otk/client").DraftRecovery[];
+  draftRecoveryDestination?: string;
   onPrompt: PromptProps["onSubmit"];
   activity: PromptProps["activity"];
   deliveryVerdict?: PromptProps["deliveryVerdict"];
@@ -479,7 +480,12 @@ export default function SessionView(props: {
         )}
       </Show>
       <For each={props.draftRecoveries}>
-        {(recovery) => <DraftRecoveryNotice recovery={recovery} />}
+        {(recovery) => (
+          <DraftRecoveryNotice
+            recovery={recovery}
+            destination={props.draftRecoveryDestination}
+          />
+        )}
       </For>
     </ComposerNotice>
   );

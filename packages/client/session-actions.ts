@@ -77,7 +77,12 @@ export interface DeliveryVerdict {
 
 export interface SessionActions {
   delivery(target: Selection): SessionDelivery;
-  restorePrompt(target: Selection, record: LocalPromptRecord): Promise<void>;
+  projectRestoredPrompt(target: Selection, record: LocalPromptRecord): void;
+  restorePrompt(
+    target: Selection,
+    record: LocalPromptRecord,
+    evidence?: import("@otk/protocol").OutboxStatus | null,
+  ): Promise<void>;
   dispose(): void;
   stop(target?: Selection): Promise<void>;
   activity(target?: Selection): SessionActivity;
@@ -291,15 +296,21 @@ export function createSessionActions(o: {
       { sessionID: target.sessionID, messageID },
     );
   }
+  function projectRestoredPrompt(target: Selection, record: LocalPromptRecord) {
+    // Display locally held input without installing a delivery or issuing a
+    // request. Its identity stays stable when verified server custody takes over.
+    session.transcripts?.restoreTarget(target);
+    delivery(target).localPrompt(record);
+  }
   async function restorePrompt(
     target: Selection,
     record: LocalPromptRecord,
+    evidence?: import("@otk/protocol").OutboxStatus | null,
   ): Promise<void> {
     const owner = o.prompts;
     if (!owner || record.phase === "draft") return;
-    session.transcripts?.restoreTarget(target);
+    projectRestoredPrompt(target, record);
     const messages = delivery(target);
-    messages.localPrompt(record);
     if (record.phase === "sending") {
       await owner.reconcile(record.messageID, checkSend);
       const settled = owner.get(record.messageID);
@@ -312,15 +323,19 @@ export function createSessionActions(o: {
       messages.clearLocalPrompt(record.messageID);
     }
     async function checkSend() {
-      const status = await promptStatus(target, record.messageID);
+      const status = evidence === undefined
+        ? await promptStatus(target, record.messageID)
+        : evidence;
       if (!status || status.state === "recalled") return false;
       const item = status.item;
       return item?.messageID === record.messageID
         ? { handoff: () => messages.adoptOutboxItem(item) }
         : true;
     }
-    async function checkRemoval() {
-      const status = await promptStatus(target, record.messageID);
+    async function checkRemoval(fresh = false) {
+      const status = fresh || evidence === undefined
+        ? await promptStatus(target, record.messageID)
+        : evidence;
       if (status?.state === "recalled" && status.afterRecall) {
         return { removed: new Map([[record.messageID, status.afterRecall]]) };
       }
@@ -337,7 +352,7 @@ export function createSessionActions(o: {
           messageID: record.messageID,
         },
       );
-      const status = await checkRemoval();
+      const status = await checkRemoval(true);
       if (status === "queued") {
         throw new Error("Still waiting to recall this prompt.");
       }
@@ -863,6 +878,7 @@ export function createSessionActions(o: {
   const actions: SessionActions = {
     delivery,
     restorePrompt,
+    projectRestoredPrompt,
     deliveryVerdict(target, { editable, normal, primary }) {
       const { run, supportsSteer } = deliveryFacts(target);
       // An offer needs a visible active turn; dispatch may also join its

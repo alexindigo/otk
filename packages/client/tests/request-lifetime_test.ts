@@ -17,6 +17,19 @@ import type {
   QuestionRequest,
 } from "@otk/protocol";
 
+Deno.test("a restored question holds its draft without blocking until native confirms it", () => {
+  const before = new RequestLifetimes();
+  before.receive({ op: "question.upsert", request: question });
+  before.draft("question", question.id, "Unsubmitted answer");
+  const after = new RequestLifetimes();
+  after.restore(before.snapshot());
+  assertEquals(after.questions(), []);
+  assertEquals(after.get("question", question.id)?.draft, "Unsubmitted answer");
+  after.receive({ op: "question.upsert", request: question });
+  assertEquals(after.questions(), [question]);
+  assertEquals(after.get("question", question.id)?.draft, "Unsubmitted answer");
+});
+
 Deno.test("only explicit compatibility handles alias a form and question", () => {
   const owner = new RequestLifetimes();
   const a = { ...question, id: "question-a", sessionID: "a" };

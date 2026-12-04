@@ -103,6 +103,7 @@ type PermissionRecovery = {
 /** One identity owns authority, local presentation and retained input. Views only project it. */
 export class RequestLifetimes {
   #records = new Map<string, RequestLifetime>();
+  #unverified = new WeakSet<RequestLifetime>();
   #questionForms = new Map<string, string>();
   #consumed = new WeakSet<RequestLifetime>();
   #listeners = new Set<() => void>();
@@ -146,7 +147,9 @@ export class RequestLifetimes {
   restore(value: unknown): void {
     for (const [key, row] of value as [string, RequestLifetime][]) {
       // Saved input is custody, not fresh server authority or a new arrival.
-      this.#records.set(key, { ...row, arrivedAt: undefined });
+      const restored = { ...row, arrivedAt: undefined };
+      this.#unverified.add(restored);
+      this.#records.set(key, restored);
       if (row.form?.questionID) {
         this.#questionForms.set(row.form.questionID, row.form.id);
       }
@@ -669,6 +672,7 @@ export class RequestLifetimes {
       row.reason = "session deleted";
       this.#retireFolds(row);
     }
+    this.#unverified.delete(row);
     this.#records.set(key(kind, row.id), row);
     this.#changed();
   }
@@ -940,9 +944,12 @@ export class RequestLifetimes {
     presentation = false,
   ): RequestLifetime[] {
     return [...this.#records.values()].filter((row) =>
-      row.state === "pending" && (!presentation || !row.dismissed) &&
+      this.#verifiedPending(row) && (!presentation || !row.dismissed) &&
       (!scope || this.#inScope(row, scope, entry))
     );
+  }
+  #verifiedPending(row: RequestLifetime): boolean {
+    return row.state === "pending" && !this.#unverified.has(row);
   }
   permissions(
     scope?: string,

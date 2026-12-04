@@ -77,12 +77,33 @@ export function createSessionWrites(o: {
           clientID: connection.requests.clientID,
           principal,
           decode: decodeSessionWrite,
+          check: connection.requests,
+          identify: ({ kind, sessionID }) => ({
+            method: `session.${kind}`,
+            sessionID,
+          }),
         })
         : undefined;
     owner = { connection, principal, storage, pending: new Map() };
     owners.set(id, owner);
     try {
-      if (storage) owner.pending = storage.load();
+      const current = owner;
+      storage?.restore((slot, pair) => {
+        if (owners.get(id) !== current || current.pending.has(slot)) {
+          return false;
+        }
+        current.pending.set(slot, pair);
+        return true;
+      }, () => {
+        if (owners.get(id) !== current) return;
+        try {
+          storage.save(current.pending);
+        } catch (cause) {
+          o.failed(selection(id, ""), cause);
+        }
+        changed();
+        pump(id, current);
+      });
     } catch (cause) {
       o.failed(selection(id, ""), cause);
     }
