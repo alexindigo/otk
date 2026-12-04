@@ -439,7 +439,10 @@ export function createInbox(
     taskAnswers.set(scope, current.inbox.tasks);
     resolveTasks();
   };
-  const advance = () => clock.update((draft) => draft.revision++);
+  const advance = () => {
+    reconcileOpenedChoices();
+    clock.update((draft) => draft.revision++);
+  };
   const invalidateProjectTasks = () => {
     taskScope = undefined;
     if (!projectTasks.size) return;
@@ -456,11 +459,24 @@ export function createInbox(
     intent: ClientIntent;
     opened: boolean;
     order: number;
-    failed?: true;
+    /** The accepted server row before this provisional change. */
+    base: NonNullable<InboxSnapshot["entities"]>[string] | undefined;
+    saved?: true;
   };
   const choices = new Map<string, Choice[]>();
   let openOrder = 0;
   let openQueue: Promise<unknown> = Promise.resolve();
+  const openedEntity = (id: string) =>
+    current.inbox.entities?.[entityKey("session", id)];
+  function projectOpenedChoice(
+    marks: Map<string, OpenedMark>,
+    id: string,
+    choice: Choice,
+  ) {
+    if (choice.opened) {
+      if (!marks.has(id)) marks.set(id, { pendingOrder: choice.order });
+    } else if (openedEntity(id) === choice.base) marks.delete(id);
+  }
   const openedMarks = (): ReadonlyMap<string, OpenedMark> => {
     void clock.state.revision;
     const marks = new Map<string, OpenedMark>();
@@ -470,10 +486,7 @@ export function createInbox(
       }
     }
     for (const [id, changes] of choices) {
-      for (const change of changes) {
-        if (!change.opened) marks.delete(id);
-        else if (!marks.has(id)) marks.set(id, { pendingOrder: change.order });
-      }
+      for (const choice of changes) projectOpenedChoice(marks, id, choice);
     }
     return marks;
   };
@@ -484,10 +497,26 @@ export function createInbox(
       intent.clientID === tag.clientID && intent.key === tag.key
     );
     if (at < 0) return false;
-    changes.splice(at, 1);
+    // Serialized writes make any earlier overlay obsolete when this one ends.
+    changes.splice(0, at + 1);
     if (!changes.length) choices.delete(id);
     return true;
   };
+  function reconcileOpenedChoices(): void {
+    for (const [id, changes] of choices) {
+      const accepted = openedEntity(id);
+      for (const choice of [...changes]) {
+        // A receipt can precede the replica. Keep the provisional projection
+        // only until the replica agrees or replaces the original row.
+        if (
+          choice.saved &&
+          (!!accepted?.opened === choice.opened || accepted !== choice.base)
+        ) {
+          settle(id, choice.intent);
+        }
+      }
+    }
+  }
   const acknowledge = (scope: AcknowledgeScope, options?: RequestOptions) =>
     rpc.call("sessions.acknowledge", scope, options);
   const state: InboxState = {
@@ -764,30 +793,33 @@ export function createInbox(
       const intent = rpc.intent?.();
       const params = { sessionID, opened };
       if (!intent) return rpc.call("sessions.opened", params);
-      const choice: Choice = { intent, opened, order: ++openOrder };
+      const choice: Choice = {
+        intent,
+        opened,
+        order: ++openOrder,
+        base: openedEntity(sessionID),
+      };
       const saved = openQueue.then(async () => {
         try {
-          return await rpc.call("sessions.opened", params, {
+          const result = await rpc.call("sessions.opened", params, {
             intent,
             facts: {
               actionLabel: opened ? "Opening session" : "Closing session",
               target: { sessionID, ...(title ? { label: title } : {}) },
             },
           });
+          // Recovered receipts take the same path as live results.
+          choice.saved = true;
+          advance();
+          return result;
         } catch (error) {
-          choice.failed = true;
-          if (choices.get(sessionID)?.at(-1) !== choice) {
-            settle(sessionID, intent);
-          }
+          if (settle(sessionID, intent)) advance();
           throw error;
         }
       });
       openQueue = saved.then(() => {}, () => {});
       const existing = choices.get(sessionID) ?? [];
-      choices.set(sessionID, [
-        ...existing.filter(({ failed }) => !failed),
-        choice,
-      ]);
+      choices.set(sessionID, [...existing, choice]);
       advance();
       return saved;
     },
