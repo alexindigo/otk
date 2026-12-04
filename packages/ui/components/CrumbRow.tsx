@@ -64,6 +64,7 @@ export default function CrumbRow(props: {
       aria-label={`Sessions in ${props.task}`}
     >
       <OverflowRow<CrumbItem>
+        intrinsic
         singleLine
         items={props.items}
         required={row().required}
