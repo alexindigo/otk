@@ -28,6 +28,69 @@ const trigger = (value: string, caret: number) =>
     ? { start: 0, end: caret, query: value.slice(1, caret) }
     : undefined;
 
+Deno.test("completion keeps the selected ID when the same query is reranked", async () => {
+  let rows = options;
+  const owner = client.createPromptCompletion({
+    sources: [{ trigger, options: () => Promise.resolve(rows), select() {} }],
+    fail: (error) => {
+      throw error;
+    },
+  });
+  try {
+    await owner.update(input());
+    owner.move(1);
+    rows = [options[2], options[0], options[1]];
+    await owner.update(input());
+    assertEquals(owner.state.options[owner.state.choice].id, "file");
+    assertEquals(owner.state.choice, 2);
+  } finally {
+    owner.dispose();
+  }
+});
+
+Deno.test("completion falls back to the nearest rank when the selected ID disappears", async () => {
+  let rows = options;
+  const owner = client.createPromptCompletion({
+    sources: [{ trigger, options: () => Promise.resolve(rows), select() {} }],
+    fail: (error) => {
+      throw error;
+    },
+  });
+  try {
+    await owner.update(input());
+    owner.move(1);
+    rows = [options[0], options[2]];
+    await owner.update(input());
+    assertEquals(owner.state.options[owner.state.choice].id, "agent");
+    rows = [options[0]];
+    await owner.update(input());
+    assertEquals(owner.state.options[owner.state.choice].id, "directory");
+  } finally {
+    owner.dispose();
+  }
+});
+
+Deno.test("a new completion query resets the selection even if the selected ID remains", async () => {
+  const owner = client.createPromptCompletion({
+    sources: [{
+      trigger,
+      options: () => Promise.resolve(options),
+      select() {},
+    }],
+    fail: (error) => {
+      throw error;
+    },
+  });
+  try {
+    await owner.update(input());
+    owner.move(1);
+    await owner.update(input("@new"));
+    assertEquals(owner.state.options[owner.state.choice].id, "directory");
+  } finally {
+    owner.dispose();
+  }
+});
+
 Deno.test("completion arbitrates sources in registration order and excludes unavailable modes and inline chips", async () => {
   const calls: string[] = [];
   const owner = client.createPromptCompletion({

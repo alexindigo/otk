@@ -1,4 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export function revealScrollItem(
+  viewport: {
+    isConnected: boolean;
+    querySelector(selector: string): Pick<Element, "scrollIntoView"> | null;
+  } | undefined,
+  selector: string,
+): void {
+  if (!viewport?.isConnected) return;
+  viewport.querySelector(selector)?.scrollIntoView({
+    inline: "nearest",
+    block: "nearest",
+  });
+}
+
 /** One proportional coordinate system for painting, track clicks and dragging. */
 export function scrollbarGeometry(
   viewport: number,

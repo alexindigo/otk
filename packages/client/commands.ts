@@ -44,6 +44,8 @@ export interface CommandMetadata {
   readonly name?: string;
   readonly aliases?: readonly string[];
   readonly description?: string;
+  /** Internal controls remain dispatchable without appearing in command menus. */
+  readonly userFacing?: boolean;
   readonly arguments?: CommandArguments;
   readonly scope?: string;
   readonly instance?: string;
@@ -111,6 +113,7 @@ function commandMetadata(command: CommandMetadata): CommandMetadata {
     name: command.name ?? command.id,
     aliases: Object.freeze([...(command.aliases ?? [])]),
     description: command.description ?? command.title,
+    userFacing: command.userFacing ?? true,
     arguments: command.arguments
       ? freezeCommandArguments(command.arguments)
       : noCommandArguments,
@@ -503,7 +506,9 @@ export class CommandHub {
   availableCommands(
     context: CommandContext = this.context(),
   ): CommandMetadata[] {
-    return this.discover().filter((cmd) => this.enabled(cmd.id, context));
+    return this.discover().filter((cmd) =>
+      cmd.userFacing !== false && this.enabled(cmd.id, context)
+    );
   }
   list(context: CommandContext = this.context()): ListedCommand[] {
     return this.discover().map((cmd) => {
