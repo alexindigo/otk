@@ -5,6 +5,7 @@ import {
   isAssistantTerminal,
   type Message,
   MESSAGE_WINDOW_SIZE,
+  type MessagePage,
   reduceMessage,
 } from "@otk/protocol";
 import type { HeldTranscriptKey, HeldTranscripts } from "@otk/store";
@@ -45,6 +46,17 @@ export class HeldTranscriptWindow {
       MESSAGE_WINDOW_SIZE,
       generation,
     );
+  }
+
+  newest(key: HeldTranscriptKey, page: MessagePage, generation: number): void {
+    const first = page.items[0];
+    const ids = new Set(page.items.map(({ id }) => id));
+    const older = page.older === null
+      ? []
+      : this.messages(key).filter((row) =>
+        !ids.has(row.id) && (!first || compareMessages(row, first) < 0)
+      );
+    this.save(key, [...older, ...page.items], generation);
   }
 
   content(key: HeldTranscriptKey, op: ContentOp, existing = false): void {

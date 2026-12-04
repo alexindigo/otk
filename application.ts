@@ -358,6 +358,7 @@ export async function startApplication(
       index.hierarchy,
       (roots) =>
         index.upsertCatalog(roots.filter(({ id }) => !index.getMetadata(id))),
+      heldTranscripts,
     );
     registerSessionActions(
       rpc,

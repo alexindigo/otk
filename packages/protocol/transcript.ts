@@ -128,6 +128,10 @@ export interface MessagePageInput {
   /** Explicit user retry, never implied by paging or baseline acquisition. */
   retryRecovery?: boolean;
 }
+export interface HeldMessageWindow {
+  generation: number;
+  items: Message[];
+}
 export interface MessageSnapshotScope {
   messageIDs: string[];
   /** Witness-only validation: never acquire bodies, prompts or sources. */

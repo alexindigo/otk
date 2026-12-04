@@ -30,6 +30,7 @@ import type { StoreWrite } from "@otk/store";
 import type { RpcContext } from "../ws/registry.ts";
 import type { SessionHierarchy } from "../index/session-hierarchy.ts";
 import { pinTarget, receiptTarget } from "./placed-target.ts";
+import type { HeldTranscriptWindow } from "./held-transcripts.ts";
 
 export function register(
   rpc: RpcRegistry,
@@ -38,6 +39,7 @@ export function register(
   publishrows = SESSION_LIST_SIZE,
   hierarchy?: SessionHierarchy,
   admitDiscovered?: (roots: readonly SessionMetadata[]) => void,
+  held?: HeldTranscriptWindow,
 ): void {
   const generation = crypto.randomUUID();
   const begin = (
@@ -339,17 +341,36 @@ export function register(
       if (settle) signal?.addEventListener("abort", settle, { once: true });
       try {
         signal?.throwIfAborted();
+        const instanceID = held &&
+          ctx.sessionTarget(p.sessionID).sessionAdmission?.instanceID;
+        const key = instanceID
+          ? { instanceID, sessionID: p.sessionID }
+          : undefined;
+        const generation = key ? held?.store.generation(key) : undefined;
+        const newest = p.before === undefined;
+        const items = key && newest ? held?.messages(key) : undefined;
         const load = begin(
           ctx,
           { kind: "session-messages", sessionID: p.sessionID },
           { kind: "page", before: p.before, limit: MESSAGE_PAGE_SIZE },
-          { kind: "message-page", page: null },
+          {
+            kind: "message-page",
+            page: null,
+            ...(items?.length && generation !== undefined
+              ? { held: { generation, items } }
+              : {}),
+          },
         );
+        let published = false;
         const page = await ctx.sessionReads.listMessages(p.sessionID, {
           before: p.before,
           retryRecovery: p.retryRecovery,
           publish(page) {
             signal?.throwIfAborted();
+            if (key && newest && generation !== undefined) {
+              held?.newest(key, page, generation);
+            }
+            published = true;
             if (!ctx.execution?.key) return;
             ctx.request?.publish?.({
               t: "load.chunk",
@@ -366,6 +387,9 @@ export function register(
           },
         }, signal);
         signal?.throwIfAborted();
+        if (!published && key && newest && generation !== undefined) {
+          held?.newest(key, page, generation);
+        }
         return {
           ...page,
           load: {
