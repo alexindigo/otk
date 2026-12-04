@@ -14,6 +14,7 @@ import {
 } from "@otk/client";
 import type { Preferences } from "@otk/protocol";
 import { NoticeRow } from "./NoticeFrame.tsx";
+import { renderNoticeRecord } from "./notice-record-layout.tsx";
 import { RevertIcon } from "./ChromeIcons.tsx";
 import Message from "./Message.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
@@ -102,7 +103,11 @@ export function SavedBranchNotice(
         </NoticeRow>
       </Show>
       <Show when={props.statusVisible !== false && state().pending}>
-        <NoticeRow icon={RevertIcon} role="status">
+        <NoticeRow
+          icon={RevertIcon}
+          recordLayout={renderNoticeRecord}
+          role="status"
+        >
           Saving the earlier conversation...
         </NoticeRow>
       </Show>

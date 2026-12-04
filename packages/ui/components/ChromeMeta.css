@@ -118,3 +118,6 @@
   --meta-label-full: none;
   --meta-label-compact: inline;
 }
+.otk-meta-item > .otk-meta-full {
+  min-inline-size: 0;
+}

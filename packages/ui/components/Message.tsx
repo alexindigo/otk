@@ -13,6 +13,7 @@ import {
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ReplyRunStatus from "./ReplyRunStatus.tsx";
 import NoticeFrame, { NoticeRow } from "./NoticeFrame.tsx";
+import { renderNoticeRecord } from "./notice-record-layout.tsx";
 import { ActivityIcon } from "./ChromeIcons.tsx";
 import { createMemo, For, onSettled, Show } from "solid-js";
 import {
@@ -420,6 +421,7 @@ export default function Message(
             <NoticeFrame>
               <NoticeRow
                 icon={ActivityIcon}
+                recordLayout={renderNoticeRecord}
                 role="status"
                 actions={notice().actions}
               >

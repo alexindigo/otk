@@ -11,6 +11,52 @@ import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 
 test.describe("pre-message rejection", () => {
   test.use({ profile: "composer-request-failure" });
+  test("composer.send-rejection-toast-opens-originating-session", {
+    tag: ["@messages", "@composer", "@isolated"],
+  }, async ({ isolatedState: state, page }, info) => {
+    const title = "Configuration rejected in the original conversation";
+    const project = "Release project";
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title,
+    });
+    const other = await state.native<{ id: string }>("/session", "POST", {
+      title: "Another conversation",
+    });
+    await state.product("project.update", {
+      ...await state.product("project.settings", {
+        directory: state.directory,
+      }),
+      patch: { name: project },
+    });
+    await state.product("tasks.create", {
+      directory: state.directory,
+      name: "Send recovery check",
+      sessions: [session.id],
+    });
+    await openSession(state, page, session.id);
+    const editor = composerBox(page);
+    await editor.fill("Keep this rejected prompt in its own conversation");
+    await editor.press("Enter");
+
+    const notice = page.getByRole("alert", { name: /^Sending prompt failed\b/ })
+      .filter({ has: page.getByText(project, { exact: true }) });
+    const link = notice.getByRole("link", { name: title, exact: true });
+    await expect(notice.getByText(project, { exact: true })).toBeVisible();
+    await expect(link).toHaveAttribute("href", `#/local/${session.id}`);
+    await openSession(state, page, other.id);
+    await page.setViewportSize({ width: 600, height: 800 });
+    await expect(notice.getByText(project, { exact: true })).toBeInViewport();
+    await expect(link).toBeInViewport({ ratio: 1 });
+    await expect(notice.getByText("Sending prompt failed", { exact: true }))
+      .toBeVisible();
+    if (state.controller.info!.version === "2.2.6") {
+      await page.screenshot({
+        path: info.outputPath("send-rejection-narrow.png"),
+      });
+    }
+    await link.click();
+    await expect(page).toHaveURL(new RegExp(`#/local/${session.id}$`));
+  });
   test("composer.failed-submit-keeps-draft-and-visible-session-record", {
     tag: ["@messages", "@composer", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
