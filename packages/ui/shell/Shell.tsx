@@ -12,6 +12,7 @@ import PaneHero from "../components/PaneHero.tsx";
 import GlobalSurfaces from "../components/GlobalSurfaces.tsx";
 import ProgressStatus from "../components/ProgressStatus.tsx";
 import { clockTitle } from "../components/Clock.tsx";
+import { TimeFace } from "../components/TimeText.tsx";
 import "./Shell.css" with { type: "text" };
 import ScrollRegion from "../components/ScrollRegion.tsx";
 import {
@@ -1445,13 +1446,23 @@ export default function Shell(
                                               directory: entry().directory,
                                             },
                                           }))}
-                                          notice={`${
-                                            entry().deleted?.how === "otk"
-                                              ? "Deleted through OTK"
-                                              : "Deleted from the agent service"
-                                          } on ${
-                                            clockTitle(entry().deleted!.at)
-                                          }`}
+                                          notice={
+                                            <>
+                                              {entry().deleted?.how === "otk"
+                                                ? "Deleted through OTK"
+                                                : "Deleted from the agent service"}
+                                              {" on "}
+                                              <TimeFace
+                                                datetime={new Date(
+                                                  entry().deleted!.at,
+                                                ).toISOString()}
+                                              >
+                                                {clockTitle(
+                                                  entry().deleted!.at,
+                                                )}
+                                              </TimeFace>
+                                            </>
+                                          }
                                           facts={deletedFacts(
                                             entry(),
                                             toggles.state.prefs.showCost,
