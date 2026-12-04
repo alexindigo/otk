@@ -65,6 +65,7 @@ export async function desktopScene(
       | "thaw"
       | "succeed"
       | "fail"
+      | "seed-visual-discovered"
       | "disconnect"
       | "stop",
   ) =>
@@ -540,6 +541,7 @@ export async function desktopScene(
           }
           : { "task-crumbs": crumbs, "permission-dock": dock },
         async () => {
+          if (hidden) await act("seed-visual-discovered");
           await act("release");
           await act("freeze");
           await openReview();
@@ -547,7 +549,10 @@ export async function desktopScene(
           await expect(
             page.getByText("deno task check:release", { exact: true }).first(),
           ).toBeVisible();
-          if (hidden) await hideRequest(dock, reopen, "permission");
+          if (hidden) {
+            await hideRequest(dock, reopen, "permission");
+            await expect(tab(/\bDiscovered 2$/)).toBeVisible();
+          }
           await blur();
         },
       );
@@ -638,6 +643,7 @@ export async function desktopScene(
         { "settings-dialog": dialog },
         async () => {
           await failedReview();
+          await act("seed-visual-discovered");
           await act("disconnect");
           const project = button(/^Project: otk/);
           await project.click();
@@ -669,6 +675,7 @@ export async function desktopScene(
         }),
       }, async () => {
         await failedReview();
+        await act("seed-visual-discovered");
         await act("disconnect");
         await act("thaw");
         await page.reload();
