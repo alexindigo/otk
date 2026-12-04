@@ -9,7 +9,26 @@ import {
   regionVerdict,
   type Registry,
   validateRegions,
+  withRegisteredTaskStrip,
 } from "../browser/visual/regions.ts";
+
+Deno.test("a desktop frame borrows the task-strip locator only when registered and missing", () => {
+  const strip = { "task-strip": [[0, 0, 1, 1]] } as const;
+  const locators = { sidebar: "sidebar locator" };
+  const explicit = { ...locators, "task-strip": "explicit locator" };
+  const unexpected = () => {
+    throw new Error("unneeded task-strip locator");
+  };
+  assertEquals(withRegisteredTaskStrip({}, locators, unexpected), locators);
+  assertEquals(withRegisteredTaskStrip(strip, explicit, unexpected), explicit);
+  assertEquals(
+    withRegisteredTaskStrip(strip, locators, () => "shared locator"),
+    {
+      ...locators,
+      "task-strip": "shared locator",
+    },
+  );
+});
 
 const regions = {
   toolbar: [[0, 0, 1, 1], [1, 1, 1, 1]],
