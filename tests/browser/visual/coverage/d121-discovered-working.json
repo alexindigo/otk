@@ -1,0 +1,7 @@
+{
+  "issue": "D121 / 2.235",
+  "frames": {
+    "discovered-working@1280": "With Release review selected, Discovered shows count 1 and a green Working lamp. On the current UI it sits to the right, apart from the task tabs.",
+    "discovered-working@600": "The same Working lamp and count are visible in the compact task strip with the sidebar collapsed and Release review selected."
+  }
+}

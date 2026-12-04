@@ -30,9 +30,9 @@ import {
   reviewPrompt,
   reviewReply,
   runningReply,
-  VISUAL_REVIEW,
   VISUAL_TIME,
 } from "./visual-canon-content.ts";
+import { VISUAL_DISCOVERED, VISUAL_REVIEW } from "./visual-canon-ids.ts";
 import { seedRecoveredRetry } from "./visual-recovered-retry.ts";
 import { failedRunMessages } from "./visual-run-failed.ts";
 import {
@@ -693,7 +693,7 @@ export async function visualCanonScenario(
                 });
                 f.add({
                   ...entry,
-                  id: "tstv1-canonical-discovered",
+                  id: VISUAL_DISCOVERED,
                   title: "Check the nightly build",
                 });
                 publishUsage(f.app.index, usage);
@@ -857,7 +857,7 @@ export async function visualCanonScenario(
             }
           }
           if (action === "hold" || action === "release") {
-            f.update(VISUAL_PARENT, {
+            f.update(frame.params.sessionID ?? VISUAL_PARENT, {
               status: action === "hold" ? "busy" : "idle",
               activity: {
                 work: {
