@@ -29,17 +29,18 @@ const commandCatalog = (
   paths: { style: "posix", separator: "/" },
   values: { commands: { state: "ready", revision, value: commands } },
 });
-const suppliedCatalog = (commands: CommandOption[]): DirectoryCatalogLease => ({
-  state: { catalog: commandCatalog(commands) },
-  subscribe: () => () => {},
-  ready: () => Promise.resolve(),
-  warm: () => Promise.resolve(),
-  refresh: () => Promise.resolve(),
-  release() {},
-  view() {
-    throw new Error("Not used");
-  },
-});
+const suppliedCatalog = (commands: CommandOption[]): DirectoryCatalogLease => {
+  const catalog = commandCatalog(commands);
+  const owner = createDirectoryCatalogs({
+    watch: () => ({ result: Promise.resolve(catalog), release() {} }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+  });
+  const lease = owner.acquire(catalog.directory);
+  owner.receive({ t: "catalog.snapshot", catalog });
+  return lease;
+};
 import {
   commandOptions,
   parseCommand,
@@ -346,7 +347,7 @@ Deno.test("registry retains unavailable commands while slash rendering waits for
     consumer.stop();
   }
 });
-Deno.test("slash completion waits for exact catalog ownership before offering fuzzy matches", async () => {
+Deno.test("slash shows known fuzzy matches until a published exact spelling owns the query", async () => {
   const catalog = Promise.withResolvers<CommandOption[]>();
   const consumer = catalogConsumer(() => catalog.promise);
   const release = consumer.commands.register({
@@ -360,7 +361,7 @@ Deno.test("slash completion waits for exact catalog ownership before offering fu
     (await consumer.source.options({ start: 0, end: query.length + 1, query }))
       .map((option) => option.label);
   try {
-    const pending = options("report");
+    assertEquals(await options("report"), ["/preview"]);
     catalog.resolve([
       {
         name: "report",
@@ -376,7 +377,8 @@ Deno.test("slash completion waits for exact catalog ownership before offering fu
       },
       { name: "two", source: "server", aliases: ["shared"] },
     ]);
-    assertEquals(await pending, []);
+    await consumer.ready();
+    assertEquals(await options("report"), []);
     assertEquals(await options("repor"), ["/preview"]);
     assertEquals(await options("preview"), ["/preview"]);
     assertEquals(await options("shared"), []);

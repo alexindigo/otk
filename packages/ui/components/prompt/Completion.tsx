@@ -75,6 +75,7 @@ export function createCompletion(
     key(event) {
       if (
         !owner.state.visible ||
+        (event.key !== "Escape" && !owner.state.options.length) ||
         !["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(event.key)
       ) return false;
       event.preventDefault();
@@ -95,6 +96,7 @@ export function createCompletion(
           <Autocomplete
             options={owner.state.options}
             selected={owner.state.choice}
+            feedback={owner.state.feedback}
             onSelect={(index) => void choose({ index }).catch(ctx.fail)}
           />
         </Show>

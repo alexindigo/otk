@@ -67,6 +67,7 @@ export {
   overflowPreference,
 } from "./overflow.ts";
 export * from "./directory-catalogs.ts";
+export { type CatalogOwner, catalogReadFeedback } from "./catalog-resource.ts";
 export * from "./harness-commands.ts";
 export * from "./attachment-batches.ts";
 export * from "./frecency-catalogs.ts";

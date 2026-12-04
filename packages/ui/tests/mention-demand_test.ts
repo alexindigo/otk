@@ -36,10 +36,13 @@ for (const resources of [false, true]) {
             },
           },
         },
-        ready(kind: string) {
-          calls.push(kind);
-          return kind === "resources" ? pending.promise : Promise.resolve();
-        },
+        view: (kind: string) => ({
+          state: { tag: "unsupported" },
+          settle() {
+            calls.push(kind);
+            return kind === "resources" ? pending.promise : Promise.resolve();
+          },
+        }),
       },
     } as unknown as PromptContext);
     assertEquals(calls, []);
