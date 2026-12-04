@@ -28,6 +28,7 @@ import type { InlineImages } from "./files/inline-images.ts";
 import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
 import type { RequestHandles } from "./features/request-handles.ts";
 import type { PageSeed } from "./http/static.ts";
+import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
 
 export interface CoreOptions {
   cfg: ServiceConfig;
@@ -41,6 +42,7 @@ export interface CoreOptions {
   ownership?: OwnershipMap;
   sources?: readonly FrameSource[];
   requestHandles?: RequestHandles;
+  heldTranscripts?: HeldTranscriptWindow;
   bindRequestEffects?(coordinator: RequestCoordinator, principal: string): void;
   wakeRequestEffects?(harnessID: string, generation: string): void;
   requestStorageRecovered?(): void;
@@ -84,6 +86,7 @@ export function startInstance(
   allowUnownedRetained = false,
   requestHandles?: RequestHandles,
   requests?: Pick<RequestCoordinator, "wake">,
+  held?: HeldTranscriptWindow,
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
@@ -144,11 +147,22 @@ export function startInstance(
         ? event.sessionID
         : undefined;
       if ((!related || allows(related)) && claim(id)) {
+        held?.content({ instanceID, sessionID: id }, event);
         connections.content(
           id,
           requestHandles?.content(admission, event) ?? event,
           clock,
         );
+      }
+    },
+    heldContent: (id, event) => {
+      if (active() && admission.owns(id)) {
+        held?.content({ instanceID, sessionID: id }, event, true);
+      }
+    },
+    heldRepair: (id, target) => {
+      if (active() && admission.owns(id)) {
+        held?.invalidate({ instanceID, sessionID: id }, target);
       }
     },
     bootstrapComplete: () => {
@@ -294,6 +308,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       instances.size === 1,
       options.requestHandles,
       readiness,
+      options.heldTranscripts,
     );
     check();
     const starts = new Map<InstanceRuntime, Promise<void>>();
@@ -316,6 +331,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           false,
           options.requestHandles,
           readiness,
+          options.heldTranscripts,
         );
       }).catch(async (cause) => {
         if (stopping) return;

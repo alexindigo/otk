@@ -56,8 +56,8 @@ Deno.test("turn-duration consumers render the accumulator result without endpoin
 Deno.test("stream consumers share terminal facts instead of requiring an end timestamp", async () => {
   for (
     const path of [
-      "packages/client/reduce.ts",
-      "packages/client/stream-last-good.ts",
+      "packages/protocol/reduce-message.ts",
+      "packages/protocol/stream-last-good.ts",
       "packages/client/transcript-projection.ts",
       "packages/ui/components/Message.tsx",
     ]

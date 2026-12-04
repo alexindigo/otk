@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Block, Inline, Message, Part } from "@otk/protocol";
-import { isAssistantTerminal } from "@otk/protocol";
+import {
+  type Block,
+  type Inline,
+  isAssistantTerminal,
+  type Message,
+  type Part,
+} from "./content.ts";
 
 type TextPart = Extract<Part, { kind: "text" | "reasoning" }>;
 const textPart = (part?: Part): part is TextPart =>

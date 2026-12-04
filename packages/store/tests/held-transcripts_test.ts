@@ -50,10 +50,50 @@ Deno.test("the durable window keeps the newest records and older active rows in 
         "latest 1",
         "latest 2",
       ]);
-      held.replace(key, [entry("writing"), entry("latest 2"), entry("latest 1")], 2);
-      assertEquals(held.read(key).map(({ id }) => id), ["latest 2", "latest 1"]);
+      held.replace(key, [
+        entry("writing"),
+        entry("latest 2"),
+        entry("latest 1"),
+      ], 2);
+      assertEquals(held.read(key).map(({ id }) => id), [
+        "latest 2",
+        "latest 1",
+      ]);
     } finally {
       reopened.close();
+    }
+  } finally {
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("purging fences a captured held read or write across reopen", () => {
+  const path = Deno.makeTempDirSync();
+  const open = () =>
+    new OtkDb(path, [heldTranscriptsMigrations], { busyms: 100 });
+  const key = { instanceID: "host", sessionID: "session" };
+  const rows = [{ id: "message", body: "{}", inProgress: false }];
+  try {
+    const db = open();
+    try {
+      const held = new HeldTranscripts(db);
+      held.replace(key, rows, 50);
+      const captured = held.generation(key);
+      assertEquals(captured, 0);
+      held.purge(key);
+      assertEquals(held.read(key), []);
+    } finally {
+      db.close();
+    }
+    const db2 = open();
+    try {
+      const held = new HeldTranscripts(db2);
+      assertEquals(held.current(key, 0), false);
+      assertEquals(held.generation(key), undefined);
+      held.replace(key, rows, 50, 0);
+      assertEquals(held.read(key), []);
+    } finally {
+      db2.close();
     }
   } finally {
     Deno.removeSync(path, { recursive: true });

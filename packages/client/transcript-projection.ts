@@ -13,9 +13,9 @@ import {
   compareMessages,
   isAssistantTerminal,
   isRealPrompt,
+  reduceMessage,
+  retainStreamMessage,
 } from "@otk/protocol";
-import { reduceMessage } from "./reduce.ts";
-import { retainStreamMessage } from "./stream-last-good.ts";
 import type { CoverageGap } from "./acquired-range.ts";
 import type { SessionRevertState } from "./session-revert.ts";
 import type { PendingSend } from "./pending-send.ts";

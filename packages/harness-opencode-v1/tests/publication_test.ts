@@ -14,6 +14,8 @@ Deno.test("connection publication ports permanently drop every publication after
     indexUpsert: () => calls.push("upsert"),
     indexRemove: () => calls.push("remove"),
     content: () => calls.push("content"),
+    heldContent: () => calls.push("held content"),
+    heldRepair: () => calls.push("held repair"),
     bootstrapComplete: () => calls.push("bootstrap"),
     invalidate: () => calls.push("invalidated"),
   };
@@ -39,6 +41,8 @@ Deno.test("connection publication ports permanently drop every publication after
       },
     });
     sink.content("s", { op: "todo.set", items: [] });
+    sink.heldContent?.("s", { op: "message.remove", messageID: "m" });
+    sink.heldRepair?.("s", { kind: "message", messageID: "m" });
     sink.bootstrapComplete();
     sink.invalidate({ version: { generation: 1, revision: 0 } });
     (sink as typeof target).error?.({
@@ -47,16 +51,16 @@ Deno.test("connection publication ports permanently drop every publication after
     });
   };
   publish(old);
-  assertEquals(calls.length, 8);
+  assertEquals(calls.length, 10);
   controller.abort();
   const replacement = connectionPublication(
     target,
     new AbortController().signal,
   );
   publish(old);
-  assertEquals(calls.length, 8);
+  assertEquals(calls.length, 10);
   publish(replacement);
-  assertEquals(calls.length, 16);
+  assertEquals(calls.length, 20);
   publish(old);
-  assertEquals(calls.length, 16);
+  assertEquals(calls.length, 20);
 });
