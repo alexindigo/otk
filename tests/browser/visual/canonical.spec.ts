@@ -6,6 +6,7 @@ import {
   type TestInfo,
   type WebSocketRoute,
 } from "@playwright/test";
+import type { ClientFrame, RpcMethods } from "@otk/protocol";
 import type { TestState } from "../fixtures/test-state.ts";
 import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
 import { expectPrompt, promptBox } from "../support/prompt.ts";
@@ -35,6 +36,24 @@ const runningReply = (page: Page) =>
   page.locator('.otk-live-link[data-state="running"]');
 const settings = (page: Page) =>
   page.getByRole("region", { name: "Settings", exact: true });
+const approvalShield = (page: Page) =>
+  prompt(page).getByRole("button", { name: "Auto-approve", exact: true });
+
+/** Hold the real intent at the wire so no approval publication can settle this pose. */
+async function holdApproval(page: Page) {
+  let held: unknown;
+  await page.routeWebSocket("**/api/ws", (browser) => {
+    const server = browser.connectToServer();
+    browser.onMessage((message) => {
+      const frame: ClientFrame = JSON.parse(message.toString());
+      if (frame.t === "request" && frame.method === "permission.auto") {
+        held = frame.params;
+      } else server.send(message);
+    });
+  });
+  return (params: RpcMethods["permission.auto"]["params"]) =>
+    expect.poll(() => held).toEqual(params);
+}
 
 /** Transition real welcomes as server-change does; no app reload/restart or DOM injection. */
 async function buildTransition(page: Page) {
@@ -250,11 +269,7 @@ async function captureCanonical(
         "right-rail",
       ], async () => {
         await open(parent);
-        const shield = prompt(page).getByRole("button", {
-          name: "Auto-approve",
-          exact: true,
-        });
-        if (width === 1280) await expect(shield).toBeVisible();
+        if (width === 1280) await expect(approvalShield(page)).toBeVisible();
         const folded = prompt(page).getByRole("button", {
           name: "Next message settings",
           exact: true,
@@ -312,6 +327,19 @@ async function captureCanonical(
         }
         await expectPrompt(box, scene === "completion-mention" ? "@" : "/");
         await expect(box).toBeFocused();
+      });
+    case "composer-shield-held":
+      return await shot(chrome, async () => {
+        const expectHeld = await holdApproval(page);
+        await open(parent);
+        const shield = approvalShield(page);
+        await expect(shield).toHaveAttribute("aria-pressed", "false");
+        await shield.click();
+        const menu = page.getByRole("menu", { name: "Session permissions" });
+        await menu.getByText("Auto-accept", { exact: true }).click();
+        await expectHeld({ sessionID: parent, enabled: true });
+        await expect(menu).toBeHidden();
+        await shield.blur();
       });
     case "composer-steer":
       await shot(chrome, async () => {
