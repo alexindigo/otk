@@ -18,11 +18,14 @@ import type { Rect } from "./regions.ts";
 import { registry, type visualRun } from "./artifacts.ts";
 import { hiddenRequest, hideRequest, viewConversation } from "./fixtures.ts";
 import { holdChoice } from "./hold-choice.ts";
+import {
+  VISUAL_DISCOVERED,
+  VISUAL_REVIEW,
+} from "../../support/visual-canon-ids.ts";
 const reviewImage = new URL(
   "../../support/visual-canon-review.png",
   import.meta.url,
 );
-const VISUAL_REVIEW = "tstv1-canonical-review";
 const VISUAL_TIME = 1_790_000_000_000;
 
 export const desktopScenes = new Set([
@@ -49,6 +52,7 @@ export const desktopScenes = new Set([
   "settings-program-execution-held",
   "settings-project-execution-held",
   "form-dock",
+  "discovered-working",
 ]);
 
 export async function desktopScene(
@@ -71,11 +75,12 @@ export async function desktopScene(
       | "seed-visual-discovered"
       | "disconnect"
       | "stop",
+    sessionID = VISUAL_REVIEW,
   ) =>
     state.controller.call("scenario", {
       lease: state.lease.lease,
       action,
-      sessionID: VISUAL_REVIEW,
+      sessionID,
     });
   await act("hold");
   const collapsedLayout = () =>
@@ -83,7 +88,8 @@ export async function desktopScene(
       leftWidth: 248,
       rightWidth: 320,
       leftCollapsed: width === 600 &&
-        (scene === "permission-hidden" || scene.endsWith("-execution-held")),
+        (scene === "permission-hidden" || scene === "discovered-working" ||
+          scene.endsWith("-execution-held")),
       rightCollapsed: true,
       rightView: "sessions",
     });
@@ -258,6 +264,23 @@ export async function desktopScene(
     await waitForSettledReview();
   };
   switch (scene) {
+    case "discovered-working": {
+      const strip = page.getByRole("tablist", {
+        name: "Tasks and discovered sessions",
+      });
+      return await shot({ "task-strip": strip }, async () => {
+        await act("hold", VISUAL_DISCOVERED);
+        await openWithCatalog();
+        await expect(strip.getByRole("tab", { name: "Release review" }))
+          .toHaveAttribute("aria-selected", "true");
+        const discovered = strip.getByRole("tab", { name: "Discovered 1" });
+        await expect(discovered).toBeInViewport();
+        await expect(discovered.locator(".otk-status-light")).toHaveAttribute(
+          "data-state",
+          "working",
+        );
+      });
+    }
     case "composer-model": {
       const model = button(/^Model:/);
       const heldCatalog = async () => {

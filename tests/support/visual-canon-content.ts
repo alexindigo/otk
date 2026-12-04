@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { AssistantMessage, Part, UserMessage } from "@otk/protocol";
+import { VISUAL_REVIEW } from "./visual-canon-ids.ts";
 
 export const VISUAL_TIME = 1_790_000_000_000;
-export const VISUAL_REVIEW = "tstv1-canonical-review";
 export const reviewModel = { provider: "openai", model: "gpt-6.1-sol" };
 export const reviewImage = new URL(
   "./visual-canon-review.png",
