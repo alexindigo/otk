@@ -43,6 +43,7 @@ export default function PartsView(
       recordTime?(part: Part): number | undefined;
       failureTime?(part: Part): number | undefined;
       preparedTool?(part: Part): PartProps["preparedTool"];
+      rowFor?(part: Part): PartProps["row"];
       focusHome?(part: Part): (() => void) | undefined;
       tree?: boolean;
       after?: boolean;
@@ -73,7 +74,7 @@ export default function PartsView(
               sourceID={props.sourceID?.(part())}
               recordTime={props.recordTime?.(part())}
               failureTime={props.failureTime?.(part())}
-              row={props.row}
+              row={props.rowFor?.(part()) ?? props.row}
             />
           </DisclosureFocusHome>
         );

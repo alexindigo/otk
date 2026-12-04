@@ -47,6 +47,7 @@ import { useSessionPorts } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { ComposerDockHost } from "../registries/shell.ts";
 import { workOpenAction, workOpenTarget } from "../features/work.tsx";
+import { reportAction } from "../features/content-target.ts";
 import type { WorkSessionActions } from "../features/work-ports.ts";
 import SessionError from "./SessionError.tsx";
 import {
@@ -995,6 +996,18 @@ export default function SessionView(props: {
                                                 segments={reply()
                                                   .segments}
                                                 message={message()}
+                                                runStatus={reply().runStatus}
+                                                openRunWork={work()
+                                                  ? () => {
+                                                    const port = work();
+                                                    if (port) {
+                                                      reportAction(
+                                                        port.action(),
+                                                        port.onFeedback,
+                                                      )();
+                                                    }
+                                                  }
+                                                  : undefined}
                                                 work={work()}
                                                 send={reply().send}
                                                 delivery={sessionPorts?.delivery
