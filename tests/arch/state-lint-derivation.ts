@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { call, member, ViewSource } from "./state-lint-source.ts";
 import { selectorInput } from "./entity-lamp.ts";
+import { verifiedCrumbLamp } from "./state-lint-crumb-lamp.ts";
 import { nodes, property, type t } from "./syntax.ts";
 
 export const tail = (s: ViewSource, n: t.Node | undefined | null) => {
@@ -138,7 +139,10 @@ const contracts: Contract[] = [
       const selector = component(s, sink.element) === "StatusLight"
         ? "lamp"
         : "sessionComposerLink";
-      if (!selectorInput(s, n, selector)) {
+      if (
+        !(selector === "lamp" && verifiedCrumbLamp(s, sink.element)) &&
+        !selectorInput(s, n, selector)
+      ) {
         return `bind ${selector} to the canonical entity publication`;
       }
     },
