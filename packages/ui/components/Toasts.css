@@ -169,3 +169,33 @@
   grid-row: 1;
   margin-block-end: var(--space-2);
 }
+.otk-toasts.is-transcript {
+  position: static;
+  display: grid;
+  grid-template: auto minmax(0, auto) / minmax(0, max-content);
+  align-content: end;
+  justify-content: end;
+  align-items: stretch;
+  min-block-size: 0;
+  min-inline-size: 0;
+  --toast-flex-shrink: 0;
+  --scroll-track-pointer-events: auto;
+}
+.is-transcript > .otk-toast-stack-frame {
+  display: grid;
+  grid-row: 2;
+}
+.is-transcript .otk-toast-stack {
+  padding: var(--overlay-gutter);
+  scroll-padding-block: var(--overlay-gutter);
+  /* New cards reveal from the top instead of anchoring an older card. */
+  overflow-anchor: none;
+  justify-content: safe flex-end;
+}
+.is-transcript .otk-toasts-pager {
+  margin: var(--overlay-gutter) var(--overlay-gutter) 0;
+}
+.is-transcript.is-paged .otk-toast-stack {
+  /* The pager already reserves the outer gutter; leave just the row gap. */
+  padding-block-start: var(--space-2);
+}

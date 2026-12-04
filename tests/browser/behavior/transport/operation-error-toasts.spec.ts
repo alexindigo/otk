@@ -3,6 +3,7 @@ import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expectBrowserOperationDiagnostic } from "../../pages/otk-notice.ts";
+import { cssLength } from "../../pages/css-length.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { sessionContext } from "../../pages/sessions.ts";
 import { scrollTranscript } from "../../pages/transcript.ts";
@@ -111,12 +112,20 @@ test.describe("real operation owner", () => {
     const cards = stack.locator(".otk-toast");
     const reading = () =>
       stack.evaluate((layer) => {
+        const transcript = layer.closest(".otk-transcript-stage");
+        const anchor = (transcript ?? layer.closest(".otk-app")!)
+          .getBoundingClientRect();
         const rect = (el: Element) => {
           const { left, top, right, bottom } = el.getBoundingClientRect();
-          return [left, top, right, bottom];
+          return [
+            left - anchor.right,
+            top - anchor.bottom,
+            right - anchor.right,
+            bottom - anchor.bottom,
+          ];
         };
         return {
-          fixed: getComputedStyle(layer).position,
+          transcript: !!transcript,
           edge: rect(layer).slice(2),
           cards: Object.fromEntries(
             Array.from(layer.querySelectorAll(".otk-toast"), (card) => [
@@ -136,6 +145,7 @@ test.describe("real operation owner", () => {
     const first = cards.filter({ hasText: "Could not read the project index" });
     await expect(first).toHaveCount(1);
     const anchor = await reading();
+    const gutter = await cssLength(frame, "--overlay-gutter");
     const samples = { initial: anchor } as Record<string, typeof anchor>;
     const unchanged = async (
       label: string,
@@ -149,8 +159,14 @@ test.describe("real operation owner", () => {
             .toBeLessThanOrEqual(0.5);
         }
       };
-      expect(after.fixed).toBe("fixed");
-      near(before.edge, after.edge, "frame edge");
+      // 2.242: use the transcript while the conversation is visible. With no
+      // conversation, the same cards still use the frame fallback.
+      expect(after.transcript).toBe(label !== "session closed");
+      near(
+        after.transcript ? [0, 0] : [-gutter, -gutter],
+        after.edge,
+        "host edge in its current region",
+      );
       for (const [id, rect] of Object.entries(before.cards)) {
         if (id === except) continue;
         expect(after.cards[id], `${label}: unchanged card is still mounted`)

@@ -167,13 +167,29 @@ test("attention.notification-stack-dismissal-age-and-viewport", {
       };
     });
     expect(geometry.contained).toBe(true);
-    const bounds = (await frame.boundingBox())!;
+    const transcript = page.locator(".otk-transcript-stage");
+    const bounds = (await transcript.boundingBox())!;
     const gutter = await cssLength(frame, "--overlay-gutter");
-    expect.soft(
-      Math.abs(bounds.y + bounds.height - gutter - geometry.cardBottom),
-      `${width}px: overflow must not displace the bottom toast`,
-    ).toBeLessThanOrEqual(0.5);
-    expect(geometry.scrollports).toBe(0);
+    const stack = page.getByRole("region", { name: "Notifications" });
+    const viewport = stack.locator(".otk-toast-stack");
+    const port = (await viewport.boundingBox())!;
+    expect(Math.abs(port.y + port.height - (bounds.y + bounds.height)))
+      .toBeLessThanOrEqual(0.5);
+    if (geometry.scrollports) {
+      // 2.242: the three cards need not all fit in a shorter transcript;
+      // the newest stays available at the start of the existing scrollport.
+      expect(geometry.scrollports).toBe(1);
+      const newest = (await newestCard.boundingBox())!;
+      expect(newest.y).toBeGreaterThanOrEqual(port.y);
+      expect(newest.y + newest.height).toBeLessThanOrEqual(
+        port.y + port.height,
+      );
+    } else {
+      expect.soft(
+        Math.abs(bounds.y + bounds.height - gutter - geometry.cardBottom),
+        `${width}px: a stack that fits keeps its bottom edge`,
+      ).toBeLessThanOrEqual(0.5);
+    }
     expect(geometry.cards).toBe(3);
     expect(Math.max(...geometry.gaps) - Math.min(...geometry.gaps))
       .toBeLessThanOrEqual(1);
