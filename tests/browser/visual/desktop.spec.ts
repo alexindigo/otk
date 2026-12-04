@@ -3,8 +3,8 @@ import { registry } from "./artifacts.ts";
 import { desktopScene, desktopScenes } from "./desktop.ts";
 import { settle, test } from "./fixtures.ts";
 
-// The profiles have different seeded facts and run one at a time. A worker
-// owns only its profile's controller and Chromium.
+// The profiles have different seeded facts. Each frame gets its own controller
+// for the selected profile, even when the worker reuses Chromium.
 test.use({ desktop: true });
 for (const key of Object.keys(registry.frames)) {
   const [scene, width] = key.split("@");

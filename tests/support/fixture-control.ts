@@ -229,6 +229,7 @@ export interface Commands {
       | "release"
       | "freeze"
       | "thaw"
+      | "seed-visual-discovered"
       | "disconnect"
       | "fail"
       | "succeed"
@@ -508,6 +509,7 @@ export function request(value: unknown): ControlRequest {
           "release",
           "freeze",
           "thaw",
+          "seed-visual-discovered",
           "disconnect",
           "fail",
           "succeed",
