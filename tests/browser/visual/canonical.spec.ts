@@ -7,6 +7,7 @@ import {
   type WebSocketRoute,
 } from "@playwright/test";
 import type { ClientFrame, RpcMethods } from "@otk/protocol";
+import { checksAnsweredQuestionInWorkLog } from "../../support/visual-answered-driver.ts";
 import type { TestState } from "../fixtures/test-state.ts";
 import { crumbRow, subagents, taskCrumb } from "../pages/crumbs.ts";
 import { expectPrompt, promptBox } from "../support/prompt.ts";
@@ -489,7 +490,8 @@ async function captureCanonical(
             const work = reply.getByRole("button", { name: /^Work log:/ });
             await expect(answer.or(work).filter({ visible: true }).first())
               .toBeVisible();
-            if (await answer.isVisible()) {
+            const hasAnswer = await answer.isVisible();
+            if (hasAnswer) {
               const question = reply.getByRole("article", {
                 name: /^(?:Question|Which result should we keep\?)$/,
               });
@@ -511,7 +513,8 @@ async function captureCanonical(
               await expect(continuation.and(question.or(answer))).toHaveCount(
                 0,
               );
-            } else {
+            }
+            if (checksAnsweredQuestionInWorkLog(native, hasAnswer)) {
               await work.click();
               const panel = regions["sessions-panel"]();
               await panel.getByRole("button", {
