@@ -19,6 +19,9 @@ test.describe("live hints", () => {
         "Prompt - send this draft, or queue it next if a reply is running. (Enter)";
       const reboundTitle =
         "Prompt - send this draft, or queue it next if a reply is running. (Ctrl+Enter)";
+      // D44(A): while busy, Send's tooltip describes how the draft is delivered.
+      const queueTitle = "Send - queued until the reply finishes";
+      const reboundQueueTitle = `${queueTitle} Press Ctrl+Enter to queue.`;
       await expectPrimaryBlocked(button, "Write a message");
       await prompt(page).fill("Inspect current shortcut hints");
       await page.locator(".otk-keys-entry").click();
@@ -80,7 +83,7 @@ test.describe("live hints", () => {
       await prompt(page).fill("Inspect queued shortcut hint");
       await expect(button).toHaveAttribute(
         "aria-description",
-        `${reboundTitle} Queues after current work`,
+        reboundQueueTitle,
       );
       await page.keyboard.press("Control+q");
       await expect(page.locator("[data-interrupt-confirmation]"))
@@ -105,7 +108,7 @@ test.describe("live hints", () => {
       await expect(lamp).toHaveAttribute("data-state", "working");
       await expect(button).toHaveAttribute(
         "aria-description",
-        `${reboundTitle} Queues after current work`,
+        reboundQueueTitle,
       );
       await state.product("prefs.set", {
         key: "keymap",
@@ -120,7 +123,7 @@ test.describe("live hints", () => {
         .toHaveText("Unbound");
       await expect(button).toHaveAttribute(
         "aria-description",
-        "Prompt - send this draft, or queue it next if a reply is running. Queues after current work",
+        queueTitle,
       );
       await page.keyboard.press("Escape");
       await state.product("prefs.set", { key: "keymap", value: {} });
@@ -129,7 +132,7 @@ test.describe("live hints", () => {
         .toHaveText("Enter");
       await expect(button).toHaveAttribute(
         "aria-description",
-        `${defaultTitle} Queues after current work`,
+        `${queueTitle} Press Enter to queue.`,
       );
       await page.keyboard.press("Escape");
     },
