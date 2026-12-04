@@ -120,7 +120,8 @@ export interface ViewportGeometry {
   distance?(anchor: WindowAnchor): number;
   anchorable?(key: string): boolean;
   anchor(anchorable?: (key: string) => boolean): WindowAnchor | undefined;
-  resolve(anchor: WindowAnchor): number | undefined;
+  /** Opening restoration requires the connected row's settled measurement. */
+  resolve(anchor: WindowAnchor, measured?: boolean): number | undefined;
   retain?(anchor: WindowAnchor): () => void;
   /** Connected, actual extent, never a virtual estimate. */
   extent?(key: string): number | undefined;
@@ -402,8 +403,8 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     const geometry = root(), anchor = geometry?.prompt?.();
     return geometry && anchor && { id: geometry.id, anchor };
   };
-  const resolve = (source?: Attachment) =>
-    source && geometries.get(source.id)?.resolve(source.anchor);
+  const resolve = (source?: Attachment, measured?: boolean) =>
+    source && geometries.get(source.id)?.resolve(source.anchor, measured);
   const opening = () =>
     intent.kind !== "Navigate" && intent.opening ? intent : undefined;
   const openingDemand = (): WindowDemand | undefined => {
@@ -579,34 +580,48 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     return progressed;
   };
 
-  const settleOpening = (state: Reading) => {
+  const settleOpening = (initial: Reading) => {
     // Demand borrows the prefix model to mount the next connected witnesses;
     // only the subsequent native sample can publish a position. A blocked
     // lease waits for its own invalidation, not a spin in this opportunity.
+    let state = initial;
     while (!disposed && opening() === state) {
       const demand = openingDemand();
-      if (demand == null) {
-        // A cold/empty prefix still has ordinary mount measurements to
-        // release. Its eventual key publication will ask for demand again.
-        drainMeasurements();
-        return false;
-      }
       let progressed = false;
-      const settlements = new Set<() => void>();
-      for (const [change, settle] of listeners) {
-        if (change(demand) !== true) continue;
-        progressed = true;
-        if (settle) settlements.add(settle);
+      if (demand != null) {
+        const settlements = new Set<() => void>();
+        for (const [change, settle] of listeners) {
+          if (change(demand) !== true) continue;
+          progressed = true;
+          if (settle) settlements.add(settle);
+        }
+        for (const settle of settlements) settle();
       }
-      for (const settle of settlements) settle();
       if (drainMeasurements()) progressed = true;
       if (progressed) continue;
-      return !leases &&
-        (state.kind === "Read"
-          ? resolve(state.source) !== undefined
-          : !!trailingRow(root()));
+      if (opening() !== state) return;
+      if (state.kind === "Read") {
+        const restored = demand != null
+          ? resolve(state.source, true)
+          : undefined;
+        if (restored !== undefined && Number.isFinite(restored)) {
+          return { state, ready: !leases };
+        }
+        // No acquired tail yet: wait for keys, not a spacer. Once there is
+        // one, retire the failed restore before asking the same owner to
+        // materialize the tail. Late anchor geometry cannot reclaim it.
+        if (root()?.openingTop?.() === undefined) {
+          return { state, ready: false };
+        }
+        intent = state = { kind: "Follow", opening: true };
+        retain();
+        continue;
+      }
+      return {
+        state,
+        ready: !leases && demand != null && !!trailingRow(root()),
+      };
     }
-    return false;
   };
   const targetTop = (
     target: ViewportTarget,
@@ -637,12 +652,12 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
     applying = true;
     try {
       if (initial) {
-        const ready = settleOpening(initial);
-        if (opening() !== initial) return;
+        const settled = settleOpening(initial);
+        if (!settled || opening() !== settled.state) return;
         // Reconcile callbacks from the drain were already included here.
         postDOM = false;
-        if (!ready) return;
-        initial.opening = undefined;
+        if (!settled.ready) return;
+        settled.state.opening = undefined;
         facts = capture();
       }
       const current = intent, state = reading(), at = revision;
