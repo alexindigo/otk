@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 :is(.otk-toast, .otk-toast-gap) {
-  pointer-events: none;
   display: flex;
   flex: 0 var(--toast-flex-shrink, 1) auto;
   min-height: 0;
@@ -9,13 +8,8 @@
 }
 .otk-toast-gap {
   visibility: hidden;
-  pointer-events: none;
 }
 :is(.otk-toast, .otk-toast-gap)[data-variant=system] {
   display: grid;
   grid-template-columns: minmax(0, var(--toast-system-width));
-}
-.otk-toast {
-  /* Keep the reader's track usable without capturing clicks on card copy. */
-  --scroll-track-pointer-events: auto;
 }

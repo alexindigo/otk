@@ -2,6 +2,7 @@
 import { createSignal, type Element, onSettled, Show } from "solid-js";
 import { hoverIntent } from "../hover-intent.ts";
 import type { HelpFacts } from "../tooltip.ts";
+import { retainsHelpPointer } from "./help-pointer.ts";
 import Popover, {
   cancelHelpOnOpen,
   canShowHelp,
@@ -99,6 +100,16 @@ export default function TooltipHost(): Element {
     };
     const target = (event: Event) => {
       const el = event.target;
+      if (
+        retainsHelpPointer(
+          event.type,
+          el instanceof Node && surface.contains(el),
+        )
+      ) return;
+      if (event.type === "pointerdown") {
+        hide();
+        return;
+      }
       const control = el instanceof globalThis.Element
         ? el.closest<HTMLElement>("[data-otk-tooltip]")
         : null;
@@ -112,7 +123,8 @@ export default function TooltipHost(): Element {
     document.addEventListener("pointerover", target, options);
     // Capture focus before focusin reaches the per-anchor hover/focus owner.
     document.addEventListener("focus", target, options);
-    document.addEventListener("pointerdown", hide, options);
+    document.addEventListener("pointerdown", target, options);
+    document.addEventListener("click", hide, options);
     document.addEventListener("scroll", hide, options);
     globalThis.addEventListener("resize", hide, options);
     document.addEventListener("keydown", (event) => {
