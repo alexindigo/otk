@@ -24,6 +24,7 @@ import {
 } from "../../keyboard/focus.ts";
 import { tooltip } from "../tooltip.ts";
 import { type DisclosureCause, SurfaceDisclosure } from "../Disclosure.tsx";
+import { placeHelp } from "./help-placement.ts";
 
 export type PopoverOpenReason = "pointer" | "keyboard";
 export interface PopoverControl {
@@ -57,6 +58,7 @@ export function anchorBounds(origin: HTMLElement): DOMRect {
 }
 
 export const POPOVER_BOUNDS = "otk-popover-bounds";
+export const POPOVER_BLOCK_START = "otk-popover-block-start";
 
 type Layer = {
   panel: HTMLElement;
@@ -136,6 +138,7 @@ export default function Popover(props: {
   tooltip?: string;
   /** Passive Popover used only by the shared action-help host. */
   tooltipOnly?: boolean;
+  helpPlacement?: "clear-of-controls";
   applied?: string;
   triggerColor?: string;
   trigger?: Element;
@@ -329,6 +332,10 @@ export default function Popover(props: {
       if (current !== invocation) return;
       if (!panel.matches(":popover-open")) {
         release();
+        return;
+      }
+      if (props.helpPlacement && (!origin || !placeHelp(panel, origin))) {
+        dismiss(false);
         return;
       }
       releaseHoverPanel?.();
@@ -598,6 +605,8 @@ export default function Popover(props: {
               "otk-popover-tooltip": props.tooltipOnly,
             }]}
             id={anchor}
+            data-help-placement={props.helpPlacement}
+            data-popover-placement={props.place}
             popover={props.tooltipOnly ? "manual" : "auto"}
             role={props.tooltipOnly ? "tooltip" : props.panelRole}
             aria-label={props.tooltipOnly

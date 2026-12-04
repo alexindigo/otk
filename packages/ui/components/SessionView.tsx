@@ -73,6 +73,7 @@ import {
   type ViewportSnapshot,
 } from "./viewport.ts";
 import JumpToLatest from "./JumpToLatest.tsx";
+import { POPOVER_BLOCK_START } from "./surface/Popover.tsx";
 import { highlightingScope } from "../highlight/client.ts";
 import {
   HighlightProvider,
@@ -829,9 +830,13 @@ export default function SessionView(props: {
                 class={["otk-transcript-stage", {
                   "has-bounded-viewport": !!props.transcript,
                 }]}
+                data-inline-confirmation={rollbackPresentation()
+                    .confirmationMessageID
+                  ? ""
+                  : undefined}
               >
                 <Show when={props.branchHistory?.state.opened}>
-                  <div class="otk-transcript-viewport">
+                  <div class={["otk-transcript-viewport", POPOVER_BLOCK_START]}>
                     <SavedBranches
                       owner={props.branchHistory!}
                       prefs={props.prefs}
@@ -840,7 +845,7 @@ export default function SessionView(props: {
                   </div>
                 </Show>
                 <div
-                  class="otk-transcript-viewport"
+                  class={["otk-transcript-viewport", POPOVER_BLOCK_START]}
                   hidden={!!props.branchHistory?.state.opened}
                 >
                   <ScrollRegion
