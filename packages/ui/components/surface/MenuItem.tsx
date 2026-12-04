@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { Element } from "solid-js";
+import type { ActionControl } from "@otk/client";
+import ActionButton from "../ActionButton.tsx";
+import ActionSlot from "../ActionSlot.tsx";
+import { ChevronIcon } from "../ChromeIcons.tsx";
+import ControlValue, { ControlIcon } from "../ControlValue.tsx";
+import { focusControl } from "../../keyboard/focus.ts";
+import Menu from "./Menu.tsx";
+
+export interface MenuItemFocus {
+  pending(): void;
+  action(): void;
+}
+
+type IconRenderer = () => Element;
+type MenuItemProps =
+  & {
+    label: string;
+    tooltip?: string;
+  }
+  & (
+    | { kind: "fact"; icon?: IconRenderer }
+    | { kind: "submenu"; icon?: IconRenderer; children: Element }
+    | (
+      & { kind: "action"; action: ActionControl; title?: string }
+      & (
+        | { icon?: IconRenderer; statusIndicator?: never }
+        | { icon?: never; statusIndicator: Element }
+      )
+    )
+    | { kind: "detail"; icon?: IconRenderer; action: ActionControl }
+    | {
+      kind: "plain";
+      class?: string;
+      ariaLabel?: string;
+      action: ActionControl;
+    }
+    | {
+      kind: "command";
+      action: ActionControl & { readonly command: string };
+      hitAction?(event: MouseEvent | KeyboardEvent): ActionControl;
+      optionActivation?: boolean;
+      labelSuffix?: Element;
+      commandName?: string;
+      destructive?: boolean;
+      armed?: boolean;
+      pending: boolean;
+      showStatus: boolean;
+      focusVisible?(): boolean | undefined;
+      focusPort?(focus: MenuItemFocus): void;
+    }
+  );
+
+const detailClass = "otk-project-chip-menu-row";
+
+/** One menu row face; the adapter preserves the owning activation contract. */
+export default function MenuItem(props: MenuItemProps): Element {
+  const content = () => {
+    if (props.kind === "action") {
+      const action = props;
+      return (
+        <>
+          {action.icon?.()}
+          {action.statusIndicator}
+          {action.label}
+        </>
+      );
+    }
+    if (props.kind === "plain") return props.label;
+    const slotted = props.kind !== "command";
+    const label = (
+      <span class="otk-control-label" title={slotted ? props.label : undefined}>
+        {props.label}
+        {props.kind === "command" ? props.labelSuffix : undefined}
+      </span>
+    );
+    return slotted
+      ? (
+        <>
+          <ControlIcon>{props.icon?.()}</ControlIcon>
+          <ControlValue
+            accessory={props.kind === "submenu" ? <ChevronIcon /> : undefined}
+          >
+            {label}
+          </ControlValue>
+        </>
+      )
+      : label;
+  };
+
+  if (props.kind === "fact") return <div class={detailClass}>{content()}</div>;
+  if (props.kind === "submenu") {
+    return (
+      <Menu
+        label={props.label}
+        tooltip={props.tooltip}
+        class="otk-project-chip-submenu"
+        triggerClass={`${detailClass} otk-project-chip-submenu-trigger`}
+        trigger={content()}
+      >
+        {props.children}
+      </Menu>
+    );
+  }
+  if (props.kind === "action") {
+    return (
+      <ActionButton
+        action={props.action}
+        tooltip={props.tooltip}
+        title={props.title}
+      >
+        {content()}
+      </ActionButton>
+    );
+  }
+  if (props.kind === "command") {
+    const command = props;
+    let focusStatus: (() => void) | undefined, button: HTMLElement | undefined;
+    const focusAction = () =>
+      focusControl(button, { focusVisible: command.focusVisible?.() });
+    // Context execution reports through the command owner, not the row.
+    const ownerReportsFeedback = () => {};
+    command.focusPort?.({
+      pending: () => focusStatus?.(),
+      action: focusAction,
+    });
+    return (
+      <ActionSlot
+        class="otk-command-menu-row"
+        pending={command.pending}
+        pendingLabel="Working..."
+        showStatus={command.showStatus}
+        control={({ focus }) => focusStatus = focus}
+        focusAction={focusAction}
+      >
+        <ActionButton
+          action={command.action}
+          hitAction={command.hitAction}
+          menu={{ kind: "command", busy: command.showStatus }}
+          tooltip={command.tooltip}
+          ref={(element) => button = element}
+          onFeedback={ownerReportsFeedback}
+          attributes={{
+            "data-context-command": command.action.command,
+            "data-context-option": command.optionActivation ? "" : undefined,
+            "data-context-command-name": command.commandName,
+          }}
+          class={[
+            "otk-command-menu-button",
+            command.destructive ? "is-destructive" : "",
+            command.armed ? "is-armed" : "",
+          ].filter(Boolean).join(" ")}
+        >
+          {content()}
+        </ActionButton>
+      </ActionSlot>
+    );
+  }
+  return (
+    <ActionButton
+      action={props.action}
+      menu={{ kind: "row" }}
+      tooltip={props.tooltip}
+      label={props.kind === "plain" ? props.ariaLabel : undefined}
+      class={props.kind === "plain" ? props.class : detailClass}
+    >
+      {content()}
+    </ActionButton>
+  );
+}

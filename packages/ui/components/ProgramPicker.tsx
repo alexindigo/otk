@@ -13,7 +13,7 @@ import {
   useCommandPorts,
 } from "../keyboard/context.tsx";
 import AutoMark from "./AutoMark.tsx";
-import ActionButton from "./ActionButton.tsx";
+import MenuItem from "./surface/MenuItem.tsx";
 import { PlusIcon } from "./ChromeIcons.tsx";
 import ListPicker, { type ListPickerControl } from "./ListPicker.tsx";
 import TitleEditor from "./TitleEditor.tsx";
@@ -104,13 +104,13 @@ export default function ProgramPicker(props: {
       onPick={props.onPick}
       footer={
         <div class="otk-program-picker-footer">
-          <ActionButton
+          <MenuItem
+            kind="action"
+            label={create.title}
             action={start}
             title={hints.title(create.id, create.title)}
-          >
-            <PlusIcon />
-            {create.title}
-          </ActionButton>
+            icon={PlusIcon}
+          />
         </div>
       }
       replaceList={!!name.state.editing}

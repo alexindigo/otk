@@ -160,13 +160,12 @@ export function actionControls(path: string, text: string): number[] {
 // The initial inventory is frozen at adoption; counts may only shrink.
 const PENDING: Record<string, number> = {
   "packages/ui/components/ChoiceFrame.tsx": 2,
-  "packages/ui/components/CommandMenu.tsx": 1,
   "packages/ui/components/NoticeFrame.tsx": 1,
   "packages/ui/components/DeletedSession.tsx": 2,
   "packages/ui/components/EdgeTriangle.tsx": 1,
   "packages/ui/components/FailureContent.tsx": 2,
   "packages/ui/components/FeedbackStatus.tsx": 1,
-  "packages/ui/components/FittedActions.tsx": 2,
+  "packages/ui/components/FittedActions.tsx": 1,
   "packages/ui/components/Form.tsx": 2,
   "packages/ui/components/FormDock.tsx": 4,
   "packages/ui/components/FormField.tsx": 3,
@@ -180,7 +179,6 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/PermissionDock.tsx": 4,
   "packages/ui/components/PreferenceControls.tsx": 1,
   "packages/ui/components/PrimaryAction.tsx": 1,
-  "packages/ui/components/ProjectChip.tsx": 2,
   "packages/ui/components/ProjectInbox.tsx": 4,
   "packages/ui/components/ProjectSessions.tsx": 1,
   "packages/ui/components/ProjectTabs.tsx": 2,
