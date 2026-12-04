@@ -13,6 +13,12 @@ Deno.test("horizontal selection paint belongs to the primitive in both modes", (
       ".segment[aria-selected=true] { border-bottom: 1px solid; }",
       ".segment:is(:hover, .is-selected) { background: red; }",
       ".segment[data-otk-selection=horizontal].is-selected { box-shadow: none; }",
+      ".segment:not([data-otk-selection=vertical]).is-selected { background: red; }",
+      "[data-otk-selection=vertical] .segment.is-selected { background: red; }",
+      ".segment:is([data-otk-selection=vertical], .pill).is-selected { background: red; }",
+      '.segment[data-otk-selection="horizontal"].is-selected { box-shadow: none; }',
+      '.segment.horizontal[data-otk-selection="vertical"].is-selected { background: red; }',
+      '.segment[role="tab"][data-otk-selection="vertical"].is-selected { background: red; }',
     ]
   ) {
     const diagnostics = inspect(new Map([[path, css]]));
@@ -27,6 +33,10 @@ Deno.test("horizontal selection paint belongs to the primitive in both modes", (
       [
         path,
         ".row[data-otk-selection=vertical].is-selected { background: none; }",
+      ],
+      [
+        path,
+        '.row[data-otk-selection="vertical"].is-selected { background: none; }',
       ],
       [
         "packages/ui/theme.css",
