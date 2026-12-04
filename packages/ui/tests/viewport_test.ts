@@ -691,6 +691,85 @@ Deno.test("SessionOpened measures the retained anchor and descendants before its
   }, { tail: false });
 });
 
+for (const reason of ["missing", "unmeasurable", "remapped away"] as const) {
+  Deno.test(`SessionOpened follows newest rows instead of a ${reason} anchor`, async () => {
+    await viewportFixture(async ({ pane, height, flush, writes }) => {
+      const lease = acquireViewport(pane), { owner } = lease;
+      const row = { isConnected: true } as HTMLElement;
+      const unbind = owner.bindTranscript({
+        isConnected: true,
+        contains: (element: HTMLElement) => element === row,
+      } as unknown as HTMLElement);
+      let acquired = false, measurable = false, mounted = false;
+      const unregister = owner.register({
+        id: "transcript",
+        depth: 1,
+        anchor: () => undefined,
+        resolve: () => measurable ? 200 : undefined,
+        prompt: () => undefined,
+        openingTop: (anchor) => {
+          if (!acquired) return;
+          return !anchor
+            ? 1200
+            : reason === "missing" && !measurable
+            ? undefined
+            : 200;
+        },
+        trailingRow: () => mounted ? row : undefined,
+      });
+      const unsubscribe = owner.subscribe((demand) => {
+        if (typeof demand !== "number" || mounted) return;
+        mounted = true;
+        return true;
+      });
+      try {
+        owner.sessionOpened({
+          source: {
+            id: "transcript",
+            anchor: { key: "saved", offset: 0 },
+          },
+        });
+        await Promise.resolve();
+        assertEquals(
+          writes(),
+          0,
+          "do not restore before any window is acquired",
+        );
+        acquired = true;
+        height(1200);
+        if (reason === "remapped away") {
+          owner.remap("transcript", () => undefined);
+        }
+        owner.reconcileAfterDOM();
+        await Promise.resolve();
+        flush();
+        const y = 1150 - pane.scrollTop;
+        assertEquals(
+          mounted && y >= 0 && y < pane.clientHeight,
+          true,
+          "newest row intersects the viewport",
+        );
+        assertEquals(owner.following(), true);
+        assertEquals(writes(), 1, "only the measured tail commits a position");
+        measurable = true;
+        owner.reconcileAfterDOM();
+        await Promise.resolve();
+        flush();
+        assertEquals(
+          pane.scrollTop,
+          1100,
+          "late anchor cannot reclaim the viewport",
+        );
+      } finally {
+        unsubscribe();
+        unregister();
+        unbind();
+        lease.release();
+      }
+    }, { tail: false });
+  });
+}
+
 Deno.test("SessionOpened settles the cold tail and descendants before its first position write", async () => {
   await viewportFixture(async ({ pane, height, flush, writes }) => {
     const lease = acquireViewport(pane), { owner } = lease;
