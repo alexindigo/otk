@@ -62,7 +62,8 @@
     "settings-project-execution-held",
     "project-inactive-held",
     "discovered-working",
-    "transcript-compaction"
+    "transcript-compaction",
+    "sidebar-worktrees"
   ],
   "frames": {
     "composer-idle@1280": {
@@ -817,6 +818,12 @@
         [398, 252, 154, 12]
       ],
       "compaction-token-count": [[359, 252, 39, 12]]
+    },
+    "sidebar-worktrees@1280": {
+      "sidebar": [[0, 0, 248, 800]]
+    },
+    "sidebar-worktrees@600": {
+      "sidebar": [[0, 0, 200, 800]]
     }
   }
 }
