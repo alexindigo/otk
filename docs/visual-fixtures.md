@@ -36,11 +36,16 @@ which demands it itself.
 | 16 | `completion-mention`       | Use the completion profile's agent and command sources; enter `@` in the parent composer and wait for the mention results.                                              |
 | 17 | `completion-slash`         | Use the same completion profile; enter `/` and wait for the command results.                                                                                            |
 | 18 | `composer-shield-held`     | Open the parent and hold its real Auto-accept request before server settlement. At 1280 px, seed the sidebar project visit.                                             |
+| 19 | `display-dialog`           | Open the parent's app context menu, choose Display preferences, and wait for the modal's published preference values.                                                   |
 
 The held settings scenes use this canonical profile too.
 `settings-program-auto-held` holds Auto group, `settings-templates-held` holds a
 path template save, and `project-inactive-held` holds Mark inactive for a quiet
 project in the sidebar.
+
+The `display-dialog` and `image-dialog` region maps cover the frame and shadow
+at both the original top alignment and the centered position. Where the dialog
+shadow overlaps the crumbs or right panel, the dialog owns those pixels.
 
 ## Desktop (`desktop.ts`)
 
