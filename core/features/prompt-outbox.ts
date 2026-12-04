@@ -122,8 +122,6 @@ function parseBranchScope(value: unknown): OutboxPrompt["branchScope"] {
   return { profile, ...(boundaryID === undefined ? {} : { boundaryID }) };
 }
 const scope = ({ sessionID }: OutboxID) => ({ sessionID });
-const unpack = (row: OutboxRecord) => JSON.parse(row.payload) as OutboxPrompt;
-
 function idle(row: IndexMetadata | undefined): boolean {
   return !!row && !row.deleted && row.activityAuthority !== "stale" &&
     row.activityAuthority !== "unknown" && row.status === "idle" &&
@@ -132,7 +130,7 @@ function idle(row: IndexMetadata | undefined): boolean {
     !row.activity?.completion?.continuation?.length;
 }
 
-/** SQLite owns custody; these sets track work/demand, never the prompt body. */
+/** The store owns custody; these sets track work/demand, never the prompt body. */
 export class PromptDeliveryOutbox implements FrameSource {
   readonly #store: PromptOutbox;
   readonly #stop = new AbortController();
@@ -215,7 +213,7 @@ export class PromptDeliveryOutbox implements FrameSource {
         createdAt: row.createdAt,
         intent: row.intent,
         state: row.state,
-        parts: unpack(row).parts.map((part) =>
+        parts: this.#unpack(row).parts.map((part) =>
           part.kind === "file" && part.source === "upload"
             ? {
               kind: "file",
@@ -320,7 +318,7 @@ export class PromptDeliveryOutbox implements FrameSource {
       execution: readExecution(scope),
       handler: (_, target) => {
         const row = this.#entry(target);
-        return row && this.#recallable(row) ? unpack(row) : null;
+        return row && this.#recallable(row) ? this.#unpack(row) : null;
       },
     });
     rpc.register("session.outbox.stopped", {
@@ -412,6 +410,9 @@ export class PromptDeliveryOutbox implements FrameSource {
     return this.#store.active(target.sessionID).find((row) =>
       row.messageID === target.messageID
     );
+  }
+  #unpack(row: OutboxRecord): OutboxPrompt {
+    return JSON.parse(this.#store.readPayload(row)) as OutboxPrompt;
   }
   #recallable(row: OutboxRecord): boolean {
     return row.state === "queued" || row.state === "rejected" ||
@@ -595,7 +596,7 @@ export class PromptDeliveryOutbox implements FrameSource {
           }
           try {
             const work = port.prompt({
-              ...unpack(next),
+              ...this.#unpack(next),
               delivery: steer(next) ? "steer" : "idle",
             }, {
               signal,

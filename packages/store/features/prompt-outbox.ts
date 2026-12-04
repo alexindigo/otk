@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
+import { PromptOutboxFiles } from "./prompt-outbox-files.ts";
 import type { BranchScope } from "./saved-branches.ts";
 
 export const promptOutboxMigrations: FeatureMigrations = {
@@ -31,7 +32,9 @@ export interface OutboxInput {
   branchScope?: BranchScope & { boundaryID?: string };
   consentBoundary?: string | null;
 }
-export interface OutboxRecord extends Omit<OutboxInput, "branchScope"> {
+export interface OutboxRecord
+  extends Omit<OutboxInput, "branchScope" | "payload"> {
+  payloadRef: string;
   state: ActiveState;
   reason: string | null;
   branchScope: string | null;
@@ -43,17 +46,25 @@ export interface OutboxRecord extends Omit<OutboxInput, "branchScope"> {
  * dispatch policy, and server-session ownership. Terminal identities suppress a
  * replayed handoff but retain no input bytes. */
 export class PromptOutbox {
-  constructor(readonly db: OtkDb) {}
+  readonly #files: PromptOutboxFiles;
+
+  constructor(readonly db: OtkDb) {
+    this.#files = new PromptOutboxFiles(db.statePath);
+  }
 
   active(sessionID: string): OutboxRecord[] {
     return this.db.connection.prepare(`
       SELECT session_id AS sessionID, message_id AS messageID,
-        intent, created_at AS createdAt, fingerprint, payload, state, reason,
+        intent, created_at AS createdAt, fingerprint, payload AS payloadRef, state, reason,
         branch_scope AS branchScope, blocked_boundary AS blockedBoundary,
         consent_boundary AS consentBoundary
       FROM prompt_outbox WHERE session_id=? AND payload IS NOT NULL
       ORDER BY position
     `).all(sessionID) as unknown as OutboxRecord[];
+  }
+
+  readPayload(row: OutboxRecord): string {
+    return this.#files.read(row.payloadRef);
   }
 
   sessions(): string[] {
@@ -81,7 +92,7 @@ export class PromptOutbox {
         input.intent,
         input.createdAt,
         input.fingerprint,
-        input.payload,
+        this.#files.write(input.payload),
         input.branchScope ? JSON.stringify(input.branchScope) : null,
         input.consentBoundary ?? null,
       );
@@ -97,12 +108,18 @@ export class PromptOutbox {
     tx?: StoreWrite,
     reason?: string,
   ): boolean {
-    return this.db.write(() =>
-      !!this.db.connection.prepare(`
+    return this.db.write((scope) => {
+      const reference = to === "forwarded"
+        ? this.#payloadReference(sessionID, messageID)
+        : null;
+      const changed = !!this.db.connection.prepare(`
          UPDATE prompt_outbox SET state=?, reason=?, blocked_boundary=NULL,
-           payload=CASE WHEN ?='forwarded' THEN NULL ELSE payload END
-        WHERE session_id=? AND message_id=? AND state=?
-      `).run(to, reason ?? null, to, sessionID, messageID, from).changes, tx);
+            payload=CASE WHEN ?='forwarded' THEN NULL ELSE payload END
+         WHERE session_id=? AND message_id=? AND state=?
+       `).run(to, reason ?? null, to, sessionID, messageID, from).changes;
+      if (changed && reference) this.#removeAfterCommit(scope, reference);
+      return changed;
+    }, tx);
   }
 
   requireConsent(
@@ -134,11 +151,26 @@ export class PromptOutbox {
   }
 
   recall(sessionID: string, messageID: string, tx?: StoreWrite): boolean {
-    return this.db.write(() =>
-      !!this.db.connection.prepare(`
-        UPDATE prompt_outbox SET state='recalled', payload=NULL, reason=NULL, blocked_boundary=NULL, consent_boundary=NULL
-        WHERE session_id=? AND message_id=? AND state IN ('queued', 'uncertain', 'rejected', 'needs-consent')
-      `).run(sessionID, messageID).changes, tx);
+    return this.db.write((scope) => {
+      const reference = this.#payloadReference(sessionID, messageID);
+      const changed = !!this.db.connection.prepare(`
+         UPDATE prompt_outbox SET state='recalled', payload=NULL, reason=NULL, blocked_boundary=NULL, consent_boundary=NULL
+         WHERE session_id=? AND message_id=? AND state IN ('queued', 'uncertain', 'rejected', 'needs-consent')
+       `).run(sessionID, messageID).changes;
+      if (changed && reference) this.#removeAfterCommit(scope, reference);
+      return changed;
+    }, tx);
+  }
+
+  #payloadReference(sessionID: string, messageID: string): string | null {
+    const row = this.db.connection.prepare(
+      "SELECT payload FROM prompt_outbox WHERE session_id=? AND message_id=?",
+    ).get(sessionID, messageID);
+    return row?.payload as string | null ?? null;
+  }
+
+  #removeAfterCommit(tx: StoreWrite, reference: string): void {
+    this.db.afterCommit(tx, () => this.#files.remove(reference));
   }
 
   recoverInterrupted(): void {
@@ -146,6 +178,12 @@ export class PromptOutbox {
       this.db.connection.prepare(
         "UPDATE prompt_outbox SET state='uncertain' WHERE state='forwarding' AND payload IS NOT NULL",
       ).run();
+      // Files written before a rolled-back commit, or left after a terminal
+      // commit, are not custody. The same write lock fences admission and GC.
+      const live = this.db.connection.prepare(
+        "SELECT payload FROM prompt_outbox WHERE payload IS NOT NULL",
+      ).all();
+      this.#files.collect(new Set(live.map((row) => String(row.payload))));
     });
   }
 }
