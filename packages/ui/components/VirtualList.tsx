@@ -871,10 +871,18 @@ export default function VirtualList(props: {
         if (model.offset(anchor.key) === undefined) return;
         return rowStart(anchor.key)! + anchor.offset;
       },
-      resolve: (anchor) => {
+      resolve: (anchor, measured) => {
         const element = elements.get(anchor.key);
-        const base = element?.isConnected ? rowStart(anchor.key) : undefined;
-        return base === undefined ? undefined : base + anchor.offset;
+        if (!element?.isConnected) return;
+        if (measured) {
+          const { height } = windowGeometry.bounds(element);
+          if (
+            !height || measuring.has(anchor.key) ||
+            !model.measured(anchor.key) ||
+            Math.abs(height - model.size(anchor.key)) > .01
+          ) return;
+        }
+        return rowStart(anchor.key)! + anchor.offset;
       },
       retain: (anchor) => pin(anchor.key),
     });
