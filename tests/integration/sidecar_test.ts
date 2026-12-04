@@ -3,7 +3,7 @@ import { resources, test } from "../support/resources.ts";
 import { serve } from "../support/http.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import type { ContentSession, Message } from "@otk/protocol";
+import type { ContentSession, Message, RunStatus } from "@otk/protocol";
 import type { IndexEntry } from "@otk/protocol";
 import { markdown } from "@otk/content";
 import { FakeLlm } from "../support/fake-llm.ts";
@@ -123,7 +123,8 @@ async function fixture() {
  * object, `metadata` objects) never cross into neutral content ops. Only the
  * protocol's own fields of those names may appear, in their declared shapes:
  * an activity's lifecycle `state`, a recovery op's `state` word and an
- * external call's bounded `metadata` preview string, and an outcome clock. */
+ * external call's bounded `metadata` preview string, an outcome clock, and the
+ * causal turn verdict on assistant/context messages (2.229, D105/D36). */
 type BoundaryContext =
   | "op"
   | "message"
@@ -131,6 +132,7 @@ type BoundaryContext =
   | "call"
   | "activity"
   | "outcomeTime"
+  | "runStatus"
   | "other";
 const oracleObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -156,6 +158,35 @@ function outcomeClock(value: unknown): boolean {
     : value.state === "unknown" && typeof value.reason === "string" &&
       Object.keys(value).sort().join() === "reason,state";
 }
+function neutralRunStatus(value: unknown): boolean {
+  if (
+    !oracleObject(value) || typeof value.turnID !== "string" || !value.turnID ||
+    !Number.isSafeInteger(value.at) || Number(value.at) < 0
+  ) return false;
+  const keys = Object.keys(value).sort().join();
+  switch (value.state) {
+    case "running":
+    case "done":
+      return keys === "at,state,turnID";
+    case "retrying":
+      return keys === "at,attempt,cause,state,turnID" &&
+        Number.isSafeInteger(value.attempt) && Number(value.attempt) > 0 &&
+        typeof value.cause === "string";
+    case "failed": {
+      if (typeof value.cause !== "string") return false;
+      if (keys === "at,cause,state,turnID") return true;
+      const failure = value.failure;
+      return keys === "at,cause,failure,state,turnID" &&
+        oracleObject(failure) &&
+        typeof failure.code === "string" &&
+        typeof failure.diagnosticID === "string" &&
+        (failure.retry === "none" || failure.retry === "same-intent" ||
+          failure.retry === "new-intent");
+    }
+    default:
+      return false;
+  }
+}
 function nativeInternals(
   value: unknown,
   path = "",
@@ -172,6 +203,7 @@ function nativeInternals(
     const declared = key === "state"
       ? (context === "activity" && activityState(child)) ||
         (context === "outcomeTime" && outcomeClock(value)) ||
+        (context === "runStatus" && neutralRunStatus(value)) ||
         (context === "op" && Reflect.get(value, "op") === "stream.recovery" &&
           typeof child === "string" &&
           ["recovering", "ready", "unavailable"].includes(child))
@@ -197,6 +229,10 @@ function nativeInternals(
       ? "activity"
       : context === "message" && key === "outcomeTime"
       ? "outcomeTime"
+      : context === "message" && key === "runStatus" &&
+          (Reflect.get(value, "role") === "assistant" ||
+            Reflect.get(value, "role") === "context")
+      ? "runStatus"
       : "other";
     return [...(declared ? [] : [at]), ...nativeInternals(child, at, next)];
   });
@@ -474,6 +510,65 @@ test("adapter boundary oracle accepts declared neutral fields and rejects native
       "[6].part.activity.state",
       "[7].state",
       "[8].part.activity.state",
+    ],
+  );
+});
+Deno.test("adapter boundary oracle accepts only neutral run status on the declared message edge", () => {
+  const turn = { turnID: "msg_prompt", at: 10 };
+  const running = { ...turn, state: "running" } as const;
+  const failure = {
+    code: "native.execution",
+    retry: "none",
+    diagnosticID: "test-diagnostic",
+  } as const;
+  const statuses = [
+    running,
+    { ...turn, state: "done" },
+    { ...turn, state: "retrying", attempt: 2, cause: "Provider busy" },
+    { ...turn, state: "failed", cause: "Provider refused" },
+    { ...turn, state: "failed", cause: "Provider refused", failure },
+  ] satisfies RunStatus[];
+  for (const status of statuses) assert(neutralRunStatus(status));
+  assert(!neutralRunStatus({ ...statuses[4], failure: "raw native error" }));
+  function upsert(runStatus: unknown, role = "assistant") {
+    return { op: "message.upsert", message: { role, runStatus } };
+  }
+  assertEquals(
+    nativeInternals([
+      ...statuses.map((status) => upsert(status)),
+      upsert(statuses[2], "context"),
+    ]),
+    [],
+  );
+  assertEquals(
+    nativeInternals([
+      upsert({ ...running, state: { status: "running", input: {} } }),
+      upsert({ ...running, state: "completed" }),
+      upsert({ ...running, turnID: 1 }),
+      upsert({ ...running, at: "10" }),
+      upsert({ ...statuses[2], attempt: "2" }),
+      upsert({ ...statuses[3], cause: { error: "native details" } }),
+      upsert({ ...running, input: {} }),
+      upsert(running, "user"),
+      { op: "part.upsert", part: { runStatus: running } },
+      {
+        op: "message.upsert",
+        message: { role: "assistant", source: { runStatus: running } },
+      },
+      upsert({ ...statuses[4], failure: { ...failure, metadata: {} } }),
+    ]),
+    [
+      "[0].message.runStatus.state",
+      "[1].message.runStatus.state",
+      "[2].message.runStatus.state",
+      "[3].message.runStatus.state",
+      "[4].message.runStatus.state",
+      "[5].message.runStatus.state",
+      "[6].message.runStatus.state",
+      "[7].message.runStatus.state",
+      "[8].part.runStatus.state",
+      "[9].message.source.runStatus.state",
+      "[10].message.runStatus.failure.metadata",
     ],
   );
 });
