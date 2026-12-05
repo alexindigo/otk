@@ -68,7 +68,10 @@ async function checkInterruptedForwarding(accepted: boolean) {
       { messageID: id, state: "queued" },
     );
     await waitFor(() => posts.length, (count) => count === 1);
-    assertEquals((await status(first))?.state, "forwarding");
+    assertEquals((await status(first))?.state, {
+      phase: "handed",
+      evidence: "in-flight",
+    });
     if (accepted) await waitFor(nativeIDs, (ids) => ids.includes(id));
     else assertEquals(await nativeIDs(), []);
     assert(app.process.kill("SIGKILL"));
@@ -82,8 +85,11 @@ async function checkInterruptedForwarding(accepted: boolean) {
       () => status(recovered),
       (value) =>
         accepted
-          ? value?.state === "forwarded"
-          : value?.state === "uncertain" && value.item?.notConfirmed === true,
+          ? value?.state.phase === "accepted" ||
+            value?.state.phase === "started"
+          : value?.state.phase === "unknown" &&
+            value.state.evidence === "not-in-history" &&
+            value.item?.resendable === true,
     );
     assertEquals(posts, [id]);
     if (accepted) assertEquals(await nativeIDs(), [id]);
@@ -104,7 +110,8 @@ async function checkInterruptedForwarding(accepted: boolean) {
       await waitFor(
         () =>
           recovered.rpc<OutboxStatus | null>("session.outbox.status", linked),
-        (value) => value?.state === "forwarded",
+        (value) =>
+          value?.state.phase === "accepted" || value?.state.phase === "started",
       );
       assertEquals(posts, [id, again.messageID]);
       assertEquals(await nativeIDs(), [again.messageID]);

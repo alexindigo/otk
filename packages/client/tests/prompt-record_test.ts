@@ -17,6 +17,7 @@ import {
   type LocalPromptRecord,
   type PromptRecord,
   promptRecordInputs,
+  restoredPromptDisposition,
 } from "../prompt-record.ts";
 
 Deno.test("the first edit allocates the ID and later edits use it; Send cannot restore a separate draft", () => {
@@ -507,4 +508,39 @@ Deno.test("D116/Edit and Stop keep the open ID and leave only body-free absorbed
     phase: "merged",
     into: "open",
   });
+});
+
+Deno.test("reload: the prompt owner decides custody from the evidence; a deleted session keeps its recovery", () => {
+  const record = (phase: LocalPromptRecord["phase"]) =>
+    ({
+      messageID: "msg_aaaaaaaaaaaaaaaaaaaaaa",
+      session: "local/tstv1-s",
+      phase,
+      content: { input: "kept text" },
+    }) as unknown as LocalPromptRecord;
+  assertEquals(
+    restoredPromptDisposition(record("sending"), { state: "unavailable" }),
+    "keep",
+  );
+  // A removed or unverifiable owner parks; a proven deletion keeps the text
+  // in the deleted-session recovery instead.
+  assertEquals(
+    restoredPromptDisposition(record("sending"), { state: "orphan" }),
+    "orphan",
+  );
+  assertEquals(
+    restoredPromptDisposition(record("not-sent"), {
+      state: "orphan",
+      tombstone: true,
+    }),
+    "deleted",
+  );
+  assertEquals(
+    restoredPromptDisposition(record("draft"), { state: "current" }),
+    "done",
+  );
+  assertEquals(
+    restoredPromptDisposition(record("sending"), { state: "current" }),
+    "restore",
+  );
 });

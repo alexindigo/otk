@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+/** The ledger's records as the browser reads them. The state is the fact; the
+ * flags are what the ledger would accept now. */
+import {
+  ledgerLocal,
+  type LedgerState,
+  type OutboxItem,
+  type OutboxPrompt,
+  type OutboxStatus,
+  type PromptDeliveryCapability,
+} from "@otk/protocol";
+import type { LedgerRow } from "@otk/store";
+
+export const stoppedBeforeStart = "Stopped before it started.";
+export const nativePromptAbsent =
+  "The prompt was not found in the native session.";
+
+type Row = LedgerRow<LedgerState>;
+/** Session facts the affordances depend on, sampled by the ledger. */
+export interface ProjectionFacts {
+  idle: boolean;
+  checkable: boolean;
+  delivery: PromptDeliveryCapability;
+}
+
+/** Recall takes a record back: OTK's own copy before handoff, input after a
+ * definite failure, a V1 handoff an idle history proved never landed, or a
+ * native pending item where the adapter can cancel it. */
+export function ledgerRecallable(
+  state: LedgerState,
+  facts: Pick<ProjectionFacts, "idle" | "delivery">,
+): boolean {
+  return ledgerLocal(state) ||
+    state.phase === "settled" && state.result === "failed" ||
+    state.phase === "unknown" && state.evidence === "not-in-history" &&
+      facts.idle ||
+    state.phase === "accepted" && state.evidence === "native-inbox" &&
+      facts.delivery.recall === "native-pending";
+}
+
+/** Send again (decision 3) only where delivery stays unknown without an exact
+ * native check, at a qualified idle, and only once. */
+export function ledgerResendable(
+  state: LedgerState,
+  facts: Pick<ProjectionFacts, "idle" | "checkable">,
+  resentAs: string | undefined,
+): boolean {
+  return state.phase === "unknown" && state.evidence === "not-in-history" &&
+    facts.idle && !facts.checkable && !resentAs;
+}
+
+export function ledgerItem(
+  row: Row,
+  parts: OutboxPrompt["parts"],
+  facts: ProjectionFacts,
+  resentAs?: string,
+): OutboxItem {
+  return {
+    messageID: row.messageID,
+    createdAt: row.createdAt,
+    intent: row.intent,
+    state: row.state,
+    parts: parts.map((part) =>
+      part.kind === "file" && part.source === "upload"
+        ? {
+          kind: "file",
+          source: "queued-upload",
+          name: part.name,
+          mime: part.mime,
+        }
+        : part
+    ),
+    ...(ledgerRecallable(row.state, facts) ? { recallable: true } : {}),
+    ...(row.state.phase === "unknown" && facts.checkable
+      ? { checkable: true }
+      : {}),
+    ...(ledgerResendable(row.state, facts, resentAs)
+      ? { resendable: true }
+      : {}),
+    ...(row.blockedBoundary ? { consentBoundary: row.blockedBoundary } : {}),
+    ...(row.linkedTo ? { linkedTo: row.linkedTo } : {}),
+    ...(resentAs ? { resentAs } : {}),
+  };
+}
+
+export function ledgerStatus(
+  row: Row,
+  item: OutboxItem | undefined,
+): OutboxStatus {
+  return {
+    state: row.state,
+    ...(row.state.phase === "withdrawn"
+      ? { afterRecall: row.fingerprint }
+      : {}),
+    ...(item ? { item } : {}),
+  };
+}

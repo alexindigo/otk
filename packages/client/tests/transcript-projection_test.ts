@@ -120,6 +120,23 @@ Deno.test("cold local input keeps FIFO order after native history arrives", () =
   }
 });
 
+Deno.test("native inbox input follows history, so a waiting prompt never shows above one that started", () => {
+  const p = createTranscriptProjection();
+  const prompt = (id: string, created: number, inbox: boolean): Message => ({
+    ...pendingMessage(id, "tstv2-s", [{ kind: "text", text: id }]),
+    time: { created },
+    ...(inbox ? { inbox: { delivery: "queue" as const } } : {}),
+  });
+  // Both were admitted to the native queue; "one" was promoted later, so its
+  // history row is newer than "two"'s admission.
+  p.reconcile([prompt("one", 10, true), prompt("two", 11, true)]);
+  assertEquals(p.state.messageIDs, ["one", "two"]);
+  p.reconcile([prompt("one", 20, false), step("reply", "one", 21)]);
+  assertEquals(p.state.messageIDs, ["one", "reply", "two"]);
+  p.reconcile([prompt("two", 30, false)]);
+  assertEquals(p.state.messageIDs, ["one", "reply", "two"]);
+});
+
 Deno.test("an incomplete native header does not rekey an unresolved exact prompt into an activity group", () => {
   for (const read of ["live", "page", "reset"] as const) {
     const projection = createTranscriptProjection();

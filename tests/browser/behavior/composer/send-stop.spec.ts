@@ -7,6 +7,14 @@ import type { TestState } from "../../fixtures/test-state.ts";
 import { messages, readyChips, upload } from "../../pages/composer.ts";
 import { primarySlot } from "../../pages/primary-action.ts";
 
+/** Prompt ledger: no bare "Queued"; a waiting prompt names its reason. */
+const waitingLabel = new RegExp(
+  "^(Waiting in opencode's queue|Sends when the current reply finishes|" +
+    "Waiting for a turn boundary to switch model or agent|" +
+    "Waiting for this session's current operation to finish|" +
+    "Waiting for opencode to reconnect|Waiting for an earlier prompt)",
+);
+
 async function waitForProvider(state: TestState, prompt: string) {
   await expect.poll(async () => {
     const { requests } = await state.observe<{ requests: unknown[] }>();
@@ -110,7 +118,7 @@ for (const activation of ["button", "escape", "slash"] as const) {
         await promptBox(other).fill(text);
         await promptBox(other).press("Enter");
         for (const tab of [page, other]) {
-          await expect(row(tab).getByText("Queued", { exact: true }))
+          await expect(row(tab).getByText(waitingLabel))
             .toBeVisible();
         }
         await invokeStop(page, activation);
@@ -177,7 +185,7 @@ for (const newer of [false, true]) {
       await expect(
         page.locator("[data-role=user]").filter({
           hasText: "Keep this draft after Stop",
-        }).getByText("Queued", { exact: true }),
+        }).getByText(waitingLabel),
       ).toBeVisible();
       expect(JSON.stringify(await messages(state, session.id))).not.toContain(
         "Keep this draft after Stop",
@@ -194,7 +202,7 @@ for (const newer of [false, true]) {
         const queued = page.locator("[data-role=user]").filter({
           hasText: second,
         });
-        await expect(queued.getByText("Queued", { exact: true })).toBeVisible();
+        await expect(queued.getByText(waitingLabel)).toBeVisible();
         queuedIDs.push(await queued.getAttribute("data-message"));
         await input.fill("A newer draft");
         // D116/addendum 5: the open draft ID survives; both unstarted IDs are absorbed.
