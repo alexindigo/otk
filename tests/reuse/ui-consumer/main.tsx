@@ -213,10 +213,15 @@ function ActionToasts(): Element {
           target?.sessionID === current()
           ? { available: false, reason: "Already open", hidden: true }
           : { available: true },
-      run: (_context, target: { sessionID: string }) => {
+      run: (context, target: { sessionID: string }) => {
         if (target.sessionID === "refused") return false;
         setCurrent(target.sessionID);
-        if (!holdView) setViewing(true);
+        if (!holdView) {
+          setViewing(true);
+          // D98: the navigation owner confirms its local publication, not
+          // command completion. A held view intentionally does not publish.
+          context.published?.();
+        }
       },
     });
   }

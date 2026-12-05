@@ -27,9 +27,19 @@ export function activityGroupHasContent(group: ActivityGroup): boolean {
 export function activityGroupRenderable(
   group: ActivityGroup,
   disclosure: () => Pick<DisclosureState, "open" | "chosen">,
-  hasContent = activityGroupHasContent(group),
+  frame?: {
+    admitted?: true;
+    hasContent?(): boolean;
+    collapsible?: boolean;
+  },
 ): boolean {
-  if (!hasContent) return false;
+  // Admission by the row owner is final. Body availability controls only
+  // the disclosure, not whether an admitted frame has anything to paint.
+  if (frame?.admitted) return true;
+  if (
+    !(frame?.hasContent?.() ?? activityGroupHasContent(group)) &&
+    frame?.collapsible !== false
+  ) return false;
   if (!group.silent) return true;
   const { open, chosen } = disclosure();
   return open() || chosen();

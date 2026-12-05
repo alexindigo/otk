@@ -10,6 +10,9 @@
 .otk-popover-block-start:not([hidden]) {
   anchor-name: --otk-transcript-content-start;
 }
+.otk-popover-block-clearance {
+  anchor-name: --otk-popover-block-clearance;
+}
 .otk-popover-panel {
   position: absolute;
   position-try-fallbacks:
@@ -85,7 +88,8 @@
   position-try-order: normal;
 }
 .otk-popover-panel.otk-popover-bounds-end {
-  --popover-block-start: anchor(--otk-transcript-content-start top, 0px);
+  --popover-block-start: anchor(--otk-popover-block-clearance bottom,
+    anchor(--otk-transcript-content-start top, 0px));
   --popover-inline-start: var(--popover-bound-left);
   --popover-block-end: anchor(--otk-popover-bounds top,
     max(var(--popover-gutter), anchor(top)));
