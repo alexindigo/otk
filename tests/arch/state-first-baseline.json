@@ -12,12 +12,6 @@
     "path": "packages/ui/components/CommandMenu.tsx"
   },
   {
-    "rule": "B",
-    "line": 226,
-    "site": "onClick:commands.runContext",
-    "path": "packages/ui/components/CommandMenu.tsx"
-  },
-  {
     "rule": "C",
     "line": 50,
     "site": "pending",

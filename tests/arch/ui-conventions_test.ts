@@ -18,6 +18,7 @@ import { messageHeaderClockErrors } from "./message-clocks.ts";
 import { terminalRunErrors } from "./terminal-run.ts";
 import { boundaryConventionErrors } from "./boundaries.ts";
 import { workLogErrors } from "./work-log.ts";
+import { menuItemTemplateErrors } from "./menu-item-template.ts";
 import { foldRecords } from "../../packages/client/record-folds.ts";
 import { PreferenceRegistry } from "../../packages/protocol/prefs.ts";
 import { registerTranscriptPreferences } from "../../packages/protocol/preferences/transcript.ts";
@@ -60,6 +61,35 @@ Deno.test("UI convention: transcript boundaries and dot rails have one owner", a
 });
 
 const popoverCSS = "packages/ui/components/surface/Popover.css";
+
+Deno.test("T10: only the menu item template renders action rows", async () => {
+  const ui = "packages/ui/components/";
+  const other = `${ui}Other.tsx`;
+  const task = `${ui}TaskPicker.tsx`;
+  const owner = `${ui}surface/MenuItem.tsx`;
+  const rejected = new Map([
+    [other, '<button role={"menuitem"}>Copy</button>;'],
+    [task, "<ActionButton action={create}>New task...</ActionButton>;"],
+  ]);
+  assertEquals(menuItemTemplateErrors(rejected), [
+    `${other}:1: use MenuItem (T10)`,
+    `${task}:1: use MenuItem (T10)`,
+  ]);
+  assertEquals(
+    menuItemTemplateErrors(
+      new Map([
+        [owner, '<button role="menuitem">{props.label}</button>;'],
+        [other, '<MenuItem kind="plain" label="Copy" onActivate={copy} />;'],
+        [
+          task,
+          '<MenuItem kind="action" label="New task..." action={create} />;',
+        ],
+      ]),
+    ),
+    [],
+  );
+  assertEquals(menuItemTemplateErrors(await productionSources()), []);
+});
 
 Deno.test("UI convention: one Work owner per fact and intent", async () => {
   const pane = "packages/ui/components/WorkPanelView.tsx";
