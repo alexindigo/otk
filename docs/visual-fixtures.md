@@ -54,6 +54,9 @@ The `display-dialog` and `image-dialog` region maps cover the frame and shadow
 at both the original top alignment and the centered position. Where the dialog
 shadow overlaps the crumbs or right panel, the dialog owns those pixels.
 
+`sidebar-worktrees` seeds three sibling checkouts with long, shared names and
+opens their project disclosure in the wide and narrow sidebar.
+
 ## Desktop (`desktop.ts`)
 
 `settings-program-execution-held` chooses Host for Release engineering and

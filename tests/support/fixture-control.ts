@@ -236,6 +236,7 @@ export interface Commands {
       | "thaw"
       | "seed-visual-discovered"
       | "seed-visual-compaction"
+      | "seed-visual-worktrees"
       | "disconnect"
       | "fail"
       | "succeed"
@@ -536,6 +537,7 @@ export function request(value: unknown): ControlRequest {
           "thaw",
           "seed-visual-discovered",
           "seed-visual-compaction",
+          "seed-visual-worktrees",
           "disconnect",
           "fail",
           "succeed",
