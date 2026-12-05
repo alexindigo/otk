@@ -7,6 +7,8 @@ import type {
 } from "@otk/client";
 
 export type RecordPlacement = NonNullable<DisclosureIdentity["placement"]>;
+export const TEXT_SNIPPET = "text-snippet";
+export const CODE_CONTROLS = "code-controls";
 
 export interface ContentIdentity {
   /** Stable presentation lifetime, separate from native action boundaries. */
@@ -21,7 +23,7 @@ export interface ContentIdentity {
 }
 export interface ContentTarget extends ContentIdentity {
   code?: CodeBlockSource;
-  runText?: string;
+  snippet?: string;
   lastID?: string;
   completed?: boolean;
   queued?: boolean;

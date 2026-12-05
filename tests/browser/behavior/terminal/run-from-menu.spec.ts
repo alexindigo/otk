@@ -31,7 +31,7 @@ const cancel = (page: Page) =>
 const terminalInput = (page: Page) =>
   page.getByRole("textbox", { name: "Terminal input", exact: true });
 const terminalMenuItem = (page: Page) =>
-  page.getByRole("menuitem", { name: /^Run in terminal: / });
+  page.getByRole("menuitem", { name: /^(Send to terminal|Run in terminal): / });
 
 async function withReply(
   state: TestState,
@@ -67,11 +67,123 @@ async function pasteInline(page: Page, value: string) {
   await span(page, value).click({ button: "right" });
   const item = terminalMenuItem(page);
   await expect(item).toHaveCount(1);
-  await expect(item).toHaveAccessibleName(`Run in terminal: ${value}`);
+  await expect(page.getByRole("menuitem", { name: "Copy", exact: true }))
+    .toBeVisible();
+  await expect(item).toHaveAccessibleName(`Send to terminal: ${value}`);
   await item.click();
   await expect(pending(page)).toContainText(value);
   await expect.poll(() => text(page)).toContain(value);
 }
+
+test("terminal.run-from-menu.untagged-fence", area, async ({ state, page }) => {
+  const first = command("fence-a"), second = command("fence-b");
+  const value = `${first}\n  ${second}`;
+  const discarded = command("fence-c");
+  const wire = observe(page);
+  await withReply(
+    state,
+    page,
+    `\`\`\`\n${value}\n\`\`\`\n\n\`\`\`\n${discarded}\n\`\`\``,
+    async () => {
+      const fence = (contains: string) =>
+        page.locator('[data-code-kind="fence"]').filter({ hasText: contains });
+      await expect(tabs(page)).toHaveCount(0);
+      await expect(
+        fence(first).getByRole("button", { name: "Copy", exact: true }),
+      ).toHaveAccessibleDescription("Copy");
+      await fence(first).click({ button: "right" });
+      await expect(page.getByRole("menuitem", { name: "Copy", exact: true }))
+        .toBeVisible();
+      await expect(terminalMenuItem(page)).toHaveAccessibleName(
+        `Send to terminal: ${first}...`,
+      );
+      await terminalMenuItem(page).click();
+      await expect(pending(page).locator("code")).toHaveAttribute(
+        "title",
+        value,
+      );
+      await expect(tabs(page)).toHaveCount(1);
+      await expect.poll(() => wire.input.join("")).toBe(
+        `\x1b[200~${value}\x1b[201~`,
+      );
+      expect(await text(page)).not.toMatch(/otk-fence-[ab]/);
+      await run(page).click();
+      await expect.poll(() => text(page)).toMatch(
+        /otk-fence-a[\s\S]*otk-fence-b/,
+      );
+      await expect(pending(page)).toHaveCount(0);
+
+      await fence(discarded).click({ button: "right" });
+      await expect(terminalMenuItem(page)).toHaveAccessibleName(
+        `Send to terminal: ${discarded}`,
+      );
+      await terminalMenuItem(page).click();
+      await expect.poll(() => text(page)).toContain(discarded);
+      await cancel(page).click();
+      await expect(pending(page)).toHaveCount(0);
+      await expect.poll(() => text(page)).not.toMatch(/fence-c/);
+      await expect.poll(() => wire.input.join("")).toBe(
+        `\x1b[200~${value}\x1b[201~\r\x1b[200~${discarded}\x1b[201~${
+          "\x7f".repeat(discarded.length)
+        }`,
+      );
+    },
+  );
+});
+
+test(
+  "terminal.run-from-menu.alt-label-and-submit",
+  area,
+  async ({ state, page }) => {
+    const mouse = command("alt-mouse"), keys = command("alt-keys");
+    const wire = observe(page);
+    await withReply(
+      state,
+      page,
+      `\`\`\`text\n${mouse}\n\`\`\`\n\n${inline(keys)}`,
+      async () => {
+        const item = terminalMenuItem(page);
+        const fence = page.locator('[data-code-kind="fence"]').filter({
+          hasText: mouse,
+        });
+        await fence.click({ button: "right" });
+        await expect(item).toHaveAccessibleName(`Send to terminal: ${mouse}`);
+        await page.keyboard.down("Alt");
+        await expect(item).toHaveAccessibleName(`Run in terminal: ${mouse}`);
+        await page.keyboard.up("Alt");
+        await expect(item).toHaveAccessibleName(`Send to terminal: ${mouse}`);
+        await page.keyboard.down("Alt");
+        try {
+          await item.click({ modifiers: ["Alt"] });
+        } finally {
+          await page.keyboard.up("Alt");
+        }
+        await expect.poll(() => text(page)).toContain("otk-alt-mouse");
+        await expect(pending(page)).toHaveCount(0);
+        await expect(item).toHaveCount(0);
+
+        await span(page, keys).click({ button: "right" });
+        await expect(item).toHaveAccessibleName(`Send to terminal: ${keys}`);
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("ArrowDown");
+        await expect(item).toBeFocused();
+        await page.keyboard.down("Alt");
+        try {
+          await expect(item).toHaveAccessibleName(`Run in terminal: ${keys}`);
+          await expect(item).toBeFocused();
+          await page.keyboard.press("Enter");
+        } finally {
+          await page.keyboard.up("Alt");
+        }
+        await expect.poll(() => text(page)).toContain("otk-alt-keys");
+        await expect(pending(page)).toHaveCount(0);
+        await expect.poll(() => wire.input.join("")).toBe(
+          `\x1b[200~${mouse}\x1b[201~\r\x1b[200~${keys}\x1b[201~\r`,
+        );
+      },
+    );
+  },
+);
 
 test(
   "terminal.run-from-menu.inline-code-run",
@@ -151,7 +263,11 @@ test(
         await span(page, code).click({ button: "right" });
         const item = terminalMenuItem(page);
         await expect(item).toHaveCount(1);
-        await expect(item).toHaveAccessibleName(/^Run in terminal: Try printf/);
+        await expect(page.getByRole("menuitem", { name: "Copy", exact: true }))
+          .toHaveCount(1);
+        await expect(item).toHaveAccessibleName(
+          /^Send to terminal: Try printf/,
+        );
         await item.click();
         await expect(pending(page)).toContainText(paragraph);
         await expect.poll(() => text(page)).toContain("sel-b");
@@ -347,7 +463,7 @@ if (capture) {
         await themeEach(async (label) => {
           await span(page, single).click({ button: "right" });
           await expect(terminalMenuItem(page)).toHaveAccessibleName(
-            `Run in terminal: ${single}`,
+            `Send to terminal: ${single}`,
           );
           await terminalMenuItem(page).hover();
           await shot("menu-inline-code", label);
@@ -375,7 +491,7 @@ if (capture) {
         );
         await first.click({ button: "right" });
         await expect(terminalMenuItem(page)).toHaveAccessibleName(
-          `Run in terminal: ${lines[0]}...`,
+          `Send to terminal: ${lines[0]}...`,
         );
         await terminalMenuItem(page).click();
         await expect(pending(page).locator("code")).toHaveAttribute(

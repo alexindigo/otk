@@ -4,8 +4,17 @@ import { RequestFailure } from "./failures.ts";
 import type { StateFactory } from "./state.ts";
 
 export const TERMINAL_RUN_LABEL = "Run in terminal";
+export const TERMINAL_SEND_LABEL = "Send to terminal";
 
 export type TerminalRunMode = "submit" | "confirm";
+export function terminalMenuIntent(optionHeld: boolean | undefined): {
+  mode: TerminalRunMode;
+  label: string;
+} {
+  return optionHeld
+    ? { mode: "submit", label: TERMINAL_RUN_LABEL }
+    : { mode: "confirm", label: TERMINAL_SEND_LABEL };
+}
 export type TerminalRunPhase =
   | "queued"
   | "pending"
@@ -45,9 +54,14 @@ interface BoxRunPorts {
 }
 
 export function normalizeRunText(text: string): string {
+  return terminalPasteText(text).trim();
+}
+
+/** Keep the code's whitespace, without sending terminal control characters. */
+export function terminalPasteText(text: string): string {
   return text.replace(/\r\n?/g, "\n")
     // deno-lint-ignore no-control-regex
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim();
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
 }
 
 export function runnableText(
@@ -57,10 +71,10 @@ export function runnableText(
     undefined;
 }
 
-export function runLabel(text: string): string {
+export function runLabel(text: string, label = TERMINAL_RUN_LABEL): string {
   const [first, ...rest] = text.split("\n");
   const points = Array.from(first);
-  return `${TERMINAL_RUN_LABEL}: ${points.slice(0, 40).join("")}${
+  return `${label}: ${points.slice(0, 40).join("")}${
     points.length > 40 || rest.length ? "..." : ""
   }`;
 }
@@ -108,13 +122,19 @@ export class TerminalRuns {
     return this.#targets.has(terminalID);
   }
 
-  request(text: string, mode: TerminalRunMode): Promise<void> {
+  request(
+    text: string,
+    mode: TerminalRunMode,
+    preserveWhitespace = false,
+  ): Promise<void> {
     const unavailable = this.box.unavailable();
     if (this.#released || unavailable) {
       return Promise.reject(this.box.unavailableFailure(unavailable));
     }
-    text = normalizeRunText(text);
-    if (!text) return Promise.resolve();
+    text = preserveWhitespace
+      ? terminalPasteText(text)
+      : normalizeRunText(text);
+    if (!text.trim()) return Promise.resolve();
     if (mode === "confirm") {
       this.#queued = this.#queued.filter((run) => {
         if (run.state.mode === "submit") return true;
