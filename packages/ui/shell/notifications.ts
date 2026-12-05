@@ -22,7 +22,6 @@ import {
   permissionNoteDetail,
   permissionVisible,
   reportOperationDiagnostic,
-  RequestFailure,
   requestIdle,
   type Selection,
   type SendNotice,
@@ -32,6 +31,7 @@ import {
   type SidecarConnection,
   type SidecarState,
   storageFailureNote,
+  trackedOperationReport,
 } from "@otk/client";
 import type {
   FailureFacts,
@@ -604,20 +604,15 @@ export function applicationNotifications(input: {
         const offRequests = connection.requests
           .observeOperations((state) => {
             if (
-              state.phase === "failed" && state.error &&
-              !state.presentation &&
-              connection.rpc.metadata.get(state.method)?.presentation !==
+              connection.rpc.metadata.get(state.method)?.presentation ===
                 "feature-owned"
-            ) {
-              report(operationFailure(new RequestFailure(state.error), {
-                facts: {
-                  ...state.facts,
-                  action: state.facts?.action ?? state.method,
-                  target: { ...state.facts?.target, sidecarId: sidecar },
-                },
-                group: state.method === "session.rename" ? true : undefined,
-              }));
-            }
+            ) return;
+            const notice = trackedOperationReport(
+              state,
+              connection.requests,
+              sidecar,
+            );
+            if (notice) report(notice);
           });
         observed.set(sidecar, () => {
           offEntries();
