@@ -68,3 +68,56 @@ Deno.test("image admission borrows the selected draft and publishes before readi
   assertEquals(drafts.current(key).chips[0].part, part);
   assertEquals(drafts.current("local/other").chips, []);
 });
+
+Deno.test("retry replaces only the failed source chip and refuses another attempt while pending", async () => {
+  const drafts = createDrafts(), key = "local/selected";
+  const images = createDraftImages(() => key), write = drafts.writer(key);
+  const dispose = images.mount(key, {
+    title: () => "Selected draft",
+    draft: () => drafts.current(key),
+    collapsed: () => false,
+    suspended: () => false,
+    change: write,
+    settle: write,
+    focus: () => {},
+  });
+  try {
+    const retry = Promise.withResolvers<typeof part>();
+    const action = images.action(() => ({
+      key: "first",
+      name: part.name,
+      mime: part.mime,
+      read: () => retry.promise,
+    }));
+    write((draft) => ({
+      ...draft,
+      chips: [
+        {
+          id: "failed",
+          label: "Image 1",
+          imageSourceKey: "first",
+          part,
+          validation: "upload-size",
+        },
+        { id: "other", label: "Image 2", imageSourceKey: "other", part },
+      ],
+    }));
+    assert(action.availability().available);
+    assertEquals((await action.run()).kind, "shown");
+    const [pending, other] = drafts.current(key).chips;
+    assert(pending.pending);
+    assertEquals(pending.label, "Image 1");
+    assertEquals(other.id, "other");
+    assertEquals(drafts.current(key).chips.length, 2);
+    assertEquals((await action.run()).kind, "refused");
+    retry.resolve(part);
+    await retry.promise;
+    const [settled] = drafts.current(key).chips;
+    assertEquals(settled.part, part);
+    assertEquals(settled.validation, undefined);
+    assertEquals(settled.pending, false);
+    assert(!action.availability().available);
+  } finally {
+    dispose();
+  }
+});
