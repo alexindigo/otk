@@ -235,6 +235,19 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const ownership = options.ownership ??
       new OwnershipMap(new SessionOwners(store), diagnostic);
     index.bindProjectOwners(ownership, instance.descriptor.id);
+    const stopHeld = index.observe((entry, previous) => {
+      if (!options.heldTranscripts || !entry.deleted || previous?.deleted) {
+        return;
+      }
+      const instanceID = ownership.get(entry.id);
+      if (instanceID) {
+        options.heldTranscripts.store.purge({
+          instanceID,
+          sessionID: entry.id,
+        });
+      }
+    });
+    sources.push({ listen: () => () => {}, close: stopHeld });
     rpc.bindSessions(instances, ownership);
     const coordinator = requests = new RequestCoordinator({
       registry: rpc,
