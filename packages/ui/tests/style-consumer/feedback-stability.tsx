@@ -76,6 +76,7 @@ function FormScene(props: ModalPort & { auth?: boolean }) {
       <button type="button" onClick={() => setOpen(true)}>New task</button>
       <Show when={open()}>
         <Dialog
+          occurrence={props}
           id="feedback-stability"
           title="New task"
           size="form"

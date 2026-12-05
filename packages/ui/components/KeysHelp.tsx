@@ -11,17 +11,20 @@ import {
 } from "../keyboard/context.tsx";
 import FieldFeedback from "./FieldFeedback.tsx";
 import ActionSlot from "./ActionSlot.tsx";
+import type { DialogGuard } from "../registries/shell.ts";
 export default function KeysHelp(props: {
   keymap: Keymap;
   ready: boolean;
   onSave(value: Record<string, string>): Promise<void>;
   onClose(): void;
+  guard?(policy: DialogGuard): void;
 }): import("solid-js").Element {
   const [revision, setRevision] = createSignal(0),
     [editing, setEditing] = createSignal(""),
     [error, setError] = createSignal(""),
     [pending, setPending] = createSignal(false);
   let active = true;
+  props.guard?.({ dirty: () => !!editing() });
   let status: { focus(): void } | undefined, resetButton!: HTMLButtonElement;
   onSettled(() => {
     const release = props.keymap.subscribe(() => setRevision((n) => n + 1));
@@ -108,7 +111,11 @@ export default function KeysHelp(props: {
     run: () => setEditing(""),
   });
   onSettled(() =>
-    ports.keyboard?.layer("keymap.capture.cancel", () => !!editing(), 35)
+    ports.keyboard?.layer(
+      "keymap.capture.cancel",
+      () => !props.guard && !!editing(),
+      35,
+    )
   );
   return (
     <>
@@ -165,7 +172,8 @@ export default function KeysHelp(props: {
                     event.preventDefault();
                     event.stopPropagation();
                     if (event.key === "Escape") {
-                      void cancelCapture();
+                      if (props.guard) props.onClose();
+                      else void cancelCapture();
                       return;
                     }
                     if (

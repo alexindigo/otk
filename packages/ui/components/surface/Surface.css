@@ -87,7 +87,8 @@
   min-height: 0;
 }
 .otk-surface.is-dialog {
-  max-height: none;
+  width: min(var(--dialog-width, 46rem), 100%);
+  max-height: 100%;
 }
 .otk-surface.is-popover {
   min-height: 0;

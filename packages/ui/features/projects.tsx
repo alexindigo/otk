@@ -36,6 +36,7 @@ function AddProject(props: DialogProps) {
     shell.servers().find((s) => s.status === "connected")?.id ?? "local",
   );
   const [path, setPath] = createSignal("");
+  props.guard({ dirty: () => !!path() });
   retainForReload("add-project", {
     snapshot: () => ({ server: server(), path: path() }),
     restore(value) {

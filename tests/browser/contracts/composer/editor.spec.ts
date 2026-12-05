@@ -50,7 +50,7 @@ test(
     await page.evaluate(() => document.fonts.ready);
     await expect.poll(() =>
       page.evaluate(() => {
-        const d = document.querySelector(".otk-dialog")!
+        const d = document.querySelector(".otk-dialog .otk-surface.is-dialog")!
             .getBoundingClientRect(),
           t = document.querySelector(".otk-editor textarea")!
             .getBoundingClientRect(),

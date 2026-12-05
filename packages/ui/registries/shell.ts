@@ -7,12 +7,23 @@ import type { SessionPorts } from "./session.tsx";
 export interface DialogProps<T = unknown> {
   input: T;
   close(): void;
+  requestDismiss(afterClose?: () => void): void;
+  guard(policy: DialogGuard): void;
+  initialFocus(control: HTMLElement): void;
+}
+export interface DialogGuard {
+  dirty?(): boolean;
+  pending?(): boolean;
 }
 export interface DialogDefinition<T = unknown> {
   id: string;
   size?: "form" | "standard" | "editor";
   title?: string | ((input: T) => string);
   commandId?: string;
+  dirty?(input: T): boolean;
+  pending?(input: T): boolean;
+  reviewDetail?: string;
+  /** Domain-specific dismissal after the frame has obtained any consent. */
   dismiss?(input: T, close: () => void): void;
   /** Called exactly once when this invocation stops being the open dialog,
    * by any path: dismiss, dialog.close, replacement by another dialog,

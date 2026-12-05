@@ -192,6 +192,9 @@ Deno.test("open dialog, panel and takeover collections retain component ownershi
     dialogs.resolve("external")!.component({
       input: { value: "feature" },
       close() {},
+      requestDismiss() {},
+      guard() {},
+      initialFocus() {},
     }),
     "feature",
   );

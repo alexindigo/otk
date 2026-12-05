@@ -151,6 +151,30 @@ test(
   },
 );
 
+test("messages.image-preview-frame-centers-and-light-dismisses", {
+  tag: "@messages",
+}, async ({ isolatedState: state, page }) => {
+  await showGallery(state, page);
+  const dialog = page.getByRole("dialog", { name: "a.png" });
+  for (const dismiss of ["outside", "escape", "close"]) {
+    await first(page).click();
+    await expect(dialog.getByRole("img")).toHaveJSProperty("naturalWidth", 320);
+    const frame = dialog.locator(".otk-surface.is-dialog");
+    const box = (await frame.boundingBox())!;
+    const app = (await page.locator(".otk-app").boundingBox())!;
+    expect(Math.abs(box.x + box.width / 2 - app.x - app.width / 2))
+      .toBeLessThan(.5);
+    expect(Math.abs(box.y + box.height / 2 - app.y - app.height / 2))
+      .toBeLessThan(.5);
+    if (dismiss === "outside") await page.mouse.click(app.x + 1, app.y + 1);
+    else if (dismiss === "escape") await page.keyboard.press("Escape");
+    else {await dialog.getByRole("button", { name: "Close a.png", exact: true })
+        .click();}
+    await expect(dialog).toBeHidden();
+    await expect(first(page)).toBeFocused();
+  }
+});
+
 test(
   "messages.image-preview-retries-the-inline-source",
   { tag: "@messages" },
